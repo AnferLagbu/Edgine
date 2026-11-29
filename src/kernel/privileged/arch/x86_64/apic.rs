@@ -186,6 +186,51 @@ fn wait_icr_delivery() {
     }
 }
 
+/// 自测: 用 ICR 向本核自投递一个 NMI。
+///
+/// 目的: 在不起任何外部触发源的前提下, 验证 "vector 2 门 → IST 栈 →
+/// `forensic::nmi_report` 裸写 COM1 → iretq 返回" 这条链本身是通的。
+/// NMI 不受 IF 影响, 因此该自测在关中断上下文里也能成立。
+///
+/// 只在取证构建由启动编排调用一次; 正常启动不调用 (它会在串口留一行 `[NMI]`)。
+pub fn selftest_nmi_self() {
+    if !is_initialized() {
+        return;
+    }
+    // 目的简写 = self (0b01 << 18) —— 注意 0b11 是 "除自己外全部", 早前误用
+    // 会把 NMI 广播给还停在 BIOS 32 位上下文的 AP, 直接三重故障.
+    // 投递模式 = NMI (0b100 << 8), level = 1 (bit 14); 向量号被硬件忽略, 门固定 vector 2.
+    apic_write(APIC_ICR_HIGH, 0);
+    apic_write(APIC_ICR_LOW, (0b100 << 8) | (1 << 14) | (0b01 << 18));
+    wait_icr_delivery();
+}
+
+/// 向指定 APIC ID 发送一条 **NMI IPI** (交付模式 NMI, 物理目的地).
+///
+/// NMI 不受目标核 `IF` 影响, 也不进 IRR/ISR 队列, 是硬锁看门狗唯一能穿透
+/// "关中断自旋"的通道. 目标核不存在时写 ICR 无副作用.
+pub fn send_nmi_ipi(apic_id: u8) {
+    // ICR 高 32 位 = 目的 APIC ID (bits 24-31); 低 32 位: 交付模式 bits 10:8 = 0b100,
+    // level=1 (bit14), 物理目的地 (bit11 = 0), 不置触发模式.
+    apic_write(APIC_ICR_HIGH, u32::from(apic_id) << 24);
+    apic_write(APIC_ICR_LOW, (0b100u32 << 8) | (1 << 14));
+}
+
+/// 向目标 APIC 发一次 NMI 并**等待 ICR 投递完成** (P15 停摆取样用: 低频一次一发).
+///
+/// 与 [`send_nmi_ipi`] 的唯一差别是写完后等 bit12 空闲. 早期"每 N tick 互戳"的
+/// 版本不做这个等待, 与内核自己的 TLB shootdown IPI 抢同一个寄存器, 实测 5/5 次
+/// 启动在 25s 内静默死掉 (故 `POKE_INTERVAL` 被钉死为 0). 取样是每秒至多一次的
+/// 一次性动作, 必须走等待版, 不能沿用不等版本.
+pub fn send_nmi_ipi_wait(apic_id: u8) {
+    if !is_initialized() {
+        return;
+    }
+    apic_write(APIC_ICR_HIGH, u32::from(apic_id) << 24);
+    apic_write(APIC_ICR_LOW, (0b100u32 << 8) | (1 << 14));
+    wait_icr_delivery();
+}
+
 /// 向目标 APIC 发送 IPI, 等待 ICR 投递完成后返回。
 pub fn send_ipi(apic_id: u8, vector: u8) {
     if !is_initialized() {

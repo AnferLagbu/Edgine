@@ -652,10 +652,28 @@ struct PendingReports {
 }
 
 impl PendingReports {
-    const fn new() -> Self {
-        Self {
-            items: [PendingReport::Idle; PENDING_CAPACITY],
-            len: 0,
+    /// 构造空队列 (整块零初始化).
+    ///
+    /// 不写成 `Self { items: [PendingReport::Idle; N], len: 0 }`: 该形态会让
+    /// LLVM 只写每个元素的**判别字节**, 再把整块 0x190 字节从栈上未初始化
+    /// 残区 `rep movsb` 抄进目标 (见旧码 `PendingReports::new` 的
+    /// `sub $0x190 / movb $0,(%rsp,%rcx) / rep movsb`), 使报告缓冲混入内核栈
+    /// 残留 —— 历史上那批 "`{start:1,end:10}` 副本、地址顺序相反" 的观测
+    /// 正是它, 属信息泄漏 + 报告内容不确定.
+    ///
+    /// 全零字节即 (`每个元素 = Idle`, `len = 0`) 的合法初值, 且没有需要
+    /// `Drop` 的载荷, 因此整块写零即可完成初始化.
+    fn new() -> Self {
+        let mut out = core::mem::MaybeUninit::<Self>::uninit();
+        // SAFETY: `Self` 的全零字节表示是合法值 (判别 0 = `Idle`, `len = 0`);
+        // `out` 此时尚未初始化, 一次整块写入即完成初始化.
+        unsafe {
+            core::ptr::write_bytes(
+                out.as_mut_ptr().cast::<u8>(),
+                0,
+                core::mem::size_of::<Self>(),
+            );
+            out.assume_init()
         }
     }
 

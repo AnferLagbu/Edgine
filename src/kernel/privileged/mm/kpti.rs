@@ -955,6 +955,9 @@ pub(super) unsafe fn map_kpti_data_pages(user_pml4: *mut u64) {
         gdt_head_pages / u64::from(cpu_count),
         cpu_count
     );
+
+    // F-A: 该页现已映射进每份用户页表, 发布全局内核根表供汇编入口无依赖读取.
+    super::publish_kernel_root_for_entry();
 }
 
 // ── 测试辅助 (host-tests) ────────────────────────────────────────

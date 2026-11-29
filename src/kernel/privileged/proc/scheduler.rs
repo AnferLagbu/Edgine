@@ -387,11 +387,16 @@ fn per_cpu_for(cpu_id: u32) -> &'static PerCpuSched {
 #[cfg(target_arch = "x86_64")]
 pub extern "C" fn idle_entry() -> ! {
     loop {
+        // 取证: 记录"即将停机"与"被唤醒"的次数. 二者恒差 1 即本核睡死后没再醒过 ——
+        // 把"停摆"钉到 `hlt` 这一条指令上, 而不是停在"RIP 落在 idle 循环里".
+        // 未武装看门狗时这三次调用只是一条 Relaxed 读.
+        crate::privileged::timer::hardlockup::hlt_enter();
         // SAFETY: `sti`/`hlt` 在 ring 0 合法; 不读写内存也不修改栈,
         // `options(nomem, nostack)` 与之一致; 循环保证本函数永不返回.
         unsafe {
             core::arch::asm!("sti; hlt", options(nomem, nostack));
         }
+        crate::privileged::timer::hardlockup::hlt_exit();
     }
 }
 
@@ -1926,6 +1931,17 @@ impl Scheduler {
             unsafe {
                 let prev_ctx = core::ptr::addr_of_mut!(*((&mut *prev_ctx_ptr).get_mut_unchecked()));
                 let next_ctx = core::ptr::addr_of!(*((&mut *next_ctx_ptr).get_mut_unchecked()));
+                // Phase 2 取证: 用户上下文若 cs=0x23 但 rip/rsp 不在用户区
+                // (典型 RIP=0x3), 在切过去之前 fail-closed, 避免 iretq 后在
+                // ring0 触发 #UD 并把进程表锁留成死锁.
+                #[cfg(target_arch = "x86_64")]
+                {
+                    crate::privileged::idt::forensic::record_switch_target(u64::from(next));
+                    crate::privileged::idt::forensic::validate_process_context(
+                        u64::from(next),
+                        &*next_ctx,
+                    );
+                }
                 crate::arch!(context_switch(
                     prev_ctx.cast::<u8>(),
                     next_ctx.cast::<u8>(),
@@ -1977,6 +1993,14 @@ impl Scheduler {
         // 引用。`context_switch` 保存旧上下文后切入 next, 不返回本块之后。
         unsafe {
             let next_ctx = core::ptr::addr_of!(*((&mut *next_ctx_ptr).get_mut_unchecked()));
+            #[cfg(target_arch = "x86_64")]
+            {
+                crate::privileged::idt::forensic::record_switch_target(u64::from(next));
+                crate::privileged::idt::forensic::validate_process_context(
+                    u64::from(next),
+                    &*next_ctx,
+                );
+            }
             let scratch_ctx = per_cpu.scratch_ctx.map_mut(|c| core::ptr::addr_of_mut!(*c));
             crate::arch!(context_switch(
                 scratch_ctx.cast::<u8>(),
@@ -2056,6 +2080,18 @@ impl Scheduler {
     #[must_use]
     pub fn current() -> Option<Pid> {
         let pid = per_cpu().current.load(Ordering::SeqCst);
+        if pid == 0 { None } else { Some(pid) }
+    }
+
+    /// 只读取证: 指定核当前任务的 pid. **不取任何锁** —— 供心跳/停摆取证在
+    /// 中断上下文调用, 那里严禁抢调度器或进程表锁 (本核被中断时可能正持锁,
+    /// 抢锁即自等死锁).
+    #[must_use]
+    pub fn current_on(cpu: u32) -> Option<Pid> {
+        if cpu as usize >= crate::privileged::config::MAX_CPUS {
+            return None;
+        }
+        let pid = per_cpu_for(cpu).current.load(Ordering::SeqCst);
         if pid == 0 { None } else { Some(pid) }
     }
 
@@ -2565,6 +2601,7 @@ impl Scheduler {
 
     /// 每 tick 调度记账: 推进 vruntime、抢占领与周期任务
     pub fn tick(cpu_id: usize) {
+        crate::privileged::idt::forensic::ckpt(0x99);
         // SMP: 禁用中断保护整个 tick 临界区
         // 防止非中断上下文的 schedule() 调用与 timer ISR 的 tick() 并发修改 per-CPU 状态
         let flags = crate::privileged::sync::disable_interrupts();

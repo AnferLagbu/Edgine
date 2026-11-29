@@ -144,6 +144,11 @@ pub fn init() {
         return;
     }
 
+    // 关掉 GfxConsole 同步镜像: 该 console 只有 BSP 单线程契约, AP 上线后
+    // 多核 klog 会同时取得两个 &mut GfxConsole (别名 UB), 且每行整屏滚动在
+    // QEMU TCG 下会拖慢启动到超时窗口. 串口日志不受影响.
+    crate::privileged::console::disable_gfx_console_for_smp();
+
     let bsp_lapic_id = super::apic::get_id();
 
     // SAFETY: 只能在 BSP 启动路径、低半区恒等映射已建立且 0x8000 页未被 PMM 分配时

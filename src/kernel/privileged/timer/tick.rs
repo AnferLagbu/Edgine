@@ -201,7 +201,90 @@ fn heartbeat_emit(total: u64) {
         return;
     }
     let cpu = crate::privileged::smp::current_cpu_index();
-    crate::klog_info!(Boot, "[HB] tick={} cpu={}", total, cpu);
+    // 取证: 一并打印**两核**各自的 tick 计数. 停摆样本里心跳只见 cpu=1, 单看
+    // "谁打印的"无法区分"cpu0 已停"与"cpu0 只是慢", 而 c0/c1 的走向能直接判定.
+    let c0 = crate::privileged::timer::hardlockup::ticks_of(0);
+    let c1 = crate::privileged::timer::hardlockup::ticks_of(1);
+    // acN: 该核是否"到期自动续周期". false = 该核 tick 已停, 不再有下一次中断.
+    let ac0 = u8::from(crate::privileged::timer::clockevent::auto_continue(0));
+    let ac1 = u8::from(crate::privileged::timer::clockevent::auto_continue(1));
+    // nmi: 累计收到的 NMI 数 —— 用来判断"看门狗链路"是否还活着.
+    let nmi = crate::privileged::timer::hardlockup::nmi_seen();
+    // ne/nx: cpu0 上 NMI 处理器的进入/退出次数; ne>nx 即卡在处理器内部.
+    let (ne, nx) = crate::privileged::timer::hardlockup::nmi_gate(0);
+    // ne1/nx1: cpu1 同口径. 判读: ne0+ne1 == nx0+nx1 ⇒ 每次进入都退出过,
+    // 单核不对称只能是"记账落到另一个核"(索引被改写); 不守恒 ⇒ 计数器本身被写坏.
+    let (ne1, nx1) = crate::privileged::timer::hardlockup::nmi_gate(1);
+    let (ab0, svr0, _lvt_slow) = crate::privileged::timer::hardlockup::apic_snap(0);
+    // 幂等重装 GSI8: 防止别处屏蔽 IRQ8 让看门狗静默失明.
+    crate::privileged::timer::hardlockup::rearm_irq();
+    let ed0 = crate::privileged::timer::clockevent::expiry_delta(0);
+    // 双点采样帧: i0 = 中断入口 (中断到达那一刻), o0 = 续期尾部 (装填之后).
+    // 判读: o0.tmict ∈ (0, 一个 period 的计数] 且此后无 tick ⇒ 装填成功而未投递;
+    //       o0.tmict == 0 或 == 0xffffffff ⇒ 装填失败 / 被截到极长单次.
+    let i0 = crate::privileged::timer::hardlockup::entry_snap(0);
+    let o0 = crate::privileged::timer::hardlockup::tail_snap(0);
+    let (h_in, h_out) = crate::privileged::timer::hardlockup::hlt_counts(0);
+    // p: CR3 归属只读断言 (两核合计) = 全局表命中/kview 命中/反例数/末例 cr3/末例 slot.
+    // odd != 0 即"内核态 CR3 恒 ∈ {全局, 本核槽}"被证伪.
+    let (pg, pk, po, poc, pos) = crate::privileged::timer::hardlockup::cr3_probe();
+    let md = crate::privileged::timer::clockevent::mode_tag();
+    // inj: V9 定向注入器四个状态边界各自的命中次数 (未武装时恒 0).
+    let (j1, j2, j3, j4) = crate::privileged::mm::entry_injection_counts();
+    // sw: V9-b syscall 窗口注入点命中数 (未武装时恒 0) —— F-A2 验收观测位.
+    let sw = crate::privileged::mm::syscall_window_injection_count();
+    // panic 黑匣子: 把这帧心跳压进无锁环 (9 次 Relaxed 原子写, 不改时序).
+    // 自然 panic 发生时, `[PANIC-HB]` 会把最近 8 帧一并打印, 无需事后回溯.
+    crate::privileged::idt::forensic::hb_record([total, nmi, ne, nx, ne1, nx1, c0, c1]);
+    crate::klog_info!(
+        Boot,
+        "[HB] tick={} cpu={} c0={} c1={} ac0={} ac1={} nmi={} ne={} nx={} ne1={} nx1={} md={} ab0={:x} svr0={:x} ed0={} i0={:x}/{}/{:x}/{:x}/{:x}/{} o0={:x}/{}/{:x}/{:x}/{} h0={}/{} p={}/{}/{}/{:x}/{:x} inj={}/{}/{}/{} sw={}",
+        total,
+        cpu,
+        c0,
+        c1,
+        ac0,
+        ac1,
+        nmi,
+        ne,
+        nx,
+        ne1,
+        nx1,
+        md,
+        ab0,
+        svr0,
+        ed0,
+        i0.lvt,
+        i0.tcur,
+        i0.isr0,
+        i0.isr1,
+        i0.tpr,
+        i0.seq,
+        o0.lvt,
+        o0.tcur,
+        o0.tmict,
+        o0.tpr,
+        o0.seq,
+        h_in,
+        h_out,
+        pg,
+        pk,
+        po,
+        poc,
+        pos,
+        j1,
+        j2,
+        j3,
+        j4,
+        sw
+    );
+    // P13: 停摆自描述 —— 连续 2 个心跳周期零 syscall 时打印两核 (current,
+    // 最近 syscall 现场). 常态下只有一条容器比较, 零输出.
+    crate::privileged::idt::forensic::stall_watch(total);
+    // P15: 停摆核 NMI 取样 —— 某核 tick 连续 2 个心跳周期零推进就 poke 一次,
+    // 把被打断点的 CS/RIP/RFLAGS 落槽并在下个心跳打印. 只取样, 不改判据,
+    // 正常轮零输出 (整轮 5.5s 撑不到 2 个周期).
+    crate::privileged::idt::forensic::nmi_sample_watch();
 }
 
 /// 在 IRQ0 中断处理程序中调用此函数
@@ -217,6 +300,8 @@ fn heartbeat_emit(total: u64) {
 /// 只能从中断上下文调用
 #[inline]
 pub fn on_timer_interrupt() {
+    // 硬锁看门狗记账: 本核 tick 活着 (未武装时是一条 Relaxed 读后返回).
+    crate::privileged::timer::hardlockup::note_tick();
     // B03-12: tick 计数器 fetch_add 从 Relaxed 改为 AcqRel。
     // AcqRel 保证 (a) 本 CPU 之前写入对其他 CPU 可见 (Release),
     //          (b) 读到其他 CPU 的最新 tick 值 (Acquire)。

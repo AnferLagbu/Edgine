@@ -19,6 +19,115 @@ use core::sync::atomic::{AtomicU64, Ordering};
 unsafe extern "C" {
     #[link_name = "USER_CR3_SAVE"]
     static USER_CR3_SAVE_ASM: AtomicU64;
+
+    // F-A: 全局内核根表副本, 与 USER_CR3_SAVE 同页 (该页映射进每份用户页表).
+    // 入口在 GS/CR3 都还是用户态时用它无条件换表, 不依赖 GS.
+    #[link_name = "KERNEL_ROOT_SAVE"]
+    static KERNEL_ROOT_SAVE_ASM: AtomicU64;
+
+    // V9 定向注入器槽位 (isr.asm .bss, 与上面两个槽同页)
+    #[link_name = "INJ_ARMED"]
+    static INJ_ARMED_ASM: AtomicU64;
+    #[link_name = "INJ_LEFT"]
+    static INJ_LEFT_ASM: AtomicU64;
+    #[link_name = "INJ_C1"]
+    static INJ_C1_ASM: AtomicU64;
+    #[link_name = "INJ_C2"]
+    static INJ_C2_ASM: AtomicU64;
+    #[link_name = "INJ_C3"]
+    static INJ_C3_ASM: AtomicU64;
+    #[link_name = "INJ_C4"]
+    static INJ_C4_ASM: AtomicU64;
+    // V9-b: syscall 入口窗口注入点 (「GS=内核 / CR3=用户」态) 的命中计数.
+    #[link_name = "INJ_C6"]
+    static INJ_C6_ASM: AtomicU64;
+    #[link_name = "INJ_MASK"]
+    static INJ_MASK_ASM: AtomicU64;
+}
+
+/// V9: 武装入口定向注入器, `budget` 为总注入次数上限.
+///
+/// 只用于验收: 在入口/出口的 4 个状态边界用 `int 2` 精确注入 NMI 向量,
+/// 复刻 (CS=0x08, GS, CR3) 的各种组合. 不调用本函数则注入器完全不生效.
+#[cfg(all(target_arch = "x86_64", not(feature = "host-test")))]
+pub fn arm_entry_injection(budget: u64) {
+    arm_entry_injection_masked(budget, 0xF);
+}
+
+/// V9: 带逐点掩码的武装. `mask` bit0..bit3 分别使能 P1..P4, 用于单点 A/B 定位.
+#[cfg(all(target_arch = "x86_64", not(feature = "host-test")))]
+pub fn arm_entry_injection_masked(budget: u64, mask: u64) {
+    // SAFETY: 均为 isr.asm .bss 中 8 字节对齐槽, 此刻在内核页表下, 初始化期单线程写.
+    unsafe {
+        INJ_MASK_ASM.store(mask, Ordering::Relaxed);
+        INJ_LEFT_ASM.store(budget, Ordering::Relaxed);
+        INJ_ARMED_ASM.store(1, Ordering::Release);
+    }
+}
+
+/// V9: 读四个注入点各自命中次数.
+#[cfg(all(target_arch = "x86_64", not(feature = "host-test")))]
+pub fn entry_injection_counts() -> (u64, u64, u64, u64) {
+    // SAFETY: 只读 isr.asm .bss 中的对齐槽.
+    unsafe {
+        (
+            INJ_C1_ASM.load(Ordering::Relaxed),
+            INJ_C2_ASM.load(Ordering::Relaxed),
+            INJ_C3_ASM.load(Ordering::Relaxed),
+            INJ_C4_ASM.load(Ordering::Relaxed),
+        )
+    }
+}
+
+/// V9: 读四个注入点各自命中次数 (host-test 桩, 与 read_user_cr3_asm 同模式).
+#[cfg(any(not(target_arch = "x86_64"), feature = "host-test"))]
+pub fn entry_injection_counts() -> (u64, u64, u64, u64) {
+    (0, 0, 0, 0)
+}
+
+/// V9-b: 武装 syscall 入口窗口注入器 (「GS=内核 / CR3=用户」态).
+///
+/// 只用于验收: 在 syscall_entry 的 `swapgs` 与 `mov cr3` 之间用 `int 2`
+/// 精确复刻 2026-11-29 静默停摆的注入源 —— 该窗口只有 NMI/#DB/#MC 能落入
+/// (syscall 指令已清 IF), 是 F-A2 (isr_common 入口 CR3 穷尽性检查) 的定向
+/// 验收判据。与 P1..P4 共用 `INJ_LEFT` 预算, 掩码位为 bit5 (0x20)。
+/// 不调用本函数则注入器完全不生效。
+#[cfg(all(target_arch = "x86_64", not(feature = "host-test")))]
+pub fn arm_syscall_window_injection(budget: u64) {
+    // SAFETY: 均为 isr.asm .bss 中 8 字节对齐槽, 此刻在内核页表下;
+    // 与 arm_entry_injection_masked 同一并发口径 (初始化期单线程写).
+    unsafe {
+        INJ_MASK_ASM.fetch_or(1 << 5, Ordering::Relaxed);
+        INJ_LEFT_ASM.store(budget, Ordering::Relaxed);
+        INJ_ARMED_ASM.store(1, Ordering::Release);
+    }
+}
+
+/// V9-b: 读 syscall 入口窗口注入点的命中次数.
+#[cfg(all(target_arch = "x86_64", not(feature = "host-test")))]
+#[must_use]
+pub fn syscall_window_injection_count() -> u64 {
+    // SAFETY: 只读 isr.asm .bss 中的对齐槽.
+    unsafe { INJ_C6_ASM.load(Ordering::Relaxed) }
+}
+
+/// V9-b: 读 syscall 入口窗口注入点的命中次数 (host-test 桩, 与 E-04 同模式).
+#[cfg(any(not(target_arch = "x86_64"), feature = "host-test"))]
+#[must_use]
+pub fn syscall_window_injection_count() -> u64 {
+    0
+}
+
+/// F-A: 把全局内核根表物理地址写入常映射页, 供汇编入口无依赖读取.
+///
+/// 必须在 KPTI 把 `USER_CR3_SAVE` 所在页映射进用户页表之后、且全局内核根表
+/// 已确定之后调用一次. 该值此后不再变化 (内核线程与 `proc_ops` 用的就是它).
+#[cfg(all(target_arch = "x86_64", not(feature = "host-test")))]
+pub fn publish_kernel_root_for_entry() {
+    let root = crate::privileged::mm::get_kernel_pml4();
+    // SAFETY: 该符号是 isr.asm .bss 中的 8 字节对齐槽, 与 USER_CR3_SAVE 同页;
+    // 此刻已在内核页表下, 写入合法. 只在初始化期调用一次, 之后只读.
+    unsafe { KERNEL_ROOT_SAVE_ASM.store(root, Ordering::Release) };
 }
 
 // 读取中断入口保存的用户 CR3 (page fault handler 使用)
@@ -26,6 +135,29 @@ unsafe extern "C" {
 // aarch64: 读本核 KPTI 槽的 user_ttbr0 —— 异常上下文里硬件 TTBR0 已被精化为本进程
 // EL1 视图根 (L0 副本 + 下级表共享), 按视图根建新映射不会回写用户表, 故不能用
 // get_current_pml4() (与 x86_64 侧 user_root_for_kernel_view 的同一口径).
+/// 读取 F-A 入口装表所用的全局内核根表副本 (只读诊断口).
+///
+/// 只在 panic 快照里用: 把「panic 时刻的 CR3」与「入口本该装上的根」直接比对,
+/// 判定内核是否正跑在用户页表上 —— 这是 §九 那条窗口缺陷的判定性证据,
+/// 不依赖任何推断. 返回 0 表示尚未发布 (用户态首次进入前).
+#[must_use]
+pub fn read_kernel_root_asm() -> u64 {
+    #[cfg(all(target_arch = "x86_64", not(feature = "host-test")))]
+    {
+        // SAFETY: KERNEL_ROOT_SAVE 是 isr.asm .bss 中 8 字节对齐的原子槽;
+        // 只读一次, 不取锁, 可在 panic 上下文安全调用.
+        unsafe { KERNEL_ROOT_SAVE_ASM.load(Ordering::Acquire) }
+    }
+    #[cfg(all(target_arch = "x86_64", feature = "host-test"))]
+    {
+        0
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        0
+    }
+}
+
 /// 读取中断入口保存的用户态页表根 (x86_64 CR3 / aarch64 TTBR0).
 #[must_use]
 pub fn read_user_cr3_asm() -> u64 {

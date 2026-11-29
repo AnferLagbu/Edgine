@@ -302,8 +302,12 @@ impl InterruptArch for X8664 {
                 );
                 crate::privileged::cpu::msr::write_msr(IA32_LSTAR, entry_hi);
 
-                // SFMASK: 进入内核时清除 IF
-                crate::privileged::cpu::msr::write_msr(IA32_SFMASK, 1 << 9);
+                // SFMASK: 进入内核时清 TF|DF|IF|IOPL|AC|NT (Linux 同值 0x47700).
+                // 只清 IF 会让 DF/TF/AC/NT 从用户态漏进内核 (DF 漏入即静默抖动根因).
+                crate::privileged::cpu::msr::write_msr(
+                    IA32_SFMASK,
+                    crate::privileged::cpu::msr::SFMASK_CLEAR,
+                );
             }
         }
 
@@ -318,6 +322,8 @@ impl InterruptArch for X8664 {
     /// 发布 (`clockevent::setup`) 之后、调度器之前调用.
     fn secondary_cpu_bringup() {
         crate::privileged::arch::x86_64::smp_init::init();
+        // NMI 硬锁看门狗: 必须在 ioapic::init_from_acpi() (smp_init 内) 之后武装.
+        let _ = crate::privileged::timer::hardlockup::arm();
     }
 }
 
@@ -583,6 +589,22 @@ enter_user_asm:
     // 保存 tls_base 到 r13 (r13 不在下方清零列表内, 直到段装载后才用)
     mov r13, r9
 
+    # ── Phase 3: 首进程入口最终校验 ──────────────────────────────────
+    # 与 process_switch_asm 同理, 在切栈/切 CR3 之前按实际 r12 值 fail-closed.
+    # 若入口不在用户文本区, 先落串口再 halt, 避免 iretq 到 3 后静默 #UD.
+    cmp r12, 0x400000
+    jb .bad_user_entry
+    mov r10, 0x0000800000000000
+    cmp r12, r10
+    jae .bad_user_entry
+    jmp .user_entry_ok
+.bad_user_entry:
+    mov rdi, r12
+    mov rdx, rcx
+    call enter_user_bad_rip
+    ud2
+.user_entry_ok:
+
     // 清除寄存器 (防止泄露内核信息到用户态)
     // 注意：rax 保存 user_cr3，稍后用于切换 CR3
     // 注意：rsi 保存用户栈地址，稍后用于切换 RSP
@@ -624,6 +646,19 @@ enter_user_asm:
     
     
     push r12            // RIP (用户入口, 使用保存的 r12)
+
+    # ── Phase 3: 首进程 iretq 帧最终校验 ──────────────────────────────
+    cmp WORD PTR [rsp + 8], 0x23
+    jne .bad_user_frame
+    cmp QWORD PTR [rsp], 0x400000
+    jb .bad_user_frame
+    jmp .user_frame_ok
+.bad_user_frame:
+    mov rdi, 5
+    mov rsi, rsp
+    call iretq_bad_frame
+    ud2
+.user_frame_ok:
     
 
     // ═══ 关键修复 (TRACK-INIT-RING3): 更新 SyscallPerCpu.user_pml4 ═══

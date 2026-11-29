@@ -98,6 +98,30 @@ fn local_slot() -> usize {
 
 /// tick 源是否已装配 (启动完成判据与 tickless 的前置查询)
 #[inline]
+/// 取证: 本核是否处于"到期自动续周期"状态.
+///
+/// `false` 意味着该核的 LAPIC 定时器到期后**不会再来下一次 tick** ——
+/// `rearm_local()` 会走早返回分支直接丢弃续期。
+/// 取证: 本核"下一个到期 - 当前时基"的差值 (计数器域). 该值若远大于一个
+/// period, 说明续期装填了一个远未来的截止期 —— 该核会一觉睡到那时.
+pub fn expiry_delta(cpu: usize) -> u64 {
+    let e = EXPIRY[cpu.min(MAX_CPUS - 1)].load(Ordering::Relaxed);
+    e.saturating_sub(tick::counter_now())
+}
+
+/// 取证: 当前定时器工作模式 (MODE_COUNT / MODE_DEADLINE / 未装配).
+pub fn mode_tag() -> u64 {
+    u64::from(MODE.load(Ordering::Relaxed))
+}
+
+pub fn auto_continue(cpu: usize) -> bool {
+    if cpu < AUTO_CONTINUE.len() {
+        AUTO_CONTINUE[cpu].load(Ordering::Acquire)
+    } else {
+        false
+    }
+}
+
 pub fn is_ready() -> bool {
     MODE.load(Ordering::Acquire) != MODE_UNSET
 }
@@ -354,18 +378,21 @@ fn hardware_mode() -> apic::TimerMode {
 pub fn rearm_local() {
     TICK_DELIVERED.fetch_add(1, Ordering::AcqRel);
     let slot = local_slot();
-    if !AUTO_CONTINUE[slot].load(Ordering::Acquire) {
-        // 本核处于单次装填 (tickless) 或已停 tick: 到期后不再自动续周期。
-        return;
+    // `AUTO_CONTINUE` 为假 = 本核处于单次装填 (tickless) 或已停 tick:
+    // 到期后不再自动续周期.
+    if AUTO_CONTINUE[slot].load(Ordering::Acquire) {
+        let period = tick::counters_per_tick();
+        let now = tick::counter_now();
+        let mut next = EXPIRY[slot].load(Ordering::Acquire).saturating_add(period);
+        if next <= now {
+            next = now.saturating_add(period);
+        }
+        EXPIRY[slot].store(next, Ordering::Release);
+        write_expiry(next);
     }
-    let period = tick::counters_per_tick();
-    let now = tick::counter_now();
-    let mut next = EXPIRY[slot].load(Ordering::Acquire).saturating_add(period);
-    if next <= now {
-        next = now.saturating_add(period);
-    }
-    EXPIRY[slot].store(next, Ordering::Release);
-    write_expiry(next);
+    // 取证: 无论续期成功还是被丢弃, 都留下"装填之后"的那一帧 —— 丢弃分支恰恰
+    // 是"本核此后不会再有 tick"的现场. 未武装时本调用只有一条 Relaxed 读.
+    crate::privileged::timer::hardlockup::snap_tail(slot);
 }
 
 /// 把本核下一个到期改为 `now + delta_ns` 的单次装填 (tickless 进入)

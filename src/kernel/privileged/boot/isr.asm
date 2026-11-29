@@ -18,6 +18,30 @@ section .text
 
 extern exception_handler
 extern irq_handler
+extern iretq_bad_frame
+
+; ── Phase 3: iretq 前最终帧校验 ─────────────────────────────────────
+; stage: 1=isr_common, 2=syscall_entry, 3=irq_common.
+; 正常路径只做比较; 非法帧把 rsp (RIP 槽) 传给 Rust 取证后 halt, 不改返回语义.
+%macro FORENSIC_IRETQ_CHECK 1
+    cmp word [rsp + 8], 0x23
+    je %%user
+    cmp word [rsp + 8], 0x08
+    jne %%bad
+    cmp qword [rsp], 0x1000
+    jb %%bad
+    jmp %%done
+%%user:
+    cmp qword [rsp], 0x400000
+    jb %%bad
+    jmp %%done
+%%bad:
+    mov rdi, %1
+    mov rsi, rsp
+    call iretq_bad_frame
+    ud2
+%%done:
+%endmacro
 
 ; 用户态 CR3 临时保存 (KPTI: 汇编在切换到内核页表前写入, Rust page fault handler 读取)
 section .bss
@@ -25,8 +49,94 @@ align 8
 global USER_CR3_SAVE
 USER_CR3_SAVE: resq 1
 
+; F-A: 全局内核根表物理地址副本. 必须与 USER_CR3_SAVE 同页 —— 该页被 kpti
+; 映射进每一份用户页表, 因此可在「GS 仍是用户 / CR3 仍是用户表」时无依赖读取.
+; 用途: 入口先无条件换到内核表, 再 swapgs, 使中间态恒为「GS=用户 / CR3=内核」
+; (可被 GS_BASE==0 分支正确识别), 彻底消除「GS=内核 / CR3=用户」窗口.
+global KERNEL_ROOT_SAVE
+KERNEL_ROOT_SAVE: resq 1
+
+; ── V9 定向注入器 (仅验收用, 默认全 0 = 完全不生效) ──────────────────
+; 与上面两个槽同页, 因此在「CR3 仍是用户表」时也能读写.
+; 用 `int 2` 在精确指令边界触发 NMI 向量: 不受 IF 屏蔽, 走真实 NMI 处理路径,
+; 且原样复刻当时的 (CS, GS, CR3) 组合 —— 这是把概率压测换成确定性判据的手段.
+global INJ_ARMED
+INJ_ARMED: resq 1
+global INJ_DEPTH
+INJ_DEPTH: resq 1
+global INJ_LEFT
+INJ_LEFT: resq 1
+global INJ_C1
+INJ_C1: resq 1
+global INJ_C2
+INJ_C2: resq 1
+global INJ_C3
+INJ_C3: resq 1
+global INJ_C4
+INJ_C4: resq 1
+; 逐点使能掩码: bit0=P1 bit1=P2 bit2=P3 bit3=P4. 用于单点 A/B 定位.
+global INJ_MASK
+INJ_MASK: resq 1
+; V9-b: syscall 入口窗口注入点 (SW) 的命中计数 —— 见 INJECT_POINT_SW 宏注释.
+global INJ_C6
+INJ_C6: resq 1
+
+
 ; 切换回 .text 段, 后续代码必须在 .text 段 (不能在 .bss)
 section .text
+
+; ── V9 注入宏: 纯内存操作, 不动任何寄存器 (rdx 此刻存着实际 CR3) ──────
+; 参数 1 = 点号(1..4), 参数 2 = 本帧 int_no 相对 rsp 的偏移.
+; 必须排除「外层本身就是 NMI」: NMI 用 IDT IST=2, 再 int 2 会复用同一条 IST
+; 栈, 把外层 NMI 的帧覆盖掉 —— 那是注入器伪影, 不是被测缺陷.
+%macro INJECT_POINT 2
+    cmp qword [INJ_ARMED], 0
+    je %%skip
+    cmp qword [rsp + %2], 2
+    je %%skip
+    test qword [INJ_MASK], (1 << (%1 - 1))
+    jz %%skip
+    cmp qword [INJ_LEFT], 0
+    je %%skip
+    ; 原子占位: 非原子 cmp+inc 在两核并发时会漏掉 dec, 使门控永久卡住.
+    lock bts qword [INJ_DEPTH], 0
+    jc %%skip
+    cmp qword [INJ_LEFT], 0
+    je %%release
+    dec qword [INJ_LEFT]
+    inc qword [INJ_C%1]
+    int 2
+%%release:
+    lock btr qword [INJ_DEPTH], 0
+%%skip:
+%endmacro
+
+; ── V9-b 注入宏: syscall 窗口专用 (纯内存操作 + int 2, 不动任何寄存器) ──
+; 与 INJECT_POINT 的差别: 此处没有中断帧 (int_no 不在栈上), 且目标状态固定为
+; 「GS=内核 / CR3=用户」—— 正是 F-A2 要收口的窗口。参数 1 = 点号 (仅支持 6,
+; 即 syscall 入口窗口; INJ_MASK bit5 = 0x20 使能)。注入的 int 2 走 NMI 门
+; (IST=2), 进 isr_common 的 F-A2 分支, 返回后 syscall 入口继续执行 ——
+; 修复生效判据: 系统存活、INJ_C6 增长、注入预算耗尽后 [SCHED] SNAP END 仍达成;
+; 未修复判据: 本轮 25s 超时静默停摆 (与生产停摆同形态)。
+%macro INJECT_POINT_SW 1
+    cmp qword [INJ_ARMED], 0
+    je %%skip
+    test qword [INJ_MASK], (1 << (%1 - 1))
+    jz %%skip
+    cmp qword [INJ_LEFT], 0
+    je %%skip
+    ; 原子占位: 防止注入窗口内嵌套重入 (与 INJECT_POINT 同一机制).
+    lock bts qword [INJ_DEPTH], 0
+    jc %%skip
+    cmp qword [INJ_LEFT], 0
+    je %%release
+    dec qword [INJ_LEFT]
+    inc qword [INJ_C%1]
+    int 2
+%%release:
+    lock btr qword [INJ_DEPTH], 0
+%%skip:
+%endmacro
 
 ; ── 通用 ISR stub (无 CPU 错误码) ───────────────────────────────────────
 %macro isr_noerr 1
@@ -67,33 +177,50 @@ irq%1:
 ;   [rsp+40] = RSP      (CPU 推入)
 ;   [rsp+48] = SS       (CPU 推入)
 isr_common:
-    ; ── KPTI: 如果来自用户态, 切换到内核页表 ──────────────────────
-    ; 检查栈上 CS: 用户代码段 = 0x23, 内核代码段 = 0x08
-    ; 来自用户态时 GS 仍为用户 GS, 需要 swapgs 才能读 per-CPU PML4
-    ; ⚠ 关键修复 (TRACK-INIT-RING3): 必须在 push rax 之前检查 CS,
-    ; 否则栈偏移会被诊断代码破坏.
-    cmp word [rsp+24], 0x23
-    jne .isr_no_kpti_enter
-    swapgs
-
-    ; 保护用户 RAX: 下方读 CR3 需借 RAX 作暂存, 若不先压栈则 push rax
-    ; 保存的是被覆盖后的 PML4 值, 异常返回后用户 RAX 被污染成 CR3.
-    ; (与 syscall_entry 出口的 push rax/pop rax 保护同源思路)
+    ; ── DF 归一 (静默抖动根因): 异常入口必须 cld ────────────────────
+    ; 用户态 memmove/memcpy 的反向复制窗口会 std; 若异常正好落在
+    ; std 与 cld 之间, 内核继承 DF=1. 此后任何 rep movs*/rep stos*
+    ; 反向执行 → 冲掉自身返回槽 → ret 跳到 1/栈地址 → #UD.
+    ; 只影响内核方向标志; 用户 RFLAGS 由 CPU 压栈, iretq 原样恢复.
+    cld
+    ; ── F-C 护栏: 内核态取指 #PF 立即停机留现场 ────────────────────
+    ; 实测依据 (qint_fail_2.log 尾段 3000 条记录中 2946 条): 停摆自旋环的
+    ; 唯一 RIP 是 IdtManager::instance, 错误码 e=0010 (supervisor 取指 +
+    ; not-present), 且 CR2 == RIP. 该环**从未进入** Rust 的 PageFaultHandler
+    ; —— 因为 `call instance` 这条指令自身取指就缺页, 而 instance 在 entry
+    ; 页之外. 所以 Rust 侧已有的 `PageNotPresent => Panic` 分支不可达,
+    ; 护栏必须放在汇编入口, 且满足三个硬条件:
+    ;   ① 代码位于 entry 页内 (用户页表唯一映射的内核 text 页);
+    ;   ② 不读 GS —— 此刻 GS base 可能仍为 0;
+    ;   ③ 不访问任何全局内存 —— 此刻 CR3 可能仍是用户页表.
+    ; 判据: vector==14 且被打断 CS==0x08 且 CR2==被打断 RIP.
+    ; 内核 text 恒映射且内核不执行用户地址, 故该组合不存在可恢复情形.
+    ; 现场存寄存器 (HMP `info registers` 可直读), 不做内存写.
+    cmp qword [rsp], 14
+    jne .isr_runaway_checked
+    cmp word [rsp+24], 0x08
+    jne .isr_runaway_checked
     push rax
-
-    ; 保存用户 CR3: 硬件 CR3 此时仍是用户页表
-    mov rax, cr3
-
-    mov [USER_CR3_SAVE], rax
-
-    ; 切换到内核页表 (与 syscall_entry 一致: 从 per-CPU 加载内核 PML4)
-    ; 教训 (TRACK-INIT-RING3-ISR): 原实现 mov cr3, rax 写回刚保存的用户
-    ; CR3, 导致异常处理器在用户页表下访问内核静态数据 → #PF → Triple Fault.
-    mov rax, [gs:KERNEL_PML4_OFF]
-    mov cr3, rax
-    ; 恢复用户 RAX (此时已在直接被映射的内核栈上, 内核页表下可读写)
-    pop rax
-    ; 不 swapgs 回来: exception_handler 在内核 GS 下运行 (syscall_entry 模式)
+    mov rax, cr2
+    cmp rax, [rsp+24]           ; push 后 RIP 槽位移到 +24
+    pop rax                     ; pop 不影响标志位, 下面的 jne 仍用 cmp 结果
+    jne .isr_runaway_checked
+    mov r13, cr2                ; 取指失败地址
+    mov r14, cr3                ; 当时的页表根
+    mov r15, 0x14141414         ; 停机标记, 供外部一眼识别
+    cli
+.isr_runaway_halt:
+    hlt
+    jmp .isr_runaway_halt
+.isr_runaway_checked:
+    ; ── F-A: 入口状态建立移到寄存器保存之后 ────────────────────────
+    ; 原实现在 push 之前用「被打断现场的 CS」判断要不要 swapgs / 换 CR3.
+    ; 该代理变量不成立: 内核态 CS 恒 0x08, 无法表达「已进内核但 GS/CR3 仍是
+    ; 用户」这一中间态 (W1). NMI 落进该窗口即带用户页表调 exception_handler,
+    ; 第一条 call 取指 #PF, 再走同一分支 → 无限自旋.
+    ; 改用 IA32_GS_BASE(0xC0000101) 精确判定: 用户 GS base 恒 0, 三条事实保证
+    ; (CR4.FSGSBASE 未开 / ARCH_SET_GS 返回 EINVAL / 用户选择子 base=0).
+    ; rdmsr 破坏 rax/rdx, 故必须放在 15 个 push 之后.
 .isr_no_kpti_enter:
 
     push rax
@@ -111,6 +238,96 @@ isr_common:
     push r13
     push r14
     push r15
+
+    ; ── F-A 入口: GS_BASE==0 ⇒ 当前是用户 GS, 需建立内核状态 ────────
+    ; 此刻 rax/rdx/rcx 已压栈, 可自由使用. 栈本身在用户页表下可达
+    ; (用户根表 PML4[256] 有独立受限 PDPT, 实测 0x1ee21027 ≠ 全局 0x104023,
+    ;  内核栈与 entry 页在其中, 其余内核 text 不在).
+    mov ecx, 0xC0000101         ; IA32_GS_BASE
+    rdmsr                       ; edx:eax = 当前 GS base
+    test eax, eax
+    jnz .isr_state_ok
+    test edx, edx
+    jnz .isr_state_ok           ; 非 0 ⇒ 内核 GS 已激活, 一律不动 (含内核线程)
+    mov rdx, cr3                ; 先存实际 CR3 (换表后就取不到了)
+    INJECT_POINT 1, 120              ; P1: GS=用户 / CR3=用户 / CS=0x08 (原致命三元组)
+    ; ① 无条件换到全局内核表: 来源是与 USER_CR3_SAVE 同页的常映射槽,
+    ;    不依赖 GS. 于是中间态恒为「GS=用户 / CR3=内核」, 落进 NMI 也会被
+    ;    本分支 (GS_BASE==0) 正确识别 ——「GS=内核 / CR3=用户」窗口彻底消失.
+    mov rax, [KERNEL_ROOT_SAVE]
+    mov cr3, rax
+    INJECT_POINT 2, 120              ; P2: GS=用户 / CR3=内核
+    ; ② 再换 GS; 此后 GS=内核 / CR3=内核, 任何嵌套都安全
+    swapgs
+    INJECT_POINT 3, 120              ; P3: GS=内核 / CR3=内核(全局)
+    ; ③ 精化为本任务 kview (与旧实现取同一个槽, 语义不变)
+    mov rax, [gs:KERNEL_PML4_OFF]
+    mov cr3, rax
+    ; 以下已在内核页表下, 访问全局安全
+    ; USER_CR3_SAVE 语义不变: 仅当被打断现场确为用户态时才写
+    cmp word [rsp+144], 0x23    ; 15 个 push 后 CS 槽 = 24+120
+    jne .isr_skip_u_save
+    mov [USER_CR3_SAVE], rdx
+.isr_skip_u_save:
+    ; 记账: 把实际 CR3 编进本帧 CS 槽的高 48 位 (页对齐, 右移 12 位后存放).
+    ; CS 槽低 16 位是真选择子; is_user_mode() 只看 cs&3, 校验宏只用 cmp word,
+    ; 故高位空闲. 每帧自带记账 ⇒ 嵌套安全, 不用全局槽 (跨 CPU/嵌套会串).
+    shr rdx, 12
+    shl rdx, 16
+    and qword [rsp+144], 0xFFFF
+    or  qword [rsp+144], rdx
+.isr_state_ok:
+
+    ; ── F-A2: 「GS=内核 / CR3=用户」窗口收口 (2026-11-29 静默停摆残余根因) ──
+    ; F-A 只识别 GS_BASE==0 (用户 GS) 一种待建立状态; 但 syscall_entry 的入口
+    ; (swapgs → mov cr3 之间) 存在「GS=内核 / CR3=用户」中间态: syscall 指令经
+    ; IA32_SFMASK 清 IF, 可屏蔽中断进不去, 唯有 NMI/#DB/#MC 能落进窗口。
+    ; 落进窗口的非屏蔽向量走到本标签 (GS_BASE≠0) 后不换表, 紧接的
+    ; `call exception_handler` 在用户页表下取指 #PF (CR2==RIP) → F-C 护栏
+    ; 静默停机; 且 NMI 永不 IRET ⇒ NMI 阻塞 (QEMU: HF2_NMI_MASK, 真机: NMI
+    ; shadow), 之后一切 NMI (含 P15 poke) 均不兑现 —— 正是「零指令执行 +
+    ; poke 全 MISS」的停摆形态 (0.25% 复现, 只打 BSP: RTC 2Hz NMI 唯一常态源)。
+    ; 判据: GS=内核激活时内核态 CR3 恒 ∈ {全局内核根表, 本核 kview}
+    ; (probe_cr3 只读断言背书); 二者皆不中 ⇒ CR3 是用户表: 换到本核 kview,
+    ; 并在帧 CS 槽高位记账「只还原 CR3, 不 swapgs」(bit63 标志; 入口 GS 本就是
+    ; 内核, 出口不得再 swapgs)。读 [gs:KERNEL_PML4_OFF] 安全: GS 已是内核,
+    ; 且 per-cpu 页在用户页表有映射 (syscall_entry 切表前读它依赖同一性质)。
+    mov rax, cr3
+    mov rdx, [KERNEL_ROOT_SAVE]
+    cmp rax, rdx
+    je .isr_cr3_kernel           ; 全局内核根表 (含 F-A 自身中间态)
+    mov rdx, [gs:KERNEL_PML4_OFF]
+    cmp rax, rdx
+    je .isr_cr3_kernel           ; 本核 kview
+    ; 都不是 ⇒ 用户页表 (syscall 窗口): 换到本核 kview 并记账
+    mov cr3, rdx
+    mov rdx, rax
+    shr rdx, 12
+    shl rdx, 16
+    ; bit63 = 出口只还原 CR3, 不 swapgs. 不得用 64 位立即数 (NASM 会静默
+    ; 截断成 imm32 —— 曾因此把标志位编成 0, 出口误 swapgs 反转用户 GS 对),
+    ; 用 bts 置位.
+    bts rdx, 63
+    and qword [rsp+144], 0xFFFF  ; 15 push 后 CS 槽高位清零, 留给记账
+    or [rsp+144], rdx
+.isr_cr3_kernel:
+
+    ; ── V9-P5: 核态故意解引用用户地址 (确定性验证, 默认惰性) ──────────
+    ; 目的: 直接验证 handlers.rs 的 `PageNotPresent => Panic` 分支
+    ; → IdtManager::kernel_panic → [PANIC] 打印链路**可达**。
+    ; 依据: 到达此处时 CR3 必为内核表 (用户态来向已由 F-A 装上 kview;
+    ; 内核态来向本就是内核表), 故用户半区地址必然 not-present;
+    ; 且 CS=0x08 ⇒ 错误码 e=0010 (supervisor, not-present) ⇒ 必走 Panic 分支。
+    ; 一次性: 命中即 panic 停机, 故不计数, 只清 ARMED 防止嵌套重复。
+    ; 触发条件: INJ_MASK bit4 (0x10) 置位 —— 仅本实验使用, 压测默认全 0。
+    cmp qword [INJ_ARMED], 0
+    je .isr_p5_done
+    test qword [INJ_MASK], 0x10
+    jz .isr_p5_done
+    mov qword [INJ_ARMED], 0
+    mov rax, 0x00007FFFF0000000     ; 用户半区未映射地址
+    mov rax, [rax]                  ; 故意 #PF: supervisor 读 not-present
+.isr_p5_done:
 
     mov rdi, rsp
     call exception_handler
@@ -132,20 +349,58 @@ isr_common:
     pop rax
     add rsp, 16
 
-    ; ── KPTI: 如果返回用户态, 切换到用户页表 ──────────────────────
-    ; add rsp, 16 后栈布局: [rsp+0]=RIP, [rsp+8]=CS, [rsp+16]=RFLAGS
-    ; CS 在 [rsp+8], 不是 [rsp+24] (入口时 CS 在 [rsp+24] 是因为
-    ; ISR stub 推入了 int_no+err_code, 但 add rsp,16 已跳过它们)
+    ; ── F-A 出口: 按本帧记账还原, 不再用 CS 猜 ──────────────────────
+    ; 记账非 0 ⇒ 入口做过 swapgs + 换表, 必须原样还回去.
+    ; 旧实现用 cmp word [rsp+8],0x23 决定是否还原, 对 W1 (CS=0x08 但入口
+    ; 确实换过) 会漏还原, 把内核 GS/内核表留给被打断的入口代码.
+    push rax
+    mov rax, [rsp+16]           ; push 后 CS 槽位移到 +16
+    shr rax, 16
+    jz .isr_no_acct
+    ; 有记账: 最终帧校验会 call 内核例程, 必须在换回用户表之前做
+    pop rax
+    FORENSIC_IRETQ_CHECK 1
+    push rax
+    mov rax, [rsp+16]
+    shr rax, 16
+    ; ── F-A2: 记账 bit63 (shr 16 后落在 bit47) = 入口 GS 已是内核
+    ; (syscall 窗口), 只还原 CR3, 不 swapgs. 标志用 bt 取 (CF, 其后的
+    ; shl/shr/and 会覆盖 CF, 分支必须紧跟 bt); 掩码用 shl/shr 17 ——
+    ; 不得用 64 位立即数 (NASM 静默截断, 见入口注释). ──
+    bt rax, 47
+    jnc .isr_swapgs_restore     ; 无标志: 原 F-A 路径 (swapgs + 还表)
+    shl rax, 17                 ; 丢掉 bit47 标志 (及更高位)
+    shr rax, 17                 ; 只留实际 CR3>>12
+    shl rax, 12
+    and qword [rsp+16], 0xFFFF  ; 清记账位, 交回干净 CS 槽
+    mov cr3, rax                ; 有标志: 入口 GS=内核, 只还原 CR3
+    pop rax
+    jmp .isr_acct_done          ; 已按记账还原, 不得再走旧 CS 分支 (会二次还原)
+.isr_swapgs_restore:
+    shl rax, 17                 ; 无标志时 bit47 本就是 0, 掩码无害
+    shr rax, 17
+    shl rax, 12
+    and qword [rsp+16], 0xFFFF  ; 清记账位, 交回干净 CS 槽
+    swapgs                      ; 先还 GS, 再换表 (避免留 GS=内核/CR3=用户 窗口)
+    INJECT_POINT 4, -8              ; P4: 出口 GS=用户 / CR3=内核
+    mov cr3, rax                ; 还原入口当时的实际 CR3
+    pop rax
+    jmp .isr_acct_done          ; 已按记账还原, 不得再走旧 CS 分支 (会二次还原)
+.isr_no_acct:
+    pop rax
+
+    FORENSIC_IRETQ_CHECK 1
+
+    ; ── KPTI 旧路径: 仅无记账的帧才会走到 (内核态且入口未换过表) ──────
     cmp word [rsp+8], 0x23
     jne .isr_no_kpti_exit
-    ; 此时 GS = 内核 GS (入口已 swapgs 一次), 直接读 per-CPU 用户 PML4
-    ; 保护 RAX: mov cr3 需借 RAX 暂存, 否则用户返回值被用户 PML4 物理地址覆盖.
     push rax
     mov rax, [gs:USER_PML4_OFF]
+    swapgs
     mov cr3, rax
     pop rax
-    swapgs
 .isr_no_kpti_exit:
+.isr_acct_done:
 
     iretq
 
@@ -192,10 +447,13 @@ syscall_entry:
     ; 而未被发现. 入口点修改寄存器 = 破坏调用约定 = 不可恢复.
     ; ═══════════════════════════════════════════════════════════════════
 
-    swapgs
+    ; ── DF 归一 (静默抖动根因): syscall 入口必须 cld ────────────────
+    ; IA32_SFMASK 只清了 IF, DF 会从用户态带入内核 (Linux 的
+    ; SFMASK 同时清 DF/TF/AC/NT). 在动任何寄存器之前先清 DF;
+    ; cld 不触碰通用寄存器, 用户 RFLAGS 由 R11 保存, 返回时原样恢复.
+    cld
 
-    ; ═══════════════════════════════════════════════════════════════════
-    ; 教训 (TRACK-INIT-RING3-CR3): CR3 切换必须在栈切换之前.
+    swapgs
     ; 此前流程: 先切内核栈 (mov rsp, r14) → push rax → 页错误.
     ; 根因: 内核栈 (syscall_stack) 不在用户页表中, 但此时 CR3 仍指向
     ; 用户页表, push 触发 #PF. 正确顺序: 先切 CR3 (mov cr3, r12)
@@ -218,6 +476,11 @@ syscall_entry:
     ; 注: 保存到独立字段 USER_RSP_OFF, 不覆盖 [gs:KERNEL_RSP_OFF] (kernel_rsp),
     ; 否则首次 syscall 后 kernel_rsp 丢失, 后续 syscall 用错内核栈
     ; (TRACK-INIT-RING3-SYSCALL-RET).
+
+    ; ── V9-b: 「GS=内核 / CR3=用户」窗口注入点 (默认惰性, 仅验收用) ──────
+    ; 此刻 swapgs 已执行而 CR3 仍是用户表 —— F-A2 收口的唯一残余窗口。
+    ; 槽位 (INJ_*) 与 USER_CR3_SAVE 同页, 在用户页表下可读。
+    INJECT_POINT_SW 6
 
     mov r12, cr3                    ; R12 = 用户 CR3 (暂存, 用户值已存 per-CPU)
     mov [USER_CR3_SAVE], r12        ; 保存用户 CR3 (USER_CR3_SAVE 在用户页表中已映射)
@@ -279,6 +542,8 @@ syscall_entry:
 
     add rsp, 16                       ; 跳过 int_no + err_code
 
+    FORENSIC_IRETQ_CHECK 2
+
     ; ── 返回路径: 使用 iretq 代替 sysretq ──────────────────────────
     ; 栈上已有完整的 iretq 帧: RIP, CS, RFLAGS, RSP, SS
     ; 不需要 xchg rsp 切换到用户栈 (iretq 从栈上读取 RSP),
@@ -310,15 +575,27 @@ syscall_entry:
     ; (未映射) → #PF.
     push rax                           ; 保护 syscall 返回值 (高半区内核栈)
     mov rax, [gs:USER_PML4_OFF]
-    mov cr3, rax
+    ; ── F-A2 出口换序: swapgs 提到换表之前 (与 irq_common 出口同一形态) ──
+    ; 原顺序 (mov cr3 → swapgs) 留下「GS=内核 / CR3=用户」窗口: 落进窗口的
+    ; NMI 在 isr_common 里被 GS_BASE≠0 分支放过, 带用户页表取指 → F-C 护栏
+    ; 静默停机。换序后中间态恒为「GS=用户 / CR3=内核」, 由 F-A 入口的
+    ; GS_BASE==0 分支正确覆盖。代码位于 entry 页, 内核栈在用户页表有映射
+    ; (共享 pd_high), pop/iretq 在换表后仍可读同一物理帧。
+    swapgs                            ; 先还 GS
+    mov cr3, rax                       ; 再切回用户页表
     pop rax                            ; 恢复 syscall 返回值 (同一物理帧)
 
-    swapgs                            ; 恢复用户 GS 段
     iretq                             ; iretq 帧从内核栈读取 (用户表已映射)
 
 ; ── 通用入口: 保存寄存器 → irq_handler ──────────────────────────────────
 ; 栈布局同 isr_common
 irq_common:
+    ; ── DF 归一 (静默抖动根因): 中断入口必须 cld ────────────────────
+    ; 同 isr_common: timer IRQ 落在用户 std..cld 窗口时, 内核会带着
+    ; DF=1 跑到 poll_network/acquire, PendingReports::new 的 rep movsb
+    ; 反向覆盖自身返回槽, ret 落到 1 → rip=3 #UD. 用户 RFLAGS 由
+    ; CPU 压栈, iretq 恢复, 用户态 DF 不被改写.
+    cld
     ; ── KPTI: 如果来自用户态, 切换到内核页表 ──────────────────────
     cmp word [rsp+24], 0x23
     jne .irq_no_kpti_enter
@@ -384,6 +661,8 @@ irq_common:
     pop rax
     add rsp, 16
 
+    FORENSIC_IRETQ_CHECK 3
+
     ; ── KPTI: 如果返回用户态, 切换到用户页表 ──────────────────────
     ; add rsp, 16 后栈布局: [rsp+0]=RIP, [rsp+8]=CS, [rsp+16]=RFLAGS
     ; CS 在 [rsp+8], 不是 [rsp+24] (入口时 CS 在 [rsp+24] 是因为
@@ -392,11 +671,14 @@ irq_common:
     jne .irq_no_kpti_exit
     ; 此时 GS = 内核 GS (入口已 swapgs 一次), 直接读 per-CPU 用户 PML4
     ; 保护 RAX: 否则中断返回后用户 RAX 被覆盖成用户 PML4 物理地址.
+    ; F-A: swapgs 提到换表之前. 原顺序留下「GS=内核 / CR3=用户」窗口,
+    ; NMI 落进去时 isr_common 判 GS_BASE≠0 而不动 CR3, 于是带用户页表取指 → 停摆.
+    ; 换序后中间态是「GS=用户 / CR3=内核」, 由 GS_BASE==0 分支正确覆盖.
     push rax
     mov rax, [gs:USER_PML4_OFF]
+    swapgs
     mov cr3, rax
     pop rax
-    swapgs
 .irq_no_kpti_exit:
     iretq
 
@@ -585,6 +867,10 @@ extern syscall_dispatch_from_frame
 global syscall_handler
 syscall_handler:
     cli
+    ; DF 归一: 与 irq_common/isr_common 同一不变量 —— cld 必须在任何 `rep`
+    ; 之前. 原先放在寄存器保存之后 (mov rdi,rsp 处) 虽暂无 rep 在中间,
+    ; 但一旦后续在此段加入 rep 就会重新引入 DF 漏入.
+    cld
     push 0
     push 0x80
 
@@ -620,7 +906,6 @@ syscall_handler:
     push r15
 
     mov rdi, rsp
-    cld
     call syscall_dispatch_from_frame
 
     pop r15
@@ -654,11 +939,15 @@ syscall_handler:
     swapgs
 .syscall_handler_no_kpti_exit:
 
+    ; Phase 3b 覆盖缺口补齐: syscall 返回 iretq 前也做最终帧校验.
+    FORENSIC_IRETQ_CHECK 2
     iretq
 
 global isr0x82
 isr0x82:
     cli
+    ; DF 归一: 同 syscall_handler —— cld 前移到入口第一条可执行指令之后.
+    cld
     push 0
     push 0x82
 
@@ -694,7 +983,6 @@ isr0x82:
     push r15
 
     mov rdi, rsp
-    cld
     call exception_handler
 
     pop r15
@@ -728,5 +1016,7 @@ isr0x82:
     swapgs
 .isr0x82_no_kpti_exit:
 
+    ; Phase 3b 覆盖缺口补齐: isr0x82 返回 iretq 前也做最终帧校验.
+    FORENSIC_IRETQ_CHECK 6
     iretq
 

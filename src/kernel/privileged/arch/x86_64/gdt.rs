@@ -1073,6 +1073,14 @@ pub unsafe fn gdt_set_kernel_cr3(kernel_cr3: u64) {
     gdt.syscall.kernel_pml4 = kernel_cr3;
 }
 
+/// 只读窥视本核 syscall/中断入口内核根表 (`gs:KERNEL_PML4_OFF`).
+///
+/// 取证专用: 不写任何状态, 供"内核态 CR3 是否恒 ∈ {全局根表, 本核槽}"的只读断言使用.
+#[must_use]
+pub fn gdt_peek_kernel_cr3() -> u64 {
+    current_per_cpu_gdt().syscall.kernel_pml4
+}
+
 /// 更新当前 CPU 的 syscall 入口内核栈顶 (`gs:KERNEL_RSP_OFF`).
 ///
 /// 该字段是 `syscall` 指令入口读取内核栈顶的唯一来源 (见 `boot/isr.asm`)。

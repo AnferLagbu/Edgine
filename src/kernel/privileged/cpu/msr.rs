@@ -17,6 +17,19 @@ pub(crate) const IA32_LSTAR: u32 = 0xC000_0082;
 /// `IA32_SFMASK` — SYSCALL 期间清零的标志位
 pub(crate) const IA32_SFMASK: u32 = 0xC000_0084;
 
+/// `SYSCALL` 期间由硬件清除的 RFLAGS 位 (`IA32_SFMASK` 写入值).
+///
+/// 取 Linux 同值: TF|DF|IF|IOPL|AC|NT. 只清 IF 是**不够**的 ——
+/// 用户态可通过 `popfq`/`std` 让 TF/DF/AC/NT 带进内核:
+/// - DF: 使内核 `rep movs*/rep stos*` 反向执行, 覆盖返回槽 → 野跳 (#UD);
+/// - TF: syscall 返回前触发 #DB, 且内核首条指令即陷;
+/// - AC: 与 SMAP 判定相关 (内核态误放行用户页访问);
+/// - NT/IOPL: 任务链接与 IO 特权位不应泄漏到内核上下文。
+///
+/// DF 侧虽有各入口的 `cld` 兜底, 但 MSR 层面同时清位可覆盖 `cld` 之前的
+/// 指令窗口, 二者互补而非重复。
+pub(crate) const SFMASK_CLEAR: u64 = 0x4_7700;
+
 // === unsafe 依据单源 (本文件六个 unsafe 块共用) ===
 //
 // 类别 M「RDMSR / WRMSR 特权指令」: 两条指令只能 Ring 0 执行, 索引非法或 MSR

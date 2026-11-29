@@ -351,6 +351,11 @@ impl IdtManager {
         }
 
         // 4. 设置系统调用门 (int 0x80, DPL=3 允许 user 调用)
+        //
+        // 【实测注记 见 docs/plan/tick-stall-architecture-verdict.md §12】
+        // 该条目在 `init_msi_idt()`(0x40-0x9F) 之后会被 MSI stub 覆盖, 运行时
+        // `int 0x80` 实际进入 `irq80` 而非本 stub。此处保留原状, 不改门类型
+        // (改动在运行时不可见, 且是否会生效取决于向量段冲突的处置方式)。
         Self::set_gate_internal(
             &mut state,
             0x80,
@@ -360,6 +365,7 @@ impl IdtManager {
         );
 
         // 5. 设置恢复中断 (int 0x82, freg-stack) → IDT IST=3 → TSS ist[2]
+        //    同上: 运行时被 `irq82`(ist=0) 覆盖, IST=3 实际未生效。
         state.entries[0x82] = IdtEntry::new_with_ist(
             isr0x82,
             GDT_KERNEL_CODE,
@@ -682,6 +688,39 @@ impl IdtManager {
         unsafe {
             let vector = crate::privileged::glue::low_u8_from_u64((*frame).int_no);
 
+            // H-RF 判别取证 (§17.5): #GP(13)/#PF(14) 每核计数 + 末例现场.
+            // 只写本核 .bss 槽 (5 次 store), 不打印/不加锁/不改分发;
+            // 用于区分「停在 kernel_panic 等死」与「fault→iretq→再 fault 无限环」.
+            #[cfg(target_arch = "x86_64")]
+            if vector == 13 || vector == 14 {
+                crate::privileged::idt::forensic::fault_record(
+                    u64::from(vector),
+                    (*frame).err_code,
+                    (*frame).rip,
+                    if vector == 14 { super::safety::read_cr2() } else { 0 },
+                );
+            }
+
+            // NMI (vector 2): 宿主侧看门狗注入的硬锁现场. 只落串口并原样返回,
+            // 不进入异常恢复/终止语义 —— NMI 不是 fault, 返回后 iretq 继续执行
+            // 被打断的那条指令. 必须在嵌套计数与 stats 之前返回, 保持账目平衡.
+            #[cfg(target_arch = "x86_64")]
+            if vector == 2 {
+                // P15: 被 poke 的那一拍先落样本槽 (只在本核 pending 时写),
+                // 再走原有的 NMI 报告. 两者都只读/只记, 不改变返回语义.
+                crate::privileged::idt::forensic::nmi_sample_record(&*frame);
+                crate::privileged::idt::forensic::nmi_report(&*frame);
+                return;
+            }
+
+            // #UD (vector 6) 在内核态: 这是当前静默抖动的最终现场. 先于
+            // create_handler/panic 落串口, 保证即使 panic 路径被锁住也能读到
+            // rip/cs/rsp/ss. 用户态 #UD 仍走原 TerminateProcess 语义.
+            #[cfg(target_arch = "x86_64")]
+            if vector == 6 && !(*frame).is_user_mode() {
+                crate::privileged::idt::forensic::fatal_exception(b"ud", &*frame);
+            }
+
             let nesting = self.nested_count.fetch_add(1, Ordering::SeqCst);
             self.current_vector
                 .store(u64::from(vector), Ordering::SeqCst);
@@ -827,11 +866,12 @@ impl IdtManager {
                         0 => {} // Recovery 成功
                         -2 => {
                             // 已尝试过，拒绝循环 → panic
-                            Self::kernel_panic("Recovery already attempted");
+                            // vec=0xff 表示"本调用点未提供向量号"(区别于合法向量 0).
+                            Self::kernel_panic("Recovery already attempted", 0xff, _frame.rip);
                         }
                         _ => {
                             // Recovery 失败 → panic
-                            Self::kernel_panic("Domain recovery failed");
+                            Self::kernel_panic("Domain recovery failed", 0xff, _frame.rip);
                         }
                     }
                 }
@@ -839,14 +879,30 @@ impl IdtManager {
 
             RecoveryAction::Panic(info) => {
                 // 无法恢复 → kernel panic
-                Self::kernel_panic(info.reason);
+                Self::kernel_panic(info.reason, info.vector, info.rip);
             }
         }
     }
 
     /// Kernel panic (停止系统)
-    fn kernel_panic(message: &str) {
-        let _ = message;
+    ///
+    /// 诊断补全 (不改终止语义): 原实现 `let _ = message;` 把原因连同向量号/故障 RIP
+    /// 一起丢弃, 随后 `cli` + `hlt` 循环 —— 外部只能观测到 "IF=0 的 hlt", 串口无任何
+    /// 输出, 无法区分 "内核 panic" 与 "idle 停机". 这里在关中断前把第一现场写 COM1,
+    /// 终止序列本身 (`cli(); halt_loop();`) 逐字保留.
+    fn kernel_panic(message: &str, vector: u8, rip: u64) {
+        crate::privileged::klog::serial_write_bytes(b"\n[PANIC] ");
+        crate::privileged::klog::serial_write_bytes(message.as_bytes());
+        super::forensic::field(b"vec", u64::from(vector));
+        super::forensic::field(b"rip", rip);
+        // SAFETY: ring 0 读 CR2 合法; 只读, 不改 CPU 状态. 此处尚未 cli,
+        // 但 #PF 处理器已在 IST 上运行, CR2 仍是被诊断故障的值.
+        super::forensic::field(b"cr2", unsafe { super::safety::read_cr2() });
+        crate::privileged::klog::serial_write_bytes(b"\n");
+        // 现场快照: 页表归属 (cr3 vs user/kern/root) + 最近 8 帧心跳.
+        // 这是「自然 panic 也能直接判读」的关键: 不必再靠事后日志推测
+        // panic 时内核跑在哪张页表上、哪一核先停.
+        super::forensic::panic_snapshot();
 
         // SAFETY: 终止序列先 `cli` 关中断, 再进 `halt_loop` 的 hlt 循环 —— 满足 `halt`
         // 「调用前已关中断」的契约; 两者都是 Ring 0 特权指令, 只改 CPU 状态不访存.
@@ -861,6 +917,14 @@ impl IdtManager {
     /// # Safety
     /// `frame` 必须指向中断入口构建的、结构完整且对齐的 `InterruptFrame`。
     pub unsafe fn handle_irq(&self, frame: *mut InterruptFrame, vector: u8) {
+        // Phase 2 取证: 入口帧只读校验. 正常路径零副作用; 非法帧直接落串口后
+        // halt, 不让它进入后续 iretq 变成静默 #UD.
+        #[cfg(target_arch = "x86_64")]
+        {
+            // SAFETY: handle_irq 契约保证 frame 指向完整对齐的 InterruptFrame.
+            let f = unsafe { &*frame };
+            crate::privileged::idt::forensic::validate_irq_frame(b"irq-entry", f);
+        }
         // IPI 分支: 必须前置于 `vector - IRQ_BASE` 之前.
         // IRQ_BASE=32, 对 0xFD/0xFE 得 221/222, 越界直索
         // irq_descriptors[128] ⇒ 中断上下文 panic.
@@ -881,6 +945,11 @@ impl IdtManager {
             crate::privileged::proc::cpu_queue::resched_ipi_handler();
             Self::send_eoi_local();
             crate::privileged::proc::cpu_queue::run_pending_resched();
+            #[cfg(target_arch = "x86_64")]
+            {
+                let f = unsafe { &*frame };
+                crate::privileged::idt::forensic::validate_irq_frame(b"irq-exit-ipi", f);
+            }
             return;
         }
 
@@ -925,6 +994,11 @@ impl IdtManager {
 
             // 中断退出前执行挂起重调度 (须在 do_softirq 返回之后)
             crate::privileged::proc::cpu_queue::run_pending_resched();
+            #[cfg(target_arch = "x86_64")]
+            {
+                let f = unsafe { &*frame };
+                crate::privileged::idt::forensic::validate_irq_frame(b"irq-exit-msi", f);
+            }
             return;
         }
 
@@ -990,6 +1064,11 @@ impl IdtManager {
 
             // 中断退出前执行挂起重调度 (须在 do_softirq 返回之后)
             crate::privileged::proc::cpu_queue::run_pending_resched();
+            #[cfg(target_arch = "x86_64")]
+            {
+                let f = unsafe { &*frame };
+                crate::privileged::idt::forensic::validate_irq_frame(b"irq-exit-legacy", f);
+            }
         } else {
             // MSI 向量 (0x40-0x7F → irq 0x10-0x3F): 通过 ISR_TABLE 分发
             crate::privileged::irqline::dispatch_irq(vector);

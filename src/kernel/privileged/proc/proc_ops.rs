@@ -94,6 +94,16 @@ pub mod raw {
     /// - `dst` 和 `src` 必须都是有效的、已映射的、可写的内核栈地址。
     /// - 区间 `[src, src+size)` 与 `[dst, dst+size)` 不得重叠。
     pub fn copy_kstack(dst: u64, src: u64, size: usize) {
+        #[cfg(target_arch = "x86_64")]
+        {
+            if size != 0 {
+                let dst_end = dst.saturating_add(size as u64);
+                let src_end = src.saturating_add(size as u64);
+                if dst < src_end && src < dst_end {
+                    crate::privileged::idt::forensic::fatal_kstack_copy(dst, src, size as u64);
+                }
+            }
+        }
         // SAFETY: 调用方在 fork 路径中保证栈映射有效且区间不重叠。
         unsafe { core::ptr::copy_nonoverlapping(src as *const u8, dst as *mut u8, size) }
     }
@@ -1372,6 +1382,7 @@ pub extern "C" fn proc_set_pwm(pid: Pid, pwm: u64) -> i32 {
 // 由 tick_accounting / scheduler 内部以 Rust 路径调用, TD-10 契约测试按 Rust ABI
 // 签名匹配, 无 C 符号导出需求, 故不标 `no_mangle` (P-64 第十五批).
 pub fn proc_account_tick(in_kern: u32) {
+    crate::privileged::idt::forensic::ckpt(0x97);
     let pid = CURRENT_PROCESS_PTR.load(Ordering::SeqCst);
     if pid == 0 {
         return;
@@ -1384,6 +1395,7 @@ pub fn proc_account_tick(in_kern: u32) {
             p.user_time.fetch_add(1, Ordering::SeqCst);
         }
     });
+    crate::privileged::idt::forensic::ckpt(0x98);
 }
 
 /// 取得进程的 user/sys 时间 (jiffies 累积).

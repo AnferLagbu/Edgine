@@ -95,6 +95,16 @@ pub unsafe extern "C" fn syscall_dispatch_from_frame(frame: *mut InterruptFrame)
         }
         let f = &mut *frame;
 
+        // P13: 停摆取样的出站落位 (见 forensic.rs §二十一). 只读原子, 不改语义.
+        {
+            let pid = crate::privileged::proc::scheduler::Scheduler::current().unwrap_or(0);
+            crate::privileged::idt::forensic::syscall_note(
+                u64::from(pid),
+                f.rip,
+                f.rsp,
+            );
+        }
+
         // make test-smp 门槛埋点: 首次收到来自用户态 (CPL3) 的 syscall 时打印一行
         // 固定文案, 证明用户态确实执行过指令 (仅首次打印, 避免刷屏).
         if !FIRST_USER_SYSCALL_LOGGED.swap(true, Ordering::SeqCst) {

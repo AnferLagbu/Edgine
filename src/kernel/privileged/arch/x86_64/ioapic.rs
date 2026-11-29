@@ -226,6 +226,19 @@ pub fn set_irq_on(
     }
 }
 
+/// 读回某 pin 的重定向表项 (取证用: 确认写入真的落到硬件).
+pub fn read_redir_entry(pin: u32) -> (u32, u32) {
+    let ioapics = IOAPICS.lock();
+    if let Some(ref state) = ioapics[0] {
+        if state.initialized {
+            let lo = ioapic_read_on(state.base_addr, IOREDTBL_BASE + pin * 2);
+            let hi = ioapic_read_on(state.base_addr, IOREDTBL_BASE + pin * 2 + 1);
+            return (lo, hi);
+        }
+    }
+    (0, 0)
+}
+
 /// 按 GSI 屏蔽 IRQ
 pub fn mask_irq_gsi(gsi: u32) {
     if let Some((idx, local_irq)) = crate::privileged::arch::acpi::gsi_to_ioapic(gsi) {

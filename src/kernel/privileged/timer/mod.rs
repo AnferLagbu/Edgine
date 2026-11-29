@@ -87,6 +87,7 @@ pub mod irq;
 /// 仅 `x86_64`: aarch64 的对应路径已由 `arch::aarch64::timer` 每核自装配 (Generic
 /// Timer 为 per-CPU 寄存器, 在 `ap_main` / BSP 各自装填), 无需再引入一层抽象。
 #[cfg(target_arch = "x86_64")]
+pub mod hardlockup;
 pub mod clockevent;
 
 /// TSC 频率校准 (PIT-based 高精度测量)

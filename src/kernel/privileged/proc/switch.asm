@@ -5,6 +5,30 @@ global process_switch_asm
 global user_entry_trampoline
 extern user_entry_target
 extern user_entry_cr3
+extern process_switch_bad_ctx
+extern iretq_bad_frame
+
+; Phase 3: KPTI 出口/首进程出口的 iretq 帧最终校验.
+; stage: 4=kpti_exit_trampoline, 5=enter_user_asm (后者在 arch/x86_64/mod.rs 内联).
+%macro FORENSIC_IRETQ_CHECK 1
+    cmp word [rsp + 8], 0x23
+    je %%user
+    cmp word [rsp + 8], 0x08
+    jne %%bad
+    cmp qword [rsp], 0x1000
+    jb %%bad
+    jmp %%done
+%%user:
+    cmp qword [rsp], 0x400000
+    jb %%bad
+    jmp %%done
+%%bad:
+    mov rdi, %1
+    mov rsi, rsp
+    call iretq_bad_frame
+    ud2
+%%done:
+%endmacro
 ; P2.B + F-13 (DECISION-051): GDT 选择子强绑定.
 ; O-04 (proc/switch.asm:113 `mov ax, 0x23` 硬编码) 同期处理.
 extern SELECTOR_USER_CODE
@@ -149,6 +173,24 @@ process_switch_asm:
     lea rax, [rsi + 144]
     fxrstor [rax]
 
+    ; ── Phase 3: 按 next 上下文最终内存值再查一次 ────────────────────
+    ; 调度器在 context_switch 前已有 Rust 校验, 但那条校验与这里读取之间
+    ; 仍可能发生并发改写. 这里在真正恢复寄存器/跳转前, 用汇编视角的最终值
+    ; fail-closed; 命中时只落串口并 halt, 不改任何调度语义.
+    cmp word [rsi + 88], 0x23
+    je .check_user_next
+    ; 内核路径: process_switch_asm 用 jmp [rsi+56], 必须落在内核文本/入口区.
+    cmp qword [rsi + 56], 0x1000
+    jb .bad_switch_ctx
+    jmp .next_ctx_verified
+.check_user_next:
+    cmp qword [rsi + 56], 0x400000
+    jb .bad_switch_ctx
+    mov rax, 0x0000800000000000
+    cmp qword [rsi + 56], rax
+    jae .bad_switch_ctx
+.next_ctx_verified:
+
     ; ── 路径分派: 内核线程 (cs=0x08) vs 用户态 (cs=0x23) ─────────────
     ; 本判断唯一作用是**选择栈切换方式** (KPTI-08 前在 caller-saved 恢复处还有
     ; 第二个 0x23 判断, 因内核线程分支已在此提前跳离而恒为真, 已作为死分支删除).
@@ -217,6 +259,13 @@ process_switch_asm:
     ; 映射) 内切 CR3 并 iretq. 此处尚未切 CR3, 跳入 stub 时取指仍在内核页表内.
     jmp kpti_exit_trampoline
 
+.bad_switch_ctx:
+    ; rsi 是最终 next ProcessContext; 作为唯一参数传给 Rust 取证入口.
+    ; 该入口不返回 (打印后 halt), 故无需恢复任何寄存器.
+    mov rdi, rsi
+    call process_switch_bad_ctx
+    ud2
+
 ; ── KPTI-08 用户态出口 stub ────────────────────────────────────────────
 ; 位于 `.kpti_trampoline` 段: 链接脚本 (link/x86_64.ld) 把 `*(.kpti_trampoline)`
 ; 与 `other/build/isr.o(.text)` 排在 `_kernel_text_start ~ _kpti_trampoline_end`,
@@ -229,6 +278,8 @@ process_switch_asm:
 ; 故 CR3 由帧内取回.
 section .kpti_trampoline progbits alloc exec nowrite
 kpti_exit_trampoline:
+    ; Phase 3: 在切 CR3 之前校验最终 iretq 帧; 此时 rsp 仍指向 RIP 槽.
+    FORENSIC_IRETQ_CHECK 4
     push rax                    ; 暂存入口 rax (rsp -= 8, CR3 落到 [rsp+48])
     mov rax, [rsp + 48]         ; rax = 帧内 CR3 槽 (SS 之上那一格)
     mov cr3, rax                ; 切到 next 用户页表 (本段/栈顶页均已映射)

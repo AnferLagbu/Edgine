@@ -739,7 +739,7 @@ pub(crate) fn init_msr(features: &CpuFeatures) -> Result<(), &'static str> {
         // 等 MSR; `wrmsr` 只操作 ECX/EAX/EDX 寄存器, 不访存. 前提是 CPUID 已报告
         // SYSCALL 支持且处于 Ring 0; 写入值由下方常量按 STAR/LSTAR 位域组合.
         unsafe {
-            const SFMASK_IF: u64 = 1 << 9;
+            const SFMASK_CLEAR: u64 = self::msr::SFMASK_CLEAR;
             // 启用 SYSCALL 指令 (设置 EFER.SCE)
             let efer = self::msr::read_msr(self::msr::IA32_EFER);
             self::msr::write_msr(self::msr::IA32_EFER, efer | self::msr::EFER_SCE);
@@ -755,8 +755,8 @@ pub(crate) fn init_msr(features: &CpuFeatures) -> Result<(), &'static str> {
             let entry_hi = entry_addr + crate::privileged::mm::KERNEL_BASE;
             self::msr::write_msr(self::msr::IA32_LSTAR, entry_hi);
 
-            // SFMASK: 进入内核时清除 IF (bit 9) 以禁用中断
-            self::msr::write_msr(self::msr::IA32_SFMASK, SFMASK_IF);
+            // SFMASK: 进入内核时清 TF|DF|IF|IOPL|AC|NT (与 `arch::setup_syscall` 同源常量)
+            self::msr::write_msr(self::msr::IA32_SFMASK, SFMASK_CLEAR);
         }
     }
 
