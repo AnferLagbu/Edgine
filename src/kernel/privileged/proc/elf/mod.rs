@@ -369,9 +369,10 @@ fn elf_load_segment(
         return Ok(0);
     }
 
-    // K-08: 用户 VA 下界之下 (x86_64 的 kview 恒等窗口 / ELF 装载基址之下) 的
-    // 段落会让内核态经 kview 访问时命中恒等物理页而非用户帧 (I4 代理面失真),
-    // 装载期 fail-closed 拒绝, 不留给缺页路径兜底.
+    // D-1: 用户 VA 下界 (恒为 ELF 装载基址 USER_CODE_BASE) 之下的段落会落进
+    // 空指针判定区/规范布局之外 (kview 恒等窗收敛为内核映像窗, 见
+    // docs/plan/decision-d-kview-retirement.md), 装载期 fail-closed 拒绝,
+    // 不留给缺页路径兜底.
     if vaddr_start < crate::privileged::mm::user_va_lower_bound() {
         return Err("ELF: PT_LOAD below user VA lower bound");
     }

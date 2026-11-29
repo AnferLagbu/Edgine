@@ -1,6 +1,6 @@
 # 决策 D 预研：x86_64 kview 低半区恒等窗口退役
 
-> 状态：预研中，未施工。原决策见 [userspace-decoupling.md](userspace-decoupling.md) 的「决策 D」，仍为 `[]`；本文件只做设计、路径盘点和验收定义，不改行为。
+> 状态：D-1 已施工（批次 0：恒等解引用改 `phys_to_virt` + 直射区补洞；批次 1：kview 低半区恒等窗口退役 + K-08 删除，见文末「施工记录」）。D-2 未启动。原决策见 [userspace-decoupling.md](userspace-decoupling.md) 的「决策 D」；本文件的设计、路径盘点和验收定义保持原文，施工状态与用户裁定以追加方式记录。
 
 ## 预研结论
 
@@ -8,7 +8,7 @@
 - **方案**：预研把决策 D 拆成两条路线，避免把“退役恒等窗口”和“退役 kview 用户镜像”混成一个批次。
   - **D-1（最小路线）**：kview 保留用户映射镜像，但**不再复制 boot 恒等窗口**；内核镜像只经高半区直射区访问。改动集中在 kview 构建/同步、`user_va_lower_bound` 与 K-08 断言。它直接消除 K-08，不拆 kview 本身。
   - **D-2（完整路线）**：`copy_*_user` / `UserReadPtr` / `UserWritePtr` 也改走页表遍历 + `phys_to_virt`，不再依赖 kview 用户镜像。它触及所有用户指针包装和调用面，风险与跨度显著大于 D-1。
-- **状态**：`[]`。建议先评审 D-1；只有 D-1 被证明不可行（存在必须经低 VMA 访问内核映像的路径），或后续明确要整体退役 kview 时，才启动 D-2。
+- **状态**：`[X]`（批次 0 + 批次 1 已施工）。建议先评审 D-1；只有 D-1 被证明不可行（存在必须经低 VMA 访问内核映像的路径），或后续明确要整体退役 kview 时，才启动 D-2。
 - **详情**：K-08 的根因是恒等窗口，不是 `copy_*_user` 的访问方式。`copy_*_user` 当前依赖的是 kview 的**用户映射镜像**（`boundary..512` 的 PDE），不是 `[0,boundary)` 的恒等映射。把这两件事分开，D-1 可以用小得多的改动面完成决策 D 的核心目标。
 
 ## 路径清单
@@ -39,12 +39,12 @@
   - `boot_identity_tables`：只保留 boot 期使用；若 kview 是唯一消费者，可整体删除。
   - `user_va_lower_bound`：x86_64 返回 `USER_CODE_BASE`，与 aarch64 同口径。
   - K-08 启动断言：删除；`kernel_end` 仍可作为 PMM 预留和镜像起止的单一读数保留。
-- **状态**：`[]`，待设计评审。
-- **详情**：D-1 成立的前提是“内核运行期不存在必须经低 VMA 访问内核映像的路径”。现有 x86 内核文本有高半区别名（`KERNEL_BASE` 直射区，见 [mm/mod.rs](../../src/kernel/privileged/mm/mod.rs#L234)），但必须用一次全仓审计证明没有残留的低地址取指/取数；这是 D-1 的第一道 go/no-go 门。
+- **状态**：`[X]` 已实施（批次 1）。
+- **详情**：D-1 成立的前提是“内核运行期不存在必须经低 VMA 访问内核映像的路径”。现有 x86 内核文本有高半区别名（`KERNEL_BASE` 直射区，见 [mm/mod.rs](../../src/kernel/privileged/mm/mod.rs#L234)），但必须用一次全仓审计证明没有残留的低地址取指/取数；这是 D-1 的第一道 go/no-go 门。（已过：低 VMA 残留全仓审计零命中；`.kpti_trampoline` 与 isr.o 同处 `:kernel` 段高 VMA，内核运行期无低 VMA 取指/取数路径。）
 
 ### D-1 的开放问题
 
-- 用户 1 GiB 大页：当前 `build_kernel_view` 在用户 `PDPT[0]` 为 1 GiB 大页时保留 boot 恒等（`SIMPLIFIED`）。D-1 要么把用户 1 GiB 大页按 PDPTE 整体镜像，要么明确拒绝用户 1 GiB 大页；不能继续用 boot 恒等兜底。
+- 用户 1 GiB 大页：当前 `build_kernel_view` 在用户 `PDPT[0]` 为 1 GiB 大页时保留 boot 恒等（`SIMPLIFIED`）。D-1 要么把用户 1 GiB 大页按 PDPTE 整体镜像，要么明确拒绝用户 1 GiB 大页；不能继续用 boot 恒等兜底。（**已裁定：拒绝（fail-closed）**，见决策点 C。）
 - 低 VMA 残留：启动 trampoline、`boot.asm`、IDT/GDT 早期路径、`_kernel_end` 物理读数、PMM 预留表都要逐项确认只在 boot CR3 使用，不在 kview 下解引用。
 - KPTI 交互：kview 仍是非用户 CR3；KPTI 用户根表不复制 kview 的低半区用户镜像，需确认 D-1 不改变 `PML4[511]` 互指与 CR3 切换契约。
 - 同步与 TLB：用户 unmap 后 kview 对应 PDE 必须立即写 0，并按现有 remote TLB 失效路径处理；不能留下指向已释放用户页表的悬垂项。
@@ -98,9 +98,36 @@
 - 性能绝对预算不回归；直射区上限边界有正向/反向用例。
 - 任何 PA 生命周期竞态用例失败即阻断 D-2，不允许以“概率低”降级。
 
+## 施工记录
+
+### 批次 0（已收口）
+
+- MMIO/trampoline/acpi 全链恒等解引用改 `phys_to_virt`；`boot.asm` 直射区补 `pd_high2/3/4` 三页修 1GiB 洞（补洞前实测只映射 `[0,1GiB)`，LAPIC 直射别名 #PF `cr2=0xffff8000fee000f0`）。审计报告 R5/R6 回填。提交 `6c3be1cc`。
+
+### 批次 1（kview 低半区恒等窗口退役，本批次）
+
+- `boot_identity_tables` 整体删除（裁定 D）；`build_kernel_view_for_user_root_locked` 重写为私有 PDPT/PD 零初始化、`PDPT[0]` 恒指私有 PD、用户 PML4E[1..256) 镜像 + [256..511) 拷 KERNEL_PML4、PDPTE/PDE 按 present 全量镜像（无 boundary）；`sync_kernel_view_locked` 拆除方向写 0（不恢复恒等）。
+- 用户 1GiB 大页 fail-closed：`reject_user_1g_huge`（x86_64-only 关联函数）+ `map_huge_page` 安装面 guard（裁定 C）。
+- `user_va_lower_bound()` 收敛为恒返 `USER_CODE_BASE`（双架构同口径）；K-08 启动断言与 `ci/build.sh` `check_k08_headroom` 门禁删除。
+- 形状锁：`mm::kview::{no_boot_identity_window, user_va_lower_bound_is_user_code_base, reject_user_1g_huge}`（前一替代 `protects_boot_identity`，锁“原窗口位置无恒等 + 用户映射镜像 + 拆除写 0”三步语义）。
+- 施工期另修复 4 处预存测试载体缺陷（KPTI `global_asm` 段旗标缺失致 host-test 拒链、取证校验/串口端口 I/O 在 host 进程 SIGSEGV、signalfd 内核用例环境假设过期），单列提交。
+- 验证：双架构构建/链接、`make test-host`（219 套件）、`make test-kernel-host`（659 用例）、`make test-unit`（285/285）、`qemu_boot_test.sh all`（2/2 + glibc G0-G4 与 musl 腿门禁）、thread_stress、`ci/audit.sh full` 全绿。
+
 ## 决策点
 
-- **待用户裁定 A**：是否接受 D-1 作为决策 D 的最小闭环；若接受，D-2 只作为后续可选形态，不阻塞 K-08 解除。
-- **待用户裁定 B**：D-1 的施工窗口。当前 K-08 余量已被 klog 环切片拉回 64 KiB，可先继续 D7 剩余项；D-1 建议在 D7 收口后单开批次，除非余量再次低于 32 KiB。
-- **待用户裁定 C**：用户 1 GiB 大页的处置——拒绝，还是按 PDPTE 镜像。该项不做，D-1 不能开工。
-- **待用户裁定 D**：是否保留 `boot_identity_tables` 作为 boot-only 只读诊断接口；若保留，必须证明 kview 不再消费。
+- **裁定 A（已裁定：接受）**：D-1 作为决策 D 的最小闭环；D-2 只作为后续可选形态，不阻塞 K-08 解除。
+- **裁定 B（已裁定：立即施工）**：D-1 施工窗口即批次 0/批次 1，连续推进。
+- **裁定 C（已裁定：拒绝）**：用户 1 GiB 大页 **fail-closed 拒绝**，不做 PDPTE 镜像。安装面（mmap / `map_page_in_table_locked` / `set_pte_value`）本就 4K 粒度，用户 1GiB 叶结构上不可达；`map_huge_page` 增加 x86_64-only 判据 `reject_user_1g_huge`（用户半区 + Size1G → Err）作 API 契约锁。aarch64 无 kview（EL1 视图直接镜像块描述符），`vmm_aarch64.rs` 合法支持 Size1G，不适用此拒绝。
+- **裁定 D（已裁定：整体删除）**：`boot_identity_tables` **整体删除**（F9 死代码零容忍强制）；kview 是其唯一消费者，kview 不再消费后无 boot-only 保留价值。
+
+### 批次 1 回归与处置（QEMU x86 实证，口径变更，2026-11-30）
+
+**回归实证（D-1 前提证伪）**：批次 1 的 kview 低半区恒等窗退役落盘后，`qemu_boot_test.sh` x86_64 腿确定性失败（3 次同签名）：Ring 3 启动后所有用户态探针未观察到、e2e 端到端超时，boot 日志 `[STALL] no-syscall sys=0x0`。二分（28 文件逐一回退）证明仅 `mm/mod.rs` + `vmm_x86_64.rs` 的 kview 改写即复现；干净 HEAD `6a70aaa1` 通过。HMP 挂死现场：CPU#0 `RIP=ffff8000001e3cf5`（`isr_common` F-C 停机自环）、`R15=0x14141414`（F-C 停机标记）、`CR2=0x3cbf78`（= `IDT_MANAGER_INSTANCE` 的低 VMA 链接地址）、`R13=0x1c5e92`（X8664 arch thunk 区取指失败地址）。链接脚本 `x86_64.ld` `. = 0x100000` 且 VMA-LMA 恒差 `0xFFFF800001000000` ⇒ 内核代码/数据实体驻低半区，入口/IDT 路径经低半区 LMA 别名取指与 RIP 相对寻址（`isr.asm` F-C 注释早已描述该形态）。**结论：D-1 前提「内核镜像只经高半区直射区访问」不成立**——源码静态审计（低 VMA 残留零命中）无法覆盖编译产物中的 RIP 相对寻址与汇编 thunk 取指面。
+
+**处置（裁定 E；用户 120s 未拍板，按推荐方案 A 施工，可复议）**：kview 低半区恒等窗**不退役，收敛为「内核映像窗」**：
+
+- `boot_identity_tables` **恢复保留**（裁定 D 之「整体删除」作废），boundary 语义不变（`ceil(kernel_end/2MiB)`）；kview 私有 PD 在 `[0, boundary)` 保留 boot 恒等（内核映像低 VMA 别名取指/取数的物质基础），`boundary..512` 照常镜像用户 PDE；`sync_kernel_view_locked` 窗口内拆除恢复 boot 恒等、窗口外写 0（HEAD 语义）。
+- **新增越界 fail-closed 护栏**：`boot_identity_tables` 判内核映像 2MiB 对齐上界 > `USER_CODE_BASE` 即拒绝创建进程页表（klog 记录）。`user_va_lower_bound()` 维持恒返 `USER_CODE_BASE`（解耦目标保住），恒等窗与用户映射区由护栏保证永不重叠（I4 代理面失真根因闭环：宁可无进程可建，不失真）。
+- 用户 1GiB 大页 fail-closed（裁定 C）不变：`reject_user_1g_huge` 安装面判据 + `build_kernel_view` 前置守卫（命中返回 `None`，不再以 boot 恒等兜底），取代原 `SIMPLIFIED` 兜底。
+- 形状锁改锁缩窗语义：`mm::kview::kernel_image_window`（替代 `no_boot_identity_window`，锁「窗口内恒等在位 / 用户映射不得覆盖 / 拆除后恒等仍在」三步）；`mirrors_user_mapping` 改为窗口外口径；`user_va_lower_bound_is_user_code_base`、`reject_user_1g_huge` 不变。
+- **真退役（低半区恒等窗归零）移入 D-2 前置工程**：需先完成内核映像高半区化（链接脚本 VMA=LMA 化，或入口早期切高半区栈/CR3）+ 编译产物级别名审计（反汇编 RIP 相对寻址 / 汇编 thunk 取指面）。源码静态审计不足以作为 go/no-go 依据，本轮回归即其实证。

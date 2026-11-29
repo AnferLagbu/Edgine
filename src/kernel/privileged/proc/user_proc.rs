@@ -2457,9 +2457,9 @@ impl UserProcManager {
                 continue;
             }
 
-            // K-08: 与 `elf::elf_load_segment` 同一下界判据 — 低于用户 VA 下界
-            // 的段落会映射进 kview 恒等窗口, 内核态经 kview 访问该地址将命中
-            // 恒等物理页而非用户帧 (I4 代理面失真), 装载期 fail-closed 拒绝.
+            // D-1: 与 `elf::elf_load_segment` 同一下界判据 — 低于用户 VA 下界
+            // (恒为 USER_CODE_BASE, 见 `mm::user_va_lower_bound`) 的段落
+            // 不进规范用户布局, 装载期 fail-closed 拒绝.
             if vaddr_start < crate::privileged::mm::user_va_lower_bound() {
                 return None;
             }

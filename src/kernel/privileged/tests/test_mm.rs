@@ -1527,23 +1527,23 @@ fn test_pcache_close_fd_keeps_mapped_entry() -> TestResult {
 }
 
 // ============================================================
-// 内核视图根表 (kview): 双视图同源回归锁 (K-08)
+// 内核视图根表 (kview): 双视图同源回归锁 (D-1)
 // ============================================================
 
-/// kview 测试地址: 内核映像保护区 (PD 索引 `< boundary`) 之上的首个 2MiB 段.
+/// kview 测试地址: 用户 ELF 装载基址 (`USER_CODE_BASE`, PDPT 槽 0 内).
 ///
-/// 动态取值 (而非固定 `0x40_0000`) 以免内核体积增长把测试地址卷进保护区.
+/// 取规范常量即可: D-1 (缩窗) 起 kview 低半区恒等窗收敛为「内核映像窗」
+/// (`[0, 映像末尾)`), `USER_CODE_BASE` 位于窗口之外 (构建期越界 fail-closed
+/// 护栏保证不重叠), 测试地址不需要随内核体积动态避让.
 #[cfg(all(target_arch = "x86_64", not(feature = "host-test")))]
 fn kview_test_va() -> u64 {
-    let kernel_end = crate::privileged::boot::boot_get_kernel_end();
-    kernel_end.div_ceil(crate::privileged::mm::HUGE_PAGE_2M_SIZE)
-        * crate::privileged::mm::HUGE_PAGE_2M_SIZE
+    crate::privileged::config::memory::USER_CODE_BASE
 }
 
 /// host / aarch64 无 x86_64 boot 恒等页表与 kview 机制 (fail-closed) → 跳过.
 #[cfg(not(all(target_arch = "x86_64", not(feature = "host-test"))))]
 fn test_kview_link_roundtrip() -> TestResult {
-    TestResult::Skip("K-08: kview 为 x86_64 专属, host/aarch64 跳过")
+    TestResult::Skip("kview 为 x86_64 专属 (D-1), host/aarch64 跳过")
 }
 
 /// kview 关联槽往返解析: 用户根表 ↔ kview 双向 O(1) 互指, 且互不误认.
@@ -1604,14 +1604,15 @@ fn test_kview_link_roundtrip() -> TestResult {
 /// host / aarch64 无 x86_64 boot 恒等页表与 kview 机制 (fail-closed) → 跳过.
 #[cfg(not(all(target_arch = "x86_64", not(feature = "host-test"))))]
 fn test_kview_mirrors_user_mapping() -> TestResult {
-    TestResult::Skip("K-08: kview 为 x86_64 专属, host/aarch64 跳过")
+    TestResult::Skip("kview 为 x86_64 专属 (D-1), host/aarch64 跳过")
 }
 
-/// 用户映射必须在 kview 中同源可见, 拆除后恢复 boot 恒等.
+/// 用户映射必须在 kview 中同源可见, 窗口外拆除后写 0 (无恒等兜底).
 ///
 /// **判别力**: 双写退役后若 map/unmap 不再同步 kview 结构镜像, 内核态
 /// (`CR3 = kview`) 访问用户页即 #PF; 而清镜像若留悬垂表指针, 拆除后的访问会
-/// 命中已入延迟释放链的表帧 (UAF).
+/// 命中已入延迟释放链的表帧 (UAF). D-1 (缩窗) 起窗口外拆除方向写 0 而非恢复
+/// boot 恒等 (恒等窗只覆盖内核映像 PD 索引), 窗口外基线/拆除后均为"无映射".
 #[cfg(all(target_arch = "x86_64", not(feature = "host-test")))]
 fn test_kview_mirrors_user_mapping() -> TestResult {
     use crate::privileged::mm::mechanism::{
@@ -1634,10 +1635,10 @@ fn test_kview_mirrors_user_mapping() -> TestResult {
         return TestResult::Fail("新建用户根表缺少 kview");
     };
 
-    // 基线: 该 VA 在 kview 中仍是 boot 2MiB 恒等映射 (保护区外无用户映射).
+    // 基线: 窗口外只镜像用户页表, 未映射即无映射 (0), 无 boot 恒等兜底.
     check!(
-        vmm_get_physical_in_table(kview, va) == va,
-        "kview 基线应为 boot 恒等映射"
+        vmm_get_physical_in_table(kview, va) == 0,
+        "kview 窗口外基线不得有 boot 恒等映射 (D-1 恒等窗缩至内核映像)"
     );
 
     let Some(phys) = get_pmm().alloc_page() else {
@@ -1651,32 +1652,34 @@ fn test_kview_mirrors_user_mapping() -> TestResult {
     let view_sees = vmm_get_physical_in_table(kview, va) == phys.as_u64();
 
     crate::privileged::mm::get_vmm().unmap_page_in_table(pml4, VirtAddr(va));
-    let restored = vmm_get_physical_in_table(kview, va) == va;
+    let cleared = vmm_get_physical_in_table(kview, va) == 0;
 
     vmm_destroy_page_table(pml4);
 
     check!(user_sees, "用户根表应看到新映射");
     check!(view_sees, "kview 必须镜像用户 VA 的映射 (双视图分叉回归)");
     check!(
-        restored,
-        "拆除后 kview 必须恢复 boot 恒等, 不得悬垂到已释放表帧"
+        cleared,
+        "窗口外拆除后 kview 对应项必须写 0, 不得悬垂到已释放表帧"
     );
     TestResult::Pass
 }
 
-/// host / aarch64 无 x86_64 boot 恒等页表与 kview 机制 (fail-closed) → 跳过.
+/// host / aarch64 无 x86_64 kview 机制 (fail-closed) → 跳过.
 #[cfg(not(all(target_arch = "x86_64", not(feature = "host-test"))))]
-fn test_kview_protects_boot_identity() -> TestResult {
-    TestResult::Skip("K-08: kview 为 x86_64 专属, host/aarch64 跳过")
+fn test_kview_kernel_image_window() -> TestResult {
+    TestResult::Skip("kview 为 x86_64 专属 (D-1), host/aarch64 跳过")
 }
 
-/// 内核映像保护区 (`PD 索引 < boundary`) 的用户映射不得改写 kview 恒等项.
+/// D-1 (缩窗+护栏): kview 低半区恒等窗收敛为「内核映像窗」——窗口内恒等映射
+/// 在位且不受用户映射覆盖, 拆除后仍在.
 ///
-/// **判别力**: 无条件镜像用户 PDE 的实现会把 kview 保护区的 2MiB 恒等页换成
-/// 用户 PT ⇒ 内核在低 VMA 取指/取数落到用户页 (提权面). 用作判据的 VA 位于
-/// PD 索引 0 (恒 `< boundary`), 与内核体积无关.
+/// **判别力**: 判据 VA 落在 PD 索引 0 (内核映像恒等窗核心, 与内核体积无关)。
+/// 内核在低 VMA 别名上取指/取数依赖该恒等映射 (QEMU x86 回归实证: 丢失即
+/// `isr` F-C 护栏停机、用户态探针全灭); 窗口内用户映射不得覆盖恒等条目,
+/// 拆除后恒等条目必须复位 —— 三步锁死「缩窗」语义.
 #[cfg(all(target_arch = "x86_64", not(feature = "host-test")))]
-fn test_kview_protects_boot_identity() -> TestResult {
+fn test_kview_kernel_image_window() -> TestResult {
     use crate::privileged::mm::mechanism::{
         vmm_create_user_page_table, vmm_destroy_page_table, vmm_get_physical_in_table,
         vmm_map_page_in_table,
@@ -1691,6 +1694,9 @@ fn test_kview_protects_boot_identity() -> TestResult {
         vmm_destroy_page_table(pml4);
         return TestResult::Fail("新建用户根表缺少 kview");
     };
+    // 基线: 内核映像恒等窗必须在位 (低 VMA 别名取指的物质基础, phys == virt).
+    let baseline_identity = vmm_get_physical_in_table(kview, va) == va;
+
     let Some(phys) = get_pmm().alloc_page() else {
         vmm_destroy_page_table(pml4);
         return TestResult::Fail("pmm alloc_page failed");
@@ -1700,23 +1706,29 @@ fn test_kview_protects_boot_identity() -> TestResult {
     vmm_map_page_in_table(pml4, va, phys.as_u64(), flags.bits());
 
     let user_sees = vmm_get_physical_in_table(pml4, va) == phys.as_u64();
-    let view_identity = vmm_get_physical_in_table(kview, va) == va;
+    let window_kept = vmm_get_physical_in_table(kview, va) == va;
 
     crate::privileged::mm::get_vmm().unmap_page_in_table(pml4, VirtAddr(va));
+    let restored = vmm_get_physical_in_table(kview, va) == va;
     vmm_destroy_page_table(pml4);
 
-    check!(user_sees, "用户根表应看到保护区内的用户映射");
     check!(
-        view_identity,
-        "kview 保护区必须保持 boot 恒等, 不得被用户 PDE 覆盖"
+        baseline_identity,
+        "内核映像恒等窗必须在位 (phys==virt, 内核低 VMA 别名取指的基础)"
     );
+    check!(user_sees, "用户根表应看到低段用户映射");
+    check!(
+        window_kept,
+        "窗口内不得被用户映射覆盖 (恒等映射优先于用户镜像)"
+    );
+    check!(restored, "拆除后窗口内恒等映射必须仍在 (恢复 boot 恒等)");
     TestResult::Pass
 }
 
 /// host / aarch64 无 x86_64 boot 恒等页表与 kview 机制 (fail-closed) → 跳过.
 #[cfg(not(all(target_arch = "x86_64", not(feature = "host-test"))))]
 fn test_kview_cow_child_own_view() -> TestResult {
-    TestResult::Skip("K-08: kview 为 x86_64 专属, host/aarch64 跳过")
+    TestResult::Skip("kview 为 x86_64 专属 (D-1), host/aarch64 跳过")
 }
 
 /// fork (COW 克隆) 出的子进程必须持有独立 kview, 且共享叶子在两视图下同帧.
@@ -1776,38 +1788,51 @@ fn test_kview_cow_child_own_view() -> TestResult {
     TestResult::Pass
 }
 
-/// host / aarch64 无 kview 恒等窗口概念 → 跳过.
-#[cfg(not(all(target_arch = "x86_64", not(feature = "host-test"))))]
-fn test_user_va_floor_covers_identity_window() -> TestResult {
-    TestResult::Skip("K-08: kview 恒等窗口为 x86_64 专属, host/aarch64 跳过")
-}
-
-/// 用户 VA 下界必须覆盖 kview 恒等窗口上界, 且不低于用户 ELF 装载基址.
+/// 用户 VA 下界必须恒等于用户 ELF 装载基址 (双架构同口径).
 ///
-/// **判别力**: 恒等窗口 (`ceil(kernel_end/2MiB)*2MiB`) 若越到下界之上, 用户映射
-/// 会与 boot 恒等页重叠, 内核态经 kview 访问用户地址即命中恒等物理页 (I4 代理
-/// 面失真). 本用例在真机 QEMU 上以实际 `kernel_end` 读数复核该契约.
-#[cfg(all(target_arch = "x86_64", not(feature = "host-test")))]
-fn test_user_va_floor_covers_identity_window() -> TestResult {
-    let kernel_end = crate::privileged::boot::boot_get_kernel_end();
-    let identity_end = kernel_end.div_ceil(crate::privileged::mm::HUGE_PAGE_2M_SIZE)
-        * crate::privileged::mm::HUGE_PAGE_2M_SIZE;
+/// **判别力**: D-1 (缩窗+护栏) 起用户 VA 布局不再与内核体积联动 —— kview 低半区
+/// 恒等窗收敛为内核映像窗并配越界 fail-closed 护栏; 若下界回退成随 `kernel_end`
+/// 漂移的旧口径, 本用例立即变红. 纯函数契约, host/QEMU/双架构皆可跑.
+fn test_user_va_lower_bound_is_user_code_base() -> TestResult {
     let floor = crate::privileged::mm::user_va_lower_bound();
-
-    check!(kernel_end != 0, "kernel_end 不得为 0");
     check!(
-        identity_end <= crate::privileged::config::memory::USER_CODE_BASE,
-        "kview 恒等窗口越过 USER_CODE_BASE (boot 断言应已在启动期拦下)"
-    );
-    check!(
-        floor >= identity_end,
-        "用户 VA 下界必须覆盖 kview 恒等窗口上界"
-    );
-    check!(
-        floor >= crate::privileged::config::memory::USER_CODE_BASE,
-        "用户 VA 下界不得低于 USER_CODE_BASE"
+        floor == crate::privileged::config::memory::USER_CODE_BASE,
+        "user_va_lower_bound 必须恒等于 USER_CODE_BASE (D-1 收敛)"
     );
     TestResult::Pass
+}
+
+/// 用户 1GiB 大页安装面必须 fail-closed 拒绝 (D-1 裁定: 拒绝, 不镜像).
+///
+/// **判别力**: kview 按 PDE 粒度镜像用户页表, 无法承载 PDPT[0] 级 1GiB 大页;
+/// 安装面一旦放开, kview 与用户表即自相矛盾. 判据为纯关联函数, host 可测.
+#[cfg(target_arch = "x86_64")]
+fn test_reject_user_1g_huge() -> TestResult {
+    use crate::privileged::mm::{PageSize, VirtAddr, Vmm};
+
+    check!(
+        Vmm::reject_user_1g_huge(VirtAddr(0x400_0000), PageSize::Size1G).is_err(),
+        "用户半区 1GiB 大页必须 fail-closed 拒绝"
+    );
+    check!(
+        Vmm::reject_user_1g_huge(VirtAddr(0xFFFF_8000_0000_0000), PageSize::Size1G).is_ok(),
+        "内核半区 1GiB 大页不得误杀 (直射区大页是合法内核映射)"
+    );
+    check!(
+        Vmm::reject_user_1g_huge(VirtAddr(0x400_0000), PageSize::Size2M).is_ok(),
+        "用户 2MiB 大页不受此限"
+    );
+    check!(
+        Vmm::reject_user_1g_huge(VirtAddr(0x1000), PageSize::Size4K).is_ok(),
+        "用户 4KiB 页不受此限"
+    );
+    TestResult::Pass
+}
+
+/// aarch64 无 kview (EL1 视图直接镜像块描述符, 1GiB 块合法) → 跳过.
+#[cfg(not(target_arch = "x86_64"))]
+fn test_reject_user_1g_huge() -> TestResult {
+    TestResult::Skip("1GiB 拒绝为 x86_64 kview 语义 (D-1), aarch64 跳过")
 }
 
 pub fn register_mm_tests() {
@@ -1845,9 +1870,10 @@ pub fn register_mm_tests() {
         "mm::kview": {
             "link_roundtrip": test_kview_link_roundtrip,
             "mirrors_user_mapping": test_kview_mirrors_user_mapping,
-            "protects_boot_identity": test_kview_protects_boot_identity,
+            "kernel_image_window": test_kview_kernel_image_window,
             "cow_child_own_view": test_kview_cow_child_own_view,
-            "user_va_floor_covers_identity": test_user_va_floor_covers_identity_window,
+            "user_va_lower_bound_is_user_code_base": test_user_va_lower_bound_is_user_code_base,
+            "reject_user_1g_huge": test_reject_user_1g_huge,
         },
         "mm::cow": {
             "child_write_isolated_from_parent": test_cow_child_write_isolated_from_parent,

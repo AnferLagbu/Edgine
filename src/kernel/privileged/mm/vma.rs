@@ -784,7 +784,8 @@ impl MmStruct {
     /// 查找空闲地址范围 (用于 mmap 的 hint-less 分配)
     ///
     /// 搜索起点取 `mmap_base` 与 [`crate::privileged::mm::user_va_lower_bound`]
-    /// 的较大者: 恒等窗口 / ELF 装载基址之下不放用户映射 (K-08, I4 代理面).
+    /// 的较大者: 用户 ELF 装载基址 (`USER_CODE_BASE`) 之下不放用户映射
+    /// (统一布局下界; D-1 起恒等窗收敛为内核映像窗并配护栏, 下界不再随内核体积漂移).
     pub fn find_free_range(&self, size: usize) -> Option<usize> {
         let lower =
             crate::privileged::glue::usize_from_u64(crate::privileged::mm::user_va_lower_bound());

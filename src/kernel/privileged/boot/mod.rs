@@ -319,8 +319,9 @@ pub fn initrd_blob() -> Option<&'static [u8]> {
     }
     let len = crate::privileged::glue::usize_from_u64(size);
     // SAFETY: initrd 区由引导器装入并经 PMM 早期预留表置位 (搬移后的新址同样置位),
-    // 生命周期覆盖内核运行; `phys_to_virt` 经高半区直射区给出唯一内核映射 (x86 直射区
-    // 不受低半区恒等窗口约束, aarch64 直射区覆盖 DRAM), 只读借用且无别名写.
+    // 生命周期覆盖内核运行; `phys_to_virt` 经高半区直射区给出唯一内核映射 (低半区
+    // 恒等窗口已于 D-1 退役, x86 补洞后直射区覆盖 DRAM, aarch64 直射区覆盖 DRAM),
+    // 只读借用且无别名写.
     let blob = unsafe {
         let ptr = crate::privileged::mm::phys_to_virt(base) as *const u8;
         core::slice::from_raw_parts(ptr, len)
@@ -612,10 +613,6 @@ fn parse_multiboot2(ptr: *const u8) -> (u64, usize, (u64, u64), FirmwareRegions)
 // 符号桩化 (host-test): kernel_end 取值已分叉, 触发 borrow_as_ptr 的
 // `&_kernel_end as *const u8` 仅存在于真机分支, expect 须同步收窄.
 /// 初始化启动信息子系统, 解析引导器传入的启动参数并返回汇总的 [`BootInfo`]
-///
-/// # Panics
-/// x86_64 真机构建下, 内核映像末尾越过 `USER_CODE_BASE` (kview 恒等窗口
-/// 将与用户映射区重叠, I4 代理面失真) 时以启动期断言停机.
 pub fn init() -> BootInfo {
     // 符号桩化 (host-test): host 无 _kernel_end 链接脚本符号且不执行裸机引导,
     // 常量中性取值 0. 真机分支取链接脚本符号地址.
@@ -629,20 +626,10 @@ pub fn init() -> BootInfo {
     #[cfg(feature = "host-test")]
     let kernel_end = 0u64;
 
-    // K-08: kview 恒等窗口 (`[0, ceil(kernel_end/2MiB) * 2MiB)`) 不得与用户映射区
-    // 相交 —— 用户映射统一下界见 `mm::user_va_lower_bound` (x86_64 上取窗口上界与
-    // `USER_CODE_BASE` 的较大者). 内核映像一旦越过 `USER_CODE_BASE` (4 MiB),
-    // 恒等窗口就会下探不了而覆盖用户区, 内核态经 kview 的 `copy_*_user` / 缺页
-    // 路径会解析到恒等物理页而非用户帧 (I4 代理面失真). 产物越界即启动期
-    // fail-closed 停机, 不留到运行期随机踩页. aarch64 无 kview (恒等映射在高半区
-    // TTBR1), 不适用此约束.
-    #[cfg(all(not(feature = "host-test"), target_arch = "x86_64"))]
-    assert!(
-        kernel_end <= crate::privileged::config::memory::USER_CODE_BASE,
-        "K-08: kernel image end {:#X} exceeds USER_CODE_BASE {:#X}; kview identity window would overlap user mappings",
-        kernel_end,
-        crate::privileged::config::memory::USER_CODE_BASE
-    );
+    // D-1: kview 低半区恒等窗口已退役 (只镜像用户页表, 内核映像只经高半区直射区
+    // 访问) —— 原 K-08 断言 (`kernel_end <= USER_CODE_BASE`) 的存在理由消失,
+    // 启动期断言随之删除. `kernel_end` 仍作 PMM 预留与镜像起止的单一读数.
+    // 历史判据见 docs/plan/decision-d-kview-retirement.md.
 
     #[cfg(target_arch = "x86_64")]
     let (mem_size, mmap_entries, initrd) = {

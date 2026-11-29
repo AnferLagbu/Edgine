@@ -272,10 +272,12 @@ fn current_user_cr3() -> Result<u64, Errno> {
 
 /// 查找或分配映射地址
 ///
-/// 非零 hint 必须是**精确**落点 (本实现不忽略 hint), 故低于用户 VA 下界的
-/// hint 直接 `EINVAL`: 该区间在 x86_64 kview 中是内核 boot 恒等窗口, 用户映射
-/// 落进去会让内核态 `copy_*_user` / 缺页路径解析到恒等物理页 (I4 代理面失真).
-/// hint-less 分配的搜索起点同样抬到下界 (见 `MmStruct::find_free_range`).
+/// 非零 hint 必须是**精确**落点 (本实现不忽略 hint), 故低于用户 VA 下界
+/// (恒为 `USER_CODE_BASE`) 的 hint 直接 `EINVAL`: 统一用户布局下界之下不放
+/// 用户映射 (D-1 起 kview 恒等窗收敛为内核映像窗并配越界 fail-closed 护栏,
+/// 下界是纯布局契约, 见
+/// `mm::user_va_lower_bound`). hint-less 分配的搜索起点同样抬到下界
+/// (见 `MmStruct::find_free_range`).
 fn find_or_allocate_addr(
     mm: &MmStruct,
     addr_hint: u64,

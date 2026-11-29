@@ -79,17 +79,18 @@ pub fn entry_injection_counts() -> (u64, u64, u64, u64) {
     }
 }
 
-/// V9: 读四个注入点各自命中次数 (host-test 桩, 与 read_user_cr3_asm 同模式).
+/// V9: 读四个注入点各自命中次数 (host-test 桩, 与 `read_user_cr3_asm` 同模式).
 #[cfg(any(not(target_arch = "x86_64"), feature = "host-test"))]
+#[must_use]
 pub fn entry_injection_counts() -> (u64, u64, u64, u64) {
     (0, 0, 0, 0)
 }
 
 /// V9-b: 武装 syscall 入口窗口注入器 (「GS=内核 / CR3=用户」态).
 ///
-/// 只用于验收: 在 syscall_entry 的 `swapgs` 与 `mov cr3` 之间用 `int 2`
+/// 只用于验收: 在 `syscall_entry` 的 `swapgs` 与 `mov cr3` 之间用 `int 2`
 /// 精确复刻 2026-11-29 静默停摆的注入源 —— 该窗口只有 NMI/#DB/#MC 能落入
-/// (syscall 指令已清 IF), 是 F-A2 (isr_common 入口 CR3 穷尽性检查) 的定向
+/// (syscall 指令已清 IF), 是 F-A2 (`isr_common` 入口 CR3 穷尽性检查) 的定向
 /// 验收判据。与 P1..P4 共用 `INJ_LEFT` 预算, 掩码位为 bit5 (0x20)。
 /// 不调用本函数则注入器完全不生效。
 #[cfg(all(target_arch = "x86_64", not(feature = "host-test")))]
@@ -371,11 +372,11 @@ pub const PHYSICAL_BASE: u64 = 0x0000_0000_0000_0000_u64;
 
 /// 内核直射区 (`phys_to_virt(PA) = PA + KERNEL_BASE`) 覆盖的物理地址上界 (不含).
 ///
-/// `x86_64`: boot 页表在 `PML4[0]` (pd_low{,2,3,4}) 与 `PML4[256]` (pd_high{,2,3,4})
+/// `x86_64`: boot 页表在 `PML4[0]` (`pd_low{,2,3,4}`) 与 `PML4[256]` (`pd_high{,2,3,4}`)
 /// 各建 4 GiB 恒等映射, 故直射区覆盖 `[0, 4 GiB)`; 超出部分未映射, 不能用
 /// `phys_to_virt` 访问. 【2026-11-29 决策 D 批次 0】补足前 `PML4[256]` 实际只建
-/// 1 GiB (单 pd_high), 本注释宣称的 4 GiB 属文档漂移 —— LAPIC/IOAPIC 帧
-/// (0xFEE0_0000 / 0xFEC0_0000) 的直射别名曾 #PF, 由 boot.asm 补 pd_high2/3/4 修正.
+/// 1 GiB (单 `pd_high`), 本注释宣称的 4 GiB 属文档漂移 —— LAPIC/IOAPIC 帧
+/// (`0xFEE0_0000` / `0xFEC0_0000`) 的直射别名曾 #PF, 由 boot.asm 补 `pd_high2/3/4` 修正.
 /// aarch64: `TTBR0`/`TTBR1` 复用同一 4 级根, 低 1 GiB 为 Device、次 1 GiB 为
 /// DRAM (Normal), 直射区覆盖 `[0, 2 GiB)`.
 ///
@@ -395,26 +396,19 @@ pub const USER_ADDR_FLOOR: u64 = 0x1000;
 
 /// 用户态 VA 下界 — 所有用户映射 (mmap / ELF `PT_LOAD`) 的统一起算底线.
 ///
-/// x86_64 kview 在低半区 `[0, boundary)` 保留 boot 恒等映射 (护内核映像,
-/// `boundary = ceil(kernel_end / 2MiB)`). 用户映射一旦落进该窗口, 内核态经
-/// kview 的 `copy_*_user` / 缺页路径会解析到恒等物理页而非用户帧 (I4 代理面
-/// 失真). 故下界取恒等窗口上界与用户 ELF 装载基址 `USER_CODE_BASE` 的较大者;
-/// aarch64 无 kview, 只用 `USER_CODE_BASE`.
+/// 双架构同口径: 恒等于用户 ELF 装载基址 [`crate::privileged::config::memory::USER_CODE_BASE`].
+/// D-1 起 x86_64 用户 VA 布局不再与内核映像大小联动: kview 低半区的 boot 恒等窗
+/// 已收敛为「内核映像窗」(只护内核映像在低 VMA 别名上的取指/取数), 并配越界
+/// fail-closed 护栏 (映像长过 `USER_CODE_BASE` 即拒绝创建进程页表, 见
+/// `vmm_x86_64::boot_identity_tables`); 用户映射与恒等窗不再可能重叠 (I4 代理面
+/// 失真的根因), 历史上 `max(恒等窗口上界, USER_CODE_BASE)` 的联动取值 (K-08
+/// 时期) 随之收敛.
 ///
 /// 注意与 [`USER_ADDR_FLOOR`] 区分: 后者是空指针/canary 判定阈值, 本函数是
 /// 可映射地址的下界.
 #[must_use]
 pub fn user_va_lower_bound() -> u64 {
-    #[cfg(target_arch = "x86_64")]
-    {
-        let kernel_end = crate::privileged::boot::boot_get_kernel_end();
-        let identity_end = kernel_end.div_ceil(HUGE_PAGE_2M_SIZE) * HUGE_PAGE_2M_SIZE;
-        identity_end.max(crate::privileged::config::memory::USER_CODE_BASE)
-    }
-    #[cfg(target_arch = "aarch64")]
-    {
-        crate::privileged::config::memory::USER_CODE_BASE
-    }
+    crate::privileged::config::memory::USER_CODE_BASE
 }
 
 /// 用户空间低地址上限 (`x86_64` 兼容阈值).

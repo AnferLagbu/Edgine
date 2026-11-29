@@ -217,9 +217,31 @@ impl VirtualMemoryManager {
         result
     }
 
+    /// 用户 1GiB 大页 fail-closed 判据 (D-1 裁定: 拒绝, 不镜像).
+    ///
+    /// kview 低半区按 PDE 粒度镜像用户页表, 无法承载 `PDPT[0]` 级 1GiB 大页;
+    /// 且用户 1GiB 大页一旦存在, 内核态经 kview 的访问面与用户态自相矛盾.
+    /// 自 D-1 起在安装面显式拒绝 (用户映射的安装面本就 4K 粒度, 见
+    /// [`Self::map_page_in_table_locked`]; 本判据是 API 契约锁, 拦截未来的
+    /// 1GiB 安装入口). aarch64 无 kview, 不适用 (EL1 视图直接镜像块描述符).
+    ///
+    /// # Errors
+    /// `size_type` 为 [`PageSize::Size1G`] 且 `virt` 落在用户半区 (`PML4[0..255]`)
+    /// 时返回 `Err`; 其余情形 `Ok`.
+    pub fn reject_user_1g_huge(virt: VirtAddr, size_type: PageSize) -> Result<(), &'static str> {
+        if size_type == PageSize::Size1G && virt.pml4_idx() < 256 {
+            Err("user 1GiB huge pages are rejected (D-1 fail-closed)")
+        } else {
+            Ok(())
+        }
+    }
+
     /// 映射大页 (2MB/1GB, 或退回 4KB) 到内核页表, 并累加映射计数.
     ///
     /// # Errors
+    /// 当 `virt` 落在用户半区且 `size_type` 为 1GiB 时返回
+    /// `Err("user 1GiB huge pages are rejected (D-1 fail-closed)")`
+    /// (见 [`Self::reject_user_1g_huge`]);
     /// 当 `virt`/`phys` 未按 `size_type` 对齐时返回 `Err("Address not aligned for huge page")`;
     /// 其余错误同 `map_page` (VMM 未初始化或中间页表分配失败);
     /// 2MB/1GB 映射在对应目录条目已被拆分为页表时也会返回 `Err`.
@@ -230,6 +252,7 @@ impl VirtualMemoryManager {
         flags: PageFlags,
         size_type: PageSize,
     ) -> Result<(), &'static str> {
+        Self::reject_user_1g_huge(virt, size_type)?;
         if !size_type.is_aligned(virt.0) || !size_type.is_aligned(phys.0) {
             return Err("Address not aligned for huge page");
         }
@@ -1172,6 +1195,17 @@ impl VirtualMemoryManager {
         if boundary == 0 || boundary > 512 {
             return None;
         }
+        // D-1 护栏 (fail-closed): 恒等窗上界一旦越过用户 ELF 装载基址
+        // (`USER_CODE_BASE`), 用户映射会被恒等别名遮蔽 (I4 代理面失真).
+        // 与其静默失真, 不如拒绝创建进程页表 —— 内核映像重新长回
+        // `USER_CODE_BASE` 之下前, 进程创建持续 fail-closed.
+        let identity_end = kernel_end.div_ceil(HUGE_PAGE_2M_SIZE) * HUGE_PAGE_2M_SIZE;
+        if identity_end > crate::privileged::config::memory::USER_CODE_BASE {
+            crate::klog_boot_info!(
+                "[VMM] kview build refused: kernel identity window end exceeds USER_CODE_BASE (D-1 guard)"
+            );
+            return None;
+        }
         let kernel_pml4 = KERNEL_PML4.load(Ordering::Acquire);
         if kernel_pml4 == 0 {
             return None;
@@ -1203,8 +1237,10 @@ impl VirtualMemoryManager {
     /// kview 是**本进程在内核态运行时的 CR3** (替代全局 `KERNEL_PML4`), 结构与
     /// aarch64 的 EL1 视图同构:
     /// - `PML4[0]` → 私有 PDPT; `PDPT[0]` → 私有 PD (boot `pd_low` 全量拷贝,
-    ///   保住内核映像在低 VMA 的取指/取数); `PDPT[1..512]` 拷贝 boot `pdpt_low`
-    ///   (1..4GiB 恒等, 其余 0);
+    ///   保住内核映像在低 VMA 的取指/取数 —— 内核入口/IDT 路径会在低半区
+    ///   LMA 别名上取指与做 RIP 相对寻址, 恒等窗是其物质基础; D-1 已把该窗
+    ///   收敛为「内核映像窗」并配越界 fail-closed 护栏, 见 `boot_identity_tables`).
+    ///   `PDPT[1..512]` 拷贝 boot `pdpt_low` (1..4GiB 恒等, 其余 0);
     /// - `PML4[1..256)` 原值镜像用户 PML4E (下级表**共享**, 故运行期 map/unmap/COW
     ///   对叶子的改动天然双视图可见);
     /// - 低半区 PDE 级: 用户 `pd_idx >= boundary` 的 present 项镜像到私有 PD,
@@ -1213,8 +1249,9 @@ impl VirtualMemoryManager {
     ///   `map_page_internal` 的 `pml4_idx >= 256` 门);
     /// - 双方 `PML4[511]` 写入互指标记 (bit0=0, 硬件不可见).
     ///
-    /// 用户 `PDPT[0]` 为 1GiB 大页时无法按 PDE 粒度镜像, 保持私有恒等 PD
-    /// (SIMPLIFIED, 见函数体内注释).
+    /// 用户 `PDPT[0]` 为 1GiB 大页时无法按 PDE 粒度镜像 —— D-1 对用户 1GiB 大页
+    /// fail-closed 拒绝 (见 [`Self::reject_user_1g_huge`]), 命中即返回 `None`
+    /// (不创建进程页表), 不再以 boot 恒等映射兜底.
     pub(crate) fn build_kernel_view_for_user_root_locked(user_pml4: u64) -> Option<u64> {
         if user_pml4 == 0 {
             return None;
@@ -1227,6 +1264,25 @@ impl VirtualMemoryManager {
         // SAFETY: user_pml4 是有效用户页表根 (调用方产物); 仅读一个槽位.
         if unsafe { user_pml4_v.add(KVIEW_LINK_SLOT).read_volatile() } != 0 {
             return None;
+        }
+
+        // D-1 裁定 (fail-closed): 用户 `PDPT[0]` 为 1GiB 大页时无法按 PDE 粒度镜像,
+        // 不再以 boot 恒等兜底 —— 直接拒绝创建进程页表. 常规安装面已被
+        // [`Self::reject_user_1g_huge`] 拦截, 此处是防御纵深.
+        // SAFETY: user_pml4 是有效用户页表根 (调用方产物); 仅读, 下级帧地址
+        // 经 present 校验后取帧位, 不解引用未校验指针.
+        unsafe {
+            let pml4e0 = user_pml4_v.read_volatile();
+            if pml4e0 & PAGE_PRESENT != 0 {
+                let user_pdpt = PhysAddr(pml4e0 & PHYS_ADDR_MASK).to_virt().0 as *const u64;
+                let pdpte0 = user_pdpt.add(0).read_volatile();
+                if pdpte0 & PAGE_PRESENT != 0 && pdpte0 & PAGE_HUGE != 0 {
+                    crate::klog_boot_info!(
+                        "[VMM] kview build: user PDPT[0] 1GiB huge rejected (D-1 fail-closed)"
+                    );
+                    return None;
+                }
+            }
         }
 
         let pmm = get_pmm();
@@ -1298,11 +1354,7 @@ impl VirtualMemoryManager {
                         }
                     }
                 }
-                // SIMPLIFIED: 用户 PDPT[0] 为 1GiB 大页时无法按 PDE 粒度镜像;
-                // 影响面: 该进程低 1GiB 内的 1GB 大页映射在内核上下文不可见
-                // (内核仍可经 KERNEL_BASE 直映访问物理页, 用户态自身不受影响);
-                // 何时需扩展: 用户态 1GB 大页成为常态时改为整段镜像 PDPTE,
-                // 需先保证内核映像/引导代码不在该 1GiB 段内取指取数.
+                // 1GiB 大页已在构建前置守卫 fail-closed 拒绝 (D-1), 此处无需兜底.
             }
 
             // 5. 双向关联标记 (bit0=0 ⇒ 硬件视为非 present).
