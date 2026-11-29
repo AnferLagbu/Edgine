@@ -39,6 +39,8 @@ make test-kernel-host              # 内核单元测试 (host 侧 #[cfg(test)] �
 ./scripts/qemu_boot_test.sh x86_64 # QEMU 集成 (改动 boot 时必跑)
 ```
 
+> **pre-push 双架构构建门禁**（根治"只验单架构推送"漏验，如 dda7b653 案）：`scripts/git-hooks/pre-push` 在每次 `git push` 前强制 `boot_module_build aarch64` + `boot_module_build x86_64`，任一失败即拒绝推送（日志 `other/build/log/prepush_*.log`）。克隆仓库后安装一次：`cp scripts/git-hooks/pre-push .git/hooks/pre-push && chmod +x .git/hooks/pre-push`。**该门禁只是最低构建线，不替代 §2.3 七条全门槛**；紧急绕过 `git push --no-verify` 须知情且经 用户 同意。
+
 > **用户态产物按架构分目录**（S-6 三条防线）：产物落 `other/build/<arch>/user/`，两架构互不覆盖。**D4 严格零嵌入后内核镜像不再 `include_bytes!` 任何用户态字节**——init / initramfs cpio / wasm 桩一律由引导器作 **boot-module** 交付（x86_64 GRUB `module2` → multiboot2 tag 3；aarch64 QEMU `-initrd` / U-Boot extlinux `initrd` 行 → DTB `/chosen` 的 `linux,initrd-start/end`），内核经 `privileged::boot::initrd_blob()` 取当前有效区（与引导窗相交时已被 PMM 早期搬移到互斥新址）。三层防线缺一不可：`scripts/qemu_boot_test.sh` 启 QEMU 前跑 `scripts/verify_image_arch.py`（**硬判据 = 产物 ELF 头 `e_machine`**；「镜像逐字节包含产物」自零嵌入起降为**信息提示**——不含即合规，`kernel.flat` 尺寸**不是**架构判据），不符即 fail；内核侧 `privileged::proc::elf::verify::EXPECTED_E_MACHINE` 只接受本编译期目标架构的 ELF；`src/kernel/build.rs` 的 `cargo:rerun-if-changed` 必须给**绝对路径**（相对路径以包根 `src/kernel` 为基准，与 `include_bytes!` 不同源，会静默失效）——该防线现只作用于唯一仍嵌入的产物 `other/build/x86_64/stage1.bin`（x86_64 引导码，非用户态）。工具自测：`python3 scripts/tests/verify_image_arch_selftest.py`。
 
 > **内核产物按架构分目录**（P-10，与 S-6 同构）：`kernel.bin` / `kernel.flat` / `kernel-aarch64.img` / `kernel.map` / 中间 `.o` / `stage1.bin` / ISO 一律落 `other/build/<arch>/`，两架构互不覆盖。由此 `./ci/build.sh all` **两个架构都链接**（aarch64 的链接期错误不再被「只链主架构」掩盖），FP-06 审计（`scripts/audit_aarch64_kernel_fp_free.py`）直读 `other/build/aarch64/kernel.bin`，不再有「先跑 `./ci/build.sh aarch64`」的顺序耦合；为共用路径设计的 `arch-switch-clean` / `log/.arch` 戳记 / `sync_make_state` 三重补丁随之退役。产物**内容**自检仍由 `verify_image_arch.py` 承担。
@@ -204,6 +206,8 @@ Q1: 该功能必须 unsafe 吗（直接碰硬件/页表/裸内存）？
 - 在未查询状态下硬编码 `origin` / `main` / `git push` / `git pull --rebase` 等命令
 - 假设远程默认分支是 `main`（可能是 `master` / `develop` 等）
 - 假设 remote 名称（可能是 `origin` / `upstream` / 其他）
+
+**push 触发 pre-push 门禁（预期行为）**：`git push` 会先执行 `scripts/git-hooks/pre-push` 的双架构构建门禁（详见 §2.1），耗时增加属正常；被拒绝时按 hook 输出读 `other/build/log/prepush_*.log` 定位，**不得**以 `--no-verify` 绕过了事（绕过须用户知情同意）。
 
 **示例**（流程而非命令模板）：
 
