@@ -198,8 +198,10 @@ unsafe fn copy_trampoline() {
     // + 6 字节填充 + 54 字节 ApStartupInfo 预留槽 + 全部引导代码」; 二者是同一 section 内
     // 按序放置的代码符号, 取址只读不解引用, 区间恒有效且 end >= start, 故 `src.add(i)` /
     // `dst.add(i)` 在 i ∈ [0, size) 内均不越界.
-    // 目的址 TRAMPOLINE_BASE = 0x8000 是**物理地址直接当 VA 用**, 依赖 boot 期低半区恒等
-    // 映射; 该页不会被 PMM 分配出去 —— `pmm::mark_reserved_pages` 把 [0, kernel_end] 的
+    // 目的址 TRAMPOLINE_BASE = 0x8000 是 trampoline 的**物理**落点; BSP 写侧经
+    // `phys_to_virt` 高半区直射区别名访问 (决策 D 批次 0: 不依赖低半区恒等窗), AP 侧
+    // (实模式 / MMU 关闭阶段) 仍按物理地址寻址, 两者落到同一物理页.
+    // 该页不会被 PMM 分配出去 —— `pmm::mark_reserved_pages` 把 [0, kernel_end] 的
     // 全部页置已用, 而内核 LMA 起点 0x100000 (link/x86_64.ld) ⇒ page 8 恒在预留面内.
     // 目的址必须恰为 0x8000: trampoline 以绝对地址寻址 info 槽 (`SINFO_BASE equ 0x8008`),
     // 且 SIPI vector 0x08 ⇒ AP 从 0x08 << 12 = 0x8000 取指, 二者与本常量同源.
@@ -211,7 +213,7 @@ unsafe fn copy_trampoline() {
         let src = ap_trampoline_start as *const u8;
         let end = ap_trampoline_end as *const u8;
         let size = end as usize - src as usize;
-        let dst = TRAMPOLINE_BASE as *mut u8;
+        let dst = crate::privileged::mm::phys_to_virt(TRAMPOLINE_BASE) as *mut u8;
 
         for i in 0..size {
             dst.add(i).write_volatile(src.add(i).read_volatile());
@@ -296,7 +298,8 @@ unsafe fn start_ap(lapic_id: u32, cpu_index: u32) {
         let gdt_ptr = super::gdt::get_gdt_ptr();
         let entry_addr = ap_entry as *const () as u64;
 
-        let info = (TRAMPOLINE_BASE + AP_INFO_OFFSET) as *mut ApStartupInfo;
+        let info = crate::privileged::mm::phys_to_virt(TRAMPOLINE_BASE + AP_INFO_OFFSET)
+            as *mut ApStartupInfo;
         (*info).cr3 = cr3_val;
         (*info).entry = entry_addr;
         (*info).gdt_limit = gdt_ptr.limit;
@@ -320,8 +323,9 @@ unsafe fn start_ap(lapic_id: u32, cpu_index: u32) {
         // 等待 AP 就绪 (最多 100ms), volatile 读取跨 CPU 写入.
         // ready/done 偏移由 Rust 端 offset_of! 计算, 与 trampoline.asm SINFO_* 符号互校
         // (DECISION-050: 单一来源, 避免 magic 偏移扩散).
-        let ready_ptr: *const u32 =
-            (TRAMPOLINE_BASE + AP_INFO_OFFSET + READY_OFFSET as u64) as *const u32;
+        let ready_ptr: *const u32 = crate::privileged::mm::phys_to_virt(
+            TRAMPOLINE_BASE + AP_INFO_OFFSET + READY_OFFSET as u64,
+        ) as *const u32;
         let mut ready = false;
         let mut ready_deadline =
             crate::privileged::timer::Deadline::after_ms(READY_TIMEOUT_MS, READY_TIMEOUT_LOOPS);
@@ -338,8 +342,9 @@ unsafe fn start_ap(lapic_id: u32, cpu_index: u32) {
 
         if ready {
             // AP 已就绪，等待 ap_entry 完成 per-CPU GDT+TSS 初始化
-            let done_ptr: *const u32 =
-                (TRAMPOLINE_BASE + AP_INFO_OFFSET + DONE_OFFSET as u64) as *const u32;
+            let done_ptr: *const u32 = crate::privileged::mm::phys_to_virt(
+                TRAMPOLINE_BASE + AP_INFO_OFFSET + DONE_OFFSET as u64,
+            ) as *const u32;
             let mut entry_deadline = crate::privileged::timer::Deadline::after_ms(
                 AP_ENTRY_TIMEOUT_MS,
                 AP_ENTRY_TIMEOUT_LOOPS,
@@ -403,10 +408,12 @@ extern "C" fn ap_entry(lapic_id: u32) -> ! {
 
     // SAFETY: `TRAMPOLINE_BASE + AP_INFO_OFFSET` (0x8008) 指向 `copy_trampoline` 已拷入
     // 的 `ApStartupInfo`: 该结构 `repr(C, packed)` 54 字节, 编译期 size 断言与 asm
-    // SINFO_* 偏移互校; 该页在低半区恒等映射内 (AP 当前 MMU 关闭, 以物理地址访问),
-    // `read_volatile` 整体读取避免撕裂, 且只读.
+    // SINFO_* 偏移互校; trampoline32 已装载 `SINFO_CR3` (全局内核根表) 并开分页后才
+    // 跳入本函数, 解引用经 `phys_to_virt` 直射区别名 (决策 D 批次 0: 不依赖低半区恒等
+    // 窗), `read_volatile` 整体读取避免撕裂, 且只读.
     let cpu_index = unsafe {
-        ((TRAMPOLINE_BASE + AP_INFO_OFFSET) as *const ApStartupInfo)
+        (crate::privileged::mm::phys_to_virt(TRAMPOLINE_BASE + AP_INFO_OFFSET)
+            as *const ApStartupInfo)
             .read_volatile()
             .cpu_index
     };
@@ -492,12 +499,15 @@ extern "C" fn ap_entry(lapic_id: u32) -> ! {
     crate::privileged::timer::clockevent::arm_local();
 
     // SAFETY: TRAMPOLINE_BASE + AP_INFO_OFFSET + DONE_OFFSET 是 AP 握手内存布局中
-    // 预留的 done 标志位, BSP 已映射该物理页, 写入对齐 u32 安全.
+    // 预留的 done 标志位, 解引用经 `phys_to_virt` 直射区别名 (决策 D 批次 0: 不依赖低
+    // 半区恒等窗), 写入对齐 u32 安全.
     // DONE_OFFSET 由 Rust 端 offset_of! 计算, 与 BSP 等待逻辑共享同一来源 (DECISION-050).
     // 此时本核 GDT/TSS/IDT 与运行队列/调度器均已就绪, BSP 的 done 等待成功
     // 即代表 AP 完成注册上线.
     unsafe {
-        let done_ptr = (TRAMPOLINE_BASE + AP_INFO_OFFSET + DONE_OFFSET as u64) as *mut u32;
+        let done_ptr = crate::privileged::mm::phys_to_virt(
+            TRAMPOLINE_BASE + AP_INFO_OFFSET + DONE_OFFSET as u64,
+        ) as *mut u32;
         core::ptr::write_volatile(done_ptr, 1);
     }
 

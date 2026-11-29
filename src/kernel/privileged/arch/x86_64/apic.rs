@@ -90,20 +90,29 @@ fn wrmsr(msr: u32, value: u64) {
 /// 读取 APIC 寄存器 (`reg` 为相对 MMIO 基址的偏移)。
 pub fn apic_read(reg: u32) -> u32 {
     let base = APIC_BASE.load(Ordering::Acquire);
-    // SAFETY: `APIC_BASE` 在 `init()` 中由 `rdmsr(APIC_BASE_MSR)` 取出并 store, 指向
-    // 已由恒等映射覆盖的 LAPIC MMIO 帧; `reg` 为 4 的倍数 (APIC 寄存器偏移), u32
-    // 访问自然对齐; `read_volatile` 只读且不被优化消除.
-    unsafe { core::ptr::read_volatile((base + u64::from(reg)) as *const u32) }
+    // SAFETY: `APIC_BASE` 在 `init()` 中由 `rdmsr(APIC_BASE_MSR)` 取出并 store, 是
+    // LAPIC MMIO 帧物理地址; 解引用经 `phys_to_virt` 高半区直射区别名 (决策 D 批次 0:
+    // 不依赖低半区恒等窗, 与当前 CR3 是全局根表还是 kview 无关); `reg` 为 4 的倍数
+    // (APIC 寄存器偏移), u32 访问自然对齐; `read_volatile` 只读且不被优化消除.
+    unsafe {
+        core::ptr::read_volatile(
+            crate::privileged::mm::phys_to_virt(base + u64::from(reg)) as *const u32,
+        )
+    }
 }
 
 /// 写入 APIC 寄存器 (`reg` 为相对 MMIO 基址的偏移)。
 pub fn apic_write(reg: u32, value: u32) {
     let base = APIC_BASE.load(Ordering::Acquire);
-    // SAFETY: 与 `apic_read` 同一已映射 LAPIC MMIO 帧与 4 字节对齐前提; 差别是
+    // SAFETY: 与 `apic_read` 同一 LAPIC MMIO 帧与 4 字节对齐前提 (解引用同样经
+    // `phys_to_virt` 直射区别名, 不依赖低半区恒等窗); 差别是
     // `write_volatile` 写设备状态 (会改变中断配置), 写入次序由各调用点的 APIC
     // 时序要求保证, 本函数只负责发出单次 MMIO 写.
     unsafe {
-        core::ptr::write_volatile((base + u64::from(reg)) as *mut u32, value);
+        core::ptr::write_volatile(
+            crate::privileged::mm::phys_to_virt(base + u64::from(reg)) as *mut u32,
+            value,
+        );
     }
 }
 

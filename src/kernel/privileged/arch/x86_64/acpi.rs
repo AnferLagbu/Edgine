@@ -234,10 +234,11 @@ fn rsdp_offset_in_mb2(blob: &[u8]) -> Option<usize> {
 }
 
 fn find_rsdp_from_mb2(mb2_ptr: u64) -> Option<u64> {
-    let ptr = mb2_ptr as *const u8;
+    // 解引用经 `phys_to_virt` 高半区直射区别名 (决策 D 批次 0: 不依赖低半区恒等窗)
+    let ptr = crate::privileged::mm::phys_to_virt(mb2_ptr) as *const u8;
     // SAFETY: MB2 信息块由引导器装入, 经 PMM 早期预留 (label "mb2-info") 后生命周期
-    // 覆盖内核运行; 首 4 字节为 total_size. 启动期低半区恒等映射覆盖 0-4 GiB, 而
-    // MB2 spec 保证引导器把信息块放在 4 GiB 以下, 故物理地址可直读.
+    // 覆盖内核运行; 首 4 字节为 total_size. MB2 spec 保证引导器把信息块放在 4 GiB
+    // 以下, 经直射区别名可达, 故可按 VA 读取.
     let total_size = unsafe { ptr.cast::<u32>().read_unaligned() } as usize;
     // SAFETY: 同上; total_size 由引导器写入并描述整块长度, 只读借用且无别名写.
     let blob = unsafe { core::slice::from_raw_parts(ptr, total_size) };
@@ -252,10 +253,10 @@ fn find_rsdp_from_mb2(mb2_ptr: u64) -> Option<u64> {
 
 fn scan_ebda() -> Option<u64> {
     // EBDA 基址存于 BDA (BIOS Data Area) 偏移 0x40E
-    let bda_ptr = 0x400 as *const u16;
+    let bda_ptr = crate::privileged::mm::phys_to_virt(0x400) as *const u16;
     // SAFETY: 读 BIOS 数据区 (BDA) 偏移 0x40E 的 u16 (EBDA 段基址): 0x400..0x4FF
-    // 属启动恒等映射覆盖的低 1MB 固件区, `0x40E` 是 2 的倍数故 u16 访问自然对齐;
-    // `read_volatile` 只读, 不构造引用.
+    // 属低 1MB 固件区, 经 `phys_to_virt` 直射区别名可达 (决策 D 批次 0: 不依赖低半区
+    // 恒等窗); `0x40E` 是 2 的倍数故 u16 访问自然对齐; `read_volatile` 只读, 不构造引用.
     unsafe {
         let ebda_seg = bda_ptr.add(0x40E / 2).read_volatile();
         if ebda_seg == 0 {
@@ -292,9 +293,10 @@ fn scan_memory_range(start: u64, len: u64) -> Option<u64> {
 /// 扫描面逐 16 字节试候选, 故先只读 20 字节 (v1 面) 以压低 ROM 扫描开销;
 /// MB2 内联副本面另按 [`rsdp_bytes_valid`] 校验 (含 v2 扩展面).
 fn is_valid_rsdp(addr: u64) -> bool {
-    let ptr = addr as *const u8;
+    let ptr = crate::privileged::mm::phys_to_virt(addr) as *const u8;
     // SAFETY: `addr` 只来自 `scan_memory_range` (EBDA 与 BIOS ROM 两个扫描窗都走它),
-    // 其循环以 `addr + 36 <= end` 保证窗内余量; 该区在启动恒等映射内.
+    // 其循环以 `addr + 36 <= end` 保证窗内余量; 该区经 `phys_to_virt` 直射区别名可达
+    // (决策 D 批次 0: 不依赖低半区恒等窗).
     // `[u8; 8]` 对齐为 1, 随后 20 次单字节 `read_volatile` 均不越界; 全程只读.
     unsafe {
         // "RSD PTR " 签名字符串
@@ -317,25 +319,26 @@ fn is_valid_rsdp(addr: u64) -> bool {
 // ============================================================================
 
 fn get_rsdt(rsdp: u64) -> Option<&'static SdtHeader> {
-    let ptr = rsdp as *const u8;
+    let ptr = crate::privileged::mm::phys_to_virt(rsdp) as *const u8;
     // SAFETY: `rsdp` 是 `find_rsdp` 返回且经 `is_valid_rsdp` 校验签名与 v1 校验和的
-    // 候选地址; 此处只读 +15 (revision) 与 +24/+16 (XSDT/RSDT 表地址), 表地址字段用
-    // `read_unaligned` 避开 packed 布局的对齐要求. 表地址指向固件 ACPI 表, 位于启动
-    // 恒等映射的低区窗口; 后续只读表头 `SdtHeader` (36 字节).
+    // 候选地址; 解引用统一经 `phys_to_virt` 直射区别名 (决策 D 批次 0: 不依赖低半区
+    // 恒等窗); 只读 +15 (revision) 与 +24/+16 (XSDT/RSDT 表地址), 表地址字段用
+    // `read_unaligned` 避开 packed 布局的对齐要求. 表地址是固件 ACPI 表**物理地址**,
+    // 取引用前同样换算直射区别名; 后续只读表头 `SdtHeader` (36 字节).
     unsafe {
         let revision = ptr.add(15).read_volatile();
         if revision >= 2 {
             // XSDT (64 位指针, 仅在 revision >= 2 中出现)
             let xsdt_addr = ptr.add(24).cast::<u64>().read_unaligned();
             if xsdt_addr != 0 {
-                return Some(&*(xsdt_addr as *const SdtHeader));
+                return Some(&*(crate::privileged::mm::phys_to_virt(xsdt_addr) as *const SdtHeader));
             }
         }
 
         // RSDT (32-bit pointers)
         let rsdt_addr = u64::from(ptr.add(16).cast::<u32>().read_unaligned());
         if rsdt_addr != 0 {
-            Some(&*(rsdt_addr as *const SdtHeader))
+            Some(&*(crate::privileged::mm::phys_to_virt(rsdt_addr) as *const SdtHeader))
         } else {
             None
         }
@@ -430,7 +433,7 @@ pub fn parse_madt(multiboot2_info_ptr: u64) -> bool {
         return false;
     };
 
-    let rsdp_ptr = rsdp as *const u8;
+    let rsdp_ptr = crate::privileged::mm::phys_to_virt(rsdp) as *const u8;
     // SAFETY: 指针指向已通过 BIOS/ACPI 探测验证的物理地址; volatile 访问保证不被编译器重排
     let revision = unsafe { rsdp_ptr.add(15).read_volatile() };
     // SAFETY: `const` 指向 ACPI/BIOS 探测过的物理地址; 只读访问
@@ -463,7 +466,7 @@ pub fn parse_madt(multiboot2_info_ptr: u64) -> bool {
                 continue;
             }
 
-            let header = &*(madt_ptr as *const SdtHeader);
+            let header = &*(crate::privileged::mm::phys_to_virt(madt_ptr) as *const SdtHeader);
             if header.signature == *b"APIC" {
                 parse_madt_entries(madt_ptr);
                 MADT_BASE.store(madt_ptr, Ordering::Release);
@@ -482,14 +485,14 @@ pub fn parse_madt(multiboot2_info_ptr: u64) -> bool {
 }
 
 fn parse_madt_entries(madt_ptr: u64) {
+    // 全函数解引用统一经 `phys_to_virt` 直射区别名 (决策 D 批次 0: 不依赖低半区恒等窗)
+    let madt_va = crate::privileged::mm::phys_to_virt(madt_ptr);
     // SAFETY: `madt_ptr` 指向已验证有效的 ACPI/BIOS 表头 (长度 ≥ sizeof(MadtHeader)); 只读访问
-    let madt = unsafe { &*(madt_ptr as *const MadtHeader) };
+    let madt = unsafe { &*(madt_va as *const MadtHeader) };
     let lapic_base = u64::from(madt.local_apic_addr);
 
-    let entries_start =
-        crate::privileged::glue::usize_from_u64(madt_ptr) + core::mem::size_of::<MadtHeader>();
-    let entries_end =
-        crate::privileged::glue::usize_from_u64(madt_ptr) + madt.header.length as usize;
+    let entries_start = madt_va as usize + core::mem::size_of::<MadtHeader>();
+    let entries_end = madt_va as usize + madt.header.length as usize;
 
     let mut offset = entries_start;
     while offset + 2 <= entries_end {
@@ -702,8 +705,11 @@ pub fn get_lapic_base() -> u64 {
     if !MADT_FOUND.load(Ordering::Acquire) {
         return 0;
     }
-    // SAFETY: `const` 指向 ACPI/BIOS 探测过的物理地址; 只读访问
-    let madt = unsafe { &*(MADT_BASE.load(Ordering::Acquire) as *const MadtHeader) };
+    // SAFETY: `MADT_BASE` 存表物理地址, 解引用经 `phys_to_virt` 直射区别名
+    // (决策 D 批次 0); 只读访问
+    let madt = unsafe {
+        &*(crate::privileged::mm::phys_to_virt(MADT_BASE.load(Ordering::Acquire)) as *const MadtHeader)
+    };
     u64::from(madt.local_apic_addr)
 }
 
@@ -804,8 +810,9 @@ pub fn has_fadt() -> bool {
 /// 只读取 `FADT_MIN_LEN` 覆盖的前缀字段, 故 ACPI 1.0 短表 (116 字节) 亦合法.
 fn parse_fadt(fadt_ptr: u64, table_len: usize) {
     debug_assert!(table_len >= FADT_MIN_LEN);
-    // SAFETY: `fadt_ptr` 指向长度 ≥ FADT_MIN_LEN 的 ACPI 表; 此处只读前缀字段
-    let fadt = unsafe { &*(fadt_ptr as *const Fadt) };
+    // SAFETY: `fadt_ptr` 指向长度 ≥ FADT_MIN_LEN 的 ACPI 表; 解引用经 `phys_to_virt`
+    // 直射区别名 (决策 D 批次 0); 此处只读前缀字段
+    let fadt = unsafe { &*(crate::privileged::mm::phys_to_virt(fadt_ptr) as *const Fadt) };
     FADT_ADDR.store(fadt_ptr, Ordering::Release);
     FADT_LEN.store(fadt.header.length, Ordering::Release);
     FADT_FOUND.store(true, Ordering::Release);
@@ -839,8 +846,11 @@ pub fn acpi_shutdown() -> ! {
         }
     }
 
-    // SAFETY: `const` 指向 ACPI/BIOS 探测过的物理地址; 只读访问
-    let fadt = unsafe { &*(FADT_ADDR.load(Ordering::Acquire) as *const Fadt) };
+    // SAFETY: `FADT_ADDR` 存表物理地址, 解引用经 `phys_to_virt` 直射区别名
+    // (决策 D 批次 0); 只读访问
+    let fadt = unsafe {
+        &*(crate::privileged::mm::phys_to_virt(FADT_ADDR.load(Ordering::Acquire)) as *const Fadt)
+    };
     let pm1a_cnt = fadt.pm1a_cnt_blk;
     let pm1_cnt_len = fadt.pm1_cnt_len;
 
@@ -969,8 +979,9 @@ pub fn acpi_reboot() -> ! {
 
         // 方式1: 通过 Reset Register (ACPI 2.0+; ACPI 1.0 短表无该字段)
         if fadt_len >= FADT_RESET_MIN_LEN {
-            // SAFETY: `fadt_ptr` 指向长度 ≥ FADT_RESET_MIN_LEN 的 ACPI 表; 只读访问
-            let fadt = unsafe { &*(fadt_ptr as *const Fadt) };
+            // SAFETY: `fadt_ptr` 指向长度 ≥ FADT_RESET_MIN_LEN 的 ACPI 表; 解引用经
+            // `phys_to_virt` 直射区别名 (决策 D 批次 0); 只读访问
+            let fadt = unsafe { &*(crate::privileged::mm::phys_to_virt(fadt_ptr) as *const Fadt) };
 
             // `Fadt` 是 `repr(C, packed)`, 逐字段按值拷出 (不构造打包字段引用).
             let reset_reg = fadt.reset_reg;
@@ -1073,8 +1084,9 @@ pub struct HpetInfo {
 static HPET_INFO: IrqSpinLock<Option<HpetInfo>> = IrqSpinLock::new(None);
 
 fn parse_hpet(hpet_ptr: u64) {
-    // SAFETY: `hpet_ptr` 指向已验证有效的 ACPI/BIOS 表头 (长度 ≥ sizeof(HpetTable)); 只读访问
-    let hpet = unsafe { &*(hpet_ptr as *const HpetTable) };
+    // SAFETY: `hpet_ptr` 指向已验证有效的 ACPI/BIOS 表头 (长度 ≥ sizeof(HpetTable));
+    // 解引用经 `phys_to_virt` 直射区别名 (决策 D 批次 0); 只读访问
+    let hpet = unsafe { &*(crate::privileged::mm::phys_to_virt(hpet_ptr) as *const HpetTable) };
 
     // 通用地址结构: [0]=space_id, [4..12]=64 位基址 (低 32 位非零的机器亦正确)
     let base_addr = u64::from_le_bytes([
@@ -1243,7 +1255,7 @@ pub fn parse_all_tables(multiboot2_info_ptr: u64) -> bool {
         return false;
     };
 
-    let rsdp_ptr = rsdp as *const u8;
+    let rsdp_ptr = crate::privileged::mm::phys_to_virt(rsdp) as *const u8;
     // SAFETY: 指针指向已通过 BIOS/ACPI 探测验证的物理地址; volatile 访问保证不被编译器重排
     let revision = unsafe { rsdp_ptr.add(15).read_volatile() };
     // SAFETY: `const` 指向 ACPI/BIOS 探测过的物理地址; 只读访问
@@ -1279,8 +1291,9 @@ pub fn parse_all_tables(multiboot2_info_ptr: u64) -> bool {
             continue;
         }
 
-        // SAFETY: `table_ptr` 指向已验证有效的 ACPI/BIOS 表头 (长度 ≥ sizeof(SdtHeader)); 只读访问
-        let header = unsafe { &*(table_ptr as *const SdtHeader) };
+        // SAFETY: `table_ptr` 指向已验证有效的 ACPI/BIOS 表头 (长度 ≥ sizeof(SdtHeader));
+        // 解引用经 `phys_to_virt` 直射区别名 (决策 D 批次 0); 只读访问
+        let header = unsafe { &*(crate::privileged::mm::phys_to_virt(table_ptr) as *const SdtHeader) };
         let table_len = header.length as usize;
 
         if header.signature == *b"APIC" {

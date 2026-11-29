@@ -371,8 +371,11 @@ pub const PHYSICAL_BASE: u64 = 0x0000_0000_0000_0000_u64;
 
 /// 内核直射区 (`phys_to_virt(PA) = PA + KERNEL_BASE`) 覆盖的物理地址上界 (不含).
 ///
-/// `x86_64`: boot 页表在 `PML4[0]` 与 `PML4[256]` 各建 4 GiB 恒等映射, 故直射区
-/// 覆盖 `[0, 4 GiB)`; 超出部分未映射, 不能用 `phys_to_virt` 访问.
+/// `x86_64`: boot 页表在 `PML4[0]` (pd_low{,2,3,4}) 与 `PML4[256]` (pd_high{,2,3,4})
+/// 各建 4 GiB 恒等映射, 故直射区覆盖 `[0, 4 GiB)`; 超出部分未映射, 不能用
+/// `phys_to_virt` 访问. 【2026-11-29 决策 D 批次 0】补足前 `PML4[256]` 实际只建
+/// 1 GiB (单 pd_high), 本注释宣称的 4 GiB 属文档漂移 —— LAPIC/IOAPIC 帧
+/// (0xFEE0_0000 / 0xFEC0_0000) 的直射别名曾 #PF, 由 boot.asm 补 pd_high2/3/4 修正.
 /// aarch64: `TTBR0`/`TTBR1` 复用同一 4 级根, 低 1 GiB 为 Device、次 1 GiB 为
 /// DRAM (Normal), 直射区覆盖 `[0, 2 GiB)`.
 ///

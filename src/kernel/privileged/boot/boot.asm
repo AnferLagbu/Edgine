@@ -64,6 +64,14 @@ pd_low4:
     resb 4096
 pd_high:
     resb 4096
+; 决策 D 批次 0: 直射区 (PML4[256]) 由 1 GiB 补足为 4 GiB, 与 pdpt_low 同覆盖,
+; 使 LAPIC (0xFEE00000) / IOAPIC (0xFEC00000) 等 MMIO 帧的 phys_to_virt 别名可达.
+pd_high2:
+    resb 4096
+pd_high3:
+    resb 4096
+pd_high4:
+    resb 4096
 gdt64:
     resb 30
 align 16
@@ -122,7 +130,7 @@ _start:
 
     lea edi, [ebx + (pml4 - _start)]
     xor eax, eax
-    mov ecx, 8192
+    mov ecx, 11264          ; 11 页 (pml4 + 2 pdpt + 4 pd_low + 4 pd_high) × 1024 dword
     rep stosd
 
     lea edi, [ebx + (pml4 - _start)]
@@ -165,6 +173,21 @@ _start:
     mov [edi], eax
     mov [edi + 4], edx
 
+    lea eax, [ebx + (pd_high2 - _start)]
+    or eax, 3
+    mov [edi + 8], eax
+    mov [edi + 12], edx
+
+    lea eax, [ebx + (pd_high3 - _start)]
+    or eax, 3
+    mov [edi + 16], eax
+    mov [edi + 20], edx
+
+    lea eax, [ebx + (pd_high4 - _start)]
+    or eax, 3
+    mov [edi + 24], eax
+    mov [edi + 28], edx
+
     lea edi, [ebx + (pd_low - _start)]
     mov eax, 0x83
     xor edx, edx
@@ -190,6 +213,47 @@ _start:
     add edi, 8
     dec ecx
     jnz .map_high
+
+    ; 决策 D 批次 0: 直射区补足 [1GiB, 4GiB) —— 与 pd_low2/3/4 同 PA 窗,
+    ; 恒等/直射两半区同属性 (0x83 = 2MiB 大页 | RW | Present).
+    lea edi, [ebx + (pd_high2 - _start)]
+    mov eax, 0x40000083
+    xor edx, edx
+    mov ecx, 512
+.map_high2:
+    mov [edi], eax
+    mov [edi + 4], edx
+    add eax, 0x200000
+    adc edx, 0
+    add edi, 8
+    dec ecx
+    jnz .map_high2
+
+    lea edi, [ebx + (pd_high3 - _start)]
+    mov eax, 0x80000083
+    xor edx, edx
+    mov ecx, 512
+.map_high3:
+    mov [edi], eax
+    mov [edi + 4], edx
+    add eax, 0x200000
+    adc edx, 0
+    add edi, 8
+    dec ecx
+    jnz .map_high3
+
+    lea edi, [ebx + (pd_high4 - _start)]
+    mov eax, 0xC0000083
+    xor edx, edx
+    mov ecx, 512
+.map_high4:
+    mov [edi], eax
+    mov [edi + 4], edx
+    add eax, 0x200000
+    adc edx, 0
+    add edi, 8
+    dec ecx
+    jnz .map_high4
 
     lea edi, [ebx + (pd_low2 - _start)]
     mov eax, 0x40000083
