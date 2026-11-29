@@ -21,12 +21,12 @@ static GFX_CONSOLE_PTR: AtomicPtr<GfxConsole> = AtomicPtr::new(core::ptr::null_m
 
 /// SMP 启用后关闭图形控制台同步镜像.
 ///
-/// GfxConsole 目前只有 BSP 单线程 boot 契约; 次核上前必须切断 klog 热路径,
+/// `GfxConsole` 目前只有 BSP 单线程 boot 契约; 次核上前必须切断 klog 热路径,
 /// 否则 `with_console` 会在多核下同时取得两个 `&mut GfxConsole` (别名 UB), 且
 /// 每行日志的整屏滚动会在 QEMU TCG 下累积成数 GB 的 guest memmove.
 static GFX_CONSOLE_SMP_DISABLED: AtomicBool = AtomicBool::new(false);
 
-/// 在启动 AP 之前关闭图形控制台镜像 (只关 GfxConsole, 串口不受影响).
+/// 在启动 AP 之前关闭图形控制台镜像 (只关 `GfxConsole`, 串口不受影响).
 pub fn disable_gfx_console_for_smp() {
     GFX_CONSOLE_SMP_DISABLED.store(true, Ordering::Release);
 }

@@ -697,7 +697,11 @@ impl IdtManager {
                     u64::from(vector),
                     (*frame).err_code,
                     (*frame).rip,
-                    if vector == 14 { super::safety::read_cr2() } else { 0 },
+                    if vector == 14 {
+                        super::safety::read_cr2()
+                    } else {
+                        0
+                    },
                 );
             }
 
@@ -820,7 +824,7 @@ impl IdtManager {
     }
 
     /// 执行恢复动作 (Phase 3 结构化错误处理)
-    fn execute_recovery_action(action: &RecoveryAction, _frame: &InterruptFrame) {
+    fn execute_recovery_action(action: &RecoveryAction, frame: &InterruptFrame) {
         match action {
             RecoveryAction::Recovered => {
                 // 成功恢复，无需额外操作
@@ -867,11 +871,11 @@ impl IdtManager {
                         -2 => {
                             // 已尝试过，拒绝循环 → panic
                             // vec=0xff 表示"本调用点未提供向量号"(区别于合法向量 0).
-                            Self::kernel_panic("Recovery already attempted", 0xff, _frame.rip);
+                            Self::kernel_panic("Recovery already attempted", 0xff, frame.rip);
                         }
                         _ => {
                             // Recovery 失败 → panic
-                            Self::kernel_panic("Domain recovery failed", 0xff, _frame.rip);
+                            Self::kernel_panic("Domain recovery failed", 0xff, frame.rip);
                         }
                     }
                 }
@@ -947,6 +951,7 @@ impl IdtManager {
             crate::privileged::proc::cpu_queue::run_pending_resched();
             #[cfg(target_arch = "x86_64")]
             {
+                // SAFETY: handle_irq 契约保证 frame 指向完整对齐的 InterruptFrame.
                 let f = unsafe { &*frame };
                 crate::privileged::idt::forensic::validate_irq_frame(b"irq-exit-ipi", f);
             }
@@ -996,6 +1001,7 @@ impl IdtManager {
             crate::privileged::proc::cpu_queue::run_pending_resched();
             #[cfg(target_arch = "x86_64")]
             {
+                // SAFETY: handle_irq 契约保证 frame 指向完整对齐的 InterruptFrame.
                 let f = unsafe { &*frame };
                 crate::privileged::idt::forensic::validate_irq_frame(b"irq-exit-msi", f);
             }
@@ -1066,6 +1072,7 @@ impl IdtManager {
             crate::privileged::proc::cpu_queue::run_pending_resched();
             #[cfg(target_arch = "x86_64")]
             {
+                // SAFETY: handle_irq 契约保证 frame 指向完整对齐的 InterruptFrame.
                 let f = unsafe { &*frame };
                 crate::privileged::idt::forensic::validate_irq_frame(b"irq-exit-legacy", f);
             }

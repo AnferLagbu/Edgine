@@ -682,6 +682,12 @@ impl PendingReports {
     /// 不受影响, 不丢判定); 何时需扩展 = 单 op 可能贡献多于容量条报告时
     /// (当前上限 = 持有深度 + 2, 与容量同式, 实际不可达)。
     fn record(&mut self, report: PendingReport) {
+        // 前缀密排契约 (emit_all 以首个 `Idle` 为终止符) 的可执行锁: 空槽不得入队。
+        // `Idle` 的值构造点亦由此锚定 —— `new()` 的整块写零依赖「判别 0 = 空槽」表示等价。
+        debug_assert!(
+            core::mem::discriminant(&report) != core::mem::discriminant(&PendingReport::Idle),
+            "lockdep: PendingReport::Idle 不得入队 (前缀密排契约)"
+        );
         if self.len < PENDING_CAPACITY {
             self.items[self.len] = report;
             self.len += 1;

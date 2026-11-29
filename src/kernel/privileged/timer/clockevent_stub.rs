@@ -12,21 +12,25 @@
 //! aarch64 误编译 (25 errors)。修复 = 恢复双路径声明 + 本 stub。
 
 /// aarch64 无 LAPIC 单次装填状态, 恒 0。
+#[must_use]
 pub fn expiry_delta(_cpu: usize) -> u64 {
     0
 }
 
 /// aarch64 无 LAPIC 装填模式, 恒 0。
+#[must_use]
 pub fn mode_tag() -> u64 {
     0
 }
 
 /// aarch64 无 LAPIC 周期自动续装状态, 恒 false。
+#[must_use]
 pub fn auto_continue(_cpu: usize) -> bool {
     false
 }
 
 /// aarch64 无 LAPIC clockevent, 恒 false。
+#[must_use]
 pub fn is_ready() -> bool {
     false
 }
@@ -43,7 +47,12 @@ pub fn rearm_local() {}
 /// aarch64 无 LAPIC 单次装填, 空转 (tickless 的 aarch64 分支走 Generic Timer)。
 pub fn program_oneshot_ns(_delta_ns: u64) {}
 
-/// aarch64 无 LAPIC 周期装填, 恒 Ok 空转 (aarch64 分支不调用本函数)。
+/// aarch64 无 LAPIC 周期装填, 恒 Err (fail-closed: 不静默假装成功, 对齐
+/// tickless「装填不受理即报 false」契约; aarch64 分支不调用本函数)。
+///
+/// # Errors
+///
+/// 恒返回 `Err` —— aarch64 无 LAPIC clockevent, 不存在成功装填的语义。
 pub fn arm_periodic(_hz: u32) -> Result<(), &'static str> {
-    Ok(())
+    Err("clockevent periodic arming is x86_64-only (no LAPIC on aarch64)")
 }

@@ -5,12 +5,11 @@
 
 use super::InterruptFrame;
 use crate::privileged::klog::serial_write_bytes;
-use core::sync::atomic::{AtomicU32, AtomicU64, AtomicU8, Ordering};
+use core::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering};
 
 /// 调度器在进入 `process_switch_asm` 前写入的目标 pid, 供汇编侧最终校验
 /// 命中时打印. 只是诊断槽, 不参与调度决策.
 static LAST_SWITCH_PID: AtomicU64 = AtomicU64::new(0);
-
 
 const USER_TEXT_MIN: u64 = 0x0000_0000_0040_0000;
 const USER_TOP: u64 = 0x0000_8000_0000_0000;
@@ -26,12 +25,15 @@ fn hex(v: u64) {
     while i < 16 {
         let shift = (15 - i) * 4;
         let nibble = ((v >> shift) & 0xF) as u8;
-        buf[2 + i] = if nibble < 10 { b'0' + nibble } else { b'a' + (nibble - 10) };
+        buf[2 + i] = if nibble < 10 {
+            b'0' + nibble
+        } else {
+            b'a' + (nibble - 10)
+        };
         i += 1;
     }
     serial_write_bytes(&buf);
 }
-
 
 pub(crate) fn field(name: &[u8], v: u64) {
     serial_write_bytes(b" ");
@@ -88,7 +90,7 @@ fn dec(mut v: u64) {
 /// 注入, 得到同一 `rip` 的多个样本 —— 这是区分 "关中断自旋" 与 "hlt 等中断"
 /// 的唯一不依赖被观测代码配合的手段.
 pub fn nmi_report(frame: &InterruptFrame) {
-    let cpu = u64::from(crate::privileged::smp::current_cpu_index());
+    let cpu = crate::privileged::smp::current_cpu_index();
     // 取证: 进/出埋点 —— enter 比 exit 多 1 就说明该核卡在 NMI 处理器内部.
     crate::privileged::timer::hardlockup::nmi_enter(cpu as usize);
     // 已武装时这是"看门狗拍点": 本核 tick 有推进就静默返回 (健康运行零输出);
@@ -103,7 +105,7 @@ pub fn nmi_report(frame: &InterruptFrame) {
         return;
     }
     serial_write_bytes(b"\n[NMI] cpu=");
-    dec(cpu);
+    dec(u64::from(cpu));
     if armed {
         serial_write_bytes(b" LOCKUP");
     }
@@ -123,7 +125,7 @@ pub fn nmi_report(frame: &InterruptFrame) {
 // ============================================================================
 // 发射路径面包屑环 (纯诊断, 不改控制流)
 // ============================================================================
-/// 面包屑槽位数 (固定 4 格, 覆盖 SMP2 并留余量; 不按 MAX_CPUS=1024 展开以省 BSS).
+/// 面包屑槽位数 (固定 4 格, 覆盖 SMP2 并留余量; 不按 `MAX_CPUS=1024` 展开以省 BSS).
 const CKPT_CPUS: usize = 4;
 /// 每 CPU 保留的面包屑条数.
 const CKPT_N: usize = 24;
@@ -134,10 +136,10 @@ static CKPT_TAG: [[AtomicU64; CKPT_N]; CKPT_CPUS] =
 static CKPT_RSP: [[AtomicU64; CKPT_N]; CKPT_CPUS] =
     [const { [const { AtomicU64::new(0) }; CKPT_N] }; CKPT_CPUS];
 
-/// 面包屑槽位 = cpu % CKPT_CPUS.
-#[inline(always)]
+/// 面包屑槽位 = cpu % `CKPT_CPUS`.
+#[inline]
 fn ckpt_slot() -> Option<usize> {
-    let cpu = u64::from(crate::arch!(cpu_id())) as usize;
+    let cpu = crate::arch!(cpu_id()) as usize;
     if cpu >= crate::privileged::config::MAX_CPUS {
         None
     } else {
@@ -146,7 +148,8 @@ fn ckpt_slot() -> Option<usize> {
 }
 
 /// 读当前 RSP (只读寄存器, 无副作用).
-#[inline(always)]
+#[inline]
+#[must_use]
 pub fn read_rsp() -> u64 {
     #[cfg(target_arch = "x86_64")]
     {
@@ -173,8 +176,13 @@ pub fn dump_ckpt() {
         return;
     };
     let seq = CKPT_SEQ[cpu].load(Ordering::Relaxed);
-    let n = if seq as usize > CKPT_N { CKPT_N } else { seq as usize };
-    let start = if n == CKPT_N { (seq as usize) % CKPT_N } else { 0 };
+    let seq_usize = usize::try_from(seq).unwrap_or(usize::MAX);
+    let n = if seq_usize > CKPT_N {
+        CKPT_N
+    } else {
+        seq_usize
+    };
+    let start = if n == CKPT_N { seq_usize % CKPT_N } else { 0 };
     let shown = if n > CKPT_N { CKPT_N } else { n };
     serial_write_bytes(b"\n ckpt(cpu=");
     hex(cpu as u64);
@@ -193,6 +201,7 @@ pub fn dump_ckpt() {
     serial_write_bytes(b"\n");
 }
 
+/// 取证终局: 中断帧校验失败的现场按 `stage` 标签全字段转储, 随后停机不返回.
 #[inline(never)]
 pub fn fatal(stage: &[u8], f: &InterruptFrame) -> ! {
     serial_write_bytes(b"\n[FORENSIC] BAD IRQ FRAME stage=");
@@ -210,8 +219,13 @@ pub fn fatal(stage: &[u8], f: &InterruptFrame) -> ! {
     }
 }
 
+/// 取证终局: 进程上下文校验失败的现场按 `tag` 标签转储, 随后停机不返回.
 #[inline(never)]
-pub fn fatal_context(tag: &[u8], pid: u64, c: &crate::privileged::proc::types::ProcessContext) -> ! {
+pub fn fatal_context(
+    tag: &[u8],
+    pid: u64,
+    c: &crate::privileged::proc::types::ProcessContext,
+) -> ! {
     serial_write_bytes(b"\n[FORENSIC] BAD PROCESS CONTEXT tag=");
     serial_write_bytes(tag);
     field(b"pid", pid);
@@ -234,9 +248,12 @@ pub fn fatal_exception(stage: &[u8], f: &InterruptFrame) -> ! {
     crate::privileged::klog::serial_write_bytes(b"\n[FORENSIC] BAD KERNEL EXCEPTION stage=");
     crate::privileged::klog::serial_write_bytes(stage);
     field(b" cpu=", u64::from(crate::arch!(cpu_id())));
-    field(b" pid=", u64::from(crate::privileged::proc::process_get_current_pid()));
+    field(
+        b" pid=",
+        u64::from(crate::privileged::proc::process_get_current_pid()),
+    );
     field(b" last_switch=", last_switch_target());
-    field(b" frame=", f as *const InterruptFrame as u64);
+    field(b" frame=", core::ptr::from_ref(f) as u64);
     field(b" rbp=", f.rbp);
     field(b" rsi=", f.rsi);
     field(b" rdi=", f.rdi);
@@ -258,18 +275,20 @@ pub fn fatal_exception(stage: &[u8], f: &InterruptFrame) -> ! {
     // 目标 RSP-8/RSP-16: 区分 ret 弹出 1 与间接 jmp 到 1.
     if f.rsp >= 0xffff_8000_0000_0000 && f.rsp < 0xffff_ffff_ffff_ffff - 0x20 {
         let sp = f.rsp as *const u64;
-        field(b" rsp_m16=", unsafe { core::ptr::read_volatile(sp.offset(-2)) });
-        field(b" rsp_m8=", unsafe { core::ptr::read_volatile(sp.offset(-1)) });
+        // SAFETY: rsp 已判位于内核高半区, 按内核栈指针使用; 其下 2 u64 同栈映射, 只读取证.
+        field(b" rsp_m16=", unsafe { core::ptr::read_volatile(sp.sub(2)) });
+        // SAFETY: 同上判据, 其下 1 u64 同栈映射, 只读取证.
+        field(b" rsp_m8=", unsafe { core::ptr::read_volatile(sp.sub(1)) });
         crate::privileged::klog::serial_write_bytes(b"\n");
     }
     // 只读取内核栈上 8 个 qword, 供识别调用者/返回地址; 地址不合法时不读.
     if f.rsp >= 0xffff_8000_0000_0000 && f.rsp < 0xffff_ffff_ffff_ffff - 64 {
         let sp = f.rsp as *const u64;
-        let mut i = 0u64;
+        let mut i = 0usize;
         while i < 8 {
             serial_write_bytes(if i == 0 { b" stack:" } else { b" " });
             // SAFETY: 仅在 rsp 位于内核高半区且留出 64 字节余量时只读.
-            hex(unsafe { core::ptr::read_volatile(sp.add(i as usize)) });
+            hex(unsafe { core::ptr::read_volatile(sp.add(i)) });
             i += 1;
         }
         serial_write_bytes(b"\n");
@@ -277,11 +296,11 @@ pub fn fatal_exception(stage: &[u8], f: &InterruptFrame) -> ! {
     // 宽窗口: rsp-0x40 起 32 个 qword, 用于在无 gdb 情况下还原调用链.
     if f.rsp >= 0xffff_8000_0000_0000 + 0x40 && f.rsp < 0xffff_ffff_ffff_ffff - 0x100 {
         let sp = f.rsp as *const u64;
-        let mut i = -8i64;
+        let mut i = -8isize;
         while i < 24 {
             serial_write_bytes(if i == -8 { b" wide:" } else { b" " });
             // SAFETY: 仅在 rsp 位于内核高半区且留出余量时只读.
-            hex(unsafe { core::ptr::read_volatile(sp.offset(i as isize)) });
+            hex(unsafe { core::ptr::read_volatile(sp.offset(i)) });
             i += 1;
         }
         serial_write_bytes(b"\n");
@@ -290,13 +309,13 @@ pub fn fatal_exception(stage: &[u8], f: &InterruptFrame) -> ! {
     // 只读 dump +0x38(rip)/+0x40(rsp)/+0x50(cr3)/+0x58(cs)/+0x60(ss) 周边,
     // 判断 "jmp [rsi+56] 读到 1" 是否成立; 地址不合法时不读.
     let rsi = f.rsi;
-    if rsi >= 0xffff_8000_0000_0000 && rsi < 0xffff_ffff_ffff_ffff - 0x80 {
+    if (0xffff_8000_0000_0000..0xffff_ffff_ffff_ffff - 0x80).contains(&rsi) {
         let ctx = rsi as *const u64;
-        let mut i = 0u64;
+        let mut i = 0usize;
         while i < 16 {
             serial_write_bytes(if i == 0 { b" rsi_ctx:" } else { b" " });
             // SAFETY: 仅在高半区内核地址且留出 0x80 字节余量时只读.
-            hex(unsafe { core::ptr::read_volatile(ctx.add(i as usize)) });
+            hex(unsafe { core::ptr::read_volatile(ctx.add(i)) });
             i += 1;
         }
         serial_write_bytes(b"\n");
@@ -304,11 +323,11 @@ pub fn fatal_exception(stage: &[u8], f: &InterruptFrame) -> ! {
     // RBP 链: 内核态 #UD 时通常指向当前函数栈帧, [rbp]=上一帧, [rbp+8]=返回地址.
     if f.rbp >= 0xffff_8000_0000_0000 && f.rbp < 0xffff_ffff_ffff_ffff - 48 {
         let bp = f.rbp as *const u64;
-        let mut i = 0u64;
+        let mut i = 0usize;
         while i < 6 {
             serial_write_bytes(if i == 0 { b" rbp_chain:" } else { b" " });
             // SAFETY: 仅在内核高半区且有 48 字节余量时只读.
-            hex(unsafe { core::ptr::read_volatile(bp.add(i as usize)) });
+            hex(unsafe { core::ptr::read_volatile(bp.add(i)) });
             i += 1;
         }
         serial_write_bytes(b"\n");
@@ -333,7 +352,8 @@ pub unsafe extern "C" fn process_switch_bad_ctx(
     serial_write_bytes(b" ctx=");
     hex(ctx as usize as u64);
     if !ctx.is_null() {
-        // SAFETY: 调用方保证 ctx 有效; 这里只读.
+        // SAFETY: 上行已判非空; ctx 由 `process_switch_asm` (switch.asm) 传入本核保存的
+        // `ProcessContext`, 此处仅只读字段, 不写回.
         let c = unsafe { &*ctx };
         field(b"rip", c.rip);
         field(b"rsp", c.rsp);
@@ -363,16 +383,22 @@ pub extern "C" fn enter_user_bad_rip(rip: u64, stack: u64, cr3: u64) -> ! {
 }
 
 /// `iretq` 前的最终帧校验: 汇编把 `rsp` (指向 RIP 槽) 与 stage 传入.
-/// stage: 1=isr_common, 2=syscall_entry, 3=irq_common.
+/// stage 编码: 1=`isr_common` (公共中断入口), 2=`syscall_entry` (系统调用入口),
+/// 3=`irq_common` (公共 IRQ 入口).
+///
+/// # Safety
+/// `rip_slot` 必须指向当前内核栈上的 RIP 槽 (其下为 int/err 槽), 由
+/// `isr.asm` / `switch.asm` / `enter_user_asm` 在 `iretq` 前传入; 该栈在
+/// CR3 切换前可读. 仅汇编侧调用.
 #[unsafe(no_mangle)]
-pub extern "C" fn iretq_bad_frame(stage: u64, rip_slot: *const u64) -> ! {
+pub unsafe extern "C" fn iretq_bad_frame(stage: u64, rip_slot: *const u64) -> ! {
     serial_write_bytes(b"\n[FORENSIC] BAD IRETQ FRAME stage=");
     hex(stage);
     if !rip_slot.is_null() {
         // SAFETY: 汇编在 iretq 前传入当前栈上的 RIP 槽; 该栈在 CR3 切换前可读.
         unsafe {
-            field(b" int", core::ptr::read_unaligned(rip_slot.offset(-2)));
-            field(b" err", core::ptr::read_unaligned(rip_slot.offset(-1)));
+            field(b" int", core::ptr::read_unaligned(rip_slot.sub(2)));
+            field(b" err", core::ptr::read_unaligned(rip_slot.sub(1)));
             field(b" rip", core::ptr::read_unaligned(rip_slot));
             field(b" cs", core::ptr::read_unaligned(rip_slot.add(1)));
             field(b" rflags", core::ptr::read_unaligned(rip_slot.add(2)));
@@ -433,7 +459,8 @@ pub fn validate_irq_frame(stage: &[u8], f: &InterruptFrame) {
 #[cfg(target_arch = "x86_64")]
 pub fn validate_process_context(pid: u64, c: &crate::privileged::proc::types::ProcessContext) {
     if c.cs == 0x23 {
-        if c.rip < USER_TEXT_MIN || c.rip >= USER_TOP || c.rsp < USER_TEXT_MIN || c.rsp >= USER_TOP {
+        if c.rip < USER_TEXT_MIN || c.rip >= USER_TOP || c.rsp < USER_TEXT_MIN || c.rsp >= USER_TOP
+        {
             fatal_context(b"user", pid, c);
         }
     } else if c.cs == 0x08 {
@@ -558,9 +585,13 @@ pub fn panic_snapshot() {
 
     // 最近心跳环: 从最新一帧倒序打印 (被 panic 打断前的最后几帧).
     let seq = HB_SEQ.load(Ordering::Acquire);
-    let done = if seq % 2 == 0 { seq } else { seq - 1 };
+    let done = if seq.is_multiple_of(2) { seq } else { seq - 1 };
     let frames = (done / 2) as usize;
-    let n = if frames > HB_RING_N { HB_RING_N } else { frames };
+    let n = if frames > HB_RING_N {
+        HB_RING_N
+    } else {
+        frames
+    };
     serial_write_bytes(b"[PANIC-HB]");
     let mut k = 0;
     while k < n {
@@ -607,14 +638,18 @@ const FR_N: usize = 4;
 static FR_SEQ: [AtomicU64; FR_CPUS] = [const { AtomicU64::new(0) }; FR_CPUS];
 static FR_PF: [AtomicU64; FR_CPUS] = [const { AtomicU64::new(0) }; FR_CPUS];
 static FR_GP: [AtomicU64; FR_CPUS] = [const { AtomicU64::new(0) }; FR_CPUS];
-static FR_RIP: [[AtomicU64; FR_N]; FR_CPUS] = [const { [const { AtomicU64::new(0) }; FR_N] }; FR_CPUS];
-static FR_ERR: [[AtomicU64; FR_N]; FR_CPUS] = [const { [const { AtomicU64::new(0) }; FR_N] }; FR_CPUS];
-static FR_CR2: [[AtomicU64; FR_N]; FR_CPUS] = [const { [const { AtomicU64::new(0) }; FR_N] }; FR_CPUS];
-static FR_VEC: [[AtomicU64; FR_N]; FR_CPUS] = [const { [const { AtomicU64::new(0) }; FR_N] }; FR_CPUS];
+static FR_RIP: [[AtomicU64; FR_N]; FR_CPUS] =
+    [const { [const { AtomicU64::new(0) }; FR_N] }; FR_CPUS];
+static FR_ERR: [[AtomicU64; FR_N]; FR_CPUS] =
+    [const { [const { AtomicU64::new(0) }; FR_N] }; FR_CPUS];
+static FR_CR2: [[AtomicU64; FR_N]; FR_CPUS] =
+    [const { [const { AtomicU64::new(0) }; FR_N] }; FR_CPUS];
+static FR_VEC: [[AtomicU64; FR_N]; FR_CPUS] =
+    [const { [const { AtomicU64::new(0) }; FR_N] }; FR_CPUS];
 
 /// 记一次 #GP(13)/#PF(14). 只允许在异常入口调用.
 pub fn fault_record(vector: u64, err: u64, rip: u64, cr2: u64) {
-    let cpu = (u64::from(crate::arch!(cpu_id())) as usize) % FR_CPUS;
+    let cpu = (crate::arch!(cpu_id()) as usize) % FR_CPUS;
     match vector {
         14 => {
             FR_PF[cpu].fetch_add(1, Ordering::Relaxed);
@@ -625,7 +660,7 @@ pub fn fault_record(vector: u64, err: u64, rip: u64, cr2: u64) {
         _ => return,
     }
     let s = FR_SEQ[cpu].fetch_add(1, Ordering::Relaxed);
-    let i = (s as usize) % FR_N;
+    let i = usize::try_from(s).unwrap_or(usize::MAX) % FR_N;
     FR_VEC[cpu][i].store(vector, Ordering::Relaxed);
     FR_RIP[cpu][i].store(rip, Ordering::Relaxed);
     FR_ERR[cpu][i].store(err, Ordering::Relaxed);
@@ -641,7 +676,11 @@ pub fn fault_ring_dump() {
         // 只打印有记录的核, 避免 SMP2 下两行噪声.
         if pf != 0 || gp != 0 {
             let s = FR_SEQ[cpu].load(Ordering::Relaxed);
-            let last = if s == 0 { None } else { Some(((s - 1) as usize) % FR_N) };
+            let last = if s == 0 {
+                None
+            } else {
+                Some(usize::try_from(s - 1).unwrap_or(usize::MAX) % FR_N)
+            };
             serial_write_bytes(b"[FAULT] c");
             dec(cpu as u64);
             field(b"pf", pf);
@@ -684,9 +723,12 @@ const STALL_REPORT_LIMIT: u32 = 3;
 
 static SYSCALL_SEQ: AtomicU64 = AtomicU64::new(0);
 static SW_SEQ: [AtomicU64; SW_CPUS] = [const { AtomicU64::new(0) }; SW_CPUS];
-static SW_PID: [[AtomicU64; SW_N]; SW_CPUS] = [const { [const { AtomicU64::new(0) }; SW_N] }; SW_CPUS];
-static SW_RIP: [[AtomicU64; SW_N]; SW_CPUS] = [const { [const { AtomicU64::new(0) }; SW_N] }; SW_CPUS];
-static SW_RSP: [[AtomicU64; SW_N]; SW_CPUS] = [const { [const { AtomicU64::new(0) }; SW_N] }; SW_CPUS];
+static SW_PID: [[AtomicU64; SW_N]; SW_CPUS] =
+    [const { [const { AtomicU64::new(0) }; SW_N] }; SW_CPUS];
+static SW_RIP: [[AtomicU64; SW_N]; SW_CPUS] =
+    [const { [const { AtomicU64::new(0) }; SW_N] }; SW_CPUS];
+static SW_RSP: [[AtomicU64; SW_N]; SW_CPUS] =
+    [const { [const { AtomicU64::new(0) }; SW_N] }; SW_CPUS];
 static STALL_LAST_SEQ: AtomicU64 = AtomicU64::new(0);
 static STALL_MISS: AtomicU32 = AtomicU32::new(0);
 static STALL_REPORTS: AtomicU32 = AtomicU32::new(0);
@@ -694,9 +736,9 @@ static STALL_REPORTS: AtomicU32 = AtomicU32::new(0);
 /// syscall 入口落位. 只读语义: 不参与任何调度/退出判定.
 pub fn syscall_note(pid: u64, rip: u64, rsp: u64) {
     SYSCALL_SEQ.fetch_add(1, Ordering::Relaxed);
-    let cpu = (u64::from(crate::arch!(cpu_id())) as usize) % SW_CPUS;
+    let cpu = (crate::arch!(cpu_id()) as usize) % SW_CPUS;
     let s = SW_SEQ[cpu].fetch_add(1, Ordering::Relaxed);
-    let i = (s as usize) % SW_N;
+    let i = usize::try_from(s).unwrap_or(usize::MAX) % SW_N;
     SW_PID[cpu][i].store(pid, Ordering::Relaxed);
     SW_RIP[cpu][i].store(rip, Ordering::Relaxed);
     SW_RSP[cpu][i].store(rsp, Ordering::Relaxed);
@@ -733,7 +775,9 @@ fn stall_dump(tick: u64, seq: u64, miss: u32) {
     let online = crate::privileged::smp::get_cpu_count() as usize;
     while cpu < SW_CPUS && cpu < online {
         let n = SW_SEQ[cpu].load(Ordering::Relaxed);
-        let cur = crate::privileged::proc::scheduler::Scheduler::current_on(cpu as u32);
+        let cur = crate::privileged::proc::scheduler::Scheduler::current_on(
+            u32::try_from(cpu).unwrap_or(u32::MAX),
+        );
         if n != 0 || cur.is_some() {
             serial_write_bytes(b"[STALL] c");
             dec(cpu as u64);
@@ -746,7 +790,7 @@ fn stall_dump(tick: u64, seq: u64, miss: u32) {
             // 最近的在前: k=0 是最后一次 syscall.
             let mut k = 0u64;
             while k < SW_N as u64 && k < n {
-                let idx = ((n - 1 - k) as usize) % SW_N;
+                let idx = usize::try_from(n - 1 - k).unwrap_or(usize::MAX) % SW_N;
                 serial_write_bytes(b" | ");
                 dec(SW_PID[cpu][idx].load(Ordering::Relaxed));
                 serial_write_bytes(b":");
@@ -802,7 +846,7 @@ static NS_MISSES: AtomicU64 = AtomicU64::new(0);
 ///
 /// 常态的 RTC 2Hz NMI 不带 pending, 只做一次 Relaxed 读就返回, 不扰动时序.
 pub fn nmi_sample_record(frame: &InterruptFrame) {
-    let cpu = (u64::from(crate::arch!(cpu_id())) as usize) % NS_CPUS;
+    let cpu = (crate::arch!(cpu_id()) as usize) % NS_CPUS;
     if NS_PENDING[cpu].load(Ordering::Acquire) == 0 {
         return;
     }
@@ -851,9 +895,10 @@ pub fn nmi_sample_watch() {
         }
         let m = u32::from(NS_MISS[cpu].fetch_add(1, Ordering::Relaxed)) + 1;
         if m == NS_POKE_MISS && NS_PENDING[cpu].load(Ordering::Acquire) == 0 {
-            let hw = crate::privileged::smp::get_hw_id(cpu as u32);
+            let hw = crate::privileged::smp::get_hw_id(u32::try_from(cpu).unwrap_or(u32::MAX));
             if hw != 0xFFFF {
-                crate::privileged::arch::x86_64::apic::send_nmi_ipi_wait(hw as u8);
+                // 目的字段是 8 位 (xAPIC 重定向表硬件宽度): 掩码即显式收窄契约.
+                crate::privileged::arch::x86_64::apic::send_nmi_ipi_wait((hw & 0xFF) as u8);
                 NS_PENDING[cpu].store(1, Ordering::Release);
                 let n = NS_POKES.fetch_add(1, Ordering::Relaxed) + 1;
                 serial_write_bytes(b"\n[NMI-SAMP] c");
@@ -892,15 +937,16 @@ fn ns_dump(cpu: usize, tick: u64, seq: u64) {
 /// 一次调用即可验证整条链: ICR 写 → NMI 投递 (IF=0 也成立) → vector 2 →
 /// `nmi_sample_record` 落槽 → 下个心跳 `ns_dump` 打印. 只在临时验证构建里被调.
 pub fn p15_selftest() {
-    let me = crate::privileged::smp::current_cpu_index() as usize;
-    let hw = crate::privileged::smp::get_hw_id(me as u32);
+    let me = crate::privileged::smp::current_cpu_index();
+    let hw = crate::privileged::smp::get_hw_id(me);
     serial_write_bytes(b"\n[NMI-SAMP] selftest arm c");
-    dec(me as u64);
+    dec(u64::from(me));
     field(b"hw", u64::from(hw));
     serial_write_bytes(b"\n");
     if hw == 0xFFFF {
         return;
     }
-    NS_PENDING[me % NS_CPUS].store(1, Ordering::Release);
-    crate::privileged::arch::x86_64::apic::send_nmi_ipi_wait(hw as u8);
+    NS_PENDING[(me as usize) % NS_CPUS].store(1, Ordering::Release);
+    // 目的字段是 8 位 (xAPIC 重定向表硬件宽度): 掩码即显式收窄契约.
+    crate::privileged::arch::x86_64::apic::send_nmi_ipi_wait((hw & 0xFF) as u8);
 }

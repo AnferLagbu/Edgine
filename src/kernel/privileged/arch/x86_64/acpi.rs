@@ -331,7 +331,9 @@ fn get_rsdt(rsdp: u64) -> Option<&'static SdtHeader> {
             // XSDT (64 位指针, 仅在 revision >= 2 中出现)
             let xsdt_addr = ptr.add(24).cast::<u64>().read_unaligned();
             if xsdt_addr != 0 {
-                return Some(&*(crate::privileged::mm::phys_to_virt(xsdt_addr) as *const SdtHeader));
+                return Some(
+                    &*(crate::privileged::mm::phys_to_virt(xsdt_addr) as *const SdtHeader),
+                );
             }
         }
 
@@ -491,8 +493,9 @@ fn parse_madt_entries(madt_ptr: u64) {
     let madt = unsafe { &*(madt_va as *const MadtHeader) };
     let lapic_base = u64::from(madt.local_apic_addr);
 
-    let entries_start = madt_va as usize + core::mem::size_of::<MadtHeader>();
-    let entries_end = madt_va as usize + madt.header.length as usize;
+    // 指针算术统一留在 u64 域 (VA 即 u64), 只在解引用处收口到指针, 不落 usize 中转
+    let entries_start = madt_va + core::mem::size_of::<MadtHeader>() as u64;
+    let entries_end = madt_va + u64::from(madt.header.length);
 
     let mut offset = entries_start;
     while offset + 2 <= entries_end {
@@ -501,7 +504,7 @@ fn parse_madt_entries(madt_ptr: u64) {
 
         match entry.entry_type {
             MADT_TYPE_LAPIC => {
-                if offset + core::mem::size_of::<MadtLapic>() > entries_end {
+                if offset + core::mem::size_of::<MadtLapic>() as u64 > entries_end {
                     break;
                 }
                 // SAFETY: `offset` 指向已验证有效的 ACPI/BIOS 表头 (长度 ≥ sizeof(MadtLapic)); 只读访问
@@ -521,7 +524,7 @@ fn parse_madt_entries(madt_ptr: u64) {
                 }
             }
             MADT_TYPE_IOAPIC => {
-                if offset + core::mem::size_of::<MadtIoApic>() > entries_end {
+                if offset + core::mem::size_of::<MadtIoApic>() as u64 > entries_end {
                     break;
                 }
                 // SAFETY: `offset` 指向已验证有效的 ACPI/BIOS 表头 (长度 ≥ sizeof(MadtIoApic)); 只读访问
@@ -542,7 +545,7 @@ fn parse_madt_entries(madt_ptr: u64) {
                 }
             }
             MADT_TYPE_ISO => {
-                if offset + core::mem::size_of::<MadtIso>() > entries_end {
+                if offset + core::mem::size_of::<MadtIso>() as u64 > entries_end {
                     break;
                 }
                 // SAFETY: `offset` 指向已验证有效的 ACPI/BIOS 表头 (长度 ≥ sizeof(MadtIso)); 只读访问
@@ -576,7 +579,7 @@ fn parse_madt_entries(madt_ptr: u64) {
         if entry.length == 0 {
             break;
         }
-        offset += entry.length as usize;
+        offset += u64::from(entry.length);
     }
 
     // 输出真实 LAPIC base 与 AP 计数 (原为占位串, 日志失真)
@@ -708,7 +711,8 @@ pub fn get_lapic_base() -> u64 {
     // SAFETY: `MADT_BASE` 存表物理地址, 解引用经 `phys_to_virt` 直射区别名
     // (决策 D 批次 0); 只读访问
     let madt = unsafe {
-        &*(crate::privileged::mm::phys_to_virt(MADT_BASE.load(Ordering::Acquire)) as *const MadtHeader)
+        &*(crate::privileged::mm::phys_to_virt(MADT_BASE.load(Ordering::Acquire))
+            as *const MadtHeader)
     };
     u64::from(madt.local_apic_addr)
 }
@@ -1293,7 +1297,8 @@ pub fn parse_all_tables(multiboot2_info_ptr: u64) -> bool {
 
         // SAFETY: `table_ptr` 指向已验证有效的 ACPI/BIOS 表头 (长度 ≥ sizeof(SdtHeader));
         // 解引用经 `phys_to_virt` 直射区别名 (决策 D 批次 0); 只读访问
-        let header = unsafe { &*(crate::privileged::mm::phys_to_virt(table_ptr) as *const SdtHeader) };
+        let header =
+            unsafe { &*(crate::privileged::mm::phys_to_virt(table_ptr) as *const SdtHeader) };
         let table_len = header.length as usize;
 
         if header.signature == *b"APIC" {

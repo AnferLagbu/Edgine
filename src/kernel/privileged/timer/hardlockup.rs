@@ -40,14 +40,14 @@
 //! NMI 到达时比较本核 tick 计数较上次 NMI 是否推进: 有推进就**静默返回**
 //! (健康运行零串口输出, 不扰动时序), 连续 2 拍无推进才打印 `[NMI] cpu=N LOCKUP ...`。
 
-use core::sync::atomic::{AtomicU64, AtomicU8, Ordering};
+use core::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 
-/// 覆盖 SMP2 并留余量; 不按 MAX_CPUS=1024 展开以省 BSS.
+/// 覆盖 SMP2 并留余量; 不按 `MAX_CPUS=1024` 展开以省 BSS.
 const MAX_CPUS: usize = 16;
 /// 向另一核发 NMI IPI 的间隔 (tick 数). **0 = 关闭互戳**.
 ///
 /// 实测: 打开互戳后 5/5 次启动都在 25s 内静默死掉 (禁用时同镜像 20/20 通过)。
-/// 机制高度指向 `send_nmi_ipi` 不判 ICR 投递状态就写 ICR_LOW, 与内核自己的
+/// 机制高度指向 `send_nmi_ipi` 不判 ICR 投递状态就写 `ICR_LOW`, 与内核自己的
 /// TLB shootdown IPI 抢同一个寄存器 → 丢一次 shootdown → 等待方永久自旋。
 /// 因此默认关闭; 需要单核覆盖时再改用"判 ICR bit12 空闲后再发"的版本。
 const POKE_INTERVAL: u64 = 0;
@@ -81,11 +81,11 @@ const STALL_NS: u64 = 2_500_000_000;
 /// 每核最多打印几条 LOCKUP (之后保持沉默, 避免刷穿串口).
 const MAX_REPORTS: u8 = 3;
 
-/// 每核 IA32_APIC_BASE (MSR 0x1B) 快照 — bit11 EN=0 即该核 APIC 被整体关闭.
+/// 每核 `IA32_APIC_BASE` (MSR 0x1B) 快照 — bit11 EN=0 即该核 APIC 被整体关闭.
 static APIC_BASE_SNAP: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
 /// 每核 SVR (0xF0) 快照 — bit8 AS=0 即 LAPIC 软件关闭.
 static SVR_SNAP: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
-/// 每核 LAPIC 定时器当前计数 (0x390) 快照 — 接近 u32::MAX 说明被装了一个
+/// 每核 LAPIC 定时器当前计数 (0x390) 快照 — 接近 `u32::MAX` 说明被装了一个
 /// 极长的单次到期, 该核会长时间不再 tick.
 static TCUR_SNAP: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
 /// 每核 LVT Timer (0x320) 快照 — bit16 mask=1 即本核周期 tick 被屏蔽.
@@ -93,10 +93,14 @@ static LVT_SNAP: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS]
 
 /// 取证: 本核 LAPIC 定时器当前计数.
 pub fn timer_count(cpu: usize) -> u64 {
-    if cpu < MAX_CPUS { TCUR_SNAP[cpu].load(Ordering::Relaxed) } else { 0 }
+    if cpu < MAX_CPUS {
+        TCUR_SNAP[cpu].load(Ordering::Relaxed)
+    } else {
+        0
+    }
 }
 
-/// 取证: 本核 APIC 三件套 (APIC_BASE, SVR, LVT_TIMER).
+/// 取证: 本核 APIC 三件套 (`APIC_BASE`, `SVR`, `LVT_TIMER`).
 pub fn apic_snap(cpu: usize) -> (u64, u64, u64) {
     if cpu < MAX_CPUS {
         (
@@ -197,6 +201,7 @@ pub struct TickSnap {
     pub tpr: u64,
     /// 在服务寄存器低两字: 只对入口帧有意义.
     pub isr0: u64,
+    /// 在服务寄存器高两字: 只对入口帧有意义.
     pub isr1: u64,
     /// 该帧对应的 tick 序号.
     pub seq: u64,
@@ -362,6 +367,7 @@ pub fn ack_rtc() {
     let _ = cmos_read(0x0C);
 }
 
+/// 看门狗是否已武装 (武装门闩非零).
 pub fn is_armed() -> bool {
     ARMED.load(Ordering::Acquire) != 0
 }
@@ -386,12 +392,12 @@ pub fn note_tick() {
     probe_cr3();
     // 慢变量 (APIC_BASE / SVR / LVT / 当前计数) 每 100 tick (≈0.1s) 存一次:
     // 这些值只在装配期变化, 抽采不影响判读, 而 rdmsr 比 MMIO 读贵.
-    if n % 100 == 0 {
+    if n.is_multiple_of(100) {
         snapshot_apic(cpu);
     }
-    if POKE_INTERVAL != 0 && n % POKE_INTERVAL == 0 {
-        let other = if cpu == 0 { 1 } else { 0 };
-        crate::privileged::arch::x86_64::apic::send_nmi_ipi(other as u8);
+    if POKE_INTERVAL != 0 && n.is_multiple_of(POKE_INTERVAL) {
+        let other = u8::from(cpu == 0);
+        crate::privileged::arch::x86_64::apic::send_nmi_ipi(other);
     }
 }
 
@@ -400,14 +406,16 @@ pub fn note_tick() {
 /// 用来对抗"别处把 IRQ8 屏蔽/改路由"导致看门狗静默失明: 每次心跳重写一遍,
 /// 代价是一条 IOAPIC 写 (2.5s 一次).
 pub fn rearm_irq() {
+    // 交付模式 NMI (ICR bits 10:8 = 0b100). 常量须先于语句声明 (items_after_statements).
+    const DELIVERY_NMI: u64 = 0b100 << 8;
     if !is_armed() || TRIGGER.load(Ordering::Relaxed) == 0 {
         return;
     }
-    const DELIVERY_NMI: u64 = 0b100 << 8;
     crate::privileged::arch::x86_64::ioapic::set_irq_with_mode(
         8,
         0,
-        BSP_APIC_ID.load(Ordering::Relaxed) as u8,
+        // 目的字段是 8 位 (xAPIC 重定向表硬件宽度): 掩码即显式收窄契约.
+        (BSP_APIC_ID.load(Ordering::Relaxed) & 0xFF) as u8,
         false,
         DELIVERY_NMI,
     );
@@ -417,22 +425,49 @@ pub fn rearm_irq() {
 ///
 /// 必须在 `ioapic::init_from_acpi()` 之后调用 (否则 `set_irq_with_mode`
 /// 因 IOAPIC 未初始化而静默不生效)。
-/// A/B 用: 完全等价于不武装 (不写 CMOS / 不写 IOAPIC / 不置 ARMED).
+/// A/B 用: 完全等价于不武装 (不写 CMOS / 不写 IOAPIC / 不置 ARMED),
+/// 返回 `Err` 以明示「未武装」—— fail-closed, 不谎报已武装 (与 aarch64 stub 同形)。
+///
+/// # Errors
+///
+/// 恒返回 `Err("hardlockup watchdog arming is disabled (A/B control)")`。
 pub fn arm_disabled_ab() -> Result<(), &'static str> {
-    Ok(())
+    Err("hardlockup watchdog arming is disabled (A/B control)")
 }
 
 /// A/B 用: 开记账与采样 (ARMED=1), 但**不产生任何 NMI 触发源**.
 ///
 /// 与 [`arm`] 的差别只有一条: 不写 CMOS (PIE) 也不写 IOAPIC GSI8, 且 [`rearm_irq`]
 /// 因 `TRIGGER=0` 直接返回. 用来把"采样开销"从"NMI 投递"里分离出来.
+///
+/// # Errors
+///
+/// `is_armed()` 为真时返回 `Err("hardlockup watchdog already armed")` ——
+/// 已武装状态下重复武装是装配错误 (fail-closed; 周期重写路由走 [`rearm_irq`])。
 pub fn arm_observe_only() -> Result<(), &'static str> {
+    if is_armed() {
+        return Err("hardlockup watchdog already armed");
+    }
     TRIGGER.store(0, Ordering::Relaxed);
     ARMED.store(1, Ordering::Release);
     Ok(())
 }
 
+/// 武装看门狗 (NMI 触发源): RTC 2 Hz 周期中断经 IOAPIC GSI8 投递到 BSP。
+///
+/// 必须在 `ioapic::init_from_acpi()` 之后调用 (否则 `set_irq_with_mode`
+/// 因 IOAPIC 未初始化而静默不生效)。
+///
+/// # Errors
+///
+/// `is_armed()` 为真时返回 `Err("hardlockup watchdog already armed")` ——
+/// 已武装状态下重复武装是装配错误 (fail-closed; 周期重写路由走 [`rearm_irq`])。
 pub fn arm() -> Result<(), &'static str> {
+    // 交付模式 NMI (ICR bits 10:8 = 0b100). 常量须先于语句声明 (items_after_statements).
+    const DELIVERY_NMI: u64 = 0b100 << 8;
+    if is_armed() {
+        return Err("hardlockup watchdog already armed");
+    }
     // RTC: 32.768 kHz 分频, rate=15 → 2 Hz; 打开周期中断 (reg B bit6 = PIE),
     // 保持 24 小时制 (bit1) 与二进制 (bit2). 不碰 SET 位 (bit7).
     let a = cmos_read(0x0A);
@@ -440,8 +475,7 @@ pub fn arm() -> Result<(), &'static str> {
     let b = cmos_read(0x0B);
     cmos_write(0x0B, (b & 0x80) | 0x40 | 0x06);
 
-    // 交付模式 NMI (bits 10:8 = 0b100), 物理目的地 = BSP 的 APIC ID (钉死).
-    const DELIVERY_NMI: u64 = 0b100 << 8;
+    // 物理目的地 = BSP 的 APIC ID (钉死).
     BSP_APIC_ID.store(
         u64::from(crate::privileged::arch::x86_64::apic::get_id()),
         Ordering::Release,
@@ -449,7 +483,8 @@ pub fn arm() -> Result<(), &'static str> {
     crate::privileged::arch::x86_64::ioapic::set_irq_with_mode(
         8,
         0,
-        crate::privileged::arch::x86_64::apic::get_id() as u8,
+        // 目的字段是 8 位 (xAPIC 重定向表硬件宽度): 掩码即显式收窄契约.
+        (crate::privileged::arch::x86_64::apic::get_id() & 0xFF) as u8,
         false,
         DELIVERY_NMI,
     );
@@ -470,6 +505,7 @@ pub fn nmi_gate(cpu: usize) -> (u64, u64) {
     }
 }
 
+/// NMI 入口取证埋点: 本核进入计数加一 (`cpu` 越界时静默丢弃).
 #[inline]
 pub fn nmi_enter(cpu: usize) {
     if cpu < MAX_CPUS {
@@ -477,6 +513,7 @@ pub fn nmi_enter(cpu: usize) {
     }
 }
 
+/// NMI 出口取证埋点: 本核退出计数加一 (`cpu` 越界时静默丢弃).
 #[inline]
 pub fn nmi_exit(cpu: usize) {
     if cpu < MAX_CPUS {

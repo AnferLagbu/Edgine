@@ -109,11 +109,12 @@ pub fn expiry_delta(cpu: usize) -> u64 {
     e.saturating_sub(tick::counter_now())
 }
 
-/// 取证: 当前定时器工作模式 (MODE_COUNT / MODE_DEADLINE / 未装配).
+/// 取证: 当前定时器工作模式 (`MODE_COUNT` / `MODE_DEADLINE` / 未装配).
 pub fn mode_tag() -> u64 {
     u64::from(MODE.load(Ordering::Relaxed))
 }
 
+/// 该核 tick 处理的自动续跑标志 (`cpu` 越界返回 `false`).
 pub fn auto_continue(cpu: usize) -> bool {
     if cpu < AUTO_CONTINUE.len() {
         AUTO_CONTINUE[cpu].load(Ordering::Acquire)
@@ -122,6 +123,7 @@ pub fn auto_continue(cpu: usize) -> bool {
     }
 }
 
+/// 定时器是否已装配 (工作模式已从 `MODE_UNSET` 切走).
 pub fn is_ready() -> bool {
     MODE.load(Ordering::Acquire) != MODE_UNSET
 }

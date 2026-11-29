@@ -13,7 +13,7 @@
 //!   (预期缺失, 而非取证被丢弃)。
 //!
 //! 被挤占回归说明: 本文件随 `dda7b653` 的 `#[cfg]` 属性挤占修复一并引入,
-//! 供共享代码 (tick.rs / table.rs / proc_ops.rs / scheduler.rs) 在 aarch64
+//! 供共享代码 (tick.rs / table.rs / `proc_ops.rs` / scheduler.rs) 在 aarch64
 //! 下解析到同名模块。
 
 use super::InterruptFrame;
@@ -21,7 +21,6 @@ use crate::privileged::klog::serial_write_bytes;
 use crate::privileged::proc::types::ProcessContext;
 
 /// 心跳环帧宽 — 与 x86_64 实现同值 (调用方签名依赖)。
-#[allow(dead_code)]
 const HB_RING_F: usize = 8;
 
 /// 十六进制打印 (与 x86_64 `forensic::field` 同构的最小实现)。
@@ -29,7 +28,11 @@ fn hex(v: u64) {
     let mut buf = [0u8; 16];
     for (i, slot) in buf.iter_mut().enumerate() {
         let nib = ((v >> (60 - 4 * i)) & 0xF) as u8;
-        *slot = if nib < 10 { b'0' + nib } else { b'a' + (nib - 10) };
+        *slot = if nib < 10 {
+            b'0' + nib
+        } else {
+            b'a' + (nib - 10)
+        };
     }
     serial_write_bytes(b"0x");
     serial_write_bytes(&buf);
@@ -50,6 +53,7 @@ pub fn record_switch_target(_pid: u64) {}
 pub fn nmi_report(_frame: &InterruptFrame) {}
 
 /// aarch64 stub 恒 0 (x86_64 版读 RSP 取证)。
+#[must_use]
 pub fn read_rsp() -> u64 {
     0
 }
