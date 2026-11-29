@@ -131,3 +131,16 @@
 - 用户 1GiB 大页 fail-closed（裁定 C）不变：`reject_user_1g_huge` 安装面判据 + `build_kernel_view` 前置守卫（命中返回 `None`，不再以 boot 恒等兜底），取代原 `SIMPLIFIED` 兜底。
 - 形状锁改锁缩窗语义：`mm::kview::kernel_image_window`（替代 `no_boot_identity_window`，锁「窗口内恒等在位 / 用户映射不得覆盖 / 拆除后恒等仍在」三步）；`mirrors_user_mapping` 改为窗口外口径；`user_va_lower_bound_is_user_code_base`、`reject_user_1g_huge` 不变。
 - **真退役（低半区恒等窗归零）移入 D-2 前置工程**：需先完成内核映像高半区化（链接脚本 VMA=LMA 化，或入口早期切高半区栈/CR3）+ 编译产物级别名审计（反汇编 RIP 相对寻址 / 汇编 thunk 取指面）。源码静态审计不足以作为 go/no-go 依据，本轮回归即其实证。
+
+### 用户大页长期路线（裁定 F，用户拍板 2026-11-30）
+
+**裁定 F：未来若支持用户大页（含 2MiB / 1GiB），一律走「独立大页池 + 显式 API」的业界标准路径，明确禁止把大页塞进 kview 的 PDE 粒度镜像或以 boot 恒等映射兜底。**
+
+- **业界姿势对齐**：Linux 把 1GiB 用户页封在 hugetlbfs 预留意式 opt-in 池（`vm.nr_hugepages` 预留 + `MAP_HUGETLB | MAP_HUGE_1GB` 显式请求），FreeBSD amd64 1GiB superpage 需显式预留（`resvsuperpages`），透明晋升只到 2MiB——1GiB 不是通用路径，宁可拒也不降级。Edgine 的裁定 C（fail-closed 拒绝）与该姿势同构，作为工程立项前的过渡姿态保持不变。
+- **立项形态（草案，启动时另立 docs/plan 工程文件细化）**：
+  - **大页池**：boot/runtime 预留（1GiB 对齐的物理连续区），独立于普通 PMM 池管理（预留/释放/配额/统计）；
+  - **显式 API**：专用 syscall/ABI（独立分配 API 或 mmap 显式标志位），用户程序必须显式 opt-in 才能拿到大页，缺省路径永不触发；
+  - **映射路径**：大页映射走独立安装面（PDE/PDPTE 粒度直接安装用户条目），**不经由 kview 结构变更**——kview 保持「内核映像窗 + PDE 粒度镜像用户页表」现状，`reject_user_1g_huge` 在大页工程落地时改为对未走大页池安装面的兜底拒绝（保留 fail-closed）；
+  - **生命周期**：fork/COW、进程退出、munmap 对大页帧的归还路径与形状锁（大页帧只经池归还，不入延迟释放链）；
+  - **验收**：双架构 QEMU 大页申请/映射/退出回收腿 + 形状锁，纳入七门槛。
+- **约束重申**：任何大页实现不得回退裁定 C 之外的静默降级形态（如 SIMPLIFIED 恒等兜底、PDE 粒度拆镜像），不得使 `user_va_lower_bound()` 与内核体积重新联动。
