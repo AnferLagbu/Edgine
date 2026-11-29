@@ -49,6 +49,9 @@
 // 子模块声明
 #[cfg(target_arch = "x86_64")]
 pub mod forensic; // 静默抖动取证: x86_64 IRQ/上下文帧 fail-closed 校验
+#[cfg(target_arch = "aarch64")]
+#[path = "forensic_stub.rs"]
+pub mod forensic; // aarch64 占位: 无 NMI/CR3 链路, field/fatal 保留诊断语义
 pub mod handlers; // Phase 3: 异常处理器实现
 /// T-04: 中断处理决策 trait
 pub mod irq_trait;

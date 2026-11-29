@@ -82,12 +82,23 @@ pub mod sleep;
 /// Tick 中断处理程序 (IDT 集成; x86_64 = LAPIC 定时器的本地向量槽)
 pub mod irq;
 
+/// 硬锁看门狗: LAPIC 快照 / NMI 取样 / CR3 探针 — 仅 `x86_64` (硬件链路专属)。
+/// aarch64 无 APIC/NMI, 共享代码解析到观测占位 stub (`hardlockup_stub.rs`)。
+#[cfg(target_arch = "x86_64")]
+pub mod hardlockup;
+#[cfg(target_arch = "aarch64")]
+#[path = "hardlockup_stub.rs"]
+pub mod hardlockup;
+
 /// 每核周期 tick 设备 (clockevent): `x86_64` LAPIC 定时器装配与续期
 ///
 /// 仅 `x86_64`: aarch64 的对应路径已由 `arch::aarch64::timer` 每核自装配 (Generic
 /// Timer 为 per-CPU 寄存器, 在 `ap_main` / BSP 各自装填), 无需再引入一层抽象。
+/// aarch64 下共享代码解析到观测占位 stub (`clockevent_stub.rs`)。
 #[cfg(target_arch = "x86_64")]
-pub mod hardlockup;
+pub mod clockevent;
+#[cfg(target_arch = "aarch64")]
+#[path = "clockevent_stub.rs"]
 pub mod clockevent;
 
 /// TSC 频率校准 (PIT-based 高精度测量)
