@@ -1,0 +1,38 @@
+#!/bin/bash
+# pre-push 双架构构建门禁
+#
+# 根治目标: dda7b653 式"只验单架构就推送"漏验 (当时 aarch64 构建已坏却进了主干)。
+# 推送前强制 boot_module_build aarch64 + x86_64, 任一失败即拒绝推送。
+#
+# 安装 (克隆仓库后执行一次):
+#   cp scripts/git-hooks/pre-push .git/hooks/pre-push && chmod +x .git/hooks/pre-push
+#
+# 绕过 (仅限明确知情的紧急场景): git push --no-verify
+set -eo pipefail
+
+root="$(git rev-parse --show-toplevel)"
+cd "$root"
+
+log_dir="other/build/log"
+mkdir -p "$log_dir"
+
+fail() {
+    echo "[pre-push] ✗ $1 构建失败, 拒绝推送。末 20 行:" >&2
+    tail -20 "$2" >&2
+    echo "[pre-push] 完整日志: $2" >&2
+    exit 1
+}
+
+echo "[pre-push] 双架构构建门禁: aarch64 + x86_64 ..."
+# shellcheck disable=SC1091
+. scripts/boot_module.sh
+
+boot_module_build aarch64 > "$log_dir/prepush_aarch64.log" 2>&1 \
+    || fail "aarch64" "$log_dir/prepush_aarch64.log"
+echo "[pre-push] ✓ aarch64"
+
+boot_module_build x86_64 > "$log_dir/prepush_x86_64.log" 2>&1 \
+    || fail "x86_64" "$log_dir/prepush_x86_64.log"
+echo "[pre-push] ✓ x86_64"
+
+echo "[pre-push] ✓ 双架构构建通过, 放行推送"
