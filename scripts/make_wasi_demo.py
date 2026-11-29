@@ -20,8 +20,11 @@ stdio 输出必出自 wasmi (非载荷不兼容). 载体腿的 `[WASM]` 探针�
 `hello.wasm` (见 make_probe_wasm.py), 不消费本载荷.
 
 用法:
-    WASI_SDK_PATH=~/wasi-sdk/wasi-sdk-34.0-x86_64-linux \
-        python3 scripts/make_wasi_demo.py --out scripts/fixtures/hello_wasi.wasm
+    python3 scripts/make_wasi_demo.py                                   # 就地重生成 fixture
+    python3 scripts/make_wasi_demo.py --out other/tmp/hello_wasi.wasm   # 只验工具链
+
+工具链随仓存放 (默认 other/wasi-sdk/, 该目录已 gitignore), 不依赖项目外路径;
+换机器或换版本时用 --sdk 或 WASI_SDK_PATH 覆盖.
 
 退出码: 0 = 写出成功; 1 = 参数/工具链/IO 失败.
 """
@@ -36,17 +39,25 @@ from pathlib import Path
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 SOURCE = PROJECT_ROOT / "scripts" / "fixtures" / "hello_wasi.c"
+FIXTURE = PROJECT_ROOT / "scripts" / "fixtures" / "hello_wasi.wasm"
 # 钉住生成 fixture 的 wasi-sdk 版本 (升级须重生成 fixture 并同批提交).
 WASI_SDK_VERSION = "wasi-sdk-34.0"
+# 工具链随仓存放: 产物与依赖都不落在项目外目录 (other/ 受 /other/ 全局忽略).
+DEFAULT_SDK_DIR = PROJECT_ROOT / "other" / "wasi-sdk" / f"{WASI_SDK_VERSION}-x86_64-linux"
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--out", type=Path, required=True, help="输出 .wasm 路径")
+    parser.add_argument(
+        "--out",
+        type=Path,
+        default=FIXTURE,
+        help="输出 .wasm 路径 (默认就地重生成 scripts/fixtures/hello_wasi.wasm)",
+    )
     parser.add_argument(
         "--sdk",
-        default=os.environ.get("WASI_SDK_PATH", ""),
-        help="wasi-sdk 根目录 (默认取 WASI_SDK_PATH 环境变量)",
+        default=os.environ.get("WASI_SDK_PATH") or str(DEFAULT_SDK_DIR),
+        help="wasi-sdk 根目录 (默认 other/wasi-sdk/; 可被 WASI_SDK_PATH 覆盖)",
     )
     args = parser.parse_args()
 
@@ -56,7 +67,7 @@ def main() -> int:
     if not clang.is_file() or not sysroot.is_dir():
         print(
             f"[wasi-demo] 错误: wasi-sdk 不完整 ({clang} / {sysroot}); "
-            f"设 WASI_SDK_PATH 指向 {WASI_SDK_VERSION} 根目录",
+            f"设 --sdk 或 WASI_SDK_PATH 指向 {WASI_SDK_VERSION} 根目录",
             file=sys.stderr,
         )
         return 1
