@@ -569,7 +569,12 @@ impl MmuArch for X8664 {
 // 6. iretq (从用户栈读取帧)
 core::arch::global_asm!(
     r#"
-    .section .kpti_trampoline
+    // 段旗标必须与 switch.asm 的 `section .kpti_trampoline progbits alloc exec
+    // nowrite` 对齐 ("ax" = SHF_ALLOC|SHF_EXECINSTR). 缺旗标时该段在目标文件里
+    // 是非 alloc 段, 裸机 GNU ld 链接不受影响, 但 host-test 的 rust-lld PIE 链接
+    // 在非 alloc 重定位路径不认 PLT32 (call enter_user_bad_rip/iretq_bad_frame),
+    // 会以 `unknown relocation (4)` 拒链.
+    .section .kpti_trampoline, "ax"
     .global enter_user_asm
     .type enter_user_asm, @function
     // P2.B + F-13 (DECISION-051): 引用 Rust 端 gdt.rs 选择子常量.

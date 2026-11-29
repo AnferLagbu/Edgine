@@ -70,7 +70,9 @@ fn ioapic_read_on(base: u64, reg: u32) -> u32 {
             crate::privileged::mm::phys_to_virt(base + u64::from(IOREGSEL)) as *mut u32,
             reg,
         );
-        core::ptr::read_volatile(crate::privileged::mm::phys_to_virt(base + u64::from(IOWIN)) as *const u32)
+        core::ptr::read_volatile(
+            crate::privileged::mm::phys_to_virt(base + u64::from(IOWIN)) as *const u32
+        )
     }
 }
 
@@ -235,19 +237,6 @@ pub fn set_irq_on(
             (entry >> 32) as u32,
         );
     }
-}
-
-/// 读回某 pin 的重定向表项 (取证用: 确认写入真的落到硬件).
-pub fn read_redir_entry(pin: u32) -> (u32, u32) {
-    let ioapics = IOAPICS.lock();
-    if let Some(ref state) = ioapics[0] {
-        if state.initialized {
-            let lo = ioapic_read_on(state.base_addr, IOREDTBL_BASE + pin * 2);
-            let hi = ioapic_read_on(state.base_addr, IOREDTBL_BASE + pin * 2 + 1);
-            return (lo, hi);
-        }
-    }
-    (0, 0)
 }
 
 /// 按 GSI 屏蔽 IRQ

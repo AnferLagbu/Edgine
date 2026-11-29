@@ -96,7 +96,7 @@ pub fn apic_read(reg: u32) -> u32 {
     // (APIC 寄存器偏移), u32 访问自然对齐; `read_volatile` 只读且不被优化消除.
     unsafe {
         core::ptr::read_volatile(
-            crate::privileged::mm::phys_to_virt(base + u64::from(reg)) as *const u32,
+            crate::privileged::mm::phys_to_virt(base + u64::from(reg)) as *const u32
         )
     }
 }

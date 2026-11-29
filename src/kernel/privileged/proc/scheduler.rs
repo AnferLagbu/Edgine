@@ -1934,7 +1934,11 @@ impl Scheduler {
                 // Phase 2 取证: 用户上下文若 cs=0x23 但 rip/rsp 不在用户区
                 // (典型 RIP=0x3), 在切过去之前 fail-closed, 避免 iretq 后在
                 // ring0 触发 #UD 并把进程表锁留成死锁.
-                #[cfg(target_arch = "x86_64")]
+                // host-test 豁免: 校验护栏护的是 `process_switch_asm` 的 iretq
+                // 恢复路径 (host 上是 mock), 且 fail-closed 的 fatal 落点是串口
+                // 端口 I/O + halt, 在宿主进程里执行必 SIGSEGV; host 用例用
+                // `Process::new` 的合成上下文 (cs=0) 跑调度语义, 不属于取证面.
+                #[cfg(all(target_arch = "x86_64", not(feature = "host-test")))]
                 {
                     crate::privileged::idt::forensic::record_switch_target(u64::from(next));
                     crate::privileged::idt::forensic::validate_process_context(

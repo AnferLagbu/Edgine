@@ -186,7 +186,7 @@ macro_rules! klog_info_simple { ($($arg:tt)*) => { $crate::klog_info!(Kernel, $(
 // 端口 I/O 原语 (无需 driver 框架)
 // ============================================================================
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(not(feature = "host-test"), target_arch = "x86_64"))]
 mod serial_impl {
     const COM1: u16 = 0x3F8;
 
@@ -231,7 +231,7 @@ mod serial_impl {
     }
 }
 
-#[cfg(target_arch = "aarch64")]
+#[cfg(all(not(feature = "host-test"), target_arch = "aarch64"))]
 mod serial_impl {
     use crate::privileged::arch::uart;
 
@@ -246,6 +246,15 @@ mod serial_impl {
             uart::putc(c);
         }
     }
+}
+
+/// host-test 串口桩: 宿主进程里执行端口 I/O (`inb`/`outb`) 必 SIGSEGV,
+/// 串口输出在 host 一律丢弃 (host 测试对串口只有文本契约, 无运行期读取).
+#[cfg(feature = "host-test")]
+mod serial_impl {
+    pub fn serial_init() {}
+
+    pub fn serial_putc(_c: u8) {}
 }
 
 fn serial_putc_chained(c: u8) {
