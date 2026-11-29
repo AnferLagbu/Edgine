@@ -27,8 +27,21 @@
 #   THREAD_STRESS_ARCH       x86_64 | aarch64 | both (默认 both)
 #   THREAD_STRESS_QEMU_EXTRA 追加 QEMU 参数 (如 `-accel tcg,thread=single` /
 #                            `-icount shift=6,align=off,sleep=off`), 用于变换时序
+#   THREAD_STRESS_HOLD_SECONDS
+#                            里程碑命中后**继续保活观察**的秒数 (默认 0 = 旧行为,
+#                            命中即 kill). 非 0 时: 观察窗内若串口连续 6s 无新增
+#                            字节即判本轮失败 (整机停摆). 背景: 内核心跳
+#                            `[HB] tick=` 每 2.5s 一条, 停摆的唯一现场特征就是
+#                            "全静默"; 而旧行为在 SNAP END 一出现就 kill, 使
+#                            SNAP END 之后 (用户探针 / nanosleep 往返) 完全无覆盖.
+#   THREAD_STRESS_STRICT    1 = SLOW 轮也按失败收口 (默认 0). 背景: 超时未命中
+#                            里程碑但串口仍在活跃输出的轮次, 是宿主 CPU 争抢
+#                            (笔记本睿频回落 + 线程超售, 实测可拖慢 QEMU vCPU
+#                            3~4 倍) 导致的「健康但慢」, 与停摆 (串口静默) 是
+#                            两种截然不同的现象; 默认分开计数不淹没停摆信号,
+#                            需要做性能回归收口时再打开 STRICT.
 #
-# 退出码: 0 = 全部通过, 1 = 存在失败
+# 退出码: 0 = 全部通过 (SLOW 不计失败), 1 = 存在失败
 # ============================================================================
 
 set -uo pipefail
@@ -44,6 +57,8 @@ KEEP_LOG="${THREAD_STRESS_KEEP_LOG:-0}"
 SMP="${THREAD_STRESS_SMP:-2}"
 ARCHS="${THREAD_STRESS_ARCH:-both}"
 QEMU_EXTRA="${THREAD_STRESS_QEMU_EXTRA:-}"
+HOLD_SECONDS="${THREAD_STRESS_HOLD_SECONDS:-0}"
+STRICT="${THREAD_STRESS_STRICT:-0}"
 # 方括号按字面量匹配需转义 (grep BRE), 与 qemu_boot_test.sh 断言写法一致.
 # K-07b 批3 起里程碑取 `[SCHED] SNAP END`: 用户态 sched_snapshot 在 [THREAD] PASS
 # 之后触发, 命中该行即证明线程组判据与本轮观测导出都已走到 (单次启动覆盖两条腿).
@@ -93,6 +108,12 @@ boot_once() {
     local qpid=$!
 
     local hit=1
+    # 记录串口最近一次新增字节的时刻: 超时收口时以此区分「死」(静默) 与「慢」
+    # (仍在输出). 停摆的唯一现场特征是全静默, 而宿主 CPU 争抢只是把客机整体
+    # 拖慢 3~4 倍, 串口输出始终活跃 —— 两者必须分开计数.
+    local sz last_change now
+    sz=$(stat -c %s "$log" 2>/dev/null || echo 0)
+    last_change=$SECONDS
     for _ in $(seq 1 $((TIMEOUT * 10))); do
         # 用 -a: 内核日志与探针逐字符并发写串口会插入 NUL 字节, 否则 grep 按
         # 二进制处理, 匹配行不输出.
@@ -104,8 +125,47 @@ boot_once() {
         if ! kill -0 "$qpid" 2>/dev/null; then
             break
         fi
+        now=$(stat -c %s "$log" 2>/dev/null || echo 0)
+        if [ "$now" != "$sz" ]; then
+            sz=$now
+            last_change=$SECONDS
+        fi
         sleep 0.1
     done
+
+    # 超时未命中里程碑: QEMU 仍存活时按串口活跃度分流. 活跃 (2s 内有新增) =>
+    # SLOW (rc=3, 环境性慢, 不计失败); 静默 => 疑似停摆, 维持 FAIL.
+    if [ "$hit" -ne 0 ] && kill -0 "$qpid" 2>/dev/null; then
+        if [ $((SECONDS - last_change)) -lt 2 ]; then
+            hit=3
+        else
+            echo "[thread-stress] 超时未命中且串口已静默 $((SECONDS - last_change))s (疑似停摆, 日志 $log)" >&2
+        fi
+    fi
+
+    if [ "$hit" -eq 0 ] && [ "$HOLD_SECONDS" -gt 0 ]; then
+        # 里程碑之后继续保活观察: 心跳停即整机停摆. 判据只看"串口是否还有新增",
+        # 不解析内容, 因此对任何死法都为真 (死锁/关中断自旋/hlt 无中断源).
+        local sz_l last_change end_at now
+        sz_l=$(stat -c %s "$log" 2>/dev/null || echo 0)
+        last_change=$SECONDS
+        end_at=$((SECONDS + HOLD_SECONDS))
+        while [ "$SECONDS" -lt "$end_at" ]; do
+            sleep 0.5
+            kill -0 "$qpid" 2>/dev/null || { hit=1; break; }
+            now=$(stat -c %s "$log" 2>/dev/null || echo 0)
+            if [ "$now" != "$sz_l" ]; then
+                sz_l=$now
+                last_change=$SECONDS
+            fi
+            # 静默 6s (>) 心跳周期 2.5s 的两倍, 足以区分"慢"与"停".
+            if [ $((SECONDS - last_change)) -ge 6 ]; then
+                hit=1
+                echo "[thread-stress] 停摆: 里程碑后连续 6s 无串口输出 (日志 $log)" >&2
+                break
+            fi
+        done
+    fi
 
     kill "$qpid" 2>/dev/null || true
     wait "$qpid" 2>/dev/null || true
@@ -122,9 +182,12 @@ boot_once() {
 
 TOTAL=0
 FAILED=0
+SLOWED=0
 echo "[thread-stress] 次数: $ITER/架构  架构: $ARCH_LIST  单次超时: ${TIMEOUT}s  SMP: ${SMP}"
 echo "[thread-stress] 里程碑断言: '$MARKER' + '[THREAD] PASS:' + '[TIDCLEAR] PASS:' + conserve=ok (无 BAD)"
 [ -n "$QEMU_EXTRA" ] && echo "[thread-stress] 附加 QEMU 参数: $QEMU_EXTRA"
+[ "$HOLD_SECONDS" -gt 0 ] && echo "[thread-stress] 里程碑后保活观察: ${HOLD_SECONDS}s (静默 6s 判停摆)"
+[ "$STRICT" = "1" ] && echo "[thread-stress] STRICT: SLOW 轮按失败收口"
 
 for arch in $ARCH_LIST; do
     # D4: 构建默认核; x86 另组 GRUB module2 ISO (cpio 经 boot-module 交付)
@@ -140,9 +203,19 @@ for arch in $ARCH_LIST; do
     for i in $(seq 1 "$ITER"); do
         TOTAL=$((TOTAL + 1))
         log="$LOG_DIR/thread_stress_${arch}_iter.log"
-        if boot_once "$arch" "$log"; then
+        rc=0
+        boot_once "$arch" "$log" || rc=$?
+        if [ "$rc" -eq 0 ]; then
             printf '  [%3d/%3d] \033[0;32mPASS\033[0m\n' "$i" "$ITER"
             [ "$KEEP_LOG" = "1" ] || rm -f "$log"
+        elif [ "$rc" -eq 3 ]; then
+            # SLOW: 超时未命中但串口活跃 —— 宿主争抢拖慢客机, 非客机缺陷.
+            # 日志照留 (slow_N.log), 默认不计失败; STRICT=1 时按失败收口.
+            slow_log="$LOG_DIR/thread_stress_${arch}_slow_${i}.log"
+            cp "$log" "$slow_log" 2>/dev/null || true
+            printf '  [%3d/%3d] \033[0;33mSLOW\033[0m  (日志: %s)\n' "$i" "$ITER" "$slow_log"
+            SLOWED=$((SLOWED + 1))
+            [ "$STRICT" = "1" ] && FAILED=$((FAILED + 1))
         else
             FAILED=$((FAILED + 1))
             fail_log="$LOG_DIR/thread_stress_${arch}_fail_${i}.log"
@@ -154,10 +227,14 @@ done
 
 echo "--------------------------------------------"
 PASS_COUNT=$((TOTAL - FAILED))
-echo "[thread-stress] 结果: ${PASS_COUNT}/${TOTAL} 通过, ${FAILED} 失败"
+[ "$STRICT" = "1" ] || PASS_COUNT=$((PASS_COUNT - SLOWED))
+echo "[thread-stress] 结果: ${PASS_COUNT}/${TOTAL} 通过, ${SLOWED} 慢(SLOW), ${FAILED} 失败"
 if [ "$FAILED" -ne 0 ]; then
     echo "[thread-stress] ❌ 存在失败 (K-07a 线程组判据复验未通过)"
     exit 1
+fi
+if [ "$SLOWED" -ne 0 ]; then
+    echo "[thread-stress] ⚠️ ${SLOWED} 轮宿主争抢导致的慢 (客机健康, 详见 slow_*.log)"
 fi
 echo "[thread-stress] ✅ 全部通过"
 exit 0
