@@ -7,8 +7,10 @@
 //! ## 机制
 //!
 //! 与同进程的 [`super::copy_user::copy_from_user`] / `copy_to_user` 不同, 跨进程
-//! 访问不能依赖当前 CR3, 故:
-//! 1. 用 `vmm::translate_in_pml4(target_cr3, va)` 把目标进程虚拟地址逐页翻译为物理地址;
+//! 访问不能依赖当前 CR3, 故经 [`walk_user_pages`](super::copy_user::walk_user_pages)
+//! 逐页「翻译-pin-直射拷贝-unpin」(D-2② 同源核心):
+//! 1. `pin::pin_user_page_in(target_cr3, va)` walk 目标进程页表并以帧持有计数
+//!    钉住该帧 (pin-then-verify, 闭合 walk→钉帧窗口的 ABA, 拷贝窗口内帧不可归还);
 //! 2. 经 HHDM 别名 (`PhysAddr::to_virt()`, 即 `phys + KERNEL_BASE`) 访问该物理页.
 //!
 //! 之所以**不切换 CR3**: KPTI 下切到目标用户 CR3 执行内核代码不安全 (需同步切换
@@ -25,7 +27,8 @@
 //! 影响面为「对目标进程只读页的远程写会 EFAULT 而非成功并 COW」; 若后续需对齐
 //! Linux 的 `FOLL_WRITE` 语义, 应在此接入页面 COW 分裂后再写入.
 
-use super::{PAGE_SIZE, VirtAddr, Vmm, is_user_buf};
+use super::copy_user::{PageVisit, walk_user_pages};
+use super::is_user_buf;
 use crate::privileged::error::KernelError;
 
 /// 从目标进程的用户内存读取 `len` 字节到内核缓冲区.
@@ -100,10 +103,14 @@ pub fn copy_to_user_in_mm(
     )
 }
 
-/// 跨进程内存拷贝核心: 逐页翻译 + HHDM 别名访问.
+/// 跨进程内存拷贝核心: 逐页「翻译-pin-直射拷贝-unpin」(D-2② 核心 walker).
 ///
 /// `write_to_target == true` 表示把 `kernel_buf[0..len]` 写入目标进程用户内存
-/// (需校验目标页可写); `false` 表示从目标进程用户内存读入 `kernel_buf[0..len]`.
+/// (需校验目标页可写, **不打断 COW** —— 只读页拒绝写入, 见模块头 SIMPLIFIED);
+/// `false` 表示从目标进程用户内存读入 `kernel_buf[0..len]`.
+///
+/// PA 生命周期由 `mm::pin` 的帧持有计数契约保证: 逐页 pin 后帧在拷贝窗口内
+/// 不可归还/重分配, 并发 munmap/释放只会让 pin 失败而收敛为 EFAULT.
 ///
 /// # Errors
 ///
@@ -127,39 +134,25 @@ fn copy_in_mm(
         return Err(KernelError::Fault);
     }
 
-    let mut done: usize = 0;
-    while done < len {
-        let cur = user_addr + done as u64;
-        let page_off = (cur & (PAGE_SIZE - 1)) as usize;
-        let chunk = core::cmp::min(
-            len - done,
-            crate::privileged::glue::usize_from_u64(PAGE_SIZE) - page_off,
-        );
-
-        let Some(t) = Vmm::translate_in_pml4(target_cr3, VirtAddr(cur)) else {
-            return Err(KernelError::Fault);
-        };
-        if write_to_target && !t.writable {
-            return Err(KernelError::Fault);
+    walk_user_pages(target_cr3, user_addr, len, write_to_target, |off, page| {
+        let n = page.len();
+        if write_to_target {
+            // SAFETY: `kernel_buf` 指向 `copy_to_user_in_mm` 入口处经
+            // `kernel_src.len() >= len` 定长校验的内核源缓冲区, `off + n <= len`
+            // 故切片落在缓冲区内; 此处只读, 与源对象 (`&[u8]`) 的共享借用兼容;
+            // 缓冲区生命周期覆盖整个 walker 调用, 期间无释放路径.
+            let kern = unsafe { core::slice::from_raw_parts(kernel_buf.add(off), n) };
+            page.copy_in_from(kern);
+        } else {
+            // SAFETY: `kernel_buf` 指向 `copy_from_user_in_mm` 入口处经
+            // `kernel_dst.len() >= len` 定长校验的内核目的缓冲区 (该 `&mut [u8]`
+            // 的借用在入口转裸指针后已结束, 无并发别名), `off + n <= len`;
+            // 可写切片只落在 [off, off + n) 内, 不越界.
+            let kern = unsafe { core::slice::from_raw_parts_mut(kernel_buf.add(off), n) };
+            page.copy_out_to(kern);
         }
-
-        // SAFETY: `t.phys` 由 `translate_in_pml4` 返回, 对应目标进程**已映射**的物理帧;
-        // HHDM 别名 (`phys + KERNEL_BASE`) 是内核对全部物理内存的恒等映射, 恒存在,
-        // 且其页表项 `U/S=0` 属内核映射, 不放宽 SMAP. `kernel_buf.add(done)` 满足
-        // `done < len`, 且内核缓冲区长度 >= len (系统调用入口已校验), 故 `chunk` 字节读写均落在
-        // 两个缓冲区内; 用户物理页与内核缓冲区不重叠, `copy_nonoverlapping` 成立.
-        unsafe {
-            let target = t.phys.to_virt().0 as *mut u8;
-            if write_to_target {
-                core::ptr::copy_nonoverlapping(kernel_buf.add(done), target, chunk);
-            } else {
-                core::ptr::copy_nonoverlapping(target, kernel_buf.add(done), chunk);
-            }
-        }
-
-        done += chunk;
-    }
-    Ok(done)
+        PageVisit::Continue
+    })
 }
 
 #[cfg(test)]

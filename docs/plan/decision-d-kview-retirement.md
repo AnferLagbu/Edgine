@@ -2,7 +2,7 @@
 
 > 状态：D-1 已施工（批次 0：恒等解引用改 `phys_to_virt` + 直射区补洞；批次 1：kview 低半区恒等窗口退役 + K-08 删除，见文末「施工记录」）。D-2 未启动。原决策见 [userspace-decoupling.md](userspace-decoupling.md) 的「决策 D」；本文件的设计、路径盘点和验收定义保持原文，施工状态与用户裁定以追加方式记录。
 
-> 追加（2026-11-30）：D-2 前置①②③（高半区化 / 编译产物级别名审计 / kview 恒等窗真退役）已收口，见「施工记录」批次 2、批次 3；D-2① 页 pin/refcount（PA 生命周期契约）已落地，见批次 4。
+> 追加（2026-11-30）：D-2 前置①②③（高半区化 / 编译产物级别名审计 / kview 恒等窗真退役）已收口，见「施工记录」批次 2、批次 3；D-2① 页 pin/refcount（PA 生命周期契约）已落地，见批次 4；D-2② `copy_*_user` 逐页翻译+直射区改造已落地（含 `cross_process` 同源迁移），见批次 5。
 
 ## 预研结论
 
@@ -145,6 +145,17 @@
 - **测试与形状锁**：QEMU `test_mm.rs::test_uaccess_pin_lifecycle`（`mm::uaccess_pin::lifecycle`，test-unit 286 用例之一）——pin 后计数 2（映射份+pin 份）/ unmap 后 1 / pin 期 8 连 alloc 不得复用该帧 / unpin 归零进延迟释放，外加只读页写 pin、supervisor 页、未映射三路 fail-closed 对照；**该用例实证了帧计数契约**（`alloc_page` 归属映射份=1、unmap 恰好注销一份、`frame_dec` 归零即释放门）。host 形状锁 `uaccess_pin_contract_test.rs` 4 例：USER 判据先于 `frame_inc` / pin-then-verify 顺序（walk→inc→复验→失败退钉）/ unpin 归零门+禁 `Drop`+禁直呼 `free_page` / `DIRECT_MAP_LIMIT` 先行——顺序判据作用于真实实现体（`cfg(not(feature = "host-test"))` 变体），不看文档词面。
 - **未决（移交 D-2②）**：`copy_*_user` 逐页「翻译-pin-拷贝-unpin」循环改造、跨 2MiB/1GiB 边界与 COW 并发腿；`DIRECT_MAP_LIMIT` 4GiB 超限策略（EFAULT vs 扩展直射区）仍属开放问题。
 - 验证：test-unit QEMU 286/286（QEMU exit 33）、双架构 clippy pedantic、host-tests clippy pedantic、`ci/audit.sh full` 全绿。
+
+### 批次 5（D-2② `copy_*_user` 逐页翻译+直射区改造，2026-11-30）
+
+- **机制切换（用户 VA 直解 → 翻译-pin-直射拷贝）**：`copy_user.rs` 五个入口（`copy_from_user` / `copy_to_user` / `copy_string_from_user` / `clear_user` / `strlen_user`）整体重写到共享核心 [`walk_user_pages`]：逐页 `pin_user_page_in` 钉帧 → 经 HHDM 别名（`phys + KERNEL_BASE`，`U/S=0` 内核映射，**不受 SMAP 拦截**）拷贝 → unpin。拷贝全程不再触碰用户映射，SMAP 旁路在 copy_user 内消失（`smap_begin/end` 保留给 net/init 消费者）；安全面收敛到 `UserPageSlice` 一个 impl（全部 unsafe 集中于此，SAFETY 注释单点）。原先 `smap_begin → 解引用用户 VA` 形态彻底退役（host 形状锁 `test_copy_user_has_no_direct_user_deref` 禁止复活）。
+- **统一核心**：`cross_process::copy_in_mm`（`process_vm_readv/writev` 路径）同步迁移到同一 `walk_user_pages`，两个方向共用一个逐页实现（原 translate+HHDM 逻辑内联在 copy_in_mm，PA 生命周期悬垂风险随之消除）；跨进程写只读页保持 SIMPLIFIED 语义（不破 COW，EFAULT）。
+- **语义保持**：全量区间预检（`validate_user_buf` / `validate_user_writable`）保留，失败零拷贝（all-or-nothing）不变；COW 破除仍在预检完成。**窄竞态语义收紧**（记录在案）：预检→pin 窗口内对端 fork 重新共享（回到只读）时，写路径以 EFAULT fail-closed 收敛（旧行为是经 #PF 兜底写穿/恢复），与并发 munmap 同语义。
+- **帧归属契约落地（顺带修一处测试双释放）**：`alloc_page` 计数 1 即映射归属，unmap/destroy 拆 USER leaf 自动注销（归零→延迟释放），**调用方不得再 `free_page` 映射过的 USER 帧**；无 USER 位的 supervisor 帧 unmap 不动计数（§8.1 规则 3 过滤），须自行归还。`test_uaccess_pin_lifecycle` 清理段按此修正（`ro` 帧去除二次 `free_page`，`sup` 帧保留）。
+- **验收腿（QEMU，x86_64）**：`mm::uaccess_copy::cross_boundary` —— 跨 2MiB（0x5_0020_0000）与 1GiB（0x5_4000_0000）边界 3 页整段 copy_to/copy_from 往返逐字节一致 + 跨界 `clear_user` 清零（页内偏移/剩余长度/off-by-one 必现红）；`mm::uaccess_copy::fail_closed` —— 空洞 VA 五入口全 EFAULT、只读页读放行写/清零拒绝、跨界压线 NUL 串 `strlen_user`/`copy_string_from_user` 正确。当前根表测试映射放在用户半区 20-21GiB 空窗（避开 KERNEL_PML4 低半区 0..4GiB 恒等段，不践踏身份映射），USER 帧清理只 unmap 不 `free_page`。
+- **pin 统一实现**：`pin_user_page_in` 的 host-test 桩退役 —— 其依赖面（walk / `frame_inc` / `frame_dec`）均为纯数据结构操作，宿主侧与真核同一实现，为后续宿主行为测试留门。
+- **未决（移交 D-2③/D-2 收口）**：`UserReadPtr`/`UserWritePtr`（`UFrame`/`USegment`）拷贝型 API 调用面迁移盘点；性能 baseline + 绝对预算（逐页 pin 两次 walk 的开销）；`DIRECT_MAP_LIMIT` 4GiB 超限策略；宿主侧行为测试（真表+`copy_*_in_mm`）扩展。
+- 验证：test-unit QEMU 全绿（QEMU exit 33，新增 2 用例 + pin 生命周期用例含修正清理），双架构 clippy pedantic、feature 维 clippy（kernel_test/host-test）、host-tests clippy pedantic、host 形状锁 5/5、`ci/audit.sh full` 全绿。
 
 ## 决策点
 

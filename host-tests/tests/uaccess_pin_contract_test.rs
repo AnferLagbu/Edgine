@@ -109,6 +109,30 @@ fn test_unpin_zero_gate_and_no_drop() {
     );
 }
 
+/// D-2② 形状锁: `copy_user.rs` 不得再次直接解引用用户虚拟地址 ——
+/// 一切用户内存访问必须经 `walk_user_pages` (pin + 直射别名), 不留旁路.
+#[test]
+fn test_copy_user_has_no_direct_user_deref() {
+    let src = std::fs::read_to_string("../src/kernel/privileged/mm/copy_user.rs")
+        .unwrap_or_else(|e| panic!("read copy_user.rs: {e}"));
+    for banned in [
+        "user_src as *const",
+        "user_dst as *mut",
+        "user_ptr as *mut",
+        "user_str as *const",
+        "addr as *const",
+    ] {
+        assert!(
+            !src.contains(banned),
+            "copy_user.rs 不得直接解引用用户 VA (残留: {banned})"
+        );
+    }
+    assert!(
+        src.contains("walk_user_pages"),
+        "copy_user.rs 必须经 walk_user_pages 逐页 pin 访问"
+    );
+}
+
 /// 直射区上限判据 (`DIRECT_MAP_LIMIT`) 必须先于 pin.
 #[test]
 fn test_direct_map_limit_precedes_pin() {

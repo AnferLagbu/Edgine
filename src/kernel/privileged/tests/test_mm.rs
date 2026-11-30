@@ -1665,6 +1665,144 @@ fn test_kview_mirrors_user_mapping() -> TestResult {
     TestResult::Pass
 }
 
+/// 页框映射助手 (当前根表, 用户可写叶): 帧归属随映射转移, 清理由 unmap 注销.
+#[cfg(all(target_arch = "x86_64", not(feature = "host-test")))]
+fn map_user_pages(pml4: u64, base: u64, pages: u64) {
+    use crate::privileged::mm::mechanism::vmm_map_page_in_table;
+    use crate::privileged::mm::pmm::get_pmm;
+    for i in 0..pages {
+        let f = get_pmm().alloc_page().expect("map_user_pages alloc_page");
+        vmm_map_page_in_table(
+            pml4,
+            base + i * PAGE_SIZE,
+            f.as_u64(),
+            (PageFlags::PRESENT | PageFlags::USER | PageFlags::WRITABLE).bits(),
+        );
+    }
+}
+
+/// 逐页拆除 (USER leaf: unmap 即注销映射份并归零延迟释放, 不得再 `free_page`).
+#[cfg(all(target_arch = "x86_64", not(feature = "host-test")))]
+fn unmap_user_pages(pml4: u64, base: u64, pages: u64) {
+    for i in 0..pages {
+        crate::privileged::mm::get_vmm().unmap_page_in_table(pml4, VirtAddr(base + i * PAGE_SIZE));
+    }
+}
+
+/// host / aarch64 无本测试床 (fail-closed) -> 跳过.
+#[cfg(not(all(target_arch = "x86_64", not(feature = "host-test"))))]
+fn test_uaccess_copy_cross_boundary() -> TestResult {
+    TestResult::Skip("copy 直射区边界腿为 x86_64 QEMU 专属, host/aarch64 跳过")
+}
+
+/// #70 (D-2②): `copy_*_user` 逐页翻译+直射区 —— 跨 2MiB / 1GiB 边界整段往返.
+///
+/// 判别力: 逐页 walker 若页内偏移/剩余长度算错 (跨页截断、整页边界 off-by-one),
+/// 3 页连续图案在边界两侧必出现字节丢失/错位; 单页实现退化 (只拷首页) 同样变红.
+#[cfg(all(target_arch = "x86_64", not(feature = "host-test")))]
+fn test_uaccess_copy_cross_boundary() -> TestResult {
+    use crate::privileged::mm::copy_user::{clear_user, copy_from_user, copy_to_user};
+    use crate::privileged::mm::vmm::get_current_pml4;
+
+    let root = get_current_pml4();
+    check!(root != 0, "current pml4 解析失败");
+    // 2MiB 边界 (0x5_0020_0000) 与 1GiB 边界 (0x5_4000_0000) 各 3 页, 边界居中.
+    let b2 = 0x5_0020_0000u64;
+    let b1 = 0x5_4000_0000u64;
+    map_user_pages(root, b2 - PAGE_SIZE, 3);
+    map_user_pages(root, b1 - PAGE_SIZE, 3);
+
+    let mut src = alloc::vec![0u8; 3 * 4096];
+    for (i, b) in src.iter_mut().enumerate() {
+        *b = u8::try_from(i % 251).expect("i % 251 < 256");
+    }
+    let mut back = alloc::vec![0u8; 3 * 4096];
+
+    let slen = src.len();
+    let blen = back.len();
+    let w2 = copy_to_user(b2 - PAGE_SIZE, &src, slen) == Ok(3 * 4096);
+    let r2 = copy_from_user(&mut back, b2 - PAGE_SIZE, blen) == Ok(3 * 4096) && back == src;
+    let w1 = copy_to_user(b1 - PAGE_SIZE, &src, slen) == Ok(3 * 4096);
+    let r1 = copy_from_user(&mut back, b1 - PAGE_SIZE, blen) == Ok(3 * 4096) && back == src;
+    let cleared = clear_user(b2 - PAGE_SIZE, 3 * 4096) == Ok(3 * 4096)
+        && copy_from_user(&mut back, b2 - PAGE_SIZE, blen) == Ok(3 * 4096)
+        && back.iter().all(|&b| b == 0);
+
+    unmap_user_pages(root, b2 - PAGE_SIZE, 3);
+    unmap_user_pages(root, b1 - PAGE_SIZE, 3);
+    check!(w2, "跨 2MiB 边界 copy_to_user 应整段写入");
+    check!(r2, "跨 2MiB 边界 copy_from_user 往返应逐字节一致");
+    check!(w1, "跨 1GiB 边界 copy_to_user 应整段写入");
+    check!(r1, "跨 1GiB 边界 copy_from_user 往返应逐字节一致");
+    check!(cleared, "跨 2MiB 边界 clear_user 应整段清零");
+    TestResult::Pass
+}
+
+/// host / aarch64 无本测试床 (fail-closed) -> 跳过.
+#[cfg(not(all(target_arch = "x86_64", not(feature = "host-test"))))]
+fn test_uaccess_copy_fail_closed() -> TestResult {
+    TestResult::Skip("copy 直射区边界腿为 x86_64 QEMU 专属, host/aarch64 跳过")
+}
+
+/// #70 (D-2②): fail-closed 面 —— 空洞指针 / 只读页写入 / 跨边界字符串扫描.
+#[cfg(all(target_arch = "x86_64", not(feature = "host-test")))]
+fn test_uaccess_copy_fail_closed() -> TestResult {
+    use crate::privileged::mm::copy_user::{
+        clear_user, copy_from_user, copy_string_from_user, copy_to_user, strlen_user,
+    };
+    use crate::privileged::mm::mechanism::vmm_map_page_in_table;
+    use crate::privileged::mm::pmm::get_pmm;
+    use crate::privileged::mm::vmm::get_current_pml4;
+
+    let root = get_current_pml4();
+    let b2 = 0x5_0020_0000u64;
+    let b1 = 0x5_4000_0000u64;
+    let hole = 0x5_0000_0000u64;
+    let mut buf = [0u8; 16];
+    // 空洞 VA: 五个入口一律 Fault (逐页 pin 未映射 fail-closed).
+    let hole_all = copy_from_user(&mut buf, hole, 16).is_err()
+        && copy_to_user(hole, &buf, 16).is_err()
+        && clear_user(hole, 16).is_err()
+        && strlen_user(hole, 16).is_err()
+        && copy_string_from_user(hole, 16).is_err();
+
+    // 只读用户页 (无 WRITABLE): 读放行, 写/清零拒绝 (预检即拒, 不写穿).
+    let Some(ro) = get_pmm().alloc_page() else {
+        return TestResult::Fail("pmm alloc_page failed");
+    };
+    vmm_map_page_in_table(
+        root,
+        b2 + PAGE_SIZE,
+        ro.as_u64(),
+        (PageFlags::PRESENT | PageFlags::USER).bits(),
+    );
+    let read_ok = copy_from_user(&mut buf, b2 + PAGE_SIZE, 16) == Ok(16);
+    let write_rejected =
+        copy_to_user(b2 + PAGE_SIZE, &buf, 16).is_err() && clear_user(b2 + PAGE_SIZE, 16).is_err();
+
+    // 跨 2MiB / 1GiB 边界的 NUL 字符串 (末 2 字节压线): strlen 与整串提取.
+    // 各 2 页: 压线字符串 (b*2 - 2) 的 3 字节跨过边界落入第二页.
+    map_user_pages(root, b2 - PAGE_SIZE, 2);
+    map_user_pages(root, b1 - PAGE_SIZE, 2);
+    let s2 = b2 - 2;
+    let s1 = b1 - 2;
+    let placed = copy_to_user(s2, b"ab\0", 3) == Ok(3) && copy_to_user(s1, b"cd\0", 3) == Ok(3);
+    let lens = strlen_user(s2, 16) == Ok(2) && strlen_user(s1, 16) == Ok(2);
+    let strings = matches!(copy_string_from_user(s2, 16), Ok(ref v) if v == "ab")
+        && matches!(copy_string_from_user(s1, 16), Ok(ref v) if v == "cd");
+
+    unmap_user_pages(root, b2 - PAGE_SIZE, 2);
+    unmap_user_pages(root, b2 + PAGE_SIZE, 1);
+    unmap_user_pages(root, b1 - PAGE_SIZE, 2);
+    check!(hole_all, "空洞 VA 必须全入口 EFAULT");
+    check!(read_ok, "只读页读取应成功");
+    check!(write_rejected, "只读页写入/清零必须拒绝");
+    check!(placed, "边界压线字符串写入");
+    check!(lens, "跨边界 strlen_user 应命中 NUL");
+    check!(strings, "跨边界 copy_string_from_user 应整串提取");
+    TestResult::Pass
+}
+
 /// host 构建无 QEMU 测试床 (fail-closed) -> 跳过.
 #[cfg(feature = "host-test")]
 fn test_uaccess_pin_lifecycle() -> TestResult {
@@ -1763,7 +1901,8 @@ fn test_uaccess_pin_lifecycle() -> TestResult {
     let released = get_pmm().frame_ref_count(PhysAddr(raw)) == 0;
     crate::privileged::mm::get_vmm().unmap_page_in_table(pml4, VirtAddr(base + PAGE_SIZE));
     crate::privileged::mm::get_vmm().unmap_page_in_table(pml4, VirtAddr(base + 2 * PAGE_SIZE));
-    get_pmm().free_page(ro);
+    // ro 是 USER leaf: unmap 即注销映射份并归零延迟释放, 不得再 free_page (双释放);
+    // sup 无 USER 位, unmap 不动计数 (§8.1 规则 3 过滤), 其 alloc 份须自行归还.
     get_pmm().free_page(sup);
     vmm_destroy_page_table(pml4);
     check!(pinned_ok, "pin 应指向映射帧且可写");
@@ -1985,6 +2124,10 @@ pub fn register_mm_tests() {
         },
         "mm::uaccess_pin": {
             "lifecycle": test_uaccess_pin_lifecycle,
+        },
+        "mm::uaccess_copy": {
+            "cross_boundary": test_uaccess_copy_cross_boundary,
+            "fail_closed": test_uaccess_copy_fail_closed,
         },
         "mm::cow": {
             "child_write_isolated_from_parent": test_cow_child_write_isolated_from_parent,

@@ -100,17 +100,9 @@ fn unpin_frame(phys: PhysAddr) {
 ///
 /// 返回 `None` = 未映射 / 非用户叶子 / 直射区外 / 写不可写 / 重试耗尽,
 /// 语义统一为 EFAULT, 不区分泄漏内部细节.
-#[cfg(feature = "host-test")]
-#[must_use]
-pub fn pin_user_page_in(root_paddr: u64, va: u64, write: bool) -> Option<PinnedUserFrame> {
-    let _ = (root_paddr, va, write);
-    None
-}
-
-/// 在指定用户根表内 pin 一个用户页 (D-2① PA 生命周期契约入口).
 ///
-/// 语义与契约见 host-test 桩的同名文档.
-#[cfg(not(feature = "host-test"))]
+/// 依赖面 (walk / `frame_inc` / `frame_dec`) 均为纯数据结构操作, host-test
+/// 构建同样可用 —— 不做 feature 桩化, 保证宿主侧行为测试与真核同一实现.
 #[must_use]
 pub fn pin_user_page_in(root_paddr: u64, va: u64, write: bool) -> Option<PinnedUserFrame> {
     // pin-then-verify 的重试上限: 重试只发生在「walk 与钉帧之间的 ABA 窗口」

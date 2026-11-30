@@ -11,12 +11,29 @@
 //! - 防止内核访问无效的用户内存
 //! - 防止用户读取任意的内核内存
 //!
+//! # 访问机制 (D-2②: 逐页翻译 + 直射区)
+//!
+//! 拷贝**不再直接解引用用户虚拟地址**, 而是逐页走「翻译-pin-直射拷贝-unpin」
+//! ([`walk_user_pages`] + [`mm::pin`](super::pin)):
+//!
+//! 1. [`pin::pin_user_page_in`](super::pin::pin_user_page_in) 在目标用户根表内
+//!    walk + `frame_inc` 钉住该帧 (pin-then-verify, 闭合 walk→钉帧窗口的 ABA);
+//! 2. 经 HHDM 别名 (`phys + KERNEL_BASE`) 访问帧内容 —— HHDM 项 `U/S=0` 属内核
+//!    映射, **不受 SMAP 拦截**, 也不需要异常表恢复点;
+//! 3. unpin (`frame_dec` 归零门 + 统一延迟释放).
+//!
+//! 由此拷贝完全不触碰用户映射本身: 并发 munmap/COW/释放只会在 pin 失败时把本次
+//! 调用收敛为 `EFAULT`, 不可能读写到悬垂/被重分配的物理帧 (PA 生命周期契约,
+//! 见 `decision-d-kview-retirement.md` 批次 4)。
+//!
 //! # 缺页语义
 //!
 //! 本模块不再依赖“访问中捕获异常再跳恢复点”: 那类恢复点无法安全跨函数返回.
 //! 改为**写前/读前预检** (`userptr::validate_user_writable` / `validate_user_buf`),
 //! 把用户可控的缺页在进入 store 前消掉. x86_64 `CR0.WP=1` 下核态写 COW 只读页
 //! 曾经直接 `#PF` 停机 (UEFI U-1), 预检是根因修复; #PF 处理器只保留 COW 竞态窄兜底.
+//! 预检与逐页 pin 之间的窄竞态 (对端 fork 重新共享该页) 以 `EFAULT` fail-closed
+//! 收敛 (不再写穿), 语义等同并发 munmap.
 //!
 //! # 性能
 //!
@@ -28,9 +45,9 @@
 //! # 安全性
 //!
 //! 使用 `copy_nonoverlapping` 是安全的, 因为:
-//! - 源与目的缓冲区保证不重叠 (用户态 vs 内核态)
+//! - 源与目的缓冲区保证不重叠 (用户帧 vs 内核 slice)
 //! - 复制前已校验缓冲区边界
-//! - 访问前的逐页预检保证不会在复制中触发用户缺页
+//! - 逐页 pin 保证拷贝窗口内帧不可归还/重分配
 
 use super::PAGE_SIZE;
 
@@ -124,6 +141,121 @@ pub fn is_user_buf(ptr: u64, len: usize) -> bool {
     is_user_ptr(ptr) && end <= USER_ADDR_MAX
 }
 
+// ---------------------------------------------------------------------------
+// D-2② 核心: 逐页「翻译-pin-直射拷贝-unpin」
+// ---------------------------------------------------------------------------
+
+/// [`walk_user_pages`] 单页访问的裁决: 继续 / 提前终止 (如扫到 NUL).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PageVisit {
+    /// 继续访问后续页.
+    Continue,
+    /// 提前终止 (walker 返回已完成字节数, 含本页已处理部分由回调自行记账).
+    Stop,
+}
+
+/// 一枚用户页切片: 「pin 在位窗口」内指向帧内容的**直射别名** (HHDM).
+///
+/// 只能在 [`walk_user_pages`] 的回调内、对应 pin 未退钉期间使用;
+/// 回调返回后即失效, 不得逃逸 (所有访问方法以 `&self` 借用限定生命周期).
+pub(crate) struct UserPageSlice {
+    ptr: *mut u8,
+    len: usize,
+}
+
+impl UserPageSlice {
+    /// 本切片字节数.
+    #[must_use]
+    pub(crate) fn len(&self) -> usize {
+        self.len
+    }
+
+    /// 把用户帧内容拷出到内核切片 (用户→内核方向).
+    pub(crate) fn copy_out_to(&self, dst: &mut [u8]) {
+        debug_assert!(dst.len() >= self.len);
+        // SAFETY: `self.ptr` 指向 pin 在位的用户帧内 `self.len` 个已初始化字节
+        // (帧由 PMM 分配并映射给用户, 内容有效); `dst` 长度已断言 >= self.len,
+        // 故写入不越界; 两区不相交 (用户帧 vs 内核缓冲区), `copy_nonoverlapping` 成立.
+        unsafe {
+            core::ptr::copy_nonoverlapping(self.ptr, dst.as_mut_ptr(), self.len);
+        }
+    }
+
+    /// 把内核切片内容拷入用户帧 (内核→用户方向).
+    pub(crate) fn copy_in_from(&self, src: &[u8]) {
+        debug_assert!(src.len() >= self.len);
+        // SAFETY: `self.ptr` 指向 pin 在位且 (写路径) 可写的用户帧直射别名;
+        // `src` 长度已断言 >= self.len, 读不越界; 两区不相交, 同上.
+        unsafe {
+            core::ptr::copy_nonoverlapping(src.as_ptr(), self.ptr, self.len);
+        }
+    }
+
+    /// 以常量字节填充本切片 (`clear_user`).
+    pub(crate) fn fill(&self, byte: u8) {
+        // SAFETY: 同 `copy_in_from` —— pin 在位、写路径已校验可写, `self.len`
+        // 字节写入落在帧内.
+        unsafe {
+            core::ptr::write_bytes(self.ptr, byte, self.len);
+        }
+    }
+
+    /// 只读扫描视图 (字符串扫描).
+    #[must_use]
+    pub(crate) fn scan(&self) -> &[u8] {
+        // SAFETY: `self.ptr` 指向 pin 在位的用户帧内 `self.len` 个已初始化字节;
+        // 返回切片借用 `&self`, 不会逃逸出回调的 pin 窗口; 读路径不写入.
+        unsafe { core::slice::from_raw_parts(self.ptr, self.len) }
+    }
+}
+
+/// 逐页「翻译-pin-直射访问-unpin」walker (D-2② 核心, `cross_process` 同源).
+///
+/// 对 `[user_addr, user_addr + len)` 内触及的每个用户页: 经
+/// [`pin::pin_user_page_in`](super::pin::pin_user_page_in) 在 `root` 用户根表内
+/// 钉住帧, 以 [`UserPageSlice`] 把本页在区间内的切片交给 `visit`, 随后退钉.
+///
+/// `write = true` 要求叶子可写 (调用方须先 `validate_user_writable` 破 COW);
+/// 任一页 pin 失败即 `Err(KernelError::Fault)` —— 未映射 / 非用户叶子 / 只读 /
+/// 直射区外 / 并发 unmap 一律收敛为 EFAULT.
+///
+/// 返回实际交给 `visit` 的字节数 (含 `PageVisit::Stop` 时最后一片).
+pub(crate) fn walk_user_pages<F>(
+    root: u64,
+    user_addr: u64,
+    len: usize,
+    write: bool,
+    mut visit: F,
+) -> Result<usize, KernelError>
+where
+    F: FnMut(usize, &UserPageSlice) -> PageVisit,
+{
+    let mut done = 0usize;
+    while done < len {
+        let cur = user_addr + done as u64;
+        let page_off = (cur & (PAGE_SIZE - 1)) as usize;
+        let chunk = core::cmp::min(
+            len - done,
+            crate::privileged::glue::usize_from_u64(PAGE_SIZE) - page_off,
+        );
+
+        let pin = super::pin::pin_user_page_in(root, cur, write).ok_or(KernelError::Fault)?;
+        let slice = UserPageSlice {
+            // 直射别名 = 帧基址 HHDM + 页内偏移; 帧已被 pin 钉住, unpin 前
+            // 不可归还/重分配 (PA 生命周期契约).
+            ptr: (pin.phys().to_virt().0 + page_off as u64) as *mut u8,
+            len: chunk,
+        };
+        let action = visit(done, &slice);
+        pin.unpin();
+        done += chunk;
+        if matches!(action, PageVisit::Stop) {
+            break;
+        }
+    }
+    Ok(done)
+}
+
 /// 从用户空间复制数据到内核缓冲区
 ///
 /// # Safety
@@ -159,15 +291,18 @@ pub fn copy_from_user(
         return Err(KernelError::Fault);
     }
 
-    // SAFETY: `is_user_buf(user_src, len)` 已确认 [user_src, user_src+len) 全落在
-    // 用户地址空间且逐页已映射, `kernel_dst.len() >= len` 已检查; 源为用户页、
-    // 目的为内核 slice, 两区不相交; 预检通过后访问不再触发缺页.
-    unsafe {
-        smap_begin();
-        core::ptr::copy_nonoverlapping(user_src as *const u8, kernel_dst.as_mut_ptr(), len);
-        smap_end();
-    }
-    Ok(len)
+    // 逐页 pin + 直射拷贝 (用户→内核). 预检已确认全区间已映射, 正常路径恒成功;
+    // 预检→pin 窗口内的并发 unmap 收敛为 EFAULT.
+    walk_user_pages(
+        super::vmm::get_current_pml4(),
+        user_src,
+        len,
+        false,
+        |off, page| {
+            page.copy_out_to(&mut kernel_dst[off..off + page.len()]);
+            PageVisit::Continue
+        },
+    )
 }
 
 /// 从内核复制数据到用户空间
@@ -201,15 +336,18 @@ pub fn copy_to_user(user_dst: u64, kernel_src: &[u8], len: usize) -> Result<usiz
         return Err(KernelError::Fault);
     }
 
-    // SAFETY: `is_user_buf` + `validate_user_writable` 已确认 [user_dst, user_dst+len)
-    // 全落用户空间、逐页已映射且可写 (COW 只读页已在预检中破), `kernel_src.len() >= len`;
-    // 源为内核 slice、目的为用户页, 两区不相交; 预检通过后访问不再触发缺页.
-    unsafe {
-        smap_begin();
-        core::ptr::copy_nonoverlapping(kernel_src.as_ptr(), user_dst as *mut u8, len);
-        smap_end();
-    }
-    Ok(len)
+    // 逐页 pin (写方向: 要求叶子可写) + 直射拷贝 (内核→用户). COW 已在预检中破;
+    // 预检→pin 窗口内的并发 fork 重新共享 (回到只读) 以 EFAULT fail-closed 收敛.
+    walk_user_pages(
+        super::vmm::get_current_pml4(),
+        user_dst,
+        len,
+        true,
+        |off, page| {
+            page.copy_in_from(&kernel_src[off..off + page.len()]);
+            PageVisit::Continue
+        },
+    )
 }
 
 /// 从用户空间复制以 NUL 结尾的字符串
@@ -230,33 +368,27 @@ pub fn copy_string_from_user(
     }
 
     let mut bytes = alloc::vec::Vec::with_capacity(max_len);
-    let mut faulted = false;
-    let mut validated_page = u64::MAX;
-
-    // SAFETY: 起点已确认在用户地址空间; 每跨入新页前先用 `validate_user_buf`
-    // 证明该页已映射, 预检通过后才读, 因此不会触发缺页; 目标 `bytes` 独立于用户页.
-    unsafe {
-        smap_begin();
-        for i in 0..max_len {
-            let addr = user_str.saturating_add(i as u64);
-            let page = addr & !(PAGE_SIZE - 1);
-            if page != validated_page {
-                if !crate::privileged::userptr::validate_user_buf(addr, 1) {
-                    faulted = true;
-                    break;
-                }
-                validated_page = page;
+    // 逐页 pin + 扫描; 扫到 NUL 即停. 任一页 pin 失败 (未映射) 与原预检式
+    // fault 语义一致, 返回 Fault.
+    walk_user_pages(
+        super::vmm::get_current_pml4(),
+        user_str,
+        max_len,
+        false,
+        |_, page| {
+            let seg = page.scan();
+            if let Some(pos) = seg.iter().position(|&b| b == 0) {
+                bytes.extend_from_slice(&seg[..pos]);
+                PageVisit::Stop
+            } else {
+                bytes.extend_from_slice(seg);
+                PageVisit::Continue
             }
-            let byte = core::ptr::read_volatile(addr as *const u8);
-            if byte == 0 {
-                break;
-            }
-            bytes.push(byte);
-        }
-        smap_end();
-    }
+        },
+    )?;
 
-    if faulted || bytes.len() == max_len {
+    if bytes.len() == max_len {
+        // max_len 内未见 NUL (过长/未终止) —— 与原实现同判据.
         Err(KernelError::Fault)
     } else {
         alloc::string::String::from_utf8(bytes).map_err(|_| KernelError::Fault)
@@ -283,14 +415,17 @@ pub fn clear_user(user_ptr: u64, len: usize) -> Result<usize, KernelError> {
         return Err(KernelError::Fault);
     }
 
-    // SAFETY: `is_user_buf` + `validate_user_writable` 已确认区间全落用户空间、
-    // 逐页已映射且可写; 预检通过后写零不再触发缺页.
-    unsafe {
-        smap_begin();
-        core::ptr::write_bytes(user_ptr as *mut u8, 0, len);
-        smap_end();
-    }
-    Ok(len)
+    // 逐页 pin (写方向) + 直射清零.
+    walk_user_pages(
+        super::vmm::get_current_pml4(),
+        user_ptr,
+        len,
+        true,
+        |_, page| {
+            page.fill(0);
+            PageVisit::Continue
+        },
+    )
 }
 
 /// 获取用户空间字符串长度 (不复制内容)
@@ -307,39 +442,27 @@ pub fn strlen_user(user_str: u64, max_len: usize) -> Result<usize, KernelError> 
         return Err(KernelError::Fault);
     }
 
-    let mut found_len = None;
-    let mut faulted = false;
-    let mut validated_page = u64::MAX;
-
-    // SAFETY: 每跨入新页前先验证该页已映射, 预检通过后才逐字节读; 不会触发缺页.
-    unsafe {
-        smap_begin();
-        for i in 0..max_len {
-            let addr = user_str.saturating_add(i as u64);
-            let page = addr & !(PAGE_SIZE - 1);
-            if page != validated_page {
-                if !crate::privileged::userptr::validate_user_buf(addr, 1) {
-                    faulted = true;
-                    break;
-                }
-                validated_page = page;
+    let mut found: Option<usize> = None;
+    let mut scanned = 0usize;
+    // 逐页 pin + 扫描 NUL; 未映射页按 fault 语义返回 Fault.
+    walk_user_pages(
+        super::vmm::get_current_pml4(),
+        user_str,
+        max_len,
+        false,
+        |_, page| {
+            let seg = page.scan();
+            if let Some(pos) = seg.iter().position(|&b| b == 0) {
+                found = Some(scanned + pos);
+                PageVisit::Stop
+            } else {
+                scanned += seg.len();
+                PageVisit::Continue
             }
-            let byte = core::ptr::read_volatile(addr as *const u8);
-            if byte == 0 {
-                found_len = Some(i);
-                break;
-            }
-        }
-        smap_end();
-    }
+        },
+    )?;
 
-    if faulted {
-        Err(KernelError::Fault)
-    } else if let Some(len) = found_len {
-        Ok(len)
-    } else {
-        Err(KernelError::Fault)
-    }
+    found.ok_or(KernelError::Fault)
 }
 
 #[cfg(test)]
