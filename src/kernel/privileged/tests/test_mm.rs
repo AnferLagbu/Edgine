@@ -1527,14 +1527,13 @@ fn test_pcache_close_fd_keeps_mapped_entry() -> TestResult {
 }
 
 // ============================================================
-// 内核视图根表 (kview): 双视图同源回归锁 (D-1)
+// 内核视图根表 (kview): 零用户镜像回归锁 (D-1/D-2)
 // ============================================================
 
 /// kview 测试地址: 用户 ELF 装载基址 (`USER_CODE_BASE`, PDPT 槽 0 内).
 ///
-/// 取规范常量即可: D-1 (缩窗) 起 kview 低半区恒等窗收敛为「内核映像窗」
-/// (`[0, 映像末尾)`), `USER_CODE_BASE` 位于窗口之外 (构建期越界 fail-closed
-/// 护栏保证不重叠), 测试地址不需要随内核体积动态避让.
+/// 取规范常量即可: 零用户镜像下 kview 低半区不承载用户映射, 也不含 boot 恒等窗,
+/// `USER_CODE_BASE` 只出现在用户根表; 测试地址不需要随内核体积动态避让.
 #[cfg(all(target_arch = "x86_64", not(feature = "host-test")))]
 fn kview_test_va() -> u64 {
     crate::privileged::config::memory::USER_CODE_BASE
@@ -1603,18 +1602,17 @@ fn test_kview_link_roundtrip() -> TestResult {
 
 /// host / aarch64 无 x86_64 boot 恒等页表与 kview 机制 (fail-closed) → 跳过.
 #[cfg(not(all(target_arch = "x86_64", not(feature = "host-test"))))]
-fn test_kview_mirrors_user_mapping() -> TestResult {
+fn test_kview_user_mirror_retired() -> TestResult {
     TestResult::Skip("kview 为 x86_64 专属 (D-1), host/aarch64 跳过")
 }
 
-/// 用户映射必须在 kview 中同源可见, 窗口外拆除后写 0 (无恒等兜底).
+/// 零用户镜像: 用户根表映射对自己可见, 但 kview 不再镜像任何用户页.
 ///
-/// **判别力**: 双写退役后若 map/unmap 不再同步 kview 结构镜像, 内核态
-/// (`CR3 = kview`) 访问用户页即 #PF; 而清镜像若留悬垂表指针, 拆除后的访问会
-/// 命中已入延迟释放链的表帧 (UAF). D-1 (缩窗) 起窗口外拆除方向写 0 而非恢复
-/// boot 恒等 (恒等窗只覆盖内核映像 PD 索引), 窗口外基线/拆除后均为"无映射".
+/// **判别力**: 若 kview 低半区重新镜像用户条目 (双视图同源复活),
+/// `view_sees` 立即变红; 若拆除后仍留悬垂表指针, `cleared` 变红. 内核态
+/// 用户内存访问改由 `copy_*_user` 页表遍历 + 直接映射承担, 不再依赖本视图.
 #[cfg(all(target_arch = "x86_64", not(feature = "host-test")))]
-fn test_kview_mirrors_user_mapping() -> TestResult {
+fn test_kview_user_mirror_retired() -> TestResult {
     use crate::privileged::mm::mechanism::{
         vmm_create_user_page_table, vmm_destroy_page_table, vmm_get_physical_in_table,
         vmm_map_page_in_table,
@@ -1635,7 +1633,7 @@ fn test_kview_mirrors_user_mapping() -> TestResult {
         return TestResult::Fail("新建用户根表缺少 kview");
     };
 
-    // 基线: 窗口外只镜像用户页表, 未映射即无映射 (0), 无 boot 恒等兜底.
+    // 基线: kview 低半区无用户镜像, 未映射即无映射 (0), 无 boot 恒等兜底.
     check!(
         vmm_get_physical_in_table(kview, va) == 0,
         "kview 窗口外基线不得有 boot 恒等映射 (D-1 恒等窗缩至内核映像)"
@@ -1657,10 +1655,10 @@ fn test_kview_mirrors_user_mapping() -> TestResult {
     vmm_destroy_page_table(pml4);
 
     check!(user_sees, "用户根表应看到新映射");
-    check!(view_sees, "kview 必须镜像用户 VA 的映射 (双视图分叉回归)");
+    check!(!view_sees, "kview 不得再镜像用户 VA 的映射 (零用户镜像)");
     check!(
         cleared,
-        "窗口外拆除后 kview 对应项必须写 0, 不得悬垂到已释放表帧"
+        "拆除后 kview 对应项必须保持 0, 不得悬垂到已释放表帧"
     );
     TestResult::Pass
 }
@@ -2350,12 +2348,12 @@ fn test_kview_identity_window_retired() -> TestResult {
     TestResult::Skip("kview 为 x86_64 专属 (D-2 前置③), host/aarch64 跳过")
 }
 
-/// D-2 前置③ (真退役): kview 低半区恒等窗归零 —— 原窗口位置 (PD 索引 0) 基线
-/// 为 0, 用户映射在此镜像可见, 拆除后写 0, 全程无任何 boot 恒等兜底.
+/// 零用户镜像 + 恒等窗退役: 原窗口位置 (PD 索引 0) 基线为 0, 用户映射只对
+/// 用户根表可见、kview 不可见, 拆除后仍为 0, 全程无任何 boot 恒等兜底.
 ///
-/// **判别力**: 判据 VA=0x1000 落在 PD 索引 0 (原「内核映像窗/引导残留窗」核心)。
-/// 若恒等窗被任何形式复活 (拷回 boot 行/恢复恒等兜底), 基线断言立即变红;
-/// 若拆除方向回落恒等, `cleared` 断言变红 —— 三步锁死「真退役」语义.
+/// **判别力**: 判据 VA=0x1000 落在 PD 索引 0. 若恒等窗被任何形式复活, 基线断言
+/// 变红; 若 kview 重新镜像用户页, `view_sees` 变红; 若拆除方向回落恒等,
+/// `cleared` 变红.
 #[cfg(all(target_arch = "x86_64", not(feature = "host-test")))]
 fn test_kview_identity_window_retired() -> TestResult {
     use crate::privileged::mm::mechanism::{
@@ -2395,11 +2393,11 @@ fn test_kview_identity_window_retired() -> TestResult {
         "原恒等窗位置必须无 boot 恒等 (真退役: 低半区无恒等兜底)"
     );
     check!(user_sees, "用户根表应看到低段用户映射");
+    check!(!view_sees, "kview 不得镜像用户映射 (零用户镜像)");
     check!(
-        view_sees,
-        "kview 必须镜像用户映射 (真退役后用户 PDE 为唯一来源)"
+        cleared,
+        "拆除后 kview 必须保持 0, 不得回落恒等兜底 (防悬垂)"
     );
-    check!(cleared, "拆除后必须写 0, 不得回落恒等兜底 (防悬垂)");
     TestResult::Pass
 }
 
@@ -2409,11 +2407,12 @@ fn test_kview_cow_child_own_view() -> TestResult {
     TestResult::Skip("kview 为 x86_64 专属 (D-1), host/aarch64 跳过")
 }
 
-/// fork (COW 克隆) 出的子进程必须持有独立 kview, 且共享叶子在两视图下同帧.
+/// fork (COW 克隆) 出的子进程必须持有独立 kview; 共享叶子只存在于父子用户根表,
+/// 两个 kview 均不得镜像它.
 ///
-/// **判别力**: 子表若漏建 kview, 子进程首次内核态运行退回全局表, 内核态无法
-/// 访问其用户页 (fork 后立即 #PF); 若误共享父 kview, 调度切换写入的 `user_cr3`
-/// 与实际地址空间错配.
+/// **判别力**: 子表若漏建 kview, 子进程首次内核态运行退回全局表; 若误共享父
+/// kview, 调度切换写入的 `user_cr3` 与实际地址空间错配; 若 kview 重新镜像用户页,
+/// `*_kview_maps` 变红.
 #[cfg(all(target_arch = "x86_64", not(feature = "host-test")))]
 fn test_kview_cow_child_own_view() -> TestResult {
     use crate::privileged::mm::cow::clone_user_page_table_cow;
@@ -2454,15 +2453,25 @@ fn test_kview_cow_child_own_view() -> TestResult {
     };
 
     let views_distinct = child_kview != parent_kview;
-    let parent_maps_shared = vmm_get_physical_in_table(parent_kview, va) == phys.as_u64();
-    let child_maps_shared = vmm_get_physical_in_table(child_kview, va) == phys.as_u64();
+    let parent_user_maps = vmm_get_physical_in_table(parent, va) == phys.as_u64();
+    let child_user_maps = vmm_get_physical_in_table(child, va) == phys.as_u64();
+    let parent_kview_maps = vmm_get_physical_in_table(parent_kview, va) == phys.as_u64();
+    let child_kview_maps = vmm_get_physical_in_table(child_kview, va) == phys.as_u64();
 
     vmm_destroy_page_table(child);
     vmm_destroy_page_table(parent);
 
     check!(views_distinct, "子进程必须拥有独立 kview 根表帧");
-    check!(parent_maps_shared, "父 kview 应看到 COW 共享帧");
-    check!(child_maps_shared, "子 kview 应镜像克隆出的用户半区");
+    check!(parent_user_maps, "父用户根表应看到 COW 共享帧");
+    check!(child_user_maps, "子用户根表应看到 COW 共享帧");
+    check!(
+        !parent_kview_maps,
+        "父 kview 不得镜像 COW 共享帧 (零用户镜像)"
+    );
+    check!(
+        !child_kview_maps,
+        "子 kview 不得镜像 COW 共享帧 (零用户镜像)"
+    );
     TestResult::Pass
 }
 
@@ -2480,10 +2489,10 @@ fn test_user_va_lower_bound_is_user_code_base() -> TestResult {
     TestResult::Pass
 }
 
-/// 用户 1GiB 大页安装面必须 fail-closed 拒绝 (D-1 裁定: 拒绝, 不镜像).
+/// 用户 1GiB 大页安装面必须 fail-closed 拒绝 (D-1 裁定 C: 拒绝, 不引入大页池).
 ///
-/// **判别力**: kview 按 PDE 粒度镜像用户页表, 无法承载 PDPT[0] 级 1GiB 大页;
-/// 安装面一旦放开, kview 与用户表即自相矛盾. 判据为纯关联函数, host 可测.
+/// **判别力**: 零用户镜像不等于放开大页安装面; 4K 粒度安装路径若静默接受
+/// PDPT[0] 级 1GiB 叶, 会绕过既定的独立大页池路线. 判据为纯关联函数, host 可测.
 #[cfg(target_arch = "x86_64")]
 fn test_reject_user_1g_huge() -> TestResult {
     use crate::privileged::mm::{PageSize, VirtAddr, Vmm};
@@ -2547,7 +2556,7 @@ pub fn register_mm_tests() {
         },
         "mm::kview": {
             "link_roundtrip": test_kview_link_roundtrip,
-            "mirrors_user_mapping": test_kview_mirrors_user_mapping,
+            "user_mirror_retired": test_kview_user_mirror_retired,
             "identity_window_retired": test_kview_identity_window_retired,
             "cow_child_own_view": test_kview_cow_child_own_view,
             "user_va_lower_bound_is_user_code_base": test_user_va_lower_bound_is_user_code_base,

@@ -487,9 +487,8 @@ pub(crate) mod raw {
 
     /// 在用户页表中建立映射。
     ///
-    /// 内核态低半区镜像由 `vmm::map_page_in_table` 统一同步 (kview), 此处
-    /// 不再做第二份写入 —— 双写只覆盖显式映射点, 缺页/COW 路径绕不过去,
-    /// 两份映射会在负载下漂移 (K-08 根治).
+    /// 零用户镜像: kview 不含用户映射, 此处只写用户页表; 内核态用户内存访问
+    /// 统一走 `copy_*_user` 的页表遍历 + 直接映射, 不做第二份写入.
     pub fn vmm_map_user_page(cr3: u64, vaddr: u64, paddr: u64, flags: u64) {
         // SAFETY: cr3 来自 user proc 的 cr3 字段, 已建立。
         unsafe {
@@ -537,7 +536,7 @@ pub(crate) mod raw {
         // 清零必须走内核高半区别名: aarch64 的 KPTI EL1 视图按 L1-05 刻意不映射
         // DRAM 恒等块 (内核经 TTBR1 高半区可达), 直接按物理地址写会在内核态触发
         // level-1 翻译故障. 该差异只在首个用户进程建立后暴露 —— 启动期 init 装载
-        // 仍处于 TTBR0 恒等映射下, 故 x86_64 (kview 低半区继承 boot 恒等) 无此问题.
+        // 仍处于 TTBR0 恒等映射下, 故 x86_64 (走高半区直射区别名) 无此问题.
         // SAFETY: page 来自 alloc_phys_page (PHYSMAP 高半区别名覆盖全部帧),
         // 别名映射对整页可写.
         unsafe {
@@ -1406,8 +1405,8 @@ impl UserProcManager {
         unsafe {
             crate::privileged::arch::gdt::gdt_set_user_cr3(cr3);
             // 入口内核根表: 首次进入后若发生 syscall/中断, 入口汇编从
-            // gs:KERNEL_PML4_OFF 切换到该进程的 kview, 内核态访问用户内存
-            // 才与其用户名下的映射同源.
+            // gs:KERNEL_PML4_OFF 切换到该进程的 kview; 该 kview 不含用户映射,
+            // 只提供内核高半区与 GDT/TSS 恒等页.
             let kernel_root = crate::privileged::mm::kernel_view_for_user_root(cr3)
                 .unwrap_or_else(crate::privileged::mm::get_kernel_pml4);
             crate::privileged::arch::gdt::gdt_set_kernel_cr3(kernel_root);

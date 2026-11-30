@@ -14,7 +14,7 @@
 //! # 访问机制 (D-2②: 逐页翻译 + 直射区)
 //!
 //! 拷贝**不再直接解引用用户虚拟地址**, 而是逐页走「翻译-pin-直射拷贝-unpin」
-//! ([`walk_user_pages`] + [`mm::pin`](super::pin)):
+//! (`walk_user_pages` + [`mm::pin`](super::pin)):
 //!
 //! 1. [`pin::pin_user_page_in`](super::pin::pin_user_page_in) 在目标用户根表内
 //!    walk + `frame_inc` 钉住该帧 (pin-then-verify, 闭合 walk→钉帧窗口的 ABA);

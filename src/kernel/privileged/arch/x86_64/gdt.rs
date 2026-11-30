@@ -1082,7 +1082,8 @@ pub unsafe fn gdt_set_user_cr3(user_cr3: u64) {
 /// 更新当前 CPU 的 syscall/中断入口内核根表 (`gs:KERNEL_PML4_OFF`).
 ///
 /// 与 `gdt_set_user_cr3` 成对使用: 用户任务在内核态运行时应使用该任务的
-/// **内核视图根表** (kview, 低半区镜像其用户映射), 内核线程 / idle / 地址空间
+/// **内核视图根表** (kview, 低半区只留内核骨架与 GDT/TSS 恒等页, 不含用户映射),
+/// 内核线程 / idle / 地址空间
 /// 替换过渡期使用全局内核页表. 入口汇编 (`isr_common` / `syscall_entry`) 从本
 /// 字段读取切换目标, 故两者必须在同一临界区内一并更新.
 ///

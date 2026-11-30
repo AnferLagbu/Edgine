@@ -12,7 +12,7 @@
 //! 2. **访问** = `phys_to_virt` 直射读写 (帧已钉, unmap 的 `frame_dec` 减不到 0,
 //!    归还路径 (`release_frame` → 延迟释放链) 不会触碰该帧);
 //! 3. **unpin** = `frame_dec` 注销持有者; 恰好归零 (pin 期间映射已被拆除) 时由
-//!    本方走 [`release_frame`](super::release_frame) 的统一延迟释放语义归还.
+//!    本方走 `release_frame` 的统一延迟释放语义归还.
 //!
 //! # 翻译-访问原子化: pin-then-verify (无锁重试)
 //!
@@ -35,7 +35,7 @@
 //!
 //! # fail-closed 边界
 //!
-//! - **非用户叶子拒绝**: walk 结果必须经 [`is_user_leaf`](super::is_user_leaf)
+//! - **非用户叶子拒绝**: walk 结果必须经 `is_user_leaf`
 //!   判据 (PTE/描述符 USER 位)。低半区存在 supervisor 显式映射 (boot 栈窗口页 /
 //!   GDT 头区, 见 `kpti::map_kpti_data_pages`) —— 用户指针若命中这些页, 直射访问
 //!   将打穿用户/内核边界 (KPTI-09 隔离破坏), 故一律拒绝;

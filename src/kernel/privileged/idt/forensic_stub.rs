@@ -5,7 +5,7 @@
 //! 硬件链路不存在, 因此本模块为占位实现:
 //!
 //! - 纯观测函数空转 / 恒零 (`ckpt` / `nmi_*` / `stall_watch` / 心跳环等);
-//! - [`field`] 保留真打印 —— `kernel_panic` 用它输出 vec/rip 等现场字段,
+//! - `field` 保留真打印 —— `kernel_panic` 用它输出 vec/rip 等现场字段,
 //!   aarch64 panic 诊断不应丢失这些字段;
 //! - `fatal*` 终止序列保留「打印 + wfi 死循环」语义 (与 x86_64 的
 //!   「打印 + cli + hlt」同构), 不谎报恢复;

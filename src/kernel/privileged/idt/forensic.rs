@@ -744,7 +744,7 @@ pub fn syscall_note(pid: u64, rip: u64, rsp: u64) {
     SW_RSP[cpu][i].store(rsp, Ordering::Relaxed);
 }
 
-/// 心跳钩子: 判据成立时自描述一次 (每轮最多 [`STALL_REPORT_LIMIT`] 次).
+/// 心跳钩子: 判据成立时自描述一次 (每轮最多 `STALL_REPORT_LIMIT` 次).
 pub fn stall_watch(tick: u64) {
     let seq = SYSCALL_SEQ.load(Ordering::Relaxed);
     if seq != STALL_LAST_SEQ.load(Ordering::Relaxed) {

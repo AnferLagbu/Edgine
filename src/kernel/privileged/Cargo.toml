@@ -52,8 +52,6 @@ host-test = []
 json_export = []
 kaslr = []
 kernel_test = []
-# 诊断 feature: kview 零用户镜像实验 (见 vmm_x86_64::KVIEW_ZERO_USER_MIRROR).
-kview-zero-mirror = []
 lockdep = []
 log = []
 net = []

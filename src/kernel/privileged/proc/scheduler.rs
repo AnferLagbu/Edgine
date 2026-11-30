@@ -1853,10 +1853,10 @@ impl Scheduler {
         // 当前处于调度器临界区, 独占访问本核 per-CPU 数据.
         #[cfg(target_arch = "x86_64")]
         unsafe {
-            // 入口内核根表: 用户任务用其 kview (低半区镜像用户映射, 内核态访问
-            // 用户内存不再依赖 KERNEL_PML4 的低半区双写); 无 kview 的旧表退回
-            // 全局表. 内核线程 (user_cr3 == 0) 已提前返回 — 其入口经 switch.asm
-            // 内核分支直接装载 ctx.cr3 (全局根表), 不读本槽.
+            // 入口内核根表: 用户任务用其 kview (低半区只留内核骨架与 GDT/TSS
+            // 恒等页, 不含用户映射; 内核态用户内存访问走 copy_*_user); 无 kview
+            // 的旧表退回全局表. 内核线程 (user_cr3 == 0) 已提前返回 — 其入口经
+            // switch.asm 内核分支直接装载 ctx.cr3 (全局根表), 不读本槽.
             let kernel_root = crate::privileged::mm::kernel_view_for_user_root(user_cr3)
                 .unwrap_or_else(crate::privileged::mm::get_kernel_pml4);
             crate::privileged::arch::gdt::gdt_set_kernel_cr3(kernel_root);

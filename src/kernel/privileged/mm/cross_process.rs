@@ -7,7 +7,7 @@
 //! ## 机制
 //!
 //! 与同进程的 [`super::copy_user::copy_from_user`] / `copy_to_user` 不同, 跨进程
-//! 访问不能依赖当前 CR3, 故经 [`walk_user_pages`](super::copy_user::walk_user_pages)
+//! 访问不能依赖当前 CR3, 故经 `walk_user_pages`
 //! 逐页「翻译-pin-直射拷贝-unpin」(D-2② 同源核心):
 //! 1. `pin::pin_user_page_in(target_cr3, va)` walk 目标进程页表并以帧持有计数
 //!    钉住该帧 (pin-then-verify, 闭合 walk→钉帧窗口的 ABA, 拷贝窗口内帧不可归还);

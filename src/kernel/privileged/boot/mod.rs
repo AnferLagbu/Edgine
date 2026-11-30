@@ -627,8 +627,9 @@ pub fn init() -> BootInfo {
     #[cfg(feature = "host-test")]
     let kernel_end = 0u64;
 
-    // D-1: kview 低半区恒等窗口已退役 (只镜像用户页表, 内核映像只经高半区直射区
-    // 访问) —— 原 K-08 断言 (`kernel_end <= USER_CODE_BASE`) 的存在理由消失,
+    // D-1: kview 低半区恒等窗口已退役, 且不再镜像用户页表 (只留内核骨架与
+    // GDT/TSS 恒等页; 内核映像只经高半区直射区访问) —— 原 K-08 断言
+    // (`kernel_end <= USER_CODE_BASE`) 的存在理由消失,
     // 启动期断言随之删除. `kernel_end` 仍作 PMM 预留与镜像起止的单一读数.
     // 历史判据见 docs/plan/decision-d-kview-retirement.md.
 

@@ -26,7 +26,7 @@
 //!
 //! ## 覆盖矩阵 (两核互保)
 //!
-//! - 每核 tick 里每 [`POKE_INTERVAL`] 个 tick 向另一核发一次 **NMI IPI**;
+//! - 每核 tick 里每 `POKE_INTERVAL` 个 tick 向另一核发一次 **NMI IPI**;
 //! - BSP 另由 RTC 2Hz 直接 NMI。
 //!
 //! | 故障 | 谁发现 |
@@ -372,7 +372,7 @@ pub fn is_armed() -> bool {
     ARMED.load(Ordering::Acquire) != 0
 }
 
-/// 每 tick 一次的本核记账; 顺带每隔 [`POKE_INTERVAL`] 个 tick 戳一下另一核.
+/// 每 tick 一次的本核记账; 顺带每隔 `POKE_INTERVAL` 个 tick 戳一下另一核.
 ///
 /// 未武装时只有一条 Relaxed 读就返回。
 #[inline]

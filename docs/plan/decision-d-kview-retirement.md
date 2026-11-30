@@ -232,21 +232,29 @@
   - `KERNEL_FEATURES=kview-zero-mirror bash scripts/qemu_boot_test.sh x86_64`：**1/1 通过、0 ✗**；KPTI-09 EL0 高半区拒绝、K-00 TLS、K-07a 线程组、D7 S1、A-10 信号、EEVDF、glibc D7 G0/G1/G2/G3/G4/C1/L1、wasm W-7、双核 EL0（cpu=0/1）、DHCPv6、TCP/UDP e2e 全部通过。
   - 默认构建（feature off）同一 QEMU 腿：1/1 通过、0 ✗（证明 `enter_user_asm` 重排与删除提前切 kview 对存量镜像无回归）。
   - `make test-unit`：294/294；`make test-host`：1688；`make test-kernel-host`：1418；双架构 `ci/build.sh`：各 2 passed / 0 failed。
-- **结论**：在测试矩阵内，kview 用户镜像已无运行时消费者；零用户镜像的 xv6 路线**可行**。剩余生产化工作不是「能不能」，而是「怎么收尾」：把 feature 转默认、删除镜像/同步代码与镜像形状锁、把 `get_current_pml4` 从 kview 反查改为显式保存的用户根、复核 AP GDT 重定位后的恒等映射刷新，并跑完整七门槛。
-- **未决**：① 是否现在转默认（用户拍板）；② AP GDT 在 `gdt_init` 后若换页，`map_gdt_head_identity` 的 boot 时快照需增量刷新；③ 零镜像下 `map_gdt_head_identity` 仍是低半区内核映射，若未来要求「低半区绝对零映射」，需把 GDT/TSS 基址整体高半区化。
+- **结论**：在测试矩阵内，kview 用户镜像已无运行时消费者；零用户镜像的 xv6 路线**可行**。用户随后拍板转默认，实施见批次 11。
+- **未决**：① AP GDT 在 `gdt_init` 后若换页，`map_gdt_head_identity` 的 boot 时快照需增量刷新；② 零镜像下 `map_gdt_head_identity` 仍是低半区内核映射，若未来要求「低半区绝对零映射」，需把 GDT/TSS 基址整体高半区化；③ 批量 pin 写入与 BPF 验证器类型追踪仍为独立项。
+
+### 批次 11（转默认：零用户镜像成为唯一路径，2026-11-30）
+
+- **用户拍板**：批次 10 实验通过后立即转默认；不再保留「实验 feature + 旧镜像」双路径。
+- **代码退役**：删除 `kview-zero-mirror` feature（`src/kernel/Cargo.toml`、`kernel-privileged/Cargo.toml`）与 `KVIEW_ZERO_USER_MIRROR` 开关；`build_kernel_view_for_user_root_locked` 无条件只建 `PML4[0] → 私有 PDPT → 私有 PD` 骨架，`PML4[1..256)` 与低半区 PDPT/PD 不镜像用户条目；删除 `mirror_user_low_half_into_kview`、`sync_kernel_view_locked` 及 map/unmap 两处调用。kview 低半区只保留 GDT 头区/TSS 恒等页（`PRESENT|WRITABLE`，不设 USER）。
+- **形状锁改写**：`mm::kview::mirrors_user_mapping` → `user_mirror_retired`，锁「用户根表可见 / kview 不可见 / 拆除后 kview 仍为 0」；`identity_window_retired` 增加 kview 不可见断言；`cow_child_own_view` 改为「父子 kview 独立 + 父子用户根表同帧 + 两 kview 均不映射共享帧」。
+- **保留面**：`kernel_view_for_user_root` / `user_root_for_kernel_view` 仍用于 CR3 切换与 `get_current_pml4` 的 O(1) 反查；kview 仍是内核页表，只是不含用户映射。彻底去掉反查需改为显式保存用户根，独立评估，不与本次转默认捆绑。
+- **验证（默认构建，无 feature）**：`bash scripts/qemu_boot_test.sh x86_64` **1/1 通过、0 ✗**；`make test-unit` 294/294；`make test-host` 1688；`make test-kernel-host` 1418；双架构 clippy pedantic + `ci/build.sh` 各 2 passed / 0 failed；`make -f Makefile.ci ci-rustdoc` 双架构 exit 0；`ci/audit.sh full` **0 ✗**（QEMU 双架构 2/2）。
 
 ## 决策点
 
 - **裁定 A（已裁定：接受）**：D-1 作为决策 D 的最小闭环；D-2 只作为后续可选形态，不阻塞 K-08 解除。
 - **裁定 B（已裁定：立即施工）**：D-1 施工窗口即批次 0/批次 1，连续推进。
-- **裁定 C（已裁定：拒绝）**：用户 1 GiB 大页 **fail-closed 拒绝**，不做 PDPTE 镜像。安装面（mmap / `map_page_in_table_locked` / `set_pte_value`）本就 4K 粒度，用户 1GiB 叶结构上不可达；`map_huge_page` 增加 x86_64-only 判据 `reject_user_1g_huge`（用户半区 + Size1G → Err）作 API 契约锁。aarch64 无 kview（EL1 视图直接镜像块描述符），`vmm_aarch64.rs` 合法支持 Size1G，不适用此拒绝。
+- **裁定 C（已裁定：拒绝）**：用户 1 GiB 大页 **fail-closed 拒绝**，不引入大页池、不做 PDE 粒度拆分。安装面（mmap / `map_page_in_table_locked` / `set_pte_value`）本就 4K 粒度，用户 1GiB 叶结构上不可达；`map_huge_page` 增加 x86_64-only 判据 `reject_user_1g_huge`（用户半区 + Size1G → Err）作 API 契约锁。aarch64 合法支持 Size1G，不适用此拒绝。
 - **裁定 D（已裁定：整体删除）**：`boot_identity_tables` **整体删除**（F9 死代码零容忍强制）；kview 是其唯一消费者，kview 不再消费后无 boot-only 保留价值。
 
 ### 批次 1 回归与处置（QEMU x86 实证，口径变更，2026-11-30）
 
 **回归实证（D-1 前提证伪）**：批次 1 的 kview 低半区恒等窗退役落盘后，`qemu_boot_test.sh` x86_64 腿确定性失败（3 次同签名）：Ring 3 启动后所有用户态探针未观察到、e2e 端到端超时，boot 日志 `[STALL] no-syscall sys=0x0`。二分（28 文件逐一回退）证明仅 `mm/mod.rs` + `vmm_x86_64.rs` 的 kview 改写即复现；干净 HEAD `6a70aaa1` 通过。HMP 挂死现场：CPU#0 `RIP=ffff8000001e3cf5`（`isr_common` F-C 停机自环）、`R15=0x14141414`（F-C 停机标记）、`CR2=0x3cbf78`（= `IDT_MANAGER_INSTANCE` 的低 VMA 链接地址）、`R13=0x1c5e92`（X8664 arch thunk 区取指失败地址）。链接脚本 `x86_64.ld` `. = 0x100000` 且 VMA-LMA 恒差 `0xFFFF800001000000` ⇒ 内核代码/数据实体驻低半区，入口/IDT 路径经低半区 LMA 别名取指与 RIP 相对寻址（`isr.asm` F-C 注释早已描述该形态）。**结论：D-1 前提「内核镜像只经高半区直射区访问」不成立**——源码静态审计（低 VMA 残留零命中）无法覆盖编译产物中的 RIP 相对寻址与汇编 thunk 取指面。
 
-**处置（裁定 E；用户 120s 未拍板，按推荐方案 A 施工，可复议）**：kview 低半区恒等窗**不退役，收敛为「内核映像窗」**：
+**处置（裁定 E；用户 120s 未拍板，按推荐方案 A 施工，可复议）**：kview 低半区恒等窗**不退役，收敛为「内核映像窗」**。**以下为批次 1 当时口径，批次 11 已将用户镜像整体退役，本节仅作历史记录。**
 
 - `boot_identity_tables` **恢复保留**（裁定 D 之「整体删除」作废），boundary 语义不变（`ceil(kernel_end/2MiB)`）；kview 私有 PD 在 `[0, boundary)` 保留 boot 恒等（内核映像低 VMA 别名取指/取数的物质基础），`boundary..512` 照常镜像用户 PDE；`sync_kernel_view_locked` 窗口内拆除恢复 boot 恒等、窗口外写 0（HEAD 语义）。
 - **新增越界 fail-closed 护栏**：`boot_identity_tables` 判内核映像 2MiB 对齐上界 > `USER_CODE_BASE` 即拒绝创建进程页表（klog 记录）。`user_va_lower_bound()` 维持恒返 `USER_CODE_BASE`（解耦目标保住），恒等窗与用户映射区由护栏保证永不重叠（I4 代理面失真根因闭环：宁可无进程可建，不失真）。
@@ -258,13 +266,13 @@
 
 ### 用户大页长期路线（裁定 F，用户拍板 2026-11-30）
 
-**裁定 F：未来若支持用户大页（含 2MiB / 1GiB），一律走「独立大页池 + 显式 API」的业界标准路径，明确禁止把大页塞进 kview 的 PDE 粒度镜像或以 boot 恒等映射兜底。**
+**裁定 F：未来若支持用户大页（含 2MiB / 1GiB），一律走「独立大页池 + 显式 API」的业界标准路径，明确禁止为支持大页复活 kview 用户镜像或以 boot 恒等映射兜底。**
 
 - **业界姿势对齐**：Linux 把 1GiB 用户页封在 hugetlbfs 预留意式 opt-in 池（`vm.nr_hugepages` 预留 + `MAP_HUGETLB | MAP_HUGE_1GB` 显式请求），FreeBSD amd64 1GiB superpage 需显式预留（`resvsuperpages`），透明晋升只到 2MiB——1GiB 不是通用路径，宁可拒也不降级。Edgine 的裁定 C（fail-closed 拒绝）与该姿势同构，作为工程立项前的过渡姿态保持不变。
 - **立项形态（草案，启动时另立 docs/plan 工程文件细化）**：
   - **大页池**：boot/runtime 预留（1GiB 对齐的物理连续区），独立于普通 PMM 池管理（预留/释放/配额/统计）；
   - **显式 API**：专用 syscall/ABI（独立分配 API 或 mmap 显式标志位），用户程序必须显式 opt-in 才能拿到大页，缺省路径永不触发；
-  - **映射路径**：大页映射走独立安装面（PDE/PDPTE 粒度直接安装用户条目），**不经由 kview 结构变更**——kview 保持「内核映像窗 + PDE 粒度镜像用户页表」现状，`reject_user_1g_huge` 在大页工程落地时改为对未走大页池安装面的兜底拒绝（保留 fail-closed）；
+  - **映射路径**：大页映射走独立安装面（PDE/PDPTE 粒度直接安装用户条目），**不经由 kview**——kview 已是零用户镜像，只保留内核骨架 + GDT/TSS 恒等页；`reject_user_1g_huge` 在大页工程落地时改为对未走大页池安装面的兜底拒绝（保留 fail-closed）；
   - **生命周期**：fork/COW、进程退出、munmap 对大页帧的归还路径与形状锁（大页帧只经池归还，不入延迟释放链）；
   - **验收**：双架构 QEMU 大页申请/映射/退出回收腿 + 形状锁，纳入七门槛。
 - **约束重申**：任何大页实现不得回退裁定 C 之外的静默降级形态（如 SIMPLIFIED 恒等兜底、PDE 粒度拆镜像），不得使 `user_va_lower_bound()` 与内核体积重新联动。
