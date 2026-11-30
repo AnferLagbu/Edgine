@@ -217,9 +217,8 @@ fn test_no_kernel_half_bulk_copy_in_per_process_paths() {
     // 判据取"高半区整段复制"的文本指纹 `add(256)` (复制源/目的均落在 PML4 第 256 项),
     // 而非宽松的 `copy_nonoverlapping` —— 后者在低半区数据页深拷贝等正常用途中也出现.
     //
-    // K-08 例外: 每进程内核视图根表 (kview) **不是**用户态 CR3 —— 它只在 Ring 0
-    // 装载 (入口处切回用户根表后才 iretq), 故整段继承内核高半区不扩大 KPTI 隔离面.
-    // 该复制必须且只能出现在 kview 构建函数内, 用户根表装配路径仍硬零.
+    // K-1c: per-process kview 已退役, vmm_x86_64.rs 的用户根表路径不得再出现
+    // 任何高半区整段复制; 唯一合法复制点收敛到 `kpti::assemble_kernel_half`.
     let vmm = code_only(&read(VMM_X86));
     let create = vmm
         .find("pub fn create_user_page_table(")
@@ -229,19 +228,14 @@ fn test_no_kernel_half_bulk_copy_in_per_process_paths() {
         !create_body.contains("add(256)"),
         "create_user_page_table 不得整段复制内核高半区 (统一走 assemble_kernel_half)"
     );
-    // 同一行含复制源/目的两处 `add(256)` ⇒ 按"行"计数, 全文件只允许 1 行.
     assert_eq!(
         vmm.lines().filter(|l| l.contains("add(256)")).count(),
-        1,
-        "全文件只允许 kview 构建函数存在一处高半区整段复制"
+        0,
+        "K-1c 后 vmm_x86_64.rs 不得再有 per-process 高半区整段复制"
     );
-    let build = vmm
-        .find("fn build_kernel_view_for_user_root_locked(")
-        .expect("vmm_x86_64.rs 必须定义 kview 构建函数");
-    let build_body = window(&vmm, build, 4000);
     assert!(
-        build_body.contains("add(256)"),
-        "内核高半区继承必须位于 kview 构建函数内"
+        !vmm.contains("build_kernel_view_for_user_root_locked"),
+        "K-1c: per-process kview 构建函数必须删除"
     );
 
     // COW fork: 仅允许 `#[cfg(not(target_arch = "x86_64"))]` 退化分支保留该复制;
@@ -276,6 +270,38 @@ fn test_no_kernel_half_bulk_copy_in_per_process_paths() {
     );
 }
 
+/// K-1c: 调度器与用户态入口的内核态 CR3 必须统一指向全局 `KERNEL_PML4`.
+#[test]
+fn test_kernel_cr3_is_global_root() {
+    let sched = code_only(&read(SCHED));
+    let update = sched
+        .find("fn update_user_context(")
+        .expect("scheduler.rs 必须定义 update_user_context");
+    let body = window(&sched, update, 2600);
+    assert!(
+        !body.contains("kernel_view_for_user_root"),
+        "K-1c: 调度器不得再按用户根反查 per-process kview"
+    );
+    assert!(
+        body.contains("get_kernel_pml4()"),
+        "K-1c: 调度器内核态 CR3 必须取全局 KERNEL_PML4"
+    );
+
+    let proc = code_only(&read(USER_PROC));
+    let enter = proc
+        .find("pub unsafe fn enter(")
+        .expect("user_proc.rs 必须定义 UserProcManager::enter");
+    let body = window(&proc, enter, 2600);
+    assert!(
+        !body.contains("kernel_view_for_user_root"),
+        "K-1c: 用户态入口不得再按用户根反查 per-process kview"
+    );
+    assert!(
+        body.contains("get_kernel_pml4()"),
+        "K-1c: 用户态入口内核态 CR3 必须取全局 KERNEL_PML4"
+    );
+}
+
 #[test]
 fn test_removed_apis_are_gone() {
     // KPTI-08 的删除项若被重新引入, 隔离面会被静默放大 ⇒ fail-closed 断言.
@@ -288,6 +314,18 @@ fn test_removed_apis_are_gone() {
         !vmm.contains("fn map_kernel_page_in_table"),
         "map_kernel_page_in_table 已删除 (唯一调用者迁至 map_rsp0_page)"
     );
+    for needle in [
+        "build_kernel_view_for_user_root_locked",
+        "destroy_kernel_view_locked",
+        "user_root_for_kernel_view",
+        "KVIEW_TAG_IN_KVIEW",
+        "refresh_kview_gdt_head_identity",
+    ] {
+        assert!(
+            !vmm.contains(needle),
+            "K-1c: per-process kview 残留符号必须删除: {needle}"
+        );
+    }
     let tss = code_only(&read(TSS));
     assert!(
         !tss.contains("fn tss_get_kernel_stack"),

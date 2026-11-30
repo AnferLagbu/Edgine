@@ -857,23 +857,6 @@ pub fn gdt_init() -> i32 {
     0
 }
 
-/// K-1b: 把指定 CPU 的 GDT 头区增量补进所有现存 kview.
-///
-/// 两个触发点必须都接: ① `alloc_ap_gdt` (GDT 落位时已有 kview);
-/// ② BSP 在 `start_ap` 观察到 AP done 后 (GDT 先落位、kview 后建且 AP 尚未计入
-/// `get_cpu_count` 时, builder 的快照会漏掉本槽). 两处都走本函数, 保持日志与
-/// 语义单源.
-pub(super) fn refresh_kviews_for_gdt(cpu_index: u32) {
-    let refreshed = crate::privileged::mm::refresh_kview_gdt_head_identity(cpu_index);
-    if refreshed > 0 {
-        crate::klog_boot_info!(
-            "[GDT] AP cpu_index={} GDT head refreshed into {} kview(s)",
-            cpu_index,
-            refreshed
-        );
-    }
-}
-
 /// 为指定 AP 分配独立的 `PerCpuGdt` (SIPI 之前调用).
 ///
 /// 从 PMM 分配连续物理页并以**低半区物理地址**登记到 `AP_GDT[cpu_index]`:
@@ -910,9 +893,6 @@ pub fn alloc_ap_gdt(cpu_index: u32) -> bool {
     }
 
     AP_GDT[idx].store(ptr, Ordering::Release);
-
-    // K-1b①: GDT 落位时若已有 kview, 立即补映射.
-    refresh_kviews_for_gdt(cpu_index);
     true
 }
 
@@ -1140,11 +1120,10 @@ pub fn gdt_peek_user_cr3() -> u64 {
 
 /// 更新当前 CPU 的 syscall/中断入口内核根表 (`gs:KERNEL_PML4_OFF`).
 ///
-/// 与 `gdt_set_user_cr3` 成对使用: 用户任务在内核态运行时应使用该任务的
-/// **内核视图根表** (kview, 低半区只留内核骨架与 GDT/TSS 恒等页, 不含用户映射),
-/// 内核线程 / idle / 地址空间
-/// 替换过渡期使用全局内核页表. 入口汇编 (`isr_common` / `syscall_entry`) 从本
-/// 字段读取切换目标, 故两者必须在同一临界区内一并更新.
+/// 与 `gdt_set_user_cr3` 成对使用: K-1c 起所有任务在内核态统一使用全局
+/// `KERNEL_PML4`，本字段恒写全局内核根；用户根只供 KPTI 出口与用户内存访问
+/// 使用。入口汇编 (`isr_common` / `syscall_entry`) 从本字段读取切换目标，故
+/// 两者必须在同一临界区内一并更新。
 ///
 /// # Safety
 ///

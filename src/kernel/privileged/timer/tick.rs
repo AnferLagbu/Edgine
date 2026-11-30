@@ -225,8 +225,8 @@ fn heartbeat_emit(total: u64) {
     let i0 = crate::privileged::timer::hardlockup::entry_snap(0);
     let o0 = crate::privileged::timer::hardlockup::tail_snap(0);
     let (h_in, h_out) = crate::privileged::timer::hardlockup::hlt_counts(0);
-    // p: CR3 归属只读断言 (两核合计) = 全局表命中/kview 命中/反例数/末例 cr3/末例 slot.
-    // odd != 0 即"内核态 CR3 恒 ∈ {全局, 本核槽}"被证伪.
+    // p: CR3 归属只读断言 (两核合计) = 全局表命中/入口槽命中/反例数/末例 cr3/末例 slot.
+    // K-1c 起内核态应恒命中全局根；pk 正常恒 0，odd != 0 即新契约被证伪.
     let (pg, pk, po, poc, pos) = crate::privileged::timer::hardlockup::cr3_probe();
     let md = crate::privileged::timer::clockevent::mode_tag();
     // inj: V9 定向注入器四个状态边界各自的命中次数 (未武装时恒 0).

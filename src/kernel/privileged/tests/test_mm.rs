@@ -1527,118 +1527,83 @@ fn test_pcache_close_fd_keeps_mapped_entry() -> TestResult {
 }
 
 // ============================================================
-// 内核视图根表 (kview): 零用户镜像回归锁 (D-1/D-2)
+// 全局内核根 (K-1c): 用户根链接 / 低恒等 / COW 回归锁
 // ============================================================
 
-/// kview 测试地址: 用户 ELF 装载基址 (`USER_CODE_BASE`, PDPT 槽 0 内).
+/// 用户测试地址: 用户 ELF 装载基址 (`USER_CODE_BASE`, PDPT 槽 0 内).
 ///
-/// 取规范常量即可: 零用户镜像下 kview 低半区不承载用户映射, 也不含 boot 恒等窗,
-/// `USER_CODE_BASE` 只出现在用户根表; 测试地址不需要随内核体积动态避让.
+/// 取规范常量即可: K-1c 后全局根低半区保留恒等, 但用户映射只出现在用户根表;
+/// 测试地址不需要随内核体积动态避让.
 #[cfg(all(target_arch = "x86_64", not(feature = "host-test")))]
-fn kview_test_va() -> u64 {
+fn user_test_va() -> u64 {
     crate::privileged::config::memory::USER_CODE_BASE
 }
 
-/// host / aarch64 无 x86_64 boot 恒等页表与 kview 机制 (fail-closed) → 跳过.
+/// host / aarch64 无 x86_64 全局内核根链接 → 跳过.
 #[cfg(not(all(target_arch = "x86_64", not(feature = "host-test"))))]
-fn test_kview_link_roundtrip() -> TestResult {
-    TestResult::Skip("kview 为 x86_64 专属 (D-1), host/aarch64 跳过")
+fn test_user_root_links_global_root() -> TestResult {
+    TestResult::Skip("全局内核根链接为 x86_64 专属 (K-1c), host/aarch64 跳过")
 }
 
-/// kview 关联槽往返解析: 用户根表 ↔ kview 双向 O(1) 互指, 且互不误认.
+/// K-1c: 用户根表槽 511 必须单向指向全局 `KERNEL_PML4`.
 ///
-/// **判别力**: 退化实现 (kview 直接登记为用户根表, 或漏写反向标记) 会让调度 /
-/// 缺页路径取错根表; 本用例要求两个方向精确命中, 交叉解析与全局内核表均为 None.
+/// **判别力**: 若仍写 per-process kview, `== Some(global)` 变红；若哨兵值被当成
+/// 用户根表, 全局根/0 的 `None` 断言变红.
 #[cfg(all(target_arch = "x86_64", not(feature = "host-test")))]
-fn test_kview_link_roundtrip() -> TestResult {
+fn test_user_root_links_global_root() -> TestResult {
     use crate::privileged::mm::mechanism::{vmm_create_user_page_table, vmm_destroy_page_table};
-    use crate::privileged::mm::vmm::{
-        get_kernel_pml4, kernel_view_for_user_root, user_root_for_kernel_view,
-    };
+    use crate::privileged::mm::vmm::{get_kernel_pml4, kernel_view_for_user_root};
 
-    let pml4 = vmm_create_user_page_table();
-    check!(
-        pml4 != 0,
-        "create_user_page_table 应成功 (kview 构建失败会 fail-closed 返回 0)"
-    );
-    let Some(kview) = kernel_view_for_user_root(pml4) else {
-        vmm_destroy_page_table(pml4);
-        return TestResult::Fail("新建用户根表必须带 kview 关联");
-    };
-    check!(kview != pml4, "kview 必须是独立根表帧");
-    check!(
-        user_root_for_kernel_view(kview) == Some(pml4),
-        "kview 必须反向解析回用户根表"
-    );
-
-    // 交叉解析: 用户根表不是 kview, kview 不是用户根表; 全局内核表两者皆非.
-    check!(
-        user_root_for_kernel_view(pml4).is_none(),
-        "用户根表不得被当作 kview"
-    );
-    check!(
-        kernel_view_for_user_root(kview).is_none(),
-        "kview 不得被当作用户根表"
-    );
     let global = get_kernel_pml4();
     check!(global != 0, "KERNEL_PML4 未初始化");
+    let pml4 = vmm_create_user_page_table();
+    check!(pml4 != 0, "create_user_page_table 应成功");
+    check!(
+        kernel_view_for_user_root(pml4) == Some(global),
+        "用户根表槽 511 必须单向指向全局 KERNEL_PML4 (K-1c)"
+    );
     check!(
         kernel_view_for_user_root(global).is_none(),
-        "全局内核表不得解析出 kview"
+        "全局内核根不得被当作用户根表"
     );
     check!(
-        user_root_for_kernel_view(global).is_none(),
-        "全局内核表不得解析为用户根表"
-    );
-    check!(kernel_view_for_user_root(0).is_none(), "0 不得解析出 kview");
-    check!(
-        user_root_for_kernel_view(0).is_none(),
-        "0 不得解析为用户根表"
+        kernel_view_for_user_root(0).is_none(),
+        "0 不得解析出全局内核根"
     );
 
     vmm_destroy_page_table(pml4);
     TestResult::Pass
 }
 
-/// host / aarch64 无 x86_64 boot 恒等页表与 kview 机制 (fail-closed) → 跳过.
+/// host / aarch64 无 x86_64 全局内核根 → 跳过.
 #[cfg(not(all(target_arch = "x86_64", not(feature = "host-test"))))]
-fn test_kview_user_mirror_retired() -> TestResult {
-    TestResult::Skip("kview 为 x86_64 专属 (D-1), host/aarch64 跳过")
+fn test_global_root_no_user_mirror() -> TestResult {
+    TestResult::Skip("全局内核根为 x86_64 专属 (K-1c), host/aarch64 跳过")
 }
 
-/// 零用户镜像: 用户根表映射对自己可见, 但 kview 不再镜像任何用户页.
+/// K-1c: 全局内核根不得镜像用户映射.
 ///
-/// **判别力**: 若 kview 低半区重新镜像用户条目 (双视图同源复活),
-/// `view_sees` 立即变红; 若拆除后仍留悬垂表指针, `cleared` 变红. 内核态
-/// 用户内存访问改由 `copy_*_user` 页表遍历 + 直接映射承担, 不再依赖本视图.
+/// 全局根低半区保留 0..4GiB 恒等（K-1e 才归零），故映射后全局根对同一 VA 可能
+/// 仍命中恒等页；判据是**不得命中用户页帧**，而不是必须为 0.
 #[cfg(all(target_arch = "x86_64", not(feature = "host-test")))]
-fn test_kview_user_mirror_retired() -> TestResult {
+fn test_global_root_no_user_mirror() -> TestResult {
     use crate::privileged::mm::mechanism::{
         vmm_create_user_page_table, vmm_destroy_page_table, vmm_get_physical_in_table,
         vmm_map_page_in_table,
     };
     use crate::privileged::mm::pmm::get_pmm;
-    use crate::privileged::mm::vmm::kernel_view_for_user_root;
+    use crate::privileged::mm::vmm::get_kernel_pml4;
 
-    let va = kview_test_va();
+    let va = user_test_va();
     check!(
         va != 0 && va < crate::privileged::mm::HUGE_PAGE_1G_SIZE,
         "测试地址必须落在首个 1GiB 用户段 (PDPT 槽 0)"
     );
+    let global = get_kernel_pml4();
+    check!(global != 0, "KERNEL_PML4 未初始化");
 
     let pml4 = vmm_create_user_page_table();
     check!(pml4 != 0, "create_user_page_table failed");
-    let Some(kview) = kernel_view_for_user_root(pml4) else {
-        vmm_destroy_page_table(pml4);
-        return TestResult::Fail("新建用户根表缺少 kview");
-    };
-
-    // 基线: kview 低半区无用户镜像, 未映射即无映射 (0), 无 boot 恒等兜底.
-    check!(
-        vmm_get_physical_in_table(kview, va) == 0,
-        "kview 窗口外基线不得有 boot 恒等映射 (D-1 恒等窗缩至内核映像)"
-    );
-
     let Some(phys) = get_pmm().alloc_page() else {
         vmm_destroy_page_table(pml4);
         return TestResult::Fail("pmm alloc_page failed");
@@ -1647,19 +1612,12 @@ fn test_kview_user_mirror_retired() -> TestResult {
     vmm_map_page_in_table(pml4, va, phys.as_u64(), flags.bits());
 
     let user_sees = vmm_get_physical_in_table(pml4, va) == phys.as_u64();
-    let view_sees = vmm_get_physical_in_table(kview, va) == phys.as_u64();
-
-    crate::privileged::mm::get_vmm().unmap_page_in_table(pml4, VirtAddr(va));
-    let cleared = vmm_get_physical_in_table(kview, va) == 0;
-
+    let global_sees_user = vmm_get_physical_in_table(global, va) == phys.as_u64();
+    get_pmm().free_page(phys);
     vmm_destroy_page_table(pml4);
 
-    check!(user_sees, "用户根表应看到新映射");
-    check!(!view_sees, "kview 不得再镜像用户 VA 的映射 (零用户镜像)");
-    check!(
-        cleared,
-        "拆除后 kview 对应项必须保持 0, 不得悬垂到已释放表帧"
-    );
+    check!(user_sees, "用户根表应看到用户映射");
+    check!(!global_sees_user, "全局内核根不得镜像用户页帧 (K-1c)");
     TestResult::Pass
 }
 
@@ -2342,143 +2300,94 @@ fn test_uaccess_pin_lifecycle() -> TestResult {
     TestResult::Pass
 }
 
-/// host / aarch64 无 x86_64 kview 机制 (fail-closed) → 跳过.
+/// host / aarch64 无 x86_64 全局内核根 → 跳过.
 #[cfg(not(all(target_arch = "x86_64", not(feature = "host-test"))))]
-fn test_kview_identity_window_retired() -> TestResult {
-    TestResult::Skip("kview 为 x86_64 专属 (D-2 前置③), host/aarch64 跳过")
+fn test_global_root_low_identity() -> TestResult {
+    TestResult::Skip("全局内核根为 x86_64 专属 (K-1c), host/aarch64 跳过")
 }
 
-/// 零用户镜像 + 恒等窗退役: 原窗口位置 (PD 索引 0) 基线为 0, 用户映射只对
-/// 用户根表可见、kview 不可见, 拆除后仍为 0, 全程无任何 boot 恒等兜底.
+/// K-1c 降险中间态: 全局内核根的低半区 0..4GiB 恒等必须仍在.
 ///
-/// **判别力**: 判据 VA=0x1000 落在 PD 索引 0. 若恒等窗被任何形式复活, 基线断言
-/// 变红; 若 kview 重新镜像用户页, `view_sees` 变红; 若拆除方向回落恒等,
-/// `cleared` 变红.
+/// **判别力**: 若 K-1c 误把低半区清空, 首个 4KiB 的恒等断言变红; 该恒等是
+/// GDT/TSS 低物理基址与 boot 栈在全局根下可达的前提.
 #[cfg(all(target_arch = "x86_64", not(feature = "host-test")))]
-fn test_kview_identity_window_retired() -> TestResult {
-    use crate::privileged::mm::mechanism::{
-        vmm_create_user_page_table, vmm_destroy_page_table, vmm_get_physical_in_table,
-        vmm_map_page_in_table,
-    };
-    use crate::privileged::mm::pmm::get_pmm;
-    use crate::privileged::mm::vmm::kernel_view_for_user_root;
+fn test_global_root_low_identity() -> TestResult {
+    use crate::privileged::mm::mechanism::vmm_get_physical_in_table;
+    use crate::privileged::mm::vmm::get_kernel_pml4;
 
-    let va = 0x1000u64;
-    let pml4 = vmm_create_user_page_table();
-    check!(pml4 != 0, "create_user_page_table failed");
-    let Some(kview) = kernel_view_for_user_root(pml4) else {
-        vmm_destroy_page_table(pml4);
-        return TestResult::Fail("新建用户根表缺少 kview");
-    };
-    // 基线: 原恒等窗位置必须无恒等 (真退役: 低半区无恒等兜底).
-    let baseline_clear = vmm_get_physical_in_table(kview, va) == 0;
-
-    let Some(phys) = get_pmm().alloc_page() else {
-        vmm_destroy_page_table(pml4);
-        return TestResult::Fail("pmm alloc_page failed");
-    };
-
-    let flags = PageFlags::PRESENT | PageFlags::WRITABLE | PageFlags::USER;
-    vmm_map_page_in_table(pml4, va, phys.as_u64(), flags.bits());
-
-    let user_sees = vmm_get_physical_in_table(pml4, va) == phys.as_u64();
-    let view_sees = vmm_get_physical_in_table(kview, va) == phys.as_u64();
-
-    crate::privileged::mm::get_vmm().unmap_page_in_table(pml4, VirtAddr(va));
-    let cleared = vmm_get_physical_in_table(kview, va) == 0;
-    vmm_destroy_page_table(pml4);
-
+    let global = get_kernel_pml4();
+    check!(global != 0, "KERNEL_PML4 未初始化");
     check!(
-        baseline_clear,
-        "原恒等窗位置必须无 boot 恒等 (真退役: 低半区无恒等兜底)"
-    );
-    check!(user_sees, "用户根表应看到低段用户映射");
-    check!(!view_sees, "kview 不得镜像用户映射 (零用户镜像)");
-    check!(
-        cleared,
-        "拆除后 kview 必须保持 0, 不得回落恒等兜底 (防悬垂)"
+        vmm_get_physical_in_table(global, 0x1000) == 0x1000,
+        "K-1c 保留的全局根低半区恒等缺失 (0x1000 应映射到 0x1000)"
     );
     TestResult::Pass
 }
 
-/// K-1b: AP 在既有 kview 构建之后才分配 GDT 时, 其头区必须增量补进旧 kview.
-///
-/// **判别力**: 先建用户页表 (kview 只映射当时在线核的 GDT 头区), 再为下一个
-/// 未上线槽分配 AP GDT; 若 `alloc_ap_gdt` 未触发刷新, 该头区页在 kview 中为 0,
-/// 断言变红. 该页是 AP 上线后 GDTR/TR 取描述符的必经低恒等映射.
+/// host / aarch64 无 x86_64 全局内核根 → 跳过.
 #[cfg(not(all(target_arch = "x86_64", not(feature = "host-test"))))]
-fn test_kview_ap_gdt_head_refresh() -> TestResult {
-    TestResult::Skip("kview/AP GDT 为 x86_64 专属 (K-1b), host/aarch64 跳过")
+fn test_global_root_ap_gdt_head_visible() -> TestResult {
+    TestResult::Skip("全局内核根/AP GDT 为 x86_64 专属 (K-1c), host/aarch64 跳过")
 }
 
+/// K-1c: AP GDT 头区必须经全局内核根的低恒等直接可达 (K-1b 降级为验证覆盖).
+///
+/// **判别力**: 若全局根未保留低半区恒等 (或 AP GDT 落在未覆盖区), 该页在
+/// `KERNEL_PML4` 下为 0, 断言变红.
 #[cfg(all(target_arch = "x86_64", not(feature = "host-test")))]
-fn test_kview_ap_gdt_head_refresh() -> TestResult {
+fn test_global_root_ap_gdt_head_visible() -> TestResult {
     use crate::privileged::arch::x86_64::gdt::{alloc_ap_gdt, per_cpu_gdt_head_range};
-    use crate::privileged::mm::mechanism::{
-        vmm_create_user_page_table, vmm_destroy_page_table, vmm_get_physical_in_table,
-    };
-    use crate::privileged::mm::vmm::kernel_view_for_user_root;
+    use crate::privileged::mm::mechanism::vmm_get_physical_in_table;
+    use crate::privileged::mm::vmm::get_kernel_pml4;
 
-    let pml4 = vmm_create_user_page_table();
-    check!(pml4 != 0, "create_user_page_table failed");
-    let Some(kview) = kernel_view_for_user_root(pml4) else {
-        vmm_destroy_page_table(pml4);
-        return TestResult::Fail("新建用户根表缺少 kview");
-    };
-
+    let global = get_kernel_pml4();
+    check!(global != 0, "KERNEL_PML4 未初始化");
     let new_cpu = crate::privileged::smp::get_cpu_count().max(1);
     if new_cpu as usize >= crate::privileged::config::MAX_CPUS {
-        vmm_destroy_page_table(pml4);
         return TestResult::Skip("CPU 槽位耗尽, 无法构造 AP GDT");
     }
     if !alloc_ap_gdt(new_cpu) {
-        vmm_destroy_page_table(pml4);
         return TestResult::Fail("alloc_ap_gdt failed");
     }
-
     let (head_start, _head_end) = per_cpu_gdt_head_range(new_cpu);
     let head_page = head_start & !(PAGE_SIZE - 1);
-    let mapped = vmm_get_physical_in_table(kview, head_page) == head_page;
-
-    vmm_destroy_page_table(pml4);
-    check!(mapped, "AP GDT 头区页必须增量补进既有 kview (K-1b)");
+    check!(
+        vmm_get_physical_in_table(global, head_page) == head_page,
+        "AP GDT 头区页必须在全局内核根下低恒等可达 (K-1c)"
+    );
     TestResult::Pass
 }
 
-/// host / aarch64 无 x86_64 boot 恒等页表与 kview 机制 (fail-closed) → 跳过.
+/// host / aarch64 无 x86_64 全局内核根 → 跳过.
 #[cfg(not(all(target_arch = "x86_64", not(feature = "host-test"))))]
-fn test_kview_cow_child_own_view() -> TestResult {
-    TestResult::Skip("kview 为 x86_64 专属 (D-1), host/aarch64 跳过")
+fn test_cow_child_shares_user_root_only() -> TestResult {
+    TestResult::Skip("全局内核根为 x86_64 专属 (K-1c), host/aarch64 跳过")
 }
 
-/// fork (COW 克隆) 出的子进程必须持有独立 kview; 共享叶子只存在于父子用户根表,
-/// 两个 kview 均不得镜像它.
+/// K-1c: COW 子进程只建独立用户根并共享 COW 帧; 全局内核根不镜像该帧.
 ///
-/// **判别力**: 子表若漏建 kview, 子进程首次内核态运行退回全局表; 若误共享父
-/// kview, 调度切换写入的 `user_cr3` 与实际地址空间错配; 若 kview 重新镜像用户页,
-/// `*_kview_maps` 变红.
+/// **判别力**: 若子进程误共享父用户根, `child != parent` 变红; 若全局根镜像
+/// 用户帧, `global_sees_user` 变红.
 #[cfg(all(target_arch = "x86_64", not(feature = "host-test")))]
-fn test_kview_cow_child_own_view() -> TestResult {
+fn test_cow_child_shares_user_root_only() -> TestResult {
     use crate::privileged::mm::cow::clone_user_page_table_cow;
     use crate::privileged::mm::mechanism::{
         vmm_create_user_page_table, vmm_destroy_page_table, vmm_get_physical_in_table,
         vmm_map_page_in_table,
     };
     use crate::privileged::mm::pmm::get_pmm;
-    use crate::privileged::mm::vmm::kernel_view_for_user_root;
+    use crate::privileged::mm::vmm::get_kernel_pml4;
 
-    let va = kview_test_va();
+    let va = user_test_va();
     check!(
         va != 0 && va < crate::privileged::mm::HUGE_PAGE_1G_SIZE,
         "测试地址必须落在首个 1GiB 用户段 (PDPT 槽 0)"
     );
+    let global = get_kernel_pml4();
+    check!(global != 0, "KERNEL_PML4 未初始化");
 
     let parent = vmm_create_user_page_table();
     check!(parent != 0, "create_user_page_table failed");
-    let Some(parent_kview) = kernel_view_for_user_root(parent) else {
-        vmm_destroy_page_table(parent);
-        return TestResult::Fail("父用户根表缺少 kview");
-    };
     let Some(phys) = get_pmm().alloc_page() else {
         vmm_destroy_page_table(parent);
         return TestResult::Fail("pmm alloc_page failed");
@@ -2490,32 +2399,19 @@ fn test_kview_cow_child_own_view() -> TestResult {
         vmm_destroy_page_table(parent);
         return TestResult::Fail("clone_user_page_table_cow failed");
     };
-    let Some(child_kview) = kernel_view_for_user_root(child) else {
-        vmm_destroy_page_table(child);
-        vmm_destroy_page_table(parent);
-        return TestResult::Fail("子用户根表缺少 kview");
-    };
 
-    let views_distinct = child_kview != parent_kview;
-    let parent_user_maps = vmm_get_physical_in_table(parent, va) == phys.as_u64();
-    let child_user_maps = vmm_get_physical_in_table(child, va) == phys.as_u64();
-    let parent_kview_maps = vmm_get_physical_in_table(parent_kview, va) == phys.as_u64();
-    let child_kview_maps = vmm_get_physical_in_table(child_kview, va) == phys.as_u64();
+    let distinct = child != parent;
+    let parent_maps = vmm_get_physical_in_table(parent, va) == phys.as_u64();
+    let child_maps = vmm_get_physical_in_table(child, va) == phys.as_u64();
+    let global_maps = vmm_get_physical_in_table(global, va) == phys.as_u64();
 
     vmm_destroy_page_table(child);
     vmm_destroy_page_table(parent);
 
-    check!(views_distinct, "子进程必须拥有独立 kview 根表帧");
-    check!(parent_user_maps, "父用户根表应看到 COW 共享帧");
-    check!(child_user_maps, "子用户根表应看到 COW 共享帧");
-    check!(
-        !parent_kview_maps,
-        "父 kview 不得镜像 COW 共享帧 (零用户镜像)"
-    );
-    check!(
-        !child_kview_maps,
-        "子 kview 不得镜像 COW 共享帧 (零用户镜像)"
-    );
+    check!(distinct, "COW 子进程必须拥有独立用户根表帧");
+    check!(parent_maps, "父用户根表应看到 COW 共享帧");
+    check!(child_maps, "子用户根表应看到 COW 共享帧");
+    check!(!global_maps, "全局内核根不得镜像 COW 共享帧 (K-1c)");
     TestResult::Pass
 }
 
@@ -2599,11 +2495,11 @@ pub fn register_mm_tests() {
             "count_present_user_pages": test_count_present_user_pages,
         },
         "mm::kview": {
-            "link_roundtrip": test_kview_link_roundtrip,
-            "user_mirror_retired": test_kview_user_mirror_retired,
-            "identity_window_retired": test_kview_identity_window_retired,
-            "ap_gdt_head_refresh": test_kview_ap_gdt_head_refresh,
-            "cow_child_own_view": test_kview_cow_child_own_view,
+            "user_root_links_global_root": test_user_root_links_global_root,
+            "global_root_no_user_mirror": test_global_root_no_user_mirror,
+            "global_root_low_identity": test_global_root_low_identity,
+            "global_root_ap_gdt_head_visible": test_global_root_ap_gdt_head_visible,
+            "cow_child_shares_user_root_only": test_cow_child_shares_user_root_only,
             "user_va_lower_bound_is_user_code_base": test_user_va_lower_bound_is_user_code_base,
             "reject_user_1g_huge": test_reject_user_1g_huge,
         },

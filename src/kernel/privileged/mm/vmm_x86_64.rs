@@ -41,9 +41,9 @@
 #![deny(missing_docs)]
 
 use super::{
-    HUGE_PAGE_1G_SIZE, HUGE_PAGE_2M_SIZE, KERNEL_BASE, PAGE_HUGE, PAGE_NX, PAGE_PRESENT, PAGE_SIZE,
-    PAGE_USER, PAGE_WRITABLE, PageFlags, PageSize, PageTableEntry, PageTranslation, PhysAddr,
-    VirtAddr, get_pmm,
+    HUGE_PAGE_1G_SIZE, HUGE_PAGE_2M_SIZE, KERNEL_BASE, PAGE_NX, PAGE_PRESENT, PAGE_SIZE, PAGE_USER,
+    PAGE_WRITABLE, PageFlags, PageSize, PageTableEntry, PageTranslation, PhysAddr, VirtAddr,
+    get_pmm,
 };
 use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -96,22 +96,19 @@ const MAX_USER_PAGE_TABLES: usize = 256;
 /// 物理地址掩码 (4KB 对齐的 bits 12..51).
 const PHYS_ADDR_MASK: u64 = 0x000F_FFFF_FFFF_F000;
 
-/// 用户根表 → 本进程内核视图根表 (kview) 的关联槽位 (PML4 索引 511).
+/// 用户根表 → 全局内核根表的单向关联槽位 (PML4 索引 511).
 ///
-/// 与 aarch64 `EL1_VIEW_SLOT` (L0 槽 1) 同构: 关联随页表自身存放, 调度切换时无需
-/// 全局登记表, 也不存在"全局槽忘记更新 ⇒ 用错视图"的陈旧值风险. x86_64 用户 VA
-/// 的 PML4 索引 0..255 全部可达, 故取高半区末尾槽 — `KERNEL_PML4[511]` 恒为 0,
-/// 不承载任何内核映射.
+/// K-1c 起内核态统一使用 `KERNEL_PML4`，本槽只保留用户根 → 全局根的单向带标记
+/// 该链接保留到后续入口区阶段，届时退役。`x86_64` 用户 VA 的 PML4
+/// 索引 0..255 全部可达，故取高半区末尾槽 — `KERNEL_PML4[511]` 恒为 0，不承载
+/// 任何内核映射。
 const KVIEW_LINK_SLOT: usize = 511;
 
-/// 用户根表槽 511 中关联值的标记: `kview 物理地址 | 0b010`.
+/// 用户根表槽 511 中关联值的标记: `全局内核根物理地址 | 0b010`.
 ///
-/// bit0=0 ⇒ 硬件视为**非 present**, 不参与地址翻译; 也不被任何以 present 为判据的
-/// 遍历 (`is_table_empty` / `count_present_user_pages` / COW 克隆 / 销毁) 选中.
+/// bit0=0 ⇒ 硬件视为**非 present**，不参与地址翻译；也不被任何以 present 为判据的
+/// 遍历 (`is_table_empty` / `count_present_user_pages` / COW 克隆 / 销毁) 选中。
 const KVIEW_TAG_IN_USER: u64 = 0b010;
-
-/// kview 根表槽 511 中互指值的标记: `用户根表物理地址 | 0b100` (双向 O(1) 解析).
-const KVIEW_TAG_IN_KVIEW: u64 = 0b100;
 
 /// 从关联槽原值解出帧物理地址; 标记或帧号不符返回 `None`.
 ///
@@ -123,6 +120,27 @@ fn tagged_frame(entry: u64, tag: u64) -> Option<u64> {
         Some(frame)
     } else {
         None
+    }
+}
+
+/// K-1c: 把用户根表槽 511 写成指向全局内核根的单向带标记链接.
+///
+/// # Safety
+///
+/// `user_pml4` 必须是有效、已清零且尚未发布给硬件/其它 CPU 的 4 级用户页表根；
+/// 调用方须保证该页表在写入期间不被并发遍历（创建路径尚未注册，COW/深克隆路径
+/// 持 `VMM_LOCK`）。
+pub(crate) unsafe fn link_user_root_to_global_kernel_root(user_pml4: u64) {
+    let kernel_pml4 = KERNEL_PML4.load(Ordering::Acquire);
+    if user_pml4 == 0 || kernel_pml4 == 0 {
+        return;
+    }
+    // SAFETY: 入参契约保证 user_pml4 是有效根表；只写槽 511 的带标记非 present 项，
+    // 不改变任何硬件翻译路径。
+    unsafe {
+        (PhysAddr(user_pml4).to_virt().0 as *mut u64)
+            .add(KVIEW_LINK_SLOT)
+            .write_volatile(kernel_pml4 | KVIEW_TAG_IN_USER);
     }
 }
 
@@ -785,20 +803,14 @@ impl VirtualMemoryManager {
             crate::privileged::mm::kpti::assemble_kernel_half(pml4_phys.as_u64(), kernel_pml4);
         }
 
-        let guard = Self::acquire_lock();
-
-        // 内核视图根表 (kview): 本进程在内核态运行时的 CR3. 低半区只留内核骨架与
-        // GDT/TSS 恒等页, 不镜像用户页; 高半区继承 KERNEL_PML4. 构建失败即放弃该
-        // 页表 (尚未注册、未发布), 归还根表帧.
-        if Self::build_kernel_view_for_user_root_locked(pml4_phys.as_u64()).is_none() {
-            Self::release_lock(guard);
-            pmm.free_page(pml4_phys);
-            crate::klog_boot_info!(
-                "[VMM] create_user_page_table: kview build failed for cr3={:#X}",
-                pml4_phys.as_u64()
-            );
-            return None;
+        // K-1c: 内核态统一使用全局 KERNEL_PML4，用户根只保留入口依赖面与
+        // 指向全局根的单向标记链接；不再构建 per-process kview。
+        // SAFETY: pml4_phys 刚分配并清零，尚未注册/发布；调用方独占该页表。
+        unsafe {
+            link_user_root_to_global_kernel_root(pml4_phys.as_u64());
         }
+
+        let guard = Self::acquire_lock();
 
         let idx = self.find_free_user_slot();
         if idx < MAX_USER_PAGE_TABLES {
@@ -1055,10 +1067,6 @@ impl VirtualMemoryManager {
 
         let guard = Self::acquire_lock();
 
-        // kview 只被本用户根表持有: 先拆 kview (释放其 3 个私有表帧), 再做用户树
-        // 遍历. 两段都在同一 VMM_LOCK 临界区内, kview 共享的用户下级表由遍历负责.
-        Self::destroy_kernel_view_locked(pml4);
-
         // SAFETY: pml4 valid; VMM_LOCK held
         let pml4_virt = PhysAddr(pml4).to_virt();
 
@@ -1170,213 +1178,6 @@ impl VirtualMemoryManager {
             pml4,
             super::deferred_free::admitted() - admitted_before
         );
-    }
-
-    /// 为用户根表构建内核视图根表 (kview), 返回 kview 物理地址.
-    ///
-    /// **要求调用方已持 `VMM_LOCK`** (本函数分配页表帧并写入尚未发布的 kview).
-    ///
-    /// kview 是**本进程在内核态运行时的 CR3** (替代全局 `KERNEL_PML4`), 结构与
-    /// aarch64 的 EL1 视图同构。零用户镜像下 kview **不含用户页, 也不含 boot
-    /// 恒等窗**: 原 `[0,2MiB)` 引导残留窗与 `PDPT[1..]` 的 1..4GiB 恒等段均已
-    /// 归零, 低半区基线一律为 0, 只额外映射 GDT 头区/TSS 恒等页:
-    /// - `PML4[0]` → 私有 PDPT; `PDPT[0]` → 私有 PD (零基线, 不承载用户 PDE)。
-    ///   内核运行期对引导残留区 / MMIO 的访问一律走高半区别名 (`phys_to_virt` /
-    ///   符号 VMA), 引导残留消费者 (boot 栈哨兵、AP GDT 头区) 经
-    ///   `map_kpti_data_pages` / `map_gdt_head_identity` 显式映射与
-    ///   `gdt_obj_phys` 归一换算, 不依赖恒等窗;
-    /// - `PML4[1..256)` 不镜像用户条目 (零用户镜像; 内核态用户内存访问一律走
-    ///   `copy_*_user` 的页表遍历 + 直接映射);
-    /// - 低半区 `PDPT[1..512]` / `PD[0..512]` 保持零基线, 仅额外的 GDT 头区/TSS
-    ///   恒等页 (内核 leaf, `U=0`);
-    /// - `PML4[256..511)` 拷贝 `KERNEL_PML4` 高半区 (运行期不可变, 见
-    ///   `map_page_internal` 的 `pml4_idx >= 256` 门);
-    /// - 双方 `PML4[511]` 写入互指标记 (bit0=0, 硬件不可见).
-    ///
-    /// 用户 `PDPT[0]` 为 1GiB 大页时仍按 D-1 裁定 fail-closed 拒绝 (见
-    /// [`Self::reject_user_1g_huge`]), 命中即返回 `None` (不创建进程页表);
-    /// 零用户镜像不代表放开大页安装面.
-    pub(crate) fn build_kernel_view_for_user_root_locked(user_pml4: u64) -> Option<u64> {
-        if user_pml4 == 0 {
-            return None;
-        }
-        let kernel_pml4_phys = KERNEL_PML4.load(Ordering::Acquire);
-        if kernel_pml4_phys == 0 {
-            return None;
-        }
-        let user_pml4_v = PhysAddr(user_pml4).to_virt().0 as *mut u64;
-
-        // 关联槽必须为空 (用户 VA 的 PML4 索引 0..255 全部可达, 511 不承载映射);
-        // 非空说明传入的不是规范的用户根表 — fail-closed, 不覆盖既有条目.
-        // SAFETY: user_pml4 是有效用户页表根 (调用方产物); 仅读一个槽位.
-        if unsafe { user_pml4_v.add(KVIEW_LINK_SLOT).read_volatile() } != 0 {
-            return None;
-        }
-
-        // D-1 裁定 (fail-closed): 用户 `PDPT[0]` 为 1GiB 大页时无法按 PDE 粒度镜像,
-        // 不再以恒等兜底 —— 直接拒绝创建进程页表. 常规安装面已被
-        // [`Self::reject_user_1g_huge`] 拦截, 此处是防御纵深.
-        // SAFETY: user_pml4 是有效用户页表根 (调用方产物); 仅读, 下级帧地址
-        // 经 present 校验后取帧位, 不解引用未校验指针.
-        unsafe {
-            let pml4e0 = user_pml4_v.read_volatile();
-            if pml4e0 & PAGE_PRESENT != 0 {
-                let user_pdpt = PhysAddr(pml4e0 & PHYS_ADDR_MASK).to_virt().0 as *const u64;
-                let pdpte0 = user_pdpt.add(0).read_volatile();
-                if pdpte0 & PAGE_PRESENT != 0 && pdpte0 & PAGE_HUGE != 0 {
-                    crate::klog_boot_info!(
-                        "[VMM] kview build: user PDPT[0] 1GiB huge rejected (D-1 fail-closed)"
-                    );
-                    return None;
-                }
-            }
-        }
-
-        let pmm = get_pmm();
-        // 单帧分配失败按序归还已分配帧 (此时尚未发布任何结构, 直接 free_page).
-        let kview_phys = pmm.alloc_page()?;
-        let Some(pdpt_phys) = pmm.alloc_page() else {
-            pmm.free_page(kview_phys);
-            return None;
-        };
-        let Some(pd_phys) = pmm.alloc_page() else {
-            pmm.free_page(pdpt_phys);
-            pmm.free_page(kview_phys);
-            return None;
-        };
-
-        let kview = kview_phys.to_virt().0 as *mut u64;
-        let kview_pdpt = pdpt_phys.to_virt().0 as *mut u64;
-        let kview_pd = pd_phys.to_virt().0 as *mut u64;
-
-        // SAFETY: 三个 kview 帧刚由 PMM 分配 (各为完整 4KB 页), 内核高半区根表由
-        // `KERNEL_PML4` 记录且运行期不可变, 用户根表由入参契约保证有效;
-        // 调用方持 VMM_LOCK, kview 尚未发布 ⇒ 无并发读写. 所有槽位索引均在
-        // 512 项页内; 清零按字节计数, 不会越页.
-        unsafe {
-            let page_bytes = crate::privileged::glue::usize_from_u64(PAGE_SIZE);
-            core::ptr::write_bytes(kview.cast::<u8>(), 0, page_bytes);
-            core::ptr::write_bytes(kview_pdpt.cast::<u8>(), 0, page_bytes);
-            core::ptr::write_bytes(kview_pd.cast::<u8>(), 0, page_bytes);
-
-            // 1. 私有 PD 保持零基线: 零用户镜像不拷贝任何用户 PDE.
-            // 2. 私有 PDPT: [0] 恒指私有 PD (PRESENT|WRITABLE, 仅内核态可达);
-            //    [1..512] 零基线, 不继承 boot `pdpt_low` 的 1..4GiB 恒等
-            //    (MMIO/驱动一律走 `phys_to_virt`).
-            kview_pdpt
-                .add(0)
-                .write_volatile(PAGE_PRESENT | PAGE_WRITABLE | pd_phys.as_u64());
-
-            // 3. kview 根表: [0] 私有 PDPT; [1..256) 保持 zero (零用户镜像);
-            //    [256..511) 拷贝内核高半区 (511 留给互指标记).
-            let kernel_pml4_v = PhysAddr(kernel_pml4_phys).to_virt().0 as *const u64;
-            kview
-                .add(0)
-                .write_volatile(PAGE_PRESENT | PAGE_WRITABLE | pdpt_phys.as_u64());
-            core::ptr::copy_nonoverlapping(kernel_pml4_v.add(256), kview.add(256), 255);
-
-            // 4. kview 低半区只保留内核必需的 GDT 头区/TSS 恒等页 (CPU 按
-            //    GDTR/TR 的低物理基址取描述符). 用户页一律不镜像.
-            super::kpti::map_gdt_head_identity(kview);
-
-            // 5. 双向关联标记 (bit0=0 ⇒ 硬件视为非 present).
-            user_pml4_v
-                .add(KVIEW_LINK_SLOT)
-                .write_volatile(kview_phys.as_u64() | KVIEW_TAG_IN_USER);
-            kview
-                .add(KVIEW_LINK_SLOT)
-                .write_volatile(user_pml4 | KVIEW_TAG_IN_KVIEW);
-        }
-
-        crate::klog_boot_info!(
-            "[VMM] kview build: user_cr3={:#X} kview={:#X} identity_window=none user_mirror=none",
-            user_pml4,
-            kview_phys.as_u64()
-        );
-        Some(kview_phys.as_u64())
-    }
-
-    /// K-1b: 把指定 CPU 的 GDT 头区低恒等页补进所有现存 kview.
-    ///
-    /// `build_kernel_view_for_user_root_locked` 只在 kview 构建时按当时的
-    /// `get_cpu_count()` 映射 GDT 头区；AP 在 kview 构建之后才分配 GDT 时，
-    /// 旧 kview 缺少该 AP 的头区映射。`alloc_ap_gdt` 在发布新槽后调用本函数。
-    ///
-    /// 返回实际补映射的 kview 数；VMM 未初始化或尚无用户表时返回 0。
-    /// 调用方不得持 `VMM_LOCK` (本函数自行获取)。
-    #[must_use]
-    pub fn refresh_kview_gdt_head_identity(&self, cpu: u32) -> usize {
-        let guard = Self::acquire_lock();
-        // SAFETY: VMM_LOCK held; `user_tables` 只读遍历, 不与并发注册/销毁竞争.
-        let tables = unsafe { &*self.user_tables.get() };
-        let mut refreshed = 0usize;
-        for table in tables {
-            if !table.in_use || table.pml4_phys == 0 {
-                continue;
-            }
-            let Some(kview) = kernel_view_for_user_root(table.pml4_phys) else {
-                continue;
-            };
-            let kview_ptr = PhysAddr(kview).to_virt().0 as *mut u64;
-            // SAFETY: kview 由互指标记反查得到, 是有效页表根; 本函数持 VMM_LOCK,
-            // 无并发页表修改; GDT 头区地址来自静态布局且页对齐.
-            unsafe {
-                super::kpti::map_gdt_head_identity_for_cpu(kview_ptr, cpu);
-            }
-            // 这些是此前不存在的低恒等 leaf (零用户镜像下 kview 从不映射用户页),
-            // 与 builder 的 `map_gdt_head_identity` 同口径: 纯新建映射无需 TLB
-            // 失效; AP 尚未上线, 不存在持有旧翻译的核. 若将来支持 GDT 复用/重定位,
-            // 调用方须在此补 invlpg + 远程 shootdown.
-            refreshed += 1;
-        }
-        Self::release_lock(guard);
-        refreshed
-    }
-
-    /// 销毁用户根表关联的 kview (清理互指标记并归还其 3 个私有表帧).
-    ///
-    /// **要求调用方已持 `VMM_LOCK`**. 共享的用户下级表不在此归还 — 它们由随后的
-    /// 用户树遍历统一释放.
-    fn destroy_kernel_view_locked(user_pml4: u64) {
-        let user_pml4_v = PhysAddr(user_pml4).to_virt().0 as *mut u64;
-
-        // SAFETY: user_pml4 是有效页表根; VMM_LOCK 已持有. 互指校验不通过时只清
-        // 用户侧关联, 绝不按可疑关联释放帧.
-        unsafe {
-            let link = user_pml4_v.add(KVIEW_LINK_SLOT).read_volatile();
-            let Some(kview) = tagged_frame(link, KVIEW_TAG_IN_USER) else {
-                return;
-            };
-            let kview_v = PhysAddr(kview).to_virt().0 as *mut u64;
-            let back = kview_v.add(KVIEW_LINK_SLOT).read_volatile();
-            user_pml4_v.add(KVIEW_LINK_SLOT).write_volatile(0);
-            if tagged_frame(back, KVIEW_TAG_IN_KVIEW) != Some(user_pml4) {
-                crate::klog_boot_info!(
-                    "[VMM] destroy_kernel_view: back-link mismatch user_cr3={:#X} kview={:#X}",
-                    user_pml4,
-                    kview
-                );
-                return;
-            }
-            kview_v.add(KVIEW_LINK_SLOT).write_volatile(0);
-
-            let pdpt_phys = kview_v.add(0).read_volatile() & PHYS_ADDR_MASK;
-            let pd_phys = if pdpt_phys != 0 {
-                (PhysAddr(pdpt_phys).to_virt().0 as *const u64)
-                    .add(0)
-                    .read_volatile()
-                    & PHYS_ADDR_MASK
-            } else {
-                0
-            };
-            if pd_phys != 0 {
-                super::release_table_frame_locked(PhysAddr(pd_phys));
-            }
-            if pdpt_phys != 0 {
-                super::release_table_frame_locked(PhysAddr(pdpt_phys));
-            }
-            super::release_table_frame_locked(PhysAddr(kview));
-        }
     }
 
     /// 返回 (映射次数, 拆除次数, 缺页次数) 统计快照.
@@ -1878,10 +1679,10 @@ impl VirtualMemoryManager {
             return None;
         }
 
-        // kview 构建失败时同样放弃子表 (OOM 路径; 同上方 SIMPLIFIED 口径).
-        if Self::build_kernel_view_for_user_root_locked(child_pml4_phys.as_u64()).is_none() {
-            Self::release_lock(guard);
-            return None;
+        // K-1c: 子用户根只建用户树 + 指向全局内核根的单向链接，不再建 kview.
+        // SAFETY: 子表尚未发布，VMM_LOCK 已持有；只写槽 511 的带标记非 present 项。
+        unsafe {
+            link_user_root_to_global_kernel_root(child_pml4_phys.as_u64());
         }
 
         Self::release_lock(guard);
@@ -2224,22 +2025,10 @@ pub fn get_kernel_pml4() -> u64 {
     KERNEL_PML4.load(Ordering::Acquire)
 }
 
-/// K-1b: 把指定 CPU 的 GDT 头区低恒等页补进所有现存 kview.
+/// 解析用户根表槽 511 的单向关联标记, 返回全局内核根物理地址.
 ///
-/// VMM 尚未初始化时安全返回 0 (AP GDT 分配可发生在 VMM 初始化之前的启动窗)。
-/// 返回补映射的 kview 数。
-#[must_use]
-pub fn refresh_kview_gdt_head_identity(cpu: u32) -> usize {
-    if vmm_debug_state() != 2 {
-        return 0;
-    }
-    get_vmm().refresh_kview_gdt_head_identity(cpu)
-}
-
-/// 解析用户根表槽 511 的关联标记, 返回本进程内核视图根表 (kview) 物理地址.
-///
-/// `user_pml4` 不是带关联标记的用户根表 (如 `KERNEL_PML4` / kview 自身 / 0) 时
-/// 返回 `None`. 纯读取, 不修改页表.
+/// K-1c 起该槽只指向 `KERNEL_PML4`；`user_pml4` 不是带关联标记的规范用户根表
+/// (如 `KERNEL_PML4` 自身 / 0) 时返回 `None`. 纯读取，不修改页表。
 #[must_use]
 pub fn kernel_view_for_user_root(user_pml4: u64) -> Option<u64> {
     if user_pml4 == 0 {
@@ -2255,28 +2044,11 @@ pub fn kernel_view_for_user_root(user_pml4: u64) -> Option<u64> {
     tagged_frame(entry, KVIEW_TAG_IN_USER)
 }
 
-/// 反向解析 kview 根表槽 511 的互指标记, 返回其对应的用户根表物理地址.
-///
-/// `kview` 不是内核视图根表时返回 `None`.
-#[must_use]
-pub fn user_root_for_kernel_view(kview: u64) -> Option<u64> {
-    if kview == 0 {
-        return None;
-    }
-    // SAFETY: kview 应为有效页表根. 只读取关联槽; 该槽 bit0=0, 读取无副作用.
-    let entry = unsafe {
-        (PhysAddr(kview).to_virt().0 as *const u64)
-            .add(KVIEW_LINK_SLOT)
-            .read_volatile()
-    };
-    tagged_frame(entry, KVIEW_TAG_IN_KVIEW)
-}
-
 /// 返回当前任务的**用户**根表物理地址 (无用户地址空间时回退内核根表).
 ///
-/// K-1a 起不再按 CR3 反查 kview 互指标记: 用户任务在上下文切换 / 进入用户态时
+/// K-1a 起不再按 CR3 反查内核视图标记: 用户任务在上下文切换 / 进入用户态时
 /// 由 `gdt_set_user_cr3` 把用户根显式写入本核 `SyscallPerCpu.user_pml4`；内核态
-/// syscall/中断即使 CR3 是 kview，本函数也直接读该字段。字段为 0 (内核线程 /
+/// syscall/中断即使内核态 CR3 已切到全局根，本函数也直接读该字段。字段为 0 (内核线程 /
 /// idle) 时 fail-closed 回退 `KERNEL_PML4`。低 12 位一并掩去 (PCID 低位非帧号).
 pub fn get_current_pml4() -> u64 {
     #[cfg(not(feature = "host-test"))]
@@ -2478,10 +2250,10 @@ pub fn count_present_user_pages(cr3: u64) -> Option<u64> {
     Some(pages)
 }
 
-/// kview 关联槽标记解码的源侧单元测试 (纯函数, host 可运行, 不触页表).
+/// 用户根关联槽标记解码的源侧单元测试 (纯函数, host 可运行, 不触页表).
 #[cfg(test)]
 mod tests {
-    use super::{KVIEW_TAG_IN_KVIEW, KVIEW_TAG_IN_USER, PHYS_ADDR_MASK, tagged_frame};
+    use super::{KVIEW_TAG_IN_USER, PHYS_ADDR_MASK, tagged_frame};
 
     /// 合法关联: 帧号按掩码取出, 标记只占低 3 位.
     #[test]
@@ -2491,10 +2263,6 @@ mod tests {
             tagged_frame(frame | KVIEW_TAG_IN_USER, KVIEW_TAG_IN_USER),
             Some(frame)
         );
-        assert_eq!(
-            tagged_frame(frame | KVIEW_TAG_IN_KVIEW, KVIEW_TAG_IN_KVIEW),
-            Some(frame)
-        );
     }
 
     /// 标记不符 / 带 present 位 (bit0=1) / 帧号为 0 一律拒绝 (fail-closed).
@@ -2502,12 +2270,8 @@ mod tests {
     fn tagged_frame_rejects_invalid_encoding() {
         let frame = 0x1234_5000u64;
         assert_eq!(
-            tagged_frame(frame | KVIEW_TAG_IN_USER, KVIEW_TAG_IN_KVIEW),
-            None
-        );
-        assert_eq!(
-            tagged_frame(frame | KVIEW_TAG_IN_KVIEW, KVIEW_TAG_IN_USER),
-            None
+            tagged_frame(frame | KVIEW_TAG_IN_USER, KVIEW_TAG_IN_USER),
+            Some(frame)
         );
         // bit0=1 ⇒ 硬件视为 present, 关联槽会被页表遍历选中 ⇒ 必须拒绝.
         assert_eq!(
@@ -2517,15 +2281,12 @@ mod tests {
         assert_eq!(tagged_frame(frame | 0b111, KVIEW_TAG_IN_USER), None);
         assert_eq!(tagged_frame(KVIEW_TAG_IN_USER, KVIEW_TAG_IN_USER), None);
         assert_eq!(tagged_frame(0, KVIEW_TAG_IN_USER), None);
-        assert_eq!(tagged_frame(0, KVIEW_TAG_IN_KVIEW), None);
     }
 
     /// 标记常量自身不可带 present 位, 且互不相同 (双向 O(1) 解析的前提).
     #[test]
     fn kview_tags_are_non_present_and_distinct() {
         assert_eq!(KVIEW_TAG_IN_USER & 0b001, 0);
-        assert_eq!(KVIEW_TAG_IN_KVIEW & 0b001, 0);
-        assert_ne!(KVIEW_TAG_IN_USER, KVIEW_TAG_IN_KVIEW);
         assert_eq!(PHYS_ADDR_MASK & 0xFFF, 0);
     }
 }

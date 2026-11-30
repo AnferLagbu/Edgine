@@ -1404,15 +1404,14 @@ impl UserProcManager {
         #[cfg(target_arch = "x86_64")]
         unsafe {
             crate::privileged::arch::gdt::gdt_set_user_cr3(cr3);
-            // 入口内核根表: 首次进入后若发生 syscall/中断, 入口汇编从
-            // gs:KERNEL_PML4_OFF 切换到该进程的 kview; 该 kview 不含用户映射,
-            // 只提供内核高半区与 GDT/TSS 恒等页.
-            let kernel_root = crate::privileged::mm::kernel_view_for_user_root(cr3)
-                .unwrap_or_else(crate::privileged::mm::get_kernel_pml4);
-            crate::privileged::arch::gdt::gdt_set_kernel_cr3(kernel_root);
-            // CR3 由 `enter_user_asm` 在构建 iretq 帧前直接切到用户页表; 此处
-            // 不再提前切 kview —— 当前仍运行在 boot 栈 (低半区恒等 VA), 零镜像
-            // kview 不含该映射, 提前切换会在函数返回时 #PF.
+            // K-1c: 入口内核根统一为全局 KERNEL_PML4；首次进入后若发生
+            // syscall/中断，入口汇编从 gs:KERNEL_PML4_OFF 切到该全局根。
+            crate::privileged::arch::gdt::gdt_set_kernel_cr3(
+                crate::privileged::mm::get_kernel_pml4(),
+            );
+            // CR3 由 `enter_user_asm` 在构建 iretq 帧前直接切到用户页表; 此前
+            // 仍运行在 boot 栈 (低半区恒等 VA)，该恒等由全局内核根保留，故
+            // 不提前切用户根，避免函数返回取指/压栈时落到用户页表未映射区.
         }
         // aarch64 无 per-CPU 用户页表 CR3 更新路径 (cr3 仅参与上方日志)
         #[cfg(not(target_arch = "x86_64"))]

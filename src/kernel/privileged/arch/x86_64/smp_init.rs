@@ -355,13 +355,6 @@ unsafe fn start_ap(lapic_id: u32, cpu_index: u32) {
                 }
                 timer_udelay(READY_POLL_US);
             }
-            // K-1b②: GDT 先落位、kview 后建时, builder 的 `get_cpu_count()` 快照
-            // 可能尚未包含本 AP; AP 完成 per-CPU GDT/TSS 初始化后由 BSP 补刷一次.
-            // 在 BSP 侧执行而非 AP 的 `gdt_init_ap` 内, 避免 AP 启动早期取 VMM_LOCK
-            // 与 BSP 的延迟释放批次/远程 shootdown 收尾交错.
-            if core::ptr::read_volatile(done_ptr) != 0 {
-                super::gdt::refresh_kviews_for_gdt(cpu_index);
-            }
         }
 
         // P2.C + F-12: 显式 cli / sti 已删除 — IF 位保持本函数入口时的状态 (boot

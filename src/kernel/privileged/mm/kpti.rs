@@ -1060,65 +1060,6 @@ pub(super) unsafe fn map_kpti_data_pages(user_pml4: *mut u64) {
     super::publish_kernel_root_for_entry();
 }
 
-/// 把逐 CPU 的 GDT 头区 (GDT entries + TSS + `SyscallPerCpu`) 以**低半区恒等**
-/// 别名映射进给定页表, 不映射 `KERNEL_BASE` / 链接镜像别名 (调用方的页表已
-/// 自带高半区内核映射).
-///
-/// 零镜像 kview 专用: GDT/TSS 的运行时基址仍是低物理地址 (`GDTR`/`TR` 取
-/// `0x1FF80000` 一带), 若 kview 低半区只剩骨架, CPU 首次取描述符/TSS 即 #PF.
-/// 只映射内核数据页 (leaf U=0), 不镜像任何用户页.
-///
-/// # Safety
-///
-/// `user_pml4` 须是有效页表根虚拟地址; 调用方持 `VMM_LOCK` (或 boot 单线程).
-#[cfg(not(feature = "host-test"))]
-pub(super) unsafe fn map_gdt_head_identity(user_pml4: *mut u64) {
-    let cpu_count = crate::privileged::smp::get_cpu_count().max(1);
-    // SAFETY: `user_pml4` 由本函数唯一调用点传入已构建的 kview 根表; GDT 头区
-    // 地址来自 `per_cpu_gdt_head_range` 的静态布局, 页对齐; 调用期间持 `VMM_LOCK`,
-    // kview 尚未发布, 无并发修改.
-    unsafe {
-        for cpu in 0..cpu_count {
-            map_gdt_head_identity_for_cpu(user_pml4, cpu);
-        }
-    }
-}
-
-/// 把指定 CPU 的 GDT 头区低恒等页补进单个 kview 根表 (K-1b 增量刷新).
-///
-/// `map_gdt_head_identity` 在 kview 构建时按**当时**的 `get_cpu_count()` 全量映射;
-/// AP 若在 kview 构建之后才分配/重定位 GDT, 旧 kview 不会自动获得其头区映射。
-/// `alloc_ap_gdt` 在发布新 AP 槽后调用本函数，对每个现存 kview 逐页补映射。
-///
-/// # Safety
-///
-/// `user_pml4` 须是有效页表根虚拟地址; 调用方持 `VMM_LOCK` (或 boot 单线程).
-#[cfg(not(feature = "host-test"))]
-pub(super) unsafe fn map_gdt_head_identity_for_cpu(user_pml4: *mut u64, cpu: u32) {
-    const FLAGS: u64 = 0x3; // PRESENT | WRITABLE, 不设 USER
-    let (head_start, head_end) = crate::privileged::arch::gdt::per_cpu_gdt_head_range(cpu);
-    let mut p = head_start & !(PAGE_SIZE - 1);
-    let end = (head_end + PAGE_SIZE - 1) & !(PAGE_SIZE - 1);
-    // SAFETY: `user_pml4` 由两条调用路径传入已构建的 kview 根表
-    // (`build_kernel_view_for_user_root_locked` / `refresh_kview_gdt_head_identity`);
-    // GDT 头区地址来自 `per_cpu_gdt_head_range` 的静态保留布局且页对齐;
-    // 调用期间两条路径均持 `VMM_LOCK`, 根表不会被其他 CPU 并发修改.
-    unsafe {
-        while p < end {
-            map_text_page(user_pml4, p, p, FLAGS, "GDT head LMA (kview skeleton)");
-            p += PAGE_SIZE;
-        }
-    }
-}
-
-/// host-test 桩: 无页表上下文, 零镜像 kview 不在此维构建.
-#[cfg(feature = "host-test")]
-pub(super) unsafe fn map_gdt_head_identity(_user_pml4: *mut u64) {}
-
-/// host-test 桩: 无页表上下文.
-#[cfg(feature = "host-test")]
-pub(super) unsafe fn map_gdt_head_identity_for_cpu(_user_pml4: *mut u64, _cpu: u32) {}
-
 // ── 测试辅助 (host-tests) ────────────────────────────────────────
 
 /// KPTI 关闭时 (kpti=false) 的占位 `USER_PML4`。

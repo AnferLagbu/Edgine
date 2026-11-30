@@ -66,6 +66,8 @@
 
 > **本轮更新（决策 D 收口 + 后续排期登记）**：[decision-d-kview-retirement.md](./decision-d-kview-retirement.md) 批次 8-11 已完成 privileged 层用户 VA 直访清零与 kview 用户镜像零镜像转默认（`HEAD=4f4c9280`），决策 D 的原始目标收口；本册甲表 `userspace-decoupling.md` 行由 **10 / 2** 订正为 **11 / 1**，仍开放仅 L0。per-process kview 收敛为单张全局内核页表登记为 **K-1**，`get_current_pml4` 显式保存用户根（K-1a）、AP GDT 增量刷新（K-1b）、批量 pin 写入（K-2）、BPF 验证器类型追踪（K-3）、P8（K-4）按窗口 1–4 与触发式排期；长期路线 **K-1d per-CPU entry area → K-1e runtime 低半区归零 → K-1f 收口** 已商定，详见该册「后续工程条目与排期」。
 
+> **本轮更新（K-1c 全局内核根切换完成）**: [decision-d-kview-retirement.md](./decision-d-kview-retirement.md) 的 **K-1c** 已落地（`HEAD` 待提交）：所有任务内核态 CR3 统一为 `KERNEL_PML4`；per-process kview 的构建/销毁/双向解析、COW 子进程 kview、K-1b 的 AP GDT 增量刷新全部删除；用户根槽 511 改为指向全局根的单向带标记链接；`kernel_view_for_user_root` 仅测试使用，`user_root_for_kernel_view` 零引用。QEMU 五例改写为全局根形状锁（用户根链接/不镜像用户帧/低恒等保留/AP GDT 头区可达/COW 只建用户根），host 增加调度器与入口 CR3 单源锁，表帧释放门控 10→7。门禁读数：双架构 build 各 2/0、`make test-unit` 295/295、QEMU 启动 1/1、`make test-host` RC=0、`make test-kernel-host` 660 passed、`audit.sh full` 未执行腿 0、rustdoc 双架构 0/0；`build.sh all` 仍仅 9 处存量 `asm!` 红灯（非 K-1c 文件）。负控制：删 `create_user_page_table` 链接调用 ⇒ 294/1，唯一红为 `user_root_links_global_root`。K-1d/K-1e/K-1f 仍未开始；总览表计数本轮不重算，按既有惯例留到下一收口轮。
+
 - **活跃 plan 文档与实装对齐总览**
   - 描述: 5 份文档 — ipv6-dual-stack 与源码完全对齐; test-compile-issues 已归档; clippy-pedantic-cleanup 已 DEPRECATED (被 stage-engineering-master.md 取代, 收敛至 0 警告); code-review-2026-08-01 8 项已落地; future-roadmap 远期未启动 (与实装吻合)
   - 方案: 详见下表（A 视角初始基线；全量 33 份见工程计划 B §现状总览表）
