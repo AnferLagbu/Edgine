@@ -15,6 +15,7 @@
 //! 被挤占回归说明: 本文件随 `dda7b653` 的 `#[cfg]` 属性挤占修复一并引入,
 //! 供共享代码 (tick.rs / table.rs / `proc_ops.rs` / scheduler.rs) 在 aarch64
 //! 下解析到同名模块。
+#![cfg(target_arch = "aarch64")]
 
 use super::InterruptFrame;
 use crate::privileged::klog::serial_write_bytes;

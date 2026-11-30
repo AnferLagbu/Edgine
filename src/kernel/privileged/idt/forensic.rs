@@ -2,6 +2,7 @@
 //!
 //! 只读检查，不改变正常调度语义；命中时用 COM1 原始输出落第一现场，然后
 //! halt 本 CPU。用于把“静默抖动 / RIP=0x3 #UD”变成可读的帧字段。
+#![cfg(target_arch = "x86_64")]
 
 use super::InterruptFrame;
 use crate::privileged::klog::serial_write_bytes;

@@ -39,6 +39,7 @@
 //!
 //! NMI 到达时比较本核 tick 计数较上次 NMI 是否推进: 有推进就**静默返回**
 //! (健康运行零串口输出, 不扰动时序), 连续 2 拍无推进才打印 `[NMI] cpu=N LOCKUP ...`。
+#![cfg(target_arch = "x86_64")]
 
 use core::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 
