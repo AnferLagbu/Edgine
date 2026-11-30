@@ -240,11 +240,13 @@ pub struct IdtManager {
 // 全局单例实例
 static IDT_MANAGER_INSTANCE: OnceLock<IdtManager> = OnceLock::new();
 
-/// 返回 IDT 条目表的低半区线性地址 (LMA, 与 `lidt` 装载的 `IDTR.BASE` 同源)。
+/// 返回 IDT 条目表的链接地址 (与 `lidt` 装载的 `IDTR.BASE` 同源)。
 ///
 /// KPTI 收窄后用户页表须显式映射该页: 用户态触发中断/异常时, CPU 在切换 CR3
-/// **之前**就经 `IDTR.BASE` 取门描述符, 故该地址必须恒等可见 (低半区, 无
-/// `KERNEL_BASE` 别名, 因为 `load_idt` 装载的就是 `entries` 的链接地址)。
+/// **之前**就经 `IDTR.BASE` 取门描述符。D-2 前置高半区化后该地址即
+/// `KERNEL_BASE + 物理装载地址`, 由 `kpti::map_kpti_data_pages` 按物理归一映射
+/// 恒等 / `KERNEL_BASE` / 链接镜像三别名 (本函数返回值直接给 `load_idt` 用,
+/// 保持链接地址语义, 不做物理换算)。
 ///
 /// 可在 `idt_init` 之前调用: 单例存储位于静态区, 地址链接期确定, 本函数只取
 /// 地址 (不依赖门已填充, `get_or_init` 此处仅做零值初始化)。
@@ -492,8 +494,8 @@ impl IdtManager {
         // 而 `IdtManager` 存于 `static IDT_MANAGER_INSTANCE: OnceLock<…>`
         // (`instance() -> &'static Self`) ⇒ 该内存整个内核生命周期存活, lidt 之后
         // CPU 持续按 IDTR.BASE 取门描述符不会读到已释放内存. ③ base 取的是
-        // `entries` 的**链接地址** (低半区 LMA, 非 `KERNEL_BASE` 别名), 故 KPTI
-        // 收窄后用户页表须显式映射该页 (见 `idt_entries_base_lma` 的说明).
+        // `entries` 的**链接地址** (D-2 前置高半区化后即 `KERNEL_BASE + 物理`),
+        // 故 KPTI 收窄后用户页表须显式映射该页 (见 `idt_entries_base_lma` 的说明).
         // ④ `IdtPtr` 是 `#[repr(C, packed)]` 的 10 字节 limit+base, 用
         // `&raw const idt_ptr` 只取地址、不构造引用 ⇒ 不触 packed 字段引用 UB.
         // ⑤ asm 只声明 options(nostack, preserves_flags) 而**不声明 nomem**:

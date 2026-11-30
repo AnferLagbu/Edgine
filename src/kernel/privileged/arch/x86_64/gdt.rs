@@ -657,6 +657,19 @@ fn init_stack_tops(gdt: &mut PerCpuGdt) {
     gdt.syscall.trampoline_top = trampoline_top_of(gdt);
 }
 
+/// 对象地址归一为物理地址 (D-2 前置: 内核映像高半区化后的符号地址换算).
+///
+/// - `BSP_GDT` 等静态实例: 高半区 VMA (`KERNEL_BASE + 物理装载地址`) ⇒ 减 `KERNEL_BASE`;
+/// - `alloc_ap_gdt` 发布的 AP GDT: 以物理地址登记 (低半区恒等) ⇒ 原样返回.
+#[inline]
+fn gdt_obj_phys(addr: u64) -> u64 {
+    if addr >= crate::privileged::mm::KERNEL_BASE {
+        addr - crate::privileged::mm::KERNEL_BASE
+    } else {
+        addr
+    }
+}
+
 /// 由静态布局推导指定槽位的 IST0..3 栈顶 VA (高半区, 页对齐).
 ///
 /// 与 `init_stack_tops` 共用同一公式: 该函数写入 `TSS.ist[]`, 本函数供 KPTI 在
@@ -665,7 +678,9 @@ fn init_stack_tops(gdt: &mut PerCpuGdt) {
 #[inline]
 fn ist_tops_of(gdt: &PerCpuGdt) -> [u64; 4] {
     let bias = crate::privileged::mm::KERNEL_BASE;
-    let top = |s: &AlignedStack<PER_CPU_IST_SIZE>| bias + s.0.as_ptr() as u64 + s.0.len() as u64;
+    let top = |s: &AlignedStack<PER_CPU_IST_SIZE>| {
+        bias + gdt_obj_phys(s.0.as_ptr() as u64) + s.0.len() as u64
+    };
     [
         top(&gdt.ist0),
         top(&gdt.ist1),
@@ -680,7 +695,7 @@ fn ist_tops_of(gdt: &PerCpuGdt) -> [u64; 4] {
 #[inline]
 fn trampoline_top_of(gdt: &PerCpuGdt) -> u64 {
     let s = &gdt.trampoline_stack.0;
-    crate::privileged::mm::KERNEL_BASE + s.as_ptr() as u64 + s.len() as u64
+    crate::privileged::mm::KERNEL_BASE + gdt_obj_phys(s.as_ptr() as u64) + s.len() as u64
 }
 
 // ============================================================================
@@ -954,7 +969,7 @@ pub fn gdt_init_ap(cpu_index: u32) {
     }
 }
 
-/// 获取指定 CPU 的 `PerCpuGdt` **头区** [start, end) 低半区线性地址 (LMA)。
+/// 获取指定 CPU 的 `PerCpuGdt` **头区** [start, end) **物理地址** (低半区 LMA)。
 ///
 /// 头区 = `entries` + `ptr` + `tss` + `syscall`, 是 KPTI 用户页表在中断交付
 /// 路径上必须可达的全部 GDT 侧对象: CPU 读 IDT 门目标 CS 的描述符 (GDT entries)、
@@ -963,14 +978,18 @@ pub fn gdt_init_ap(cpu_index: u32) {
 /// 这里**不**返回单个"基址页": `SyscallPerCpu` 起始于结构体偏移 0x620 处, 若
 /// `PerCpuGdt` 基址非页对齐, 头区会跨两页 —— 故返回区间, 由调用方按页逐页映射。
 ///
-/// 调用方须同时映射 `KERNEL_BASE + 区间` (VMA) 与区间本身 (LMA 恒等): `GS_BASE`
-/// 直接取自 `&gdt.syscall` 的 LMA (见 `gdt_init` 的 `IA32_GS_BASE` 写入), 而
-/// 高半区访问走 VMA。
+/// D-2 前置: 区间按物理口径返回 (`gdt_obj_phys` 归一) —— BSP 静态实例高半区化后
+/// 符号地址 = `KERNEL_BASE + 物理`, AP 槽位本就以物理地址登记。调用方须同时映射
+/// `KERNEL_BASE + 区间` 与区间本身 (可再加链接镜像别名): `GS_BASE` 取自
+/// `&gdt.syscall` 的原始指针值 (见 `gdt_init` 的 `IA32_GS_BASE` 写入) —— BSP 为
+/// 高半区 VMA 落在前一个别名, AP 为物理地址落在后一个别名。
 #[must_use]
 pub fn per_cpu_gdt_head_range(cpu: u32) -> (u64, u64) {
     let g = per_cpu_gdt(cpu);
-    let start = core::ptr::from_ref(g) as u64;
-    let end = core::ptr::from_ref(&g.syscall) as u64 + core::mem::size_of::<SyscallPerCpu>() as u64;
+    let start = gdt_obj_phys(core::ptr::from_ref(g) as u64);
+    let end = gdt_obj_phys(
+        core::ptr::from_ref(&g.syscall) as u64 + core::mem::size_of::<SyscallPerCpu>() as u64,
+    );
     (start, end)
 }
 

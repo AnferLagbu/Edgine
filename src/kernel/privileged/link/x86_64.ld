@@ -19,11 +19,11 @@ SECTIONS
     } :boot
     
     .multiboot1 : {
-        *(.multiboot1)
+        KEEP( *(.multiboot1) )
     } :boot
     
     .multiboot2 : {
-        *(.multiboot2)
+        KEEP( *(.multiboot2) )
     } :boot
     
     /* 按文件名的输入段选取必须与 Makefile 的 ARCH_BUILD_DIR 逐字一致 (P-10 产物
@@ -33,41 +33,50 @@ SECTIONS
        host-tests/tests/kpti_x86_user_table_test.rs (文本契约) + QEMU 启动门禁. */
     . = ALIGN(4096);
     .boot.text : {
-        other/build/x86_64/boot.o(.text)
+        KEEP(other/build/x86_64/boot.o(.text))
         __boot_text_end = .;
     } :boot
     
     . = ALIGN(4096);
     .bootbss (NOLOAD) : {
-        *(.bootbss)
+        KEEP( *(.bootbss) )
     } :boot
     
     . = ALIGN(4096);
     _boot_end = .;
-    
+
+    /* ── 高半区内核区 (D-2 前置: 内核映像高半区化, 与 link/aarch64.ld 同构) ──
+     * VMA = _kernel_base + LMA, `_kernel_base = 0xFFFF800000000000` 与
+     * mm/mod.rs `KERNEL_BASE` 同源. 内核代码/数据链接于高半区, 运行期符号恒为
+     * 高半区地址 —— 低半区 LMA 别名上的取指/绝对寻址面结构归零 (该面的杀伤力
+     * 已由 QEMU x86 回归实证, 见 docs/plan/decision-d-kview-retirement.md 裁定 E).
+     * LMA 决定物理装载位置 (GRUB multiboot2 按 p_paddr 装载), 二者差值恒为
+     * `_kernel_base`; `.boot` 区 (VMA == LMA == PA) 仍供 32-bit 早启用路径使用. */
+    _kernel_base = 0xFFFF800000000000;
     _kernel_text_lma = .;
-    _kernel_text_vma = 0xFFFF800001000000 + .;
-    
+    _kernel_text_vma = _kernel_base + .;
+    . = _kernel_text_vma;
+
     .text : AT(_kernel_text_lma) {
         _kernel_text_start = .;
-        *(.kpti_trampoline)
-        other/build/x86_64/isr.o(.text .text.*)
+        KEEP( *(.kpti_trampoline) )
+        KEEP(other/build/x86_64/isr.o(.text .text.*))
         . = ALIGN(16);
         _kpti_trampoline_end = .;
         *(.text)
         *(.text.*)
-        *(.trampoline)
+        KEEP( *(.trampoline) )
         _kernel_text_end = .;
     } :kernel
-    
+
     . = ALIGN(4096);
-    .rodata : AT(_kernel_text_lma + (ADDR(.rodata) - _kernel_text_lma)) {
+    .rodata : AT(ADDR(.rodata) - _kernel_base) {
         *(.rodata)
         *(.rodata.*)
     } :kernel
-    
+
     . = ALIGN(4096);
-    .data : AT(_kernel_text_lma + (ADDR(.data) - _kernel_text_lma)) {
+    .data : AT(ADDR(.data) - _kernel_base) {
         *(.data)
         *(.data.*)
         
@@ -76,25 +85,25 @@ SECTIONS
         *(.got)
         *(.got.plt)
     } :kernel
-    
+
     . = ALIGN(4096);
     __bss_start = .;
-    .bss (NOLOAD) : AT(_kernel_text_lma + (ADDR(.bss) - _kernel_text_lma)) {
+    .bss (NOLOAD) : AT(ADDR(.bss) - _kernel_base) {
         *(.bss)
         *(.bss.*)
         *(COMMON)
     } :kernel
-    
+
     . = ALIGN(4096);
-    .lbss (NOLOAD) : AT(_kernel_text_lma + (ADDR(.lbss) - _kernel_text_lma)) {
+    .lbss (NOLOAD) : AT(ADDR(.lbss) - _kernel_base) {
         *(.lbss)
         *(.lbss.*)
         *(LARGE_COMMON)
     } :kernel
-    
+
     __bss_end = .;
-    
-    .rela.dyn : {
+
+    .rela.dyn : AT(ADDR(.rela.dyn) - _kernel_base) {
         *(.rela.init)
         *(.rela.text .rela.text.*)
         *(.rela.rodata .rela.rodata.*)
@@ -103,12 +112,12 @@ SECTIONS
         *(.rela.bss .rela.bss.*)
         *(.rela.ifunc)
     } :kernel
-    
-    .dynsym : {
+
+    .dynsym : AT(ADDR(.dynsym) - _kernel_base) {
         *(.dynsym)
     } :kernel
-    
-    .dynstr : {
+
+    .dynstr : AT(ADDR(.dynstr) - _kernel_base) {
         *(.dynstr)
     } :kernel
     
@@ -132,12 +141,13 @@ SECTIONS
     SELECTOR_KERNEL_DATA    = ABSOLUTE(0x10);
     SELECTOR_TSS            = ABSOLUTE(0x28);
     /* P1.D + F-03: Distinguish VMA vs LMA semantics.
-     * Historically _kernel_size = VMA_end - VMA_text_start (numerically equal to LMA range
-     * because VMA-LMA offset is constant 0xFFFF800001000000 on x86_64).
-     * Explicit both flavors; _kernel_size aliases _kernel_size_lma so callers using
-     * loader semantics get the LMA value (matches what bootloader copies). */
+     * D-2 前置 (高半区化) 后 VMA-LMA 差值 = `_kernel_base` (0xFFFF800000000000),
+     * 与 aarch64 的 `_kernel_base` 偏移同构. `_kernel_size` aliases `_kernel_size_lma`
+     * so callers using loader semantics get the LMA value (matches what bootloader copies). */
     _kernel_size_vma = _kernel_end - _kernel_text_vma;
-    _kernel_size_lma = _kernel_end - _kernel_text_lma;
+    _kernel_size_lma = (_kernel_end - _kernel_base) - _kernel_text_lma;
     _kernel_size = _kernel_size_lma;
     _kernel_end_phys = _kernel_text_lma + _kernel_size_lma;
+    /* boot.asm 32-bit 期 BSS 清零的物理边界常量 (高半区符号取值不适配 32 位立即数). */
+    __bss_start_phys = __bss_start - _kernel_base;
 }

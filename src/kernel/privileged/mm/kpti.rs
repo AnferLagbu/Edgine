@@ -465,9 +465,14 @@ pub unsafe fn map_kernel_pages_in_user_pml4(user_pml4_phys: u64) {
     // SAFETY: 三个链接脚本符号仅做地址取值 (不读内容); user_pml4 由 PMM 分配的
     // 页表根物理地址转换而来, 有效; 调用方须保证无并发修改.
     unsafe {
-        let text_start = core::ptr::addr_of!(_kernel_text_start) as u64;
-        let trampoline_end = core::ptr::addr_of!(_kpti_trampoline_end) as u64;
-        let text_end = core::ptr::addr_of!(_kernel_text_end) as u64;
+        // D-2 前置: 高半区化后符号值 = `_kernel_base + 物理装载地址`,
+        // 减 `KERNEL_BASE` 归一为物理 (映射函数入参按 LMA 语义取值).
+        let text_start =
+            crate::privileged::mm::virt_to_phys(core::ptr::addr_of!(_kernel_text_start) as u64);
+        let trampoline_end =
+            crate::privileged::mm::virt_to_phys(core::ptr::addr_of!(_kpti_trampoline_end) as u64);
+        let text_end =
+            crate::privileged::mm::virt_to_phys(core::ptr::addr_of!(_kernel_text_end) as u64);
         let pages = |from: u64, to: u64| (to - from).div_ceil(PAGE_SIZE);
 
         // 诊断: 打印收窄前后的映射面 (QEMU 日志据此判定收窄生效).
@@ -572,16 +577,19 @@ pub unsafe fn map_rsp0_page(user_pml4_phys: u64, kernel_stack_top: u64) {
 #[cfg(not(feature = "host-test"))]
 /// 在用户页表中映射 `.text` 入口区段 (PRESENT only, SMEP-safe).
 ///
-/// 对区段内每个物理页映射 **3 个别名**, 三者分别被不同路径使用 (KPTI-08 实证):
-/// 1. **低半区恒等** `phys`: 链接脚本 `.text` 的 VMA = LMA (低地址), 故内核取指/
-///    函数指针走低地址 (内核线程首切 `jmp [rsi+56]` 取的就是链接低地址);
-/// 2. **`KERNEL_BASE` 直映别名** `KERNEL_BASE + phys`: `LSTAR` (syscall 入口) 与
-///    IDT 全部门目标都用该别名 —— `gdt_init` 写 `LSTAR`、`idt_init` 的 `addr!`
-///    宏均取 `lo + KERNEL_BASE`。**KPTI-08 前该别名靠继承的高半区副本才可达**,
-///    移除副本后必须显式映射, 否则 Ring 3 的 syscall/中断入口即刻 #PF;
-/// 3. **链接脚本镜像别名** `0xFFFF800001000000 + phys`: 链接脚本声明的
-///    `_kernel_text_vma` 偏移, 保留以免误伤未识别的使用点 (其去留需独立验证,
-///    不以"试删后能启动"为依据).
+/// 对区段内每个物理页映射 **3 个别名**, 三者分别被不同路径使用 (KPTI-08 实证,
+/// D-2 前置高半区化后语义沿用):
+/// 1. **低半区恒等** `phys`: 保留的 LMA 恒等镜像 —— 高半区化后内核取指/函数指针
+///    已走 `KERNEL_BASE` 别名, 该恒等映射保留为防误伤余量 (退役属 #67 恒等窗归零
+///    的验收面, 不以"试删后能启动"为依据);
+/// 2. **`KERNEL_BASE` 直映别名** `KERNEL_BASE + phys`: 高半区化后即链接 VMA ——
+///    内核取指/函数指针/LSTAR (syscall 入口)/IDT 全部门目标/汇编绝对寻址
+///    (`mov [USER_CR3_SAVE], ...`) 全部落在该别名; **KPTI-08 前该别名靠继承的
+///    高半区副本才可达**, 移除副本后必须显式映射, 否则 Ring 3 的
+///    syscall/中断入口即刻 #PF;
+/// 3. **链接脚本镜像别名** `0xFFFF800001000000 + phys`: 旧布局
+///    `_kernel_text_vma = 0xFFFF800001000000 + .` 的镜像偏移, 保留以免误伤未识别
+///    的使用点 (其去留需独立验证, 不以"试删后能启动"为依据).
 ///
 /// 原因: 异常处理代码 (isr0-isr31, irq0-irq15, `syscall_entry`) 位于该区段,
 /// 用户态触发异常/系统调用时 CPU 使用用户页表寻址, 必须能取指执行这些代码页.
@@ -603,7 +611,7 @@ pub(super) unsafe fn map_text_region_in_user_pml4(
     text_start_phys: u64,
     text_end_phys: u64,
 ) {
-    // 链接脚本镜像别名偏移 (`_kernel_text_vma = 0xFFFF800001000000 + .`).
+    // 链接脚本镜像别名偏移 (旧布局 `_kernel_text_vma = 0xFFFF800001000000 + .`, D-2 前置后保留镜像).
     const LINKER_VMA_OFFSET: u64 = 0xFFFF_8000_0100_0000;
 
     // 权限位: PRESENT (bit 0) = 0x1
@@ -617,7 +625,9 @@ pub(super) unsafe fn map_text_region_in_user_pml4(
     // 收窄不变式 (KPTI-07): 映射上界不得越过 `_kpti_trampoline_end`.
     // 越界说明某调用点重新放大了用户页表的代码映射面 ⇒ fail-closed 停机,
     // 而非静默扩大隔离缺口 (Meltdown 面随映射面增长).
-    let trampoline_end = core::ptr::addr_of!(_kpti_trampoline_end) as u64;
+    // D-2 前置: 断言两侧同为物理口径 (高半区化后符号值减 `KERNEL_BASE`).
+    let trampoline_end =
+        crate::privileged::mm::virt_to_phys(core::ptr::addr_of!(_kpti_trampoline_end) as u64);
     assert!(
         text_end_phys <= trampoline_end,
         "[KPTI] .text 映射越界: requested end={text_end_phys:#X} > _kpti_trampoline_end={trampoline_end:#X}"
@@ -790,6 +800,39 @@ unsafe fn map_text_page(user_pml4: *mut u64, vma: u64, phys: u64, flags: u64, _d
 // 符号桩化 (host-test): 唯一调用点 (`map_kernel_pages_in_user_pml4`) 与
 // USER_CR3_SAVE 汇编符号在 host 维均不存在, 函数整体不编译 (避免 dead_code).
 #[cfg(not(feature = "host-test"))]
+/// 把单个物理页按三别名 (恒等 / `KERNEL_BASE` / 链接镜像) 映入用户 PML4.
+///
+/// D-2 前置高半区化后, 入口依赖数据 (`USER_CR3_SAVE` / IDT 门) 的真实寻址面横跨
+/// 三种地址形态 (`mov [符号]` 绝对寻址取 LMA 恒等、`IDTR.BASE` 取高半区 VMA、
+/// 链接镜像别名兜 RIP 相对寻址), 只能逐别名覆盖. 单别名实现曾致 `mov
+/// [USER_CR3_SAVE]` 撞不可写映射 (P5-02) / F-C 行为面复现 (I4) —— 别名矩阵
+/// 增删须过 `host-tests` kpti 文本契约.
+///
+/// # Safety
+///
+/// 同 [`map_kpti_data_pages`]: `user_pml4` 有效且无并发修改页表.
+unsafe fn map_page_three_aliases(
+    user_pml4: *mut u64,
+    phys: u64,
+    flags: u64,
+    linker_offset: u64,
+    label_lma: &'static str,
+    label_hi: &'static str,
+    label_link: &'static str,
+) {
+    // SAFETY: 页地址为内核静态区物理页 (链接器符号 / 静态布局推导的物理页号),
+    // 三别名均为合法内核 VA→PA 翻译; user_pml4 为有效 USER_PML4 指针,
+    // boot 阶段单线程执行或持 VMM_LOCK, 无并发修改页表.
+    unsafe {
+        map_text_page(user_pml4, phys, phys, flags, label_lma);
+        map_text_page(user_pml4, KERNEL_BASE + phys, phys, flags, label_hi);
+        map_text_page(user_pml4, linker_offset + phys, phys, flags, label_link);
+    }
+}
+
+// 符号桩化 (host-test): 唯一调用点 (`map_kernel_pages_in_user_pml4`) 与
+// USER_CR3_SAVE 汇编符号在 host 维均不存在, 函数整体不编译 (避免 dead_code).
+#[cfg(not(feature = "host-test"))]
 /// KPTI 中断/系统调用入口在 CR3 切换前需要访问的数据页面。
 ///
 /// 当 CPU 在用户态触发中断/异常/系统调用时, `isr_common / irq_common /
@@ -844,42 +887,36 @@ pub(super) unsafe fn map_kpti_data_pages(user_pml4: *mut u64) {
     const LINKER_VMA_OFFSET: u64 = 0xFFFF_8000_0100_0000;
 
     // 1. USER_CR3_SAVE 所在页
-    //    USER_CR3_SAVE 位于 .bss 段, isr.asm 用绝对寻址 `mov [USER_CR3_SAVE], rax`,
-    //    访问的虚拟地址是链接低地址 (LMA), 需恒等映射; 另映射两高半区别名.
-    let user_cr3_page =
-        core::ptr::addr_of!(super::super::mm::USER_CR3_SAVE_ASM) as u64 & !(PAGE_SIZE - 1);
+    //    USER_CR3_SAVE 位于 .bss 段, isr.asm 用绝对寻址 `mov [USER_CR3_SAVE], rax`:
+    //    D-2 前置高半区化后该绝对地址即 `KERNEL_BASE + 物理`, 故按物理归一后映射
+    //    三别名 (恒等 / KERNEL_BASE / 链接镜像), 三种寻址面全覆盖.
+    let user_cr3_page = crate::privileged::mm::virt_to_phys(core::ptr::addr_of!(
+        super::super::mm::USER_CR3_SAVE_ASM
+    ) as u64)
+        & !(PAGE_SIZE - 1);
 
     // SAFETY: user_pml4 有效; 页地址来自链接器符号 / 静态布局, 合法;
     // boot 阶段单线程执行或持 VMM_LOCK, 无并发修改.
     unsafe {
-        map_text_page(
+        map_page_three_aliases(
             user_pml4,
             user_cr3_page,
-            user_cr3_page,
             FLAGS,
+            LINKER_VMA_OFFSET,
             "USER_CR3_SAVE LMA",
-        );
-        map_text_page(
-            user_pml4,
-            KERNEL_BASE + user_cr3_page,
-            user_cr3_page,
-            FLAGS,
             "USER_CR3_SAVE KERNEL_BASE",
-        );
-        map_text_page(
-            user_pml4,
-            LINKER_VMA_OFFSET + user_cr3_page,
-            user_cr3_page,
-            FLAGS,
             "USER_CR3_SAVE linker VMA",
         );
     }
 
-    // 2. IDT 条目表所在页 (仅低半区恒等: `lidt` 装载的 `IDTR.BASE` 就是条目表链接地址,
+    // 2. IDT 条目表所在页 (`lidt` 装载的 `IDTR.BASE` 就是条目表链接地址,
     //    用户态触发中断时 CPU 在切 CR3 前按该地址取门描述符).
+    //    D-2 前置: 高半区化后 `IDTR.BASE` = `KERNEL_BASE + 物理`, 故按物理归一后
+    //    同样映射三别名 (旧布局的"仅低半区恒等"不再覆盖真实寻址面).
     //    IDT 表 256 项 × 16B = 4KB, 但 `IdtState.entries` 之前还有其它字段, 故可能跨页;
     //    这里以区间方式逐页映射.
-    let idt_base = crate::privileged::idt::idt_entries_base_lma();
+    let idt_base =
+        crate::privileged::mm::virt_to_phys(crate::privileged::idt::idt_entries_base_lma());
     let idt_page_start = idt_base & !(PAGE_SIZE - 1);
     let idt_len = crate::privileged::idt::IDT_ENTRIES as u64
         * core::mem::size_of::<crate::privileged::idt::IdtEntry>() as u64;
@@ -889,15 +926,24 @@ pub(super) unsafe fn map_kpti_data_pages(user_pml4: *mut u64) {
     unsafe {
         let mut p = idt_page_start;
         while p < idt_page_end {
-            map_text_page(user_pml4, p, p, FLAGS, "IDT entries");
+            map_page_three_aliases(
+                user_pml4,
+                p,
+                FLAGS,
+                LINKER_VMA_OFFSET,
+                "IDT entries LMA",
+                "IDT entries KERNEL_BASE",
+                "IDT entries linker VMA",
+            );
             p += PAGE_SIZE;
         }
     }
 
     // 3. 逐 CPU: GDT 头区 (GDT entries + TSS + SyscallPerCpu) 与各栈顶页
     //
-    //    GDT 头区页: CPU 取段描述符 / TSS 里的 RSP0/IST 需要; `GS_BASE` 指向
-    //    `SyscallPerCpu` 的链接低地址 ⇒ 需恒等映射.
+    //    GDT 头区页: CPU 取段描述符 / TSS 里的 RSP0/IST 需要; `GS_BASE` 取
+    //    `&gdt.syscall` 原始指针值 —— D-2 前置后 BSP 静态实例为高半区
+    //    (`KERNEL_BASE + 物理`), AP 槽位为物理地址, 三别名映射恒有一份覆盖.
     //    栈顶页: IST0..3 与 trampoline 栈均由 CPU/stub 按 `KERNEL_BASE + phys`
     //    的高半区 VA 压栈 ⇒ 只需该别名 (1 页/栈).
     let cpu_count = crate::privileged::smp::get_cpu_count().max(1);

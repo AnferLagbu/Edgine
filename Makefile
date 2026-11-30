@@ -139,6 +139,15 @@ FORCE:
 
 LDFLAGS = -T $(LDSCRIPT) -nostdlib -Map=$(ARCH_BUILD_DIR)/kernel.map -z noexecstack --no-warn-rwx-segments
 
+# D-2 前置 (x86_64 高半区化): x86 内核切 large 代码模型 (见
+# src/kernel/.cargo/config.toml) 后映像体积上浮, 配合 rustflags 的
+# function/data-sections 以 `--gc-sections` 回收未引用代码, 使物理映像继续低于
+# `USER_CODE_BASE` (D-1 fail-closed 护栏的用户装载基址, 恒等窗不得与用户 ELF 区
+# 争用同一 VA). aarch64 未开 function-sections, 不启用 (且 .image_header 需原样保留).
+ifeq ($(ARCH),x86_64)
+LDFLAGS += --gc-sections
+endif
+
 # ── 架构条件 QEMU 标志 ────────────────────────────────────────────────
 ifeq ($(ARCH),aarch64)
     # AArch64: QEMU virt 机器，无 ISA debug-exit，无 PCI 网络

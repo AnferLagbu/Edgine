@@ -104,8 +104,8 @@ global _start
 extern kernel_init
 extern boot_set_multiboot_info
 extern stack_top
-extern __bss_start
-extern _kernel_end
+extern __bss_start_phys
+extern _kernel_end_phys
 
 _start:
     cli
@@ -294,8 +294,10 @@ _start:
     dec ecx
     jnz .map_low4
 
-    lea edi, [ebx + (__bss_start - _start)]
-    mov ecx, _kernel_end
+    ; 清零 BSS — 32 位期按物理边界操作 (链接脚本导出 __bss_start_phys / _kernel_end_phys,
+    ; D-2 前置高半区化后 __bss_start/_kernel_end 为高半区符号, 32 位立即数不适配).
+    mov edi, __bss_start_phys
+    mov ecx, _kernel_end_phys
     sub ecx, edi
     shr ecx, 2
     xor eax, eax
@@ -403,8 +405,12 @@ trampoline64_high:
 
     mov edi, dword [rbx + (saved_multiboot_magic - _start)]
     mov esi, dword [rbx + (saved_multiboot_info - _start)]
-    call boot_set_multiboot_info
-    call kernel_init
+    ; D-2 前置: kernel_init / boot_set_multiboot_info 高半区化后 rel32 不可及,
+    ; 经寄存器间接跨区调用 (入口 64 位立即数装载, .boot 早启用页表直接映射).
+    mov rax, boot_set_multiboot_info
+    call rax
+    mov rax, kernel_init
+    call rax
 
     cli
 .halt:

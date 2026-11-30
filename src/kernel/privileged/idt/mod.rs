@@ -360,24 +360,29 @@ static MSI_STUBS: [unsafe extern "C" fn(); 112] = [
 #[cfg(target_arch = "x86_64")]
 static IPI_STUBS: [unsafe extern "C" fn(); 2] = [irq253, irq254];
 
-/// 取 stub 符号的 `KPTI` 高半区地址 (仅 x86_64; aarch64 的 `KERNEL_BASE` 为 0).
+/// 取 stub 符号的高半区地址 (仅 x86_64).
+///
+/// 高半区化 (D-2 前置①) 后 `isr.asm` stub 的链接 VMA 已在内核高半区,
+/// IDT 门目标直接取符号地址即可; 旧式再叠 `KERNEL_BASE` 别名基数会折叠
+/// bit47 得到非规范门目标 (实证: 首个 tick 即 #GP 风暴→三连故障).
 #[cfg(target_arch = "x86_64")]
 macro_rules! stub_addr {
-    ($f:ident) => {{ ($f as *const ()) as usize as u64 + crate::privileged::mm::KERNEL_BASE }};
+    ($f:ident) => {{ ($f as *const ()) as usize as u64 }};
 }
 
-/// 将 stub 函数表转换为带 `KPTI` 高半区偏移的地址表.
+/// 将 stub 函数表转换为 IDT 门目标地址表.
 ///
-/// `KPTI`: x86_64 上 ISR stub 由链接器分配在低半部分地址, 但用户页表只映射了
-/// 高半部分内核空间. 中断在用户态触发时, CPU 从 IDT 取 handler 地址并跳转,
-/// 必须是高半部分地址.
+/// IDT 门目标必须是 CPU 取指实际走到的高半区 VMA (KPTI 用户页表只映射
+/// 高半区内核). 高半区化 (D-2 前置①) 后 stub 符号即高半区 VMA, 与取指
+/// 地址一致, 不再叠 `KERNEL_BASE` 别名基数 —— 叠了会折叠 bit47 产生非规范
+/// 门目标, x86_64 实证为首个 tick 即 #GP 风暴→三连故障 (D-2 前置① bug 台账).
 // SAFETY: 入参是上述 `unsafe extern "C"` 块导出的 stub 符号指针, 仅做
 // 函数指针→地址的数值换算, 不解引用也不调用.
 #[cfg(target_arch = "x86_64")]
 fn stub_addrs<const N: usize>(stubs: &[unsafe extern "C" fn(); N]) -> [u64; N] {
     let mut addrs = [0u64; N];
     for (slot, stub) in addrs.iter_mut().zip(stubs.iter()) {
-        *slot = (*stub as *const ()) as usize as u64 + crate::privileged::mm::KERNEL_BASE;
+        *slot = (*stub as *const ()) as usize as u64;
     }
     addrs
 }

@@ -113,6 +113,16 @@
 - 施工期另修复 4 处预存测试载体缺陷（KPTI `global_asm` 段旗标缺失致 host-test 拒链、取证校验/串口端口 I/O 在 host 进程 SIGSEGV、signalfd 内核用例环境假设过期），单列提交。
 - 验证：双架构构建/链接、`make test-host`（219 套件）、`make test-kernel-host`（659 用例）、`make test-unit`（285/285）、`qemu_boot_test.sh all`（2/2 + glibc G0-G4 与 musl 腿门禁）、thread_stress、`ci/audit.sh full` 全绿。
 
+### 批次 2（D-2 前置① x86 内核映像高半区化，2026-11-30）
+
+- **ld/符号换算点**：双架构 `VMA=_kernel_base+LMA`（`_kernel_base=0xFFFF800000000000`）；LSTAR 直写高半区、`gdt_obj_phys`、kpti 三别名、boot.asm BSS 物理符号清零+跨段间接调用、isr.asm 绝对寻址→`[rel …]`；`-C code-model=large` 双 config 一致。
+- **体积红线**：`--gc-sections`+`KEEP()`（boot/kpti/trampoline/bootbss/multiboot1/2）；生产 `_kernel_end` 物理 0x328000 < `USER_CODE_BASE=0x400000`（跳板页契约锁）。
+- **IDT 门目标别名折叠三连故障（本批次最大 bug）**：`stub_addr!`/`stub_addrs` 旧式对 stub 函数指针叠 `KERNEL_BASE`（低半区时代产物）；高半区化后指针已是高半区 VMA，再叠折叠 bit47 → `0xffff0000_…` 非规范门目标 → 首个 tick 即 #GP 风暴→双故障→三连故障（QEMU `-d int,cpu_reset` 取证：风暴 PC `ffff00000012e76a`=isr13、`ffff00000012e8c2`=irq128，均为对应 VMA 清 bit47）。修复：两处停止叠基数、直接取符号地址。**此 bug 即 D-2 前置②「编译产物级别名审计」要防的类别（别名基数二次施加）**。
+- **multiboot 段被 gc 回收**：`--gc-sections` 无 KEEP 时 `.multiboot1/2` 整段消失、GRUB 不载内核（串口全空）；加 `KEEP()` 后魔数回归 offset 4096/4128。
+- **kview 恒等窗与内核体积脱钩（#67 预备步）**：`boot_identity_tables` 窗口上界改由 `boot_get_boot_region_end()`（链接 `_boot_end`=引导残留区尾）推导 → `[0,2MiB)`「引导残留窗」；私有 PD 仅拷 `[0,boundary)` 行；`sync_kernel_view_locked` 窗口外拆除/无映射写 0（不再回落 boot 恒等兜底）；kernel_end 只保 boot 就绪门，护栏降级结构性 tripwire；host 桩返回 0（fail-closed）。
+- **aarch64**：`boot_region_end_vma = _kernel_base+_boot_end` 别名修 adrp ±4GB 截断。
+- **全门禁**：test-kernel-host 659/659、test-unit QEMU 285/285、test-host、clippy 双架构 pedantic、`ci/audit.sh full` 全绿（QEMU boot 2/2 含 'VFS ready'、reboot R3）。
+
 ## 决策点
 
 - **裁定 A（已裁定：接受）**：D-1 作为决策 D 的最小闭环；D-2 只作为后续可选形态，不阻塞 K-08 解除。

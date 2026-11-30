@@ -22,6 +22,7 @@ CARGO_CFG_CURVE25519_DALEK_BACKEND = "serial"
 [target.x86_64-unknown-none]
 rustflags = [
     "-C", "relocation-model=static",
+    "-C", "code-model=large",
     "-C", "link-arg=-nostdlib",
 ]
 
@@ -36,3 +37,13 @@ rustflags = [
     "-C", "relocation-model=static",
     "-C", "link-arg=-nostdlib",
 ]
+
+# D-2 前置 (x86_64 内核映像高半区化, 2026-11-30): `link/x86_64.ld` 内核区 VMA 改为
+# `_kernel_base + LMA` (0xFFFF800000000000 + 物理装载地址, 与 aarch64 同构) 后,
+# 静态符号超出 `x86_64-unknown-none` 默认 `kernel` 代码模型的 ±2GiB 有符号 32 位
+# 绝对寻址 (R_X86_64_32S) 可达范围 (链接期 "relocation truncated to fit"), 故
+# x86_64 三元组追加 `code-model=large` (64 位 movabs 绝对寻址). 代价: 代码体积与
+# 访存指令长度增加 (配合 Makefile 仅 x86_64 的 `--gc-sections` 回收未引用代码, 物理
+# 映像仍低于 `USER_CODE_BASE`); isr/switch/syscall_entry 等 NASM 手写热路径不经
+# Rust 代码生成, 不受影响. aarch64 无此约束, 不追加.
+# 与 src/rust/.cargo/config.toml 的 [target.*] 段逐字对账 (kernel_build_entry_config_test).

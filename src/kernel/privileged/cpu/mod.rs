@@ -751,8 +751,10 @@ pub(crate) fn init_msr(features: &CpuFeatures) -> Result<(), &'static str> {
             self::msr::write_msr(self::msr::IA32_STAR, star);
 
             // LSTAR: 64 位 syscall 入口点 (高半部分地址, KPTI 用户页表只映射高半区)
+            // D-2 前置: 高半区化后函数指针即高半区 VMA, 直接写 LSTAR
+            // (旧 `+ KERNEL_BASE` 形态只在低 VMA 链接布局下成立, 与 arch 同源处置).
             let entry_addr = syscall_entry as *const () as u64;
-            let entry_hi = entry_addr + crate::privileged::mm::KERNEL_BASE;
+            let entry_hi = entry_addr;
             self::msr::write_msr(self::msr::IA32_LSTAR, entry_hi);
 
             // SFMASK: 进入内核时清 TF|DF|IF|IOPL|AC|NT (与 `arch::setup_syscall` 同源常量)

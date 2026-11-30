@@ -90,24 +90,24 @@ section .text
 ; 必须排除「外层本身就是 NMI」: NMI 用 IDT IST=2, 再 int 2 会复用同一条 IST
 ; 栈, 把外层 NMI 的帧覆盖掉 —— 那是注入器伪影, 不是被测缺陷.
 %macro INJECT_POINT 2
-    cmp qword [INJ_ARMED], 0
+    cmp qword [rel INJ_ARMED], 0
     je %%skip
     cmp qword [rsp + %2], 2
     je %%skip
-    test qword [INJ_MASK], (1 << (%1 - 1))
+    test qword [rel INJ_MASK], (1 << (%1 - 1))
     jz %%skip
-    cmp qword [INJ_LEFT], 0
+    cmp qword [rel INJ_LEFT], 0
     je %%skip
     ; 原子占位: 非原子 cmp+inc 在两核并发时会漏掉 dec, 使门控永久卡住.
-    lock bts qword [INJ_DEPTH], 0
+    lock bts qword [rel INJ_DEPTH], 0
     jc %%skip
-    cmp qword [INJ_LEFT], 0
+    cmp qword [rel INJ_LEFT], 0
     je %%release
-    dec qword [INJ_LEFT]
-    inc qword [INJ_C%1]
+    dec qword [rel INJ_LEFT]
+    inc qword [rel INJ_C%1]
     int 2
 %%release:
-    lock btr qword [INJ_DEPTH], 0
+    lock btr qword [rel INJ_DEPTH], 0
 %%skip:
 %endmacro
 
@@ -119,22 +119,22 @@ section .text
 ; 修复生效判据: 系统存活、INJ_C6 增长、注入预算耗尽后 [SCHED] SNAP END 仍达成;
 ; 未修复判据: 本轮 25s 超时静默停摆 (与生产停摆同形态)。
 %macro INJECT_POINT_SW 1
-    cmp qword [INJ_ARMED], 0
+    cmp qword [rel INJ_ARMED], 0
     je %%skip
-    test qword [INJ_MASK], (1 << (%1 - 1))
+    test qword [rel INJ_MASK], (1 << (%1 - 1))
     jz %%skip
-    cmp qword [INJ_LEFT], 0
+    cmp qword [rel INJ_LEFT], 0
     je %%skip
     ; 原子占位: 防止注入窗口内嵌套重入 (与 INJECT_POINT 同一机制).
-    lock bts qword [INJ_DEPTH], 0
+    lock bts qword [rel INJ_DEPTH], 0
     jc %%skip
-    cmp qword [INJ_LEFT], 0
+    cmp qword [rel INJ_LEFT], 0
     je %%release
-    dec qword [INJ_LEFT]
-    inc qword [INJ_C%1]
+    dec qword [rel INJ_LEFT]
+    inc qword [rel INJ_C%1]
     int 2
 %%release:
-    lock btr qword [INJ_DEPTH], 0
+    lock btr qword [rel INJ_DEPTH], 0
 %%skip:
 %endmacro
 
@@ -254,7 +254,7 @@ isr_common:
     ; ① 无条件换到全局内核表: 来源是与 USER_CR3_SAVE 同页的常映射槽,
     ;    不依赖 GS. 于是中间态恒为「GS=用户 / CR3=内核」, 落进 NMI 也会被
     ;    本分支 (GS_BASE==0) 正确识别 ——「GS=内核 / CR3=用户」窗口彻底消失.
-    mov rax, [KERNEL_ROOT_SAVE]
+    mov rax, [rel KERNEL_ROOT_SAVE]
     mov cr3, rax
     INJECT_POINT 2, 120              ; P2: GS=用户 / CR3=内核
     ; ② 再换 GS; 此后 GS=内核 / CR3=内核, 任何嵌套都安全
@@ -267,7 +267,7 @@ isr_common:
     ; USER_CR3_SAVE 语义不变: 仅当被打断现场确为用户态时才写
     cmp word [rsp+144], 0x23    ; 15 个 push 后 CS 槽 = 24+120
     jne .isr_skip_u_save
-    mov [USER_CR3_SAVE], rdx
+    mov [rel USER_CR3_SAVE], rdx
 .isr_skip_u_save:
     ; 记账: 把实际 CR3 编进本帧 CS 槽的高 48 位 (页对齐, 右移 12 位后存放).
     ; CS 槽低 16 位是真选择子; is_user_mode() 只看 cs&3, 校验宏只用 cmp word,
@@ -293,7 +293,7 @@ isr_common:
     ; 内核, 出口不得再 swapgs)。读 [gs:KERNEL_PML4_OFF] 安全: GS 已是内核,
     ; 且 per-cpu 页在用户页表有映射 (syscall_entry 切表前读它依赖同一性质)。
     mov rax, cr3
-    mov rdx, [KERNEL_ROOT_SAVE]
+    mov rdx, [rel KERNEL_ROOT_SAVE]
     cmp rax, rdx
     je .isr_cr3_kernel           ; 全局内核根表 (含 F-A 自身中间态)
     mov rdx, [gs:KERNEL_PML4_OFF]
@@ -320,11 +320,11 @@ isr_common:
     ; 且 CS=0x08 ⇒ 错误码 e=0010 (supervisor, not-present) ⇒ 必走 Panic 分支。
     ; 一次性: 命中即 panic 停机, 故不计数, 只清 ARMED 防止嵌套重复。
     ; 触发条件: INJ_MASK bit4 (0x10) 置位 —— 仅本实验使用, 压测默认全 0。
-    cmp qword [INJ_ARMED], 0
+    cmp qword [rel INJ_ARMED], 0
     je .isr_p5_done
-    test qword [INJ_MASK], 0x10
+    test qword [rel INJ_MASK], 0x10
     jz .isr_p5_done
-    mov qword [INJ_ARMED], 0
+    mov qword [rel INJ_ARMED], 0
     mov rax, 0x00007FFFF0000000     ; 用户半区未映射地址
     mov rax, [rax]                  ; 故意 #PF: supervisor 读 not-present
 .isr_p5_done:
@@ -483,7 +483,7 @@ syscall_entry:
     INJECT_POINT_SW 6
 
     mov r12, cr3                    ; R12 = 用户 CR3 (暂存, 用户值已存 per-CPU)
-    mov [USER_CR3_SAVE], r12        ; 保存用户 CR3 (USER_CR3_SAVE 在用户页表中已映射)
+    mov [rel USER_CR3_SAVE], r12        ; 保存用户 CR3 (USER_CR3_SAVE 在用户页表中已映射)
     mov r12, [gs:KERNEL_PML4_OFF]   ; R12 = 内核 PML4 物理地址
     mov cr3, r12                    ; ← 切换到内核页表 (此后所有访存走内核页表)
 
@@ -608,7 +608,7 @@ irq_common:
     ; 保存用户 CR3
     mov rax, cr3
 
-    mov [USER_CR3_SAVE], rax
+    mov [rel USER_CR3_SAVE], rax
 
     ; 切换到内核页表
     ; 教训 (TRACK-INIT-RING3-IRQ): 此处必须从 [gs:KERNEL_PML4_OFF] 加载内核
@@ -882,7 +882,7 @@ syscall_handler:
     push rax
     ; 保存用户 CR3
     mov rax, cr3
-    mov [USER_CR3_SAVE], rax
+    mov [rel USER_CR3_SAVE], rax
     mov rax, [gs:KERNEL_PML4_OFF]
     mov cr3, rax
     pop rax
@@ -959,7 +959,7 @@ isr0x82:
     push rax
     ; 保存用户 CR3
     mov rax, cr3
-    mov [USER_CR3_SAVE], rax
+    mov [rel USER_CR3_SAVE], rax
     mov rax, [gs:KERNEL_PML4_OFF]
     mov cr3, rax
     pop rax

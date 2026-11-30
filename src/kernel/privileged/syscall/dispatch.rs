@@ -890,7 +890,9 @@ fn boot_install_copy_kernel(disk_id: u32) -> i64 {
     let kernel_len = {
         const HHDM_OFFSET: usize = 0xFFFF_8000_0000_0000;
         let phys_end = raw::kernel_end_phys(HHDM_OFFSET);
-        phys_end - (kernel_ptr as usize)
+        // D-2 前置: `_kernel_start` 高半区化后链接地址 = HHDM + 物理装载起点,
+        // 与 `kernel_end_phys` 同构减 `HHDM_OFFSET` 归一为物理, 长度 = 两端物理差.
+        phys_end - (kernel_ptr as usize).wrapping_sub(HHDM_OFFSET)
     };
     let total_kernel_sectors =
         crate::privileged::glue::low_u32_from_usize(kernel_len.div_ceil(512));

@@ -1191,15 +1191,24 @@ impl VirtualMemoryManager {
         if kernel_end == 0 {
             return None;
         }
-        let boundary = usize::try_from(kernel_end.div_ceil(HUGE_PAGE_2M_SIZE)).ok()?;
+        // D-2 前置① (高半区化) 之后, 内核映像/数据驻留高半区 VMA, kview 低半区
+        // 恒等窗退化为「引导残留窗」(boot 栈哨兵 / `saved_multiboot_*` / AP GDT
+        // 拷贝等), 上界取自链接脚本 `_boot_end`, 与内核体积脱钩 —— kernel_end
+        // 仅保留作引导就绪门 (0 = boot::init 未跑).
+        let window_end = crate::privileged::boot::boot_get_boot_region_end();
+        if window_end == 0 {
+            return None;
+        }
+        let boundary = usize::try_from(window_end.div_ceil(HUGE_PAGE_2M_SIZE)).ok()?;
         if boundary == 0 || boundary > 512 {
             return None;
         }
         // D-1 护栏 (fail-closed): 恒等窗上界一旦越过用户 ELF 装载基址
         // (`USER_CODE_BASE`), 用户映射会被恒等别名遮蔽 (I4 代理面失真).
-        // 与其静默失真, 不如拒绝创建进程页表 —— 内核映像重新长回
-        // `USER_CODE_BASE` 之下前, 进程创建持续 fail-closed.
-        let identity_end = kernel_end.div_ceil(HUGE_PAGE_2M_SIZE) * HUGE_PAGE_2M_SIZE;
+        // 与其静默失真, 不如拒绝创建进程页表。D-2 前置① 后窗口退化为引导
+        // 残留窗 (与内核体积脱钩), 本护栏降级为结构性 tripwire (引导残留区
+        // 一旦长过 2MiB 撞上用户装载基址即刻响); 恒等窗真退役见 D-2 前置③.
+        let identity_end = window_end.div_ceil(HUGE_PAGE_2M_SIZE) * HUGE_PAGE_2M_SIZE;
         if identity_end > crate::privileged::config::memory::USER_CODE_BASE {
             crate::klog_boot_info!(
                 "[VMM] kview build refused: kernel identity window end exceeds USER_CODE_BASE (D-1 guard)"
@@ -1236,10 +1245,11 @@ impl VirtualMemoryManager {
     ///
     /// kview 是**本进程在内核态运行时的 CR3** (替代全局 `KERNEL_PML4`), 结构与
     /// aarch64 的 EL1 视图同构:
-    /// - `PML4[0]` → 私有 PDPT; `PDPT[0]` → 私有 PD (boot `pd_low` 全量拷贝,
-    ///   保住内核映像在低 VMA 的取指/取数 —— 内核入口/IDT 路径会在低半区
-    ///   LMA 别名上取指与做 RIP 相对寻址, 恒等窗是其物质基础; D-1 已把该窗
-    ///   收敛为「内核映像窗」并配越界 fail-closed 护栏, 见 `boot_identity_tables`).
+    /// - `PML4[0]` → 私有 PDPT; `PDPT[0]` → 私有 PD (boot `pd_low` 前 boundary 行
+    ///   拷贝)。D-1 把该恒等窗收敛为「内核映像窗」并配越界 fail-closed 护栏;
+    ///   D-2 前置① (高半区化) 后内核映像已整体迁至高半区 VMA, 该窗进一步退化为
+    ///   「引导残留窗」(boot 栈哨兵/`saved_multiboot_*`/AP GDT 拷贝), 上界 `_boot_end`
+    ///   与内核体积脱钩, 见 `boot_identity_tables`; 真退役归零在 D-2 前置③.
     ///   `PDPT[1..512]` 拷贝 boot `pdpt_low` (1..4GiB 恒等, 其余 0);
     /// - `PML4[1..256)` 原值镜像用户 PML4E (下级表**共享**, 故运行期 map/unmap/COW
     ///   对叶子的改动天然双视图可见);
@@ -1312,8 +1322,12 @@ impl VirtualMemoryManager {
             core::ptr::write_bytes(kview_pdpt.cast::<u8>(), 0, page_bytes);
             core::ptr::write_bytes(kview_pd.cast::<u8>(), 0, page_bytes);
 
-            // 1. 私有 PD: boot `pd_low` 全量恒等 (0..1GiB).
-            core::ptr::copy_nonoverlapping(boot_pd, kview_pd, 512);
+            // 1. 私有 PD: boot `pd_low` 恒等窗 boundary 行 (0..boundary×2MiB).
+            //    D-2 前置① (高半区化) 后内核映像驻留高半区, 低半区只需引导残留窗
+            //    (boot 栈哨兵/`saved_multiboot_*`/AP GDT 拷贝, 均 < 2MiB); 窗口外行
+            //    保持 0, 由步骤 4 从用户 PD 合并 —— 「窗口外基线无恒等」由本收窄
+            //    保证 (D-1 缩窗语义的真正落点).
+            core::ptr::copy_nonoverlapping(boot_pd, kview_pd, boundary);
             // 2. 私有 PDPT: [1..512] 沿用 boot `pdpt_low` (1..4GiB 恒等, 其余 0);
             //    [0] 改指私有 PD, 保留 boot 条目的低 12 位标志.
             core::ptr::copy_nonoverlapping(boot_pdpt.add(1), kview_pdpt.add(1), 511);
@@ -1418,12 +1432,19 @@ impl VirtualMemoryManager {
 
             let user_pml4e0 = user_pml4_v.add(0).read_volatile();
             if user_pml4e0 & PAGE_PRESENT == 0 {
-                // 用户低 512GiB 已整体拆除: PDPT[1..] 与私有 PD 全量恢复 boot 恒等.
+                // 用户低 512GiB 已整体拆除: PDPT[1..] 恢复 boot 恒等; 私有 PD 仅
+                // 恒等窗 `[0, boundary)` 恢复 boot, 窗口外清 0 (D-1 缩窗语义:
+                // 窗口外拆除/无映射不得回落 boot 恒等兜底, 防悬垂到已释放表帧).
                 core::ptr::copy_nonoverlapping(boot_pdpt.add(1), kview_pdpt.add(1), 511);
                 let kview_pd_phys = kview_pdpt.add(0).read_volatile() & PHYS_ADDR_MASK;
                 if kview_pd_phys != 0 {
                     let kview_pd = PhysAddr(kview_pd_phys).to_virt().0 as *mut u64;
-                    core::ptr::copy_nonoverlapping(boot_pd, kview_pd, 512);
+                    core::ptr::copy_nonoverlapping(boot_pd, kview_pd, boundary);
+                    core::ptr::write_bytes(
+                        kview_pd.add(boundary).cast::<u8>(),
+                        0,
+                        (512 - boundary) * core::mem::size_of::<u64>(),
+                    );
                 }
                 return;
             }
@@ -1443,26 +1464,27 @@ impl VirtualMemoryManager {
                 return;
             }
 
-            // pdpt_idx == 0: 更新私有 PD 的单个 PDE. `[0, boundary)` 与用户 1GiB
-            // 大页情形保持 boot 恒等 (内核映像保护 / 无法按 PDE 镜像).
+            // pdpt_idx == 0: 更新私有 PD 的单个 PDE. 恒等窗内 `[0, boundary)` 保持
+            // boot 恒等 (引导残留窗, 用户映射不得覆盖); 窗口外镜像用户 PDE —— 有
+            // 映射取用户条目, 无映射写 0 (D-1 缩窗语义: 拆除后不得回落 boot 恒等
+            // 兜底, 防悬垂到已释放表帧; 用户 1GiB 大页已在安装面 fail-closed).
             let kview_pd_phys = kview_pdpt.add(0).read_volatile() & PHYS_ADDR_MASK;
             if kview_pd_phys == 0 {
                 return;
             }
             let kview_pd = PhysAddr(kview_pd_phys).to_virt().0 as *mut u64;
             let pd_idx = virt.pd_idx();
-            let boot_entry = boot_pd.add(pd_idx).read_volatile();
-            let mut new_entry = boot_entry;
-            if pd_idx >= boundary {
+            let new_entry = if pd_idx < boundary {
+                boot_pd.add(pd_idx).read_volatile()
+            } else {
                 let user_pdpte0 = user_pdpt.add(0).read_volatile();
                 if user_pdpte0 & PAGE_PRESENT != 0 && user_pdpte0 & PAGE_HUGE == 0 {
                     let user_pd = PhysAddr(user_pdpte0 & PHYS_ADDR_MASK).to_virt().0 as *const u64;
-                    let entry = user_pd.add(pd_idx).read_volatile();
-                    if entry & PAGE_PRESENT != 0 {
-                        new_entry = entry;
-                    }
+                    user_pd.add(pd_idx).read_volatile()
+                } else {
+                    0
                 }
-            }
+            };
             kview_pd.add(pd_idx).write_volatile(new_entry);
         }
     }
