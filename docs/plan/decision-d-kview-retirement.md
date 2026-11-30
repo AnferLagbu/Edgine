@@ -250,20 +250,34 @@
 ### K-1：per-process kview 收敛为单张全局内核页表
 
 - **描述**：批次 11 之后每个用户进程仍持有自己的 kview（`PML4[0] → 私有 PDPT → 私有 PD` 骨架 + GDT/TSS 恒等页；高半区 `PML4[256..511)` 继承 `KERNEL_PML4`）。kview 已不含用户映射，但 per-process 骨架页、`kernel_view_for_user_root` / `user_root_for_kernel_view` 配对、COW 子进程构建、`get_current_pml4` 反查仍是冗余面。目标是让所有进程在内核态共用一张全局内核页表，用户态只保留 per-process 用户根表。
-- **方案**：分五步施工。
-  - **K-1 设计评审**：盘点 `build_kernel_view_for_user_root_locked`、`kernel_view_for_user_root`、`user_root_for_kernel_view`、`KVIEW_LINK_SLOT`、`PML4[511]` 互指、`enter_user_asm`、`scheduler.rs` / `user_proc.rs` 的 CR3 切换点以及 `cow.rs` 子进程构建的全部消费者；在「复用 `KERNEL_PML4`」与「boot 后新建全局内核根」之间定案；同时裁定全局内核页表低半区保留范围。
-  - **K-1a 显式保存用户根**：以 per-CPU `CURRENT_USER_ROOT` 取代 `get_current_pml4` 的 `user_root_for_kernel_view(cr3)` 反查；在上下文切换到用户任务、用户态入口、exec/fork/exit 时维护，内核线程 / idle 显式清零；用户内存访问入口读到 0 一律 fail-closed。
+- **方案**：分七个阶段施工。
+  - **K-1 设计评审**：盘点 `build_kernel_view_for_user_root_locked`、`kernel_view_for_user_root`、`user_root_for_kernel_view`、`KVIEW_LINK_SLOT`、`PML4[511]` 互指、`enter_user_asm`、`scheduler.rs` / `user_proc.rs` 的 CR3 切换点以及 `cow.rs` 子进程构建的全部消费者；按已商定口径确定全局根复用 `KERNEL_PML4`、低半区分阶段保留、`PML4[511]` 分阶段退役。
+  - **K-1a 显式保存用户根**：以 per-CPU `CURRENT_USER_ROOT`（放 `SyscallPerCpu`）取代 `get_current_pml4` 的 `user_root_for_kernel_view(cr3)` 反查；在上下文切换到用户任务、用户态入口、exec/fork/exit 时维护，内核线程 / idle 显式清零；用户内存访问入口读到 0 一律 fail-closed。
   - **K-1b AP GDT 增量刷新**：`map_gdt_head_identity` 从 boot 时快照改为 AP 上线 / GDT 重定位后的增量刷新；全局内核页表若保留低半区恒等覆盖，则本项降为「验证覆盖 + 删除冗余映射」。
-  - **K-1c 全局内核页表切换**：scheduler 与 `user_proc::enter` 的内核 CR3 统一指向全局内核根；删除 per-process kview 构建与配对；COW 子进程只建用户根表；复核 KPTI 入口/出口、`PML4[511]` 互指、PCID（若启用）与 TLB shootdown。
-  - **K-1d 收口**：删除 `kernel_view_for_user_root` / `user_root_for_kernel_view` / `build_kernel_view_for_user_root_locked` 及 `KVIEW_LINK_SLOT`（若评审裁定互指可退役）；改写 `mm::kview::*` 形状锁；全门槛。
+  - **K-1c 全局内核页表切换**：scheduler 与 `user_proc::enter` 的内核 CR3 统一指向全局内核根；删除 per-process kview 构建与配对；COW 子进程只建用户根表；本阶段保留 `KERNEL_PML4` 低半区 `0..4GiB` 恒等作为降险中间态，并保留用户根 → 全局根的单向带标记 `PML4[511]` 链接；复核 KPTI 入口/出口、TLB shootdown 与 CR3 切换点。
+  - **K-1d per-CPU entry area**：在固定高半区建立 per-CPU entry area，放 GDT、TSS、entry stack、trampoline stack 与 `SyscallPerCpu`，同时映射进全局内核根和每个用户根；删除 `map_gdt_head_identity`，AP 上线 / GDT 重定位只更新对应 entry area；entry area 提供 `kernel_pml4` 字段后，退役用户根 `PML4[511]` 槽。
+  - **K-1e runtime 低半区归零**：boot 期保留临时恒等表；切到 runtime 全局根后，低半区不再保留内核镜像恒等映射；所有 MMIO / ACPI / 引导残留访问改走 `phys_to_virt` 高半区别名，用户低半区只含用户映射。
+  - **K-1f 收口**：删除 `kernel_view_for_user_root` / `user_root_for_kernel_view` / `build_kernel_view_for_user_root_locked`、`KVIEW_LINK_SLOT` 及 boot 期临时恒等表；改写 `mm::kview::*` 形状锁；全门槛。
 - **状态**：[]
 - **详情**：
   - **现行形态**：kview 是每进程 KPTI 内核侧 CR3；用户根表通过 `PML4[511]` 反指 kview，`get_current_pml4` 在 kview 下反查用户根。零镜像后 kview 低半区只剩骨架与 GDT/TSS 恒等页，用户页镜像已无消费者，但 per-process 页表帧与构建路径仍在。
-  - **目标形态**：全局内核根承担高半区内核映射、低半区 GDT/TSS（或引导残留）映射与所有内核栈；用户根表只含用户映射与 KPTI 入口所需最小内核面。内核态 CR3 在所有任务间相同，用户态 CR3 仍按进程切换。
+  - **目标形态（近期，K-1c）**：全局内核根承担高半区内核映射、低半区 GDT/TSS（或引导残留）映射与所有内核栈；用户根表只含用户映射与 KPTI 入口所需最小内核面。内核态 CR3 在所有任务间相同，用户态 CR3 仍按进程切换。
+  - **参考形态**：xv6 是一张全局 `kernel_pagetable` + 每进程用户 `pagetable`；Linux/FreeBSD/Windows/seL4 的内核映射也全局共享，KPTI/PTI/KVA Shadow 只增加用户侧最小入口视图。Linux KPTI 的 per-mm kernel PGD 副本是同一批共享内核页表上的实现细节，不是 per-process 内核映射需求；Edgine 不需要这层副本。
+  - **长期形态（已商定）**：`xv6` 式单一全局内核根 + Linux `cpu_entry_area` 式 per-CPU 入口区 + 高半区直射区。GDT/TSS/entry stack 从低恒等搬到 per-CPU entry area；runtime 全局根低半区归零，boot 期临时恒等表退役；用户根只保留用户映射与 entry area 最小窗口。不采用 Linux 的 per-mm kernel PGD 副本——Edgine 没有 per-mm 内核映射需求，单一全局根更简单。
   - **预期收益**：删除每进程骨架页与 COW 子进程 kview 构建；`get_current_pml4` 从反查变 O(1) 读 per-CPU 变量；CR3 配对与形状锁简化；为后续低半区绝对零映射（若要做）留出单点改造面。
-  - **主要风险**：① 全局内核根低半区若保留 `0..4GiB` 恒等，K-1b 的增量刷新可能被覆盖而看似“已解决”，必须以形状锁证明 AP GDT 页面确实可达，不能只看 QEMU 启动；② 若裁掉低半区恒等，GDT/TSS 必须整体高半区化或逐 CPU 显式映射，K-1b 升级为 K-1c 硬前置；③ per-CPU `CURRENT_USER_ROOT` 与抢占/迁移、NMI/异常从用户态进入的时序必须逐点验证；④ `PML4[511]` 互指是 KPTI trampoline 的现有契约，退役前必须证明入口/出口不再依赖；⑤ 全局内核页表 PTE 变更（GDT/TSS、热插拔）需要全局 TLB 失效，不能沿用 per-process kview 的局部失效假设。
-  - **验收**：`kernel_view_for_user_root` / `user_root_for_kernel_view` 零引用（或仅 boot 期别名）；所有任务的内核 CR3 相同、用户 CR3 仍互异；`get_current_pml4` 不再调用反查；`cow.rs` 子进程无 kview 构建；每个在线 CPU 的 GDT/TSS 在全局内核根下可读；KPTI-09、K-00、K-07a、D7 S1、A-10、EEVDF、glibc G0-G4/C1/L1、musl、wasm W-7、双核 EL0、DHCPv6、TCP/UDP e2e 全过；双架构 build/clippy、unit/host/kernel-host、rustdoc、`ci/audit.sh full` 0 ✗。
-  - **开放问题**：全局内核根复用 `KERNEL_PML4` 还是新建；低半区保留 `0..4GiB` 恒等还是只留 GDT/TSS/引导残留；`PML4[511]` 互指保留还是退役；PCID/ASID 启用后的全局内核根标记；per-CPU 用户根在 NMI/异常入口的写入点；内核栈是否已全在高半区直射区覆盖。
+  - **主要风险**：① 全局内核根低半区若保留 `0..4GiB` 恒等，K-1b 的增量刷新可能被覆盖而看似“已解决”，必须以形状锁证明 AP GDT 页面确实可达，不能只看 QEMU 启动；② K-1d 把 GDT/TSS 搬进 entry area 时，必须同时覆盖 BSP/AP、TSS RSP0、IST 与 trampoline 栈，漏一个就是开机 #PF；③ per-CPU `CURRENT_USER_ROOT` 与抢占/迁移、NMI/异常从用户态进入的时序必须逐点验证；④ `PML4[511]` 在 K-1c 仍是 KPTI trampoline 的契约，只有 K-1d 的 entry area 提供 `kernel_pml4` 后才能退役；⑤ K-1e 低半区归零依赖 MMIO/ACPI/引导路径全量 `phys_to_virt` 化，不能与 K-1c 同批；⑥ 全局内核页表 PTE 变更（entry area 热插拔、GDT 重定位）需要全局 TLB 失效，不能沿用 per-process kview 的局部失效假设。
+  - **验收（K-1c）**：`kernel_view_for_user_root` / `user_root_for_kernel_view` 零引用（或仅 boot 期别名）；所有任务的内核 CR3 相同、用户 CR3 仍互异；`get_current_pml4` 不再调用反查；`cow.rs` 子进程无 kview 构建；每个在线 CPU 的 GDT/TSS 在全局内核根下可读；KPTI-09、K-00、K-07a、D7 S1、A-10、EEVDF、glibc G0-G4/C1/L1、musl、wasm W-7、双核 EL0、DHCPv6、TCP/UDP e2e 全过；双架构 build/clippy、unit/host/kernel-host、rustdoc、`ci/audit.sh full` 0 ✗。
+  - **验收（K-1d）**：GDT/TSS/entry stack/trampoline 栈全部位于 per-CPU entry area，并在全局根与每个用户根可见；`map_gdt_head_identity` 零引用；AP 上线 / GDT 重定位腿通过；`PML4[511]` 槽退役后 KPTI 入口/出口仍全绿。
+  - **验收（K-1e）**：runtime 全局根低半区内核镜像恒等为零；boot 期临时恒等表在切换后不可达并退役；MMIO/ACPI/引导残留全走 `phys_to_virt`；用户低半区只含用户映射；全门槛复跑 0 ✗。
+  - **验收（K-1f）**：per-process kview 构建/配对/形状锁全部删除；`KVIEW_LINK_SLOT`、`user_root_for_kernel_view`、`build_kernel_view_for_user_root_locked` 零引用；全门槛 0 ✗。
+  - **已商定口径（用户拍板）**：六个原开放问题全部收口，不再作为设计评审的可选项。
+    1. **全局根**：复用 `KERNEL_PML4` 的存储，重定义契约为唯一 runtime 全局根；不新建第二套全局根，不做 per-process 副本。
+    2. **低半区**：K-1c 保留 `0..4GiB` 恒等作为降险中间态；K-1e 再归零；boot 期临时恒等表在切 runtime 根后退役，MMIO/ACPI 走 `phys_to_virt`。
+    3. **`PML4[511]`**：K-1c 保留用户根 → 全局根的单向带标记链接；删除 kview 反指；K-1d entry area 提供 `kernel_pml4` 后退役该槽。
+    4. **PCID/ASID**：全局根固定 PCID（aarch64 固定 ASID），用户根 per-process PCID/ASID；K-1f 之后再启用，不作为 K-1c 前置。
+    5. **per-CPU 用户根**：放 `SyscallPerCpu`，不用全局 `AtomicU64`；上下文切换到用户、用户态入口写入，内核线程/idle 清零；NMI/异常窗口逐点验证。
+    6. **内核栈**：K-1c 前盘点普通内核栈、per-CPU 栈、IST 栈、trampoline 栈覆盖；K-1d 把 entry stack 放 entry area，TSS RSP0 指向 entry stack，切 CR3 后切内核栈。
+  - **仍属施工验证项（不是开放决策）**：① AP 上线/GDT 重定位后的实际映射覆盖；② per-CPU `CURRENT_USER_ROOT` 的 NMI/抢占/迁移时序；③ 内核栈覆盖清单；④ `PML4[511]` 退役对 KPTI 入口/出口的实证；⑤ K-1e 低半区归零对 MMIO/ACPI/引导路径的全量审计。这些按阶段验收，不回到方案选择。
 
 ### K-2：批量 pin 写入
 
@@ -282,25 +296,28 @@
 ### K-4：P8 用户线程 control flow 落到 RIP=0
 
 - **描述**：P8 是真缺陷，失败签名 `vec=14 err=0x14 rip=0x0`，历史复现率约 2%；定向取样 120 轮 + 原始源码 80 轮合计 0/200，95% 置信上界 ≤1.5%，不能据此判“已修好”，也不能判“插桩压制”。证据与插桩补丁见 [patches/p8-sampling/README.md](patches/p8-sampling/README.md) 与 [tick-stall-architecture-verdict.md](tick-stall-architecture-verdict.md) §十九/§二十。
-- **方案**：触发式排期，不设固定工期。同签名复现时立即套用归档插桩，在 `rip=0` 时刻转储 `RSP` 附近 4 个 qword、`THREAD_STAGE` 位与 `THREAD_PROOF`，区分「入口即 0 / 返回地址为 0 / 退出路径指针为 0」三种假设；无复现则在 K-1c 收口后以固定镜像做 ≥1000 轮长跑，按 rule of three 给出复现率上界。
+- **方案**：触发式排期，不设固定工期。同签名复现时立即套用归档插桩，在 `rip=0` 时刻转储 `RSP` 附近 4 个 qword、`THREAD_STAGE` 位与 `THREAD_PROOF`，区分「入口即 0 / 返回地址为 0 / 退出路径指针为 0」三种假设；无复现则在 K-1c 收口后以固定镜像做 ≥1000 轮长跑，K-1e 低半区归零后再复跑一轮，按 rule of three 给出复现率上界。
 - **状态**：[]
 - **详情**：不得以“0/200 不复现”关闭；关闭条件 = 根因定位 + 回归锁（或守卫），或长跑后给出有界结论并明确保留为观察项。该项不阻塞 K-1，但任何同签名复现即插队到当前窗口。
 
 ### 排期
 
-优先级口径：**P1** = 阻塞 K-1c 或正确性，未完成不启动全局表切换；**P2** = 安全/生命周期独立项，窗口 2/3 施工、独立提交；**P3** = 证据触发，不设固定工期，同签名复现即插队。
+优先级口径：**P1** = 阻塞主线或收口，未完成不进入下一阶段；**P2** = 架构硬化 / 安全 / 生命周期项，按窗口施工、独立提交；**P3** = 证据触发，不设固定工期，同签名复现即插队。
 
 | 顺序 | 条目 | 优先级 | 排期 | 前置/并行 | 退出条件 |
 |---|---|---|---|---|---|
-| 1 | K-1 设计评审（含 K-1a/b/c 边界与回退方案） | P1 | 窗口 1 | 无 | 评审记录落盘；批次拆分、低半区口径、回退路径明确 |
+| 1 | K-1 设计评审（按已商定口径拆分 K-1a–f 与回退方案） | P1 | 窗口 1 | 无 | 评审记录落盘；阶段边界、低半区分段、回退路径明确 |
 | 2 | K-1a `get_current_pml4` 显式保存用户根 | P1 | 窗口 1 | K-1 评审 | 反查删除；切换/异常/迁移测试通过 |
 | 3 | K-1b AP GDT 重定位后的 `map_gdt_head_identity` 增量刷新 | P1 | 窗口 1 | K-1 评审 | AP 上线/重定位后 GDT/TSS 可读；全局表低恒等覆盖时降为验证 + 删冗余 |
-| 4 | K-1c 全局内核页表切换 + 删除 per-process kview | P1 | 窗口 2 | K-1a/b | 无 per-process kview；K-1 验收全过 |
+| 4 | K-1c 全局内核页表切换 + 删除 per-process kview | P1 | 窗口 2 | K-1a/b | 无 per-process kview；K-1c 验收全过 |
 | 5 | K-2 批量 pin 写入 | P2 | 窗口 2（与 K-1c 评审并行，独立提交） | 无 | 写路径无裸翻译；unmap 竞态/跨页/性能腿通过 |
-| 6 | K-3 BPF 验证器类型追踪 | P2 | 窗口 3 | K-2 后 | 类型状态 + helper 签名校验 + 负测试 |
-| 7 | K-4 P8 用户线程 RIP=0 | P3 | 触发式；K-1c 收口后 ≥1000 轮长跑 | 同签名样本 | 根因 + 回归锁，或有界结论并保留观察 |
+| 6 | K-1d per-CPU entry area + GDT/TSS 搬迁 | P2 | 窗口 3 | K-1c | entry area 双映射；`map_gdt_head_identity` 零引用；`PML4[511]` 退役后 KPTI 全绿 |
+| 7 | K-3 BPF 验证器类型追踪 | P2 | 窗口 3 | K-2 后 | 类型状态 + helper 签名校验 + 负测试 |
+| 8 | K-1e runtime 低半区归零 | P2 | 窗口 4 | K-1d | 低半区内核恒等为零；boot 表退役；MMIO/ACPI 全走 `phys_to_virt` |
+| 9 | K-1f 收口与全门槛 | P1 | 窗口 4（K-1e 后） | K-1e | 旧符号/链接槽/临时表零引用；全门槛 0 ✗ |
+| 10 | K-4 P8 用户线程 RIP=0 | P3 | 触发式；K-1c 收口后首轮 ≥1000 轮，K-1e 后再复跑 | 同签名样本 | 根因 + 回归锁，或有界结论并保留观察 |
 
-> 排期以“窗口”而非日历日期表达：窗口 1 = 下一个施工窗口；窗口 2 = K-1a/b 收口后；窗口 3 = K-1c 与 K-2 收口后。K-2/K-3 可与 K-1c 评审并行，但不得与 K-1c 的 CR3/页表改动混在同一提交。
+> 排期以“窗口”而非日历日期表达：窗口 1 = 下一个施工窗口；窗口 2 = K-1a/b 收口后；窗口 3 = K-1c 收口后；窗口 4 = K-1d 收口后。K-2/K-3 可与 K-1d 评审并行，但不得与 K-1d 的 entry area 改动混在同一提交。
 
 ## 决策点
 

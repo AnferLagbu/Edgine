@@ -127,7 +127,8 @@ multiboot loader** 读 MB1 头自载, **QEMU 专属、绕开真实 loader**; 自
   层用户 VA 直访，批次 10 验证零镜像可行、批次 11 转默认；详见
   [decision-d-kview-retirement.md](./decision-d-kview-retirement.md) 的「施工记录」。**收口补记**：
   决策 D 的原始目标（消除 K-08 与 privileged 对 kview 用户镜像的依赖）已由批次 8-11 完成；kview
-  本身未退役，per-process kview → 单张全局内核页表另立 K-1 后续工程，不与本决策的收口捆绑。
+  本身未退役，per-process kview → 单张全局内核页表另立 K-1 后续工程（K-1d per-CPU
+  entry area / K-1e runtime 低半区归零 / K-1f 收口），不与本决策的收口捆绑。
 
 ## 施工分解
 
