@@ -119,11 +119,15 @@ multiboot loader** 读 MB1 头自载, **QEMU 专属、绕开真实 loader**; 自
   预研已把方案拆为 **D-1 最小路线**（kview 保留用户镜像，只退役 boot 恒等窗口，不拆 kview）与
   **D-2 完整路线**（`copy_*_user` 也改直射区）；详见
   [decision-d-kview-retirement.md](./decision-d-kview-retirement.md).
-- **状态**: []
+- **状态**: [X] (批次 8-11 收口：privileged 层用户 VA 直访清零 + kview 用户镜像零镜像转默认；`get_current_pml4` 显式保存用户根、AP GDT 增量刷新、批量 pin 写入、BPF 验证器类型追踪、P8 等后续项已登记并排期，见 [decision-d-kview-retirement.md](./decision-d-kview-retirement.md) 的「后续工程条目与排期」)
 - **详情**: 用户裁定「纳入本次插队项**但单独处理**」. 触及 #89 `kview` 修双视图分叉的根基, 与
   内容解耦正交; 施工 D1-D3 落地后内核镜像已回 4 MiB 内, K-08 不再触发 ⇒ 决策 D 是「根治天花板」而非
-  解 K-08 的必需品, 风险高、跨度大, **单开为收尾独立批次**, 不阻塞 D1-D3. 预研阶段暂不改状态；
-  D-1 若评审通过，才是决策 D 的最小闭环。
+  解 K-08 的必需品, 风险高、跨度大, **单开为收尾独立批次**, 不阻塞 D1-D3。**施工状态**：批次 0-7
+  完成 D-1/D-2 主体（恒等窗退役、`copy_*_user` 直射区、用户指针窗口迁移），批次 8-9 清零 privileged
+  层用户 VA 直访，批次 10 验证零镜像可行、批次 11 转默认；详见
+  [decision-d-kview-retirement.md](./decision-d-kview-retirement.md) 的「施工记录」。**收口补记**：
+  决策 D 的原始目标（消除 K-08 与 privileged 对 kview 用户镜像的依赖）已由批次 8-11 完成；kview
+  本身未退役，per-process kview → 单张全局内核页表另立 K-1 后续工程，不与本决策的收口捆绑。
 
 ## 施工分解
 
@@ -480,7 +484,7 @@ multiboot loader** 读 MB1 头自载, **QEMU 专属、绕开真实 loader**; 自
 - **描述**: 全量验收与文档/台账同步.
 - **方案**: §2.3 七门槛全绿 (audit full + test-host + test-kernel-host + ci-rustdoc 分跑); 同步
   explain/design (载体与地址布局现状) + 本册状态 + 台账; 按路径提交推送.
-- **状态**: [X] (七门槛实测全绿, 读数见下; 本册 12 个状态字段 = 10 `[X]` / 2 `[]`, 仍开放 = 决策 D + L0)
+- **状态**: [X] (七门槛实测全绿, 读数见下; D6 当时 12 个状态字段 = 10 `[X]` / 2 `[]`；决策 D 后续于批次 8-11 收口 ⇒ 现 11 `[X]` / 1 `[]`，仍开放 = L0)
 - **D6-a 七门槛实测读数 (2026-11-17, 同一棵树串行跑; 判据 = 日志内 `*-RC=` 回显, 非后台通知退出码)**:
   | 门槛 | 命令 | 读数 |
   |---|---|---|

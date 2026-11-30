@@ -1,8 +1,8 @@
 # 决策 D 预研：x86_64 kview 低半区恒等窗口退役
 
-> 状态：D-1 已施工（批次 0：恒等解引用改 `phys_to_virt` + 直射区补洞；批次 1：kview 低半区恒等窗口退役 + K-08 删除，见文末「施工记录」）。D-2 未启动。原决策见 [userspace-decoupling.md](userspace-decoupling.md) 的「决策 D」；本文件的设计、路径盘点和验收定义保持原文，施工状态与用户裁定以追加方式记录。
+> 状态：D-1、D-2 均已收口；kview 用户镜像在批次 11 转默认后**零用户镜像**成为唯一路径（低半区仅保留 GDT/TSS 内核恒等页，`U=0`）。per-process kview 收敛为单张全局内核页表与尾项排期见文末「后续工程条目与排期」。原决策见 [userspace-decoupling.md](userspace-decoupling.md) 的「决策 D」；本文件的设计、路径盘点和验收定义保持原文，施工状态与用户裁定以追加方式记录。
 
-> 追加（2026-11-30）：D-2 前置①②③（高半区化 / 编译产物级别名审计 / kview 恒等窗真退役）已收口，见「施工记录」批次 2、批次 3；D-2① 页 pin/refcount（PA 生命周期契约）已落地，见批次 4；D-2② `copy_*_user` 逐页翻译+直射区改造已落地（含 `cross_process` 同源迁移），见批次 5；D-2③ `UserReadPtr`/`UserWritePtr`/`UserRefMut` 拷贝型窗口迁移已落地（单页直射 + 跨页暂存 + 单一写回点），见批次 6；D-2 收口（验收矩阵 / 性能基线 / 直射区上限裁定 / aarch64 注释纠偏）已完成，见批次 7；批次 8（尾工程）已把 privileged 层最后 18 处用户 VA 直访清零并删除 SMAP 临时解除机制，kview 用户镜像依赖归零。
+> 追加（2026-11-30）：D-2 前置①②③（高半区化 / 编译产物级别名审计 / kview 恒等窗真退役）已收口，见「施工记录」批次 2、批次 3；D-2① 页 pin/refcount（PA 生命周期契约）已落地，见批次 4；D-2② `copy_*_user` 逐页翻译+直射区改造已落地（含 `cross_process` 同源迁移），见批次 5；D-2③ `UserReadPtr`/`UserWritePtr`/`UserRefMut` 拷贝型窗口迁移已落地（单页直射 + 跨页暂存 + 单一写回点），见批次 6；D-2 收口（验收矩阵 / 性能基线 / 直射区上限裁定 / aarch64 注释纠偏）已完成，见批次 7；批次 8（尾工程）已把 privileged 层最后 18 处用户 VA 直访清零并删除 SMAP 临时解除机制，kview 用户镜像依赖归零；批次 10 以实验 feature 验证零镜像可行，批次 11 删除双路径转默认，kview 本身未退役。
 
 ## 预研结论
 
@@ -10,7 +10,7 @@
 - **方案**：预研把决策 D 拆成两条路线，避免把“退役恒等窗口”和“退役 kview 用户镜像”混成一个批次。
   - **D-1（最小路线）**：kview 保留用户映射镜像，但**不再复制 boot 恒等窗口**；内核镜像只经高半区直射区访问。改动集中在 kview 构建/同步、`user_va_lower_bound` 与 K-08 断言。它直接消除 K-08，不拆 kview 本身。
   - **D-2（完整路线）**：`copy_*_user` / `UserReadPtr` / `UserWritePtr` 也改走页表遍历 + `phys_to_virt`，不再依赖 kview 用户镜像。它触及所有用户指针包装和调用面，风险与跨度显著大于 D-1。
-- **状态**：`[X]`（批次 0 + 批次 1 已施工）。建议先评审 D-1；只有 D-1 被证明不可行（存在必须经低 VMA 访问内核映像的路径），或后续明确要整体退役 kview 时，才启动 D-2。
+- **状态**：`[X]`（批次 0-11 已收口：D-1/D-2 均施工，批次 11 零用户镜像转默认；见「施工记录」）。预研当时建议先评审 D-1；后续 D-2 的启动条件由批次 2-3 的前置工程满足，D-2 施工与转默认见批次 4-11。
 - **详情**：K-08 的根因是恒等窗口，不是 `copy_*_user` 的访问方式。`copy_*_user` 当前依赖的是 kview 的**用户映射镜像**（`boundary..512` 的 PDE），不是 `[0,boundary)` 的恒等映射。把这两件事分开，D-1 可以用小得多的改动面完成决策 D 的核心目标。
 
 ## 路径清单
@@ -243,9 +243,68 @@
 - **保留面**：`kernel_view_for_user_root` / `user_root_for_kernel_view` 仍用于 CR3 切换与 `get_current_pml4` 的 O(1) 反查；kview 仍是内核页表，只是不含用户映射。彻底去掉反查需改为显式保存用户根，独立评估，不与本次转默认捆绑。
 - **验证（默认构建，无 feature）**：`bash scripts/qemu_boot_test.sh x86_64` **1/1 通过、0 ✗**；`make test-unit` 294/294；`make test-host` 1688；`make test-kernel-host` 1418；双架构 clippy pedantic + `ci/build.sh` 各 2 passed / 0 failed；`make -f Makefile.ci ci-rustdoc` 双架构 exit 0；`ci/audit.sh full` **0 ✗**（QEMU 双架构 2/2）。
 
+## 后续工程条目与排期
+
+> 本节落盘两条用户批注：per-process kview 收敛为单张全局内核页表**纳入工程册**；`get_current_pml4` 显式保存用户根、AP GDT 重定位后的 `map_gdt_head_identity` 增量刷新、批量 pin 写入、BPF 验证器类型追踪、P8 **予以排期**。本节是登记与排期基线，未开工条目状态一律 `[]`；施工时按条目单独开批，不并入已收口的 D-2。
+
+### K-1：per-process kview 收敛为单张全局内核页表
+
+- **描述**：批次 11 之后每个用户进程仍持有自己的 kview（`PML4[0] → 私有 PDPT → 私有 PD` 骨架 + GDT/TSS 恒等页；高半区 `PML4[256..511)` 继承 `KERNEL_PML4`）。kview 已不含用户映射，但 per-process 骨架页、`kernel_view_for_user_root` / `user_root_for_kernel_view` 配对、COW 子进程构建、`get_current_pml4` 反查仍是冗余面。目标是让所有进程在内核态共用一张全局内核页表，用户态只保留 per-process 用户根表。
+- **方案**：分五步施工。
+  - **K-1 设计评审**：盘点 `build_kernel_view_for_user_root_locked`、`kernel_view_for_user_root`、`user_root_for_kernel_view`、`KVIEW_LINK_SLOT`、`PML4[511]` 互指、`enter_user_asm`、`scheduler.rs` / `user_proc.rs` 的 CR3 切换点以及 `cow.rs` 子进程构建的全部消费者；在「复用 `KERNEL_PML4`」与「boot 后新建全局内核根」之间定案；同时裁定全局内核页表低半区保留范围。
+  - **K-1a 显式保存用户根**：以 per-CPU `CURRENT_USER_ROOT` 取代 `get_current_pml4` 的 `user_root_for_kernel_view(cr3)` 反查；在上下文切换到用户任务、用户态入口、exec/fork/exit 时维护，内核线程 / idle 显式清零；用户内存访问入口读到 0 一律 fail-closed。
+  - **K-1b AP GDT 增量刷新**：`map_gdt_head_identity` 从 boot 时快照改为 AP 上线 / GDT 重定位后的增量刷新；全局内核页表若保留低半区恒等覆盖，则本项降为「验证覆盖 + 删除冗余映射」。
+  - **K-1c 全局内核页表切换**：scheduler 与 `user_proc::enter` 的内核 CR3 统一指向全局内核根；删除 per-process kview 构建与配对；COW 子进程只建用户根表；复核 KPTI 入口/出口、`PML4[511]` 互指、PCID（若启用）与 TLB shootdown。
+  - **K-1d 收口**：删除 `kernel_view_for_user_root` / `user_root_for_kernel_view` / `build_kernel_view_for_user_root_locked` 及 `KVIEW_LINK_SLOT`（若评审裁定互指可退役）；改写 `mm::kview::*` 形状锁；全门槛。
+- **状态**：[]
+- **详情**：
+  - **现行形态**：kview 是每进程 KPTI 内核侧 CR3；用户根表通过 `PML4[511]` 反指 kview，`get_current_pml4` 在 kview 下反查用户根。零镜像后 kview 低半区只剩骨架与 GDT/TSS 恒等页，用户页镜像已无消费者，但 per-process 页表帧与构建路径仍在。
+  - **目标形态**：全局内核根承担高半区内核映射、低半区 GDT/TSS（或引导残留）映射与所有内核栈；用户根表只含用户映射与 KPTI 入口所需最小内核面。内核态 CR3 在所有任务间相同，用户态 CR3 仍按进程切换。
+  - **预期收益**：删除每进程骨架页与 COW 子进程 kview 构建；`get_current_pml4` 从反查变 O(1) 读 per-CPU 变量；CR3 配对与形状锁简化；为后续低半区绝对零映射（若要做）留出单点改造面。
+  - **主要风险**：① 全局内核根低半区若保留 `0..4GiB` 恒等，K-1b 的增量刷新可能被覆盖而看似“已解决”，必须以形状锁证明 AP GDT 页面确实可达，不能只看 QEMU 启动；② 若裁掉低半区恒等，GDT/TSS 必须整体高半区化或逐 CPU 显式映射，K-1b 升级为 K-1c 硬前置；③ per-CPU `CURRENT_USER_ROOT` 与抢占/迁移、NMI/异常从用户态进入的时序必须逐点验证；④ `PML4[511]` 互指是 KPTI trampoline 的现有契约，退役前必须证明入口/出口不再依赖；⑤ 全局内核页表 PTE 变更（GDT/TSS、热插拔）需要全局 TLB 失效，不能沿用 per-process kview 的局部失效假设。
+  - **验收**：`kernel_view_for_user_root` / `user_root_for_kernel_view` 零引用（或仅 boot 期别名）；所有任务的内核 CR3 相同、用户 CR3 仍互异；`get_current_pml4` 不再调用反查；`cow.rs` 子进程无 kview 构建；每个在线 CPU 的 GDT/TSS 在全局内核根下可读；KPTI-09、K-00、K-07a、D7 S1、A-10、EEVDF、glibc G0-G4/C1/L1、musl、wasm W-7、双核 EL0、DHCPv6、TCP/UDP e2e 全过；双架构 build/clippy、unit/host/kernel-host、rustdoc、`ci/audit.sh full` 0 ✗。
+  - **开放问题**：全局内核根复用 `KERNEL_PML4` 还是新建；低半区保留 `0..4GiB` 恒等还是只留 GDT/TSS/引导残留；`PML4[511]` 互指保留还是退役；PCID/ASID 启用后的全局内核根标记；per-CPU 用户根在 NMI/异常入口的写入点；内核栈是否已全在高半区直射区覆盖。
+
+### K-2：批量 pin 写入
+
+- **描述**：`user_proc.rs` 的 `write_user_byte` / `write_user_u64` 仍在每次写入时 `vmm_get_physical_in_table` + `KERNEL_BASE` 别名直写，未 pin；exec 栈构造按字节/字循环，既放大翻译开销，也在 unmap/COW 并发下留下 PA 生命周期窗口（批次 9 未决①）。
+- **方案**：写入前按目标页批量 `pin_user_page_in`，整段经直射区别名写入，末尾统一 unpin；跨页按页循环；pin 失败或页不可写一律 `EFAULT`；exec 栈构造改为先 pin 目标页再批量写，避免逐字节翻译。
+- **状态**：[]
+- **详情**：复用批次 4 的 pin-then-verify 协议与批次 6 的 `UserWritePtr` 单页直射/跨页暂存形态；形状锁禁止 `write_user_byte` / `write_user_u64` 回退到裸 `vmm_get_physical_in_table` 直写。验收含 unmap 并发腿、跨页/跨 2MiB 边界、写失败零写入、性能不回退。
+
+### K-3：BPF 验证器类型追踪
+
+- **描述**：批次 8 只修了 `sys_bpf` 的用户指针直访；BPF 解释器 helper 的寄存器指针 provenance 仍未验证——`r2`/`r3` 来自被加载程序，验证器未做指针类型追踪，等价于 helper 可收任意标量当指针。
+- **方案**：为每个寄存器维护类型状态（未初始化 / 标量 / 映射值指针 / 栈指针），沿 MOV、ALU、LDX、STX、跳转传播；helper 调用按签名校验参数类型；映射值访问做边界检查；拒绝指针算术逃逸、未初始化使用、标量冒充指针。
+- **状态**：[]
+- **详情**：与批次 8 的 `bpf_syscall_user_pointers_go_through_copy_paths` 形状锁衔接；新增负测试覆盖伪造指针、标量传 helper、越界读写、未初始化寄存器；正测试覆盖合法 map lookup/update 与栈访问。该项属安全关键，独立于 K-1，可与 K-1c 评审并行但单独提交。
+
+### K-4：P8 用户线程 control flow 落到 RIP=0
+
+- **描述**：P8 是真缺陷，失败签名 `vec=14 err=0x14 rip=0x0`，历史复现率约 2%；定向取样 120 轮 + 原始源码 80 轮合计 0/200，95% 置信上界 ≤1.5%，不能据此判“已修好”，也不能判“插桩压制”。证据与插桩补丁见 [patches/p8-sampling/README.md](patches/p8-sampling/README.md) 与 [tick-stall-architecture-verdict.md](tick-stall-architecture-verdict.md) §十九/§二十。
+- **方案**：触发式排期，不设固定工期。同签名复现时立即套用归档插桩，在 `rip=0` 时刻转储 `RSP` 附近 4 个 qword、`THREAD_STAGE` 位与 `THREAD_PROOF`，区分「入口即 0 / 返回地址为 0 / 退出路径指针为 0」三种假设；无复现则在 K-1c 收口后以固定镜像做 ≥1000 轮长跑，按 rule of three 给出复现率上界。
+- **状态**：[]
+- **详情**：不得以“0/200 不复现”关闭；关闭条件 = 根因定位 + 回归锁（或守卫），或长跑后给出有界结论并明确保留为观察项。该项不阻塞 K-1，但任何同签名复现即插队到当前窗口。
+
+### 排期
+
+优先级口径：**P1** = 阻塞 K-1c 或正确性，未完成不启动全局表切换；**P2** = 安全/生命周期独立项，窗口 2/3 施工、独立提交；**P3** = 证据触发，不设固定工期，同签名复现即插队。
+
+| 顺序 | 条目 | 优先级 | 排期 | 前置/并行 | 退出条件 |
+|---|---|---|---|---|---|
+| 1 | K-1 设计评审（含 K-1a/b/c 边界与回退方案） | P1 | 窗口 1 | 无 | 评审记录落盘；批次拆分、低半区口径、回退路径明确 |
+| 2 | K-1a `get_current_pml4` 显式保存用户根 | P1 | 窗口 1 | K-1 评审 | 反查删除；切换/异常/迁移测试通过 |
+| 3 | K-1b AP GDT 重定位后的 `map_gdt_head_identity` 增量刷新 | P1 | 窗口 1 | K-1 评审 | AP 上线/重定位后 GDT/TSS 可读；全局表低恒等覆盖时降为验证 + 删冗余 |
+| 4 | K-1c 全局内核页表切换 + 删除 per-process kview | P1 | 窗口 2 | K-1a/b | 无 per-process kview；K-1 验收全过 |
+| 5 | K-2 批量 pin 写入 | P2 | 窗口 2（与 K-1c 评审并行，独立提交） | 无 | 写路径无裸翻译；unmap 竞态/跨页/性能腿通过 |
+| 6 | K-3 BPF 验证器类型追踪 | P2 | 窗口 3 | K-2 后 | 类型状态 + helper 签名校验 + 负测试 |
+| 7 | K-4 P8 用户线程 RIP=0 | P3 | 触发式；K-1c 收口后 ≥1000 轮长跑 | 同签名样本 | 根因 + 回归锁，或有界结论并保留观察 |
+
+> 排期以“窗口”而非日历日期表达：窗口 1 = 下一个施工窗口；窗口 2 = K-1a/b 收口后；窗口 3 = K-1c 与 K-2 收口后。K-2/K-3 可与 K-1c 评审并行，但不得与 K-1c 的 CR3/页表改动混在同一提交。
+
 ## 决策点
 
-- **裁定 A（已裁定：接受）**：D-1 作为决策 D 的最小闭环；D-2 只作为后续可选形态，不阻塞 K-08 解除。
+- **裁定 A（已裁定：接受；D-2 后续已施工）**：D-1 作为决策 D 的最小闭环；D-2 只作为后续可选形态，不阻塞 K-08 解除。D-2 已于批次 4-7 施工、批次 8-9 清零用户 VA 直访、批次 10-11 零镜像转默认，见「施工记录」。
 - **裁定 B（已裁定：立即施工）**：D-1 施工窗口即批次 0/批次 1，连续推进。
 - **裁定 C（已裁定：拒绝）**：用户 1 GiB 大页 **fail-closed 拒绝**，不引入大页池、不做 PDE 粒度拆分。安装面（mmap / `map_page_in_table_locked` / `set_pte_value`）本就 4K 粒度，用户 1GiB 叶结构上不可达；`map_huge_page` 增加 x86_64-only 判据 `reject_user_1g_huge`（用户半区 + Size1G → Err）作 API 契约锁。aarch64 合法支持 Size1G，不适用此拒绝。
 - **裁定 D（已裁定：整体删除）**：`boot_identity_tables` **整体删除**（F9 死代码零容忍强制）；kview 是其唯一消费者，kview 不再消费后无 boot-only 保留价值。
