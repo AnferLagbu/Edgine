@@ -22,7 +22,6 @@
 use crate::functions::fs::api as fw;
 use crate::functions::fs::vfs_manager::VFS_MANAGER;
 use crate::functions::fs::vfs_types::{VFS_MAX_PATH, VfsFileType};
-use crate::privileged::glue::CStrExt;
 use crate::privileged::syscall::Errno;
 use crate::privileged::syscall::api;
 
@@ -46,9 +45,9 @@ pub fn chdir_syscall(path_ptr: u64) -> Result<usize, Errno> {
     if !api::validate_user_ptr(path_ptr) {
         return Err(Errno::Efault);
     }
-    // SAFETY: path_ptr 由 check_user_ptr 验证为可读
-    let ptr = path_ptr as *const u8;
-    fw::vfs_set_cwd(ptr);
+    // 用户路径在边界复制为内核 C 串; VFS 不再扫描用户 VA.
+    let path = fw::copy_user_cstr(path_ptr)?;
+    fw::vfs_set_cwd(path.as_ptr());
     Ok(0)
 }
 
@@ -97,22 +96,22 @@ fn require_sys_admin() -> Result<u64, Errno> {
     Ok(pwm)
 }
 
-/// 校验用户路径指针并取 `&str`.
-fn checked_user_path(ptr: u64) -> Result<&'static str, Errno> {
-    if ptr == 0 || !api::validate_user_ptr(ptr) {
-        return Err(Errno::Efault);
-    }
-    // ptr 经 check_user_ptr 验证为可读的 NUL 终止用户字符串
-    let path = (ptr as *const u8).as_kstr();
+/// 复制用户路径并转成内核 `String`.
+fn checked_user_path(ptr: u64) -> Result<alloc::string::String, Errno> {
+    let buf = fw::copy_user_cstr(ptr)?;
+    // `copy_user_cstr` 末尾固定追加 NUL, 去掉后再校验非空.
+    let Ok(path) = core::str::from_utf8(&buf[..buf.len() - 1]) else {
+        return Err(Errno::Enoent);
+    };
     if path.is_empty() {
         return Err(Errno::Enoent);
     }
-    Ok(path)
+    Ok(alloc::string::String::from(path))
 }
 
 /// 校验路径存在且为目录 (`chroot/pivot_root` 的共同前置).
-fn require_directory(ptr: u64, pwm: u64) -> Result<(), Errno> {
-    let Some(st) = fw::vfs_stat_safe(ptr as *const u8, pwm) else {
+fn require_directory(path: &str, pwm: u64) -> Result<(), Errno> {
+    let Some(st) = fw::with_cstr(path, |ptr| fw::vfs_stat_safe(ptr, pwm)) else {
         return Err(Errno::Enoent);
     };
     if VfsFileType::from_u8(st.file_type) != Some(VfsFileType::Dir) {
@@ -135,10 +134,10 @@ fn require_directory(ptr: u64, pwm: u64) -> Result<(), Errno> {
 pub fn chroot_syscall(path_ptr: u64) -> Result<usize, Errno> {
     let path = checked_user_path(path_ptr)?;
     let pwm = require_sys_admin()?;
-    require_directory(path_ptr, pwm)?;
+    require_directory(&path, pwm)?;
 
     let mut buf = [0u8; VFS_MAX_PATH];
-    let Some(real_root) = VFS_MANAGER.resolve_user_path(path, &mut buf) else {
+    let Some(real_root) = VFS_MANAGER.resolve_user_path(&path, &mut buf) else {
         return Err(Errno::Enametoolong);
     };
     VFS_MANAGER.set_current_root(real_root);
@@ -199,14 +198,14 @@ pub fn pivot_root_syscall(new_root_ptr: u64, put_old_ptr: u64) -> Result<usize, 
     let new_view = checked_user_path(new_root_ptr)?;
     let old_view = checked_user_path(put_old_ptr)?;
     let pwm = require_sys_admin()?;
-    require_directory(new_root_ptr, pwm)?;
-    require_directory(put_old_ptr, pwm)?;
+    require_directory(&new_view, pwm)?;
+    require_directory(&old_view, pwm)?;
 
     let mut new_buf = [0u8; VFS_MAX_PATH];
     let mut old_buf = [0u8; VFS_MAX_PATH];
     let (Some(new_real), Some(old_real)) = (
-        VFS_MANAGER.resolve_user_path(new_view, &mut new_buf),
-        VFS_MANAGER.resolve_user_path(old_view, &mut old_buf),
+        VFS_MANAGER.resolve_user_path(&new_view, &mut new_buf),
+        VFS_MANAGER.resolve_user_path(&old_view, &mut old_buf),
     ) else {
         return Err(Errno::Enametoolong);
     };

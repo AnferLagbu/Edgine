@@ -55,8 +55,11 @@ pub fn mount_syscall(source_ptr: u64, target_ptr: u64, fstype_ptr: u64) -> Resul
         return Err(Errno::Eacces);
     }
 
-    // 框架端会解析 fstype; 校验则委托 privileged 内置白名单 (ramfs/egfs/...)
-    let r = fw::vfs_mount(target_ptr as *const u8, fstype_ptr as *const u8);
+    // 框架端会解析 fstype; 校验则委托 privileged 内置白名单 (ramfs/egfs/...).
+    // 两个用户串都在边界复制为内核 C 串.
+    let target = fw::copy_user_cstr(target_ptr)?;
+    let fstype = fw::copy_user_cstr(fstype_ptr)?;
+    let r = fw::vfs_mount(target.as_ptr(), fstype.as_ptr());
     if r < 0 {
         Err(Errno::from_ret(i64::from(r)))
     } else {
@@ -89,7 +92,8 @@ pub fn umount2_syscall(target_ptr: u64, flags: i32) -> Result<usize, Errno> {
         return Err(Errno::Eacces);
     }
 
-    let r = fw::vfs_umount(target_ptr as *const u8, flags);
+    let target = fw::copy_user_cstr(target_ptr)?;
+    let r = fw::vfs_umount(target.as_ptr(), flags);
     if r < 0 {
         Err(Errno::from_ret(i64::from(r)))
     } else {

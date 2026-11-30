@@ -666,9 +666,11 @@ pub extern "C" fn vfs_removexattr_internal(path: *const u8, name: *const u8, pwm
 /// 调用方必须保证 `ptr` 指向有效的以 null 结尾的 UTF-8 字符串。
 #[must_use]
 pub fn snapshot_get_name(ptr: u64) -> alloc::string::String {
-    if ptr == 0 {
+    let Ok(buf) = super::api::copy_user_cstr(ptr) else {
         return alloc::string::String::new();
-    }
-    let s = ptr_to_str(ptr as *const u8);
-    alloc::string::String::from(s)
+    };
+    core::str::from_utf8(&buf[..buf.len() - 1]).map_or_else(
+        |_| alloc::string::String::new(),
+        alloc::string::String::from,
+    )
 }

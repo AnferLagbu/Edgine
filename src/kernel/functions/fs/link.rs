@@ -32,7 +32,9 @@ pub fn link_syscall(oldpath_ptr: u64, newpath_ptr: u64) -> Result<usize, Errno> 
         return Err(Errno::Efault);
     }
     let pwm = current_pwm();
-    let r = fw::vfs_link(oldpath_ptr as *const u8, newpath_ptr as *const u8, pwm);
+    let oldpath = fw::copy_user_cstr(oldpath_ptr)?;
+    let newpath = fw::copy_user_cstr(newpath_ptr)?;
+    let r = fw::vfs_link(oldpath.as_ptr(), newpath.as_ptr(), pwm);
     if r < 0 {
         Err(Errno::from_ret(i64::from(r)))
     } else {
@@ -60,7 +62,9 @@ pub fn symlink_syscall(target_ptr: u64, linkpath_ptr: u64) -> Result<usize, Errn
         return Err(Errno::Efault);
     }
     let pwm = current_pwm();
-    let r = fw::vfs_symlink(target_ptr as *const u8, linkpath_ptr as *const u8, pwm);
+    let target = fw::copy_user_cstr(target_ptr)?;
+    let linkpath = fw::copy_user_cstr(linkpath_ptr)?;
+    let r = fw::vfs_symlink(target.as_ptr(), linkpath.as_ptr(), pwm);
     if r < 0 {
         Err(Errno::from_ret(i64::from(r)))
     } else {
@@ -91,7 +95,8 @@ pub fn readlink_syscall(path_ptr: u64, buf_ptr: u64, bufsiz: u64) -> Result<usiz
         return Err(Errno::Efault);
     }
     let pwm = current_pwm();
-    let r = fw::vfs_readlink(path_ptr as *const u8, buf_ptr as *mut u8, bufsiz, pwm);
+    let path = fw::copy_user_cstr(path_ptr)?;
+    let r = fw::vfs_readlink(path.as_ptr(), buf_ptr as *mut u8, bufsiz, pwm);
     if r < 0 {
         Err(Errno::from_ret(i64::from(r)))
     } else {

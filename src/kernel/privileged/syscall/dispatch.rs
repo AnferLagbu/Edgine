@@ -373,6 +373,7 @@ fn syscall_dispatch_impl(num: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, 
 
 pub(crate) fn sys_nanosleep(req: u64, rem: u64) -> i64 {
     #[repr(C)]
+    #[derive(Clone, Copy)]
     struct Timespec {
         tv_sec: i64,
         tv_nsec: i64,
@@ -380,9 +381,13 @@ pub(crate) fn sys_nanosleep(req: u64, rem: u64) -> i64 {
     if req == 0 || !raw::check_user_ptr(req) {
         return Errno::Einval.as_ret();
     }
-    // SAFETY: `req` 已过上方 `raw::check_user_ptr` 校验, 指向用户态 `Timespec`
-    // (两个 i64 的 repr(C) 结构); `read_volatile` 只读该结构一次.
-    let ts = unsafe { core::ptr::read_volatile(req as *const Timespec) };
+    let mut ts = Timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    if !crate::privileged::userptr::read_struct_from_user(req, &mut ts) {
+        return Errno::Efault.as_ret();
+    }
     if ts.tv_sec < 0 || ts.tv_nsec < 0 || ts.tv_nsec >= 1_000_000_000 {
         return Errno::Einval.as_ret();
     }

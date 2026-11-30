@@ -62,7 +62,6 @@ pub fn name_to_handle_at_syscall(
     mnt_id: u64,
     _flags: u32,
 ) -> Result<i64, Errno> {
-    use crate::privileged::glue::CStrExt;
     if handle_buf == 0 {
         return Err(Errno::Efault);
     }
@@ -70,9 +69,12 @@ pub fn name_to_handle_at_syscall(
         return Err(Errno::Enotsup);
     }
 
-    // 通过 VFS 解析路径, 获取 inode_id 和 mount_idx
-    let path_ptr_raw = path_ptr as *const u8;
-    let path = path_ptr_raw.as_kstr();
+    // 通过 VFS 解析路径, 获取 inode_id 和 mount_idx.
+    // 用户路径先在边界复制为内核 C 串, 不再扫描用户 VA.
+    let path_buf = crate::functions::fs::api::copy_user_cstr(path_ptr)?;
+    let Ok(path) = core::str::from_utf8(&path_buf[..path_buf.len() - 1]) else {
+        return Err(Errno::Enoent);
+    };
     if path.is_empty() {
         return Err(Errno::Enoent);
     }

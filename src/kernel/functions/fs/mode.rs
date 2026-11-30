@@ -56,8 +56,8 @@ pub fn mkdir_syscall(path_ptr: u64, _mode: i32) -> Result<usize, Errno> {
         return Err(Errno::Efault);
     }
     let pwm = current_pwm();
-    // SAFETY: path_ptr 由 check_user_ptr 验证
-    let r = fw::vfs_mkdir(path_ptr as *const u8, pwm);
+    let path = fw::copy_user_cstr(path_ptr)?;
+    let r = fw::vfs_mkdir(path.as_ptr(), pwm);
     if r < 0 {
         Err(Errno::from_ret(i64::from(r)))
     } else {
@@ -82,7 +82,8 @@ pub fn rmdir_syscall(path_ptr: u64) -> Result<usize, Errno> {
         return Err(Errno::Efault);
     }
     let pwm = current_pwm();
-    let r = fw::vfs_rmdir(path_ptr as *const u8, pwm);
+    let path = fw::copy_user_cstr(path_ptr)?;
+    let r = fw::vfs_rmdir(path.as_ptr(), pwm);
     if r < 0 {
         Err(Errno::from_ret(i64::from(r)))
     } else {
@@ -112,8 +113,9 @@ pub fn chmod_syscall(path_ptr: u64, mode: u32) -> Result<usize, Errno> {
         return Err(Errno::Einval);
     }
     let pwm = current_pwm();
+    let path = fw::copy_user_cstr(path_ptr)?;
     let r = fw::vfs_chmod(
-        path_ptr as *const u8,
+        path.as_ptr(),
         crate::functions::intcast::low_u16_from_u32(mode),
         pwm,
     );

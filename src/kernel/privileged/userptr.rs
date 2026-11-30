@@ -592,6 +592,48 @@ pub fn read_struct_from_user<T: Copy>(src_ptr: u64, dst: &mut T) -> bool {
     }
 }
 
+/// host 测试专用的 4 字节 Acquire 读取.
+///
+/// 生产构建没有页表硬件模型可用, 该入口只在 `host-test` 下编译; 调用方
+/// (`copy_user::load_user_u32_acquire`) 已做 4 字节对齐判据, 这里只负责
+/// 宿主内存读取.
+#[cfg(feature = "host-test")]
+pub(crate) fn host_load_u32_acquire(addr: u64) -> Option<u32> {
+    if !validate_user_buf(addr, 4) {
+        return None;
+    }
+    // SAFETY: host-test 无页表模型, 调用方已保证 4 字节对齐; 判据已过,
+    // 该地址按 `AtomicU32` 读取不会越界.
+    let word = unsafe { &*(addr as *const core::sync::atomic::AtomicU32) };
+    Some(word.load(core::sync::atomic::Ordering::Acquire))
+}
+
+/// host 测试专用的 C 字符串复制.
+///
+/// 生产构建的字符串复制走 `copy_user::walk_user_pages`; host 无页表模型,
+/// 只能按宿主内存扫描 NUL. 仅 `host-test` 编译, 不进入内核镜像.
+#[cfg(feature = "host-test")]
+pub(crate) fn host_copy_cstr(
+    ptr: u64,
+    max_len: usize,
+) -> Result<alloc::string::String, crate::privileged::error::KernelError> {
+    if ptr == 0 {
+        return Err(crate::privileged::error::KernelError::Fault);
+    }
+    let mut len = 0usize;
+    // SAFETY: host 测试夹具保证指针可读; 扫描以 `max_len` 为硬上限.
+    while len < max_len && unsafe { *(ptr as *const u8).add(len) } != 0 {
+        len += 1;
+    }
+    if len == max_len {
+        return Err(crate::privileged::error::KernelError::Fault);
+    }
+    // SAFETY: 已扫描确认 [ptr, ptr+len) 可读且无 NUL; len < max_len.
+    let bytes = unsafe { core::slice::from_raw_parts(ptr as *const u8, len) };
+    alloc::string::String::from_utf8(bytes.to_vec())
+        .map_err(|_| crate::privileged::error::KernelError::Fault)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

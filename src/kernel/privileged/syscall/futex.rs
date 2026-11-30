@@ -30,10 +30,11 @@
 //!
 //! - `uaddr` 必须是合法的用户空间指针, 入队/读字前经 `super::raw::check_user_ptr`
 //!   限定在 `[1, USER_ADDR_MAX)`; 页表映射有效性由当前进程地址空间保证
-//! - 原子比较使用 `AtomicU32` 访问用户空间, 需确保页表映射有效
+//! - 等待字经 `copy_user::load_user_u32_acquire` 逐页 pin + 直射区别名读取,
+//!   不直接解引用用户虚拟地址
 
 use alloc::boxed::Box;
-use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU64, Ordering};
 
 use crate::privileged::sync::pi_mutex::PiMutex;
 use crate::privileged::sync::{OnceLock, disable_interrupts, restore_interrupts};
@@ -304,6 +305,7 @@ fn parse_abs_deadline_ns(timeout_ptr: u64) -> Result<Option<u64>, i64> {
 
     /// `struct timespec` (Linux 用户 ABI, 16 字节)
     #[repr(C)]
+    #[derive(Clone, Copy)]
     struct Timespec {
         tv_sec: i64,
         tv_nsec: i64,
@@ -315,9 +317,13 @@ fn parse_abs_deadline_ns(timeout_ptr: u64) -> Result<Option<u64>, i64> {
     if !super::raw::check_user_buf(timeout_ptr, 16) {
         return Err(EFAULT);
     }
-    // SAFETY: check_user_buf 已确认 [timeout_ptr, timeout_ptr+16) 落在用户地址
-    // 空间, 且当前进程页表处于激活状态 (系统调用上下文); 仅只读拷贝一次.
-    let ts = unsafe { core::ptr::read_unaligned(timeout_ptr as *const Timespec) };
+    let mut ts = Timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    if !crate::privileged::userptr::read_struct_from_user(timeout_ptr, &mut ts) {
+        return Err(EFAULT);
+    }
     abs_deadline_ns(ts.tv_sec, ts.tv_nsec).map(Some)
 }
 
@@ -398,9 +404,11 @@ fn futex_wait(uaddr: u64, val: i32, timeout_ptr: u64, is_bitset: bool) -> i64 {
     // 读取一定晚于用户存储 (Release/Acquire 链), 会看到新值并直接走 EAGAIN.
     let seq_snapshot = table.seqs[bucket_idx].load(Ordering::SeqCst);
 
-    // SAFETY: check_user_ptr 已限定 uaddr ∈ [1, USER_ADDR_MAX); 4 字节对齐由
-    // functions 层 `futex_validate_uaddr` 保证; 当前进程页表处于激活状态.
-    let current_val = unsafe { (*(uaddr as *const AtomicU32)).load(Ordering::Acquire) };
+    // 用户等待字按 4 字节原子字读取: 经 pin + 直射区别名, 不直接解引用用户 VA;
+    // Acquire fence 与用户侧 Release 存储构成唤醒所需 happens-before.
+    let Ok(current_val) = crate::privileged::mm::copy_user::load_user_u32_acquire(uaddr) else {
+        return EFAULT;
+    };
     if current_val != val.cast_unsigned() {
         return EAGAIN;
     }

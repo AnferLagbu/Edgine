@@ -102,6 +102,8 @@ pub fn execve_syscall(path: u64, argv: u64, envp: u64) -> Result<usize, Errno> {
     if path == 0 || !api::validate_user_ptr(path) {
         return Err(Errno::Efault);
     }
+    // 用户路径在边界复制为内核 C 串; 后续 VFS 调用不再扫描用户 VA.
+    let path_buf = crate::functions::fs::api::copy_user_cstr(path)?;
 
     let arg_count = scan_user_strvec(argv)?;
     let env_count = scan_user_strvec(envp)?;
@@ -110,7 +112,7 @@ pub fn execve_syscall(path: u64, argv: u64, envp: u64) -> Result<usize, Errno> {
     // —— 该判据同时钉住 initramfs 解包是否保留归档 mode 位: 未保留时归档里的
     // 0755 被默认 0644 覆盖, 一切 execve 都会在此 EACCES.
     let current_pwm = crate::privileged::sgeg::get_current_pwm();
-    let Some(st) = crate::functions::fs::api::vfs_stat_safe(path as *const u8, current_pwm) else {
+    let Some(st) = crate::functions::fs::api::vfs_stat_safe(path_buf.as_ptr(), current_pwm) else {
         return Err(Errno::Enoent);
     };
     if st.file_type != crate::functions::fs::VfsFileType::File.as_u8() || (st.perm & 0o111) == 0 {
@@ -123,7 +125,7 @@ pub fn execve_syscall(path: u64, argv: u64, envp: u64) -> Result<usize, Errno> {
     // E-3: 先只读 4 字节魔数；wasm 模块无论多大都不进入内核缓冲。非 wasm 再
     // 从 ELF 头重读 128 KiB 探测窗口，只补 `loadable_prefix_len` 算出的前缀。
     let Some(magic) = crate::functions::fs::api::read_file_prefix_to_vec(
-        path as *const u8,
+        path_buf.as_ptr(),
         current_pwm,
         WASM_MAGIC_LEN,
     ) else {
@@ -147,7 +149,7 @@ pub fn execve_syscall(path: u64, argv: u64, envp: u64) -> Result<usize, Errno> {
     let image = if wasm_runtime.is_some() {
         magic
     } else {
-        match crate::functions::proc::elf::read_elf_prefix_to_vec(path as *const u8, current_pwm) {
+        match crate::functions::proc::elf::read_elf_prefix_to_vec(path_buf.as_ptr(), current_pwm) {
             Ok(bytes) => bytes,
             Err(crate::functions::proc::elf::ElfPrefixError::ReadFailed) => {
                 return Err(Errno::Enoent);

@@ -41,7 +41,9 @@ pub fn rename_syscall(oldpath_ptr: u64, newpath_ptr: u64) -> Result<usize, Errno
         return Err(Errno::Einval);
     }
     let pwm = current_pwm();
-    let r = fw::vfs_rename(oldpath_ptr as *const u8, newpath_ptr as *const u8, pwm);
+    let oldpath = fw::copy_user_cstr(oldpath_ptr)?;
+    let newpath = fw::copy_user_cstr(newpath_ptr)?;
+    let r = fw::vfs_rename(oldpath.as_ptr(), newpath.as_ptr(), pwm);
     if r < 0 {
         Err(Errno::from_ret(i64::from(r)))
     } else {

@@ -190,7 +190,9 @@ pub fn chown_syscall(path_ptr: u64, uid: u32, gid: u32) -> i64 {
     if path_ptr == 0 || !crate::privileged::syscall::api::validate_user_ptr(path_ptr) {
         return Errno::Efault.as_ret();
     }
-    let path = path_ptr as *const u8;
+    let Ok(path) = crate::functions::fs::api::copy_user_cstr(path_ptr) else {
+        return Errno::Efault.as_ret();
+    };
     // B06-02: UID/GID 未注册时返回 EINVAL, 不得默认 root (原 map_or(0, ...) 存在提权漏洞)
     let owner_pwm = match subject::subject_of_uid(uid) {
         Some(s) => s.raw(),
@@ -202,7 +204,10 @@ pub fn chown_syscall(path_ptr: u64, uid: u32, gid: u32) -> i64 {
     };
     let pwm = subject::current_raw();
     i64::from(crate::functions::fs::vfs_chown_ext(
-        path, owner_pwm, group_pwm, pwm,
+        path.as_ptr(),
+        owner_pwm,
+        group_pwm,
+        pwm,
     ))
 }
 
@@ -213,8 +218,10 @@ pub fn truncate_syscall(path_ptr: u64, length: i64) -> i64 {
     {
         return Errno::Einval.as_ret();
     }
-    let path = path_ptr as *const u8;
-    let fd = crate::functions::fs::vfs_open(path, 0o2, subject::current_raw());
+    let Ok(path) = crate::functions::fs::api::copy_user_cstr(path_ptr) else {
+        return Errno::Efault.as_ret();
+    };
+    let fd = crate::functions::fs::vfs_open(path.as_ptr(), 0o2, subject::current_raw());
     if fd < 0 {
         return Errno::Enoent.as_ret();
     }

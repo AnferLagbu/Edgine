@@ -168,7 +168,7 @@ fn test_execve_requires_exec_permission_bit() {
     // 把高半区内核地址判非法), 故必须经 `vfs_stat_safe` 的内核侧计算口径.
     assert_contains(
         &execve,
-        "vfs_stat_safe(path as *const u8, current_pwm)",
+        "vfs_stat_safe(path_buf.as_ptr(), current_pwm)",
         "exec 前必须 stat 目标 (判定可执行性)",
     );
     assert_contains(
@@ -207,12 +207,12 @@ fn test_execve_passes_envp_to_privileged() {
     );
     assert_contains(
         &flat,
-        "read_file_prefix_to_vec( path as *const u8, current_pwm, WASM_MAGIC_LEN,",
+        "read_file_prefix_to_vec( path_buf.as_ptr(), current_pwm, WASM_MAGIC_LEN,",
         "exec 第一段只能按 4 字节读魔数，不得再读 128 KiB 探测窗口",
     );
     assert_absent(
         &flat,
-        "read_file_prefix_to_vec( path as *const u8, current_pwm, ELF_HEAD_PROBE_MAX,",
+        "read_file_prefix_to_vec( path_buf.as_ptr(), current_pwm, ELF_HEAD_PROBE_MAX,",
         "E-3 后 exec 不得为 wasm 判定读 128 KiB 探测窗口",
     );
     // P4: 单点按 magic 分派 —— wasm 一律装载用户态 wasmi 运行时, ELF 走既有路径.
@@ -223,7 +223,7 @@ fn test_execve_passes_envp_to_privileged() {
     );
     assert_contains(
         &flat,
-        "read_elf_prefix_to_vec(path as *const u8, current_pwm)",
+        "read_elf_prefix_to_vec(path_buf.as_ptr(), current_pwm)",
         "非 wasm 必须从 ELF 头重新走 E-2 两段前缀读",
     );
     assert_absent(
@@ -568,7 +568,11 @@ fn test_chdir_skips_existence_check_while_chroot_validates() {
         "api::validate_user_ptr(path_ptr)",
         "chdir 校验用户指针 (EFAULT 面)",
     );
-    assert_contains(&chdir, "fw::vfs_set_cwd(ptr);", "chdir 直接切 cwd");
+    assert_contains(
+        &chdir,
+        "fw::vfs_set_cwd(path.as_ptr());",
+        "chdir 直接切 cwd",
+    );
     for absent in [
         "require_directory(",
         "vfs_stat",
@@ -590,12 +594,12 @@ fn test_chdir_skips_existence_check_while_chroot_validates() {
     );
     assert_contains(
         &chroot,
-        "require_directory(path_ptr, pwm)?;",
+        "require_directory(&path, pwm)?;",
         "chroot 有「存在且为目录」前置 —— 与 chdir 的不对称即在此",
     );
     let req = fn_body(
         &path_rs,
-        "fn require_directory(ptr: u64, pwm: u64) -> Result<(), Errno>",
+        "fn require_directory(path: &str, pwm: u64) -> Result<(), Errno>",
     );
     assert_contains(&req, "fw::vfs_stat_safe(", "require_directory 做真实 stat");
     assert_contains(

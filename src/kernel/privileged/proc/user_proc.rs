@@ -528,17 +528,6 @@ pub(crate) mod raw {
         }
     }
 
-    /// 读一个字节 (从用户态指针) - 内部 unsafe 封装。
-    ///
-    /// # Safety
-    ///
-    /// `src` 必须指向可读的用户内存, 且 `src + j` 落在同一映射页的可读区间内.
-    pub unsafe fn read_byte_from_user_ptr(src: *const u8, j: usize) -> u8 {
-        // SAFETY: 入口 `# Safety` 段要求 `src` 指向可读用户内存且 `src+j` 落在同一
-        // 映射页内; 本处只做一次 `*src.add(j)`, 不越过该页.
-        unsafe { *src.add(j) }
-    }
-
     /// 物理页零初始化 + 映射到用户页表。
     pub fn alloc_zeroed_user_page(cr3: u64, vaddr: u64, flags: u64) -> *mut u8 {
         let page = raw::alloc_phys_page();
@@ -1923,6 +1912,71 @@ impl UserProcManager {
         }
     }
 
+    /// 把一条 argv/envp 字符串从用户源复制到目标栈偏移.
+    ///
+    /// `len` 含 NUL; 源内容经 `copy_from_user` 逐页 pin 复制, 再逐字节写入
+    /// `cr3` 指向的用户页表. 返回 `false` 表示源区间不可读.
+    fn write_strvec_string(cr3: u64, dst_off: usize, src: u64, len: usize) -> bool {
+        let mut kbuf = alloc::vec![0u8; len];
+        if len > 1 {
+            let Ok(copied) = crate::privileged::mm::copy_user::copy_from_user(
+                &mut kbuf[..len - 1],
+                src,
+                len - 1,
+            ) else {
+                return false;
+            };
+            if copied != len - 1 {
+                return false;
+            }
+        }
+        for (j, &b) in kbuf.iter().enumerate() {
+            raw::write_user_byte(cr3, dst_off + j, b);
+        }
+        true
+    }
+
+    /// 读取 argv/envp 指针数组与字符串长度.
+    ///
+    /// `base` 为用户指针数组首地址 (0 表示数组不存在); 槽位与字符串都经
+    /// `copy_*_user` 按当前页表读取, 不直接解引用用户虚拟地址. 返回字符串区
+    /// 总字节数 (含每串 NUL); 任一槽位/字符串非法时返回 `None`.
+    fn load_strvec_meta(
+        base: u64,
+        count: usize,
+        lens: &mut alloc::vec::Vec<usize>,
+        srcs: &mut alloc::vec::Vec<u64>,
+    ) -> Option<usize> {
+        /// 单个 argv/envp 字符串的扫描上限 (Linux `MAX_ARG_STRLEN` = 32 页).
+        const MAX_ARG_STRLEN: usize = 128 * 1024;
+
+        if base == 0 {
+            return Some(0);
+        }
+        let mut total = 0usize;
+        for i in 0..count {
+            let slot = base + (i as u64) * 8;
+            let mut s = 0u64;
+            // 指针数组槽位本身也是用户内存: 按当前页表复制出指针值.
+            if !crate::privileged::userptr::read_struct_from_user(slot, &mut s) {
+                return None;
+            }
+            srcs.push(s);
+            if s == 0 {
+                lens.push(1);
+                total += 1;
+                continue;
+            }
+            // 字符串内容经逐页 pin + 直射区别名扫描 NUL.
+            let Ok(len) = crate::privileged::mm::copy_user::strlen_user(s, MAX_ARG_STRLEN) else {
+                return None;
+            };
+            lens.push(len + 1);
+            total += len + 1;
+        }
+        Some(total)
+    }
+
     /// 将 argc/argv/envp 写入指定用户页表内 `stack_top` 下方的栈区
     ///
     /// 返回设置后的新栈指针 (RSP); 0 表示栈空间不足或参数越界.
@@ -1930,8 +1984,8 @@ impl UserProcManager {
     /// # Safety
     ///
     /// - `argv` / `envp` 非空时必须指向至少 `arg_count` / `env_count` 个有效 C
-    ///   字符串指针; 函数按内核直接映射读取这些字符串, 故它们须位于**当前仍在
-    ///   用**的地址空间.
+    ///   字符串指针; 函数经 `copy_*_user` 按当前页表读取这些字符串, 故它们须
+    ///   位于**当前仍在用**的地址空间.
     /// - `cr3` 必须是已建立的用户页表, 且 `stack_top` 所在页已映射.
     #[must_use]
     pub unsafe fn setup_user_stack_in_table(
@@ -1945,25 +1999,17 @@ impl UserProcManager {
     ) -> u64 {
         // 所需空间: arg_count(8) + argv 指针(8*(arg_count+1)) + envp 指针(8*(env_count+1)) + 字符串
         let (mut arg_lens, mut env_lens) = (alloc::vec::Vec::new(), alloc::vec::Vec::new());
-        let (mut argv_bytes, mut envp_bytes) = (0usize, 0usize);
-        for (ptrs, count, lens, total) in [
-            (argv, arg_count, &mut arg_lens, &mut argv_bytes),
-            (envp, env_count, &mut env_lens, &mut envp_bytes),
-        ] {
-            let count = if ptrs.is_null() { 0 } else { count };
-            for i in 0..count {
-                // SAFETY: `# Safety` 段要求 ptrs 非空时指向至少 count 个有效 C
-                // 字符串指针; 本处只读第 i 个槽位, i < count.
-                let s = unsafe { *ptrs.add(i) };
-                let mut len = usize::from(s.is_null());
-                // SAFETY: s 非空时按入口约束是 C 字符串, 读到 NUL 为止.
-                while !s.is_null() && unsafe { *s.add(len) } != 0 {
-                    len += 1;
-                }
-                lens.push(len + 1);
-                *total += len + 1;
-            }
-        }
+        let (mut arg_srcs, mut env_srcs) = (alloc::vec::Vec::new(), alloc::vec::Vec::new());
+        let Some(argv_bytes) =
+            Self::load_strvec_meta(argv as u64, arg_count, &mut arg_lens, &mut arg_srcs)
+        else {
+            return 0;
+        };
+        let Some(envp_bytes) =
+            Self::load_strvec_meta(envp as u64, env_count, &mut env_lens, &mut env_srcs)
+        else {
+            return 0;
+        };
         let string_bytes = argv_bytes + envp_bytes;
         let ptr_count = 1 + (arg_count + 1) + (env_count + 1) + auxv.len() * 2;
         // AT_RANDOM 的 16 字节也必须落在栈内.
@@ -2009,17 +2055,10 @@ impl UserProcManager {
             raw::write_user_u64(cr3, argv_start_off + i * 8, abs_addr);
 
             if !argv.is_null() && (i < arg_count) {
-                // SAFETY: argv 非空且 i < arg_count, 落在 `# Safety` 段要求的指针数组内.
-                let src = unsafe { *argv.add(i) };
+                let src = arg_srcs.get(i).copied().unwrap_or(0);
                 let l = arg_lens.get(i).copied().unwrap_or(0);
-                for j in 0..l {
-                    let b = if src.is_null() {
-                        0u8
-                    } else {
-                        // SAFETY: src 由 argv 有效项解引用得到, j < l 且 l 为该字符串长度, 区间可读.
-                        unsafe { raw::read_byte_from_user_ptr(src, j) }
-                    };
-                    raw::write_user_byte(cr3, str_off + j, b);
+                if !Self::write_strvec_string(cr3, str_off, src, l) {
+                    return 0;
                 }
                 str_off += l;
             }
@@ -2033,17 +2072,10 @@ impl UserProcManager {
             raw::write_user_u64(cr3, envp_start_off + i * 8, env_str_off as u64);
 
             if !envp.is_null() {
-                // SAFETY: envp 非空且 i < env_count, 落在 `# Safety` 段要求的指针数组内.
-                let src = unsafe { *envp.add(i) };
+                let src = env_srcs.get(i).copied().unwrap_or(0);
                 let l = env_lens.get(i).copied().unwrap_or(0);
-                for j in 0..l {
-                    let b = if src.is_null() {
-                        0u8
-                    } else {
-                        // SAFETY: src 由 envp 有效项解引用得到, j < l 且 l 为该字符串长度, 区间可读.
-                        unsafe { raw::read_byte_from_user_ptr(src, j) }
-                    };
-                    raw::write_user_byte(cr3, env_str_off + j, b);
+                if !Self::write_strvec_string(cr3, env_str_off, src, l) {
+                    return 0;
                 }
                 env_str_off += l;
             }

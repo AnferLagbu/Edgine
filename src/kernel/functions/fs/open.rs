@@ -145,7 +145,9 @@ pub fn open_syscall(path_ptr: u64, flags: i32, mode: i32) -> Result<usize, Errno
         return Err(Errno::Einval);
     }
     let pwm = current_pwm();
-    let r = fw::vfs_open(path_ptr as *const u8, linux_o_flags_to_vfs(flags), pwm);
+    // 用户路径在 syscall 边界复制为内核 C 串, VFS 不再扫描用户 VA.
+    let path = fw::copy_user_cstr(path_ptr)?;
+    let r = fw::vfs_open(path.as_ptr(), linux_o_flags_to_vfs(flags), pwm);
     if r < 0 {
         Err(Errno::from_ret(i64::from(r)))
     } else {

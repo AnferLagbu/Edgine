@@ -77,8 +77,10 @@ pub fn access_syscall(path_ptr: u64, mode: i32) -> Result<usize, Errno> {
     if required_caps != 0 && !authorize::has_fs_capability(SubjectId::new(pwm), required_caps) {
         return Err(Errno::Eacces);
     }
+    // 用户路径先复制到内核缓冲, VFS 不再扫描用户 VA.
+    let path = fw::copy_user_cstr(path_ptr)?;
     // 调用 vfs_stat_safe 验证存在性; 不需要 VfsStat 内容.
-    let _stat = fw::vfs_stat_safe(path_ptr as *const u8, pwm).ok_or(Errno::Eacces)?;
+    let _stat = fw::vfs_stat_safe(path.as_ptr(), pwm).ok_or(Errno::Eacces)?;
     Ok(0)
 }
 
@@ -120,7 +122,8 @@ pub fn unlink_syscall(path_ptr: u64) -> Result<usize, Errno> {
         return Err(Errno::Efault);
     }
     let pwm = current_pwm();
-    let r = fw::vfs_unlink(path_ptr as *const u8, pwm);
+    let path = fw::copy_user_cstr(path_ptr)?;
+    let r = fw::vfs_unlink(path.as_ptr(), pwm);
     if r < 0 {
         Err(Errno::from_ret(i64::from(r)))
     } else {

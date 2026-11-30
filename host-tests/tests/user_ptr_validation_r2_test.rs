@@ -210,3 +210,48 @@ fn user_access_helpers_go_through_copy_paths() {
         "SMAP 包裹机制应已删除 (F9: 死代码零容忍)"
     );
 }
+
+/// 批次 9 形状锁: functions 层 syscall 边界的用户路径/名称必须先复制为内核
+/// C 串, 再交给 VFS; 不得再把 `u64` 用户地址直接 cast 成 `*const u8` 让
+/// privileged 在 ring0 扫描 (该路径依赖 kview 用户镜像, SMAP 下必 #PF).
+#[test]
+fn fs_syscall_paths_are_copied_before_vfs() {
+    for path in [
+        "../src/kernel/functions/fs/open.rs",
+        "../src/kernel/functions/fs/access.rs",
+        "../src/kernel/functions/fs/mode.rs",
+        "../src/kernel/functions/fs/link.rs",
+        "../src/kernel/functions/fs/misc.rs",
+        "../src/kernel/functions/fs/mount.rs",
+        "../src/kernel/functions/fs/stat.rs",
+        "../src/kernel/functions/fs/path.rs",
+        "../src/kernel/functions/fs/xattr.rs",
+        "../src/kernel/functions/fs/file_ops.rs",
+        "../src/kernel/functions/fs/file_handle.rs",
+        "../src/kernel/functions/proc/exec.rs",
+    ] {
+        let src = std::fs::read_to_string(path).unwrap_or_else(|e| panic!("read {path}: {e}"));
+        assert!(
+            src.contains("copy_user_cstr"),
+            "批次 9: {path} 的用户路径必须在 syscall 边界复制"
+        );
+        assert!(
+            !src.contains("path_ptr as *const u8")
+                && !src.contains("path as *const u8")
+                && !src.contains("oldpath_ptr as *const u8")
+                && !src.contains("newpath_ptr as *const u8")
+                && !src.contains("target_ptr as *const u8")
+                && !src.contains("linkpath_ptr as *const u8"),
+            "批次 9: {path} 不得再把用户 path u64 直接 cast 给 VFS"
+        );
+    }
+
+    // privileged 侧的用户串入口只应看到 functions 复制后的内核指针; 认证 API
+    // 的 as_kstr 本身保留 (其它内核调用方也传内核串), 但 functions 边界必须
+    // 先复制.
+    let auth = std::fs::read_to_string("../src/kernel/functions/sgeg/auth.rs").unwrap();
+    assert!(
+        auth.contains("fn user_cstr"),
+        "认证串必须在 functions 边界复制"
+    );
+}

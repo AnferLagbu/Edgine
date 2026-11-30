@@ -192,8 +192,9 @@ pub fn stat_syscall(path_ptr: u64, st_buf_ptr: u64) -> Result<usize, Errno> {
         return Err(Errno::Efault);
     }
     let pwm = current_pwm();
-    // privileged safe API: 返回 VfsStat (无 raw pointer 跨边界)
-    let stat = fw::vfs_stat_safe(path_ptr as *const u8, pwm).ok_or(Errno::Eio)?;
+    // 用户路径在边界复制; privileged safe API 返回 VfsStat (无 raw pointer 跨边界)
+    let path = fw::copy_user_cstr(path_ptr)?;
+    let stat = fw::vfs_stat_safe(path.as_ptr(), pwm).ok_or(Errno::Eio)?;
     write_linux_stat(st_buf_ptr, &stat)
 }
 
@@ -415,7 +416,8 @@ pub fn statx_syscall(
         return Err(Errno::Efault);
     }
     let pwm = current_pwm();
-    let stat = fw::vfs_stat_safe(path_ptr as *const u8, pwm).ok_or(Errno::Eio)?;
+    let path = fw::copy_user_cstr(path_ptr)?;
+    let stat = fw::vfs_stat_safe(path.as_ptr(), pwm).ok_or(Errno::Eio)?;
     let stx = Statx::from_vfs_stat(&stat);
     if !api::write_struct_to_user::<Statx>(buf_ptr, &stx) {
         return Err(Errno::Efault);

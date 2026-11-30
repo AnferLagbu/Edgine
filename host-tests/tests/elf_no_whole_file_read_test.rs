@@ -111,7 +111,7 @@ fn execve_reads_only_prefix_not_whole_file() {
 
     assert_contains(
         &flat,
-        "read_elf_prefix_to_vec(path as *const u8, current_pwm)",
+        "read_elf_prefix_to_vec(path_buf.as_ptr(), current_pwm)",
         "非 wasm 主映像必须走可加载前缀读",
     );
     assert_contains(
@@ -205,12 +205,12 @@ fn wasm_magic_probe_stays_four_bytes() {
     );
     assert_contains(
         &flat,
-        "read_file_prefix_to_vec( path as *const u8, current_pwm, WASM_MAGIC_LEN",
+        "read_file_prefix_to_vec( path_buf.as_ptr(), current_pwm, WASM_MAGIC_LEN",
         "execve 首读只能按 WASM_MAGIC_LEN 读魔数",
     );
     assert_absent(
         &flat,
-        "read_file_prefix_to_vec( path as *const u8, current_pwm, ELF_HEAD_PROBE_MAX",
+        "read_file_prefix_to_vec( path_buf.as_ptr(), current_pwm, ELF_HEAD_PROBE_MAX",
         "不得回退为 128 KiB 魔数探测窗口",
     );
     assert_eq!(

@@ -283,6 +283,63 @@ pub fn copy_to_user(user_dst: u64, kernel_src: &[u8], len: usize) -> Result<usiz
     )
 }
 
+/// 从用户地址读取一个 4 字节对齐的 `u32`, 并提供 Acquire 语义.
+///
+/// futex 等待字必须按用户 ABI 的原子字读取: 用户侧用 `AtomicU32` 的
+/// Release 存储发布新值, 内核侧若拆成多条访存指令会读到撕裂值, 从而错过
+/// 唤醒或误判 `EAGAIN`. 本助手要求 `user_addr % 4 == 0`, 逐页 pin 后在直射
+/// 区别名上以 `AtomicU32` 做一次 Acquire 读 (不触碰用户映射本身), 与用户侧
+/// 的 Release 存储构成 happens-before.
+///
+/// # 返回
+///
+/// - `Ok(value)`: 用户字当前值
+/// - `Err(KernelError::Fault)`: 地址未 4 字节对齐、不在用户区间或不可读
+/// # Errors
+/// 地址未对齐、越界或页未映射时返回 `KernelError::Fault`.
+pub fn load_user_u32_acquire(user_addr: u64) -> Result<u32, KernelError> {
+    if user_addr & 3 != 0 {
+        return Err(KernelError::Fault);
+    }
+
+    #[cfg(feature = "host-test")]
+    {
+        crate::privileged::userptr::host_load_u32_acquire(user_addr).ok_or(KernelError::Fault)
+    }
+
+    #[cfg(not(feature = "host-test"))]
+    {
+        if !is_user_buf(user_addr, 4) {
+            return Err(KernelError::Fault);
+        }
+
+        let mut value = 0u32;
+        let mut loaded = false;
+        walk_user_pages(
+            super::vmm::get_current_pml4(),
+            user_addr,
+            4,
+            false,
+            |_, page| {
+                debug_assert_eq!(page.len, 4);
+                // SAFETY: `page.ptr` 指向 pin 在位的用户帧直射别名, 页内偏移
+                // 由 4 字节对齐的 `user_addr` 决定, 满足 `AtomicU32` 的对齐
+                // 要求; 4 字节不跨页 (`page.len == 4`), pin 保证原子读完成前
+                // 帧不被回收.
+                let word = unsafe { &*(page.ptr as usize as *const core::sync::atomic::AtomicU32) };
+                value = word.load(core::sync::atomic::Ordering::Acquire);
+                loaded = true;
+                PageVisit::Stop
+            },
+        )?;
+        if loaded {
+            Ok(value)
+        } else {
+            Err(KernelError::Fault)
+        }
+    }
+}
+
 /// 从用户空间复制以 NUL 结尾的字符串
 ///
 /// # 返回
@@ -300,31 +357,39 @@ pub fn copy_string_from_user(
         return Err(KernelError::Fault);
     }
 
-    let mut bytes = alloc::vec::Vec::with_capacity(max_len);
-    // 逐页 pin + 扫描; 扫到 NUL 即停. 任一页 pin 失败 (未映射) 与原预检式
-    // fault 语义一致, 返回 Fault.
-    walk_user_pages(
-        super::vmm::get_current_pml4(),
-        user_str,
-        max_len,
-        false,
-        |_, page| {
-            let seg = page.scan();
-            if let Some(pos) = seg.iter().position(|&b| b == 0) {
-                bytes.extend_from_slice(&seg[..pos]);
-                PageVisit::Stop
-            } else {
-                bytes.extend_from_slice(seg);
-                PageVisit::Continue
-            }
-        },
-    )?;
+    #[cfg(feature = "host-test")]
+    {
+        crate::privileged::userptr::host_copy_cstr(user_str, max_len)
+    }
 
-    if bytes.len() == max_len {
-        // max_len 内未见 NUL (过长/未终止) —— 与原实现同判据.
-        Err(KernelError::Fault)
-    } else {
-        alloc::string::String::from_utf8(bytes).map_err(|_| KernelError::Fault)
+    #[cfg(not(feature = "host-test"))]
+    {
+        let mut bytes = alloc::vec::Vec::with_capacity(max_len);
+        // 逐页 pin + 扫描; 扫到 NUL 即停. 任一页 pin 失败 (未映射) 与原预检式
+        // fault 语义一致, 返回 Fault.
+        walk_user_pages(
+            super::vmm::get_current_pml4(),
+            user_str,
+            max_len,
+            false,
+            |_, page| {
+                let seg = page.scan();
+                if let Some(pos) = seg.iter().position(|&b| b == 0) {
+                    bytes.extend_from_slice(&seg[..pos]);
+                    PageVisit::Stop
+                } else {
+                    bytes.extend_from_slice(seg);
+                    PageVisit::Continue
+                }
+            },
+        )?;
+
+        if bytes.len() == max_len {
+            // max_len 内未见 NUL (过长/未终止) —— 与原实现同判据.
+            Err(KernelError::Fault)
+        } else {
+            alloc::string::String::from_utf8(bytes).map_err(|_| KernelError::Fault)
+        }
     }
 }
 

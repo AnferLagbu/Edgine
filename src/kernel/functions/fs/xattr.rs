@@ -21,9 +21,11 @@ pub fn setxattr_syscall(
         return Err(Errno::Efault);
     }
 
+    let path = crate::functions::fs::api::copy_user_cstr(path_ptr)?;
+    let name = crate::functions::fs::api::copy_user_cstr(name_ptr)?;
     let r = crate::functions::fs::api::vfs_setxattr_internal(
-        path_ptr as *const u8,
-        name_ptr as *const u8,
+        path.as_ptr(),
+        name.as_ptr(),
         value_ptr as *const u8,
         crate::functions::intcast::low_u32_from_usize(value_len),
         pwm,
@@ -51,9 +53,11 @@ pub fn getxattr_syscall(
         return Err(Errno::Efault);
     }
 
+    let path = crate::functions::fs::api::copy_user_cstr(path_ptr)?;
+    let name = crate::functions::fs::api::copy_user_cstr(name_ptr)?;
     let r = crate::functions::fs::api::vfs_getxattr_internal(
-        path_ptr as *const u8,
-        name_ptr as *const u8,
+        path.as_ptr(),
+        name.as_ptr(),
         buf_ptr as *mut u8,
         crate::functions::intcast::low_u32_from_usize(buf_len),
         pwm,
@@ -80,8 +84,9 @@ pub fn listxattr_syscall(
         return Err(Errno::Efault);
     }
 
+    let path = crate::functions::fs::api::copy_user_cstr(path_ptr)?;
     let r = crate::functions::fs::api::vfs_listxattr_internal(
-        path_ptr as *const u8,
+        path.as_ptr(),
         buf_ptr as *mut u8,
         crate::functions::intcast::low_u32_from_usize(buf_len),
         pwm,
@@ -103,11 +108,9 @@ pub fn removexattr_syscall(path_ptr: u64, name_ptr: u64, pwm: u64) -> Result<usi
         return Err(Errno::Efault);
     }
 
-    let r = crate::functions::fs::api::vfs_removexattr_internal(
-        path_ptr as *const u8,
-        name_ptr as *const u8,
-        pwm,
-    );
+    let path = crate::functions::fs::api::copy_user_cstr(path_ptr)?;
+    let name = crate::functions::fs::api::copy_user_cstr(name_ptr)?;
+    let r = crate::functions::fs::api::vfs_removexattr_internal(path.as_ptr(), name.as_ptr(), pwm);
 
     if r >= 0 {
         Ok(crate::functions::intcast::usize_from_i32(r))

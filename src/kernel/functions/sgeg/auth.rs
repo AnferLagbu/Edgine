@@ -26,6 +26,20 @@
 
 use crate::privileged::syscall::Errno;
 
+/// 把用户地址上的 C 字符串复制到内核堆缓冲 (含终止符).
+///
+/// 认证串历史上由 privileged `pwm_*` 在 ring0 直接扫描用户 VA; 本助手在
+/// syscall 边界先经 `copy_string_from_user` 复制, 后续只传内核指针.
+fn user_cstr(ptr: u64) -> Option<alloc::vec::Vec<u8>> {
+    if ptr == 0 {
+        return None;
+    }
+    let s = crate::privileged::mm::copy_user::copy_string_from_user(ptr, 4096).ok()?;
+    let mut buf = s.into_bytes();
+    buf.push(0);
+    Some(buf)
+}
+
 /// `auth_login(note`, password) 策略
 ///
 /// ABI 序为 **note 在前, password 在后**: 用户态 `userlib::sys::auth_login(n, p)`
@@ -34,7 +48,10 @@ use crate::privileged::syscall::Errno;
 /// 用户、拿 note 串验密码 ⇒ `login` 恒失败 (缺陷 ⑥).
 #[must_use]
 pub fn auth_login_syscall(note_ptr: u64, password_ptr: u64) -> i64 {
-    crate::privileged::sgeg::pwm_login(note_ptr as *const u8, password_ptr as *const u8)
+    let (Some(note), Some(password)) = (user_cstr(note_ptr), user_cstr(password_ptr)) else {
+        return Errno::Efault.as_ret();
+    };
+    crate::privileged::sgeg::pwm_login(note.as_ptr(), password.as_ptr())
 }
 
 /// `auth_logout()` 策略
@@ -48,7 +65,10 @@ pub fn auth_logout_syscall() -> i64 {
 #[must_use]
 pub fn auth_create_syscall(password_ptr: u64, note_ptr: u64, _level: u8) -> i64 {
     let creator = crate::privileged::sgeg::pwm_get_current();
-    crate::privileged::sgeg::pwm_create(password_ptr as *const u8, note_ptr as *const u8, creator)
+    let (Some(password), Some(note)) = (user_cstr(password_ptr), user_cstr(note_ptr)) else {
+        return Errno::Efault.as_ret();
+    };
+    crate::privileged::sgeg::pwm_create(password.as_ptr(), note.as_ptr(), creator)
 }
 
 /// `auth_delete(target)` 策略
@@ -67,10 +87,13 @@ pub fn auth_info_syscall(target: u64) -> i64 {
 #[must_use]
 pub fn auth_changepw_syscall(old_pw_ptr: u64, new_pw_ptr: u64) -> i64 {
     let pwm = crate::privileged::sgeg::pwm_get_current();
+    let (Some(old_pw), Some(new_pw)) = (user_cstr(old_pw_ptr), user_cstr(new_pw_ptr)) else {
+        return Errno::Efault.as_ret();
+    };
     i64::from(crate::privileged::sgeg::pwm_change_password(
         pwm,
-        old_pw_ptr as *const u8,
-        new_pw_ptr as *const u8,
+        old_pw.as_ptr(),
+        new_pw.as_ptr(),
     ))
 }
 
@@ -78,9 +101,12 @@ pub fn auth_changepw_syscall(old_pw_ptr: u64, new_pw_ptr: u64) -> i64 {
 #[must_use]
 pub fn auth_verify_syscall(password_ptr: u64) -> i64 {
     let pwm = crate::privileged::sgeg::pwm_get_current();
+    let Some(password) = user_cstr(password_ptr) else {
+        return Errno::Efault.as_ret();
+    };
     i64::from(crate::privileged::sgeg::pwm_verify_password(
         pwm,
-        password_ptr as *const u8,
+        password.as_ptr(),
     ))
 }
 
@@ -90,7 +116,10 @@ pub fn auth_create_first_syscall(password_ptr: u64) -> i64 {
     if password_ptr == 0 {
         return Errno::Einval.as_ret();
     }
-    crate::privileged::sgeg::pwm_create_first_identity(password_ptr as *const u8)
+    let Some(password) = user_cstr(password_ptr) else {
+        return Errno::Efault.as_ret();
+    };
+    crate::privileged::sgeg::pwm_create_first_identity(password.as_ptr())
 }
 
 /// `auth_grant(grantor`, grantee, domain, caps) 策略
