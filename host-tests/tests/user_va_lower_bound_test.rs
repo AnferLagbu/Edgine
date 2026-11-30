@@ -2,11 +2,11 @@
 //!
 //! ## 背景
 //!
-//! x86_64 的 kview (每进程内核视图根表) 在低半区 `[0, boundary)` 保留 boot 恒等
-//! 映射 (`boundary = ceil(kernel_end / 2MiB)`), 用于内核态经用户根表访问内核映像.
-//! 用户映射一旦落进该窗口, 内核态 `copy_*_user` / 缺页路径就会解析到恒等物理页
-//! 而非用户帧 (I4 代理面失真). 故三条用户映射入口 (hint-less mmap / 带 hint 的
-//! mmap / ELF `PT_LOAD`) 必须共用同一底线下界:
+//! x86_64 的 kview (每进程内核视图根表) 低半区曾保留 boot 恒等映射窗, 用户映射
+//! 一旦落进该窗口, 内核态 `copy_*_user` / 缺页路径就会解析到恒等物理页而非用户帧
+//! (I4 代理面失真). D-2 前置③ (真退役) 起恒等窗已整体归零, 但下界策略保留
+//! (D-1 裁定): 三条用户映射入口 (hint-less mmap / 带 hint 的 mmap / ELF `PT_LOAD`)
+//! 仍必须共用同一底线下界:
 //! [`edgine::kernel::privileged::mm::user_va_lower_bound`].
 //!
 //! ## 判别力
@@ -195,4 +195,25 @@ fn elf_pt_load_at_lower_bound_passes_floor_gate() {
         panic!("控制用例应在 insert_vma 处冲突失败 (host 无 PMM 语义)");
     };
     assert_ne!(err, FLOOR_ERR, "下界之上的 PT_LOAD 不得被下界门拒绝");
+}
+
+/// D-2 前置③ (真退役) 源码形状锁: kview 构建/同步不得再引用任何 boot 恒等表.
+///
+/// **判别力**: 恒等窗以任何形式复活 (重新拷贝 boot `pd_low` / `pdpt_low` 行、
+/// 恢复 `boot_get_boot_region_end` 上界推导) 都会命中本锁的禁词.
+#[test]
+fn test_kview_build_has_no_boot_identity_source() {
+    let vmm = std::fs::read_to_string("../src/kernel/privileged/mm/vmm_x86_64.rs")
+        .expect("read vmm_x86_64.rs");
+    for needle in [
+        "boot_identity_tables",
+        "boot_get_boot_region_end",
+        "copy_nonoverlapping(boot_pd",
+        "copy_nonoverlapping(boot_pdpt",
+    ] {
+        assert!(
+            !vmm.contains(needle),
+            "kview 真退役 (D-2 前置③) 后 vmm_x86_64.rs 不得再出现 {needle}"
+        );
+    }
 }

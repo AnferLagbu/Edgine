@@ -723,54 +723,6 @@ pub extern "C" fn boot_get_kernel_end() -> u64 {
     get_boot_info().kernel_end
 }
 
-/// C ABI 查询: 引导残留区结束地址 (链接脚本 `_boot_end`, VMA==LMA==PA).
-///
-/// D-2 前置① (高半区化) 之后, 内核映像/数据驻留高半区 VMA, kview 低半区恒等窗
-/// 退化为「引导残留窗」(boot 栈哨兵 / `saved_multiboot_*` / AP GDT 拷贝等),
-/// 其上界与内核体积脱钩, 由链接脚本 `_boot_end` 直接给出.
-// SAFETY: FFI 导出函数，通过 C ABI 与外部代码互操作
-#[cfg(not(feature = "host-test"))]
-#[unsafe(no_mangle)]
-pub extern "C" fn boot_get_boot_region_end() -> u64 {
-    // 符号分架构 (aarch64 `adrp` ±4GB 规则): x86_64 链接低 VMA, `_boot_end`
-    // 恒等 (VMA==LMA==PA) 直接取值; aarch64 内核代码驻留高半区, 低半区符号
-    // 超出 adrp 可达范围, 取链接脚本导出的高半区别名再换算物理 (与
-    // `stack_bottom` 同构范式).
-    #[cfg(target_arch = "x86_64")]
-    // SAFETY: C ABI 互操作，符号为链接脚本导出的 .bootbss 尾界 (恒等
-    // VMA==LMA==PA), 符号值即物理地址; `&raw const` 取地址不解引用,
-    // 不走 virt_to_phys (高半区换算式在低地址会回绕).
-    unsafe extern "C" {
-        static _boot_end: u8;
-    }
-    #[cfg(target_arch = "aarch64")]
-    // SAFETY: C ABI 互操作，符号为链接脚本导出的高半区别名
-    // (`_kernel_base + _boot_end`), `&raw const` 取地址不解引用.
-    unsafe extern "C" {
-        static boot_region_end_vma: u8;
-    }
-    #[cfg(target_arch = "x86_64")]
-    {
-        &raw const _boot_end as u64
-    }
-    #[cfg(target_arch = "aarch64")]
-    {
-        crate::privileged::mm::virt_to_phys(&raw const boot_region_end_vma as u64)
-    }
-}
-
-/// C ABI 查询: 引导残留区结束地址 (host-test 桩).
-///
-/// 符号桩化 (host-test): host 无 `_boot_end` 链接脚本符号, 返回 0
-/// (kview 恒等窗 fail-closed: 不可构建 → 不创建进程页表), 与
-/// `_kernel_end` 声明的同构门控模式保持一致.
-// SAFETY: FFI 导出函数，通过 C ABI 与外部代码互操作
-#[cfg(feature = "host-test")]
-#[unsafe(no_mangle)]
-pub extern "C" fn boot_get_boot_region_end() -> u64 {
-    0
-}
-
 #[cfg(all(test, target_arch = "x86_64"))]
 mod tests {
     use super::parse_multiboot2;

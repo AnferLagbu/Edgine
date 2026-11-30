@@ -1667,19 +1667,18 @@ fn test_kview_mirrors_user_mapping() -> TestResult {
 
 /// host / aarch64 无 x86_64 kview 机制 (fail-closed) → 跳过.
 #[cfg(not(all(target_arch = "x86_64", not(feature = "host-test"))))]
-fn test_kview_kernel_image_window() -> TestResult {
-    TestResult::Skip("kview 为 x86_64 专属 (D-1), host/aarch64 跳过")
+fn test_kview_identity_window_retired() -> TestResult {
+    TestResult::Skip("kview 为 x86_64 专属 (D-2 前置③), host/aarch64 跳过")
 }
 
-/// D-1 (缩窗+护栏): kview 低半区恒等窗收敛为「内核映像窗」——窗口内恒等映射
-/// 在位且不受用户映射覆盖, 拆除后仍在.
+/// D-2 前置③ (真退役): kview 低半区恒等窗归零 —— 原窗口位置 (PD 索引 0) 基线
+/// 为 0, 用户映射在此镜像可见, 拆除后写 0, 全程无任何 boot 恒等兜底.
 ///
-/// **判别力**: 判据 VA 落在 PD 索引 0 (内核映像恒等窗核心, 与内核体积无关)。
-/// 内核在低 VMA 别名上取指/取数依赖该恒等映射 (QEMU x86 回归实证: 丢失即
-/// `isr` F-C 护栏停机、用户态探针全灭); 窗口内用户映射不得覆盖恒等条目,
-/// 拆除后恒等条目必须复位 —— 三步锁死「缩窗」语义.
+/// **判别力**: 判据 VA=0x1000 落在 PD 索引 0 (原「内核映像窗/引导残留窗」核心)。
+/// 若恒等窗被任何形式复活 (拷回 boot 行/恢复恒等兜底), 基线断言立即变红;
+/// 若拆除方向回落恒等, `cleared` 断言变红 —— 三步锁死「真退役」语义.
 #[cfg(all(target_arch = "x86_64", not(feature = "host-test")))]
-fn test_kview_kernel_image_window() -> TestResult {
+fn test_kview_identity_window_retired() -> TestResult {
     use crate::privileged::mm::mechanism::{
         vmm_create_user_page_table, vmm_destroy_page_table, vmm_get_physical_in_table,
         vmm_map_page_in_table,
@@ -1694,8 +1693,8 @@ fn test_kview_kernel_image_window() -> TestResult {
         vmm_destroy_page_table(pml4);
         return TestResult::Fail("新建用户根表缺少 kview");
     };
-    // 基线: 内核映像恒等窗必须在位 (低 VMA 别名取指的物质基础, phys == virt).
-    let baseline_identity = vmm_get_physical_in_table(kview, va) == va;
+    // 基线: 原恒等窗位置必须无恒等 (真退役: 低半区无恒等兜底).
+    let baseline_clear = vmm_get_physical_in_table(kview, va) == 0;
 
     let Some(phys) = get_pmm().alloc_page() else {
         vmm_destroy_page_table(pml4);
@@ -1706,22 +1705,22 @@ fn test_kview_kernel_image_window() -> TestResult {
     vmm_map_page_in_table(pml4, va, phys.as_u64(), flags.bits());
 
     let user_sees = vmm_get_physical_in_table(pml4, va) == phys.as_u64();
-    let window_kept = vmm_get_physical_in_table(kview, va) == va;
+    let view_sees = vmm_get_physical_in_table(kview, va) == phys.as_u64();
 
     crate::privileged::mm::get_vmm().unmap_page_in_table(pml4, VirtAddr(va));
-    let restored = vmm_get_physical_in_table(kview, va) == va;
+    let cleared = vmm_get_physical_in_table(kview, va) == 0;
     vmm_destroy_page_table(pml4);
 
     check!(
-        baseline_identity,
-        "内核映像恒等窗必须在位 (phys==virt, 内核低 VMA 别名取指的基础)"
+        baseline_clear,
+        "原恒等窗位置必须无 boot 恒等 (真退役: 低半区无恒等兜底)"
     );
     check!(user_sees, "用户根表应看到低段用户映射");
     check!(
-        window_kept,
-        "窗口内不得被用户映射覆盖 (恒等映射优先于用户镜像)"
+        view_sees,
+        "kview 必须镜像用户映射 (真退役后用户 PDE 为唯一来源)"
     );
-    check!(restored, "拆除后窗口内恒等映射必须仍在 (恢复 boot 恒等)");
+    check!(cleared, "拆除后必须写 0, 不得回落恒等兜底 (防悬垂)");
     TestResult::Pass
 }
 
@@ -1870,7 +1869,7 @@ pub fn register_mm_tests() {
         "mm::kview": {
             "link_roundtrip": test_kview_link_roundtrip,
             "mirrors_user_mapping": test_kview_mirrors_user_mapping,
-            "kernel_image_window": test_kview_kernel_image_window,
+            "identity_window_retired": test_kview_identity_window_retired,
             "cow_child_own_view": test_kview_cow_child_own_view,
             "user_va_lower_bound_is_user_code_base": test_user_va_lower_bound_is_user_code_base,
             "reject_user_1g_huge": test_reject_user_1g_huge,

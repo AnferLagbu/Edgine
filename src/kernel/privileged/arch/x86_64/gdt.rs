@@ -772,8 +772,12 @@ pub fn gdt_init() -> i32 {
         // 任务内核栈更新, 与 TSS.RSP0 同值; 此处初值指向本 CPU `syscall_stack`
         // 的高半区别名, 仅覆盖"首个任务被调度之前"这一窗口 —— 该窗口内不可能
         // 出现用户态 syscall (用户态首次进入由 `enter_user` / 调度器完成).
+        //
+        // 地址换算与 `ist_tops_of` 同源: 先 `gdt_obj_phys` 归一再加 `KERNEL_BASE`.
+        // BSP 静态实例已是高半区 VMA, 直接叠基数会折叠 bit47 产生非规范栈顶
+        // (D-2 前置③ 实证: 初值被打印为 `0xffff0000_…`), 必须经归一.
         gdt.syscall.kernel_rsp = crate::privileged::mm::KERNEL_BASE
-            + gdt.syscall_stack.as_ptr() as u64
+            + gdt_obj_phys(gdt.syscall_stack.as_ptr() as u64)
             + gdt.syscall_stack.len() as u64;
 
         // 本核逻辑索引 0 (BSP): 热路径经 gs:[CPU_INDEX_OFFSET] 直读.

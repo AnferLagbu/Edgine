@@ -47,11 +47,6 @@ SECTIONS
     . = ALIGN(4096);
     _boot_end = .;
 
-    /* 引导残留区结束的高半区别名 (`boot/mod.rs::boot_get_boot_region_end`).
-     * 与 `stack_bottom` 同理: `_boot_end` 是低半区符号, 高半区代码取址超出
-     * `adrp` ±4GB 可达范围, 故暴露高半区别名供 Rust 侧取址后换算物理. */
-    boot_region_end_vma = _kernel_base + _boot_end;
-
     /* Rust 侧 boot 栈 canary 符号 (`proc/process.rs`).
      * 引导栈本体在 `.bootbss` (低半区, VMA == PA), 其符号距高半区内核代码超出
      * `adrp` 的 ±4GB 可达范围, 故此处直接暴露其**高半区别名**

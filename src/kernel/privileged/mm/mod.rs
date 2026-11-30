@@ -397,12 +397,10 @@ pub const USER_ADDR_FLOOR: u64 = 0x1000;
 /// 用户态 VA 下界 — 所有用户映射 (mmap / ELF `PT_LOAD`) 的统一起算底线.
 ///
 /// 双架构同口径: 恒等于用户 ELF 装载基址 [`crate::privileged::config::memory::USER_CODE_BASE`].
-/// D-1 起 x86_64 用户 VA 布局不再与内核映像大小联动: kview 低半区的 boot 恒等窗
-/// 已收敛为「内核映像窗」(只护内核映像在低 VMA 别名上的取指/取数), 并配越界
-/// fail-closed 护栏 (映像长过 `USER_CODE_BASE` 即拒绝创建进程页表, 见
-/// `vmm_x86_64::boot_identity_tables`); 用户映射与恒等窗不再可能重叠 (I4 代理面
-/// 失真的根因), 历史上 `max(恒等窗口上界, USER_CODE_BASE)` 的联动取值 (K-08
-/// 时期) 随之收敛.
+/// D-1 起 x86_64 用户 VA 布局不再与内核映像大小联动; D-2 前置③ (真退役) 起
+/// kview 低半区恒等窗已**整体归零** (无任何 boot 恒等兜底), 用户映射与恒等映射
+/// 不再可能重叠 (I4 代理面失真的根因消失), 历史上 `max(恒等窗口上界,
+/// USER_CODE_BASE)` 的联动取值 (K-08 时期) 随之收敛. 本下界保留为纯布局策略.
 ///
 /// 注意与 [`USER_ADDR_FLOOR`] 区分: 后者是空指针/canary 判定阈值, 本函数是
 /// 可映射地址的下界.

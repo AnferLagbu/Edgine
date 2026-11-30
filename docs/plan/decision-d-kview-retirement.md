@@ -2,6 +2,8 @@
 
 > 状态：D-1 已施工（批次 0：恒等解引用改 `phys_to_virt` + 直射区补洞；批次 1：kview 低半区恒等窗口退役 + K-08 删除，见文末「施工记录」）。D-2 未启动。原决策见 [userspace-decoupling.md](userspace-decoupling.md) 的「决策 D」；本文件的设计、路径盘点和验收定义保持原文，施工状态与用户裁定以追加方式记录。
 
+> 追加（2026-11-30）：D-2 前置①②③（高半区化 / 编译产物级别名审计 / kview 恒等窗真退役）已收口，见「施工记录」批次 2、批次 3。
+
 ## 预研结论
 
 - **描述**：K-08 的直接来源不是“内核镜像体积预算”，而是 x86_64 kview 低半区 `[0, ceil(kernel_end/2MiB))` 的 boot 恒等窗口。该窗口与用户 VA 下界 `USER_CODE_BASE=0x400000` 在 4 MiB 处重合，才产生 `kernel_end <= USER_CODE_BASE` 的硬约束。
@@ -123,6 +125,16 @@
 - **aarch64**：`boot_region_end_vma = _kernel_base+_boot_end` 别名修 adrp ±4GB 截断。
 - **全门禁**：test-kernel-host 659/659、test-unit QEMU 285/285、test-host、clippy 双架构 pedantic、`ci/audit.sh full` 全绿（QEMU boot 2/2 含 'VFS ready'、reboot R3）。
 - **编译产物级别名审计（D-2 前置②）已收口**：见 `docs/plan/artifact-alias-audit.md`（判定 GO）；三条不变量固化为 `host-tests/tests/artifact_alias_audit_test.rs`，其中 IDT stub 形状锁直接锁死三连故障 bug 类别。
+
+### 批次 3（D-2 前置③ kview 恒等窗归零（真退役），2026-11-30）
+
+- **范围裁定（原开放问题收口）**：`PDPT[1..512]`（1..4GiB 恒等段）**一并退役**。kview 低半区自此无任何 boot 表拷贝；`KERNEL_PML4` 自身的低半区恒等（phys 0..4GiB）**永久保留**，退役范围仅限 kview，boot 期裸物理读（multiboot2_info_region 等）不受影响。
+- `vmm_x86_64.rs`：`boot_identity_tables` 整体删除（连带 `boot_get_boot_region_end` FFI 三态实现与 `aarch64.ld` `boot_region_end_vma` 别名退役）；`build_kernel_view_for_user_root_locked` 重写——私有 PD 零基线（不再拷 `pd_low` boundary 行）、`PDPT[0]`/`PML4[0]` 条目改 `PAGE_PRESENT|PAGE_WRITABLE` 常量（不再取 boot 条目低 12 位）、`PDPT[1..512]`/`PD[0..512]` 仅镜像用户 present 条目（无映射处保持 0）；`sync_kernel_view_locked` 拆除/无映射一律写 0（删除 `pd_idx < boundary` 读 boot_pd 分支），防悬垂到已释放表帧。
+- **新实证的第三个引导残留消费者（本批次最大 bug）**：BSP 首进用户态过渡窗内，`user_proc::enter()` 在切 CR3 到 kview 之后、`enter_user_asm` 切栈到用户栈之前仍执行在 **boot 栈**（低半区 VMA==PA，`[0x10d020,0x12d020)`）上。恒等窗归零后 `Vmm::switch_page_table` 的 `ret` 读 boot 栈返回地址即 #PF（QEMU 实证：`[FAULT] c0 vec=0xe cr2=0x12cd38`，rip 落在 `write_page_table_base` 尾部 ret，随后 cpu0 LOCKUP，全部用户态判据静默丢失）。处置：按 GDT 头区同款范式新增 `map_boot_stack_pages`（`map_kpti_data_pages` 第 4 步，host-test 整段桩化），boot 栈页三别名显式映射进用户页表（va==pa，PRESENT|WRITABLE，不设 USER ⇒ 用户态访问仍 #PF，KPTI-09 隔离不变），经用户 PDE 镜像入 kview——**显式命名映射，不是恒等兜底**（与 `map_rsp0_page`/GDT 头区同属引导残留消费者清单的正当处置）。
+- **`gdt.rs` `kernel_rsp` 别名折叠修复**（与批次 2 IDT 折叠同类）：`gdt_init` 对已是高半区 VMA 的 BSP 静态 `syscall_stack` 叠 `KERNEL_BASE`（boot 日志实录 `kernel_rsp=0xffff0000_0029b0f8` 折叠值）→ 改 `KERNEL_BASE + gdt_obj_phys(ptr) + len`（与 `ist_tops_of` 同源公式）。
+- **测试与形状锁**：`test_mm.rs::test_kview_kernel_image_window`（断言 va=0x1000 恒等窗在位，与归零直接冲突）改写为 `test_kview_identity_window_retired`（新三步锁：原窗口位置基线无恒等 / 用户映射镜像可见 / 拆除写 0）；`user_va_lower_bound_test.rs` 增源码形状锁 `test_kview_build_has_no_boot_identity_source`（禁 `boot_identity_tables`/`boot_get_boot_region_end`/拷 boot 行字样复活）。
+- **附带清偿**：`artifact_alias_audit_test.rs` 12 处 clippy pedantic 预存债清零（c4e54f42 落盘时 pre-push 门禁不含 host-tests clippy 腿，`ci/audit.sh` 全量暴露；其中 `static stack_top` extern 以 `#[link_name]` 侧名避 implicit_deps 收割误伤 functions 层同名方法）。
+- 验证：双架构 `make all`、test-kernel-host 659/659、test-host、test-unit QEMU 285/285、`qemu_boot_test.sh` 2/2（x86_64 全运行时判据恢复：KPTI-09/K-00/K-07a/D7 S1/A-10/glibc G0-G4/L1/wasm/双核 EL0/DHCPv6 全过）、clippy 双架构 pedantic、`ci/audit.sh full` 全绿。
 
 ## 决策点
 

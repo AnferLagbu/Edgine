@@ -7,8 +7,8 @@
 //! 都属此类。本测试在**链接产物**层面锁三条硬不变量：
 //!
 //! 1. **高半区布局**：引导残留区之外的一切 alloc 段（含 NOBITS）VMA 不得落回
-//!    低半区；引导残留段必须整体位于低半区窗口内（x86_64 上界 2MiB 即 kview
-//!    「引导残留窗」的上界，与 `mm::kview` 契约互锁）。
+//!    低半区；引导残留段必须整体位于低半区窗口内（`x86_64` 上界 `2MiB`，D-2
+//!    前置③ 恒等窗真退役后该窗口纯为布局常量，与 `USER_CODE_BASE` 红线互锁）。
 //! 2. **无烘焙 LMA 指针**：非可执行 alloc 段中不得出现 8 字节对齐、值等于任一
 //!    符号 LMA 的字（静态指针必须已经是运行时 VMA）；multiboot 头段按规范
 //!    必须携带物理装载地址，单独豁免。
@@ -31,8 +31,9 @@ const KB_X86: u64 = 0xFFFF_8000_0000_0000;
 const KB_A64: u64 = 0xFFFF_0000_0000_0000;
 
 /// x86_64 引导残留段白名单与其低半区窗口 `[lo, hi)`。
-/// 窗口上界 2MiB 与 kview「引导残留窗」上界一致（`mm/vmm_x86_64.rs`
-/// `boot_identity_tables` 由 `_boot_end` 向上取整 2MiB 推导）。
+/// 窗口上界 `2MiB` 为布局常量（D-2 前置③ 起 kview 恒等窗已真退役，本窗口不再
+/// 与任何运行时恒等映射联动，只锁链接布局：上界距 `USER_CODE_BASE` 0x400000
+/// 红线保留一倍余量）。
 const BOOT_SECTIONS_X86: &[&str] = &[".multiboot1", ".multiboot2", ".boot.text", ".bootbss"];
 const BOOT_WINDOW_X86: (u64, u64) = (0x10_0000, 0x20_0000);
 
@@ -41,7 +42,7 @@ const BOOT_SECTIONS_A64: &[&str] = &[".image_header", ".text.boot", ".bootbss"];
 const BOOT_WINDOW_A64: (u64, u64) = (0x4008_0000, 0x4010_0000);
 
 /// 按镜像格式规范**必须**携带物理装载地址的头部段（扫描豁免）：
-/// multiboot 头（GRUB 按物理地址装载）与 aarch64 Image 头（text_offset 等字段）。
+/// multiboot 头（GRUB 按物理地址装载）与 aarch64 Image 头（`text_offset` 等字段）。
 const PHYS_HEADER_SECTIONS: &[&str] = &[".multiboot1", ".multiboot2", ".image_header"];
 
 /// SHT_* / SHF_* 常量（ELF64 规范值）。
@@ -58,7 +59,6 @@ struct Section {
     addr: u64,
     off: u64,
     size: u64,
-    link: u32,
 }
 
 struct Elf {
@@ -84,14 +84,16 @@ fn load_elf(path: &str) -> Elf {
     assert!(raw.len() >= 64, "{path}: truncated ELF header");
     assert_eq!(&raw[0..4], b"\x7fELF", "{path}: not ELF");
     assert_eq!(raw[4], 2, "{path}: not ELF64");
-    let shoff = rd_u64(&raw, 0x28) as usize;
+    let shoff = usize::try_from(rd_u64(&raw, 0x28)).expect("shoff fits usize");
     let shentsize = rd_u16(&raw, 0x3A) as usize;
     let shnum = rd_u16(&raw, 0x3C) as usize;
     let shstrndx = rd_u16(&raw, 0x3E) as usize;
     assert!(shentsize >= 64 && shnum > 0, "{path}: bad section table");
 
-    let shstr_off = rd_u64(&raw, shoff + shstrndx * shentsize + 24) as usize;
-    let shstr_size = rd_u64(&raw, shoff + shstrndx * shentsize + 32) as usize;
+    let shstr_off = usize::try_from(rd_u64(&raw, shoff + shstrndx * shentsize + 24))
+        .expect("shstr off fits usize");
+    let shstr_size = usize::try_from(rd_u64(&raw, shoff + shstrndx * shentsize + 32))
+        .expect("shstr size fits usize");
     let strtab = &raw[shstr_off..shstr_off + shstr_size];
 
     let mut sections = Vec::with_capacity(shnum);
@@ -109,7 +111,6 @@ fn load_elf(path: &str) -> Elf {
             addr: rd_u64(&raw, o + 16),
             off: rd_u64(&raw, o + 24),
             size: rd_u64(&raw, o + 32),
-            link: rd_u32(&raw, o + 40),
         });
     }
     Elf { raw, sections }
@@ -119,14 +120,14 @@ fn load_elf(path: &str) -> Elf {
 /// 符号即自身）。烘焙指针若指向符号而未换算 VMA，必命中此集合。
 fn symbol_lmas(elf: &Elf, kb: u64) -> HashSet<u64> {
     let mut out = HashSet::new();
-    for s in elf.sections.iter() {
+    for s in &elf.sections {
         if s.typ != SHT_SYMTAB {
             continue;
         }
         // 符号表项 24 字节/个: name(u32) info(u8) other(u8) shndx(u16) value(u64) size(u64)
         let n = (s.size / 24) as usize;
         for k in 0..n {
-            let o = s.off as usize + k * 24;
+            let o = usize::try_from(s.off).expect("section offset fits usize") + k * 24;
             let shndx = rd_u16(&elf.raw, o + 6);
             if shndx == 0 {
                 continue;
@@ -185,10 +186,12 @@ fn assert_no_baked_lma_pointers(elf: &Elf, kb: u64) -> HashSet<(String, u64, u64
         if !scannable {
             continue;
         }
-        let blob = &elf.raw[s.off as usize..(s.off + s.size) as usize];
+        let off = usize::try_from(s.off).expect("section offset fits usize");
+        let end = usize::try_from(s.off + s.size).expect("section end fits usize");
+        let blob = &elf.raw[off..end];
         for j in (0..blob.len().saturating_sub(7)).step_by(8) {
             let v = rd_u64(blob, j);
-            if v % 8 == 0 && lmas.contains(&v) {
+            if v.is_multiple_of(8) && lmas.contains(&v) {
                 hits.insert((s.name.clone(), s.addr + j as u64, v));
             }
         }
@@ -226,7 +229,7 @@ fn extract_block<'a>(src: &'a str, marker: &str) -> &'a str {
             '}' => {
                 depth -= 1;
                 if seen && depth == 0 {
-                    return &src[start..start + i + 1];
+                    return &src[start..=(start + i)];
                 }
             }
             _ => {}
@@ -249,8 +252,8 @@ fn aarch64_artifact_alias_audit() {
 /// 高半区化后 stub 符号即高半区 VMA，叠加即折叠 bit47（三连故障实证）。
 #[test]
 fn idt_stub_addr_helpers_have_no_double_alias() {
-    let src = fs::read_to_string(IDT_MOD_RS)
-        .unwrap_or_else(|e| panic!("read {IDT_MOD_RS} failed: {e}"));
+    let src =
+        fs::read_to_string(IDT_MOD_RS).unwrap_or_else(|e| panic!("read {IDT_MOD_RS} failed: {e}"));
     for marker in ["macro_rules! stub_addr", "fn stub_addrs"] {
         let block = extract_block(&src, marker);
         assert!(

@@ -570,6 +570,56 @@ pub unsafe fn map_rsp0_page(user_pml4_phys: u64, kernel_stack_top: u64) {
     }
 }
 
+/// 把 boot 栈窗口页显式映射进用户页表 (D-2 前置③ 引导残留消费者, 仅 x86_64).
+///
+/// kview 恒等窗真退役后, 低半区基线无任何 boot 恒等兜底; 但 BSP 首次进入用户态的
+/// 过渡窗内仍在 **boot 栈 (低半区 VMA==PA)** 上执行: `user_proc::enter()` 在切 CR3
+/// 到 kview 之后、`enter_user_asm` 切栈到用户栈之前的所有取返回地址/压栈都落在
+/// boot 栈上 (QEMU 实证: 恒等窗归零后 `write_page_table_base` 的 `ret` 即读
+/// 0x12cd38 #PF)。按 GDT 头区同款范式把 boot 栈页显式映射 (va==pa 恒等,
+/// PRESENT|WRITABLE, 不设 USER ⇒ 用户态访问仍 #PF, KPTI-09 隔离不受影响),
+/// 经用户 PDE 镜像进入 kview —— 显式命名映射, 不是恒等兜底.
+///
+/// # Safety
+///
+/// `user_pml4` 须是有效的用户页表虚拟地址指针; boot 阶段单线程执行或持
+/// `VMM_LOCK`, 无并发修改页表.
+#[cfg(not(feature = "host-test"))]
+unsafe fn map_boot_stack_pages(user_pml4: *mut u64, linker_vma_offset: u64) {
+    // 权限与 `map_kpti_data_pages` 主体一致: PRESENT | WRITABLE, 不设 USER.
+    const FLAGS: u64 = 0x3;
+
+    // SAFETY: C ABI 互操作, 两符号为链接脚本/boot.asm 定义的 boot 栈尾界
+    // (x86 低 VMA==LMA==PA), `&raw const` 取地址不解引用. 侧名避开
+    // `stack_top` 裸名 (会误伤 implicit_deps 审计对 functions 层同名方法的
+    // 依赖收割), 链接符号经 `link_name` 归位.
+    unsafe extern "C" {
+        #[link_name = "stack_bottom"]
+        static boot_stack_bottom_sym: u8;
+        #[link_name = "stack_top"]
+        static boot_stack_top_sym: u8;
+    }
+    let boot_start = &raw const boot_stack_bottom_sym as u64 & !(PAGE_SIZE - 1);
+    let boot_end = (&raw const boot_stack_top_sym as u64 + PAGE_SIZE - 1) & !(PAGE_SIZE - 1);
+    let mut p = boot_start;
+    while p < boot_end {
+        // SAFETY: user_pml4 有效 (函数契约); 页地址来自链接器符号, 合法;
+        // 无并发修改 (调用时机与 `map_kpti_data_pages` 主体一致).
+        unsafe {
+            map_page_three_aliases(
+                user_pml4,
+                p,
+                FLAGS,
+                linker_vma_offset,
+                "boot stack LMA",
+                "boot stack KERNEL_BASE",
+                "boot stack linker VMA",
+            );
+        }
+        p += PAGE_SIZE;
+    }
+}
+
 // ── .text 入口区段映射 ────────────────────────────────────────────
 
 // 符号桩化 (host-test): 唯一调用点 (`map_kernel_pages_in_user_pml4`) 已整段 cfg,
@@ -990,6 +1040,10 @@ pub(super) unsafe fn map_kpti_data_pages(user_pml4: *mut u64) {
                 "trampoline top page",
             );
         }
+
+        // 4. boot 栈窗口页 (D-2 前置③ 引导残留消费者, 仅 x86_64).
+        #[cfg(not(feature = "host-test"))]
+        map_boot_stack_pages(user_pml4, LINKER_VMA_OFFSET);
     }
 
     crate::klog_boot_info!(
