@@ -258,9 +258,9 @@
   - **K-1d per-CPU entry area**：在固定高半区建立 per-CPU entry area，放 GDT、TSS、entry stack、trampoline stack 与 `SyscallPerCpu`，同时映射进全局内核根和每个用户根；删除 `map_gdt_head_identity`，AP 上线 / GDT 重定位只更新对应 entry area；entry area 提供 `kernel_pml4` 字段后，退役用户根 `PML4[511]` 槽。
   - **K-1e runtime 低半区归零**：boot 期保留临时恒等表；切到 runtime 全局根后，低半区不再保留内核镜像恒等映射；所有 MMIO / ACPI / 引导残留访问改走 `phys_to_virt` 高半区别名，用户低半区只含用户映射。
   - **K-1f 收口**：删除 `kernel_view_for_user_root` / `user_root_for_kernel_view` / `build_kernel_view_for_user_root_locked`、`KVIEW_LINK_SLOT` 及 boot 期临时恒等表；改写 `mm::kview::*` 形状锁；全门槛。
-- **状态**：[]
+- **状态**：[]（K-1a/K-1b 已完成；K-1c–f 未开始）
 - **详情**：
-  - **现行形态**：kview 是每进程 KPTI 内核侧 CR3；用户根表通过 `PML4[511]` 反指 kview，`get_current_pml4` 在 kview 下反查用户根。零镜像后 kview 低半区只剩骨架与 GDT/TSS 恒等页，用户页镜像已无消费者，但 per-process 页表帧与构建路径仍在。
+  - **现行形态**：kview 仍是每进程 KPTI 内核侧 CR3；用户根表通过 `PML4[511]` 反指 kview，但 K-1a 后 `get_current_pml4` 已改读本核 `SyscallPerCpu.user_pml4`，反向解析只保留给测试与 K-1c 前的兼容路径。零镜像后 kview 低半区只剩骨架与 GDT/TSS 恒等页，用户页镜像已无消费者，但 per-process 页表帧与构建路径仍在。
   - **目标形态（近期，K-1c）**：全局内核根承担高半区内核映射、低半区 GDT/TSS（或引导残留）映射与所有内核栈；用户根表只含用户映射与 KPTI 入口所需最小内核面。内核态 CR3 在所有任务间相同，用户态 CR3 仍按进程切换。
   - **参考形态**：xv6 是一张全局 `kernel_pagetable` + 每进程用户 `pagetable`；Linux/FreeBSD/Windows/seL4 的内核映射也全局共享，KPTI/PTI/KVA Shadow 只增加用户侧最小入口视图。Linux KPTI 的 per-mm kernel PGD 副本是同一批共享内核页表上的实现细节，不是 per-process 内核映射需求；Edgine 不需要这层副本。
   - **长期形态（已商定）**：`xv6` 式单一全局内核根 + Linux `cpu_entry_area` 式 per-CPU 入口区 + 高半区直射区。GDT/TSS/entry stack 从低恒等搬到 per-CPU entry area；runtime 全局根低半区归零，boot 期临时恒等表退役；用户根只保留用户映射与 entry area 最小窗口。不采用 Linux 的 per-mm kernel PGD 副本——Edgine 没有 per-mm 内核映射需求，单一全局根更简单。
@@ -278,6 +278,9 @@
     5. **per-CPU 用户根**：放 `SyscallPerCpu`，不用全局 `AtomicU64`；上下文切换到用户、用户态入口写入，内核线程/idle 清零；NMI/异常窗口逐点验证。
     6. **内核栈**：K-1c 前盘点普通内核栈、per-CPU 栈、IST 栈、trampoline 栈覆盖；K-1d 把 entry stack 放 entry area，TSS RSP0 指向 entry stack，切 CR3 后切内核栈。
   - **仍属施工验证项（不是开放决策）**：① AP 上线/GDT 重定位后的实际映射覆盖；② per-CPU `CURRENT_USER_ROOT` 的 NMI/抢占/迁移时序；③ 内核栈覆盖清单；④ `PML4[511]` 退役对 KPTI 入口/出口的实证；⑤ K-1e 低半区归零对 MMIO/ACPI/引导路径的全量审计。这些按阶段验收，不回到方案选择。
+  - **窗口 1 施工记录（K-1a/K-1b 完成）**：
+    - K-1a：`get_current_pml4` 改读本核 `SyscallPerCpu.user_pml4`（`gdt_peek_user_cr3` 经 `gs:[USER_PML4_OFFSET]` 直读，就绪标志闸门），热路径删除 `user_root_for_kernel_view(cr3)` 反查；调度器在 `user_cr3 == 0`（内核线程/idle）显式清 0 并把入口内核根回退全局根；KPTI 激活路径下 AP 的 `gdt_init_ap` 不再复制 BSP 当前用户根，`user_pml4` 从 0 起算。`USER_PML4_OFFSET` 与 `isr.asm` 的 `USER_PML4_OFF` 加编译期偏移断言；host 形状锁锁「读显式槽 + 不反查 + 0 回退全局根」。
+    - K-1b：`map_gdt_head_identity` 拆出 `map_gdt_head_identity_for_cpu`；`alloc_ap_gdt`（GDT 落位）与 `start_ap` 的 AP done 握手后（BSP 侧）双触发 `refresh_kview_gdt_head_identity`，对全部现存 kview 补 AP 头区低恒等页。QEMU 回归 `mm::kview::ap_gdt_head_refresh` 先建 kview 再分配 AP GDT，断言头区页已补入；移除刷新调用时该用例红（294 passed / 1 FAILED），恢复后 green。
 
 ### K-2：批量 pin 写入
 

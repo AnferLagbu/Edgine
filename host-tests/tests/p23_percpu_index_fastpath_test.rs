@@ -84,20 +84,28 @@ fn hot_path_uses_cached_index_before_hardware_id() {
 #[test]
 fn x86_fast_path_gates_on_ready_flag_before_reading_gs() {
     let gdt = code_only(&read_src(GDT));
+    // 只锁定 `cached_cpu_index` 本体: K-1a 新增的 `gdt_peek_user_cr3` 同样
+    // 以就绪标志闸门读 GS, 不能把它的 load 当成本函数的末次出现.
+    let cached = gdt
+        .split("pub fn cached_cpu_index")
+        .nth(1)
+        .expect("gdt.rs 必须定义 cached_cpu_index");
+    let end = cached.find("\n}").unwrap_or(cached.len());
+    let cached = &cached[..end];
     assert!(
         has(
-            &gdt,
+            cached,
             "if !CACHED_CPU_INDEX_READY.load(Ordering::Acquire) { return None; }"
         ),
         "GS 基址未就绪时必须自报不可用, 不得盲读 gs:[64]"
     );
     assert!(
-        has(&gdt, r#""mov {}, gs:[64]""#),
+        has(cached, r#""mov {}, gs:[64]""#),
         "快路径读取位移必须与 CPU_INDEX_OFFSET 同源 (64)"
     );
     assert!(
         before(
-            &gdt,
+            cached,
             "CACHED_CPU_INDEX_READY.load(Ordering::Acquire)",
             r#""mov {}, gs:[64]""#
         ),

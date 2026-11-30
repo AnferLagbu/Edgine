@@ -938,8 +938,13 @@ fn context_switch_uses_authority_cr3_not_mirror() {
         "K-06: 镜像缺失不得成为切换用户的门条件"
     );
     assert!(
-        has(&update, "if user_cr3 == 0 { return; }"),
-        "K-06: 无用户地址空间 (内核线程) 不切换 cr3"
+        has(&update, "if user_cr3 == 0 {")
+            && has(
+                &update,
+                "crate::privileged::arch::gdt::gdt_set_user_cr3(0);"
+            )
+            && has(&update, "crate::privileged::mm::get_kernel_pml4(),"),
+        "K-06/K-1a: 无用户地址空间 (内核线程) 不切换用户 cr3, 且必须清空本核显式用户根"
     );
 
     let user_proc = code_only(&read_src(USER_PROC_SRC));

@@ -388,9 +388,18 @@ pub struct SyscallPerCpu {
 /// `gs:[64]` 位移**同源**; 偏移漂移由模块级 const 断言在编译期拦截.
 pub const CPU_INDEX_OFFSET: usize = 64;
 
+/// `SyscallPerCpu.user_pml4` 的字节偏移 — 与 `isr.asm` 的 `USER_PML4_OFF`
+/// 同源; 偏移漂移由模块级 const 断言在编译期拦截.
+pub const USER_PML4_OFFSET: usize = 16;
+
 const _: () = assert!(
     core::mem::offset_of!(SyscallPerCpu, cpu_index) == CPU_INDEX_OFFSET,
     "SyscallPerCpu.cpu_index 偏移必须与 cached_cpu_index 的 gs:[64] 一致"
+);
+
+const _: () = assert!(
+    core::mem::offset_of!(SyscallPerCpu, user_pml4) == USER_PML4_OFFSET,
+    "SyscallPerCpu.user_pml4 偏移必须与 isr.asm 的 USER_PML4_OFF 一致"
 );
 
 /// GS 基址是否已指向本 CPU 已初始化的 `SyscallPerCpu` (快路径可用性闸门)。
@@ -848,6 +857,23 @@ pub fn gdt_init() -> i32 {
     0
 }
 
+/// K-1b: 把指定 CPU 的 GDT 头区增量补进所有现存 kview.
+///
+/// 两个触发点必须都接: ① `alloc_ap_gdt` (GDT 落位时已有 kview);
+/// ② BSP 在 `start_ap` 观察到 AP done 后 (GDT 先落位、kview 后建且 AP 尚未计入
+/// `get_cpu_count` 时, builder 的快照会漏掉本槽). 两处都走本函数, 保持日志与
+/// 语义单源.
+pub(super) fn refresh_kviews_for_gdt(cpu_index: u32) {
+    let refreshed = crate::privileged::mm::refresh_kview_gdt_head_identity(cpu_index);
+    if refreshed > 0 {
+        crate::klog_boot_info!(
+            "[GDT] AP cpu_index={} GDT head refreshed into {} kview(s)",
+            cpu_index,
+            refreshed
+        );
+    }
+}
+
 /// 为指定 AP 分配独立的 `PerCpuGdt` (SIPI 之前调用).
 ///
 /// 从 PMM 分配连续物理页并以**低半区物理地址**登记到 `AP_GDT[cpu_index]`:
@@ -884,6 +910,9 @@ pub fn alloc_ap_gdt(cpu_index: u32) -> bool {
     }
 
     AP_GDT[idx].store(ptr, Ordering::Release);
+
+    // K-1b①: GDT 落位时若已有 kview, 立即补映射.
+    refresh_kviews_for_gdt(cpu_index);
     true
 }
 
@@ -940,14 +969,18 @@ pub fn gdt_init_ap(cpu_index: u32) {
             + ap.syscall_stack.as_ptr() as u64
             + ap.syscall_stack.len() as u64;
 
-        // KPTI 激活后, 全局 kernel_pml4/user_pml4 (含 PCID 编码) 由 kpti_init 写入
-        // BSP GDT; AP 的动态 GDT 在 SIPI 之前才分配 (清零), 故从 BSP GDT 复制,
+        // KPTI 激活后, 全局 kernel_pml4 (含 PCID 编码) 由 kpti_init 写入 BSP GDT;
+        // AP 的动态 GDT 在 SIPI 之前才分配 (清零), 故从 BSP GDT 复制内核根,
         // 不能依赖 kpti_init 的广播 (其只覆盖启动期已存在的 BSP 实例).
-        // KPTI 未激活时用当前 CR3 初始化.
+        // `user_pml4` 不复制: AP 上线后先是 idle/内核线程, 没有用户地址空间;
+        // K-1a 起该槽是 `get_current_pml4` 的权威来源, 复制 BSP 当前用户根会让
+        // AP 把别的进程地址空间当成自己的. 首个用户任务由调度器显式写入.
+        // KPTI 未激活时 `user_pml4` 与内核根同值, 保持汇编 `mov cr3` 的
+        // 「无实际切换」契约; K-1a 只在 KPTI 激活路径把 AP 用户根从 0 起算.
         if crate::privileged::mm::kpti::kpti_is_active() {
             let bsp = per_cpu_gdt(0);
             ap.syscall.kernel_pml4 = bsp.syscall.kernel_pml4;
-            ap.syscall.user_pml4 = bsp.syscall.user_pml4;
+            ap.syscall.user_pml4 = 0;
         } else {
             let current_cr3: u64;
             core::arch::asm!("mov {}, cr3", out(reg) current_cr3, options(nomem, nostack));
@@ -1071,12 +1104,38 @@ pub unsafe fn gdt_set_kpti_pml4(cpu_index: u32, kernel_pml4: u64, user_pml4: u64
 ///
 /// # Safety
 ///
-/// 调用方保证: `user_cr3` 是有效的用户页表 PML4 物理地址;
+/// 调用方保证: `user_cr3` 是有效的用户页表 PML4 物理地址，或为 0；
+/// 0 表示当前 CPU 没有用户地址空间 (内核线程 / idle)，供
+/// `get_current_pml4` fail-closed 回退全局内核根表.
 /// 仅在当前 CPU 独占访问时调用 (中断上下文或调度器持锁).
 #[inline]
 pub unsafe fn gdt_set_user_cr3(user_cr3: u64) {
     let gdt = current_per_cpu_gdt_mut();
     gdt.syscall.user_pml4 = user_cr3;
+}
+
+/// 只读窥视本核显式保存的用户根表 (`gs:USER_PML4_OFF`).
+///
+/// 返回 0 表示当前 CPU 没有用户地址空间 (内核线程 / idle / 启动早期).
+/// 这是 `get_current_pml4` 的唯一正常路径来源，替代按 CR3 反查 kview 互指标记.
+#[cfg(not(feature = "host-test"))]
+#[must_use]
+pub fn gdt_peek_user_cr3() -> u64 {
+    if !CACHED_CPU_INDEX_READY.load(Ordering::Acquire) {
+        return 0;
+    }
+    let value: u64;
+    // SAFETY: 就绪标志仅在 GS 基址指向本 CPU 已初始化的 SyscallPerCpu 之后置位;
+    // gs:[USER_PML4_OFFSET] 落在该结构体内 (上方 const 断言锁偏移), 只读无副作用.
+    unsafe {
+        core::arch::asm!(
+            "mov {}, gs:[{}]",
+            out(reg) value,
+            const USER_PML4_OFFSET,
+            options(nostack, readonly, preserves_flags)
+        );
+    }
+    value
 }
 
 /// 更新当前 CPU 的 syscall/中断入口内核根表 (`gs:KERNEL_PML4_OFF`).

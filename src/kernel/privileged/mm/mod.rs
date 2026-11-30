@@ -135,7 +135,7 @@ pub fn publish_kernel_root_for_entry() {
 // x86_64: 从 isr.asm .bss 中的 USER_CR3_SAVE 读取, 汇编在 KPTI 切换前写入.
 // aarch64: 读本核 KPTI 槽的 user_ttbr0 —— 异常上下文里硬件 TTBR0 已被精化为本进程
 // EL1 视图根 (L0 副本 + 下级表共享), 按视图根建新映射不会回写用户表, 故不能用
-// get_current_pml4() (与 x86_64 侧 user_root_for_kernel_view 的同一口径).
+// get_current_pml4() (x86_64 侧已改为 per-CPU 显式用户根, 不再按 CR3 反查).
 /// 读取 F-A 入口装表所用的全局内核根表副本 (只读诊断口).
 ///
 /// 只在 panic 快照里用: 把「panic 时刻的 CR3」与「入口本该装上的根」直接比对,

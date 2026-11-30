@@ -2401,6 +2401,50 @@ fn test_kview_identity_window_retired() -> TestResult {
     TestResult::Pass
 }
 
+/// K-1b: AP 在既有 kview 构建之后才分配 GDT 时, 其头区必须增量补进旧 kview.
+///
+/// **判别力**: 先建用户页表 (kview 只映射当时在线核的 GDT 头区), 再为下一个
+/// 未上线槽分配 AP GDT; 若 `alloc_ap_gdt` 未触发刷新, 该头区页在 kview 中为 0,
+/// 断言变红. 该页是 AP 上线后 GDTR/TR 取描述符的必经低恒等映射.
+#[cfg(not(all(target_arch = "x86_64", not(feature = "host-test"))))]
+fn test_kview_ap_gdt_head_refresh() -> TestResult {
+    TestResult::Skip("kview/AP GDT 为 x86_64 专属 (K-1b), host/aarch64 跳过")
+}
+
+#[cfg(all(target_arch = "x86_64", not(feature = "host-test")))]
+fn test_kview_ap_gdt_head_refresh() -> TestResult {
+    use crate::privileged::arch::x86_64::gdt::{alloc_ap_gdt, per_cpu_gdt_head_range};
+    use crate::privileged::mm::mechanism::{
+        vmm_create_user_page_table, vmm_destroy_page_table, vmm_get_physical_in_table,
+    };
+    use crate::privileged::mm::vmm::kernel_view_for_user_root;
+
+    let pml4 = vmm_create_user_page_table();
+    check!(pml4 != 0, "create_user_page_table failed");
+    let Some(kview) = kernel_view_for_user_root(pml4) else {
+        vmm_destroy_page_table(pml4);
+        return TestResult::Fail("新建用户根表缺少 kview");
+    };
+
+    let new_cpu = crate::privileged::smp::get_cpu_count().max(1);
+    if new_cpu as usize >= crate::privileged::config::MAX_CPUS {
+        vmm_destroy_page_table(pml4);
+        return TestResult::Skip("CPU 槽位耗尽, 无法构造 AP GDT");
+    }
+    if !alloc_ap_gdt(new_cpu) {
+        vmm_destroy_page_table(pml4);
+        return TestResult::Fail("alloc_ap_gdt failed");
+    }
+
+    let (head_start, _head_end) = per_cpu_gdt_head_range(new_cpu);
+    let head_page = head_start & !(PAGE_SIZE - 1);
+    let mapped = vmm_get_physical_in_table(kview, head_page) == head_page;
+
+    vmm_destroy_page_table(pml4);
+    check!(mapped, "AP GDT 头区页必须增量补进既有 kview (K-1b)");
+    TestResult::Pass
+}
+
 /// host / aarch64 无 x86_64 boot 恒等页表与 kview 机制 (fail-closed) → 跳过.
 #[cfg(not(all(target_arch = "x86_64", not(feature = "host-test"))))]
 fn test_kview_cow_child_own_view() -> TestResult {
@@ -2558,6 +2602,7 @@ pub fn register_mm_tests() {
             "link_roundtrip": test_kview_link_roundtrip,
             "user_mirror_retired": test_kview_user_mirror_retired,
             "identity_window_retired": test_kview_identity_window_retired,
+            "ap_gdt_head_refresh": test_kview_ap_gdt_head_refresh,
             "cow_child_own_view": test_kview_cow_child_own_view,
             "user_va_lower_bound_is_user_code_base": test_user_va_lower_bound_is_user_code_base,
             "reject_user_1g_huge": test_reject_user_1g_huge,

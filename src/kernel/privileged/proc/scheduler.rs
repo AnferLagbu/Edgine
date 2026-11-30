@@ -1845,6 +1845,17 @@ impl Scheduler {
             .with_process(next, |p| p.cr3.load(Ordering::SeqCst))
             .unwrap_or(0);
         if user_cr3 == 0 {
+            // 内核线程 / idle: 必须清掉本核显式用户根，否则 get_current_pml4
+            // 会读到上一个用户任务的根表；入口内核根同步回全局 KERNEL_PML4.
+            #[cfg(target_arch = "x86_64")]
+            // SAFETY: 当前处于调度器临界区, 独占本核 per-CPU GDT 槽; 写入 0 与
+            // 全局内核 PML4 物理地址均为该 setter 契约允许的值.
+            unsafe {
+                crate::privileged::arch::gdt::gdt_set_user_cr3(0);
+                crate::privileged::arch::gdt::gdt_set_kernel_cr3(
+                    crate::privileged::mm::get_kernel_pml4(),
+                );
+            }
             return;
         }
         // SAFETY: user_cr3 来自 PROCESS_TABLE 的权威 Process, 是目标进程有效
@@ -1855,8 +1866,7 @@ impl Scheduler {
         unsafe {
             // 入口内核根表: 用户任务用其 kview (低半区只留内核骨架与 GDT/TSS
             // 恒等页, 不含用户映射; 内核态用户内存访问走 copy_*_user); 无 kview
-            // 的旧表退回全局表. 内核线程 (user_cr3 == 0) 已提前返回 — 其入口经
-            // switch.asm 内核分支直接装载 ctx.cr3 (全局根表), 不读本槽.
+            // 的旧表退回全局表.
             let kernel_root = crate::privileged::mm::kernel_view_for_user_root(user_cr3)
                 .unwrap_or_else(crate::privileged::mm::get_kernel_pml4);
             crate::privileged::arch::gdt::gdt_set_kernel_cr3(kernel_root);

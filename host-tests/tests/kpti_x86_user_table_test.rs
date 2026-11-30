@@ -95,6 +95,28 @@ fn window(src: &str, start: usize, len: usize) -> &str {
     &src[start..end]
 }
 
+/// K-1a: `get_current_pml4` 必须读 per-CPU 显式用户根, 不得再按 CR3 反查 kview.
+#[test]
+fn test_get_current_pml4_uses_explicit_user_root() {
+    let vmm = code_only(&read(VMM_X86));
+    let start = vmm
+        .find("pub fn get_current_pml4()")
+        .expect("vmm_x86_64.rs 必须定义 get_current_pml4");
+    let body = window(&vmm, start, 1400);
+    assert!(
+        body.contains("gdt_peek_user_cr3()"),
+        "K-1a: get_current_pml4 必须读本核显式保存的用户根"
+    );
+    assert!(
+        !body.contains("user_root_for_kernel_view"),
+        "K-1a: 热路径不得再按 CR3 反查 kview 互指标记"
+    );
+    assert!(
+        body.contains("KERNEL_PML4.load(Ordering::Acquire)"),
+        "K-1a: 无用户地址空间时必须 fail-closed 回退全局内核根表"
+    );
+}
+
 #[test]
 fn test_kpti_declares_trampoline_end_symbol() {
     // 收窄上界依赖链接脚本符号 `_kpti_trampoline_end`; 未声明则收窄失效.

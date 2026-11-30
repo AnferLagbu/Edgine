@@ -1296,6 +1296,43 @@ impl VirtualMemoryManager {
         Some(kview_phys.as_u64())
     }
 
+    /// K-1b: 把指定 CPU 的 GDT 头区低恒等页补进所有现存 kview.
+    ///
+    /// `build_kernel_view_for_user_root_locked` 只在 kview 构建时按当时的
+    /// `get_cpu_count()` 映射 GDT 头区；AP 在 kview 构建之后才分配 GDT 时，
+    /// 旧 kview 缺少该 AP 的头区映射。`alloc_ap_gdt` 在发布新槽后调用本函数。
+    ///
+    /// 返回实际补映射的 kview 数；VMM 未初始化或尚无用户表时返回 0。
+    /// 调用方不得持 `VMM_LOCK` (本函数自行获取)。
+    #[must_use]
+    pub fn refresh_kview_gdt_head_identity(&self, cpu: u32) -> usize {
+        let guard = Self::acquire_lock();
+        // SAFETY: VMM_LOCK held; `user_tables` 只读遍历, 不与并发注册/销毁竞争.
+        let tables = unsafe { &*self.user_tables.get() };
+        let mut refreshed = 0usize;
+        for table in tables {
+            if !table.in_use || table.pml4_phys == 0 {
+                continue;
+            }
+            let Some(kview) = kernel_view_for_user_root(table.pml4_phys) else {
+                continue;
+            };
+            let kview_ptr = PhysAddr(kview).to_virt().0 as *mut u64;
+            // SAFETY: kview 由互指标记反查得到, 是有效页表根; 本函数持 VMM_LOCK,
+            // 无并发页表修改; GDT 头区地址来自静态布局且页对齐.
+            unsafe {
+                super::kpti::map_gdt_head_identity_for_cpu(kview_ptr, cpu);
+            }
+            // 这些是此前不存在的低恒等 leaf (零用户镜像下 kview 从不映射用户页),
+            // 与 builder 的 `map_gdt_head_identity` 同口径: 纯新建映射无需 TLB
+            // 失效; AP 尚未上线, 不存在持有旧翻译的核. 若将来支持 GDT 复用/重定位,
+            // 调用方须在此补 invlpg + 远程 shootdown.
+            refreshed += 1;
+        }
+        Self::release_lock(guard);
+        refreshed
+    }
+
     /// 销毁用户根表关联的 kview (清理互指标记并归还其 3 个私有表帧).
     ///
     /// **要求调用方已持 `VMM_LOCK`**. 共享的用户下级表不在此归还 — 它们由随后的
@@ -2187,6 +2224,18 @@ pub fn get_kernel_pml4() -> u64 {
     KERNEL_PML4.load(Ordering::Acquire)
 }
 
+/// K-1b: 把指定 CPU 的 GDT 头区低恒等页补进所有现存 kview.
+///
+/// VMM 尚未初始化时安全返回 0 (AP GDT 分配可发生在 VMM 初始化之前的启动窗)。
+/// 返回补映射的 kview 数。
+#[must_use]
+pub fn refresh_kview_gdt_head_identity(cpu: u32) -> usize {
+    if vmm_debug_state() != 2 {
+        return 0;
+    }
+    get_vmm().refresh_kview_gdt_head_identity(cpu)
+}
+
 /// 解析用户根表槽 511 的关联标记, 返回本进程内核视图根表 (kview) 物理地址.
 ///
 /// `user_pml4` 不是带关联标记的用户根表 (如 `KERNEL_PML4` / kview 自身 / 0) 时
@@ -2223,17 +2272,30 @@ pub fn user_root_for_kernel_view(kview: u64) -> Option<u64> {
     tagged_frame(entry, KVIEW_TAG_IN_KVIEW)
 }
 
-/// 返回当前 CR3 指向的**用户**根表物理地址 (为 0 时回退内核表).
+/// 返回当前任务的**用户**根表物理地址 (无用户地址空间时回退内核根表).
 ///
-/// 内核态运行用户任务的 syscall/中断时 CR3 是 kview (内核视图根表), 故此处先按
-/// 互指标记解析回用户根表, 供缺页处理 / VMA 路径以用户地址空间为准取表.
-/// 低 12 位一并掩去 (PCID 当前未启用, 但 CR3 低位非帧号).
+/// K-1a 起不再按 CR3 反查 kview 互指标记: 用户任务在上下文切换 / 进入用户态时
+/// 由 `gdt_set_user_cr3` 把用户根显式写入本核 `SyscallPerCpu.user_pml4`；内核态
+/// syscall/中断即使 CR3 是 kview，本函数也直接读该字段。字段为 0 (内核线程 /
+/// idle) 时 fail-closed 回退 `KERNEL_PML4`。低 12 位一并掩去 (PCID 低位非帧号).
 pub fn get_current_pml4() -> u64 {
-    let cr3 = crate::arch!(read_page_table_base()) & !0xFFF;
-    if cr3 == 0 {
+    #[cfg(not(feature = "host-test"))]
+    {
+        let saved = crate::privileged::arch::gdt::gdt_peek_user_cr3() & !0xFFF;
+        if saved != 0 {
+            return saved;
+        }
         KERNEL_PML4.load(Ordering::Acquire)
-    } else {
-        user_root_for_kernel_view(cr3).unwrap_or(cr3)
+    }
+    #[cfg(feature = "host-test")]
+    {
+        // host-test 无 GS 上下文且 KPTI 不启；保持旧的 CR3 直读语义供单测使用.
+        let cr3 = crate::arch!(read_page_table_base()) & !0xFFF;
+        if cr3 == 0 {
+            KERNEL_PML4.load(Ordering::Acquire)
+        } else {
+            cr3
+        }
     }
 }
 
