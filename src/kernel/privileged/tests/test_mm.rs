@@ -1665,6 +1665,115 @@ fn test_kview_mirrors_user_mapping() -> TestResult {
     TestResult::Pass
 }
 
+/// host 构建无 QEMU 测试床 (fail-closed) -> 跳过.
+#[cfg(feature = "host-test")]
+fn test_uaccess_pin_lifecycle() -> TestResult {
+    TestResult::Skip("host-test 不运行 QEMU 单测")
+}
+
+/// #69 (D-2①): 页 pin 的 PA 生命周期契约 (`mm::pin`) ——
+/// pin 后帧多一临时持有者且**拆除映射不归还** (unmap 只注销映射份), unpin
+/// 归零后走统一延迟释放; 未映射 / 非用户叶子 / 只读页写 pin 一律 fail-closed.
+#[cfg(not(feature = "host-test"))]
+fn test_uaccess_pin_lifecycle() -> TestResult {
+    use crate::privileged::mm::PhysAddr;
+    use crate::privileged::mm::mechanism::{
+        vmm_create_user_page_table, vmm_destroy_page_table, vmm_map_page_in_table,
+    };
+    use crate::privileged::mm::pmm::get_pmm;
+
+    let base = crate::privileged::config::memory::USER_CODE_BASE;
+    let pml4 = vmm_create_user_page_table();
+    check!(pml4 != 0, "create_user_page_table failed");
+    let Some(phys) = get_pmm().alloc_page() else {
+        vmm_destroy_page_table(pml4);
+        return TestResult::Fail("pmm alloc_page failed");
+    };
+    let raw = phys.as_u64();
+    vmm_map_page_in_table(
+        pml4,
+        base,
+        raw,
+        (PageFlags::PRESENT | PageFlags::USER | PageFlags::WRITABLE).bits(),
+    );
+    // fail-closed 对照: 只读用户页拒绝写 pin; supervisor 页 (无 USER) 拒绝一切 pin;
+    // 未映射位置拒绝 pin.
+    let Some(ro) = get_pmm().alloc_page() else {
+        vmm_destroy_page_table(pml4);
+        return TestResult::Fail("pmm alloc_page failed");
+    };
+    vmm_map_page_in_table(
+        pml4,
+        base + PAGE_SIZE,
+        ro.as_u64(),
+        (PageFlags::PRESENT | PageFlags::USER).bits(),
+    );
+    let Some(sup) = get_pmm().alloc_page() else {
+        vmm_destroy_page_table(pml4);
+        return TestResult::Fail("pmm alloc_page failed");
+    };
+    vmm_map_page_in_table(
+        pml4,
+        base + 2 * PAGE_SIZE,
+        sup.as_u64(),
+        (PageFlags::PRESENT | PageFlags::WRITABLE).bits(),
+    );
+    check!(
+        crate::privileged::mm::pin::pin_user_page_in(pml4, base + 2 * PAGE_SIZE, true).is_none(),
+        "supervisor 页 (无 USER 位) 必须拒绝 pin"
+    );
+    check!(
+        crate::privileged::mm::pin::pin_user_page_in(pml4, base + PAGE_SIZE, true).is_none(),
+        "只读页必须拒绝写 pin"
+    );
+    let Some(ro_pin) = crate::privileged::mm::pin::pin_user_page_in(pml4, base + PAGE_SIZE, false)
+    else {
+        vmm_destroy_page_table(pml4);
+        return TestResult::Fail("只读页读 pin 应成功");
+    };
+    ro_pin.unpin();
+    check!(
+        crate::privileged::mm::pin::pin_user_page_in(pml4, base + 3 * PAGE_SIZE, true).is_none(),
+        "未映射位置必须拒绝 pin"
+    );
+    // pin: 映射份 (alloc 归属) + pin 份 = 2
+    let Some(pin) = crate::privileged::mm::pin::pin_user_page_in(pml4, base, true) else {
+        vmm_destroy_page_table(pml4);
+        return TestResult::Fail("写 pin 应成功");
+    };
+    let pinned_ok = pin.phys().as_u64() == raw && pin.writable();
+    let held_two = get_pmm().frame_ref_count(PhysAddr(raw)) == 2;
+    // 拆除映射: unmap 注销映射份 -> 只剩 pin 份
+    crate::privileged::mm::get_vmm().unmap_page_in_table(pml4, VirtAddr(base));
+    let held_by_pin = get_pmm().frame_ref_count(PhysAddr(raw)) == 1;
+    // pin 期内帧不归还: 重新分配不得拿到该帧
+    let mut not_recycled = true;
+    for _ in 0..8 {
+        let Some(other) = get_pmm().alloc_page() else {
+            not_recycled = false;
+            break;
+        };
+        if other.as_u64() == raw {
+            not_recycled = false;
+        }
+        get_pmm().free_page(other);
+    }
+    // unpin 归零 -> 统一延迟释放归还
+    pin.unpin();
+    let released = get_pmm().frame_ref_count(PhysAddr(raw)) == 0;
+    crate::privileged::mm::get_vmm().unmap_page_in_table(pml4, VirtAddr(base + PAGE_SIZE));
+    crate::privileged::mm::get_vmm().unmap_page_in_table(pml4, VirtAddr(base + 2 * PAGE_SIZE));
+    get_pmm().free_page(ro);
+    get_pmm().free_page(sup);
+    vmm_destroy_page_table(pml4);
+    check!(pinned_ok, "pin 应指向映射帧且可写");
+    check!(held_two, "pin 后帧计数应为 2 (映射份 + pin 份)");
+    check!(held_by_pin, "unmap 后帧计数应为 1 (仅剩 pin 份)");
+    check!(not_recycled, "pin 期内帧不得被重新分配");
+    check!(released, "unpin 归零后帧应进入统一延迟释放");
+    TestResult::Pass
+}
+
 /// host / aarch64 无 x86_64 kview 机制 (fail-closed) → 跳过.
 #[cfg(not(all(target_arch = "x86_64", not(feature = "host-test"))))]
 fn test_kview_identity_window_retired() -> TestResult {
@@ -1873,6 +1982,9 @@ pub fn register_mm_tests() {
             "cow_child_own_view": test_kview_cow_child_own_view,
             "user_va_lower_bound_is_user_code_base": test_user_va_lower_bound_is_user_code_base,
             "reject_user_1g_huge": test_reject_user_1g_huge,
+        },
+        "mm::uaccess_pin": {
+            "lifecycle": test_uaccess_pin_lifecycle,
         },
         "mm::cow": {
             "child_write_isolated_from_parent": test_cow_child_write_isolated_from_parent,

@@ -2,7 +2,7 @@
 
 > 状态：D-1 已施工（批次 0：恒等解引用改 `phys_to_virt` + 直射区补洞；批次 1：kview 低半区恒等窗口退役 + K-08 删除，见文末「施工记录」）。D-2 未启动。原决策见 [userspace-decoupling.md](userspace-decoupling.md) 的「决策 D」；本文件的设计、路径盘点和验收定义保持原文，施工状态与用户裁定以追加方式记录。
 
-> 追加（2026-11-30）：D-2 前置①②③（高半区化 / 编译产物级别名审计 / kview 恒等窗真退役）已收口，见「施工记录」批次 2、批次 3。
+> 追加（2026-11-30）：D-2 前置①②③（高半区化 / 编译产物级别名审计 / kview 恒等窗真退役）已收口，见「施工记录」批次 2、批次 3；D-2① 页 pin/refcount（PA 生命周期契约）已落地，见批次 4。
 
 ## 预研结论
 
@@ -135,6 +135,16 @@
 - **测试与形状锁**：`test_mm.rs::test_kview_kernel_image_window`（断言 va=0x1000 恒等窗在位，与归零直接冲突）改写为 `test_kview_identity_window_retired`（新三步锁：原窗口位置基线无恒等 / 用户映射镜像可见 / 拆除写 0）；`user_va_lower_bound_test.rs` 增源码形状锁 `test_kview_build_has_no_boot_identity_source`（禁 `boot_identity_tables`/`boot_get_boot_region_end`/拷 boot 行字样复活）。
 - **附带清偿**：`artifact_alias_audit_test.rs` 12 处 clippy pedantic 预存债清零（c4e54f42 落盘时 pre-push 门禁不含 host-tests clippy 腿，`ci/audit.sh` 全量暴露；其中 `static stack_top` extern 以 `#[link_name]` 侧名避 implicit_deps 收割误伤 functions 层同名方法）。
 - 验证：双架构 `make all`、test-kernel-host 659/659、test-host、test-unit QEMU 285/285、`qemu_boot_test.sh` 2/2（x86_64 全运行时判据恢复：KPTI-09/K-00/K-07a/D7 S1/A-10/glibc G0-G4/L1/wasm/双核 EL0/DHCPv6 全过）、clippy 双架构 pedantic、`ci/audit.sh full` 全绿。
+
+### 批次 4（D-2① 页 pin/refcount（PA 生命周期契约），2026-11-30）
+
+- **新增 `mm/pin.rs`**：`pin_user_page_in(root, va, write)` / `pin_user_page(va, write)` + `PinnedUserFrame`（显式 `unpin()`）。这是 D-2②（`copy_*_user` 逐页翻译+直射区）的唯一原子化入口。
+- **协议（翻译-访问原子化）：pin-then-verify 无锁重试**。walk 用户页表得叶子 → `frame_inc` 登记临时持有者 → **稳定性复验**（再 walk 同 VA 必须同帧）→ 成功则钉即所指，失败退钉重试（上限 3 次，耗尽按 EFAULT 收敛）。**故意不取 `VMM_LOCK`**：uaccess 调用方可能持有 fs/IPC 等任意锁，本协议不给既定锁序（VMA → VMM → PMM）添新边。闭合论证：成功 `frame_inc` 后，对端 unmap 的 `frame_dec` 减不到 0（归还门 `frame_dec` 归零 → `release_frame` 延迟释放链触不到钉住的帧）；walk→inc 窗口内的 ABA（unmap+remap 换帧）由复验检出并退钉重走。
+- **fail-closed 边界**：① `is_user_leaf`（帧持有计数面唯一判据，按架构位分派）先行——低半区存在 supervisor 显式映射（boot 栈窗口页/GDT 头区，`map_kpti_data_pages`），不过滤即「用户指针」可打穿用户/内核边界（KPTI-09 隔离破坏）；② `PA >= DIRECT_MAP_LIMIT` 拒绝（直射区外不可 `phys_to_virt`）；③ `frame_inc` 返回 false（pfn 越界 / 已退役计数 0 / 饱和 u8::MAX）→ 重走 walk，语义收敛为 EFAULT。
+- **unpin 单一归零门**：`frame_dec` 恰好归零那一次 → `release_frame`（自持 `VMM_LOCK` 变体）统一延迟释放。刻意**不直呼 `free_page`**（其自带 `frame_counts_release`，与 `frame_dec` 双重递减）、**不实现 `Drop`**（析构点可能持 `VMM_LOCK`，递归加锁）——与 `release_table_frame_locked` 的「同一帧只入链一次」归零门同构。
+- **测试与形状锁**：QEMU `test_mm.rs::test_uaccess_pin_lifecycle`（`mm::uaccess_pin::lifecycle`，test-unit 286 用例之一）——pin 后计数 2（映射份+pin 份）/ unmap 后 1 / pin 期 8 连 alloc 不得复用该帧 / unpin 归零进延迟释放，外加只读页写 pin、supervisor 页、未映射三路 fail-closed 对照；**该用例实证了帧计数契约**（`alloc_page` 归属映射份=1、unmap 恰好注销一份、`frame_dec` 归零即释放门）。host 形状锁 `uaccess_pin_contract_test.rs` 4 例：USER 判据先于 `frame_inc` / pin-then-verify 顺序（walk→inc→复验→失败退钉）/ unpin 归零门+禁 `Drop`+禁直呼 `free_page` / `DIRECT_MAP_LIMIT` 先行——顺序判据作用于真实实现体（`cfg(not(feature = "host-test"))` 变体），不看文档词面。
+- **未决（移交 D-2②）**：`copy_*_user` 逐页「翻译-pin-拷贝-unpin」循环改造、跨 2MiB/1GiB 边界与 COW 并发腿；`DIRECT_MAP_LIMIT` 4GiB 超限策略（EFAULT vs 扩展直射区）仍属开放问题。
+- 验证：test-unit QEMU 286/286（QEMU exit 33）、双架构 clippy pedantic、host-tests clippy pedantic、`ci/audit.sh full` 全绿。
 
 ## 决策点
 

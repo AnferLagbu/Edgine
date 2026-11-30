@@ -247,6 +247,8 @@ pub mod numa;
 pub mod page_fault;
 pub mod page_fault_policy;
 pub mod pcache;
+/// D-2①: uaccess 的 PA 生命周期契约 (页 pin/refcount, pin-then-verify)
+pub mod pin;
 /// T2-2: PMM 策略决策 trait (阶数选择/碎片化/水位线)
 pub mod pmm_trait;
 /// DECISION-O ②: 内存压力机制 (类型/状态/update_pressure 包装 + 分级策略注册口)
