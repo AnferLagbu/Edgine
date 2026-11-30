@@ -1307,13 +1307,13 @@ present 门总数 = 147 = 32(异常 0x00-0x1F) + 16(IRQ 0x20-0x2F) + 1(tick 0x30
 
 | 编号 | 位置 | 缺陷（可证） | 影响 | 处置 | 状态 |
 | --- | --- | --- | --- | --- | --- |
-| **P1** | `pci/msi.rs` | 96 向量用 `AtomicU32` 位图；实测第 33 次分配即返回 None（overflow-checks 下 panic） | MSI 池真实容量 32，0x60–0x9F 永远发不出；当前 6 设备用不到，潜伏 | 96 位双字位图 | **已写好，未合并** |
-| **P2** | `idt/table.rs` | `init_msi_idt` 装 112 门（0x40–0xAF），`irq_descriptors` 只有 128 项（vector ≤159） | 0xA0–0xAF 被投递即 `[irq]` 越界 panic；实际分配不到，属不可达悬空路径 | 按 COUNT 精确装 96 门 | **已写好，未合并** |
-| **P3** | `idt/table.rs` | `0x80/0x82` 死门落在 `irq_descriptors[96]/[98]` 有效下标内 | ring0 `int 0x80` 会被静默当 IRQ96 交给设备处理器，不报错 | 删门 + 保留向量 + 命中即 fatal | **已写好，未合并** |
+| **P1** | `pci/msi.rs` | 96 向量用 `AtomicU32` 位图；实测第 33 次分配即返回 None（overflow-checks 下 panic） | MSI 池真实容量 32，0x60–0x9F 永远发不出；当前 6 设备用不到，潜伏 | 96 位双字位图 | **已合并（`15cf20d3`）** |
+| **P2** | `idt/table.rs` | `init_msi_idt` 装 112 门（0x40–0xAF），`irq_descriptors` 只有 128 项（vector ≤159） | 0xA0–0xAF 被投递即 `[irq]` 越界 panic；实际分配不到，属不可达悬空路径 | 按 COUNT 装 95 个 MSI 门（跳过 0x82） | **已合并（`15cf20d3`）** |
+| **P3** | `idt/table.rs` | `0x80` 死门落在 `irq_descriptors[96]` 有效下标内；`0x82` 是 FREG 恢复门却被 MSI 覆盖 | ring0 `int 0x80` 会被静默当 IRQ96 交给设备处理器；panic 的 `int 0x82` 到不了 FREG | 删 `0x80`；`0x82` 保留为 FREG 门（IST=3），MSI 安装跳过；保留向量命中即 fatal | **已合并（`15cf20d3`）** |
 | **P4** | `idt/table.rs:307-315` | **全部异常门 DPL=0**，含 `0x03` (#BP)、`0x04` (#OF) | ring3 执行 `int3` → `#GP(0x03)`，用户态断点/`int3` 语义不可用；Linux 用 `SYSG`(DPL3) 装 #BP/#OF | 把 0x03/0x04 改 DPL3 + 核对 #BP 处理器对用户帧的处理 | **未修，需决策** |
-| **P5** | `arch/gdt.rs` + `idt/table.rs:369` | `isr0x82` 声明的 IST=3（TSS `ist[2]`）运行时从未生效 | `ist[2]` 那 8KB 栈是死分配（不导致故障，只浪费+误导） | 随 P3 一并清理 | **未修，待 P3 合并时处理** |
+| **P5** | `arch/gdt.rs` + `idt/table.rs:369` | `isr0x82` 声明的 IST=3（TSS `ist[2]`）运行时从未生效 | `ist[2]` 那 8KB 栈是死分配（不导致故障，只浪费+误导） | 随 P3 一并清理 | **已闭环（`15cf20d3`，0x82 门后置安装，IST=3 生效）** |
 
-P1–P3 的补丁：`docs/plan/patches/msi-vector-segment/`（含 README 与 `git apply --check` 通过的 patch）。
+P1–P3 已合并于 `15cf20d3`；历史说明见 `docs/plan/patches/msi-vector-segment/README.md`。
 
 ### 17.2 P4 的证据链（不是猜）
 
