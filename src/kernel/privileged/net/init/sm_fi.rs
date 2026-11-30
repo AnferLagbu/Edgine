@@ -15,7 +15,6 @@ use super::{
     MAX_SM_FD, NET_STATE, Ordering, get_max_sockets, is_network_initialized, process_dhcp_events,
     raw, socket_set,
 };
-use crate::privileged::mm::copy_user::{smap_begin, smap_end};
 use crate::privileged::net::mcast::{MC_MAX_GROUPS, McError};
 use crate::privileged::net::slots;
 use crate::privileged::net::{
@@ -240,8 +239,9 @@ pub(crate) fn endpoint_from_smol(
 //   `userptr::validate_user_buf` 完整校验 —— 判据 = 非 NULL + 上界 +
 //   `checked_add` 回绕拒绝 + 逐页已映射; 函数层的 iov `base`/`len` 另由
 //   `validate_iov_list` 逐条校验.
-// - SMAP: 本层对**用户指针**的直读直写 (sockaddr 回写、msghdr 与 iov 直读直写)
-//   均以 `smap_begin` / `smap_end` 包裹, CR4.SMAP 置位时 ring0 不会触发 #PF.
+// - 用户内存: 批次 8 起本层不再解引用用户指针; sockaddr 回写经 `copy_to_user`,
+//   msghdr/iov 经 `read_struct_from_user`, 数据段经 `copy_from_user`/`copy_to_user`
+//   (逐页翻译 + 直射区别名), 因而不依赖 CR4.SMAP 的临时解除.
 //   `parse_endpoint_trait` / `sm_setsockopt` 收到的是 syscall 层重编码后的内核
 //   栈缓冲, 不涉及用户页.
 // - 回写容量: sockaddr 回写以用户 `*addrlen` 为容量上限 (min 于实际结构长度),
@@ -263,13 +263,11 @@ pub(crate) unsafe fn user_addr_capacity(addr: *mut u8, addrlen: *mut u32) -> usi
     if addrlen.is_null() {
         return max;
     }
-    // SAFETY: 调用方已校验 addrlen 的 4 字节区间与映射; smap 包裹用户读.
-    unsafe {
-        smap_begin();
-        let cap = core::ptr::read_unaligned(addrlen);
-        smap_end();
-        core::cmp::min(cap as usize, max)
+    let mut cap = 0u32;
+    if !crate::privileged::userptr::read_struct_from_user(addrlen as u64, &mut cap) {
+        return 0;
     }
+    core::cmp::min(cap as usize, max)
 }
 
 /// 将 `NetEndpoint` 写入 sockaddr C 结构体 (供 recvfrom/getsockname/getpeername 返回地址).
@@ -277,53 +275,81 @@ pub(crate) unsafe fn user_addr_capacity(addr: *mut u8, addrlen: *mut u32) -> usi
 /// 双栈 (DECISION-032): V4 写 `SockaddrIn` (16 字节), V6 写 `SockaddrIn6` (28 字节).
 /// `cap` 为用户缓冲容量: 只写 `min(cap, 实际长度)` 字节 (Linux `move_addr_to_user`
 /// 截断语义); `addrlen` 非 NULL 时**总是**回写实际结构长度 (16 / 28), 即使发生截断.
+///
+/// 批次 8 起经 `copy_to_user` (逐页翻译 + 直射区别名) 回写; host 构建为宿主 memcpy.
 pub(crate) unsafe fn write_sockaddr(
     addr: *mut u8,
     addrlen: *mut u32,
     ep: &crate::privileged::net::iface_trait::NetEndpoint,
     cap: usize,
 ) {
-    // SAFETY: 类别 C. 先在栈上按 ep.addr 族构造 SockaddrIn (16B) / SockaddrIn6 (28B),
-    // 再按 min(cap, 实际长度) 拷回用户地址 (copy_nonoverlapping + smap 包裹);
-    // addr 为 NULL 已早退, addrlen 为 NULL 时跳过长度回写. 非空指针的区间与映射
-    // 由 syscall 层完整校验 (见上方用户内存依据).
-    unsafe {
-        if addr.is_null() {
-            return;
-        }
-        let mut buf = [0u8; core::mem::size_of::<SockaddrIn6>()];
-        let (size, src) = match ep.addr {
-            crate::privileged::net::iface_trait::IpAddr::V4(v4) => {
-                let sin = SockaddrIn {
-                    family: 2, // AF_INET
-                    port: ep.port.to_be(),
-                    addr: v4.octets(),
-                    zero: [0; 8],
-                };
+    if addr.is_null() {
+        return;
+    }
+    let mut buf = [0u8; core::mem::size_of::<SockaddrIn6>()];
+    let size = match ep.addr {
+        crate::privileged::net::iface_trait::IpAddr::V4(v4) => {
+            let sin = SockaddrIn {
+                family: 2, // AF_INET
+                port: ep.port.to_be(),
+                addr: v4.octets(),
+                zero: [0; 8],
+            };
+            // SAFETY: `buf` 是 28 字节栈数组, 写 16 字节 `SockaddrIn` 在其范围内.
+            unsafe {
                 core::ptr::write_unaligned(buf.as_mut_ptr().cast::<SockaddrIn>(), sin);
-                (core::mem::size_of::<SockaddrIn>(), buf.as_ptr())
             }
-            crate::privileged::net::iface_trait::IpAddr::V6(v6) => {
-                let sin6 = SockaddrIn6 {
-                    family: 10, // AF_INET6
-                    port: ep.port.to_be(),
-                    flowinfo: 0,
-                    addr: v6.octets(),
-                    scope_id: 0,
-                };
+            core::mem::size_of::<SockaddrIn>()
+        }
+        crate::privileged::net::iface_trait::IpAddr::V6(v6) => {
+            let sin6 = SockaddrIn6 {
+                family: 10, // AF_INET6
+                port: ep.port.to_be(),
+                flowinfo: 0,
+                addr: v6.octets(),
+                scope_id: 0,
+            };
+            // SAFETY: `buf` 是 28 字节栈数组, 写 28 字节 `SockaddrIn6` 恰好填满.
+            unsafe {
                 core::ptr::write_unaligned(buf.as_mut_ptr().cast::<SockaddrIn6>(), sin6);
-                (core::mem::size_of::<SockaddrIn6>(), buf.as_ptr())
             }
-        };
-        let n = core::cmp::min(cap, size);
-        smap_begin();
+            core::mem::size_of::<SockaddrIn6>()
+        }
+    };
+    let n = core::cmp::min(cap, size);
+    #[cfg(feature = "host-test")]
+    {
         if n > 0 {
-            core::ptr::copy_nonoverlapping(src, addr, n);
+            // SAFETY: host 测试为宿主内存, 目标区间由 syscall 层校验过 (判据面不变).
+            unsafe {
+                core::ptr::copy_nonoverlapping(buf.as_ptr(), addr, n);
+            }
         }
         if !addrlen.is_null() {
-            core::ptr::write_unaligned(addrlen, crate::privileged::glue::low_u32_from_usize(size));
+            // SAFETY: 同上, `addrlen` 为 4 字节宿主可写区间.
+            unsafe {
+                core::ptr::write_unaligned(
+                    addrlen,
+                    crate::privileged::glue::low_u32_from_usize(size),
+                );
+            }
         }
-        smap_end();
+    }
+    #[cfg(not(feature = "host-test"))]
+    {
+        if n > 0
+            && crate::privileged::mm::copy_user::copy_to_user(addr as u64, &buf[..n], n).is_err()
+        {
+            return;
+        }
+        if !addrlen.is_null() {
+            let len = crate::privileged::glue::low_u32_from_usize(size);
+            let _ = crate::privileged::mm::copy_user::copy_to_user(
+                addrlen as u64,
+                &len.to_ne_bytes(),
+                4,
+            );
+        }
     }
 }
 
@@ -1569,13 +1595,17 @@ pub unsafe extern "C" fn sm_sendmsg(
         }
         // 读 Msghdr
         // 依据: msg 由 functions 校验可读 56 字节 (u64 Linux x86_64 / aarch64 布局);
-        // smap_begin/end 取消/恢复 CR4.SMAP 对用户页的拦截 (外层已是 unsafe 块).
-        smap_begin();
-        let msg_iov_ptr = core::ptr::read_unaligned(msg.add(16).cast::<u64>());
-        let msg_iovlen_us = crate::privileged::glue::usize_from_u64(core::ptr::read_unaligned(
-            msg.add(24).cast::<u64>(),
-        ));
-        smap_end();
+        // 批次 8 起经 `read_struct_from_user` 逐字段拷出, 不解引用用户 VA.
+        let mut msg_iov_ptr = 0u64;
+        if !crate::privileged::userptr::read_struct_from_user(msg as u64 + 16, &mut msg_iov_ptr) {
+            return -E_FAULT;
+        }
+        let mut msg_iovlen_raw = 0u64;
+        if !crate::privileged::userptr::read_struct_from_user(msg as u64 + 24, &mut msg_iovlen_raw)
+        {
+            return -E_FAULT;
+        }
+        let msg_iovlen_us = crate::privileged::glue::usize_from_u64(msg_iovlen_raw);
         if msg_iovlen_us == 0 || msg_iovlen_us > 1024 {
             return -E_INVAL;
         }
@@ -1589,20 +1619,24 @@ pub unsafe extern "C" fn sm_sendmsg(
         let mut bases: [u64; 1024] = [0u64; 1024];
         for i in 0..msg_iovlen_us {
             // 依据: msg_iov + i*Iovec(16) 可读 16 字节 (functions 校验 iov 范围);
-            // smap 包裹同上方 msghdr 读取.
-            smap_begin();
-            let iov_base =
-                core::ptr::read_unaligned((msg_iov_ptr as *const u8).add(i * 16).cast::<u64>());
-            let iov_len = crate::privileged::glue::usize_from_u64(core::ptr::read_unaligned(
-                (msg_iov_ptr as *const u8).add(i * 16 + 8).cast::<u64>(),
-            ));
-            smap_end();
+            // 经 `read_struct_from_user` 逐字段拷出, 不解引用用户 VA.
+            let mut iov_base = 0u64;
+            let mut iov_len_raw = 0u64;
+            if !crate::privileged::userptr::read_struct_from_user(
+                msg_iov_ptr + (i as u64) * 16,
+                &mut iov_base,
+            ) || !crate::privileged::userptr::read_struct_from_user(
+                msg_iov_ptr + (i as u64) * 16 + 8,
+                &mut iov_len_raw,
+            ) {
+                return -E_FAULT;
+            }
             bases[i] = iov_base;
-            lens[i] = iov_len;
-            if iov_base == 0 || iov_len == 0 {
+            lens[i] = crate::privileged::glue::usize_from_u64(iov_len_raw);
+            if iov_base == 0 || lens[i] == 0 {
                 continue;
             }
-            total = match total.checked_add(iov_len) {
+            total = match total.checked_add(lens[i]) {
                 Some(v) => v,
                 None => return -E_INVAL,
             };
@@ -1619,14 +1653,12 @@ pub unsafe extern "C" fn sm_sendmsg(
                 continue;
             }
             // 依据: iov_base 由 functions 校验 lens[i] 字节可读; region 容量 >= total >= off+lens[i];
-            // smap_begin/end 包裹用户源区间的读取.
-            smap_begin();
-            core::ptr::copy_nonoverlapping(
-                bases[i] as *const u8,
-                region.as_mut_ptr().add(off),
-                lens[i],
-            );
-            smap_end();
+            // 批次 8 起经 `copy_from_user` 逐页拷入 region, 不解引用用户 VA.
+            // 依据: `region` 容量 >= total >= off + lens[i], 目标切片在缓冲内.
+            let dst = core::slice::from_raw_parts_mut(region.as_mut_ptr().add(off), lens[i]);
+            if crate::privileged::mm::copy_user::copy_from_user(dst, bases[i], lens[i]).is_err() {
+                return -E_FAULT;
+            }
             off += lens[i];
         }
 
@@ -1665,13 +1697,17 @@ pub unsafe extern "C" fn sm_recvmsg(
         if as_slot(slot_id).is_none_or(|slot| raw::fd_type(slot) == 0) {
             return -E_BADF;
         }
-        // 依据: 同 sm_sendmsg, smap_begin/end 包裹 msghdr 读取 (CR4.SMAP).
-        smap_begin();
-        let msg_iov_ptr = core::ptr::read_unaligned(msg.add(16) as *const u64);
-        let msg_iovlen_us = crate::privileged::glue::usize_from_u64(core::ptr::read_unaligned(
-            msg.add(24) as *const u64,
-        ));
-        smap_end();
+        // 依据: 同 sm_sendmsg, 经 `read_struct_from_user` 拷出 msghdr 字段.
+        let mut msg_iov_ptr = 0u64;
+        if !crate::privileged::userptr::read_struct_from_user(msg as u64 + 16, &mut msg_iov_ptr) {
+            return -E_FAULT;
+        }
+        let mut msg_iovlen_raw = 0u64;
+        if !crate::privileged::userptr::read_struct_from_user(msg as u64 + 24, &mut msg_iovlen_raw)
+        {
+            return -E_FAULT;
+        }
+        let msg_iovlen_us = crate::privileged::glue::usize_from_u64(msg_iovlen_raw);
         if msg_iovlen_us == 0 || msg_iovlen_us > 1024 {
             return -E_INVAL;
         }
@@ -1683,20 +1719,24 @@ pub unsafe extern "C" fn sm_recvmsg(
         let mut lens: [usize; 1024] = [0usize; 1024];
         let mut bases: [u64; 1024] = [0u64; 1024];
         for i in 0..msg_iovlen_us {
-            // 依据: 同 sm_sendmsg 的逐 iov 读取 (smap 包裹).
-            smap_begin();
-            let iov_base =
-                core::ptr::read_unaligned((msg_iov_ptr as *const u8).add(i * 16).cast::<u64>());
-            let iov_len = crate::privileged::glue::usize_from_u64(core::ptr::read_unaligned(
-                (msg_iov_ptr as *const u8).add(i * 16 + 8).cast::<u64>(),
-            ));
-            smap_end();
+            // 依据: 同 sm_sendmsg 的逐 iov 读取, 经 `read_struct_from_user` 拷出.
+            let mut iov_base = 0u64;
+            let mut iov_len_raw = 0u64;
+            if !crate::privileged::userptr::read_struct_from_user(
+                msg_iov_ptr + (i as u64) * 16,
+                &mut iov_base,
+            ) || !crate::privileged::userptr::read_struct_from_user(
+                msg_iov_ptr + (i as u64) * 16 + 8,
+                &mut iov_len_raw,
+            ) {
+                return -E_FAULT;
+            }
             bases[i] = iov_base;
-            lens[i] = iov_len;
-            if iov_base == 0 || iov_len == 0 {
+            lens[i] = crate::privileged::glue::usize_from_u64(iov_len_raw);
+            if iov_base == 0 || lens[i] == 0 {
                 continue;
             }
-            cap = match cap.checked_add(iov_len) {
+            cap = match cap.checked_add(lens[i]) {
                 Some(v) => v,
                 None => return -E_INVAL,
             };
@@ -1728,11 +1768,13 @@ pub unsafe extern "C" fn sm_recvmsg(
                 continue;
             }
             let cp = core::cmp::min(lens[i], left);
-            // 依据: iov_base 由 functions 校验 cp 字节可写; smap_begin/end 包裹
-            // 用户目的区间的写入 (CR4.SMAP).
-            smap_begin();
-            core::ptr::copy_nonoverlapping(region.as_mut_ptr().add(off), bases[i] as *mut u8, cp);
-            smap_end();
+            // 依据: iov_base 由 functions 校验 cp 字节可写; 批次 8 起经
+            // `copy_to_user` 拷出, 不解引用用户 VA (中途失败则停止拆分).
+            // 依据: `region` 有效长度 >= n >= off + cp, 源切片在缓冲内.
+            let src = core::slice::from_raw_parts(region.as_mut_ptr().add(off), cp);
+            if crate::privileged::mm::copy_user::copy_to_user(bases[i], src, cp).is_err() {
+                break;
+            }
             off += cp;
             left -= cp;
         }

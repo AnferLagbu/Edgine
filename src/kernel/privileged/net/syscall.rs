@@ -8,7 +8,6 @@
 //! functions 层通过 privileged 层接口访问,本模块是 functions/net/syscall.rs 的 TCB 后端.
 
 use crate::privileged::errno::Errno;
-use crate::privileged::mm::copy_user::{smap_begin, smap_end};
 use crate::privileged::mm::{
     copy_from_user as safe_copy_from_user, copy_to_user as safe_copy_to_user,
 };
@@ -117,23 +116,34 @@ pub fn raw_copy_out(ptr: u64, len: u32, data: &[u8]) -> Result<u32, Errno> {
 
 /// 读取 4 字节 u32
 ///
+/// 批次 8 起经 `copy_from_user` (逐页翻译 + 直射区别名) 读取; host 构建保留
+/// 宿主 memcpy 语义 (只锁判据面).
+///
 /// # Errors
 /// 当 `ptr` 无效或未通过用户缓冲区校验时返回 `Errno::Efault`.
 pub fn raw_read_u32(ptr: u64) -> Result<u32, Errno> {
     if ptr == 0 || !userptr::validate_user_buf(ptr, 4) {
         return Err(Errno::Efault);
     }
-    // SAFETY: 上方已校验 4 字节区间合法且已映射; smap_begin/end 取消/恢复
-    // CR4.SMAP 对用户页的拦截; read_unaligned 不要求对齐.
-    unsafe {
-        smap_begin();
-        let v = core::ptr::read_unaligned(ptr as *const u32);
-        smap_end();
-        Ok(v)
+    let mut buf = [0u8; 4];
+    #[cfg(feature = "host-test")]
+    {
+        // SAFETY: host 测试无页表模型, 按字节 memcpy 自宿主内存 (判据已过).
+        unsafe {
+            core::ptr::copy_nonoverlapping(ptr as *const u8, buf.as_mut_ptr(), 4);
+        }
     }
+    #[cfg(not(feature = "host-test"))]
+    if safe_copy_from_user(&mut buf, ptr, 4).is_err() {
+        return Err(Errno::Efault);
+    }
+    Ok(u32::from_ne_bytes(buf))
 }
 
 /// 写入 4 字节 u32
+///
+/// 批次 8 起经 `copy_to_user` (逐页翻译 + 直射区别名) 写入; host 构建保留
+/// 宿主 memcpy 语义.
 ///
 /// # Errors
 /// 当 `ptr` 无效或未通过用户缓冲区校验时返回 `Errno::Efault`.
@@ -141,21 +151,32 @@ pub fn raw_write_u32(ptr: u64, v: u32) -> Result<(), Errno> {
     if ptr == 0 || !userptr::validate_user_buf(ptr, 4) {
         return Err(Errno::Efault);
     }
-    // SAFETY: 上方已校验 4 字节区间合法且已映射; smap_begin/end 取消/恢复
-    // CR4.SMAP 对用户页的拦截; write_unaligned 不要求对齐.
-    unsafe {
-        smap_begin();
-        core::ptr::write_unaligned(ptr as *mut u32, v);
-        smap_end();
+    let bytes = v.to_ne_bytes();
+    #[cfg(feature = "host-test")]
+    {
+        // SAFETY: host 测试无页表模型, 按字节 memcpy 到宿主内存 (判据已过).
+        unsafe {
+            core::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr as *mut u8, 4);
+        }
+        Ok(())
     }
-    Ok(())
+    #[cfg(not(feature = "host-test"))]
+    {
+        if safe_copy_to_user(ptr, &bytes, 4).is_err() {
+            return Err(Errno::Efault);
+        }
+        Ok(())
+    }
 }
 
 // ============================================================================
 // sockaddr_un 解析 (Phase C.3 UDS)
 // ============================================================================
 
-/// 从用户指针读 2 字节 `sun_family` (大端 u16)
+/// 从用户指针读 2 字节 `sun_family` (原生序 u16)
+///
+/// 批次 8 起经 `copy_from_user` 读取; 原先的逐字节 volatile 读合并为一次拷贝
+/// (用户并发改写语义与 `copy_from_user` 的其他站点一致).
 ///
 /// # Errors
 /// 当 `ptr` 无效或未通过用户缓冲区校验时返回 `Errno::Efault`.
@@ -163,16 +184,20 @@ pub fn raw_read_sun_family(ptr: u64) -> Result<u16, Errno> {
     if ptr == 0 || !userptr::validate_user_buf(ptr, 2) {
         return Err(Errno::Efault);
     }
-    // SAFETY: 上方已校验 [ptr, ptr+2) 区间合法且已映射; smap_begin/end 取消/恢复
-    // CR4.SMAP 对用户页的拦截. read_volatile 防止编译器把两次字节读合并或缓存
-    // (用户内存可被其它核并发改写).
-    unsafe {
-        smap_begin();
-        let lo = core::ptr::read_volatile(ptr as *const u8);
-        let hi = core::ptr::read_volatile((ptr + 1) as *const u8);
-        smap_end();
-        Ok(u16::from_be_bytes([hi, lo]))
+    let mut buf = [0u8; 2];
+    #[cfg(feature = "host-test")]
+    {
+        // SAFETY: host 测试无页表模型, 按字节 memcpy 自宿主内存 (判据已过).
+        unsafe {
+            core::ptr::copy_nonoverlapping(ptr as *const u8, buf.as_mut_ptr(), 2);
+        }
     }
+    #[cfg(not(feature = "host-test"))]
+    if safe_copy_from_user(&mut buf, ptr, 2).is_err() {
+        return Err(Errno::Efault);
+    }
+    // 与旧实现的 `from_be_bytes([hi, lo])` 等价 (低地址为低字节, 原生序).
+    Ok(u16::from_ne_bytes(buf))
 }
 
 /// 从用户指针读 `sockaddr_un` (110 字节布局: family u16 + path`[108]`)

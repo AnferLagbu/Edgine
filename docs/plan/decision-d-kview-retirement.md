@@ -2,7 +2,7 @@
 
 > 状态：D-1 已施工（批次 0：恒等解引用改 `phys_to_virt` + 直射区补洞；批次 1：kview 低半区恒等窗口退役 + K-08 删除，见文末「施工记录」）。D-2 未启动。原决策见 [userspace-decoupling.md](userspace-decoupling.md) 的「决策 D」；本文件的设计、路径盘点和验收定义保持原文，施工状态与用户裁定以追加方式记录。
 
-> 追加（2026-11-30）：D-2 前置①②③（高半区化 / 编译产物级别名审计 / kview 恒等窗真退役）已收口，见「施工记录」批次 2、批次 3；D-2① 页 pin/refcount（PA 生命周期契约）已落地，见批次 4；D-2② `copy_*_user` 逐页翻译+直射区改造已落地（含 `cross_process` 同源迁移），见批次 5；D-2③ `UserReadPtr`/`UserWritePtr`/`UserRefMut` 拷贝型窗口迁移已落地（单页直射 + 跨页暂存 + 单一写回点），见批次 6；D-2 收口（验收矩阵 / 性能基线 / 直射区上限裁定 / aarch64 注释纠偏）已完成，见批次 7。
+> 追加（2026-11-30）：D-2 前置①②③（高半区化 / 编译产物级别名审计 / kview 恒等窗真退役）已收口，见「施工记录」批次 2、批次 3；D-2① 页 pin/refcount（PA 生命周期契约）已落地，见批次 4；D-2② `copy_*_user` 逐页翻译+直射区改造已落地（含 `cross_process` 同源迁移），见批次 5；D-2③ `UserReadPtr`/`UserWritePtr`/`UserRefMut` 拷贝型窗口迁移已落地（单页直射 + 跨页暂存 + 单一写回点），见批次 6；D-2 收口（验收矩阵 / 性能基线 / 直射区上限裁定 / aarch64 注释纠偏）已完成，见批次 7；批次 8（尾工程）已把 privileged 层最后 18 处用户 VA 直访清零并删除 SMAP 临时解除机制，kview 用户镜像依赖归零。
 
 ## 预研结论
 
@@ -184,6 +184,22 @@
 - **aarch64 KPTI 注释纠偏**：`vmm_aarch64.rs` 两处「`copy_from_user` / `UserReadPtr` 均按当前地址空间直访」已失真，改写为「D-2②/③ 后走页表遍历 + 直射区别名；EL1 视图仍服务返回 EL0 的入口/栈面与残余 VA 直访助手（`write_struct_to_user` / `read_struct_from_user`）」。
 - **未决（移交后续工程）**：① `write_struct_to_user` / `read_struct_from_user`（约 114 处调用面）仍按用户 VA 直访，是 D-2 之后最后一块 kview 用户镜像依赖；② `docs/plan/patches/` 入库与否仍待用户裁定；③ 用户大页工程按裁定 F 单独立项，不在 D-2 范围。
 - 验证：`make test-unit` 293 用例全过（新增 4 腿）；`make test-kernel-host` 660 用例 0 failed；`make test-host` 全绿；双架构 clippy pedantic + feature 维（kernel_test / host-test）+ host-tests clippy pedantic 全绿；`ci/audit.sh full` 全绿（0 ✗）。
+
+### 批次 8（尾工程：privileged 层用户 VA 直访清零，2026-11-30）
+
+- **方案裁定（B，可复议）**：§11.3 就「只迁通用助手（A）」与「全迁完并删 smap（B）」向用户提问, 120 秒未回复, 按推荐方案 B 施工并记录（与裁定 E 的处理方式一致）. `net` 层的 10 个块若用户改口要 A, 可单独回退为登记项而不影响其余改动.
+- **清单与依据**：`smap_begin` / `smap_end` 是 x86 SMAP 下「活着的用户 VA 直访」的唯一标记, 故以它作完整清单, 共 **18 块**：`privileged/userptr.rs` 2 块（`write_struct_to_user` / `read_struct_from_user`, 14 处直接调用面）；`privileged/syscall/mod.rs` 的 `pub mod raw` 6 块（`read_u64` / `write_u64` / `write_u64_pair` / `write_struct` / `read_struct_from_user` / `read_u64_from_user`, 经 `syscall::api` 112 处调用面）；`privileged/net/syscall.rs` 3 块（`raw_read_u32` / `raw_write_u32` / `raw_read_sun_family`）；`privileged/net/init/sm_fi.rs` 7 块（`user_addr_capacity` / `write_sockaddr` / `sm_sendmsg` 的 msghdr+iov+数据 / `sm_recvmsg` 同三段）。`debug/ebpf.rs` 与 `boot/*` 的 `read_unaligned` / `read_volatile` 不是用户 VA, 不在范围.
+- **实现口径（双层）**：非 host 构建一律改走 `copy_from_user` / `copy_to_user`（页表遍历 + 直射区别名 + pin, 失败即 `EFAULT`）; host 构建无页表模型（`get_current_pml4()` 为 0、pin 桩恒 `None`）, 保留裸指针 `copy_nonoverlapping` 语义, 与既有 `Staging::HostRaw` 同口径 —— 否则 host 测试对假地址（`0x1000`）的既有断言会红.
+- **`syscall::raw` 六个助手**：新增两个私有转译点 `read_user_bytes` / `write_user_bytes`（host 分支 memcpy, 非 host 分支 `copy_*_user`）, 六个助手统一经它们访问; `read_u64` 保留 `validate_user_aligned::<u64>` 前置（未对齐 `0x1001` 仍拒绝）, `write_u64_pair` 合并为一次 16B 拷贝, `write_struct` / `read_struct_from_user` 用字节切片 + `core::ptr::from_ref/from_mut` 取视图.
+- **`userptr.rs` 两个结构体助手**：`write_struct_to_user` / `read_struct_from_user` 改为 non-host 走 `copy_to_user` / `copy_from_user`, host 走 `validate_*` + 字节 memcpy; 不再依赖 kview 用户镜像（doc 同步改写）.
+- **net 层**：`raw_read_u32` / `raw_write_u32` / `raw_read_sun_family` 改 `safe_copy_from_user` / `safe_copy_to_user`（`raw_read_sun_family` 由两次逐字节 volatile 读合并为一次 2B 拷贝, 并发改写语义与其他 `copy_from_user` 站点一致）; `sm_fi` 的 msghdr / iovec 经 `read_struct_from_user` 逐字段拷出, 数据段经 `copy_from_user` / `copy_to_user`, sockaddr 回写经 `copy_to_user`（host 分支保留宿主 memcpy）; `write_sockaddr` / `user_addr_capacity` 签名保持 `unsafe`（`net_sockaddr_in6_test` 的形状锁 + 调用方仍需保证指针归属）, 但体内不再有 SMAP 直访.
+- **smap 机制整体退役（F9）**：删除 `copy_user.rs` 的 `CR4_SMAP_BIT`、`smap_is_enabled`（non-host / host 两版）、`smap_begin` / `smap_end`（x86 + aarch64 no-op 共 4 个定义）; 全仓 `smap_begin|smap_end|smap_is_enabled|CR4_SMAP_BIT` 零命中. aarch64 侧原为 no-op, 删除不改变语义.
+- **形状锁同步改写**：`user_ptr_validation_r2_test::smap_wrapping_is_wired_in_user_access_helpers` → `user_access_helpers_go_through_copy_paths`（锁 net 三助手 / raw 六助手 / 两个转译点 / sm_fi 三函数分别经 `copy_*_user`, 并加「四文件 smap 零命中」反向锁）; `userptr_copy_contract_test` 的 `write_unaligned` / `read_unaligned` 计数由各 1 处改为 0 处, 并加两个结构体助手必须含 `copy_*_user` 的正向锁.
+- **aarch64 KPTI 注释二次纠偏**：`vmm_aarch64.rs` 三处「残余 VA 直访助手 / 按用户裸指针直访」表述已随批次 8 失效, 改为「EL1 视图只服务返回 EL0 的入口/栈面, 数据访问全部走页表遍历 + 直射区别名」.
+- **追加发现（`debug/ebpf.rs` 影子 bpf syscall 面）**：清单外还查出一组用户 VA 直访 —— `sys_bpf` 五个 cmd 把 `attr` / `key_ptr` / `value_ptr` / `insns_ptr` 当裸指针直读直写（共 11 个解引用点）, 且从未用 `smap` 包裹（SMAP 使能的真机上会 `#PF`, QEMU 因 CPU 模型无 SMAP 而"侥幸"靠 kview 镜像工作）, 同时 `functions::debug::ebpf::bpf_syscall` 无任何用户区间判据 —— 等价于内核任意地址读/写入口. 本批次一并迁移：`attr` 经 `copy_from_user` 拷入 32B 栈缓冲后按原生序解析, `key_ptr` / `value_ptr` / `insns_ptr` 经 `bpf_copy_in` / `bpf_copy_out`, 越界/坏指针统一 `EFAULT`; 新增形状锁 `bpf_syscall_user_pointers_go_through_copy_paths`. 不修的是 BPF 解释器 helper 的寄存器指针 provenance（`r2`/`r3` 来自被加载程序, 属验证器域）, 列为独立安全项.
+- **结果**：kview 用户镜像依赖归零 —— privileged 层不再存在「ring0 解引用用户 VA」的路径; 用户内存访问只剩 `copy_*_user` / 窗口 API / 结构体助手三条统一入口.
+- **未决**：① 方案 A 回退选项（仅影响 `net` 10 块）; ② `docs/plan/patches/` 入库与否仍待用户裁定; ③ 用户大页工程按裁定 F 单独立项, 不在本尾巴范围; ④ BPF 解释器 helper 的寄存器指针 provenance（验证器未做指针类型追踪）属独立安全项, 另立批次.
+- 验证：`make test-unit` 293 用例全过; `make test-kernel-host` 12 + 746 + 660 用例 0 failed; `make test-host` 1686 用例 0 failed; 双架构 `ci/build.sh`（各 2 passed / 0 failed）; 双架构 clippy pedantic + feature 维（kernel_test / host-test）+ host-tests clippy pedantic 全绿; `ci/audit.sh full` 全绿（0 ✗）。
 
 ## 决策点
 

@@ -7,8 +7,8 @@
 //!   getsockname / getpeername) 在进入 sm 裸搬运前以 `EFAULT` 拒绝内核地址;
 //! - `raw` 读写助手自带判据, 越界/未对齐指针不产生用户内存访问.
 //!
-//! 真用户内存搬运需 ring-0 SMAP/页表环境, 归 privileged 单测与 QEMU/e2e 腿;
-//! host 腿只锁判据与拒绝路径 (见 unresolved-issues-2026-08-09.md 的 CR4 口径).
+//! 真用户内存搬运需 ring-0 页表环境 (逐页 pin + 直射区别名), 归 privileged 单测
+//! 与 QEMU/e2e 腿; host 腿只锁判据、拒绝路径与 `copy_*_user` 接线.
 
 use edgine::kernel::privileged::net::syscall::{
     accept_syscall, getpeername_syscall, getsockname_syscall, recvfrom_syscall, recvmsg_syscall,
@@ -21,9 +21,8 @@ use edgine::kernel::privileged::userptr::{validate_user_aligned, validate_user_b
 
 /// 取源码中某函数从声明起到配对右花括号的切片.
 ///
-/// 用于 ㉜ 的接线锁: SMAP 包裹只在 ring-0 + CR4.SMAP=1 时才有可观测差异,
-/// host 腿无法执行该路径, 故以源码契约锁定每个用户访问助手都带
-/// `smap_begin` / `smap_end`.
+/// 用于 ㉜ 的接线锁: 用户内存搬运只在 ring-0 页表环境下可执行,
+/// host 腿无法执行该路径, 故以源码契约锁定每个用户访问助手都经 `copy_*_user`.
 fn fn_body<'a>(src: &'a str, marker: &str) -> &'a str {
     let start = src
         .find(marker)
@@ -102,44 +101,112 @@ fn net_entrypoints_reject_kernel_pointer() {
 }
 
 #[test]
-fn smap_wrapping_is_wired_in_user_access_helpers() {
-    let net = std::fs::read_to_string("../src/kernel/privileged/net/syscall.rs").unwrap();
+fn bpf_syscall_user_pointers_go_through_copy_paths() {
+    // 追加发现（批次 8）：`debug/ebpf.rs` 的影子 bpf syscall 面原先把 attr /
+    // key_ptr / value_ptr / insns_ptr 当裸指针直读直写, 且无 smap 标记, 是
+    // `smap` 清单之外的漏网用户 VA 直访; 批次 8 一并迁到 copy_*_user.
+    let src = std::fs::read_to_string("../src/kernel/privileged/debug/ebpf.rs").unwrap();
     for f in [
-        "fn raw_read_u32",
-        "fn raw_write_u32",
-        "fn raw_read_sun_family",
+        "fn bpf_cmd_map_create(",
+        "fn bpf_cmd_map_lookup_elem(",
+        "fn bpf_cmd_map_update_elem(",
+        "fn bpf_cmd_map_delete_elem(",
+        "fn bpf_cmd_prog_load(",
+    ] {
+        let body = fn_body(&src, f);
+        assert!(
+            body.contains("bpf_read_attr"),
+            "{f} 必须经 bpf_read_attr 拷入 attr"
+        );
+        assert!(
+            !body.contains("attr as *const"),
+            "{f} 不得再把用户 attr 当裸指针解引用"
+        );
+    }
+    for (f, needle) in [
+        ("fn bpf_cmd_map_lookup_elem(", "bpf_copy_out"),
+        ("fn bpf_cmd_map_update_elem(", "bpf_copy_in"),
+        ("fn bpf_cmd_map_delete_elem(", "bpf_copy_in"),
+        ("fn bpf_cmd_prog_load(", "bpf_copy_in"),
+    ] {
+        let body = fn_body(&src, f);
+        assert!(
+            body.contains(needle),
+            "{f} 必须经 {needle} 访问 key/value/insns"
+        );
+    }
+    assert!(
+        fn_body(&src, "fn bpf_copy_in(").contains("copy_from_user"),
+        "bpf_copy_in 必须经 copy_from_user"
+    );
+    assert!(
+        fn_body(&src, "fn bpf_copy_out(").contains("copy_to_user"),
+        "bpf_copy_out 必须经 copy_to_user"
+    );
+}
+
+#[test]
+fn user_access_helpers_go_through_copy_paths() {
+    // 批次 8: privileged 层不再解引用用户 VA, 用户内存一律经 copy_*_user
+    // (逐页翻译 + 直射区别名) 或 `read_struct_from_user` 等薄包装访问.
+    let net = std::fs::read_to_string("../src/kernel/privileged/net/syscall.rs").unwrap();
+    for (f, needle) in [
+        ("fn raw_read_u32", "copy_from_user"),
+        ("fn raw_write_u32", "copy_to_user"),
+        ("fn raw_read_sun_family", "copy_from_user"),
     ] {
         let body = fn_body(&net, f);
         assert!(
-            body.contains("smap_begin()") && body.contains("smap_end()"),
-            "㉜: {f} 缺少 SMAP 包裹"
+            body.contains(needle),
+            "批次 8: {f} 必须经 {needle} 访问用户内存"
         );
     }
     let syscall = std::fs::read_to_string("../src/kernel/privileged/syscall/mod.rs").unwrap();
-    for f in [
-        "pub fn read_u64(",
-        "pub fn write_u64(",
-        "pub fn write_u64_pair(",
-        "pub fn write_struct<",
-        "pub fn read_u64_from_user(",
-        "pub fn read_struct_from_user<",
+    for (f, needle) in [
+        ("pub fn read_u64(", "read_user_bytes"),
+        ("pub fn write_u64(", "write_user_bytes"),
+        ("pub fn write_u64_pair(", "write_user_bytes"),
+        ("pub fn write_struct<", "write_user_bytes"),
+        ("pub fn read_u64_from_user(", "read_user_bytes"),
+        ("pub fn read_struct_from_user<", "read_user_bytes"),
     ] {
         let body = fn_body(&syscall, f);
         assert!(
-            body.contains("smap_begin()") && body.contains("smap_end()"),
-            "㉜: {f} 缺少 SMAP 包裹"
+            body.contains(needle),
+            "批次 8: {f} 必须经 {needle} 访问用户内存"
         );
     }
+    for (f, needle) in [
+        ("fn read_user_bytes(", "copy_from_user"),
+        ("fn write_user_bytes(", "copy_to_user"),
+    ] {
+        let body = fn_body(&syscall, f);
+        assert!(body.contains(needle), "批次 8: {f} 缺少 {needle} 转译");
+    }
     let sm = std::fs::read_to_string("../src/kernel/privileged/net/init/sm_fi.rs").unwrap();
-    for f in [
-        "pub(crate) unsafe fn write_sockaddr(",
-        "pub unsafe extern \"C\" fn sm_sendmsg(",
-        "pub unsafe extern \"C\" fn sm_recvmsg(",
+    for (f, needle) in [
+        ("pub(crate) unsafe fn write_sockaddr(", "copy_to_user"),
+        ("pub unsafe extern \"C\" fn sm_sendmsg(", "copy_from_user"),
+        ("pub unsafe extern \"C\" fn sm_recvmsg(", "copy_to_user"),
     ] {
         let body = fn_body(&sm, f);
         assert!(
-            body.contains("smap_begin()") && body.contains("smap_end()"),
-            "㉜: {f} 缺少 SMAP 包裹"
+            body.contains(needle),
+            "批次 8: {f} 必须经 {needle} 访问用户内存"
         );
     }
+    // F9: SMAP 临时解除机制已整体退役, 四个文件零命中.
+    let mut all = String::new();
+    for path in [
+        "../src/kernel/privileged/net/syscall.rs",
+        "../src/kernel/privileged/syscall/mod.rs",
+        "../src/kernel/privileged/net/init/sm_fi.rs",
+        "../src/kernel/privileged/mm/copy_user.rs",
+    ] {
+        all.push_str(&std::fs::read_to_string(path).unwrap());
+    }
+    assert!(
+        !all.contains("smap_begin") && !all.contains("smap_end"),
+        "SMAP 包裹机制应已删除 (F9: 死代码零容忍)"
+    );
 }

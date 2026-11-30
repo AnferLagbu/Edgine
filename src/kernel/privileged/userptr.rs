@@ -42,7 +42,9 @@
 use alloc::vec::Vec;
 use core::slice;
 
-use crate::privileged::mm::copy_user::{copy_to_user, smap_begin, smap_end};
+#[cfg(not(feature = "host-test"))]
+use crate::privileged::mm::copy_user::copy_from_user;
+use crate::privileged::mm::copy_user::copy_to_user;
 
 /// 用户缓冲的内核侧承载形态.
 enum Staging {
@@ -523,53 +525,71 @@ fn user_range_mapped(_start: u64, _end: u64) -> bool {
 
 /// Safe 包装: 向用户空间写入一个 Copy 结构体.
 ///
-/// 内部先 `validate_user_buf` 验证, 再 `ptr::write_unaligned` 写入.
-/// P4.B.5: SMAP 保护下用 stac/clac 包裹 `write_unaligned` (Linux 内核惯用模式).
+/// 批次 8 起改走 [`copy_to_user`] (逐页翻译 + 直射区别名) —— 内核路径不再解引用
+/// 用户 VA, 也不依赖 kview 的用户镜像; 用户页写权限/COW/映射判据由 copy 入口自带.
 ///
-/// 备注: 本助手仍按用户 VA 直访 (依赖内核视图的用户镜像), 属 D-2 收口登记的
-/// 待迁移面; 新增代码应改用 [`UserWritePtr`] / [`UserRefMut`] 的窗口型 API.
+/// host 构建无页表模型, 沿用裸指针语义 (只锁区间判据), 与 `Staging::HostRaw` 同口径.
 pub fn write_struct_to_user<T: Copy>(dst_ptr: u64, src: &T) -> bool {
     if dst_ptr == 0 {
         return false;
     }
-    let size = core::mem::size_of::<T>() as u64;
-    if !validate_user_writable(dst_ptr, size) {
-        return false;
+    let size = core::mem::size_of::<T>();
+    #[cfg(feature = "host-test")]
+    {
+        if !validate_user_writable(dst_ptr, size as u64) {
+            return false;
+        }
+        // SAFETY: host 测试无页表模型, 按字节 memcpy 到宿主内存 (判据已过).
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                core::ptr::from_ref(src).cast::<u8>(),
+                dst_ptr as *mut u8,
+                size,
+            );
+        }
+        true
     }
-    // SAFETY: validate_user_buf 已验证 dst_ptr 指向的 user 缓冲
-    // 至少有 size_of::<T>() 字节可写, 且 src 持有有效 T 值.
-    // P4.B.5: SMAP 启用时, write_unaligned 必须 stac/clac 包裹.
-    unsafe {
-        smap_begin();
-        core::ptr::write_unaligned(dst_ptr as *mut T, *src);
-        smap_end();
+    #[cfg(not(feature = "host-test"))]
+    {
+        // SAFETY: `src` 是有效 `T` 引用, 按 `size_of::<T>()` 字节视作只读切片,
+        // 生命周期限于本调用; `T: Copy` 按值语义复制, 不产生跨线程别名.
+        let bytes = unsafe { slice::from_raw_parts(core::ptr::from_ref(src).cast::<u8>(), size) };
+        copy_to_user(dst_ptr, bytes, size).is_ok()
     }
-    true
 }
 
 /// Safe 包装: 从用户空间读取一个 Copy 结构体.
 ///
-/// 内部先 `validate_user_buf` 验证, 再 `ptr::read_unaligned` 读取.
-/// P4.B.5: SMAP 保护下用 stac/clac 包裹 `read_unaligned`.
-///
-/// 备注: 与 [`write_struct_to_user`] 同属按用户 VA 直访的 D-2 待迁移面.
+/// 批次 8 起改走 [`copy_from_user`] (逐页翻译 + 直射区别名), 与
+/// [`write_struct_to_user`] 同口径; 不再依赖 kview 用户镜像.
 pub fn read_struct_from_user<T: Copy>(src_ptr: u64, dst: &mut T) -> bool {
     if src_ptr == 0 {
         return false;
     }
-    let size = core::mem::size_of::<T>() as u64;
-    if !validate_user_buf(src_ptr, size) {
-        return false;
+    let size = core::mem::size_of::<T>();
+    #[cfg(feature = "host-test")]
+    {
+        if !validate_user_buf(src_ptr, size as u64) {
+            return false;
+        }
+        // SAFETY: host 测试无页表模型, 按字节 memcpy 自宿主内存 (判据已过).
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                src_ptr as *const u8,
+                core::ptr::from_mut(dst).cast::<u8>(),
+                size,
+            );
+        }
+        true
     }
-    // SAFETY: validate_user_buf 已验证 src_ptr 指向的 user 缓冲
-    // 至少有 size_of::<T>() 字节可读.
-    // P4.B.5: SMAP 启用时, read_unaligned 必须 stac/clac 包裹.
-    unsafe {
-        smap_begin();
-        *dst = core::ptr::read_unaligned(src_ptr as *const T);
-        smap_end();
+    #[cfg(not(feature = "host-test"))]
+    {
+        // SAFETY: `dst` 是有效 `T` 引用, 按 `size_of::<T>()` 字节视作可写切片,
+        // 独占借用 (`&mut T`); 用户源经页表遍历后拷入, 不构造用户侧引用.
+        let bytes =
+            unsafe { slice::from_raw_parts_mut(core::ptr::from_mut(dst).cast::<u8>(), size) };
+        copy_from_user(bytes, src_ptr, size).is_ok()
     }
-    true
 }
 
 #[cfg(test)]

@@ -109,7 +109,7 @@ fn test_commit_is_single_writeback() {
     );
 }
 
-/// 析构必须退钉 (读/写/typed 三型都有), 且不留用户 VA 直读残余除两个 struct 助手.
+/// 析构必须退钉 (读/写/typed 三型都有), 且两个 struct 助手已无用户 VA 直访.
 #[test]
 fn test_drop_unpins_and_struct_residual_locked() {
     let src = read_src(USERPTR_RS);
@@ -126,14 +126,24 @@ fn test_drop_unpins_and_struct_residual_locked() {
     };
     assert_eq!(
         code("write_unaligned"),
-        1,
-        "write_struct_to_user 的 VA 直访残余必须锁在 1 处 (新增直访即红)"
+        0,
+        "批次 8 后 write_struct_to_user 已改走 copy_to_user, 不得再有 VA 直访"
     );
     assert_eq!(
         code("read_unaligned"),
-        1,
-        "read_struct_from_user 的 VA 直访残余必须锁在 1 处 (新增直访即红)"
+        0,
+        "批次 8 后 read_struct_from_user 已改走 copy_from_user, 不得再有 VA 直访"
     );
+    for f in [
+        "pub fn write_struct_to_user<T: Copy>",
+        "pub fn read_struct_from_user<T: Copy>",
+    ] {
+        let body = fn_body(&src, f);
+        assert!(
+            body.contains("copy_to_user") || body.contains("copy_from_user"),
+            "{f} 必须经 copy_*_user 访问用户内存"
+        );
+    }
 }
 
 /// 调用面: 每个写窗口 `checked_new` 都必须有配对的写回 (`commit`), 否则写入丢失.

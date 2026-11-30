@@ -1322,6 +1322,45 @@ pub fn bpf_is_initialized() -> bool {
 // 系统调用
 // ============================================================================
 
+/// 用户态指针不可读/不可写时的 BPF 返回值 (`EFAULT`).
+const BPF_EFAULT: i64 = -(14i64);
+
+/// 从用户态拷入 `len` 字节 (判据与逐页翻译由 `copy_from_user` 承担).
+fn bpf_copy_in(ptr: u64, len: usize) -> Option<Vec<u8>> {
+    if len == 0 {
+        return Some(Vec::new());
+    }
+    let mut buf = alloc::vec![0u8; len];
+    crate::privileged::mm::copy_user::copy_from_user(&mut buf, ptr, len)
+        .ok()
+        .map(|_| buf)
+}
+
+/// 把内核缓冲回写用户态; 空缓冲视为成功.
+fn bpf_copy_out(ptr: u64, bytes: &[u8]) -> bool {
+    bytes.is_empty()
+        || crate::privileged::mm::copy_user::copy_to_user(ptr, bytes, bytes.len()).is_ok()
+}
+
+/// 读取 BPF `attr` 头部 `need` 字节到栈缓冲 (尾部补 0, 最多 32 字节).
+fn bpf_read_attr(attr: u64, need: usize) -> Option<[u8; 32]> {
+    let mut buf = [0u8; 32];
+    crate::privileged::mm::copy_user::copy_from_user(&mut buf[..need], attr, need).ok()?;
+    Some(buf)
+}
+
+/// `attr` 缓冲内的原生序 `u32`.
+fn attr_u32(buf: &[u8; 32], off: usize) -> u32 {
+    u32::from_ne_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]])
+}
+
+/// `attr` 缓冲内的原生序 `u64`.
+fn attr_u64(buf: &[u8; 32], off: usize) -> u64 {
+    let mut b = [0u8; 8];
+    b.copy_from_slice(&buf[off..off + 8]);
+    u64::from_ne_bytes(b)
+}
+
 /// `sys_bpf` — BPF 系统调用多路复用
 ///
 /// `a0`: cmd (`BPF_CMD`_*)
@@ -1356,20 +1395,13 @@ fn bpf_cmd_map_create(attr: u64, size: u64) -> i64 {
     if size < 16 || attr == 0 {
         return -(22i64);
     }
-    let attr_ptr = attr as *const u32;
-    // SAFETY: attr 指针由 syscall 入口保证有效, size 已校验 ≥ 16
-    let (map_type, key_size, value_size, max_entries) = unsafe {
-        (
-            core::ptr::read_unaligned(attr_ptr),
-            core::ptr::read_unaligned(attr_ptr.add(1)),
-            core::ptr::read_unaligned(attr_ptr.add(2)),
-            core::ptr::read_unaligned(attr_ptr.add(3)),
-        )
+    let Some(buf) = bpf_read_attr(attr, 16) else {
+        return BPF_EFAULT;
     };
-    let Some(mt) = BpfMapType::from_u32(map_type) else {
+    let Some(mt) = BpfMapType::from_u32(attr_u32(&buf, 0)) else {
         return -(22i64);
     };
-    bpf_subsystem().map_create(mt, key_size, value_size, max_entries)
+    bpf_subsystem().map_create(mt, attr_u32(&buf, 4), attr_u32(&buf, 8), attr_u32(&buf, 12))
 }
 
 /// `BPF_MAP_LOOKUP_ELEM`: attr 布局 `[map_fd:u32, key_ptr:u64, value_ptr:u64]`
@@ -1377,39 +1409,30 @@ fn bpf_cmd_map_lookup_elem(attr: u64, size: u64) -> i64 {
     if size < 20 || attr == 0 {
         return -(22i64);
     }
-    let attr_ptr = attr as *const u64;
-    // SAFETY: attr 指针由 syscall 入口保证有效, size 已校验
-    let (map_fd, key_ptr, val_ptr) = unsafe {
-        (
-            crate::privileged::glue::low_u32_from_u64(core::ptr::read_unaligned(attr_ptr)),
-            core::ptr::read_unaligned(attr_ptr.add(1)),
-            core::ptr::read_unaligned(attr_ptr.add(2)),
-        )
+    let need = usize::try_from(size).unwrap_or(usize::MAX).min(32);
+    let Some(buf) = bpf_read_attr(attr, need) else {
+        return BPF_EFAULT;
     };
-    // 获取 map 的 key_size
-    let key_size = {
+    if need < 24 {
+        return -(22i64);
+    }
+    let map_fd = attr_u32(&buf, 0);
+    let key_ptr = attr_u64(&buf, 8);
+    let val_ptr = attr_u64(&buf, 16);
+    let (key_size, val_size) = {
         let maps = bpf_subsystem().maps.lock();
         match maps.get(&map_fd) {
-            Some(m) => m.def().key_size as usize,
+            Some(m) => (m.def().key_size as usize, m.def().value_size as usize),
             None => return -(9i64),
         }
     };
-    let val_size = {
-        let maps = bpf_subsystem().maps.lock();
-        match maps.get(&map_fd) {
-            Some(m) => m.def().value_size as usize,
-            None => return -(9i64),
-        }
+    let Some(key) = bpf_copy_in(key_ptr, key_size) else {
+        return BPF_EFAULT;
     };
-    // SAFETY: key_ptr 由用户态传入, 大小与 map 定义一致
-    let key = unsafe { core::slice::from_raw_parts(key_ptr as *const u8, key_size) };
     let mut value = alloc::vec![0u8; val_size];
-    let result = bpf_subsystem().map_lookup_elem(map_fd, key, &mut value);
-    if result == 0 {
-        // SAFETY: val_ptr 由用户态传入, 大小与 map 定义一致
-        unsafe {
-            core::ptr::copy_nonoverlapping(value.as_ptr(), val_ptr as *mut u8, val_size);
-        }
+    let result = bpf_subsystem().map_lookup_elem(map_fd, &key, &mut value);
+    if result == 0 && !bpf_copy_out(val_ptr, &value) {
+        return BPF_EFAULT;
     }
     result
 }
@@ -1419,15 +1442,16 @@ fn bpf_cmd_map_update_elem(attr: u64, size: u64) -> i64 {
     if size < 28 || attr == 0 {
         return -(22i64);
     }
-    let attr_ptr = attr as *const u64;
-    // SAFETY: attr 指针由 syscall 入口保证有效, size 已校验
-    let (map_fd, key_ptr, val_ptr) = unsafe {
-        (
-            crate::privileged::glue::low_u32_from_u64(core::ptr::read_unaligned(attr_ptr)),
-            core::ptr::read_unaligned(attr_ptr.add(1)),
-            core::ptr::read_unaligned(attr_ptr.add(2)),
-        )
+    let need = usize::try_from(size).unwrap_or(usize::MAX).min(32);
+    let Some(buf) = bpf_read_attr(attr, need) else {
+        return BPF_EFAULT;
     };
+    if need < 24 {
+        return -(22i64);
+    }
+    let map_fd = attr_u32(&buf, 0);
+    let key_ptr = attr_u64(&buf, 8);
+    let val_ptr = attr_u64(&buf, 16);
     let (key_size, val_size) = {
         let maps = bpf_subsystem().maps.lock();
         match maps.get(&map_fd) {
@@ -1435,11 +1459,13 @@ fn bpf_cmd_map_update_elem(attr: u64, size: u64) -> i64 {
             None => return -(9i64),
         }
     };
-    // SAFETY: key_ptr/val_ptr 由用户态传入, 大小与 map 定义一致
-    let key = unsafe { core::slice::from_raw_parts(key_ptr as *const u8, key_size) };
-    // SAFETY: 同上
-    let value = unsafe { core::slice::from_raw_parts(val_ptr as *const u8, val_size) };
-    bpf_subsystem().map_update_elem(map_fd, key, value)
+    let Some(key) = bpf_copy_in(key_ptr, key_size) else {
+        return BPF_EFAULT;
+    };
+    let Some(value) = bpf_copy_in(val_ptr, val_size) else {
+        return BPF_EFAULT;
+    };
+    bpf_subsystem().map_update_elem(map_fd, &key, &value)
 }
 
 /// `BPF_MAP_DELETE_ELEM`: attr 布局 `[map_fd:u32, key_ptr:u64]`
@@ -1447,14 +1473,15 @@ fn bpf_cmd_map_delete_elem(attr: u64, size: u64) -> i64 {
     if size < 12 || attr == 0 {
         return -(22i64);
     }
-    let attr_ptr = attr as *const u64;
-    // SAFETY: attr 指针由 syscall 入口保证有效, size 已校验
-    let (map_fd, key_ptr) = unsafe {
-        (
-            crate::privileged::glue::low_u32_from_u64(core::ptr::read_unaligned(attr_ptr)),
-            core::ptr::read_unaligned(attr_ptr.add(1)),
-        )
+    let need = usize::try_from(size).unwrap_or(usize::MAX).min(32);
+    let Some(buf) = bpf_read_attr(attr, need) else {
+        return BPF_EFAULT;
     };
+    if need < 16 {
+        return -(22i64);
+    }
+    let map_fd = attr_u32(&buf, 0);
+    let key_ptr = attr_u64(&buf, 8);
     let key_size = {
         let maps = bpf_subsystem().maps.lock();
         match maps.get(&map_fd) {
@@ -1462,9 +1489,10 @@ fn bpf_cmd_map_delete_elem(attr: u64, size: u64) -> i64 {
             None => return -(9i64),
         }
     };
-    // SAFETY: key_ptr 由用户态传入, 大小与 map 定义一致
-    let key = unsafe { core::slice::from_raw_parts(key_ptr as *const u8, key_size) };
-    bpf_subsystem().map_delete_elem(map_fd, key)
+    let Some(key) = bpf_copy_in(key_ptr, key_size) else {
+        return BPF_EFAULT;
+    };
+    bpf_subsystem().map_delete_elem(map_fd, &key)
 }
 
 /// `BPF_PROG_LOAD`: attr 布局 `[prog_type:u32, insn_cnt:u32, insns_ptr:u64, name:u64]`
@@ -1472,22 +1500,34 @@ fn bpf_cmd_prog_load(attr: u64, size: u64) -> i64 {
     if size < 24 || attr == 0 {
         return -(22i64);
     }
-    let attr_ptr = attr as *const u64;
-    // SAFETY: attr 指针由 syscall 入口保证有效, size 已校验
-    let (prog_type, insn_cnt, insns_ptr) = unsafe {
-        let lo = crate::privileged::glue::low_u32_from_u64(core::ptr::read_unaligned(attr_ptr));
-        let hi = core::ptr::read_unaligned(attr_ptr.add(0)) >> 32;
-        (lo, hi as u32, core::ptr::read_unaligned(attr_ptr.add(1)))
+    let need = usize::try_from(size).unwrap_or(usize::MAX).min(32);
+    let Some(buf) = bpf_read_attr(attr, need) else {
+        return BPF_EFAULT;
     };
-    let Some(pt) = BpfProgType::from_u32(prog_type) else {
+    if need < 16 {
+        return -(22i64);
+    }
+    let Some(pt) = BpfProgType::from_u32(attr_u32(&buf, 0)) else {
         return -(22i64);
     };
+    let insn_cnt = attr_u32(&buf, 4);
+    let insns_ptr = attr_u64(&buf, 8);
     if insn_cnt == 0 || insn_cnt > BPF_MAX_INSNS {
         return -(22i64);
     }
-    // SAFETY: insns_ptr 由用户态传入, insn_cnt 已校验范围
-    let insns_slice =
-        unsafe { core::slice::from_raw_parts(insns_ptr as *const BpfInsn, insn_cnt as usize) };
-    let insns: Vec<BpfInsn> = insns_slice.to_vec();
+    let total = (insn_cnt as usize) * core::mem::size_of::<BpfInsn>();
+    let Some(raw) = bpf_copy_in(insns_ptr, total) else {
+        return BPF_EFAULT;
+    };
+    let mut insns = Vec::with_capacity(insn_cnt as usize);
+    let chunk_size = core::mem::size_of::<BpfInsn>();
+    for chunk in raw.chunks_exact(chunk_size) {
+        insns.push(BpfInsn {
+            op: chunk[0],
+            dst_reg: chunk[1],
+            off: i16::from_ne_bytes([chunk[2], chunk[3]]),
+            imm: i32::from_ne_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]),
+        });
+    }
     bpf_subsystem().prog_load(pt, insns)
 }

@@ -146,9 +146,44 @@ pub mod raw {
     // ============= 用户态读写助手（I4 安全代理，自带完整判据） =============
     //
     // 下列助手是该模块内用户内存访问的**单一入口**: 每个函数自行执行
-    // `userptr::validate_user_buf` / `validate_user_aligned` 判据并以
-    // `smap_begin` / `smap_end` 包裹访问, 调用方无需 (也不应) 重复校验.
-    // 判据缺失时返回 `None` / `false`, 不产生任何用户内存访问.
+    // `userptr::validate_*` 判据后经 `copy_from_user` / `copy_to_user`
+    // (逐页翻译 + 直射区别名) 访问, 调用方无需 (也不应) 重复校验.
+    // 内核路径不再解引用用户 VA, 也不依赖 kview 的用户镜像 (批次 8);
+    // host 构建无页表模型, 保留宿主 memcpy 语义 (只锁判据面).
+
+    /// 经页表遍历把用户区间读入内核缓冲 (host 构建为宿主 memcpy).
+    fn read_user_bytes(ptr: u64, buf: &mut [u8]) -> bool {
+        #[cfg(feature = "host-test")]
+        {
+            // SAFETY: host 测试无页表模型, 按字节 memcpy 自宿主内存
+            // (区间判据已由各助手在进入前给出).
+            unsafe {
+                core::ptr::copy_nonoverlapping(ptr as *const u8, buf.as_mut_ptr(), buf.len());
+            }
+            true
+        }
+        #[cfg(not(feature = "host-test"))]
+        {
+            crate::privileged::mm::copy_user::copy_from_user(buf, ptr, buf.len()).is_ok()
+        }
+    }
+
+    /// 经页表遍历把内核缓冲写入用户区间 (host 构建为宿主 memcpy).
+    fn write_user_bytes(ptr: u64, bytes: &[u8]) -> bool {
+        #[cfg(feature = "host-test")]
+        {
+            // SAFETY: host 测试无页表模型, 按字节 memcpy 到宿主内存
+            // (区间判据已由各助手在进入前给出).
+            unsafe {
+                core::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr as *mut u8, bytes.len());
+            }
+            true
+        }
+        #[cfg(not(feature = "host-test"))]
+        {
+            crate::privileged::mm::copy_user::copy_to_user(ptr, bytes, bytes.len()).is_ok()
+        }
+    }
 
     /// 读一个 u64 用户值; 判据不满足 (NULL/越界/回绕/未映射/未对齐) 返回 `None`.
     ///
@@ -158,14 +193,11 @@ pub mod raw {
         if !crate::privileged::userptr::validate_user_aligned::<u64>(ptr) {
             return None;
         }
-        // SAFETY: 上方已校验该地址的 8 字节区间合法且已映射, 且对齐到 8;
-        // smap_begin/end 临时取消/恢复 CR4.SMAP 对用户页的拦截.
-        // read_volatile 只读按值取, 不构造引用.
-        unsafe {
-            crate::privileged::mm::copy_user::smap_begin();
-            let v = core::ptr::read_volatile(ptr as *const u64);
-            crate::privileged::mm::copy_user::smap_end();
-            Some(v)
+        let mut buf = [0u8; 8];
+        if read_user_bytes(ptr, &mut buf) {
+            Some(u64::from_ne_bytes(buf))
+        } else {
+            None
         }
     }
 
@@ -175,13 +207,7 @@ pub mod raw {
         if !crate::privileged::userptr::validate_user_writable_aligned::<u64>(ptr) {
             return false;
         }
-        // SAFETY: 上方已校验对齐 + 已映射 + 逐页可写; write_volatile 只写按值, 不构造引用.
-        unsafe {
-            crate::privileged::mm::copy_user::smap_begin();
-            core::ptr::write_volatile(ptr as *mut u64, val);
-            crate::privileged::mm::copy_user::smap_end();
-        }
-        true
+        write_user_bytes(ptr, &val.to_ne_bytes())
     }
 
     /// 写两个 u64 到用户地址 (用于 rlimit cur/max); 判据不满足返回 `false`.
@@ -192,15 +218,10 @@ pub mod raw {
         {
             return false;
         }
-        // SAFETY: 上方已校验 16 字节区间合法且已映射; 两次 write_volatile 均只写按值.
-        unsafe {
-            let p = ptr as *mut u64;
-            crate::privileged::mm::copy_user::smap_begin();
-            core::ptr::write_volatile(p, cur);
-            core::ptr::write_volatile(p.add(1), max);
-            crate::privileged::mm::copy_user::smap_end();
-        }
-        true
+        let mut buf = [0u8; 16];
+        buf[..8].copy_from_slice(&cur.to_ne_bytes());
+        buf[8..].copy_from_slice(&max.to_ne_bytes());
+        write_user_bytes(ptr, &buf)
     }
 
     /// 复制结构体到用户地址（repr(C) 类型）; 判据不满足返回 `false`.
@@ -208,14 +229,12 @@ pub mod raw {
         if !crate::privileged::userptr::validate_user_writable_aligned::<T>(dst) {
             return false;
         }
-        // SAFETY: 上方已校验 size_of::<T>() 字节区间合法、已映射且逐页可写, 且 dst
-        // 对齐到 align_of::<T>(); write_volatile 只写按值.
-        unsafe {
-            crate::privileged::mm::copy_user::smap_begin();
-            core::ptr::write_volatile(dst as *mut T, *src);
-            crate::privileged::mm::copy_user::smap_end();
-        }
-        true
+        let size = core::mem::size_of::<T>();
+        // SAFETY: `src` 是有效 `T` 引用, 按 `size_of::<T>()` 字节视作只读切片,
+        // 生命周期限于本调用; `T: Copy` 按值复制, 不产生跨线程别名.
+        let bytes =
+            unsafe { core::slice::from_raw_parts(core::ptr::from_ref(src).cast::<u8>(), size) };
+        write_user_bytes(dst, bytes)
     }
 
     /// Safe 包装: 在 functions 层用, 写一个 repr(C) 结构体到 user 指针.
@@ -243,20 +262,18 @@ pub mod raw {
 
     /// Safe 包装: 从 user 指针读一个 repr(C) 结构体.
     ///
-    /// 内部先做完整区间判据后读; 结构体按 `read_unaligned` 读取, 故不要求对齐.
+    /// 先做区间判据, 再经页表遍历拷入 `dst` (host 构建为宿主 memcpy);
+    /// 不要求对齐, 结果按值写入内核侧 `dst`.
     pub fn read_struct_from_user<T: Copy>(src_ptr: u64, dst: &mut T) -> bool {
-        let size = core::mem::size_of::<T>() as u64;
-        if src_ptr == 0 || !check_user_buf(src_ptr, size) {
+        let size = core::mem::size_of::<T>();
+        if src_ptr == 0 || !check_user_buf(src_ptr, size as u64) {
             return false;
         }
-        // SAFETY: check_user_buf 已校验 size_of::<T>() 字节区间合法且已映射;
-        // read_unaligned 不要求对齐, 结果按值写入内核侧 dst.
-        unsafe {
-            crate::privileged::mm::copy_user::smap_begin();
-            *dst = core::ptr::read_unaligned(src_ptr as *const T);
-            crate::privileged::mm::copy_user::smap_end();
-        }
-        true
+        // SAFETY: `dst` 是有效 `T` 引用, 按 `size_of::<T>()` 字节视作可写切片,
+        // 独占借用 (`&mut T`); 用户源经页表遍历后拷入, 不构造用户侧引用.
+        let bytes =
+            unsafe { core::slice::from_raw_parts_mut(core::ptr::from_mut(dst).cast::<u8>(), size) };
+        read_user_bytes(src_ptr, bytes)
     }
 
     // ============= 设备输入抽象 =============
@@ -302,20 +319,17 @@ pub mod raw {
 
     /// 从用户指针读一个 u64. None 表示失败.
     ///
-    /// 内部执行完整区间判据 (含已映射) 后以 `read_unaligned` 读取 (不要求对齐),
-    /// 并以 `smap_begin` / `smap_end` 包裹访问.
+    /// 内部执行完整区间判据 (含已映射), 再经页表遍历读取 (不要求对齐).
     #[must_use]
     pub fn read_u64_from_user(src_ptr: u64) -> Option<u64> {
         if src_ptr == 0 || !check_user_buf(src_ptr, 8) {
             return None;
         }
-        // SAFETY: check_user_buf 已校验 8 字节区间合法且已映射; read_unaligned
-        // 不要求对齐; smap_begin/end 取消/恢复 CR4.SMAP 对用户页的拦截.
-        unsafe {
-            crate::privileged::mm::copy_user::smap_begin();
-            let v = core::ptr::read_unaligned(src_ptr as *const u64);
-            crate::privileged::mm::copy_user::smap_end();
-            Some(v)
+        let mut buf = [0u8; 8];
+        if read_user_bytes(src_ptr, &mut buf) {
+            Some(u64::from_ne_bytes(buf))
+        } else {
+            None
         }
     }
 
