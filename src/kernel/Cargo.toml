@@ -68,6 +68,8 @@ dns-selftest = ["kernel-privileged/dns-selftest"]
 # 供 host-tests 经 edgine 壳引用 functions 真实源码.
 host-test = ["kernel-privileged/host-test", "kernel-functions/host-test"]
 kernel_test = ["kernel-privileged/kernel_test", "kernel-functions/kernel_test"]
+# 诊断 feature: kview 零用户镜像实验 (见 privileged/mm/vmm_x86_64.rs).
+kview-zero-mirror = ["kernel-privileged/kview-zero-mirror"]
 fault_injection = ["kernel-privileged/fault_injection"]
 smp = ["kernel-privileged/smp"]
 net = ["kernel-privileged/net"]

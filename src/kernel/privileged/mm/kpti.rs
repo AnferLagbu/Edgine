@@ -989,7 +989,7 @@ pub(super) unsafe fn map_kpti_data_pages(user_pml4: *mut u64) {
         }
     }
 
-    // 3. 逐 CPU: GDT 头区 (GDT entries + TSS + SyscallPerCpu) 与各栈顶页
+    // 3. 逐 CPU: GDT 头区 (GDT entries + TSS + `SyscallPerCpu`) 与各栈顶页
     //
     //    GDT 头区页: CPU 取段描述符 / TSS 里的 RSP0/IST 需要; `GS_BASE` 取
     //    `&gdt.syscall` 原始指针值 —— D-2 前置后 BSP 静态实例为高半区
@@ -1059,6 +1059,41 @@ pub(super) unsafe fn map_kpti_data_pages(user_pml4: *mut u64) {
     // F-A: 该页现已映射进每份用户页表, 发布全局内核根表供汇编入口无依赖读取.
     super::publish_kernel_root_for_entry();
 }
+
+/// 把逐 CPU 的 GDT 头区 (GDT entries + TSS + `SyscallPerCpu`) 以**低半区恒等**
+/// 别名映射进给定页表, 不映射 `KERNEL_BASE` / 链接镜像别名 (调用方的页表已
+/// 自带高半区内核映射).
+///
+/// 零镜像 kview 专用: GDT/TSS 的运行时基址仍是低物理地址 (`GDTR`/`TR` 取
+/// `0x1FF80000` 一带), 若 kview 低半区只剩骨架, CPU 首次取描述符/TSS 即 #PF.
+/// 只映射内核数据页 (leaf U=0), 不镜像任何用户页.
+///
+/// # Safety
+///
+/// `user_pml4` 须是有效页表根虚拟地址; 调用方持 `VMM_LOCK` (或 boot 单线程).
+#[cfg(not(feature = "host-test"))]
+pub(super) unsafe fn map_gdt_head_identity(user_pml4: *mut u64) {
+    const FLAGS: u64 = 0x3; // PRESENT | WRITABLE, 不设 USER
+    let cpu_count = crate::privileged::smp::get_cpu_count().max(1);
+    // SAFETY: `user_pml4` 由本函数唯一调用点传入已构建的 kview 根表; GDT 头区
+    // 地址来自 `per_cpu_gdt_head_range` 的静态布局, 页对齐; 调用期间持 `VMM_LOCK`,
+    // kview 尚未发布, 无并发修改.
+    unsafe {
+        for cpu in 0..cpu_count {
+            let (head_start, head_end) = crate::privileged::arch::gdt::per_cpu_gdt_head_range(cpu);
+            let mut p = head_start & !(PAGE_SIZE - 1);
+            let end = (head_end + PAGE_SIZE - 1) & !(PAGE_SIZE - 1);
+            while p < end {
+                map_text_page(user_pml4, p, p, FLAGS, "GDT head LMA (kview skeleton)");
+                p += PAGE_SIZE;
+            }
+        }
+    }
+}
+
+/// host-test 桩: 无页表上下文, 零镜像 kview 不在此维构建.
+#[cfg(feature = "host-test")]
+pub(super) unsafe fn map_gdt_head_identity(_user_pml4: *mut u64) {}
 
 // ── 测试辅助 (host-tests) ────────────────────────────────────────
 

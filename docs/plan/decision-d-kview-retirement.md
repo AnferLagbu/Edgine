@@ -220,6 +220,21 @@
 - **未决**：① `user_proc.rs` 的 `write_user_byte` / `write_user_u64` 走 `vmm_get_physical_in_table` + `KERNEL_BASE` 别名, 无 pin, 存在 unmap 竞态（PA 生命周期）——本批次未动, 需独立评估; ② kview 机制本身仍镜像用户条目（`build_kernel_view` U/S=1）, 直访清零后其用户镜像是否还有消费者、能否缩窗/退役, 属后续架构决策; ③ BPF 解释器 helper 寄存器指针 provenance（批次 8 登记）仍为独立安全项; ④ `docs/plan/patches/` 入库与否待用户裁定.
 - 验证：`make test-unit` 293 用例全过（`ALL TESTS PASSED`）; `make test-kernel-host` 12 + 746 + 660 用例 0 failed; `make test-host` 全绿; 双架构 clippy pedantic + feature 维（kernel_test / host-test）+ host-tests clippy pedantic 全绿; 双架构 `ci/build.sh` 各 2 passed / 0 failed; `ci/audit.sh full` 全绿（0 ✗）。
 
+### 批次 10（xv6 零镜像实验：kview 用户镜像可整体移除，2026-11-30）
+
+- **目的**：批次 9 已把全部用户内存访问收敛到 `copy_*_user` / `UserReadPtr` / `UserWritePtr` / `read_struct_from_user` / `copy_user_cstr` / `load_user_u32_acquire`。本批次验证：kview 不再镜像任何**用户页**时，启动、双核、KPTI、glibc/musl/wasm、网络 e2e 是否仍全绿，为「退役 kview 用户镜像、改 xv6 式内核页表」提供 go/no-go 证据。
+- **开关**：新增诊断 feature `kview-zero-mirror`（`src/kernel/Cargo.toml` → `kernel-privileged/kview-zero-mirror`），默认 **off**，出货行为不变。`vmm_x86_64::KVIEW_ZERO_USER_MIRROR` 为 `AtomicBool`（非 `const`，避免 feature 构建下 `sync` 早退后的代码被判 unreachable 触发 0 warning 门禁）。
+- **零镜像口径**：`build_kernel_view_for_user_root_locked` 跳过 `PML4[1..256)` 与低半区 PDPT/PD 镜像，kview 低半区只保留 `PML4[0] → 私有 PDPT → 私有 PD` 骨架；`sync_kernel_view_locked` 直接早退，不再同步用户页表。**不是「低半区全空」**：仍映射内核必需的 GDT 头区/TSS 恒等页（见下），leaf `U=0`，用户态不可达。
+- **实验暴露的两处真实依赖（均已修）**：
+  1. **boot 栈上的提前切 kview**：`user_proc::enter()` 在 `enter_user_asm` 之前调用 `Vmm::switch_page_table(kernel_root)`，随后在 boot 栈（低半区 VMA==PA）上 `ret` 读 `0x12cd38` → #PF。修复：删除该提前切换；`enter_user_asm` 改为**先 `mov cr3, rax` 切到用户页表、再在用户栈构建 iretq 帧**（用户页表已映射 trampoline 段与用户栈）。首进程进入路径不再依赖 kview 低半区。
+  2. **GDT/TSS 低恒等页缺失**：CPU 按 `GDTR`/`TR` 的低物理基址（BSP `0x2BF000`、AP `0x1FF80000` 一带）取描述符，零镜像后 kview 无该页 → `GS:[0x10]` 写 `0x1FF800F0` #PF。修复：新增 `kpti::map_gdt_head_identity`，逐 CPU 以 `PRESENT|WRITABLE`、**不设 USER** 映射 GDT 头区/TSS 恒等页；这是内核数据页，不是用户镜像。
+- **验证（QEMU TCG x86_64，2026-11-30）**：
+  - `KERNEL_FEATURES=kview-zero-mirror bash scripts/qemu_boot_test.sh x86_64`：**1/1 通过、0 ✗**；KPTI-09 EL0 高半区拒绝、K-00 TLS、K-07a 线程组、D7 S1、A-10 信号、EEVDF、glibc D7 G0/G1/G2/G3/G4/C1/L1、wasm W-7、双核 EL0（cpu=0/1）、DHCPv6、TCP/UDP e2e 全部通过。
+  - 默认构建（feature off）同一 QEMU 腿：1/1 通过、0 ✗（证明 `enter_user_asm` 重排与删除提前切 kview 对存量镜像无回归）。
+  - `make test-unit`：294/294；`make test-host`：1688；`make test-kernel-host`：1418；双架构 `ci/build.sh`：各 2 passed / 0 failed。
+- **结论**：在测试矩阵内，kview 用户镜像已无运行时消费者；零用户镜像的 xv6 路线**可行**。剩余生产化工作不是「能不能」，而是「怎么收尾」：把 feature 转默认、删除镜像/同步代码与镜像形状锁、把 `get_current_pml4` 从 kview 反查改为显式保存的用户根、复核 AP GDT 重定位后的恒等映射刷新，并跑完整七门槛。
+- **未决**：① 是否现在转默认（用户拍板）；② AP GDT 在 `gdt_init` 后若换页，`map_gdt_head_identity` 的 boot 时快照需增量刷新；③ 零镜像下 `map_gdt_head_identity` 仍是低半区内核映射，若未来要求「低半区绝对零映射」，需把 GDT/TSS 基址整体高半区化。
+
 ## 决策点
 
 - **裁定 A（已裁定：接受）**：D-1 作为决策 D 的最小闭环；D-2 只作为后续可选形态，不阻塞 K-08 解除。

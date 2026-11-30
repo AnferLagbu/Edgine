@@ -113,6 +113,19 @@ const KVIEW_TAG_IN_USER: u64 = 0b010;
 /// kview 根表槽 511 中互指值的标记: `用户根表物理地址 | 0b100` (双向 O(1) 解析).
 const KVIEW_TAG_IN_KVIEW: u64 = 0b100;
 
+/// 诊断开关: kview 零用户镜像实验.
+///
+/// `true` 时 kview 只保留低半区骨架 (`PML4[0] → 私有 PDPT → 私有 PD`)
+/// 与高半区内核映射, **不镜像任何用户页条目**; 内核态访问用户内存一律
+/// 经 `copy_*_user` 的逐页翻译 + 直接映射. 用于验证"kview 用户镜像可整体
+/// 移除"这一 xv6 路线前提, 不是出货默认 (默认 `false` 保持原镜像语义).
+///
+/// 由 `KERNEL_FEATURES=kview-zero-mirror` 点亮, 见 `src/kernel/Cargo.toml`.
+///
+/// 用原子而非 `const` 持有: 后者在 feature 构建下会被常量折叠, 使 `sync` 的
+/// 早退之后的代码被 rustc 判为 unreachable, 触发 0 warning 门禁.
+static KVIEW_ZERO_USER_MIRROR: AtomicBool = AtomicBool::new(cfg!(feature = "kview-zero-mirror"));
+
 /// 从关联槽原值解出帧物理地址; 标记或帧号不符返回 `None`.
 ///
 /// 纯函数 (不触页表), host 侧可直接做分类判据回归锁.
@@ -149,6 +162,53 @@ unsafe impl Sync for VirtualMemoryManager {}
 impl Default for VirtualMemoryManager {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+/// 把用户根表低半区 (`PML4[1..256)` + `PDPT[1..]` + `PD[0..]`) 镜像进 kview.
+///
+/// 仅零镜像关闭时调用; 零镜像开启时 kview 低半区只保留骨架 + 内核 GDT 恒等页.
+///
+/// # Safety
+///
+/// `user_pml4_v` 须指向有效用户根表; `kview`/`kview_pdpt`/`kview_pd` 须指向
+/// 刚分配且已清零的 kview 私有页; 调用方持 `VMM_LOCK`, kview 尚未发布,
+/// 无并发读写.
+unsafe fn mirror_user_low_half_into_kview(
+    user_pml4_v: *const u64,
+    kview: *mut u64,
+    kview_pdpt: *mut u64,
+    kview_pd: *mut u64,
+) {
+    // SAFETY: `user_pml4_v` 指向已注册的用户根表; `kview`/`kview_pdpt`/`kview_pd`
+    // 是 `build_kernel_view_for_user_root_locked` 刚分配的私有页; 调用期间持
+    // `VMM_LOCK`, kview 未发布, 无并发读写.
+    unsafe {
+        for i in 1..256usize {
+            let entry = user_pml4_v.add(i).read_volatile();
+            kview.add(i).write_volatile(entry);
+        }
+        let user_pml4e0 = user_pml4_v.read_volatile();
+        if user_pml4e0 & PAGE_PRESENT != 0 {
+            let user_pdpt = PhysAddr(user_pml4e0 & PHYS_ADDR_MASK).to_virt().0 as *const u64;
+            for j in 1..512usize {
+                let entry = user_pdpt.add(j).read_volatile();
+                if entry & PAGE_PRESENT != 0 {
+                    kview_pdpt.add(j).write_volatile(entry);
+                }
+            }
+            let user_pdpte0 = user_pdpt.add(0).read_volatile();
+            if user_pdpte0 & PAGE_PRESENT != 0 && user_pdpte0 & PAGE_HUGE == 0 {
+                let user_pd = PhysAddr(user_pdpte0 & PHYS_ADDR_MASK).to_virt().0 as *const u64;
+                for k in 0..512usize {
+                    let entry = user_pd.add(k).read_volatile();
+                    if entry & PAGE_PRESENT != 0 {
+                        kview_pd.add(k).write_volatile(entry);
+                    }
+                }
+            }
+            // 1GiB 大页已在构建前置守卫 fail-closed 拒绝 (D-1), 此处无需兜底.
+        }
     }
 }
 
@@ -1275,38 +1335,22 @@ impl VirtualMemoryManager {
 
             // 3. kview 根表: [0] 私有 PDPT; [1..256) 镜像用户 PML4E;
             //    [256..511) 拷贝内核高半区 (511 留给互指标记).
+            //    零镜像实验跳过 [1..256) —— kview 低半区只留骨架, 不承载用户映射.
             let kernel_pml4_v = PhysAddr(kernel_pml4_phys).to_virt().0 as *const u64;
             kview
                 .add(0)
                 .write_volatile(PAGE_PRESENT | PAGE_WRITABLE | pdpt_phys.as_u64());
-            for i in 1..256usize {
-                let entry = user_pml4_v.add(i).read_volatile();
-                kview.add(i).write_volatile(entry);
+            if !KVIEW_ZERO_USER_MIRROR.load(Ordering::Relaxed) {
+                // SAFETY: 四个页表指针均由本函数刚分配/入参契约保证有效; 用户根表
+                // 只读遍历, kview 私有表尚未发布; 持 VMM_LOCK, 无并发修改.
+                mirror_user_low_half_into_kview(user_pml4_v, kview, kview_pdpt, kview_pd);
             }
             core::ptr::copy_nonoverlapping(kernel_pml4_v.add(256), kview.add(256), 255);
 
-            // 4. 低半区 PDPT / PDE 镜像 (仅用户根表 PML4[0] 存在时): present 条目
-            //    原值镜像, 无映射处保持 0.
-            let user_pml4e0 = user_pml4_v.read_volatile();
-            if user_pml4e0 & PAGE_PRESENT != 0 {
-                let user_pdpt = PhysAddr(user_pml4e0 & PHYS_ADDR_MASK).to_virt().0 as *const u64;
-                for j in 1..512usize {
-                    let entry = user_pdpt.add(j).read_volatile();
-                    if entry & PAGE_PRESENT != 0 {
-                        kview_pdpt.add(j).write_volatile(entry);
-                    }
-                }
-                let user_pdpte0 = user_pdpt.add(0).read_volatile();
-                if user_pdpte0 & PAGE_PRESENT != 0 && user_pdpte0 & PAGE_HUGE == 0 {
-                    let user_pd = PhysAddr(user_pdpte0 & PHYS_ADDR_MASK).to_virt().0 as *const u64;
-                    for k in 0..512usize {
-                        let entry = user_pd.add(k).read_volatile();
-                        if entry & PAGE_PRESENT != 0 {
-                            kview_pd.add(k).write_volatile(entry);
-                        }
-                    }
-                }
-                // 1GiB 大页已在构建前置守卫 fail-closed 拒绝 (D-1), 此处无需兜底.
+            // 4.5 零镜像实验: kview 低半区只保留内核必需的 GDT 头区/TSS 恒等页
+            //     (CPU 按 GDTR/TR 的低物理基址取描述符). 用户页一律不镜像.
+            if KVIEW_ZERO_USER_MIRROR.load(Ordering::Relaxed) {
+                super::kpti::map_gdt_head_identity(kview);
             }
 
             // 5. 双向关联标记 (bit0=0 ⇒ 硬件视为非 present).
@@ -1319,9 +1363,14 @@ impl VirtualMemoryManager {
         }
 
         crate::klog_boot_info!(
-            "[VMM] kview build: user_cr3={:#X} kview={:#X} identity_window=none (D-2 prong-3 retired)",
+            "[VMM] kview build: user_cr3={:#X} kview={:#X} identity_window=none user_mirror={}",
             user_pml4,
-            kview_phys.as_u64()
+            kview_phys.as_u64(),
+            if KVIEW_ZERO_USER_MIRROR.load(Ordering::Relaxed) {
+                "none"
+            } else {
+                "full"
+            }
         );
         Some(kview_phys.as_u64())
     }
@@ -1335,6 +1384,11 @@ impl VirtualMemoryManager {
     /// boot 恒等兜底), 绝不留悬垂表指针 (被拆的 PD/PT 帧随即进入延迟释放链, 不能
     /// 再次解引用).
     fn sync_kernel_view_locked(user_pml4: u64, virt: VirtAddr) {
+        if KVIEW_ZERO_USER_MIRROR.load(Ordering::Relaxed) {
+            // 零镜像实验: kview 低半区无用户条目, 无结构可同步; 叶子 PTE 也只在
+            // 用户页表中, 不共享.
+            return;
+        }
         let Some(kview) = kernel_view_for_user_root(user_pml4) else {
             return;
         };

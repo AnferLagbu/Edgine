@@ -1411,10 +1411,9 @@ impl UserProcManager {
             let kernel_root = crate::privileged::mm::kernel_view_for_user_root(cr3)
                 .unwrap_or_else(crate::privileged::mm::get_kernel_pml4);
             crate::privileged::arch::gdt::gdt_set_kernel_cr3(kernel_root);
-            // `enter_user_asm` 切栈到用户栈后、切 CR3 之前要在用户栈上构建
-            // iretq 帧 —— 该栈映射只在用户根表 (及其 kview 镜像) 内. 双写退役后
-            // 全局内核表低半区不再镜像用户映射, 故必须先切到 kview 再进入.
-            crate::privileged::mm::Vmm::switch_page_table(kernel_root);
+            // CR3 由 `enter_user_asm` 在构建 iretq 帧前直接切到用户页表; 此处
+            // 不再提前切 kview —— 当前仍运行在 boot 栈 (低半区恒等 VA), 零镜像
+            // kview 不含该映射, 提前切换会在函数返回时 #PF.
         }
         // aarch64 无 per-CPU 用户页表 CR3 更新路径 (cr3 仅参与上方日志)
         #[cfg(not(target_arch = "x86_64"))]

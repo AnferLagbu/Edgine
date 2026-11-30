@@ -619,47 +619,6 @@ enter_user_asm:
     // 切换到用户栈 (CPL=0, 仍可访问高半区)
     mov rsp, r8
 
-    // 在用户栈构建 iretq 帧
-    // ⚠ 关键修复 (TRACK-INIT-RING3):
-    // iretq 帧必须在用户栈上, 而非内核栈.
-    // 原因: 切换 CR3 到 USER_PML4 后, 内核栈页面没有 USER 位,
-    // iretq 尝试从内核栈读取帧数据会触发 #PF.
-    // P2.B + F-13 (DECISION-051 简化方案): SS = 用户数据段 (DPL=3).
-    // 字节长度与原 push 0x1B 一致 (2 字节), 避免 label 偏移重定义.
-    // 单一来源: src/kernel/privileged/link/x86_64.ld SELECTOR_USER_DATA_RPL3 与
-    // gdt.rs pub const SELECTOR_USER_DATA 同步 (host-tests 校验).
-    push 0x1B    // SS (用户数据段)
-    
-    
-    push r8             // RSP (用户栈, 当前 RSP 值)
-    
-    
-    push 0x202          // RFLAGS (IF 位)
-    
-    
-    # P2.B + F-13 (DECISION-051 简化方案): CS = 用户代码段 (DPL=3).
-    # 字节长度与原始 push 0x23 (2 字节) 一致, 避免 label 偏移重定义.
-    # 单一来源: src/kernel/privileged/link/x86_64.ld SELECTOR_USER_CODE_RPL3
-    # 与 gdt.rs pub const SELECTOR_USER_CODE 同步 (host-tests 校验).
-    push 0x23    // CS (用户代码段)
-    
-    
-    push r12            // RIP (用户入口, 使用保存的 r12)
-
-    # ── Phase 3: 首进程 iretq 帧最终校验 ──────────────────────────────
-    cmp WORD PTR [rsp + 8], 0x23
-    jne .bad_user_frame
-    cmp QWORD PTR [rsp], 0x400000
-    jb .bad_user_frame
-    jmp .user_frame_ok
-.bad_user_frame:
-    mov rdi, 5
-    mov rsi, rsp
-    call iretq_bad_frame
-    ud2
-.user_frame_ok:
-    
-
     // ═══ 关键修复 (TRACK-INIT-RING3): 更新 SyscallPerCpu.user_pml4 ═══
     // 中断/异常返回路径使用 [gs:USER_PML4_OFF] 切换回用户页表.
     // 若不更新, 仍为 KPTI 初始化时的共享页表, 非当前进程的专用页表,
@@ -695,9 +654,32 @@ enter_user_asm:
     mov gs, cx
     
 
+    // ⚠ 关键修复 (TRACK-INIT-RING3):
+    // 先切 CR3 到用户页表, 再在用户栈上构建 iretq 帧.
+    // 零镜像实验下 kview 不再映射任何用户页 —— 若仍按旧顺序在 kview 下写用户栈,
+    // 首次进入用户态即 #PF. 用户页表已映射本 trampoline 段
+    // (map_text_region_in_user_pml4) 与用户栈, 故切后仍可取指/压帧.
+    // rax 保存 user_cr3.
+    mov cr3, rax
+
+    // 在用户栈构建 iretq 帧
+    // ⚠ 关键修复 (TRACK-INIT-RING3):
+    // iretq 帧必须在用户栈上, 而非内核栈.
+    // 原因: 切换 CR3 到 USER_PML4 后, 内核栈页面没有 USER 位,
+    // iretq 尝试从内核栈读取帧数据会触发 #PF.
+    // P2.B + F-13 (DECISION-051 简化方案): SS = 用户数据段 (DPL=3).
+    // 单一来源: src/kernel/privileged/link/x86_64.ld SELECTOR_USER_DATA_RPL3 与
+    // gdt.rs pub const SELECTOR_USER_DATA 同步 (host-tests 校验).
+    push 0x1B    // SS (用户数据段)
+    push r8      // RSP (用户栈, 当前 RSP 值)
+    push 0x202   // RFLAGS (IF 位)
+    push 0x23    // CS (用户代码段, 见 SELECTOR_USER_CODE)
+    push r12     // RIP (用户入口, 使用保存的 r12)
+
     // ── 用户态 TLS 基址 (IA32_FS_BASE) ────────────────────────────────
-    // `mov fs` 会把 FS 基址重置为描述符基址 (0), 故必须在段装载之后写 MSR.
+    // `mov fs` 已把 FS 基址重置为描述符基址 (0), 故必须在段装载之后写 MSR.
     // r13 = tls_base; rax 此时仍持有 user_cr3, 借 r8/r9 暂存 rax/rdx.
+    // 帧已压栈, r8 不再需要保存用户栈.
     mov r8, rax
     mov r9, rdx
     mov rax, r13
@@ -709,20 +691,6 @@ enter_user_asm:
     mov rdx, r9
     xor r8d, r8d
     xor r9d, r9d
-
-    // ⚠ 关键修复 (TRACK-INIT-RING3):
-    // 直接 fall-through 到 trampoline 后续代码.
-    // 原因: 代码顺序执行, 无需显式跳转.
-    // 高半区 VMA 已在用户页表中映射 (map_text_region_in_user_pml4),
-    // 切换 CR3 后 CPU 仍可继续执行.
-    
-
-    // ⚠ 关键修复 (TRACK-INIT-RING3):
-    // 切换 CR3 到用户页表.
-    // rax 保存 user_cr3.
-    // 高半区 VMA 已在用户页表中映射, 切换后 CPU 可继续执行.
-    mov cr3, rax
-    
 
     // 清除 rax (防止泄露)
     xor eax, eax
