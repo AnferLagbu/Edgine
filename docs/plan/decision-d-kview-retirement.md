@@ -122,6 +122,7 @@
 - **kview 恒等窗与内核体积脱钩（#67 预备步）**：`boot_identity_tables` 窗口上界改由 `boot_get_boot_region_end()`（链接 `_boot_end`=引导残留区尾）推导 → `[0,2MiB)`「引导残留窗」；私有 PD 仅拷 `[0,boundary)` 行；`sync_kernel_view_locked` 窗口外拆除/无映射写 0（不再回落 boot 恒等兜底）；kernel_end 只保 boot 就绪门，护栏降级结构性 tripwire；host 桩返回 0（fail-closed）。
 - **aarch64**：`boot_region_end_vma = _kernel_base+_boot_end` 别名修 adrp ±4GB 截断。
 - **全门禁**：test-kernel-host 659/659、test-unit QEMU 285/285、test-host、clippy 双架构 pedantic、`ci/audit.sh full` 全绿（QEMU boot 2/2 含 'VFS ready'、reboot R3）。
+- **编译产物级别名审计（D-2 前置②）已收口**：见 `docs/plan/artifact-alias-audit.md`（判定 GO）；三条不变量固化为 `host-tests/tests/artifact_alias_audit_test.rs`，其中 IDT stub 形状锁直接锁死三连故障 bug 类别。
 
 ## 决策点
 
