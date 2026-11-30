@@ -315,8 +315,9 @@ unsafe extern "C" {
     // IPI 向量 stub (0xFD TLB 失效 / 0xFE reschedule)
     fn irq253();
     fn irq254();
-    fn syscall_handler();
     fn isr0x82();
+    // `isr.asm` 仍导出 `syscall_handler` / `isr0x82` 两个标签; `syscall_handler`
+    // 不再被 IDT 引用 (系统调用只走 `syscall`), `isr0x82` 仍用于 FREG 恢复门.
 }
 
 /// 异常 stub 表 (异常向量 0-31)
@@ -412,14 +413,11 @@ pub extern "C" fn idt_init() -> i32 {
         return MODULE_INIT_FAILURE;
     }
 
-    manager.init(
-        &isr_table,
-        &irq_table,
-        stub_addr!(syscall_handler),
-        stub_addr!(isr0x82),
-    );
+    // 系统调用只走 `syscall` 指令入口; int 0x80 门不再安装.
+    // int 0x82 保留为 FREG 恢复门, 传入 `isr0x82` 地址.
+    manager.init(&isr_table, &irq_table, stub_addr!(isr0x82));
 
-    // 编程 MSI 向量 IDT 条目 (0x40-0x7F)
+    // 编程 MSI 向量 IDT 条目 (0x40-0x9F, 精确 96 个)
     manager.init_msi_idt(&msi_table);
 
     // 编程 tick 本地向量门 (TICK_VECTOR = 0x30): LAPIC 定时器由本核 LVT 直接

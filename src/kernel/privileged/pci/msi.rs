@@ -49,7 +49,7 @@
 // msi_alloc_vector/msi_free_vector 已被 functions/driver/acpi.rs 使用
 // MsixTable/MsixEntry 等类型待 NVMe/VirtIO 驱动接入后使用
 
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::{AtomicU64, Ordering};
 
 use crate::privileged::pci;
 
@@ -87,49 +87,110 @@ const MSIX_CTRL_TSIZE: u16 = 0x07FF;
 // ============================================================================
 
 /// MSI 向量分配起始 (避免与 IRQ 0-31 异常冲突)
-const MSI_VECTOR_BASE: u8 = 0x40;
+pub(crate) const MSI_VECTOR_BASE: u8 = 0x40;
 /// MSI 向量池大小 (vector 0x40-0x9F = 96 vectors, irq32-irq127)
 ///
-/// 约束链: IDT MSI stub 仅编程 vector 0x40-0x9F (isr.asm + idt/mod.rs),
-/// `register_msi_irq` 校验 irq ∈ [32,128) (idt.rs)。vector = 0x40 + bit,
-/// 若 bit ≥ 96 则 vector ≥ 0xA0 → irq ≥ 128 → `register_msi_irq` 拒绝,
-/// 分配出的 vector 不可用。故 COUNT 必须 ≤ 96 (与 IDT stub 精确一致)。
-/// 委托人所列 128 与 IDT 不一致 (2026-08-25 接手修复), 扩展 IDT stub 时同步上调。
-const MSI_VECTOR_COUNT: u8 = 96;
+/// 约束链: IDT MSI stub 只编程 vector 0x40-0x9F (= 本常量), `register_msi_irq`
+/// 校验 irq ∈ [32,128) (idt.rs)。vector = 0x40 + bit, 若 bit ≥ 96 则 vector ≥ 0xA0
+/// → irq ≥ 128 → `register_msi_irq` 拒绝, 分配出的 vector 不可用。
+/// 故 COUNT 必须 ≤ 96 (与 IDT stub 精确一致)。
+pub(crate) const MSI_VECTOR_COUNT: u8 = 96;
 
-/// 全局 MSI 向量分配位图
-static MSI_VECTORS: AtomicU32 = AtomicU32::new(0);
+/// 位图字数: 96 位 = 2 × u64.
+///
+/// 原实现用单个 `AtomicU32` 存 96 个位 —— **实测复现** (2026-11-29, `/tmp/msi_probe.rs`):
+/// 复刻原分配循环后, 前 32 次正常交出 0x40-0x5F, **第 33 次直接返回 None**
+/// (位图已是 0xffffffff); 带 `overflow-checks` 则在同一位置 panic
+/// "attempt to shift left with overflow"。
+/// 即池子真实容量只有 32 个, 0x60-0x9F 这 64 个永远发不出去。
+const MSI_WORDS: usize = 2;
+
+/// 保留向量 (相对 BASE 的位号): 0x80 → bit 0x40, 0x82 → bit 0x42.
+///
+/// `0x80` 是已删的 `int 0x80` 旧门 (系统调用只走 `syscall` 指令);
+/// `0x82` 是 FREG 恢复门 (`int 0x82`), 其门由 `IdtManager::init` 安装,
+/// `init_msi_idt` 跳过该向量。
+/// 两者**永不分配给设备**: 0x80 误用落空描述符, 0x82 只会进 FREG 路径,
+/// 不会悄悄调用某个设备处理器。
+const MSI_RESERVED_BITS: [usize; 2] = [0x40, 0x42];
+
+/// 位图的初始字: 保留位置 1, 超出 COUNT 的位也置 1 (永不分配).
+const fn initial_word(w: usize) -> u64 {
+    let mut v = 0u64;
+    // 96 位 = 字0 全 64 位 + 字1 低 32 位; 字1 高 32 位永久占用.
+    if MSI_VECTOR_COUNT as usize > 64 && w == 1 {
+        v |= u64::MAX << (MSI_VECTOR_COUNT as usize - 64);
+    }
+    let mut k = 0;
+    while k < MSI_RESERVED_BITS.len() {
+        let idx = MSI_RESERVED_BITS[k];
+        if idx / 64 == w {
+            v |= 1u64 << (idx % 64);
+        }
+        k += 1;
+    }
+    v
+}
+
+/// 全局 MSI 向量分配位图 (96 位, 低位字在前).
+static MSI_VECTORS: [AtomicU64; MSI_WORDS] = [
+    AtomicU64::new(initial_word(0)),
+    AtomicU64::new(initial_word(1)),
+];
 
 /// 分配一个 MSI 向量
 ///
 /// 返回分配的向量号, 或 None (向量耗尽).
+/// 保留向量 `0x80/0x82` 被初始位图占住, 因此永远不会返回.
 pub fn msi_alloc_vector() -> Option<u8> {
-    let mut bitmap = MSI_VECTORS.load(Ordering::Acquire);
-    loop {
-        // 找到第一个空闲位
-        let bit = (0..u32::from(MSI_VECTOR_COUNT)).find(|&i| bitmap & (1 << i) == 0)?;
-        let new_bitmap = bitmap | (1 << bit);
-        match MSI_VECTORS.compare_exchange(bitmap, new_bitmap, Ordering::AcqRel, Ordering::Acquire)
-        {
-            Ok(_) => {
-                let vector = MSI_VECTOR_BASE + crate::privileged::glue::low_u8_from_u32(bit);
+    let mut w = 0;
+    while w < MSI_WORDS {
+        loop {
+            let cur = MSI_VECTORS[w].load(Ordering::Acquire);
+            let free = !cur;
+            if free == 0 {
+                break;
+            }
+            let bit = free.trailing_zeros() as usize;
+            let idx = w * 64 + bit;
+            if idx >= usize::from(MSI_VECTOR_COUNT) {
+                break;
+            }
+            let next = cur | (1u64 << bit);
+            if MSI_VECTORS[w]
+                .compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                let vector = MSI_VECTOR_BASE + crate::privileged::glue::low_u8_from_usize(idx);
                 crate::klog_debug!(Driver, "[MSI] Allocated vector {}", vector);
                 return Some(vector);
             }
-            Err(current) => {
-                bitmap = current;
-            }
         }
+        w += 1;
     }
+    None
 }
 
-/// 释放 MSI 向量
+/// 释放一个 MSI 向量
+///
+/// 保留向量拒绝释放: 一旦释放, 设备就可能拿到 `0x80/0x82`, 重新引入
+/// 「设备 MSI 与 int 0x80 语义撞车」的隐患.
 pub fn msi_free_vector(vector: u8) {
-    let bit = u32::from(vector - MSI_VECTOR_BASE);
-    if bit < u32::from(MSI_VECTOR_COUNT) {
-        MSI_VECTORS.fetch_and(!(1 << bit), Ordering::AcqRel);
-        crate::klog_debug!(Driver, "[MSI] Freed vector {}", vector);
+    if vector < MSI_VECTOR_BASE {
+        return;
     }
+    let idx = usize::from(vector - MSI_VECTOR_BASE);
+    if idx >= usize::from(MSI_VECTOR_COUNT) {
+        return;
+    }
+    if MSI_RESERVED_BITS.contains(&idx) {
+        crate::klog_warn!(Driver, "[MSI] Refuse to free reserved vector {}", vector);
+        return;
+    }
+    let w = idx / 64;
+    let bit = idx % 64;
+    MSI_VECTORS[w].fetch_and(!(1u64 << bit), Ordering::AcqRel);
+    crate::klog_debug!(Driver, "[MSI] Freed vector {}", vector);
 }
 
 // ============================================================================
@@ -492,11 +553,54 @@ pub fn msix_unmask_vector(dev: &pci::PciDevice, config: &MsixConfig, index: u16)
 // ============================================================================
 
 #[cfg(feature = "kernel_test")]
+fn reset_msi_bitmap_for_test() {
+    let mut w = 0;
+    while w < MSI_WORDS {
+        MSI_VECTORS[w].store(initial_word(w), Ordering::SeqCst);
+        w += 1;
+    }
+}
+
+/// 全池耗尽测试: 证明 96 位位图真的覆盖全部 96 个槽位, 且保留向量不被发出.
+///
+/// 这条测试原本会失败 (旧实现 u32 位图 + COUNT=96: release 下第 33 次分配
+/// 直接返回 None ⇒ count == 32; overflow-checks 下 `1u32 << 32` panic).
+#[cfg(feature = "kernel_test")]
+fn test_msi_vector_exhaustion() -> crate::privileged::tests::TestResult {
+    use crate::privileged::tests::{TestResult, check};
+
+    reset_msi_bitmap_for_test();
+
+    let mut seen = [false; 256];
+    let mut count = 0usize;
+    let mut last = 0u8;
+    while let Some(v) = msi_alloc_vector() {
+        check!(!seen[v as usize], "vector 重复发出");
+        seen[v as usize] = true;
+        last = v;
+        count += 1;
+        if count > 200 {
+            break; // 防御: 分配器若能无限发, 这条测试必须红
+        }
+    }
+    // 96 个槽位 - 2 个保留 (0x80/0x82) = 94
+    check!(count == 94, "可分配向量数应为 94");
+    check!(!seen[0x80], "保留向量 0x80 不应被分配");
+    check!(!seen[0x82], "保留向量 0x82 不应被分配");
+    check!(last == 0x9F, "最后一个可用向量应为 0x9F");
+    check!(msi_alloc_vector().is_none(), "耗尽后应返回 None");
+
+    reset_msi_bitmap_for_test();
+    TestResult::Pass
+}
+
+#[cfg(feature = "kernel_test")]
 fn test_msi_vector_alloc_free() -> crate::privileged::tests::TestResult {
     use crate::privileged::tests::{TestResult, check};
 
-    // 重置位图
-    MSI_VECTORS.store(0, Ordering::SeqCst);
+    // 重置位图: 必须回到 initial_word (保留位/越界位为 1), 不能存 0 ——
+    // 存 0 会让 0x80/0x82 变成可分配, 也会让越界位看起来空闲.
+    reset_msi_bitmap_for_test();
 
     let v1 = msi_alloc_vector();
     check!(v1.is_some(), "alloc v1");
@@ -535,5 +639,6 @@ pub fn register_msi_tests() {
     use crate::privileged::tests::runner;
     let r = runner();
     r.register("msi", "vector_alloc_free", test_msi_vector_alloc_free);
+    r.register("msi", "vector_exhaustion", test_msi_vector_exhaustion);
     r.register("msi", "ctrl_bits", test_msi_ctrl_bits);
 }

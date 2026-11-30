@@ -29,8 +29,8 @@ use super::statistics::DetailedStatistics;
 #[cfg(target_arch = "x86_64")]
 use super::types::IdtPtr;
 use super::types::{
-    GDT_KERNEL_CODE, IDT_DPL_USER, IDT_ENTRIES, IDT_TYPE_INTERRUPT, IDT_TYPE_TRAP, IRQ_BASE,
-    IRQ_FLAG_SHARED, IdtEntry, InterruptFrame, InterruptStatistics, IrqDescriptor,
+    GDT_KERNEL_CODE, IDT_ENTRIES, IDT_TYPE_INTERRUPT, IDT_TYPE_TRAP, IRQ_BASE, IRQ_FLAG_SHARED,
+    IdtEntry, InterruptFrame, InterruptStatistics, IrqDescriptor,
 };
 use crate::privileged::sync::IrqSpinLock;
 
@@ -276,18 +276,14 @@ impl IdtManager {
     /// # Arguments
     /// * `isr_table` - ISR handler 地址表 (32 个异常)
     /// * `irq_table` - IRQ handler 地址表 (16 个 IRQ)
-    /// * `syscall_handler` - 系统调用门地址
-    /// * `isr0x82` - 恢复中断 (int 0x82) 地址
+    /// * `isr0x82` - FREG 恢复门 (`int 0x82`) 地址
+    ///
+    /// 系统调用**只有** `syscall` 指令一条入口 (见 §16), 不再安装 `int 0x80` 门;
+    /// `int 0x82` 保留给 FREG 恢复, 其门由本函数安装, `init_msi_idt` 跳过该向量.
     ///
     /// 启动顺序契约 (I-24) 的校验由 x86_64 专属的
     /// `Self::validate_boot_order` 承担, 调用方须在调用本函数前完成校验。
-    pub fn init(
-        &self,
-        isr_table: &[u64; 32],
-        irq_table: &[u64; 16],
-        syscall_handler: u64,
-        isr0x82: u64,
-    ) {
+    pub fn init(&self, isr_table: &[u64; 32], irq_table: &[u64; 16], isr0x82: u64) {
         // I-24 启动顺序契约的校验见 x86_64 专属的 `validate_boot_order`
         // (TSS init (set_ist[0..4]) 必须在 IDT init 之前完成).
 
@@ -352,29 +348,18 @@ impl IdtManager {
             );
         }
 
-        // 4. 设置系统调用门 (int 0x80, DPL=3 允许 user 调用)
+        // 4. 安装 FREG 恢复门 (`int 0x82`, IST=3 → TSS ist[2]).
         //
-        // 【实测注记 见 docs/plan/tick-stall-architecture-verdict.md §12】
-        // 该条目在 `init_msi_idt()`(0x40-0x9F) 之后会被 MSI stub 覆盖, 运行时
-        // `int 0x80` 实际进入 `irq80` 而非本 stub。此处保留原状, 不改门类型
-        // (改动在运行时不可见, 且是否会生效取决于向量段冲突的处置方式)。
-        Self::set_gate_internal(
-            &mut state,
-            0x80,
-            syscall_handler,
-            GDT_KERNEL_CODE,
-            IDT_TYPE_TRAP | IDT_DPL_USER,
-        );
-
-        // 5. 设置恢复中断 (int 0x82, freg-stack) → IDT IST=3 → TSS ist[2]
-        //    同上: 运行时被 `irq82`(ist=0) 覆盖, IST=3 实际未生效。
+        // 运行时的 0x82 曾被 `init_msi_idt` 写成 irq82 stub, 导致 `isr0x82` 与
+        // IST=3 从未生效; 现在 `init_msi_idt` 跳过 0x82, 本门得以保留.
+        // `int 0x80` 不再安装: 系统调用只走 `syscall` 指令, 且 0x80 在 MSI
+        // 分配器中永久保留, ring0 误用会落空描述符而不是设备处理器.
         state.entries[0x82] = IdtEntry::new_with_ist(
             isr0x82,
             GDT_KERNEL_CODE,
             IDT_TYPE_TRAP,
             3, // IDT IST=3 → TSS ist[2]
         );
-
         drop(state); // 释放锁，准备加载 IDT
 
         // 6. 加载 IDT 到 CPU
@@ -409,18 +394,29 @@ impl IdtManager {
         Ok(())
     }
 
-    /// 编程 MSI 向量 IDT 条目 (向量 0x40-0x9F)
+    /// 编程 MSI 向量 IDT 条目 (向量 0x40-0x9F, 共 96 个)
     ///
-    /// MSI 向量范围 0x40-0x9F 对应 irq16-irq127 (`MSI_VECTOR_BASE=0x40`),
-    /// 共 112 个 stub.
-    /// 这些 IDT 条目使用与传统 IRQ 相同的 `irq_common` 入口.
-    /// 当前 IDT stub 实际覆盖 0x40-0x9F (irq16-irq127),
-    /// 而 `MSI_VECTOR_COUNT=128` 超出此范围 (0xA0-0xBF), 驱动需在 alloc
-    /// 后验证落入实际 stub 范围.
-    pub fn init_msi_idt(&self, msi_table: &[u64; 112]) {
+    /// 实际安装 `MSI_VECTOR_COUNT - 1` 个门: `0x82` 是 FREG 恢复门, 由
+    /// [`Self::init`] 安装, 本函数跳过, 避免被 MSI stub 覆盖.
+    /// 门数量与 `irq_descriptors` 的可寻址范围 (vector 32..159 ⇒ irq 0..127) 对齐。
+    ///
+    /// 原实现按 112 个 stub 循环 (0x40-0xAF), 多装了 0xA0-0xAF 共 16 个门:
+    /// 这些向量对应 irq 128..143, 超出 `irq_descriptors[128]`, 一旦被投递就会
+    /// 在 `handle_irq` 的 `[irq as usize]` 直接越界 panic (数组索引带检查)。
+    /// MSI 分配器上限是 96, 所以这 16 个门「装得上、永远用不到」—— 纯属把
+    /// 不可达的 OOB 路径留在了 IDT 里, 现按 COUNT 精确安装.
+    pub fn init_msi_idt(&self, msi_table: &[u64]) {
+        let count = usize::from(crate::privileged::pci::msi::MSI_VECTOR_COUNT);
+        let base = crate::privileged::pci::msi::MSI_VECTOR_BASE;
+        debug_assert!(msi_table.len() >= count, "MSI stub 表长度不足");
         let mut state = self.state.lock();
-        for (i, &handler_addr) in msi_table.iter().enumerate() {
-            let vector = 0x40 + crate::privileged::glue::low_u8_from_usize(i);
+        let mut installed = 0usize;
+        for (i, &handler_addr) in msi_table.iter().take(count).enumerate() {
+            let vector = base + crate::privileged::glue::low_u8_from_usize(i);
+            if vector == 0x82 {
+                continue; // FREG 恢复门, 由 `init` 安装, 不能被 MSI stub 覆盖
+            }
+            installed += 1;
             Self::set_gate_internal(
                 &mut state,
                 vector,
@@ -429,7 +425,13 @@ impl IdtManager {
                 IDT_TYPE_INTERRUPT,
             );
         }
-        crate::klog_info!(Kernel, "IDT: MSI vectors 0x40-0x9F programmed (112 stubs)");
+        crate::klog_info!(
+            Kernel,
+            "IDT: MSI vectors {:#04x}-{:#04x} programmed ({} stubs, 0x82 reserved for FREG)",
+            base,
+            base + crate::privileged::glue::low_u8_from_usize(count - 1),
+            installed
+        );
     }
 
     /// 编程 IPI 向量 IDT 条目 (向量 0xFD TLB 失效 / 0xFE reschedule)
@@ -918,6 +920,33 @@ impl IdtManager {
         }
     }
 
+    /// 保留向量命中: 打印现场后停机.
+    ///
+    /// `0x80` 已从 IDT 删除; `0x82` 是 FREG 专用门, 正常不会进入 IRQ 路径.
+    /// 能到这里只可能是门未安装/被覆盖, 不能当成 IRQ96/98 交给设备处理器.
+    #[cfg(target_arch = "x86_64")]
+    fn fatal_reserved_vector(frame: *mut InterruptFrame) -> ! {
+        // SAFETY: `handle_irq` 契约保证 `frame` 指向完整对齐的 `InterruptFrame`.
+        let f = unsafe { &*frame };
+        crate::privileged::idt::forensic::fatal(b"RESERVED-VECTOR", f)
+    }
+
+    /// 入口帧取证校验 (只读, 正常路径零副作用).
+    #[cfg(target_arch = "x86_64")]
+    fn validate_irq_entry(frame: *mut InterruptFrame) {
+        // SAFETY: `handle_irq` 契约保证 `frame` 指向完整对齐的 `InterruptFrame`.
+        let f = unsafe { &*frame };
+        crate::privileged::idt::forensic::validate_irq_frame(b"irq-entry", f);
+    }
+
+    /// IPI 出口帧取证校验 (只读).
+    #[cfg(target_arch = "x86_64")]
+    fn validate_irq_exit_ipi(frame: *mut InterruptFrame) {
+        // SAFETY: `handle_irq` 契约保证 `frame` 指向完整对齐的 `InterruptFrame`.
+        let f = unsafe { &*frame };
+        crate::privileged::idt::forensic::validate_irq_frame(b"irq-exit-ipi", f);
+    }
+
     /// 处理 IRQ
     ///
     /// # Safety
@@ -926,11 +955,7 @@ impl IdtManager {
         // Phase 2 取证: 入口帧只读校验. 正常路径零副作用; 非法帧直接落串口后
         // halt, 不让它进入后续 iretq 变成静默 #UD.
         #[cfg(target_arch = "x86_64")]
-        {
-            // SAFETY: handle_irq 契约保证 frame 指向完整对齐的 InterruptFrame.
-            let f = unsafe { &*frame };
-            crate::privileged::idt::forensic::validate_irq_frame(b"irq-entry", f);
-        }
+        Self::validate_irq_entry(frame);
         // IPI 分支: 必须前置于 `vector - IRQ_BASE` 之前.
         // IRQ_BASE=32, 对 0xFD/0xFE 得 221/222, 越界直索
         // irq_descriptors[128] ⇒ 中断上下文 panic.
@@ -952,12 +977,13 @@ impl IdtManager {
             Self::send_eoi_local();
             crate::privileged::proc::cpu_queue::run_pending_resched();
             #[cfg(target_arch = "x86_64")]
-            {
-                // SAFETY: handle_irq 契约保证 frame 指向完整对齐的 InterruptFrame.
-                let f = unsafe { &*frame };
-                crate::privileged::idt::forensic::validate_irq_frame(b"irq-exit-ipi", f);
-            }
+            Self::validate_irq_exit_ipi(frame);
             return;
+        }
+
+        #[cfg(target_arch = "x86_64")]
+        if vector == 0x80 || vector == 0x82 {
+            Self::fatal_reserved_vector(frame);
         }
 
         let irq = vector - IRQ_BASE;
