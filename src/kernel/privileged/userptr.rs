@@ -1,97 +1,193 @@
-//! `UserPtr` — 安全封装用户态裸指针的读写 (TCB)
+//! `UserPtr` — 用户态裸指针的安全收敛层 (TCB)
 //!
 //! ## 设计目标
 //!
-//! 在框内核架构中，C-ABI 入口 (`#[no_mangle] fn`) 接收来自 syscall 层或用户态的裸指针。
-//! 这些裸指针必须在 TCB (privileged) 中转换为安全的 Rust 类型，然后传递给 functions 层。
+//! 框内核架构中，C-ABI 入口 (`#[no_mangle] fn`) 接收来自 syscall 层或用户态的裸指针；
+//! 这些裸指针必须在 TCB (privileged) 内收敛为安全 Rust 类型，再交给 functions 层。
 //!
-//! `UserReadPtr` / `UserWritePtr` 封装 `unsafe { from_raw_parts }` 操作，
-//! 将不安全转换集中在 privileged，对外暴露安全 API。
+//! D-2③ 起本模块**不再把用户 VA 直接暴露为切片**（kview 用户镜像退役的前置）：
+//!
+//! - **单页直射**：`[ptr, ptr+len)` 落在同一 4 KiB 页内时 pin 住该用户帧，切片直接
+//!   借用直射区别名（`phys_to_virt`，零拷贝、零分配）；pin 期间帧不可归还，并发
+//!   unmap 不会让切片悬垂到已释放帧。
+//! - **跨页拷贝**：跨页或帧不可直射（`PA >= DIRECT_MAP_LIMIT`）时，读方向在构造时
+//!   拷入内核暂存（快照），写方向在内核暂存上完成后由 [`UserWritePtr::commit`] 拷回。
+//!
+//! 写方向遵循「构造即定窗口、`commit` 是唯一写回点」：未调用 `commit` 时用户内存
+//! 保持原样，内核暂存内容（可能含堆残余）不会泄漏给用户态。
 //!
 //! ## 与 Asterinas OSTD 的关系
 //!
-//! Asterinas 的 `UserSpace` trait 提供 `read_val`/`write_val` 等方法，
-//! 本模块是轻量等价物：仅做指针→切片的生命周期安全转换，不主动拷贝数据。
+//! Asterinas 的 `UserSpace` trait 提供 `read_val` / `write_val` 等按值访问；本模块是
+//! 其切片版等价物：先固定访问窗口（pin 或快照），再向 functions 层暴露内核侧切片。
 //!
-//! ## 安全契约（调用方责任）
+//! ## 安全契约
 //!
-//! 构造 `UserReadPtr` / `UserWritePtr` 仍需要 `unsafe`，调用方必须确保：
-//! 1. 指针指向有效的用户态虚拟地址
-//! 2. 地址范围内存已映射且可读（/可写）
-//! 3. 在切片使用期间，该内存不会被释放或重新映射
-//!
-//! 在 C-ABI 层级（syscall dispatcher → VFS api），这些条件由 asm stub + 页表机制保证。
+//! - 构造入口一律经 [`validate_user_buf`] / [`validate_user_writable`] 预检
+//!   （NULL / 越界 / 加法回绕 / 未映射 / 只读页写）；
+//! - 切片形态恒为内核可访问内存（直射区别名或内核暂存），内核路径不再解引用用户 VA；
+//! - 析构（含 `commit`）会退钉；不得在持有 `VMM_LOCK` 的上下文析构
+//!   （退钉恰好归零时 `release_frame` 自持该锁，递归加锁即死锁）。
 //!
 //! ## 使用示例
 //!
 //! ```rust,ignore
-//! // 当前 (unsafe 散布):
-//! let buf_slice = unsafe { core::slice::from_raw_parts_mut(buf, count as usize) };
-//! fs.read(fd, buf_slice, offset);
-//!
-//! // 框内核 (unsafe 集中在构造):
-//! let mut user_buf = unsafe { UserWritePtr::new(buf, count as usize) };
-//! fs.read(fd, user_buf.as_mut_slice(), offset);
+//! let Some(mut user_buf) = UserWritePtr::checked_new(buf, count as usize) else { return -1; };
+//! let n = fs.read(fd, user_buf.as_mut_slice(), offset);
+//! if n < 0 { return n; }
+//! if !user_buf.commit(n as usize) { return -1; }
+//! n
 //! ```
 
+use alloc::vec::Vec;
 use core::slice;
 
-use crate::privileged::mm::copy_user::{smap_begin, smap_end};
+use crate::privileged::mm::copy_user::{copy_to_user, smap_begin, smap_end};
 
-/// 用户态只读字节指针
+/// 用户缓冲的内核侧承载形态.
+enum Staging {
+    /// 单页直射: 已 pin 的用户帧, 切片直接借直射区别名 (零拷贝、零分配).
+    #[cfg(not(feature = "host-test"))]
+    Direct(crate::privileged::mm::pin::PinnedUserFrame),
+    /// 跨页 / 不可直射: 内核暂存 (读方向为构造时快照, 写方向为提交前暂存).
+    Bounce(Vec<u8>),
+    /// host-test 构建无页表硬件模型: 沿用裸指针语义, 契约锁只覆盖区间/回绕判据.
+    #[cfg(feature = "host-test")]
+    HostRaw,
+}
+
+#[cfg(not(feature = "host-test"))]
+impl Staging {
+    /// 按用户缓冲地址固定访问窗口.
+    ///
+    /// `write = true` 时要求叶子可写 (调用方已先过 `validate_user_writable`).
+    /// 返回 `None` = pin 失败且退化也失败 (堆不足 / 读方向拷入失败)。
+    fn stage(ptr: *mut u8, len: usize, write: bool) -> Option<Self> {
+        use crate::privileged::config::memory::PAGE_SIZE;
+        use crate::privileged::mm::copy_user::copy_from_user;
+        use crate::privileged::mm::get_current_pml4;
+        use crate::privileged::mm::pin::pin_user_page_in;
+
+        if len == 0 {
+            return Some(Self::Bounce(Vec::new()));
+        }
+        // 单页直射快路径: 页内偏移 + 长度不跨页时 pin, 切片直接指向直射区别名.
+        let page_off = (ptr as u64) & (PAGE_SIZE - 1);
+        if page_off + (len as u64) <= PAGE_SIZE
+            && let Some(pinned) = pin_user_page_in(get_current_pml4(), ptr as u64, write)
+        {
+            return Some(Self::Direct(pinned));
+        }
+        // 跨页 (或钉帧失败): 退化为内核暂存. 读方向构造即快照, 写方向待 commit 拷回.
+        let mut bounce = Vec::new();
+        bounce.try_reserve_exact(len).ok()?;
+        bounce.resize(len, 0);
+        if !write {
+            copy_from_user(&mut bounce, ptr as u64, len).ok()?;
+        }
+        Some(Self::Bounce(bounce))
+    }
+}
+
+impl Staging {
+    /// 内核侧只读切片 (`len` 为构造时的窗口长度).
+    fn as_read_slice(&self, ptr: *const u8, len: usize) -> &[u8] {
+        match self {
+            Self::Bounce(buf) => &buf[..],
+            #[cfg(not(feature = "host-test"))]
+            Self::Direct(pinned) => {
+                use crate::privileged::config::memory::PAGE_SIZE;
+                let base = pinned.phys().to_virt().0;
+                let start = base + ((ptr as u64) & (PAGE_SIZE - 1));
+                // SAFETY: pin 已持有该帧的引用计数, 析构前帧不会被归还/重分配;
+                // 直射区别名恒映射; 构造时已确认页内偏移 + len 不跨页; u8 对齐恒成立.
+                unsafe { slice::from_raw_parts(start as *const u8, len) }
+            }
+            #[cfg(feature = "host-test")]
+            Self::HostRaw => {
+                // SAFETY: host-test 无页表硬件模型, 沿用旧 API 的裸指针语义
+                // (契约锁只验证区间判据, 不 deref 假地址).
+                unsafe { slice::from_raw_parts(ptr, len) }
+            }
+        }
+    }
+
+    /// 内核侧可写切片 (`len` 为构造时的窗口长度).
+    fn as_write_slice(&mut self, ptr: *mut u8, len: usize) -> &mut [u8] {
+        match self {
+            Self::Bounce(buf) => &mut buf[..],
+            #[cfg(not(feature = "host-test"))]
+            Self::Direct(pinned) => {
+                use crate::privileged::config::memory::PAGE_SIZE;
+                let base = pinned.phys().to_virt().0;
+                let start = base + ((ptr as u64) & (PAGE_SIZE - 1));
+                // SAFETY: pin 已持有该帧的引用计数, 切片借 `&mut self` 独占, 析构前帧
+                // 不会被归还; 直射区别名恒映射; 构造时已确认页内偏移 + len 不跨页.
+                unsafe { slice::from_raw_parts_mut(start as *mut u8, len) }
+            }
+            #[cfg(feature = "host-test")]
+            Self::HostRaw => {
+                // SAFETY: 同 `as_read_slice` 的 host-test 口径; 写语义沿用旧 API.
+                unsafe { slice::from_raw_parts_mut(ptr, len) }
+            }
+        }
+    }
+
+    /// 写回 `len` 字节并释放窗口 (`len` 已按窗口容量截断).
+    ///
+    /// 直射形态下数据在用户页内已就位, 只需退钉; 暂存形态拷回用户空间.
+    fn commit(self, ptr: *mut u8, len: usize) -> bool {
+        match self {
+            Self::Bounce(buf) => copy_to_user(ptr as u64, &buf[..len], len).is_ok(),
+            #[cfg(not(feature = "host-test"))]
+            Self::Direct(pinned) => {
+                pinned.unpin();
+                true
+            }
+            #[cfg(feature = "host-test")]
+            Self::HostRaw => true,
+        }
+    }
+}
+
+/// 用户态只读字节缓冲 (单页直射 / 跨页快照)
 ///
-/// 封装 `*const u8` → `&[u8]` 的 unsafe 转换。
-/// 构造时 unsafe，使用 (`as_slice()`) 时 safe。
+/// 构造即把 `[ptr, ptr+len)` 收敛为内核可读形态：单页内 pin 后直接借直射区别名
+/// （零拷贝）；跨页时拷入内核暂存（构造时快照）。
 pub struct UserReadPtr {
     ptr: *const u8,
     len: usize,
+    staging: Staging,
 }
 
 impl UserReadPtr {
-    /// 从裸指针构造。
-    ///
-    /// # Safety
-    ///
-    /// 调用方必须确保 `ptr` 指向至少 `len` 字节的有效、已映射、可读的用户态内存，
-    /// 且在返回的 `UserReadPtr` 存活期间该内存不会被释放或重新映射。
-    #[must_use]
-    pub unsafe fn new(ptr: *const u8, len: usize) -> Self {
-        // SAFETY: 此函数标记为 `unsafe fn`, 构造时调用方必须保证 (按 doc comment):
-        //   1. `ptr` 是非空且已对齐 (`*const u8` 对齐要求为 1, 总是满足)
-        //   2. `ptr..ptr+len` 全部在用户态页表映射中, 可读
-        //   3. 该内存区域在 `UserReadPtr` 存活期间不会被释放/重新映射/unmap
-        // (典型路径: `UserMode::validate_user_buf` 在 syscall 入口已做检查)
-        Self { ptr, len }
-    }
-
     /// 从裸指针安全构造 (先经范围校验)。
     ///
     /// 内部先执行 `validate_user_buf` 完整校验 (区间上界 + 加法回绕 + 已映射),
-    /// 通过后构造 `UserReadPtr`。相比 `new`, 本方法在构造时即拦截非法地址
-    /// (NULL / 越界 / 回绕 / 未映射), 调用方无需自行校验。
+    /// 再固定访问窗口。非法地址在构造期即被拦截，调用方无需自行校验。
     ///
     /// # 返回
-    /// 上述任一判据不满足时返回 `None`。
+    ///
+    /// 区间非法，或 pin / 暂存分配失败时返回 `None`（调用方一律按 EFAULT 处理）。
     #[must_use]
     pub fn checked_new(ptr: *const u8, len: usize) -> Option<Self> {
         if !validate_user_buf(ptr as u64, len as u64) {
             return None;
         }
-        // validate_user_buf 已校验 ptr 非空且 [ptr, ptr+len) 在用户地址空间范围内,
-        // 构造契约与 `new` 一致 (页表映射存在性由调用方/页表机制保证)。此处直接
-        // 组装结构体 (不解引用), 故无需 unsafe。
-        Some(Self { ptr, len })
+        #[cfg(feature = "host-test")]
+        let staging = Staging::HostRaw;
+        #[cfg(not(feature = "host-test"))]
+        let staging = Staging::stage(ptr.cast_mut(), len, false)?;
+        Some(Self { ptr, len, staging })
     }
 
-    /// 以不可变字节切片形式访问用户内存。
+    /// 以内核侧只读切片访问该窗口。
     ///
-    /// 此方法是安全的，因为构造时的 `unsafe` 契约已保证了指针有效性。
+    /// 单页直射形态下切片指向用户帧的直射区别名 —— 用户态并发改写在切片期间可见
+    /// （与旧直访语义一致）；跨页形态是构造时的快照。
     #[must_use]
     pub fn as_slice(&self) -> &[u8] {
-        // SAFETY: `new` 的校验与 `validate_user_buf` 已确认 ptr 非空且
-        // `[ptr, ptr+len)` 落在用户地址空间; `slice::from_raw_parts` 的其余前提:
-        // u8 对齐恒成立, len 字节可读由用户页表机制保证, 期间无并发写由 `&` 借用约束.
-        unsafe { slice::from_raw_parts(self.ptr, self.len) }
+        self.staging.as_read_slice(self.ptr, self.len)
     }
 
     /// 检查指针是否为空。
@@ -114,63 +210,67 @@ impl UserReadPtr {
     }
 }
 
-/// 用户态可写字节指针
+impl Drop for UserReadPtr {
+    fn drop(&mut self) {
+        // 用空暂存换出旧窗口: 直射形态退钉, 暂存形态随换出值正常释放.
+        match core::mem::replace(&mut self.staging, Staging::Bounce(Vec::new())) {
+            Staging::Bounce(_) => {}
+            #[cfg(not(feature = "host-test"))]
+            Staging::Direct(pinned) => pinned.unpin(),
+            #[cfg(feature = "host-test")]
+            Staging::HostRaw => {}
+        }
+    }
+}
+
+/// 用户态可写字节缓冲 (单页直射 / 跨页暂存)
 ///
-/// 封装 `*mut u8` → `&mut [u8]` 的 unsafe 转换。
-/// 构造时 unsafe，使用 (`as_mut_slice()`) 时 safe。
+/// 切片的全部写入落在内核侧窗口（直射区别名或内核暂存）；用户内存只在
+/// [`Self::commit`] 时被写入，未提交的暂存内容不会泄漏给用户态。
 pub struct UserWritePtr {
     ptr: *mut u8,
     len: usize,
+    staging: Staging,
 }
 
 impl UserWritePtr {
-    /// 从裸指针构造。
+    /// 从裸指针安全构造 (先经可写预检)。
     ///
-    /// # Safety
-    ///
-    /// 调用方必须确保 `ptr` 指向至少 `len` 字节的有效、已映射、可写的用户态内存，
-    /// 且在返回的 `UserWritePtr` 存活期间该内存不会被释放或重新映射。
-    pub unsafe fn new(ptr: *mut u8, len: usize) -> Self {
-        // SAFETY: 同 `UserReadPtr::new`, 但需可写 (非只读); 调用方需额外保证:
-        //   1. 内存映射权限含 W (页表 PTE_RW=1)
-        //   2. 在 `UserWritePtr` 存活期间不会有其他 writer (独占 `&mut` 借用)
-        Self { ptr, len }
-    }
-
-    /// 从裸指针安全构造 (先经范围校验)。
-    ///
-    /// 内部先执行 `validate_user_buf` 完整校验 (区间上界 + 加法回绕 + 已映射),
-    /// 通过后构造 `UserWritePtr`。相比 `new`, 本方法在构造时即拦截非法地址
-    /// (NULL / 越界 / 回绕 / 未映射), 调用方无需自行校验。
+    /// 内部执行 `validate_user_writable`（区间上界 + 加法回绕 + 已映射 + 逐页可写，
+    /// COW 只读页先破 COW），再固定访问窗口。
     ///
     /// # 返回
-    /// 上述任一判据不满足时返回 `None`。
+    ///
+    /// 区间非法 / 只读页，或 pin / 暂存分配失败时返回 `None`。
+    #[must_use]
     pub fn checked_new(ptr: *mut u8, len: usize) -> Option<Self> {
-        if !validate_user_buf(ptr as u64, len as u64) {
+        if !validate_user_writable(ptr as u64, len as u64) {
             return None;
         }
-        // validate_user_buf 已校验 ptr 非空且 [ptr, ptr+len) 在用户地址空间范围内,
-        // 构造契约与 `new` 一致 (页表映射存在性由调用方/页表机制保证)。此处直接
-        // 组装结构体 (不解引用), 故无需 unsafe。
-        Some(Self { ptr, len })
+        #[cfg(feature = "host-test")]
+        let staging = Staging::HostRaw;
+        #[cfg(not(feature = "host-test"))]
+        let staging = Staging::stage(ptr, len, true)?;
+        Some(Self { ptr, len, staging })
     }
 
-    /// 以可变字节切片形式访问用户内存。
+    /// 以内核侧可写切片访问该窗口。
     ///
-    /// 此方法是安全的，因为构造时的 `unsafe` 契约已保证了指针有效性。
+    /// 单页直射形态下写入直接落在用户帧（零拷贝）；跨页形态先写内核暂存，
+    /// 由 [`Self::commit`] 一次拷回。
     pub fn as_mut_slice(&mut self) -> &mut [u8] {
-        // SAFETY: 构造时的 unsafe 契约保证 ptr + len 是有效的可写用户态内存
-        // `&mut self` 提供独占借用, 保证构造到 as_mut_slice 之间无其他路径
-        // 同时持有 `&mut` 引用, 因此 `from_raw_parts_mut` 安全。
-        unsafe { slice::from_raw_parts_mut(self.ptr, self.len) }
+        self.staging.as_write_slice(self.ptr, self.len)
     }
 
-    /// 以不可变字节切片形式访问用户内存。
+    /// 提交写回：`len` 为调用方实际写入的字节数（超出窗口容量按容量截断）。
+    ///
+    /// # 返回
+    ///
+    /// 暂存拷回失败（窗口内并发 unmap）返回 `false`；直射形态数据已在用户页内。
     #[must_use]
-    pub fn as_slice(&self) -> &[u8] {
-        // SAFETY: 构造时的 unsafe 契约保证 ptr + len 是有效的用户态内存
-        // 从 `*mut u8` cast 到 `*const u8` 保持对齐 (1), 借用规则防止并发写
-        unsafe { slice::from_raw_parts(self.ptr.cast_const(), self.len) }
+    pub fn commit(mut self, len: usize) -> bool {
+        let staging = core::mem::replace(&mut self.staging, Staging::Bounce(Vec::new()));
+        staging.commit(self.ptr, len.min(self.len))
     }
 
     /// 检查指针是否为空。
@@ -193,44 +293,113 @@ impl UserWritePtr {
     }
 }
 
-/// 用户态结构体指针（可写）
+impl Drop for UserWritePtr {
+    fn drop(&mut self) {
+        // 未 commit 的写窗口析构: 暂存内容直接丢弃 (用户内存保持原样, 不泄漏堆残余).
+        match core::mem::replace(&mut self.staging, Staging::Bounce(Vec::new())) {
+            Staging::Bounce(_) => {}
+            #[cfg(not(feature = "host-test"))]
+            Staging::Direct(pinned) => pinned.unpin(),
+            #[cfg(feature = "host-test")]
+            Staging::HostRaw => {}
+        }
+    }
+}
+
+/// 用户态结构体指针（可写，提交型）
 ///
-/// 封装 `*mut T` → `&mut T` 的 unsafe 转换，用于 stat/fstat/getdents 等
-/// 需要向用户态 struct 写入完整结构的场景。
+/// 封装 `*mut T` → `&mut T` 的写窗口，用于 stat/fstat/getdents 等向用户态
+/// 写入完整结构的场景。`&mut T` 指向内核侧窗口，[`Self::commit`] 是唯一写回点。
 pub struct UserRefMut<T> {
     ptr: *mut T,
+    staging: Staging,
 }
 
 impl<T> UserRefMut<T> {
-    /// 从裸指针构造。
+    /// 从裸指针安全构造（对齐 + 区间 + 逐页可写预检）。
     ///
-    /// # Safety
+    /// # 返回
     ///
-    /// 调用方必须确保 `ptr` 指向有效的、已映射、可写的用户态 `T` 实例。
-    pub unsafe fn new(ptr: *mut T) -> Self {
-        // SAFETY: 调用方必须保证 (按 doc comment):
-        //   1. `ptr` 已对齐到 `align_of::<T>()`
-        //   2. `ptr` 指向的用户态内存已映射, 含 W 权限
-        //   3. 大小至少 `size_of::<T>()`
-        //   4. 期间无其他 writer (独占 `&mut` 借用)
-        Self { ptr }
+    /// 指针为空 / 未对齐 / 区间非法 / 跨页 / 窗口固定失败时返回 `None`。
+    /// SIMPLIFIED: typed 写窗口只支持页内对象（跨页结构体走字节型 `UserWritePtr`）;
+    /// 影响面: `T` 跨 4 KiB 边界一律 fail-closed; 何时需扩展: 出现跨页 typed
+    /// 输出的 syscall 时改为多段提交.
+    #[must_use]
+    pub fn checked_new(ptr: *mut T) -> Option<Self> {
+        use crate::privileged::config::memory::PAGE_SIZE;
+
+        if ptr.is_null() || !validate_user_writable_aligned::<T>(ptr as u64) {
+            return None;
+        }
+        let size = core::mem::size_of::<T>();
+        if size == 0 {
+            return None;
+        }
+        let page_off = (ptr as u64) & (PAGE_SIZE - 1);
+        if page_off + (size as u64) > PAGE_SIZE {
+            return None;
+        }
+        #[cfg(feature = "host-test")]
+        let staging = Staging::HostRaw;
+        #[cfg(not(feature = "host-test"))]
+        let staging = Staging::stage(ptr.cast::<u8>(), size, true)?;
+        // 暂存形态须满足 T 的对齐要求才能给出 `&mut T` (直射形态由页对齐 + 预检保证).
+        if let Staging::Bounce(buf) = &staging
+            && !(buf.as_ptr() as usize).is_multiple_of(core::mem::align_of::<T>())
+        {
+            return None;
+        }
+        Some(Self { ptr, staging })
     }
 
-    /// 检查指针是否为空。
+    /// 以可变引用形式访问内核侧写窗口。
+    pub fn window_mut(&mut self) -> &mut T {
+        let user_ptr = self.ptr;
+        match &mut self.staging {
+            Staging::Bounce(buf) => {
+                // SAFETY: 暂存缓冲按 `size_of::<T>()` 分配, 构造时已确认首址满足
+                // `align_of::<T>()`; `&mut self` 提供独占借用.
+                unsafe { &mut *buf.as_mut_ptr().cast::<T>() }
+            }
+            #[cfg(not(feature = "host-test"))]
+            Staging::Direct(pinned) => {
+                use crate::privileged::config::memory::PAGE_SIZE;
+                let base = pinned.phys().to_virt().0;
+                let start = base + ((user_ptr as u64) & (PAGE_SIZE - 1));
+                // SAFETY: pin 已持有该帧的引用计数; 页内偏移按构造时预检对齐且不跨页;
+                // `&mut self` 提供独占借用, 析构前帧不会被归还.
+                unsafe { &mut *(start as *mut T) }
+            }
+            #[cfg(feature = "host-test")]
+            Staging::HostRaw => {
+                // SAFETY: host-test 无页表硬件模型, 沿用旧 API 的裸指针语义;
+                // 构造时 `validate_user_writable_aligned` 已确认对齐与区间.
+                unsafe { &mut *user_ptr }
+            }
+        }
+    }
+
+    /// 提交写回（暂存形态拷回用户空间；直射形态退钉）。
+    ///
+    /// # 返回
+    ///
+    /// 拷回失败（窗口内并发 unmap）返回 `false`。
     #[must_use]
-    pub fn is_null(&self) -> bool {
-        self.ptr.is_null()
+    pub fn commit(mut self) -> bool {
+        let staging = core::mem::replace(&mut self.staging, Staging::Bounce(Vec::new()));
+        staging.commit(self.ptr.cast::<u8>(), core::mem::size_of::<T>())
     }
 }
 
-impl<T> AsMut<T> for UserRefMut<T> {
-    /// 获取对用户态结构体的可变引用。
-    ///
-    /// 此方法是安全的，因为构造时的 `unsafe` 契约已保证了指针有效性。
-    fn as_mut(&mut self) -> &mut T {
-        // SAFETY: 构造时的 unsafe 契约保证 ptr 是有效的可写 T
-        // `&mut self` 提供独占借用, 保证 `&mut *self.ptr` 期间无其他引用
-        unsafe { &mut *self.ptr }
+impl<T> Drop for UserRefMut<T> {
+    fn drop(&mut self) {
+        match core::mem::replace(&mut self.staging, Staging::Bounce(Vec::new())) {
+            Staging::Bounce(_) => {}
+            #[cfg(not(feature = "host-test"))]
+            Staging::Direct(pinned) => pinned.unpin(),
+            #[cfg(feature = "host-test")]
+            Staging::HostRaw => {}
+        }
     }
 }
 
@@ -356,6 +525,9 @@ fn user_range_mapped(_start: u64, _end: u64) -> bool {
 ///
 /// 内部先 `validate_user_buf` 验证, 再 `ptr::write_unaligned` 写入.
 /// P4.B.5: SMAP 保护下用 stac/clac 包裹 `write_unaligned` (Linux 内核惯用模式).
+///
+/// 备注: 本助手仍按用户 VA 直访 (依赖内核视图的用户镜像), 属 D-2 收口登记的
+/// 待迁移面; 新增代码应改用 [`UserWritePtr`] / [`UserRefMut`] 的窗口型 API.
 pub fn write_struct_to_user<T: Copy>(dst_ptr: u64, src: &T) -> bool {
     if dst_ptr == 0 {
         return false;
@@ -379,6 +551,8 @@ pub fn write_struct_to_user<T: Copy>(dst_ptr: u64, src: &T) -> bool {
 ///
 /// 内部先 `validate_user_buf` 验证, 再 `ptr::read_unaligned` 读取.
 /// P4.B.5: SMAP 保护下用 stac/clac 包裹 `read_unaligned`.
+///
+/// 备注: 与 [`write_struct_to_user`] 同属按用户 VA 直访的 D-2 待迁移面.
 pub fn read_struct_from_user<T: Copy>(src_ptr: u64, dst: &mut T) -> bool {
     if src_ptr == 0 {
         return false;
@@ -449,5 +623,12 @@ mod tests {
         assert!(validate_user_aligned::<u64>(0x1000));
         assert!(!validate_user_aligned::<u32>(0x1002));
         assert!(validate_user_aligned::<u32>(0x1004));
+    }
+
+    /// D-2③ 负控制: typed 写窗口拒绝未对齐指针与 NULL.
+    #[test]
+    fn test_user_ref_mut_rejects_misaligned() {
+        assert!(UserRefMut::<u64>::checked_new(0x2001 as *mut u64).is_none());
+        assert!(UserRefMut::<u64>::checked_new(core::ptr::null_mut()).is_none());
     }
 }

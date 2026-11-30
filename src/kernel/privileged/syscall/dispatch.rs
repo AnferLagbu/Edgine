@@ -618,7 +618,7 @@ pub fn sys_hotplug_status(buf: *mut u8, buf_size: u32) -> i64 {
     if !raw::check_user_buf(buf as u64, u64::from(buf_size)) {
         return Errno::Efault.as_ret();
     }
-    // 经 UserWritePtr 把用户裸指针收敛为切片, 后续写入全部走安全索引 (I4 安全代理).
+    // 经 UserWritePtr 把用户裸指针收敛为写窗口, 后续写入全部走安全索引 (I4 安全代理).
     let Some(mut user_buf) =
         crate::privileged::userptr::UserWritePtr::checked_new(buf, buf_size as usize)
     else {
@@ -702,6 +702,10 @@ pub fn sys_hotplug_status(buf: *mut u8, buf_size: u32) -> i64 {
         offset += dev_size;
     }
 
+    // 暂存形态在此一次性写回用户内存 (仅已写出的前缀); 直射形态数据已就位.
+    if !user_buf.commit(offset as usize) {
+        return Errno::Efault.as_ret();
+    }
     i64::from(offset)
 }
 

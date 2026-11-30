@@ -2,7 +2,7 @@
 
 > 状态：D-1 已施工（批次 0：恒等解引用改 `phys_to_virt` + 直射区补洞；批次 1：kview 低半区恒等窗口退役 + K-08 删除，见文末「施工记录」）。D-2 未启动。原决策见 [userspace-decoupling.md](userspace-decoupling.md) 的「决策 D」；本文件的设计、路径盘点和验收定义保持原文，施工状态与用户裁定以追加方式记录。
 
-> 追加（2026-11-30）：D-2 前置①②③（高半区化 / 编译产物级别名审计 / kview 恒等窗真退役）已收口，见「施工记录」批次 2、批次 3；D-2① 页 pin/refcount（PA 生命周期契约）已落地，见批次 4；D-2② `copy_*_user` 逐页翻译+直射区改造已落地（含 `cross_process` 同源迁移），见批次 5。
+> 追加（2026-11-30）：D-2 前置①②③（高半区化 / 编译产物级别名审计 / kview 恒等窗真退役）已收口，见「施工记录」批次 2、批次 3；D-2① 页 pin/refcount（PA 生命周期契约）已落地，见批次 4；D-2② `copy_*_user` 逐页翻译+直射区改造已落地（含 `cross_process` 同源迁移），见批次 5；D-2③ `UserReadPtr`/`UserWritePtr`/`UserRefMut` 拷贝型窗口迁移已落地（单页直射 + 跨页暂存 + 单一写回点），见批次 6。
 
 ## 预研结论
 
@@ -156,6 +156,19 @@
 - **pin 统一实现**：`pin_user_page_in` 的 host-test 桩退役 —— 其依赖面（walk / `frame_inc` / `frame_dec`）均为纯数据结构操作，宿主侧与真核同一实现，为后续宿主行为测试留门。
 - **未决（移交 D-2③/D-2 收口）**：`UserReadPtr`/`UserWritePtr`（`UFrame`/`USegment`）拷贝型 API 调用面迁移盘点；性能 baseline + 绝对预算（逐页 pin 两次 walk 的开销）；`DIRECT_MAP_LIMIT` 4GiB 超限策略；宿主侧行为测试（真表+`copy_*_in_mm`）扩展。
 - 验证：test-unit QEMU 全绿（QEMU exit 33，新增 2 用例 + pin 生命周期用例含修正清理），双架构 clippy pedantic、feature 维 clippy（kernel_test/host-test）、host-tests clippy pedantic、host 形状锁 5/5、`ci/audit.sh full` 全绿。
+
+### 批次 6（D-2③ `UserReadPtr`/`UserWritePtr` 拷贝型 API 迁移，2026-11-30）
+
+- **API 形态切换（用户 VA 切片 → 内核侧窗口）**：`userptr.rs` 三类型（`UserReadPtr` / `UserWritePtr` / `UserRefMut<T>`）改为「构造即固定访问窗口」：`[ptr, ptr+len)` 落在同一 4 KiB 页内时 `pin_user_page_in` 钉帧，切片直接借直射区别名（`phys_to_virt`，零拷贝零分配）；跨页或不可直射（`PA >= DIRECT_MAP_LIMIT`）退化为内核暂存（读方向构造即 `copy_from_user` 快照，写方向 `commit` 时 `copy_to_user` 一次写回）。`as_slice` / `as_mut_slice` 名称保留，但切片改为指向内核侧窗口 —— 内核路径不再解引用用户 VA。
+- **写方向单一写回点**：`UserWritePtr::commit(len)` / `UserRefMut::commit()` 是唯一写回用户内存的入口，`len` 按窗口容量截断（只写调用方实际写出的前缀）；未提交的暂存内容随析构丢弃，不落用户内存（防堆残余泄漏，QEMU 腿有正向断言）。
+- **验证入口唯一**：删除三个类型的 `unsafe fn new` 旁路（`ipc/msgq.rs`、`ipc/shm.rs` 五处调用同步迁移），全部走 `checked_new`；写方向预检从 `validate_user_buf` 升级为 `validate_user_writable`（COW 只读页先破 COW，与 D-2 设计草案「写路径先预检再翻译」一致）。
+- **调用面迁移（6 文件 / 20 处）**：`fs/handle.rs`（read/pread 加 `commit`；write/pwrite 读方向免提交）、`fs/vfs_path.rs`（getcwd 含 NUL、readlink、getxattr、listxattr 加 `commit`）、`ipc/msgq.rs`（send 改 `checked_new`；recv 三槽在策略返回 Ok 后按 data→type→size 提交，Err 不提交 —— `msgq_recv_safe` 先校验队列再写，失败路径零写入）、`ipc/shm.rs`（`UserRefMut<*mut u8>`）、`proc/proc_ops.rs`（rusage 全窗口）、`syscall/dispatch.rs`（hotplug 只提交已写前缀 `offset`）。
+- **语义边界（记录在案）**：① 跨页写缓冲为「先暂存后拷回」，比旧直访多一次 memcpy 与按 `len` 的堆分配（`try_reserve_exact` 失败即 EFAULT/-1，超大 buffer 在堆不足时行为收紧）；② typed 窗口只支持页内对象（跨页 fail-closed，SIMPLIFIED 注释在 `UserRefMut::checked_new`）；③ 单页直射形态的切片在存活期与用户态并发写共享同一物理页（与旧直访同一语义，`&mut` 独占只在窗口结构上成立）；④ 析构退钉不得发生在持 `VMM_LOCK` 的上下文（模块头契约）。
+- **形状锁（host）**：`host-tests/tests/userptr_copy_contract_test.rs` 7 例 —— 禁用户 VA→切片（`from_raw_parts(self.ptr` 等）、单页 pin 先于暂存分配、禁 `unsafe fn new`、`commit` 截断 + `copy_to_user`、退钉计数 ≥4、`write_unaligned`/`read_unaligned` 各锁 1 处（新增直访即红）、调用面 `checked_new`↔`commit` 配对、IPC 入口无 unsafe 构造旁路。
+- **QEMU 腿（x86_64）**：`mm::uaccess_userptr::window` —— 单页直射写（pin 期间帧计数 2、commit 后 1，64B 落页）、跨页暂存写（3 页窗口 `commit(8)` 只写回前 8 字节、余下保持原值）、读双形态（16B 直射 / 3 页快照）、`UserRefMut<u64>` 整字提交、未提交丢弃（用户内存保持原值）、只读页写窗口与空洞读窗口 fail-closed。测试映射放 21.5 GiB 用户空窗（`0x5_6000_0000`，8 页 + 独立只读页），USER 帧清理只 unmap 不 `free_page`。
+- **顺带修 #70 预存回归**：`process_vm_wiring_test` 的形状锁仍断言旧字面 `write_to_target && !t.writable`（`copy_in_mm` 迁到 `walk_user_pages` 后该字面已不存在），而 #70 轮次未执行 `make test-host` 漏检。改为断言 walker 携带方向位 + `pin_user_page_in` 实现体 `write && !leaf.writable`（负控制：修正前真红，修正后绿）。
+- **未决（移交 D-2 收口）**：① `write_struct_to_user` / `read_struct_from_user` 仍按用户 VA 直访（114 处调用面，本批仅把每文件残留守在 1 处，未迁移）；② `DIRECT_MAP_LIMIT` 4 GiB 超限策略（窗口型 API 已自动退 bounce，但 `copy_*_user` 仍是 EFAULT）；③ 性能 baseline 与绝对预算（单页直射零拷贝、跨页多一次 memcpy 的实测）；④ aarch64 KPTI 注释（「`copy_from_user` / `UserReadPtr` 均按当前地址空间直访」）在 #70/#71 后已失真，待 D-2 收口统一改写。
+- 验证：`make test-unit` 289 用例全过（新增 `mm::uaccess_userptr::window`）；`make test-kernel-host` 660 用例 0 failed；`make test-host` 全绿；双架构 clippy pedantic + feature 维（kernel_test / host-test）+ host-tests clippy pedantic 全绿；`ci/audit.sh full` 全绿。
 
 ## 决策点
 

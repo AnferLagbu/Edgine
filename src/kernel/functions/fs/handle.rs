@@ -359,12 +359,20 @@ pub extern "C" fn vfs_read_internal(fd_idx: u32, buf: *mut u8, count: u32) -> i3
         return -1;
     }
 
-    // I4: 用户内存经 privileged 安全代理 (范围校验后构造可写视图)
+    // I4: 用户内存经 privileged 安全代理 (可写预检 + 单页直射/跨页暂存窗口)
     let Some(mut user_buf) = UserWritePtr::checked_new(buf, count as usize) else {
         return -1;
     };
 
-    vfs_read_slice(fd_idx, user_buf.as_mut_slice())
+    let ret = vfs_read_slice(fd_idx, user_buf.as_mut_slice());
+    if ret < 0 {
+        return ret;
+    }
+    // 暂存形态在此一次性写回用户内存; 直射形态数据已就位.
+    if !user_buf.commit(crate::functions::intcast::usize_from_i32(ret)) {
+        return -1;
+    }
+    ret
 }
 
 /// 内核缓冲读 — 调用方持有内核内存, 不经用户指针校验.
@@ -641,11 +649,11 @@ pub fn vfs_pread(fd: u32, buf: *mut u8, count: u32, offset: u64) -> i32 {
     let Some(handle_id) = current_fd_handle(fd as usize) else {
         return -1;
     };
-    // I4: 用户内存经 privileged 安全代理 (范围校验后构造可写视图)
+    // I4: 用户内存经 privileged 安全代理 (可写预检 + 单页直射/跨页暂存窗口)
     let Some(mut user_buf) = UserWritePtr::checked_new(buf, count as usize) else {
         return -1;
     };
-    OPEN_FILE_TABLE
+    let ret = OPEN_FILE_TABLE
         .with_file(handle_id, |open_file| {
             let pwm = open_file.pwm;
             open_file
@@ -653,7 +661,15 @@ pub fn vfs_pread(fd: u32, buf: *mut u8, count: u32, offset: u64) -> i32 {
                 .read_at(offset, user_buf.as_mut_slice(), pwm)
                 .map_or(-1, crate::functions::intcast::low_i32_from_usize)
         })
-        .unwrap_or(-1)
+        .unwrap_or(-1);
+    if ret < 0 {
+        return ret;
+    }
+    // 暂存形态在此一次性写回用户内存; 直射形态数据已就位.
+    if !user_buf.commit(crate::functions::intcast::usize_from_i32(ret)) {
+        return -1;
+    }
+    ret
 }
 
 /// pwrite — 从显式 offset 写入, 不更新 fd 当前偏移 (POSIX pwrite 语义)

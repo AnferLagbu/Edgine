@@ -1458,13 +1458,14 @@ pub extern "C" fn proc_get_rusage(pid: u32, who: i32, out: *mut u8, out_len: u64
     let st_sec = (sys / hz).cast_signed();
     let st_micros = ((sys % hz) * 1_000_000 / hz).cast_signed();
 
-    // 经 UserWritePtr 把用户裸指针收敛为切片, 写入全部走安全索引 (I4 安全代理).
+    // 经 UserWritePtr 把用户裸指针收敛为写窗口, 写入全部走安全索引 (I4 安全代理).
     let Some(mut user_buf) = crate::privileged::userptr::UserWritePtr::checked_new(
         out,
         crate::privileged::glue::usize_from_u64(out_len),
     ) else {
         return -1;
     };
+    let win_len = user_buf.len();
     let buf = user_buf.as_mut_slice();
     buf[0..8].copy_from_slice(&ut_sec.to_ne_bytes());
     buf[8..16].copy_from_slice(&ut_micros.to_ne_bytes());
@@ -1472,5 +1473,9 @@ pub extern "C" fn proc_get_rusage(pid: u32, who: i32, out: *mut u8, out_len: u64
     buf[24..32].copy_from_slice(&st_micros.to_ne_bytes());
     // 其余 rusage 字段按 0 填充 (out_len >= 32 已在上方校验).
     buf[32..].fill(0);
+    // 暂存形态在此一次性写回用户内存; 直射形态数据已就位.
+    if !user_buf.commit(win_len) {
+        return -1;
+    }
     0
 }

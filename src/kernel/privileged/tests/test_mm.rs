@@ -1803,6 +1803,172 @@ fn test_uaccess_copy_fail_closed() -> TestResult {
     TestResult::Pass
 }
 
+/// host / aarch64 无本测试床 (fail-closed) -> 跳过.
+#[cfg(not(all(target_arch = "x86_64", not(feature = "host-test"))))]
+fn test_uaccess_userptr_window() -> TestResult {
+    TestResult::Skip("userptr 窗口腿为 x86_64 QEMU 专属, host/aarch64 跳过")
+}
+
+/// #71 (D-2③): `UserReadPtr` / `UserWritePtr` / `UserRefMut` 窗口总装 ——
+/// 本函数负责测试床 (根表 + 映射 + 清理), 分腿见 `userptr_*_leg`.
+#[cfg(all(target_arch = "x86_64", not(feature = "host-test")))]
+fn test_uaccess_userptr_window() -> TestResult {
+    use crate::privileged::mm::vmm::get_current_pml4;
+
+    let root = get_current_pml4();
+    check!(root != 0, "current pml4 解析失败");
+    // 20–21GiB 用户空窗之外再开一窗 (21.5GiB), 8 页覆盖直射/跨页/丢弃三条腿.
+    let base = 0x5_6000_0000u64;
+    map_user_pages(root, base, 8);
+
+    let direct_ok = userptr_direct_leg(root, base);
+    let (staged_ok, read_direct, read_bounce) = userptr_staging_legs(base);
+    let (typed_ok, discard_ok) = userptr_typed_and_discard_legs(base);
+    let (ro_rejected, hole_rejected) = userptr_fail_closed_leg(root, base);
+
+    unmap_user_pages(root, base, 8);
+    check!(direct_ok, "单页直射写: pin 计数 2→1 且 64B 落页");
+    check!(staged_ok, "跨页暂存写: commit(8) 只写回前缀, 余下保持原值");
+    check!(read_direct, "单页直射读应返回页内图案");
+    check!(read_bounce, "跨页快照读应整段一致");
+    check!(typed_ok, "UserRefMut<u64> 提交后可整字读回");
+    check!(discard_ok, "未提交的写窗口不得改动用户内存");
+    check!(ro_rejected, "只读页写窗口必须 fail-closed");
+    check!(hole_rejected, "空洞 VA 读窗口必须 fail-closed");
+    TestResult::Pass
+}
+
+/// 单页直射写腿: pin 期间帧计数 2, commit 退钉回 1, 64B 图案落页.
+#[cfg(all(target_arch = "x86_64", not(feature = "host-test")))]
+fn userptr_direct_leg(root: u64, base: u64) -> bool {
+    use crate::privileged::mm::PhysAddr;
+    use crate::privileged::mm::copy_user::copy_from_user;
+    use crate::privileged::mm::mechanism::vmm_get_physical_in_table;
+    use crate::privileged::mm::pmm::get_pmm;
+    use crate::privileged::userptr::UserWritePtr;
+
+    let va = base + 0x100;
+    let phys = vmm_get_physical_in_table(root, va);
+    let mut pinned = 0u8;
+    let mut unpinned = 0u8;
+    let mut committed = false;
+    if let Some(mut w) = UserWritePtr::checked_new(va as *mut u8, 64) {
+        pinned = get_pmm().frame_ref_count(PhysAddr(phys));
+        w.as_mut_slice().fill(0xA5);
+        committed = w.commit(64);
+        unpinned = get_pmm().frame_ref_count(PhysAddr(phys));
+    }
+    let mut back = [0u8; 64];
+    committed
+        && pinned == 2
+        && unpinned == 1
+        && copy_from_user(&mut back, va, 64) == Ok(64)
+        && back.iter().all(|&b| b == 0xA5)
+}
+
+/// 跨页暂存腿: 3 页窗口 `commit(8)` 只写前缀; 读窗口单页直射/跨页快照各一.
+#[cfg(all(target_arch = "x86_64", not(feature = "host-test")))]
+fn userptr_staging_legs(base: u64) -> (bool, bool, bool) {
+    use crate::privileged::mm::copy_user::{copy_from_user, copy_to_user};
+    use crate::privileged::userptr::{UserReadPtr, UserWritePtr};
+
+    let span = 3 * 4096;
+    let fill = alloc::vec![0x11u8; span];
+    let prepared = copy_to_user(base, &fill, span) == Ok(span);
+    let mut staged_len = 0usize;
+    let mut staged_committed = false;
+    if let Some(mut w) = UserWritePtr::checked_new(base as *mut u8, span) {
+        let staged = w.as_mut_slice();
+        staged_len = staged.len();
+        staged[..8].copy_from_slice(b"KERNEL!!");
+        staged_committed = w.commit(8);
+    }
+    let mut back = alloc::vec![0u8; span];
+    let read_back = copy_from_user(&mut back, base, span) == Ok(span);
+    let staged_ok = prepared
+        && staged_len == span
+        && staged_committed
+        && read_back
+        && &back[..8] == b"KERNEL!!"
+        && back[8..].iter().all(|&b| b == 0x11);
+
+    let mut pat = [0u8; 16];
+    for (i, b) in pat.iter_mut().enumerate() {
+        *b = u8::try_from(i % 241).expect("i % 241 < 256");
+    }
+    let placed = copy_to_user(base + 0x200, &pat, pat.len()) == Ok(16);
+    let read_direct = placed
+        && UserReadPtr::checked_new((base + 0x200) as *const u8, 16)
+            .is_some_and(|r| r.as_slice() == &pat[..]);
+
+    let mut pat3 = alloc::vec![0u8; span];
+    for (i, b) in pat3.iter_mut().enumerate() {
+        *b = u8::try_from(i % 241).expect("i % 241 < 256");
+    }
+    let placed3 = copy_to_user(base, &pat3, span) == Ok(span);
+    let read_bounce = placed3
+        && UserReadPtr::checked_new(base as *const u8, span)
+            .is_some_and(|r| r.as_slice() == &pat3[..]);
+    (staged_ok, read_direct, read_bounce)
+}
+
+/// typed 写窗口与未提交丢弃腿: `UserRefMut<u64>` 整字提交; 跨页写窗口
+/// 改暂存后不 commit, 用户内存保持原值 (不泄漏堆残余).
+#[cfg(all(target_arch = "x86_64", not(feature = "host-test")))]
+fn userptr_typed_and_discard_legs(base: u64) -> (bool, bool) {
+    use crate::privileged::mm::copy_user::{copy_from_user, copy_to_user};
+    use crate::privileged::userptr::{UserRefMut, UserWritePtr};
+
+    let slot = base + 0x3300;
+    let mut committed = false;
+    if let Some(mut out) = UserRefMut::<u64>::checked_new(slot as *mut u64) {
+        *out.window_mut() = 0x1122_3344_5566_7788;
+        committed = out.commit();
+    }
+    let mut raw = [0u8; 8];
+    let typed_ok = committed
+        && copy_from_user(&mut raw, slot, 8) == Ok(8)
+        && u64::from_ne_bytes(raw) == 0x1122_3344_5566_7788;
+
+    let keep = alloc::vec![0x33u8; 2 * 4096];
+    let placed = copy_to_user(base + 0x6000, &keep, keep.len()) == Ok(2 * 4096);
+    {
+        if let Some(mut w) = UserWritePtr::checked_new((base + 0x6000) as *mut u8, 2 * 4096) {
+            w.as_mut_slice().fill(0xFF);
+            // 作用域结束即析构: 暂存丢弃, 只退钉/释放.
+        }
+    }
+    let mut back = alloc::vec![0u8; 2 * 4096];
+    let len = back.len();
+    let discard_ok = placed
+        && copy_from_user(&mut back, base + 0x6000, len) == Ok(2 * 4096)
+        && back.iter().all(|&b| b == 0x33);
+    (typed_ok, discard_ok)
+}
+
+/// fail-closed 腿: 只读页写窗口与空洞读窗口一律 `None`.
+#[cfg(all(target_arch = "x86_64", not(feature = "host-test")))]
+fn userptr_fail_closed_leg(root: u64, base: u64) -> (bool, bool) {
+    use crate::privileged::mm::mechanism::vmm_map_page_in_table;
+    use crate::privileged::mm::pmm::get_pmm;
+    use crate::privileged::userptr::{UserReadPtr, UserWritePtr};
+
+    let ro_va = base + 0x8000;
+    let Some(ro) = get_pmm().alloc_page() else {
+        return (false, false);
+    };
+    vmm_map_page_in_table(
+        root,
+        ro_va,
+        ro.as_u64(),
+        (PageFlags::PRESENT | PageFlags::USER).bits(),
+    );
+    let ro_rejected = UserWritePtr::checked_new(ro_va as *mut u8, 16).is_none();
+    let hole_rejected = UserReadPtr::checked_new(0x5_0000_0000 as *const u8, 16).is_none();
+    unmap_user_pages(root, ro_va, 1);
+    (ro_rejected, hole_rejected)
+}
+
 /// host 构建无 QEMU 测试床 (fail-closed) -> 跳过.
 #[cfg(feature = "host-test")]
 fn test_uaccess_pin_lifecycle() -> TestResult {
@@ -2124,6 +2290,9 @@ pub fn register_mm_tests() {
         },
         "mm::uaccess_pin": {
             "lifecycle": test_uaccess_pin_lifecycle,
+        },
+        "mm::uaccess_userptr": {
+            "window": test_uaccess_userptr_window,
         },
         "mm::uaccess_copy": {
             "cross_boundary": test_uaccess_copy_cross_boundary,

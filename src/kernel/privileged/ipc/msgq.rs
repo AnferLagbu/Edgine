@@ -147,17 +147,18 @@ pub unsafe extern "C" fn ipc_msgq_send(id: IpcId, type_: u64, data: *const u8, s
     let mut ns = super::IPC_NAMESPACE.get_mut();
     let pid = process_get_current_pid();
 
-    let slice = if data.is_null() || size == 0 {
+    // I4: 用户内存经 privileged 安全代理 (区间预检 + 单页直射/跨页快照窗口)
+    let data_buf = if data.is_null() || size == 0 {
         None
     } else {
-        // SAFETY: caller guarantees data is valid for size bytes in user memory.
-        let user_data =
-            unsafe { UserReadPtr::new(data, crate::privileged::glue::usize_from_u64(size)) };
-        Some(user_data)
+        match UserReadPtr::checked_new(data, crate::privileged::glue::usize_from_u64(size)) {
+            Some(buf) => Some(buf),
+            None => return -1,
+        }
     };
 
     // 将 `UserReadPtr` 转换为 `Option<&[u8]>` 以适配 safe API
-    let data_slice = slice
+    let data_slice = data_buf
         .as_ref()
         .map(super::super::userptr::UserReadPtr::as_slice);
 
@@ -196,45 +197,64 @@ pub unsafe extern "C" fn ipc_msgq_recv(
     let mut type_slot = if type_out.is_null() {
         None
     } else {
-        // SAFETY: caller guarantees type_out is a valid pointer to u64 in user memory.
-        let out = unsafe { UserRefMut::<u64>::new(type_out) };
-        Some(out)
+        match UserRefMut::<u64>::checked_new(type_out) {
+            Some(out) => Some(out),
+            None => return -1,
+        }
     };
 
     let mut data_opt = if data.is_null() {
         None
     } else {
-        // SAFETY: caller guarantees data is valid for MSG_MAX_SIZE bytes in user memory.
-        let buf = unsafe { UserWritePtr::new(data, MSG_MAX_SIZE) };
-        Some(buf)
+        match UserWritePtr::checked_new(data, MSG_MAX_SIZE) {
+            Some(buf) => Some(buf),
+            None => return -1,
+        }
     };
 
     let mut size_slot = if size_out.is_null() {
         None
     } else {
-        // SAFETY: caller guarantees size_out is a valid pointer to u64 in user memory.
-        let out = unsafe { UserRefMut::<u64>::new(size_out) };
-        Some(out)
+        match UserRefMut::<u64>::checked_new(size_out) {
+            Some(out) => Some(out),
+            None => return -1,
+        }
     };
 
-    // 将 privileged 包装器转换为安全 Rust 类型
-    let type_ref = type_slot
-        .as_mut()
-        .map(super::super::userptr::UserRefMut::as_mut);
-    let data_ref = data_opt
-        .as_mut()
-        .map(super::super::userptr::UserWritePtr::as_mut_slice);
-    let size_ref = size_slot
-        .as_mut()
-        .map(super::super::userptr::UserRefMut::as_mut);
+    // 将 privileged 包装器转换为安全 Rust 类型 (借用在本块内结束, 便于后续提交)
+    let result = {
+        let type_ref = type_slot
+            .as_mut()
+            .map(super::super::userptr::UserRefMut::window_mut);
+        let data_ref = data_opt
+            .as_mut()
+            .map(super::super::userptr::UserWritePtr::as_mut_slice);
+        let size_ref = size_slot
+            .as_mut()
+            .map(super::super::userptr::UserRefMut::window_mut);
 
-    // DECISION-K: 未注册降级 ENOSYS (逻辑错误降级原则, 不 panic)
-    let Some(s) = current_ipc_strategy() else {
-        crate::klog_warn!(Kernel, "IpcStrategy 未注册: ipc_msgq_recv");
-        return -(Errno::Enosys as i64);
+        // DECISION-K: 未注册降级 ENOSYS (逻辑错误降级原则, 不 panic)
+        let Some(s) = current_ipc_strategy() else {
+            crate::klog_warn!(Kernel, "IpcStrategy 未注册: ipc_msgq_recv");
+            return -(Errno::Enosys as i64);
+        };
+        s.msgq_recv(&mut ns, id, type_ref, data_ref, size_ref)
     };
-    s.msgq_recv(&mut ns, id, type_ref, data_ref, size_ref)
-        .map_or(-1, crate::privileged::glue::i64_from_usize)
+
+    // 策略返回 Err 时未写入任何输出 (msgq_recv_safe 先校验队列再写), 不提交.
+    match result {
+        Ok(read_size) => {
+            let out_len = read_size.min(MSG_MAX_SIZE);
+            let committed = data_opt.is_none_or(|buf| buf.commit(out_len))
+                && type_slot.is_none_or(UserRefMut::<u64>::commit)
+                && size_slot.is_none_or(UserRefMut::<u64>::commit);
+            if !committed {
+                return -1;
+            }
+            crate::privileged::glue::i64_from_usize(read_size)
+        }
+        Err(_) => -1,
+    }
 }
 
 /// FFI: 销毁消息队列

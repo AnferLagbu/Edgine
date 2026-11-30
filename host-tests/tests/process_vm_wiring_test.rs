@@ -17,6 +17,7 @@ const PROCESS_VM: &str = "src/kernel/functions/proc/process_vm.rs";
 const PROC_MOD: &str = "src/kernel/functions/proc/mod.rs";
 const DISPATCH: &str = "src/kernel/functions/syscall/dispatch.rs";
 const FS_IO: &str = "src/kernel/functions/fs/io.rs";
+const PIN_RS: &str = "src/kernel/privileged/mm/pin.rs";
 
 fn read(path: &str) -> String {
     let p = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -46,10 +47,23 @@ fn test_cross_process_exposes_read_write_and_checks_writable() {
         src.contains("pub fn copy_to_user_in_mm"),
         "cross_process 必须提供写入口 copy_to_user_in_mm"
     );
-    // 写方向必须校验目标页可写 (只读页拒绝), 否则内核会绕过用户态写保护
+    // 写方向必须校验目标页可写 (只读页拒绝), 否则内核会绕过用户态写保护.
+    // D-2② 起校验下沉到 pin: walker 逐页携带方向位, pin 实现体在 write=true 时
+    // 比对叶子写位 (只读页 / COW 未破页一律 None -> EFAULT).
     assert!(
-        src.contains("write_to_target && !t.writable"),
-        "写方向必须校验叶子表项写位 (只读页拒绝写入)"
+        src.contains("walk_user_pages(target_cr3, user_addr, len, write_to_target,"),
+        "写方向必须把方向位传入逐页 pin walker (只读页由 pin 拒绝)"
+    );
+    let pin = fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .join(PIN_RS),
+    )
+    .unwrap_or_else(|e| panic!("读 {PIN_RS}: {e}"));
+    assert!(
+        pin.contains("write && !leaf.writable"),
+        "pin_user_page_in 必须按 write 位校验叶子可写"
     );
     assert!(
         src.contains("// SAFETY:"),

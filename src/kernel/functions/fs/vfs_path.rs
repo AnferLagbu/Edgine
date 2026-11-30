@@ -204,13 +204,17 @@ pub extern "C" fn vfs_get_cwd_internal(buf: *mut u8, size: u32) -> i32 {
     let cwd = VFS_MANAGER.current_cwd();
     let bytes = cwd.as_bytes();
     let len = bytes.len().min((size - 1) as usize);
-    // I4: 用户内存经 privileged 安全代理 (范围校验后构造可写视图)
+    // I4: 用户内存经 privileged 安全代理 (可写预检 + 单页直射/跨页暂存窗口)
     let Some(mut user_buf) = UserWritePtr::checked_new(buf, size as usize) else {
         return -1;
     };
     let slice = user_buf.as_mut_slice();
     slice[..len].copy_from_slice(&bytes[..len]);
     slice[len] = 0;
+    // 暂存形态在此一次性写回用户内存 (含 NUL); 直射形态数据已就位.
+    if !user_buf.commit(len + 1) {
+        return -1;
+    }
     crate::functions::intcast::low_i32_from_usize(len)
 }
 
@@ -422,16 +426,21 @@ pub extern "C" fn vfs_readlink(path: *const u8, buf: *mut u8, bufsiz: u64, pwm: 
         return -2;
     };
     fs_opt.map_or(-1, |fs| {
-        // I4: 用户内存经 privileged 安全代理 (范围校验后构造可写视图)
+        // I4: 用户内存经 privileged 安全代理 (可写预检 + 单页直射/跨页暂存窗口)
         let Some(mut user_buf) =
             UserWritePtr::checked_new(buf, crate::functions::intcast::usize_from_u64(bufsiz))
         else {
             return -1;
         };
-        match fs.fs_readlink(p, user_buf.as_mut_slice()) {
+        let ret = match fs.fs_readlink(p, user_buf.as_mut_slice()) {
             Ok(n) => crate::functions::intcast::low_i32_from_usize(n),
-            Err(e) => e.as_i32(),
+            Err(e) => return e.as_i32(),
+        };
+        // 暂存形态在此一次性写回用户内存; 直射形态数据已就位.
+        if !user_buf.commit(crate::functions::intcast::usize_from_i32(ret)) {
+            return -1;
         }
+        ret
     })
 }
 
@@ -548,11 +557,10 @@ pub extern "C" fn vfs_getxattr_internal(
         return -1;
     }
 
-    // I4: 用户内存经 privileged 安全代理 (范围校验后构造可写视图)
+    // I4: 用户内存经 privileged 安全代理 (可写预检 + 单页直射/跨页暂存窗口)
     let Some(mut value_buf) = UserWritePtr::checked_new(value, size as usize) else {
         return -1;
     };
-    let buf = value_buf.as_mut_slice();
 
     let mut pbuf = [0u8; VFS_MAX_PATH];
     let Some(path) = VFS_MANAGER.resolve_user_path(path, &mut pbuf) else {
@@ -564,10 +572,23 @@ pub extern "C" fn vfs_getxattr_internal(
     };
     let rel_path = VFS_MANAGER.get_relative_path(path, mount_idx);
 
-    fs_opt.map_or(-38, |fs| {
-        fs.fs_getxattr(rel_path, name, buf, SubjectId::new(pwm))
-            .map_or(-1, crate::functions::intcast::low_i32_from_usize)
-    })
+    let ret = fs_opt.map_or(-38, |fs| {
+        fs.fs_getxattr(
+            rel_path,
+            name,
+            value_buf.as_mut_slice(),
+            SubjectId::new(pwm),
+        )
+        .map_or(-1, crate::functions::intcast::low_i32_from_usize)
+    });
+    if ret < 0 {
+        return ret;
+    }
+    // 暂存形态在此一次性写回用户内存; 直射形态数据已就位.
+    if !value_buf.commit(crate::functions::intcast::usize_from_i32(ret)) {
+        return -1;
+    }
+    ret
 }
 
 /// 列出扩展属性
@@ -583,11 +604,10 @@ pub extern "C" fn vfs_listxattr_internal(
         return -1;
     }
 
-    // I4: 用户内存经 privileged 安全代理 (范围校验后构造可写视图)
+    // I4: 用户内存经 privileged 安全代理 (可写预检 + 单页直射/跨页暂存窗口)
     let Some(mut list_buf) = UserWritePtr::checked_new(list, size as usize) else {
         return -1;
     };
-    let buf = list_buf.as_mut_slice();
 
     let mut pbuf = [0u8; VFS_MAX_PATH];
     let Some(path) = VFS_MANAGER.resolve_user_path(path, &mut pbuf) else {
@@ -599,10 +619,18 @@ pub extern "C" fn vfs_listxattr_internal(
     };
     let rel_path = VFS_MANAGER.get_relative_path(path, mount_idx);
 
-    fs_opt.map_or(-38, |fs| {
-        fs.fs_listxattr(rel_path, buf, SubjectId::new(pwm))
+    let ret = fs_opt.map_or(-38, |fs| {
+        fs.fs_listxattr(rel_path, list_buf.as_mut_slice(), SubjectId::new(pwm))
             .map_or(-1, crate::functions::intcast::low_i32_from_usize)
-    })
+    });
+    if ret < 0 {
+        return ret;
+    }
+    // 暂存形态在此一次性写回用户内存; 直射形态数据已就位.
+    if !list_buf.commit(crate::functions::intcast::usize_from_i32(ret)) {
+        return -1;
+    }
+    ret
 }
 
 /// 删除扩展属性

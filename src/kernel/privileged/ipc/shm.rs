@@ -49,10 +49,14 @@ pub unsafe extern "C" fn ipc_shm_attach(id: IpcId, addr: *mut *mut u8) -> i32 {
     };
     s.shm_attach(&mut ns, id, pid).map_or(-1, |phys_addr| {
         if !addr.is_null() {
-            // SAFETY: caller guarantees addr is a valid pointer to
-            // a *mut u8 in user memory.
-            let mut out = unsafe { UserRefMut::<*mut u8>::new(addr) };
-            *out.as_mut() = phys_addr as *mut u8;
+            // I4: 用户内存经 privileged 安全代理 (对齐 + 可写预检后给写窗口)
+            let Some(mut out) = UserRefMut::<*mut u8>::checked_new(addr) else {
+                return -1;
+            };
+            *out.window_mut() = phys_addr as *mut u8;
+            if !out.commit() {
+                return -1;
+            }
         }
         0
     })
