@@ -990,8 +990,10 @@ impl Aarch64Vmm {
         }
 
         // KPTI 方案 S3: 建立本进程的 EL1 视图 (用户半区 ∪ 内核恒等) 并登记进保留槽.
-        // 失败即 fail-closed: 无 EL1 视图的用户进程在内核态无法解引用用户裸指针
-        // (copy_from_user / UserReadPtr 均按当前地址空间直访), 不可放行.
+        // 失败即 fail-closed: 无 EL1 视图的用户进程无法从内核态返回 EL0 (入口/栈面),
+        // 且仍按用户 VA 直访的助手 (`write_struct_to_user` / `read_struct_from_user`)
+        // 不可用; D-2②/③ 后 `copy_*_user` / `UserReadPtr` 已走页表遍历 + 直射区别名,
+        // 不再依赖本视图做数据访问 — 但视图本身仍是 KPTI 全切换模型的运行基础.
         if self.build_el1_view(user_l0).is_none() {
             Self::free_table(user_l2);
             Self::free_table(user_l1);
@@ -1012,9 +1014,11 @@ impl Aarch64Vmm {
     ///
     /// 全切换模型下 EL0 与 EL1 使用不同的 `TTBR0`: EL0 只能看见用户映射
     /// (Meltdown 面最小), 但内核态必须**同时**看见内核镜像与用户页 ——
-    /// `copy_from_user` / `UserReadPtr` 的做法是直接解引用用户裸指针
-    /// (`userptr.rs`), **不做页表遍历**, 地址空间缺映射即翻译故障.
-    /// 这与 x86_64 给 `KERNEL_PML4` 低半区填用户项 (`ensure_pml4_user`) 同一归因.
+    /// 返回 EL0 的入口/栈面、以及仍按用户 VA 直访的残余助手
+    /// (`write_struct_to_user` / `read_struct_from_user`) 都要求用户页在内核态可译.
+    /// D-2②/③ 后 `copy_*_user` / `UserReadPtr` 改为页表遍历 + 直射区别名
+    /// (`copy_user.rs` / `userptr.rs`), **不再**依赖本视图做数据访问;
+    /// x86_64 侧的用户项装配 (`ensure_pml4_user`) 属同归因的另一架构实现.
     ///
     /// # 结构与代价
     ///

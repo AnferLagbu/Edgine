@@ -2,7 +2,7 @@
 
 > 状态：D-1 已施工（批次 0：恒等解引用改 `phys_to_virt` + 直射区补洞；批次 1：kview 低半区恒等窗口退役 + K-08 删除，见文末「施工记录」）。D-2 未启动。原决策见 [userspace-decoupling.md](userspace-decoupling.md) 的「决策 D」；本文件的设计、路径盘点和验收定义保持原文，施工状态与用户裁定以追加方式记录。
 
-> 追加（2026-11-30）：D-2 前置①②③（高半区化 / 编译产物级别名审计 / kview 恒等窗真退役）已收口，见「施工记录」批次 2、批次 3；D-2① 页 pin/refcount（PA 生命周期契约）已落地，见批次 4；D-2② `copy_*_user` 逐页翻译+直射区改造已落地（含 `cross_process` 同源迁移），见批次 5；D-2③ `UserReadPtr`/`UserWritePtr`/`UserRefMut` 拷贝型窗口迁移已落地（单页直射 + 跨页暂存 + 单一写回点），见批次 6。
+> 追加（2026-11-30）：D-2 前置①②③（高半区化 / 编译产物级别名审计 / kview 恒等窗真退役）已收口，见「施工记录」批次 2、批次 3；D-2① 页 pin/refcount（PA 生命周期契约）已落地，见批次 4；D-2② `copy_*_user` 逐页翻译+直射区改造已落地（含 `cross_process` 同源迁移），见批次 5；D-2③ `UserReadPtr`/`UserWritePtr`/`UserRefMut` 拷贝型窗口迁移已落地（单页直射 + 跨页暂存 + 单一写回点），见批次 6；D-2 收口（验收矩阵 / 性能基线 / 直射区上限裁定 / aarch64 注释纠偏）已完成，见批次 7。
 
 ## 预研结论
 
@@ -60,7 +60,7 @@
   - 写路径先复用 `validate_user_writable` 的 COW 预检，再翻译；读路径复用 `validate_user_buf`。
   - `copy_string_from_user` / `strlen_user` 逐页翻译后在直射区读字节；`clear_user` 逐页翻译后清零。
   - `UserReadPtr` / `UserWritePtr` 不能再把用户 VA 直接暴露为切片；改为拷贝型 API（bounce buffer 或 `read_*` / `write_*` 迭代器），这是一次跨文件系统、网络、IPC 的 API 迁移。
-- **状态**：`[]`，仅在 D-1 不可行或明确要整体退役 kview 时启动。
+- **状态**：`[X]`（批次 4–7 已施工，2026-11-30 收口）；原启动条件（D-1 不可行或明确整体退役 kview）由批次 2–3 的前置工程满足。
 - **详情**：D-2 的核心风险不是页表 walk 本身，而是 **PA 生命周期**。翻译得到 PA 后，另一线程可能 unmap/COW/释放该页；直射区访问仍会读写已释放或复用帧。D-2 必须引入页 pin/refcount 或等价的“翻译-访问”原子化契约，不能只做 `translate + copy_nonoverlapping`。
 
 ### D-2 的开放问题
@@ -170,6 +170,21 @@
 - **未决（移交 D-2 收口）**：① `write_struct_to_user` / `read_struct_from_user` 仍按用户 VA 直访（114 处调用面，本批仅把每文件残留守在 1 处，未迁移）；② `DIRECT_MAP_LIMIT` 4 GiB 超限策略（窗口型 API 已自动退 bounce，但 `copy_*_user` 仍是 EFAULT）；③ 性能 baseline 与绝对预算（单页直射零拷贝、跨页多一次 memcpy 的实测）；④ aarch64 KPTI 注释（「`copy_from_user` / `UserReadPtr` 均按当前地址空间直访」）在 #70/#71 后已失真，待 D-2 收口统一改写。
 - 验证：`make test-unit` 289 用例全过（新增 `mm::uaccess_userptr::window`）；`make test-kernel-host` 660 用例 0 failed；`make test-host` 全绿；双架构 clippy pedantic + feature 维（kernel_test / host-test）+ host-tests clippy pedantic 全绿；`ci/audit.sh full` 全绿。
 
+### 批次 7（D-2 收口：验收矩阵 / 性能基线 / 直射区上限裁定，2026-11-30）
+
+- **验收矩阵补齐（QEMU `mm::uaccess_matrix`，4 腿）**：
+  - `cow_isolation`：手工造 fork 形态（同帧双 leaf + `frame_inc` + `frame_cow_mark`），`copy_to_user` 在预检阶段破 COW —— 写落新帧、父侧内容不变、破后两帧计数各 1、拆除归零；
+  - `pinned_survives_unmap`：写窗口存活期间 unmap 该页，pin 份兜住帧（计数 2→1），pin 期 8 连 `alloc_page` 不得复用该帧，`commit` 退钉后归零；
+  - `frame_reuse_stress`：24 轮 map→窗口写→读回→unmap，覆盖帧归还/重分配循环的内容串扰与写回失败；
+  - `perf_baseline`：见下条性能读数与数量级判据。
+- **既有腿对照（矩阵覆盖核对）**：坏指针/只读页/空洞（`mm::uaccess_copy::fail_closed`）、跨页与跨 2MiB / 1GiB 边界（`mm::uaccess_copy::cross_boundary`）、窗口五形态（`mm::uaccess_userptr::window`）、pin 生命周期（`mm::uaccess_pin::lifecycle`）。D-2 验收定义中的「坏指针 / 跨页 / 跨 2MiB / 1GiB / COW / 并发 unmap / 页释放复用」至此全部有 QEMU 正向用例。
+- **性能读数（QEMU TCG x86_64，2026-11-30）**：`copy_to_user` 64B 单页 4169 cyc/op、12KiB 三页 169423 cyc/op（每字节 65 vs 13 cyc）；`UserWritePtr` 64B 直射 6629 cyc/op、12KiB 暂存 518175 cyc/op（每字节 103 vs 42 cyc）。原始读数经 `[uaccess-perf]` 日志落档。
+- **性能判据口径**：QEMU TCG 的绝对读数随宿主频率/负载漂移，故矩阵腿只钉「跨页每字节 ≤ 单页 ×10」的数量级门（与 `perf_metric` 的 ×10 同口径，只拦真劣化）；**绝对预算**仍由既有 24 项 `perf_metric`（`host-tests/benches/baseline.json`，full audit 步骤 2f）承担，本批次未改其条目。
+- **`DIRECT_MAP_LIMIT` 4 GiB 裁定（G）**：**保持 4 GiB 不扩直射区**。`PA >= LIMIT` 时窗口型 API 自动退 bounce（功能不丢，只多一次内核暂存拷贝），`copy_*_user` fail-closed `EFAULT`（与并发 unmap 同一收敛语义）。理由：扩直射区要改 boot 页表与 `KERNEL_BASE` 布局，牵动 KPTI 与 PMM 预留；而超限页在真实大内存机器上只造成可观测的性能降级，不构成正确性缺陷。边界用例：正向（4 KiB 内直射）与反向（空洞/只读 fail-closed）已覆盖；PA ≥ LIMIT 无法在 QEMU 内存规模下构造，改由 pin 契约锁（`DIRECT_MAP_LIMIT` 判据先于 `frame_inc`）与 `Staging::stage` 的 pin 失败退 bounce 路径共同锁定。
+- **aarch64 KPTI 注释纠偏**：`vmm_aarch64.rs` 两处「`copy_from_user` / `UserReadPtr` 均按当前地址空间直访」已失真，改写为「D-2②/③ 后走页表遍历 + 直射区别名；EL1 视图仍服务返回 EL0 的入口/栈面与残余 VA 直访助手（`write_struct_to_user` / `read_struct_from_user`）」。
+- **未决（移交后续工程）**：① `write_struct_to_user` / `read_struct_from_user`（约 114 处调用面）仍按用户 VA 直访，是 D-2 之后最后一块 kview 用户镜像依赖；② `docs/plan/patches/` 入库与否仍待用户裁定；③ 用户大页工程按裁定 F 单独立项，不在 D-2 范围。
+- 验证：`make test-unit` 293 用例全过（新增 4 腿）；`make test-kernel-host` 660 用例 0 failed；`make test-host` 全绿；双架构 clippy pedantic + feature 维（kernel_test / host-test）+ host-tests clippy pedantic 全绿；`ci/audit.sh full` 全绿（0 ✗）。
+
 ## 决策点
 
 - **裁定 A（已裁定：接受）**：D-1 作为决策 D 的最小闭环；D-2 只作为后续可选形态，不阻塞 K-08 解除。
@@ -188,6 +203,8 @@
 - 用户 1GiB 大页 fail-closed（裁定 C）不变：`reject_user_1g_huge` 安装面判据 + `build_kernel_view` 前置守卫（命中返回 `None`，不再以 boot 恒等兜底），取代原 `SIMPLIFIED` 兜底。
 - 形状锁改锁缩窗语义：`mm::kview::kernel_image_window`（替代 `no_boot_identity_window`，锁「窗口内恒等在位 / 用户映射不得覆盖 / 拆除后恒等仍在」三步）；`mirrors_user_mapping` 改为窗口外口径；`user_va_lower_bound_is_user_code_base`、`reject_user_1g_huge` 不变。
 - **真退役（低半区恒等窗归零）移入 D-2 前置工程**：需先完成内核映像高半区化（链接脚本 VMA=LMA 化，或入口早期切高半区栈/CR3）+ 编译产物级别名审计（反汇编 RIP 相对寻址 / 汇编 thunk 取指面）。源码静态审计不足以作为 go/no-go 依据，本轮回归即其实证。
+
+- **裁定 G（已裁定：保持 4 GiB + 分级收敛）**：`DIRECT_MAP_LIMIT` 维持 4 GiB，不扩展直射区。超限 PA 的收敛按 API 形态分级：窗口型 API（`UserReadPtr` / `UserWritePtr` / `UserRefMut`）自动退内核暂存（bounce），功能不丢；`copy_*_user` / `clear_user` / `strlen_user` / `copy_string_from_user` fail-closed 返回 `EFAULT`，与并发 unmap 同一语义。扩展直射区需改 boot 页表与 `KERNEL_BASE` 布局并复核 KPTI/PMM 预留，收益仅是性能，留作大内存机型立项时再评估。
 
 ### 用户大页长期路线（裁定 F，用户拍板 2026-11-30）
 

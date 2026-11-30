@@ -1969,6 +1969,271 @@ fn userptr_fail_closed_leg(root: u64, base: u64) -> (bool, bool) {
     (ro_rejected, hole_rejected)
 }
 
+/// host / aarch64 无本测试床 (fail-closed) -> 跳过.
+#[cfg(not(all(target_arch = "x86_64", not(feature = "host-test"))))]
+fn test_uaccess_cow_isolation() -> TestResult {
+    TestResult::Skip("COW 破页腿为 x86_64 QEMU 专属, host/aarch64 跳过")
+}
+
+/// #72 (D-2 收口): COW 写前破页隔离 —— 手工造 fork 形态 (同帧双 leaf + 计数 2 +
+/// COW 待破标), `copy_to_user` 必须在预检阶段破 COW: 写落新帧, 原 leaf 内容不变.
+#[cfg(all(target_arch = "x86_64", not(feature = "host-test")))]
+fn test_uaccess_cow_isolation() -> TestResult {
+    use crate::privileged::mm::copy_user::{copy_from_user, copy_to_user};
+    use crate::privileged::mm::mechanism::{vmm_get_physical_in_table, vmm_map_page_in_table};
+    use crate::privileged::mm::pmm::get_pmm;
+    use crate::privileged::mm::vmm::get_current_pml4;
+
+    let root = get_current_pml4();
+    check!(root != 0, "current pml4 解析失败");
+    let base = 0x5_7000_0000u64;
+    map_user_pages(root, base, 1);
+    let old = vmm_get_physical_in_table(root, base);
+    let parent_pat = [0x5Au8; 64];
+    check!(
+        copy_to_user(base, &parent_pat, 64) == Ok(64),
+        "父侧预置图案写入失败"
+    );
+
+    // fork 语义: 父 leaf 置只读 (不改计数), 子 leaf 共享同帧后补一份持有者计数,
+    // 再置 COW 待破标.
+    let ro = (PageFlags::PRESENT | PageFlags::USER).bits();
+    vmm_map_page_in_table(root, base, old, ro);
+    vmm_map_page_in_table(root, base + PAGE_SIZE, old, ro);
+    let shared = get_pmm().frame_inc(PhysAddr(old));
+    let marked = get_pmm().frame_cow_mark(PhysAddr(old));
+    check!(
+        shared && marked,
+        "COW 共享准备失败 (frame_inc / frame_cow_mark)"
+    );
+    check!(
+        get_pmm().frame_ref_count(PhysAddr(old)) == 2,
+        "共享后帧计数应为 2"
+    );
+
+    let payload = [0xC7u8; 64];
+    let wrote = copy_to_user(base + PAGE_SIZE, &payload, 64) == Ok(64);
+    let new = vmm_get_physical_in_table(root, base + PAGE_SIZE);
+    let mut back_child = [0u8; 64];
+    let mut back_parent = [0u8; 64];
+    let read_child = copy_from_user(&mut back_child, base + PAGE_SIZE, 64) == Ok(64);
+    let read_parent = copy_from_user(&mut back_parent, base, 64) == Ok(64);
+    let counts = (
+        get_pmm().frame_ref_count(PhysAddr(old)),
+        get_pmm().frame_ref_count(PhysAddr(new)),
+    );
+
+    unmap_user_pages(root, base + PAGE_SIZE, 1);
+    unmap_user_pages(root, base, 1);
+    let after = (
+        get_pmm().frame_ref_count(PhysAddr(old)),
+        get_pmm().frame_ref_count(PhysAddr(new)),
+    );
+    check!(
+        wrote && read_child && back_child == payload,
+        "子侧写入应落新帧并可读回"
+    );
+    check!(new != old, "COW 必须复制到新帧");
+    check!(
+        read_parent && back_parent == parent_pat,
+        "父侧不得被子写污染"
+    );
+    check!(counts == (1, 1), "破 COW 后旧帧归父、新帧归子各一份");
+    check!(after == (0, 0), "拆除双 leaf 后两帧计数均应归零");
+    TestResult::Pass
+}
+
+/// host / aarch64 无本测试床 (fail-closed) -> 跳过.
+#[cfg(not(all(target_arch = "x86_64", not(feature = "host-test"))))]
+fn test_uaccess_pinned_survives_unmap() -> TestResult {
+    TestResult::Skip("pin 跨 unmap 腿为 x86_64 QEMU 专属, host/aarch64 跳过")
+}
+
+/// #72 (D-2 收口): 并发 unmap 腿 —— 写窗口存活期间 unmap 该页, pin 必须兜住帧
+/// (不被释放/复用), commit 退钉后计数归零. 这是 PA 生命周期契约的窗口侧实证.
+#[cfg(all(target_arch = "x86_64", not(feature = "host-test")))]
+fn test_uaccess_pinned_survives_unmap() -> TestResult {
+    use crate::privileged::mm::mechanism::vmm_get_physical_in_table;
+    use crate::privileged::mm::pmm::get_pmm;
+    use crate::privileged::mm::vmm::get_current_pml4;
+    use crate::privileged::userptr::UserWritePtr;
+
+    let root = get_current_pml4();
+    check!(root != 0, "current pml4 解析失败");
+    let base = 0x5_7000_2000u64;
+    map_user_pages(root, base, 1);
+    let phys = PhysAddr(vmm_get_physical_in_table(root, base));
+
+    let mut window = UserWritePtr::checked_new(base as *mut u8, 64);
+    check!(window.is_some(), "写窗口构造失败");
+    let pinned = get_pmm().frame_ref_count(phys);
+    // 窗口仍存活时并发 unmap: 只注销映射份, pin 份保留 ⇒ 帧不得归还.
+    unmap_user_pages(root, base, 1);
+    let after_unmap = get_pmm().frame_ref_count(phys);
+
+    // pin 期连续分配不得拿到该帧 (否则就是已释放帧被复用).
+    let mut leaked = false;
+    let mut held = alloc::vec::Vec::new();
+    for _ in 0..8 {
+        match get_pmm().alloc_page() {
+            Some(frame) => {
+                leaked |= frame == phys;
+                held.push(frame);
+            }
+            None => break,
+        }
+    }
+    for frame in held {
+        if frame != phys {
+            get_pmm().free_page(frame);
+        }
+    }
+
+    let Some(mut w) = window.take() else {
+        return TestResult::Fail("写窗口被意外回收");
+    };
+    w.as_mut_slice().fill(0xA5);
+    let committed = w.commit(64);
+    let final_count = get_pmm().frame_ref_count(phys);
+    check!(pinned == 2, "窗口存活期帧计数应为 2 (映射份 + pin 份)");
+    check!(after_unmap == 1, "unmap 后应只剩 pin 份");
+    check!(!leaked, "pin 期帧不得被分配器复用");
+    check!(committed && final_count == 0, "commit 退钉后计数归零");
+    TestResult::Pass
+}
+
+/// host / aarch64 无本测试床 (fail-closed) -> 跳过.
+#[cfg(not(all(target_arch = "x86_64", not(feature = "host-test"))))]
+fn test_uaccess_frame_reuse_stress() -> TestResult {
+    TestResult::Skip("帧复用压力腿为 x86_64 QEMU 专属, host/aarch64 跳过")
+}
+
+/// #72 (D-2 收口): 页释放复用压力腿 —— 24 轮 map→窗口写→读回→unmap, 覆盖帧
+/// 归还/重分配循环: 任一轮复用带来内容串扰或计数泄漏即红.
+#[cfg(all(target_arch = "x86_64", not(feature = "host-test")))]
+fn test_uaccess_frame_reuse_stress() -> TestResult {
+    use crate::privileged::mm::copy_user::copy_from_user;
+    use crate::privileged::mm::vmm::get_current_pml4;
+    use crate::privileged::userptr::UserWritePtr;
+
+    let root = get_current_pml4();
+    check!(root != 0, "current pml4 解析失败");
+    let base = 0x5_7000_4000u64;
+    let mut ok = true;
+    for round in 1u8..=24 {
+        map_user_pages(root, base, 1);
+        let mut pattern = [0u8; 64];
+        pattern.fill(round.wrapping_mul(37) | 1);
+        let mut committed = false;
+        if let Some(mut w) = UserWritePtr::checked_new(base as *mut u8, 64) {
+            w.as_mut_slice().copy_from_slice(&pattern);
+            committed = w.commit(64);
+        }
+        let mut back = [0u8; 64];
+        let read_ok = copy_from_user(&mut back, base, 64) == Ok(64) && back == pattern;
+        unmap_user_pages(root, base, 1);
+        ok &= committed && read_ok;
+    }
+    check!(ok, "帧复用循环出现内容串扰或写回失败");
+    TestResult::Pass
+}
+
+/// host / aarch64 无本测试床 (fail-closed) -> 跳过.
+#[cfg(not(all(target_arch = "x86_64", not(feature = "host-test"))))]
+fn test_uaccess_perf_baseline() -> TestResult {
+    TestResult::Skip("uaccess 性能基线腿为 x86_64 QEMU 专属, host/aarch64 跳过")
+}
+
+/// #72 (D-2 收口): uaccess 性能基线 —— 单页直射 vs 跨页逐页 pin 的**数量级**判据.
+///
+/// QEMU TCG 的绝对读数依赖宿主频率与负载, 故与 `perf_metric` 同口径只钉 ×10
+/// 数量级 (只拦真劣化, 不把宿主抖动读成回归); 原始读数经 `[uaccess-perf]` 日志
+/// 落档, 供跨轮次 eyeball 对比.
+#[cfg(all(target_arch = "x86_64", not(feature = "host-test")))]
+fn test_uaccess_perf_baseline() -> TestResult {
+    use crate::privileged::mm::copy_user::copy_to_user;
+    use crate::privileged::mm::vmm::get_current_pml4;
+    use crate::privileged::userptr::UserWritePtr;
+
+    /// 采样窗口: 每形态 128 次, 单轮总测量窗约数十 ms.
+    const N: u32 = 128;
+
+    fn time_loop<F: FnMut() -> bool>(mut op: F, iters: u32) -> (u64, bool) {
+        let start = crate::arch!(timestamp_serialized());
+        let mut ok = true;
+        for _ in 0..iters {
+            ok &= op();
+        }
+        let end = crate::arch!(timestamp_serialized());
+        ((end - start) / u64::from(iters), ok)
+    }
+
+    fn per_byte(cycles: u64, bytes: u64) -> u64 {
+        core::cmp::max(cycles / bytes, 1)
+    }
+
+    let root = get_current_pml4();
+    check!(root != 0, "current pml4 解析失败");
+    let base = 0x5_8000_0000u64;
+    map_user_pages(root, base, 3);
+    let small = [0xA5u8; 64];
+    let big = alloc::vec![0x5Au8; 3 * 4096];
+    let blen = big.len();
+    // 预热: 首次 pin 会拉起 walk 路径与 TLB 项.
+    for _ in 0..16 {
+        let _ = copy_to_user(base, &small, small.len());
+        let _ = copy_to_user(base, &big, blen);
+    }
+
+    let (copy_direct, ok1) = time_loop(|| copy_to_user(base, &small, small.len()) == Ok(64), N);
+    let (copy_paged, ok2) = time_loop(|| copy_to_user(base, &big, blen) == Ok(blen), N);
+    let (win_direct, ok3) = time_loop(
+        || {
+            let Some(mut w) = UserWritePtr::checked_new(base as *mut u8, 64) else {
+                return false;
+            };
+            w.as_mut_slice().fill(0xA5);
+            w.commit(64)
+        },
+        N,
+    );
+    let (win_paged, ok4) = time_loop(
+        || {
+            let Some(mut w) = UserWritePtr::checked_new(base as *mut u8, blen) else {
+                return false;
+            };
+            w.as_mut_slice().fill(0x5A);
+            w.commit(blen)
+        },
+        N,
+    );
+    unmap_user_pages(root, base, 3);
+
+    let pb = u64::try_from(blen).expect("blen 不超 u64");
+    let pb_copy_d = per_byte(copy_direct, 64);
+    let pb_copy_p = per_byte(copy_paged, pb);
+    let pb_win_d = per_byte(win_direct, 64);
+    let pb_win_p = per_byte(win_paged, pb);
+    crate::klog_info!(
+        Kernel,
+        "[uaccess-perf] copy 64B={}cyc 12KiB={}cyc | window 64B={}cyc 12KiB={}cyc",
+        copy_direct,
+        copy_paged,
+        win_direct,
+        win_paged
+    );
+    check!(ok1 && ok2 && ok3 && ok4, "性能采样期间操作必须全部成功");
+    check!(
+        pb_copy_p <= pb_copy_d.saturating_mul(10),
+        "copy 跨页每字节成本超过单页 10 倍 (数量级回归)"
+    );
+    check!(
+        pb_win_p <= pb_win_d.saturating_mul(10),
+        "窗口跨页每字节成本超过单页 10 倍 (数量级回归)"
+    );
+    TestResult::Pass
+}
+
 /// host 构建无 QEMU 测试床 (fail-closed) -> 跳过.
 #[cfg(feature = "host-test")]
 fn test_uaccess_pin_lifecycle() -> TestResult {
@@ -2297,6 +2562,12 @@ pub fn register_mm_tests() {
         "mm::uaccess_copy": {
             "cross_boundary": test_uaccess_copy_cross_boundary,
             "fail_closed": test_uaccess_copy_fail_closed,
+        },
+        "mm::uaccess_matrix": {
+            "cow_isolation": test_uaccess_cow_isolation,
+            "pinned_survives_unmap": test_uaccess_pinned_survives_unmap,
+            "frame_reuse_stress": test_uaccess_frame_reuse_stress,
+            "perf_baseline": test_uaccess_perf_baseline,
         },
         "mm::cow": {
             "child_write_isolated_from_parent": test_cow_child_write_isolated_from_parent,
