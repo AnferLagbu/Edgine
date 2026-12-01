@@ -590,8 +590,8 @@ fn kernel_init_test_memory() {
     }
 }
 
-/// 测试模式架构基线: GDT/TSS → 中断早初始化 → 定时器与时基 → SMP → 调度器
-/// (顺序契约见 I-24; 定时器/时基位置对齐生产启动步骤 7/7.5).
+/// 测试模式架构基线: GDT/TSS → 中断早初始化 → 定时器与时基 → 低半区退役
+/// → SMP 登记 → 调度器 (顺序契约见 I-24; 定时器/时基位置对齐生产启动步骤 7/7.5).
 #[cfg(feature = "kernel_test")]
 fn kernel_init_test_arch() {
     // I-24 启动顺序契约: GDT/TSS init (set_ist[0..4]) 必须在 IDT init 之前.
@@ -628,16 +628,13 @@ fn kernel_init_test_arch() {
         }
     }
 
-    crate::privileged::smp::init();
-    crate::klog_boot_info!("Test mode: SMP BSP registered");
-    crate::privileged::proc::scheduler::init();
-    crate::klog_boot_info!("Test mode: Scheduler ready");
-
     // K-1e: 测试模式同样在 arch 初始化末尾退役低半区内核镜像恒等，使
     // `test_global_root_low_identity_retired` 能直接读 KERNEL_PML4 验证。
     // 前提与生产路径一致：boot 栈已高半区化、IDT 已高半区化；K-1f 补同时
-    // 物理清零 pd_low2..pd_low4 三页孤儿 PD（此时 SMP 已完成，所有核均已
-    // 使用 runtime 根；活跃根页不清）。
+    // 物理清零 pd_low2..pd_low4 三页孤儿 PD。必须位于 `smp::init()` 之前：
+    // `smp::init()` 只登记 BSP，AP 由后续 `secondary_cpu_bringup()` 启动；
+    // `retire` 只刷本核 TLB，本路径不启动 AP，故与生产
+    // `idt_init → retire → apic_init → smp::init` 的“AP 上线前调用”契约一致。
     #[cfg(all(target_arch = "x86_64", feature = "kernel_test"))]
     {
         let retired = crate::privileged::mm::retire_boot_identity_low_half();
@@ -649,6 +646,11 @@ fn kernel_init_test_arch() {
             "[MM] test-mode boot identity low half retired: only 0x8000 AP trampoline page remains; orphaned pd_low2..pd_low4 zeroed"
         );
     }
+
+    crate::privileged::smp::init();
+    crate::klog_boot_info!("Test mode: SMP BSP registered");
+    crate::privileged::proc::scheduler::init();
+    crate::klog_boot_info!("Test mode: Scheduler ready");
 
     #[cfg(feature = "fault_injection")]
     {

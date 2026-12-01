@@ -535,3 +535,25 @@ fn test_signal_policy_registered_only_by_proc_init() {
         "信号策略必须由 functions::proc::init 注册",
     );
 }
+
+/// K-1e 测试路径顺序锁: `kernel_test` 的低半区退役必须早于 `smp::init()`.
+///
+/// **判别力**: 把 retire 块移回 `smp::init()`/`scheduler::init()` 之后即命中；
+/// 生产契约是 `idt_init → retire → apic_init → smp::init`，而 `smp::init()` 只
+/// 登记 BSP，AP 由 `secondary_cpu_bringup()` 启动 —— 测试路径不启动 AP，故
+/// retire 只刷本核 TLB 仍成立，但顺序必须显式锁死，避免注释再次误导为
+/// “SMP 完成后所有核已用 runtime 根”。
+#[test]
+fn test_kernel_test_retire_precedes_smp_init() {
+    let lib = code_text(&read(KERNEL_LIB));
+    let start = lib
+        .find("fn kernel_init_test_arch()")
+        .expect("kernel_init_test_arch 必须存在");
+    let body = &lib[start..];
+    assert_before(
+        body,
+        "retire_boot_identity_low_half()",
+        "smp::init();",
+        "kernel_test 的低半区退役必须在 smp::init 之前 (K-1e/K-1f 顺序契约)",
+    );
+}
