@@ -192,7 +192,7 @@ static KPTI_READY: AtomicBool = AtomicBool::new(false);
 ///
 /// KPTI-08 后本表**不**复制 `KERNEL_PML4[256..511]`: 其高半区只包含
 /// `map_kernel_pages_in_user_pml4` 逐页映射的"入口依赖面"必需页
-/// (entry 区段代码 + `USER_CR3_SAVE` + per-CPU GDT/TSS/SyscallPerCpu 头页
+/// (entry 区段代码 + `KERNEL_ROOT_SAVE` + per-CPU GDT/TSS/SyscallPerCpu 头页
 /// + IDT + per-CPU IST/trampoline 栈顶页), 其余内核页对用户态完全不可见。
 static USER_PML4: AtomicU64 = AtomicU64::new(0);
 
@@ -355,7 +355,7 @@ pub unsafe fn kpti_init(kernel_pml4: u64) {
     //
     // 与 `VirtualMemoryManager::create_user_page_table` 共用同一函数,
     // 映射面 = `.text` 入口区段 (`_kernel_text_start ~ _kpti_trampoline_end`)
-    // + 入口路径必需数据页 (USER_CR3_SAVE / SyscallPerCpu, 见该函数文档).
+    // + 入口路径必需数据页 (KERNEL_ROOT_SAVE / SyscallPerCpu, 见该函数文档).
     // 其余内核 `.text`/`.data`/`.bss` 不进本页表.
     //
     // 符号桩化 (host-test): host 无链接脚本符号且无页表上下文, 整段跳过.
@@ -475,7 +475,7 @@ pub unsafe fn kpti_init(kernel_pml4: u64) {
 ///    ⇒ 入口 stub / `syscall_entry` / `enter_user_asm` / KPTI 出口 stub 均可取指;
 ///    其余内核代码页不进用户页表.
 /// 2. 入口路径必需数据页 `map_kpti_data_pages`:
-///    `USER_CR3_SAVE` + IDT 条目表 + 每 CPU 的 GDT 头区 / entry stack 栈顶页 /
+///    `KERNEL_ROOT_SAVE` + IDT 条目表 + 每 CPU 的 GDT 头区 / entry stack 栈顶页 /
 ///    IST0..3 栈顶页 / KPTI trampoline 栈顶页.
 /// 3. **不再**按任务映射内核栈顶页: B 批起 TSS.RSP0 固定指向 per-CPU entry
 ///    stack, 用户态中断/异常帧先落入口栈再由入口汇编搬到任务栈; 用户出口在
@@ -849,13 +849,14 @@ unsafe fn map_text_page(user_pml4: *mut u64, vma: u64, phys: u64, flags: u64, _d
 // ── KPTI 入口数据页映射 ──────────────────────────────────────────
 
 // 符号桩化 (host-test): 唯一调用点 (`map_kernel_pages_in_user_pml4`) 与
-// USER_CR3_SAVE 汇编符号在 host 维均不存在, 函数整体不编译 (避免 dead_code).
+// KERNEL_ROOT_SAVE 汇编符号在 host 维均不存在, 函数整体不编译 (避免 dead_code).
 #[cfg(not(feature = "host-test"))]
 /// KPTI 中断/系统调用入口在 CR3 切换前需要访问的数据页面。
 ///
 /// 当 CPU 在用户态触发中断/异常/系统调用时, `isr_common / irq_common /
 /// syscall_entry` 在切换到内核页表前需要:
-/// 1. `mov [rel USER_CR3_SAVE], rax` — 保存用户 CR3 到 .bss 变量 (RIP 相对);
+/// 1. `mov [gs:USER_CR3_OFF], rax` — 保存用户 CR3 到本核 `SyscallPerCpu`
+///    (per-CPU; 该页在用户页表中已映射);
 /// 2. CPU 经 `IDTR.BASE` 取门描述符 (IDT 条目表);
 /// 3. CPU 经 `GDTR.BASE` 取门目标 CS 的描述符, 经 TSS 描述符取 `RSP0` / `IST[]`;
 /// 4. `mov rax, [gs:KERNEL_PML4_OFF]` — swapgs 后从 `SyscallPerCpu` 读内核 PML4
@@ -867,9 +868,9 @@ unsafe fn map_text_page(user_pml4: *mut u64, vma: u64, phys: u64, flags: u64, _d
 /// 有 PRESENT | WRITABLE 映射, 否则触发 #PF → Double Fault。
 ///
 /// 映射别名 (K-1e 后统一为高半区):
-/// - `USER_CR3_SAVE` / IDT / GDT 头区: **仅 `KERNEL_BASE` 高半区别名**
+/// - `KERNEL_ROOT_SAVE` / IDT / GDT 头区: **仅 `KERNEL_BASE` 高半区别名**
 ///   (D-2 高半区化后 `IDTR.BASE` / `GDTR.BASE` / TSS 描述符基址 / `GS_BASE` /
-///   `USER_CR3_SAVE` 全是链接高 VMA；低半区恒等与旧 linker 镜像已退役);
+///   `KERNEL_ROOT_SAVE` 全是链接高 VMA；低半区恒等与旧 linker 镜像已退役);
 /// - IST / trampoline / RSP0 栈顶页: **仅 `KERNEL_BASE` 高半区别名**
 ///   (`TSS.ist[]` 与 `trampoline_top` 由 `init_stack_tops` 写成
 ///   `KERNEL_BASE + phys`, 而 CPU/stub 正是按该 VA 压栈)。
@@ -899,16 +900,16 @@ pub(super) unsafe fn map_kpti_data_pages(user_pml4: *mut u64) {
     // 安全: 不设 USER 位. 访问路径 CPL 全部为 0:
     //   - syscall 指令入口: CPU 强制 CPL=0 (Intel SDM SYSCALL)
     //   - isr_common/irq_common: CPU 自动加载内核 CS from TSS, CPL=0
-    // 移除 USER 位防止用户态 (CPL=3) 读 USER_CR3_SAVE / SyscallPerCpu,
+    // 移除 USER 位防止用户态 (CPL=3) 读 KERNEL_ROOT_SAVE / SyscallPerCpu,
     // 避免暴露内核 PML4 物理地址与 per-CPU 内核栈.
     const FLAGS: u64 = 0x3; // PRESENT | WRITABLE
 
-    // 1. USER_CR3_SAVE 所在页
-    //    USER_CR3_SAVE 位于 .bss 段, isr.asm 用 RIP 相对寻址 `mov [rel USER_CR3_SAVE]`;
-    //    高半区化后该符号地址即 `KERNEL_BASE + 物理`。K-1e 起用户根低半区只放
-    //    用户页，本页只映射高半区别名。
-    let user_cr3_page = crate::privileged::mm::virt_to_phys(core::ptr::addr_of!(
-        super::super::mm::USER_CR3_SAVE_ASM
+    // 1. KERNEL_ROOT_SAVE 所在页
+    //    KERNEL_ROOT_SAVE 位于 .bss 段, isr.asm 用 RIP 相对寻址 `[rel KERNEL_ROOT_SAVE]`;
+    //    该页同时承载注入槽; 高半区化后符号地址即 `KERNEL_BASE + 物理`。K-1e 起
+    //    用户根低半区只放用户页，本页只映射高半区别名。
+    let entry_data_page = crate::privileged::mm::virt_to_phys(core::ptr::addr_of!(
+        super::super::mm::KERNEL_ROOT_SAVE_ASM
     ) as u64)
         & !(PAGE_SIZE - 1);
 
@@ -917,10 +918,10 @@ pub(super) unsafe fn map_kpti_data_pages(user_pml4: *mut u64) {
     unsafe {
         map_text_page(
             user_pml4,
-            KERNEL_BASE + user_cr3_page,
-            user_cr3_page,
+            KERNEL_BASE + entry_data_page,
+            entry_data_page,
             FLAGS,
-            "USER_CR3_SAVE KERNEL_BASE",
+            "KERNEL_ROOT_SAVE KERNEL_BASE",
         );
     }
 
@@ -988,8 +989,8 @@ pub(super) unsafe fn map_kpti_data_pages(user_pml4: *mut u64) {
     }
 
     crate::klog_boot_info!(
-        "[KPTI] data pages mapped: USER_CR3_SAVE={:#X}, IDT={:#X}-{:#X} ({} pages), entry area {} page(s) over {} cpu(s)",
-        user_cr3_page,
+        "[KPTI] data pages mapped: KERNEL_ROOT_SAVE={:#X}, IDT={:#X}-{:#X} ({} pages), entry area {} page(s) over {} cpu(s)",
+        entry_data_page,
         idt_page_start,
         idt_page_end,
         (idt_page_end - idt_page_start) / PAGE_SIZE,

@@ -14,8 +14,8 @@
 //!
 //! ## 因内核 host 不可测已移除/降级
 //! 1. `create_handler` 所在 `privileged::idt` 模块在 host 下**无法链接**: 其依赖链
-//!    触发 `privileged::mm::read_user_cr3_asm` → `#[link_name = "USER_CR3_SAVE"]`
-//!    汇编符号 (boot/isr.asm 定义), host 无 isr.asm 产物 → rust-lld undefined symbol.
+//!    触发 `privileged::mm::read_user_cr3_asm` 与入口/页表上下文 (boot/isr.asm
+//!    产物与运行时状态), host 无此上下文 → 链接/构造失败.
 //!    故派发表验证降级为 `include_str`! 静态契约 (等价于既有 `sigaltstack_test` 风格);
 //!    同时 `Severity` 枚举 (idt/handlers.rs) 亦不可 host 引用, severity 分级用例移除.
 //! 2. `InvalidOpcodeHandler::handle` 的行为镜像 (user-mode 投递 SIGILL+rip+2 /

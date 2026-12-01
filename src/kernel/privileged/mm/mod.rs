@@ -11,16 +11,13 @@
 use core::ptr::NonNull;
 use core::sync::atomic::{AtomicU64, Ordering};
 
-// 汇编层定义的用户态 CR3 临时保存 (isr.asm .bss)
-// KPTI 开启时, 中断入口在切换到内核页表前将硬件 CR3 (用户页表) 写入此变量.
-// host-test 下 isr.asm 无产物且 read_user_cr3_asm 桩化, 声明一并排除 (符号契约归零).
+// 汇编入口在切换内核页表前把本核用户 CR3 写入 `SyscallPerCpu.user_cr3`
+// (`[gs:USER_CR3_OFF]`); 页 fault handler 仅在调度器尚未建立当前进程时回落读取.
+// host-test 下 isr.asm 无产物且 read_user_cr3_asm 桩化, 汇编符号声明一并排除.
 #[cfg(all(target_arch = "x86_64", not(feature = "host-test")))]
 // SAFETY: C ABI 互操作，函数签名与外部代码约定一致
 unsafe extern "C" {
-    #[link_name = "USER_CR3_SAVE"]
-    static USER_CR3_SAVE_ASM: AtomicU64;
-
-    // F-A: 全局内核根表副本, 与 USER_CR3_SAVE 同页 (该页映射进每份用户页表).
+    // F-A: 全局内核根表副本, 与注入槽同页 (该页映射进每份用户页表).
     // 入口在 GS/CR3 都还是用户态时用它无条件换表, 不依赖 GS.
     #[link_name = "KERNEL_ROOT_SAVE"]
     static KERNEL_ROOT_SAVE_ASM: AtomicU64;
@@ -121,18 +118,19 @@ pub fn syscall_window_injection_count() -> u64 {
 
 /// F-A: 把全局内核根表物理地址写入常映射页, 供汇编入口无依赖读取.
 ///
-/// 必须在 KPTI 把 `USER_CR3_SAVE` 所在页映射进用户页表之后、且全局内核根表
+/// 必须在 KPTI 把 `KERNEL_ROOT_SAVE` 所在页映射进用户页表之后、且全局内核根表
 /// 已确定之后调用一次. 该值此后不再变化 (内核线程与 `proc_ops` 用的就是它).
 #[cfg(all(target_arch = "x86_64", not(feature = "host-test")))]
 pub fn publish_kernel_root_for_entry() {
     let root = crate::privileged::mm::get_kernel_pml4();
-    // SAFETY: 该符号是 isr.asm .bss 中的 8 字节对齐槽, 与 USER_CR3_SAVE 同页;
+    // SAFETY: 该符号是 isr.asm .bss 中的 8 字节对齐槽, 与注入槽同页;
     // 此刻已在内核页表下, 写入合法. 只在初始化期调用一次, 之后只读.
     unsafe { KERNEL_ROOT_SAVE_ASM.store(root, Ordering::Release) };
 }
 
 // 读取中断入口保存的用户 CR3 (page fault handler 使用)
-// x86_64: 从 isr.asm .bss 中的 USER_CR3_SAVE 读取, 汇编在 KPTI 切换前写入.
+// x86_64: 从本核 `SyscallPerCpu.user_cr3` (`gs:USER_CR3_OFF`) 读取, 入口汇编
+// 在 KPTI 切换前写入; E 批起为 per-CPU, 不再使用 .bss 全局单槽.
 // aarch64: 读本核 KPTI 槽的 user_ttbr0 —— 异常上下文里硬件 TTBR0 已被精化为本进程
 // EL1 视图根 (L0 副本 + 下级表共享), 按视图根建新映射不会回写用户表, 故不能用
 // get_current_pml4() (x86_64 侧已改为 per-CPU 显式用户根, 不再按 CR3 反查).
@@ -162,13 +160,13 @@ pub fn read_kernel_root_asm() -> u64 {
 /// 读取中断入口保存的用户态页表根 (x86_64 CR3 / aarch64 TTBR0).
 #[must_use]
 pub fn read_user_cr3_asm() -> u64 {
-    // 符号桩化 (host-test): host 无 isr.asm 的 USER_CR3_SAVE 符号且不执行中断
-    // 上下文读取, 常量中性返回 0 (与 E-04 cpu_id 桩同模式).
+    // 符号桩化 (host-test): host 无 isr.asm 产物且不执行中断上下文读取,
+    // 常量中性返回 0 (与 E-04 cpu_id 桩同模式).
     #[cfg(all(target_arch = "x86_64", not(feature = "host-test")))]
     {
-        // SAFETY: USER_CR3_SAVE 在 isr.asm .bss 中定义, 汇编入口在切换 CR3 前写入;
-        // 读取发生在中断上下文, 无竞争.
-        unsafe { USER_CR3_SAVE_ASM.load(Ordering::Acquire) }
+        // E 批: 入口把本核用户 CR3 写入 `SyscallPerCpu.user_cr3`
+        // (`gs:[USER_CR3_OFF]`), 不再读写 .bss 全局单槽.
+        crate::privileged::arch::gdt::gdt_peek_saved_user_cr3()
     }
     #[cfg(all(target_arch = "x86_64", feature = "host-test"))]
     {

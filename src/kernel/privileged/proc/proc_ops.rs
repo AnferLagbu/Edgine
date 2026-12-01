@@ -241,9 +241,9 @@ pub extern "C" fn process_get_current_pid() -> u32 {
 
 /// 返回当前调度进程的用户页表根 (CR3); 无进程或尚未装载时返回 0.
 ///
-/// 页故障处理必须使用**当前进程**的页表根, 不能使用全局 `USER_CR3_SAVE`
-/// 单槽: SMP 下两个 CPU 会互相覆盖该槽, 把页映射写到另一张表, 用户返回后
-/// 继续在同一地址缺页, 形成逐页 TLB shootdown 风暴.
+/// 页故障处理必须使用**当前进程**的页表根, 不能只依赖入口保存槽:
+/// 旧全局 `USER_CR3_SAVE` 单槽在 SMP 下会被其他 CPU 覆盖; E 批改为 per-CPU
+/// 槽后仍只作"调度器尚未建立当前进程"时的回退, 不能替代进程 PCB 的权威值.
 #[must_use]
 pub fn process_get_current_cr3() -> u64 {
     let Some(ptr) = Scheduler::get_current_process() else {

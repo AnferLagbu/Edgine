@@ -331,7 +331,7 @@
     - **入口栈映射不变**：`map_entry_area_pages` 仍映射 entry stack 栈顶页（`entry_top - PAGE_SIZE`，`entry_stack_top_virt`），因为入口帧在切 CR3 前/后都可能落在该页；这是 per-CPU 固定页，不再是每任务页。
     - **关键 bug（本轮抓出并修复）**：首版 `isr_common` / `irq_common` 在 `rep movsq` 后直接 `mov rsp, rdi`，而 `rep movsq` 结束时 RDI 已指向目标末尾 ⇒ RSP 被设成任务栈顶而不是帧首，handler 读到垃圾帧。QEMU 首跑报 `[FORENSIC] BAD IRQ FRAME stage=irq-entry`（`int=0xc78948050f000001`，恰是用户代码 `mov rdi, rax` 的字节），随后 cpu0 LOCKUP。修复为两处 copy 后补 `sub rdi, ISR_USER_FRAME_BYTES` 再 `mov rsp, rdi`。
     - **门禁读数**：`./ci/build.sh x86_64` 2/0；`bash scripts/qemu_boot_test.sh x86_64` **1/1**（2292 行；KPTI-09、K-00、K-07a、D7 S1、A-10、EEVDF、A-14、musl D5/D6、glibc G0-G4/C1/L1、W-7、双核 EL0 cpu=0/1、DHCPv6、TCP/UDP e2e 全过；日志 14 处 `rsp0_stack ... NOT MAPPED (expected...) ✓`）；`make test-unit` **298/298**；`make test-host` RC=0、自定义汇总 **ALL 180 TESTS PASSED（45 skipped）**；`make test-kernel-host` **12 + 746 + 657 passed / 0 failed**。
-    - **未决/边界**：① entry area 热插拔新增 PTE 未做远程 TLB 失效压测（已由窗口 7 C 批关闭）；② AP 早期 GS/NMI 时序已由窗口 8 D 批关闭；③ 其他裸 `alloc` 调用点未逐点审计；④ `isr0x82`（IST3）与未接线的 `syscall_handler` 出口仍从各自栈 `iretq`，非生产路径，未纳入本批；⑤ `USER_CR3_SAVE` 仍是全局槽而非 per-CPU，本轮用户出口用 `[gs:USER_PML4_OFF]`，未依赖该槽。
+    - **未决/边界**：① entry area 热插拔新增 PTE 未做远程 TLB 失效压测（已由窗口 7 C 批关闭）；② AP 早期 GS/NMI 时序已由窗口 8 D 批关闭；③ 其他裸 `alloc` 调用点未逐点审计；④ `isr0x82`（IST3）与未接线的 `syscall_handler` 出口仍从各自栈 `iretq`，非生产路径，未纳入本批；⑤ `USER_CR3_SAVE` 仍是全局槽而非 per-CPU，本轮用户出口用 `[gs:USER_PML4_OFF]`，未依赖该槽（已由窗口 9 E 批改为 `SyscallPerCpu.user_cr3` per-CPU）。
 
   - **窗口 7 施工记录（C 批 entry area 范围 TLB 失效完成，2026-12-01）**：
     - **用户裁定**：B 相对完整路径 —— 新增按 entry area VA 范围的定向失效载荷与接收端 `invlpg`，不退化为「无失效」，也不只做全量广播。
@@ -341,7 +341,7 @@
     - **接线**：`gdt::alloc_ap_gdt` 在 `map_entry_area_in_all_user_roots(cpu)` 返回后，取 `[entry_area_va(cpu), +ENTRY_AREA_STRIDE)` 发布范围 shootdown；不再以 `smp::is_enabled()` 为前置，首个 AP 也执行本核范围追平（`targets=1`），避免关中断时自投 IPI 未达导致 `min` 卡住。`map_entry_area_in_all_user_roots` 文档明确「只改页表，不负责 TLB 失效」。
     - **形状锁**：新增 host `entry_area_tlb_range_shape_test` 5 例（alloc_ap_gdt 顺序、发布顺序、接收端代差/载荷判定、x86 全 PCID 失效、补映射契约）；`smp/mod.rs` 新增 `range_payload_matches` 的 4 个 `#[cfg(test)]` 单测（恰好下一代、跳代、陈旧载荷、空/反范围）。
     - **门禁读数**：`./ci/build.sh x86_64` 2/0、`./ci/build.sh all` **6/0**；`bash scripts/qemu_boot_test.sh x86_64` **1/1**；**手动 `-smp 3` 真实启动**：gen1 `mode=range targets=1`（cpu1）、gen2 `mode=range targets=2`（cpu2，远端 cpu1 收范围 IPI），`[SMP] online CPUs: 3`、`VFS ready`；`make test-unit` **298/298**；`make test-host` **1700/1700**（新增 5 例）；`make test-kernel-host` **1419/1419 = 12 + 746 + 661**（新增 4 例）；`./ci/audit.sh full` 全腿通过（档位 full）；双架构 rustdoc 0/0。
-    - **未决/边界**：① 单槽载荷在并发范围发布时退化为全量（正确性优先，非漏刷）；② 范围覆盖整个 `ENTRY_AREA_STRIDE`（64 页），未按实际已映射页裁剪，热插拔路径可接受；③ aarch64 不使用范围载荷，接收端仍全量；④ 其他裸 `alloc`、`isr0x82`/未接线 `syscall_handler`、`USER_CR3_SAVE` 全局槽仍开放；⑤ 当前生产 AP 上线仍只在 boot 阶段串行发生，范围路径的主要运行载体是 `-smp 3` 与 kernel_test 的 `alloc_ap_gdt`。
+    - **未决/边界**：① 单槽载荷在并发范围发布时退化为全量（正确性优先，非漏刷）；② 范围覆盖整个 `ENTRY_AREA_STRIDE`（64 页），未按实际已映射页裁剪，热插拔路径可接受；③ aarch64 不使用范围载荷，接收端仍全量；④ 其他裸 `alloc`、`isr0x82`/未接线 `syscall_handler` 仍开放；`USER_CR3_SAVE` 全局槽已由窗口 9 E 批关闭；⑤ 当前生产 AP 上线仍只在 boot 阶段串行发生，范围路径的主要运行载体是 `-smp 3` 与 kernel_test 的 `alloc_ap_gdt`。
 
   - **窗口 8 施工记录（D 批 AP 早启 GDT/TSS/IDT/GS 预装完成，2026-12-01）**：
     - **用户裁定**：B 相对完整路径 —— 扩展 `ApStartupInfo`，由 `trampoline64` 在进入 Rust 前装 GS/TSS/IDT；BSP 在 SIPI 前预建 AP GDT/TSS。A 方案（`ap_entry` 读 `cpu_index` 后立刻装 GS）只压缩窗口，不覆盖 `IDTR=0` 与 `ltr` 前 NMI，故不采用。
@@ -353,6 +353,17 @@
     - **形状锁**：新增 host `d_ap_early_state_shape_test` 5 例（启动信息字段/72 字节、trampoline GS→LTR→LIDT→call 顺序、`ap_entry` 不重复 `lidt`、BSP 预建先于范围 shootdown、`gdt_init_ap` 只复核不重建）；`arch_apstartup_info_layout_test` 扩到 72 字节并锁 `gs_base=54`/`idt_limit=62`/`idt_base=64`。
     - **门禁读数**：`./ci/build.sh x86_64` **2/0**；`./ci/build.sh all` **6/0**；`bash scripts/qemu_boot_test.sh x86_64` **1/1**；`make test-unit` **298/298**；`make test-host` **1706/1706**（较 C 批 +6）；`make test-kernel-host` **1419/1419 = 12 + 746 + 661**；`bash ci/audit.sh full` **档位 full、0 ✗、未执行腿 0**（汇总 `CRITICAL=0 / HIGH=0 / WARN=0 / INFO=411`；clippy pedantic 双架构 + host-tests/user/rust 全过、Lockbud 4/4、QEMU 双架构 2/2、线程压力 3×2、initramfs/WASM P3/lockdep 探针/UEFI/COW/EGFS/reboot 全过）；`make -f Makefile.ci ci-rustdoc` **双架构 0/0、PASS**；手动 `-smp 2` / `-smp 3` 真实启动均见 `[GDT] AP slot verified: cpu=1`（3 核另见 `cpu=2`）、`[SMP] online CPUs: 2/3`、`[SMP] first user syscall from pid=N`。
     - **未决/边界**：① `lidt` 之前的 NMI 仍 triple fault（IDT 尚不存在，无法用换序消除；如需彻底覆盖需 bootstrap IDT + 临时 TSS，本批未做）；② QEMU TCG 下宿主 `inject-nmi` 不可达（见 `hardlockup.rs` 实测），本批未构造 AP 早启 NMI 注入腿，运行覆盖以 AP 槽位复核日志 + 2/3 核启动为准；③ AP 热插拔若未来在运行期发生，预建/`ltr` 时序需复用本批 `prepare_ap_gdt_for_sipi`，不得回退到 `gdt_init_ap` 重建。
+
+  - **窗口 9 施工记录（E 批 USER_CR3_SAVE per-CPU 化完成，2026-12-01）**：
+    - **用户裁定**：B 相对完整路径 —— per-CPU 槽 + 全部入口写点统一 + 删除全局回退 + 形状锁/多核压力。A 方案只搬必要读写点、保留全局兜底，仍会留下“某入口忘改就回到单槽”的同源窗口，故不采用。
+    - **布局**：`SyscallPerCpu` 由 72 字节扩到 80 字节，末尾追加 `user_cr3`（`USER_CR3_OFFSET=72`）；原 0..71 偏移全部前向不变。`PerCpuGdt` 仍完整落在 `ENTRY_AREA_STRIDE` 内；`entry_area_head_range` 以 `&syscall + size_of::<SyscallPerCpu>()` 自动覆盖新字段，KPTI 每 CPU 头区映射无需另加页。
+    - **入口写点**：`isr.asm` 删除 `.bss` 全局 `USER_CR3_SAVE`，新增 `USER_CR3_OFF equ 72`；五个用户态入口（`isr_common` F-A 分支、`irq_common`、`syscall_entry`、`syscall_handler`、`isr0x82`）在 `swapgs` 后、切内核 CR3 前统一写 `[gs:USER_CR3_OFF]`。`syscall_handler`/`isr0x82` 的出口 GS 语义仍按原样保留，不在本批扩大改动面。
+    - **读取路径**：`mm/mod.rs` 删除 `USER_CR3_SAVE_ASM` 外部符号；x86 `read_user_cr3_asm()` 改走 `gdt::gdt_peek_saved_user_cr3()`，后者在 `CACHED_CPU_INDEX_READY` 后执行 `mov {}, gs:[72]`。页 fault handler 仍优先取当前进程 PCB 的 cr3，仅无进程时回落本核槽位。
+    - **KPTI 锚点**：删除全局槽后，`map_kpti_data_pages` 的常映射页锚点由 `USER_CR3_SAVE_ASM` 改为同页的 `KERNEL_ROOT_SAVE_ASM`（该页仍承载 `KERNEL_ROOT_SAVE` 与 `INJ_*` 注入槽）；日志标签同步改为 `KERNEL_ROOT_SAVE=...`。KPTI 映射面、权限与低半区策略不变。
+    - **初始化**：BSP `gdt_init` 与 AP `prepare_ap_gdt_for_sipi` 都显式把 `syscall.user_cr3` 清零；`PerCpuGdt` host 静态实例补字段，模块级 `offset_of!` 断言锁 72。
+    - **形状锁**：新增 host `user_cr3_percpu_shape_test` 4 例（五个入口只写 `[gs:USER_CR3_OFF]` 且无全局符号、`SyscallPerCpu.user_cr3` 偏移 72、页 fault 优先进程 cr3 再 per-CPU 回退、KPTI 锚点改为 `KERNEL_ROOT_SAVE`）；`kpti_x86_user_table_test` 改为断言锚点 `KERNEL_ROOT_SAVE_ASM` 且禁止 `USER_CR3_SAVE_ASM`。
+    - **门禁读数**：`./ci/build.sh x86_64` **2/0**；`./ci/build.sh all` **6/0**；`bash scripts/qemu_boot_test.sh x86_64` **1/1**（KPTI-09、K-00、K-07a、D7 S1、A-10、EEVDF、A-14、musl D5/D6、glibc G0-G4/C1/L1、W-7、双核 EL0 cpu=0/1、DHCPv6、TCP/UDP e2e 全过；日志 `data pages mapped: KERNEL_ROOT_SAVE=0x12E000`、`entry area 7 page(s) over 1 cpu`、`[GDT] AP slot verified: cpu=1`、`[SMP] online CPUs: 2`）；手动 `-smp 3` + boot_module ISO：`[GDT] AP slot verified: cpu=1/cpu=2`、`[SMP] online CPUs: 3`、`[SMP] first user syscall from pid=6`、`entry area 21 page(s) over 3 cpu(s)`；`make test-unit` **298/298**；`make test-host` **1710/1710**（较 D 批 +4）；`make test-kernel-host` **1419/1419 = 12 + 746 + 661**（布局单测扩了 `user_cr3` 断言，未新增用例数）；`ci/audit.sh full` **档位 full、0 ✗、未执行腿 0**（QEMU 双架构 2/2、Lockbud 4/4、P-62 feature 4/4）；`make -f Makefile.ci ci-rustdoc` **双架构 0/0、PASS**。
+    - **未决/边界**：① 本批只搬 `USER_CR3_SAVE`；`syscall_handler` 未接线、`isr0x82`（IST3）出口从各自栈 `iretq` 的独立问题仍在，留待下一窗口；② `KERNEL_ROOT_SAVE` 仍是全局常量槽（所有核同值），不属 per-CPU 竞争面；③ `gdt_peek_saved_user_cr3` 假定调用时 GS 已指向本核 `SyscallPerCpu`（生产页 fault 路径成立；`syscall_handler`/`isr0x82` 的出口 GS 问题归入上条）。
 
 ### K-2：批量 pin 写入
 
@@ -393,7 +404,8 @@
 | 10 | B 批 TSS.RSP0→entry stack + 用户出口 trampoline（已完成 2026-12-01） | P1 | 窗口 6 | K-1f | RSP0 固定 entry stack；任务内核栈页不进用户页表；QEMU 全量判据 1/1；全门槛 0 ✗ |
 | 11 | C 批 entry area 范围 TLB 失效（已完成 2026-12-01） | P1 | 窗口 7 | K-1f | 单槽 seqlock 范围载荷 + 代差全量回退；x86 INVPCID type 1；-smp 3 远端范围 IPI 实测；全门槛 0 ✗ |
 | 12 | D 批 AP 早启 GDT/TSS/IDT/GS 预装（已完成 2026-12-01） | P1 | 窗口 8 | C 批 | ApStartupInfo 72B；trampoline GS→LTR→LIDT；gdt_init_ap 只复核；-smp 2/3 AP slot verified；全门槛 0 ✗ |
-| 13 | K-4 P8 用户线程 RIP=0 | P3 | 触发式；K-1c 收口后首轮 ≥1000 轮，K-1e 后再复跑 | 同签名样本 | 根因 + 回归锁，或有界结论并保留观察 |
+| 13 | E 批 USER_CR3_SAVE per-CPU 化（已完成 2026-12-01） | P1 | 窗口 9 | D 批 | SyscallPerCpu.user_cr3@72；五入口统一 `[gs:72]`；全局槽删除；KPTI 锚点改 KERNEL_ROOT_SAVE；全门槛 0 ✗ |
+| 14 | K-4 P8 用户线程 RIP=0 | P3 | 触发式；K-1c 收口后首轮 ≥1000 轮，K-1e 后再复跑 | 同签名样本 | 根因 + 回归锁，或有界结论并保留观察 |
 
 > 排期以“窗口”而非日历日期表达：窗口 1 = 下一个施工窗口；窗口 2 = K-1a/b 收口后；窗口 3 = K-1c 收口后；窗口 4 = K-1d 收口后。K-2/K-3 可与 K-1d 评审并行，但不得与 K-1d 的 entry area 改动混在同一提交。
 

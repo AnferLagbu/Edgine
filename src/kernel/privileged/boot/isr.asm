@@ -47,6 +47,9 @@ TRAMPOLINE_TOP_OFF equ 32
 SCRATCH_R12_OFF equ 40
 SCRATCH_R14_OFF equ 48
 SCRATCH_R15_OFF equ 56
+; USER_CR3_OFF (E 批): 本核最近一次用户态入口保存的用户页表根. 原先为 .bss
+; 全局单槽 USER_CR3_SAVE, SMP 下会被其他 CPU 覆盖; 现改 per-CPU.
+USER_CR3_OFF    equ 72
 
 ; 保存用户 rax/rdi/rcx，建立帧基址 rax.
 ; 布局: [rax]=user rcx, [rax+8]=user rdi, [rax+16]=user rax,
@@ -97,14 +100,8 @@ SCRATCH_R15_OFF equ 56
 %%done:
 %endmacro
 
-; 用户态 CR3 临时保存 (KPTI: 汇编在切换到内核页表前写入, Rust page fault handler 读取)
-section .bss
-align 8
-global USER_CR3_SAVE
-USER_CR3_SAVE: resq 1
-
-; F-A: 全局内核根表物理地址副本. 必须与 USER_CR3_SAVE 同页 —— 该页被 kpti
-; 映射进每一份用户页表, 因此可在「GS 仍是用户 / CR3 仍是用户表」时无依赖读取.
+; F-A: 全局内核根表物理地址副本. 该页（与注入槽同页）被 kpti 映射进每一份
+; 用户页表, 因此可在「GS 仍是用户 / CR3 仍是用户表」时无依赖读取.
 ; 用途: 入口先无条件换到内核表, 再 swapgs, 使中间态恒为「GS=用户 / CR3=内核」
 ; (可被 GS_BASE==0 分支正确识别), 彻底消除「GS=内核 / CR3=用户」窗口.
 global KERNEL_ROOT_SAVE
@@ -305,7 +302,7 @@ isr_common:
     jnz .isr_state_ok           ; 非 0 ⇒ 内核 GS 已激活, 一律不动 (含内核线程)
     mov rdx, cr3                ; 先存实际 CR3 (换表后就取不到了)
     INJECT_POINT 1, 120              ; P1: GS=用户 / CR3=用户 / CS=0x08 (原致命三元组)
-    ; ① 无条件换到全局内核表: 来源是与 USER_CR3_SAVE 同页的常映射槽,
+    ; ① 无条件换到全局内核表: 来源是与 KERNEL_ROOT_SAVE 同页的常映射槽,
     ;    不依赖 GS. 于是中间态恒为「GS=用户 / CR3=内核」, 落进 NMI 也会被
     ;    本分支 (GS_BASE==0) 正确识别 ——「GS=内核 / CR3=用户」窗口彻底消失.
     mov rax, [rel KERNEL_ROOT_SAVE]
@@ -318,10 +315,10 @@ isr_common:
     mov rax, [gs:KERNEL_PML4_OFF]
     mov cr3, rax
     ; 以下已在内核页表下, 访问全局安全
-    ; USER_CR3_SAVE 语义不变: 仅当被打断现场确为用户态时才写
+    ; `SyscallPerCpu.user_cr3` 语义不变: 仅当被打断现场确为用户态时才写
     cmp word [rsp+144], 0x23    ; 15 个 push 后 CS 槽 = 24+120
     jne .isr_skip_u_save
-    mov [rel USER_CR3_SAVE], rdx
+    mov [gs:USER_CR3_OFF], rdx
 .isr_skip_u_save:
     ; 记账: 把实际 CR3 编进本帧 CS 槽的高 48 位 (页对齐, 右移 12 位后存放).
     ; CS 槽低 16 位是真选择子; is_user_mode() 只看 cs&3, 校验宏只用 cmp word,
@@ -570,11 +567,11 @@ syscall_entry:
 
     ; ── V9-b: 「GS=内核 / CR3=用户」窗口注入点 (默认惰性, 仅验收用) ──────
     ; 此刻 swapgs 已执行而 CR3 仍是用户表 —— F-A2 收口的唯一残余窗口。
-    ; 槽位 (INJ_*) 与 USER_CR3_SAVE 同页, 在用户页表下可读。
+    ; 槽位 (INJ_*) 与 KERNEL_ROOT_SAVE 同页, 在用户页表下可读。
     INJECT_POINT_SW 6
 
     mov r12, cr3                    ; R12 = 用户 CR3 (暂存, 用户值已存 per-CPU)
-    mov [rel USER_CR3_SAVE], r12        ; 保存用户 CR3 (USER_CR3_SAVE 在用户页表中已映射)
+    mov [gs:USER_CR3_OFF], r12        ; 保存用户 CR3 (SyscallPerCpu 页在用户页表中已映射)
     mov r12, [gs:KERNEL_PML4_OFF]   ; R12 = 内核 PML4 物理地址
     mov cr3, r12                    ; ← 切换到内核页表 (此后所有访存走内核页表)
 
@@ -667,7 +664,7 @@ irq_common:
     ; 保存用户 CR3
     mov rax, cr3
 
-    mov [rel USER_CR3_SAVE], rax
+    mov [gs:USER_CR3_OFF], rax
 
     ; 切换到内核页表
     ; 教训 (TRACK-INIT-RING3-IRQ): 此处必须从 [gs:KERNEL_PML4_OFF] 加载内核
@@ -950,7 +947,7 @@ syscall_handler:
     push rax
     ; 保存用户 CR3
     mov rax, cr3
-    mov [rel USER_CR3_SAVE], rax
+    mov [gs:USER_CR3_OFF], rax
     mov rax, [gs:KERNEL_PML4_OFF]
     mov cr3, rax
     pop rax
@@ -1027,7 +1024,7 @@ isr0x82:
     push rax
     ; 保存用户 CR3
     mov rax, cr3
-    mov [rel USER_CR3_SAVE], rax
+    mov [gs:USER_CR3_OFF], rax
     mov rax, [gs:KERNEL_PML4_OFF]
     mov cr3, rax
     pop rax

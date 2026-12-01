@@ -111,7 +111,7 @@ pub mod raw {
         // 链接器符号声明按"符号存在性"门控: `_kernel_start` / `_kernel_end` 由
         // x86_64.ld 与 aarch64.ld 共同定义 (kernel_test 镜像同源链接), 唯一不存在
         // 该符号的构建是 host-test (无 ld 脚本产物), 故仅排除该维; 与 `stack_bottom`
-        // (仅 not(host-test)) / `USER_CR3_SAVE_ASM` (arch 项编码"只此架构存在") 同构.
+        // (仅 not(host-test)) / `KERNEL_ROOT_SAVE_ASM` (arch 项编码"只此架构存在") 同构.
         // host 守卫不受影响: 引用点函数体内为 host 分叉, host 侧不引用该符号,
         // 误引用即编译期 E0425. 未被引用的维 (kernel_test / aarch64) 声明不产生 lint
         // 告警, 也不产生符号引用 (实测 audit quick 四维全绿). 块内 timer_get_ticks 不受影响.

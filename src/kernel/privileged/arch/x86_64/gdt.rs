@@ -345,6 +345,7 @@ pub struct GdtPtr {
 /// | 48   | `scratch_r14` | `SCRATCH_R14_OFF`   |
 /// | 56   | `scratch_r15` | `SCRATCH_R15_OFF`   |
 /// | 64   | `cpu_index`   | `CPU_INDEX_OFFSET` (仅 Rust 快路径读, 汇编不用) |
+/// | 72   | `user_cr3`    | `USER_CR3_OFF`      |
 ///
 /// `user_rsp` (TRACK-INIT-RING3-SYSCALL-RET): syscall 入口保存当前用户 RSP,
 /// 供 iretq 帧的 RSP 槽位使用. 与 `kernel_rsp` 分离, 避免覆盖 (原实现复用
@@ -360,6 +361,11 @@ pub struct GdtPtr {
 /// r12/r14/r15 变成内核值. 故入口先把三者存入本暂存区 (该页在用户页表中已
 /// 映射, 未切 CR3 也可写), 压帧时再从暂存区取回, 保证用户寄存器跨 syscall
 /// 完整. 仅 `syscall_entry` 使用, 每次入口写后读, 无跨 CPU 复用.
+///
+/// `user_cr3` (E 批): 中断/异常/syscall 入口在切换 CR3 前保存的本 CPU 用户
+/// 页表根. 原先使用 `.bss` 全局单槽 `USER_CR3_SAVE`, SMP 下会被其他 CPU
+/// 覆盖; 改为 per-CPU 后, 各核只读写自己的槽位, 页 fault handler 回落读取
+/// 时不再串地址空间.
 #[repr(C)]
 pub struct SyscallPerCpu {
     /// syscall 入口使用的内核栈顶
@@ -383,6 +389,11 @@ pub struct SyscallPerCpu {
     /// 启动期一次性写入 (`gdt_init` 写 0 / `gdt_init_ap` 写传入索引), 运行期只读;
     /// 缓存的是逻辑索引而非硬件 id, 使热路径免去 LAPIC MMIO 读与 `CPU_HW_IDS` 扫描。
     pub cpu_index: u64,
+    /// 本 CPU 在最近一次用户态入口保存的用户页表根 (CR3 物理地址)。
+    ///
+    /// 入口汇编在切换内核 CR3 前写 `[gs:USER_CR3_OFF]`; 页 fault handler 仅在
+    /// 调度器尚未建立当前进程时回落读取本槽. 每 CPU 独占, 无跨核覆盖.
+    pub user_cr3: u64,
 }
 
 /// `SyscallPerCpu.cpu_index` 的字节偏移 — 与 [`cached_cpu_index`] 内联汇编的
@@ -393,6 +404,10 @@ pub const CPU_INDEX_OFFSET: usize = 64;
 /// 同源; 偏移漂移由模块级 const 断言在编译期拦截.
 pub const USER_PML4_OFFSET: usize = 16;
 
+/// `SyscallPerCpu.user_cr3` 的字节偏移 — 与 `isr.asm` 的 `USER_CR3_OFF`
+/// 同源; 入口在切 CR3 前写该槽, 页 fault handler 回落读取.
+pub const USER_CR3_OFFSET: usize = 72;
+
 const _: () = assert!(
     core::mem::offset_of!(SyscallPerCpu, cpu_index) == CPU_INDEX_OFFSET,
     "SyscallPerCpu.cpu_index 偏移必须与 cached_cpu_index 的 gs:[64] 一致"
@@ -401,6 +416,11 @@ const _: () = assert!(
 const _: () = assert!(
     core::mem::offset_of!(SyscallPerCpu, user_pml4) == USER_PML4_OFFSET,
     "SyscallPerCpu.user_pml4 偏移必须与 isr.asm 的 USER_PML4_OFF 一致"
+);
+
+const _: () = assert!(
+    core::mem::offset_of!(SyscallPerCpu, user_cr3) == USER_CR3_OFFSET,
+    "SyscallPerCpu.user_cr3 偏移必须与 isr.asm 的 USER_CR3_OFF 一致"
 );
 
 /// GS 基址是否已指向本 CPU 已初始化的 `SyscallPerCpu` (快路径可用性闸门)。
@@ -540,6 +560,7 @@ static HOST_GDT: RacyCell<PerCpuGdt> = RacyCell::new(PerCpuGdt {
         scratch_r14: 0,
         scratch_r15: 0,
         cpu_index: 0,
+        user_cr3: 0,
     },
     entry_stack: AlignedStack([0u8; PER_CPU_ENTRY_STACK_SIZE]),
     ist0: AlignedStack([0u8; PER_CPU_IST_SIZE]),
@@ -912,6 +933,8 @@ pub fn gdt_init() -> i32 {
 
         // 本核逻辑索引 0 (BSP): 热路径经 gs:[CPU_INDEX_OFFSET] 直读.
         gdt.syscall.cpu_index = 0;
+        // E 批: 入口保存槽初值 0; 首次用户态入口写入本核用户 CR3.
+        gdt.syscall.user_cr3 = 0;
 
         // 读取当前 CR3 作为 PML4 初始值
         // KPTI 激活后, kernel_pml4/user_pml4 已由 kpti_init 通过
@@ -1023,6 +1046,8 @@ fn prepare_ap_gdt_for_sipi(cpu_index: u32) -> bool {
         ap.syscall.scratch_r14 = 0;
         ap.syscall.scratch_r15 = 0;
         ap.syscall.cpu_index = u64::from(cpu_index);
+        // E 批: 入口保存槽初值 0; 首次用户态入口写入本核用户 CR3.
+        ap.syscall.user_cr3 = 0;
 
         // AP 启动时 `cr3` 取全局内核根; KPTI 激活时内核根/用户根必须分开,
         // AP 首个用户任务上线前 `user_pml4 = 0` (K-1a). 非 KPTI 两者同值.
@@ -1294,6 +1319,30 @@ pub fn gdt_peek_user_cr3() -> u64 {
     value
 }
 
+/// 只读窥视本核最近一次用户态入口保存的用户页表根 (`gs:USER_CR3_OFF`).
+///
+/// 入口汇编在切换内核 CR3 前写入本槽; 页 fault handler 仅在调度器尚未建立
+/// 当前进程时回落读取。返回 0 表示本核尚未从用户态进入过 (或快路径未就绪).
+#[cfg(not(feature = "host-test"))]
+#[must_use]
+pub fn gdt_peek_saved_user_cr3() -> u64 {
+    if !CACHED_CPU_INDEX_READY.load(Ordering::Acquire) {
+        return 0;
+    }
+    let value: u64;
+    // SAFETY: 就绪标志仅在 GS 基址指向本 CPU 已初始化的 SyscallPerCpu 之后置位;
+    // gs:[USER_CR3_OFFSET] 落在该结构体内 (上方 const 断言锁偏移), 只读无副作用.
+    unsafe {
+        core::arch::asm!(
+            "mov {}, gs:[{}]",
+            out(reg) value,
+            const USER_CR3_OFFSET,
+            options(nostack, readonly, preserves_flags)
+        );
+    }
+    value
+}
+
 /// 更新当前 CPU 的 syscall/中断入口内核根表 (`gs:KERNEL_PML4_OFF`).
 ///
 /// 与 `gdt_set_user_cr3` 成对使用: K-1c 起所有任务在内核态统一使用全局
@@ -1513,6 +1562,11 @@ mod tests {
             offset_of!(SyscallPerCpu, cpu_index),
             CPU_INDEX_OFFSET,
             "快路径 gs:[64] 位移"
+        );
+        assert_eq!(
+            offset_of!(SyscallPerCpu, user_cr3),
+            USER_CR3_OFFSET,
+            "入口保存槽 gs:[72] 位移"
         );
     }
 

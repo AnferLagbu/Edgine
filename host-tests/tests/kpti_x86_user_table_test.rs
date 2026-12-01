@@ -22,7 +22,7 @@
 //      均经统一入口, 且**不再**出现高半区整段复制 (fail-closed)
 //   5. 链接脚本把 `*(.kpti_trampoline)` 与 `other/build/x86_64/isr.o(.text)` 排在
 //      `_kpti_trampoline_end` 之前 (入口代码可取指)
-//   6. 入口依赖面必需页 (USER_CR3_SAVE / IDT / per-CPU GDT 头区 /
+//   6. 入口依赖面必需页 (KERNEL_ROOT_SAVE / IDT / per-CPU GDT 头区 /
 //      entry stack + IST 栈顶页) 仍由 `map_kpti_data_pages` 逐页映射
 //   7. `map_rsp0_page` 已删除, 调度切换/用户态入口都不得再映射任务内核栈页
 //   8. `sys_fork` 经 `user_proc_clone` 为子进程注册 `UserProc` 镜像 (APS-05 根因回归)
@@ -337,15 +337,15 @@ fn test_removed_apis_are_gone() {
 
 #[test]
 fn test_map_kpti_data_pages_covers_entry_dependency_face() {
-    // 入口依赖面必需页: USER_CR3_SAVE / IDT / per-CPU entry area
-    // (GDT 头区 + syscall entry stack + IST0..3 + trampoline).
+    // 入口依赖面必需页: KERNEL_ROOT_SAVE / IDT / per-CPU entry area
+    // (GDT 头区 + SyscallPerCpu.user_cr3 + entry stack + IST0..3 + trampoline).
     let kpti = code_only(&read(KPTI));
     let def = kpti
         .find("pub(super) unsafe fn map_kpti_data_pages(")
         .expect("kpti.rs 必须定义 map_kpti_data_pages");
     let body = window(&kpti, def, 6000);
     for needle in [
-        "USER_CR3_SAVE_ASM",
+        "KERNEL_ROOT_SAVE_ASM",
         "idt_entries_base_lma()",
         "map_entry_area_pages(user_pml4, cpu)",
     ] {
@@ -354,6 +354,10 @@ fn test_map_kpti_data_pages_covers_entry_dependency_face() {
             "map_kpti_data_pages 必须映射入口依赖面必需页: {needle}"
         );
     }
+    assert!(
+        !body.contains("USER_CR3_SAVE_ASM"),
+        "E 批后入口保存槽已 per-CPU 化，KPTI 数据页锚点不得再引用全局 USER_CR3_SAVE"
+    );
 
     let entry_def = kpti
         .find("unsafe fn map_entry_area_pages(")

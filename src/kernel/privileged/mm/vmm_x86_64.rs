@@ -750,9 +750,9 @@ impl VirtualMemoryManager {
         //
         // 入口代码 (`enter_user_asm` / `isr_common` / `irq_common` / `syscall_entry` /
         // KPTI 出口 stub) 在 CR3 切到本页表后仍需取指, 且切换前要访问
-        // USER_CR3_SAVE / IDT / GDT 头区 / 各栈顶页 ⇒ 这些页必须在**每进程页表**
-        // 中同样映射 (`kpti_init` 只覆盖共享模板). 不映射会导致 Ring 3 下首个时钟
-        // 中断在 `irq_common` 写 USER_CR3_SAVE 时 #PF → Double Fault → 死锁.
+        // KERNEL_ROOT_SAVE / SyscallPerCpu / IDT / GDT 头区 / 各栈顶页 ⇒ 这些页必须在
+        // **每进程页表**中同样映射 (`kpti_init` 只覆盖共享模板). 不映射会导致 Ring 3
+        // 下首个时钟中断在 `irq_common` 写 `user_cr3` 时 #PF → Double Fault → 死锁.
         //
         // 低半部分 (PML4[0..256]) 保持全零: enter_user 在高半部分内核地址中切换
         // CR3, 不依赖低半部分映射; 用户进程的 ELF 段由加载器按需映射, 不应继承

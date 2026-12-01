@@ -174,9 +174,9 @@ fn clone_user_page_table_cow_inner(parent_pml4: u64) -> Option<u64> {
     // 判据统一走 `is_user_leaf` 分派, 不用裸位掩码.
     //
     // COW 标记只对"用户可写页"且只在具备缺页恢复路径的架构上做. 用户页表高半区还含
-    // KPTI 入口依赖面映射的 supervisor 页 (USER_CR3_SAVE, SyscallPerCpu, GDT/IDT/TSS,
+    // KPTI 入口依赖面映射的 supervisor 页 (SyscallPerCpu 的 user_cr3 槽, GDT/IDT/TSS,
     // IST 栈, trampoline 栈, RSP0 栈), 这些页无 USER 位; 若对其清 WRITABLE, 用户态
-    // 异常入口写 USER_CR3_SAVE → 写保护 #PF → 死循环/Triple Fault.
+    // 异常入口写 user_cr3 → 写保护 #PF → 死循环/Triple Fault.
     for_each_cow_leaf(
         parent_pml4,
         child_pml4_phys.as_u64(),
