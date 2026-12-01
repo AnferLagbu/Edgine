@@ -202,6 +202,22 @@ pub trait MmuArch {
     fn tlb_flush_page(vaddr: usize);
     /// 刷新整个 TLB (写 CR3 / tlbi vmalle1)。
     fn tlb_flush_all();
+    /// 刷新 `[start, end)` 范围内所有 4KiB 页的 TLB 条目。
+    ///
+    /// 默认实现逐页调用 [`Self::tlb_flush_page`]；x86_64 在 PCIDE 开启时覆写为
+    /// `INVPCID` type 1（单地址、全部 PCID），避免只刷当前 PCID 漏掉用户根条目。
+    fn tlb_flush_range(start: u64, end: u64) {
+        let mut va = start & !0xFFF;
+        let end = end.saturating_add(0xFFF) & !0xFFF;
+        while va < end {
+            // 内核仅支持 64 位目标; 32 位下 u64 VA 不可表示, 直接停止而非 panic.
+            let Ok(vaddr) = usize::try_from(va) else {
+                break;
+            };
+            Self::tlb_flush_page(vaddr);
+            va += 0x1000;
+        }
+    }
     /// 读取当前页表基地址 (mov cr3 / mrs `TTBR0_EL1`)。
     fn read_page_table_base() -> u64;
     /// 写入页表基地址 (mov to cr3 / msr `TTBR0_EL1`)。
@@ -362,6 +378,10 @@ pub trait Arch: CoreArch + InterruptArch + MmuArch + SystemArch {
     /// 刷新整个 TLB (委托 `MmuArch::tlb_flush_all`)。
     fn tlb_flush_all() {
         <Self as MmuArch>::tlb_flush_all();
+    }
+    /// 刷新 `[start, end)` 范围 (委托 `MmuArch::tlb_flush_range`)。
+    fn tlb_flush_range(start: u64, end: u64) {
+        <Self as MmuArch>::tlb_flush_range(start, end);
     }
     /// 读取当前页表基地址 (委托 `MmuArch::read_page_table_base`)。
     #[must_use]

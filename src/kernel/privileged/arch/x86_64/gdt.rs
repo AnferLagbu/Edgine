@@ -993,8 +993,19 @@ pub fn alloc_ap_gdt(cpu_index: u32) -> bool {
         return false;
     }
     // K-1d 热插拔：若已有用户根，把该 CPU 的入口页补映射进去；新 root 在创建时
-    // 会自行遍历全部 ready 槽位。
+    // 会自行遍历全部 ready 槽位。补映射完成后必须对 entry area VA 范围做一次
+    // 跨核失效：同一 VA 同时进内核根与多份用户根，且可能分属不同 PCID，只靠
+    // `map_kernel_entry_area_page` 的本核 invlpg 不足以覆盖其它在线核。
     crate::privileged::mm::get_vmm().map_entry_area_in_all_user_roots(cpu_index);
+    let start = entry_area_va(cpu_index);
+    let end = start + ENTRY_AREA_STRIDE;
+    crate::privileged::smp::tlb_gen_publish_range_and_shoot(start, end);
+    crate::klog_boot_info!(
+        "[GDT] entry area range shootdown: cpu={} va={:#x}-{:#x}",
+        cpu_index,
+        start,
+        end
+    );
     true
 }
 

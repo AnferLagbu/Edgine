@@ -29,6 +29,15 @@ pub fn tlb_flush_all() {
     <crate::privileged::arch::CurrentArch as Arch>::tlb_flush_all();
 }
 
+/// 刷新 `[start, end)` 范围内所有 4KiB 页的 TLB 条目。
+///
+/// 用于 entry area 热插拔等地址范围明确的跨核失效；`x86_64` 在 PCIDE 开启时
+/// 走 `INVPCID` type 1（全部 PCID），不依赖当前 CR3/PCID。
+#[inline]
+pub fn tlb_flush_range(start: u64, end: u64) {
+    <crate::privileged::arch::CurrentArch as Arch>::tlb_flush_range(start, end);
+}
+
 /// 读取当前页表基地址 (CR3 / `TTBR0_EL1`)。
 #[inline]
 #[must_use]

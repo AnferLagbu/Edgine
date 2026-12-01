@@ -371,6 +371,33 @@ impl MmuArch for X8664 {
         }
     }
 
+    /// 刷新 `[start, end)` 范围内所有 4KiB 页的 TLB 条目。
+    ///
+    /// PCIDE 开启时 `invlpg` 只覆盖当前 PCID；entry area 页同时出现在内核根与
+    /// 各用户根（不同 PCID），必须用 `INVPCID` type 1 按地址全 PCID 失效。
+    #[inline]
+    fn tlb_flush_range(start: u64, end: u64) {
+        let mut va = start & !0xFFF;
+        let end = end.saturating_add(0xFFF) & !0xFFF;
+        let all_pcid = crate::privileged::mm::kpti::pcid_is_enabled()
+            && crate::privileged::mm::kpti::has_invpcid();
+        while va < end {
+            if all_pcid {
+                // SAFETY: PCIDE 已开启蕴含 CPU 支持 INVPCID; va 为页对齐内核 VA.
+                unsafe {
+                    crate::privileged::mm::kpti::invpcid_flush_single_all_pcid(va);
+                }
+            } else {
+                // 内核仅支持 64 位目标; 32 位下 u64 VA 不可表示, 直接停止而非 panic.
+                let Ok(vaddr) = usize::try_from(va) else {
+                    break;
+                };
+                <Self as crate::privileged::arch::MmuArch>::tlb_flush_page(vaddr);
+            }
+            va += 0x1000;
+        }
+    }
+
     /// 读取当前页表基地址 (mov rax, cr3)。
     #[inline]
     fn read_page_table_base() -> u64 {

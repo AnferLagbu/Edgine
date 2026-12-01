@@ -4,7 +4,7 @@
 
 #![deny(missing_docs)]
 
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering, fence};
 
 static SMP_ENABLED: AtomicBool = AtomicBool::new(false);
 static CPU_COUNT: AtomicU32 = AtomicU32::new(1);
@@ -25,6 +25,21 @@ static CPU_ONLINE: [AtomicBool; crate::privileged::config::MAX_CPUS] =
 
 // 全局 TLB 失效代: 单调递增, 由页表修改批次在其末尾发布.
 static TLB_GEN: AtomicU64 = AtomicU64::new(0);
+
+// entry area 热插拔的**单槽**范围载荷.
+//
+// 发布顺序: 先 `TLB_GEN.fetch_add` 预留代 g, 再写 start/end, 最后以 Release 写
+// `TLB_RANGE_GEN = g`, 之后才发 IPI. 接收端仅在 `g == 本核已追平代 + 1` 且
+// `TLB_RANGE_GEN == g` 时按范围失效; 否则回退全量失效. 由此:
+// - 范围载荷被更晚的发布覆盖 ⇒ 代号不匹配 ⇒ 全量失效, 不漏刷;
+// - 中间夹了一次全量发布 ⇒ 代号跳变 ⇒ 全量失效;
+// - 并发范围发布共用单槽时最多退化为全量, 不会漏刷.
+// 单槽足够: 该路径只在 AP 入口区热插拔时使用, 不是高频 unmap 热路径.
+static TLB_RANGE_GEN: AtomicU64 = AtomicU64::new(0);
+static TLB_RANGE_START: AtomicU64 = AtomicU64::new(0);
+static TLB_RANGE_END: AtomicU64 = AtomicU64::new(0);
+// 单槽载荷的 seqlock 序号: 奇数 = 发布中, 偶数 = 稳定快照.
+static TLB_RANGE_SEQ: AtomicU64 = AtomicU64::new(0);
 
 // 每核"已追平代": 本核最后一次全量 TLB 失效时观察到的 TLB_GEN 值.
 static CPU_TLB_GEN: [AtomicU64; crate::privileged::config::MAX_CPUS] =
@@ -189,14 +204,16 @@ pub fn tlb_gen_publish() -> u64 {
 
 /// 声明本核已追平代 `g`.
 ///
-/// 接收侧完成全量 TLB 失效后调用, `g` 须为 flush **之前**读到的代;
-/// 核索引越界时直接返回 (不得 panic), 越界核不参与 [`tlb_gen_min_online`] 统计.
+/// 接收侧完成 TLB 失效后调用, `g` 须为 flush **之前**读到的代; 采用 `fetch_max`
+/// 保证并发/迟到的 IPI 不会把"已追平代"写回旧值 (否则 `tlb_gen_min_online`
+/// 会回退, 延迟释放被无谓挂住). 核索引越界时直接返回 (不得 panic), 越界核不参与
+/// [`tlb_gen_min_online`] 统计.
 pub fn tlb_gen_set_self(g: u64) {
     let cpu = get_current_cpu() as usize;
     if cpu >= crate::privileged::config::MAX_CPUS {
         return;
     }
-    CPU_TLB_GEN[cpu].store(g, Ordering::Release);
+    CPU_TLB_GEN[cpu].fetch_max(g, Ordering::AcqRel);
 }
 
 /// 返回全部**在线**核已追平代的最小值.
@@ -218,7 +235,17 @@ pub fn tlb_gen_min_online() -> u64 {
     min_gen
 }
 
-/// 收尾一次跨核 TLB 失效接收序列: 读代 → 全量失效本核 TLB → 声明本核已追平.
+/// 判断当前代是否可安全套用单槽范围载荷.
+///
+/// 只有"本核恰好差一代"且范围代与该代一致、范围非空时才成立；任何跳代
+/// (并发范围内发布/全量发布) 都必须回退全量，否则会漏刷中间代。
+#[cfg(target_arch = "x86_64")]
+#[inline]
+fn range_payload_matches(g: u64, last: u64, range_gen: u64, start: u64, end: u64) -> bool {
+    g == last.saturating_add(1) && range_gen == g && end > start
+}
+
+/// 收尾一次跨核 TLB 失效接收序列: 读代 → 按范围/全量失效本核 TLB → 声明本核已追平.
 ///
 /// x86_64 (`0xFD`) 与 aarch64 (SGI 13) 接收侧共用的**唯一**实现 (消除平行实现).
 /// 三段次序不可颠倒: 先 flush 后读代会读到 flush 之后新发布的代, 把本次 flush
@@ -226,8 +253,58 @@ pub fn tlb_gen_min_online() -> u64 {
 /// `scripts/audit_tlb_receive_order.py` 静态 fail-closed 强制.
 pub fn tlb_catch_up_local() {
     let g = tlb_gen_now();
-    crate::privileged::mm::arch::tlb_flush_all();
+    let me = get_current_cpu() as usize;
+    let last = if me < crate::privileged::config::MAX_CPUS {
+        CPU_TLB_GEN[me].load(Ordering::Acquire)
+    } else {
+        0
+    };
+    if g <= last {
+        return;
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    {
+        // 仅当"恰好差一代"且范围载荷属于这一代时才走范围失效; 任何跳代
+        // (并发范围内发布/全量发布) 都回退全量, 保证不漏刷.
+        // seqlock 读: 奇序号 = 发布中; 读 payload 后必须复核序号, 防止读到
+        // "新一代 start/end + 旧一代 range_gen" 的撕裂快照 (单槽被覆盖时).
+        let seq_before = TLB_RANGE_SEQ.load(Ordering::Acquire);
+        let mut range_gen = 0;
+        let mut start = 0;
+        let mut end = 0;
+        let mut consistent = false;
+        if seq_before & 1 == 0 {
+            range_gen = TLB_RANGE_GEN.load(Ordering::Relaxed);
+            start = TLB_RANGE_START.load(Ordering::Relaxed);
+            end = TLB_RANGE_END.load(Ordering::Relaxed);
+            fence(Ordering::Acquire);
+            consistent = TLB_RANGE_SEQ.load(Ordering::Relaxed) == seq_before;
+        }
+        if consistent && range_payload_matches(g, last, range_gen, start, end) {
+            crate::privileged::mm::arch::tlb_flush_range(start, end);
+        } else {
+            crate::privileged::mm::arch::tlb_flush_all();
+        }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        crate::privileged::mm::arch::tlb_flush_all();
+    }
     tlb_gen_set_self(g);
+}
+
+/// 向全部在线核 (含本核) 发送一轮 `0xFD` 定向 IPI, 返回目标核数.
+fn send_tlb_shootdown_to_online() -> u64 {
+    let cpu_count = get_cpu_count();
+    let mut targets = 0u64;
+    for i in 0..cpu_count {
+        if CPU_ONLINE[i as usize].load(Ordering::Acquire) {
+            send_tlb_invalidate_ipi(i);
+            targets += 1;
+        }
+    }
+    targets
 }
 
 /// 发布新代并向全部在线核 (含本核) 发送 `0xFD` 定向 IPI, 返回新代值.
@@ -237,23 +314,55 @@ pub fn tlb_catch_up_local() {
 /// 不引入任何自旋或 ack, 并发发布各自得到不同代, 无需互斥.
 pub fn tlb_gen_publish_and_shoot() -> u64 {
     let g = tlb_gen_publish();
-    let cpu_count = get_cpu_count();
-    let mut targets = 0u64;
-    for i in 0..cpu_count {
-        if CPU_ONLINE[i as usize].load(Ordering::Acquire) {
-            send_tlb_invalidate_ipi(i);
-            targets += 1;
-        }
-    }
+    let targets = send_tlb_shootdown_to_online();
     // SIMPLIFIED: 每次 shootdown 都打印一行日志 (无采样/无阈值); 高频 unmap 负载下串口输出
     // 量线性增长, 可能拖慢该路径; 当 shootdown 成为热路径或日志刷屏时, 改为首次/每 N 次采样打印.
     let count = TLB_SHOOTDOWN_COUNT.fetch_add(1, Ordering::Relaxed) + 1;
     crate::klog_info!(
         Kernel,
-        "[SMP] TLB shootdown #{} gen={} targets={}",
+        "[SMP] TLB shootdown #{} gen={} targets={} mode=full",
         count,
         g,
         targets
+    );
+    g
+}
+
+/// 发布新代 + entry area 地址范围, 并向全部在线核发送 `0xFD` 定向 IPI.
+///
+/// 载荷顺序: 预留代 → 写范围 → 发布范围代 → 发 IPI. 接收端仅在代号连续且范围代
+/// 匹配时按范围失效, 否则回退全量 (见 [`tlb_catch_up_local`]). 本函数不等待 ack.
+///
+/// 调用方须在页表修改**完成后**、且允许发送 IPI 的上下文调用 (不得持 `VMM_LOCK`,
+/// 不得关中断等待对端).
+pub fn tlb_gen_publish_range_and_shoot(start: u64, end: u64) -> u64 {
+    let g = tlb_gen_publish();
+    // seqlock 写: 奇序号先对读者可见, 再写 payload, 最后偶序号收尾.
+    TLB_RANGE_SEQ.fetch_add(1, Ordering::Relaxed);
+    fence(Ordering::Release);
+    TLB_RANGE_START.store(start, Ordering::Relaxed);
+    TLB_RANGE_END.store(end, Ordering::Relaxed);
+    TLB_RANGE_GEN.store(g, Ordering::Release);
+    fence(Ordering::Release);
+    TLB_RANGE_SEQ.fetch_add(1, Ordering::Relaxed);
+
+    // 发送侧必须先按**接收端同一路径**追平本核，再发 IPI：
+    // - 本核可能处于关中断上下文，自投 IPI 未必在调用方继续执行前送达；
+    // - 若本核还有更早代挂起，只刷当前范围就声明本代会复现 P2 的"假追平"
+    //   （更早代地址未被覆盖）。交给 `tlb_catch_up_local` 统一判定：恰好差
+    //   一代才走范围，否则全量。
+    tlb_catch_up_local();
+
+    let targets = send_tlb_shootdown_to_online();
+    let count = TLB_SHOOTDOWN_COUNT.fetch_add(1, Ordering::Relaxed) + 1;
+    crate::klog_info!(
+        Kernel,
+        "[SMP] TLB shootdown #{} gen={} targets={} mode=range {:#x}-{:#x}",
+        count,
+        g,
+        targets,
+        start,
+        end
     );
     g
 }
@@ -405,4 +514,35 @@ pub extern "C" fn smp_broadcast_tlb_invalidate() {
 #[unsafe(no_mangle)]
 pub extern "C" fn smp_send_reschedule_ipi(cpu_index: u32) {
     send_reschedule_ipi(cpu_index);
+}
+
+// ============================================================================
+// 单元测试
+// ============================================================================
+
+#[cfg(all(test, target_arch = "x86_64"))]
+mod tests {
+    use super::range_payload_matches;
+
+    #[test]
+    fn range_payload_accepts_exactly_next_generation() {
+        assert!(range_payload_matches(7, 6, 7, 0x1000, 0x2000));
+    }
+
+    #[test]
+    fn range_payload_rejects_generation_gap() {
+        // 5 -> 7 说明中间还有一次发布（范围或全量），必须回退全量。
+        assert!(!range_payload_matches(7, 5, 7, 0x1000, 0x2000));
+    }
+
+    #[test]
+    fn range_payload_rejects_stale_mailbox() {
+        assert!(!range_payload_matches(7, 6, 6, 0x1000, 0x2000));
+    }
+
+    #[test]
+    fn range_payload_rejects_empty_or_reversed_range() {
+        assert!(!range_payload_matches(7, 6, 7, 0x2000, 0x2000));
+        assert!(!range_payload_matches(7, 6, 7, 0x3000, 0x2000));
+    }
 }

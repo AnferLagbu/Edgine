@@ -258,7 +258,7 @@
   - **K-1d per-CPU entry area（已完成）**：在固定高半区建立 per-CPU entry area，放 GDT、TSS、entry stack、trampoline stack 与 `SyscallPerCpu`，同时映射进全局内核根和每个用户根；删除 `map_gdt_head_identity`，AP 上线 / GDT 重定位只更新对应 entry area；entry area 提供 `kernel_pml4` 字段后，退役用户根 `PML4[511]` 槽。
   - **K-1e runtime 低半区归零**：boot 期保留临时恒等表；切到 runtime 全局根后，低半区不再保留内核镜像恒等映射；所有 MMIO / ACPI / 引导残留访问改走 `phys_to_virt` 高半区别名，用户低半区只含用户映射。
   - **K-1f 收口**：`kernel_view_for_user_root` / `user_root_for_kernel_view` / `build_kernel_view_for_user_root_locked` / `KVIEW_LINK_SLOT` 已随 K-1c/K-1d 提前删除；K-1f 清剩余 boot 期临时恒等表与 `mm::kview::*` 文档/名称，改写形状锁；全门槛。
-- **状态**：[X]（K-1a/K-1b/K-1c/K-1d/K-1e/K-1f + B 批 TSS.RSP0→entry stack 已完成，2026-12-01）
+- **状态**：[X]（K-1a/K-1b/K-1c/K-1d/K-1e/K-1f + B 批 TSS.RSP0→entry stack + C 批 entry area 范围 TLB 失效已完成，2026-12-01）
 - **详情**：
   - **现行形态（B 批后）**：所有任务内核态 CR3 统一为 `KERNEL_PML4`；GDT/TSS/`SyscallPerCpu`/entry stack/IST/trampoline 全部位于固定高半区 per-CPU entry area，全局根与每个用户根按同一固定 VA 映射；用户根表只含用户映射与入口区最小窗口，槽 511 链接已退役；`get_current_pml4` 读本核 `SyscallPerCpu.user_pml4`。全局根低半区只保留 AP SIPI trampoline `0x8000` 一页，其余内核镜像恒等已清零；用户根低半区为空，KPTI 入口只经高半区别名。**TSS.RSP0 固定指向本核 entry stack**，普通用户态中断/异常（非 IST 向量）帧先落入口栈，IST 向量仍落各自 IST 栈；入口汇编统一搬到任务栈，用户出口在 per-CPU trampoline 栈重建 iretq 帧；任务内核栈页不出现在任何用户页表中。
   - **目标形态（K-1e 已落地）**：全局内核根承担高半区内核映射、入口区映射与所有内核栈；用户根表只含用户映射与 KPTI 入口所需最小内核面。内核态 CR3 在所有任务间相同，用户态 CR3 仍按进程切换。runtime 全局根低半区已归零（仅 `0x8000`），K-1f 只做收口与残留清理。
@@ -300,7 +300,7 @@
     - **`PML4[511]` 退役**：删除 `KVIEW_LINK_SLOT` / `KVIEW_TAG_IN_USER` / `PHYS_ADDR_MASK` / `tagged_frame` / `link_user_root_to_global_kernel_root` / `kernel_view_for_user_root`；`create_user_page_table`、深拷贝、COW 路径不再写槽 511。QEMU 用例改为 `user_root_slot_511_retired`，新建用户根后直接读物理根第 511 项断言为 0；KPTI 入口/出口只读 `SyscallPerCpu.kernel_pml4` / `user_pml4`。
     - **形状锁**：`global_root_ap_gdt_head_visible` 改为「先建用户根 → `alloc_ap_gdt` → 断言全局根与**现存**用户根均按固定 VA 命中同一 PA → 新建用户根同样命中」；新增 `entry_area_owns_gdt_and_stacks`，断言 BSP GDTR.BASE、TSS、syscall stack top、IST0..3 top、trampoline top 全部落在 `entry_area_va(0)..+STRIDE`。
     - **门禁读数**：`make test-unit` **296/296**（QEMU exit 33；新增 1 例）；`bash scripts/qemu_boot_test.sh x86_64` **1/1**，KPTI-09、K-00、K-07a、D7 S1、A-10、EEVDF、glibc G0-G4/C1/L1、musl、wasm W-7、双核 EL0（cpu=0/1）、DHCPv6、TCP/UDP e2e 全过；`make test-host` 222 个测试二进制全 ok、自定义汇总 **ALL 180 TESTS PASSED（43 skipped）**；`make test-kernel-host` **657 passed**；`./ci/build.sh all` **6 passed / 0 failed**；`make -f Makefile.ci ci-rustdoc` 双架构 exit 0、PASS；`bash ci/audit.sh full` 0 ✗、未执行腿 0、QEMU 双架构 2/2、Lockbud 4/4、clippy pedantic 双架构 + host-tests/user/rust 全过。
-    - **未决/边界**：① TSS.RSP0 当时仍指向任务内核栈（已由窗口 6 B 批关闭：RSP0 固定 per-CPU entry stack）；② 全局根共享，entry area 热插拔新增 PTE 未做远程 TLB 失效，按「新增 present 叶无陈旧 TLB 条目」论证，未专项压测；③ K-1a 的 AP 早期 GS 窗口、NMI 看到下一任务根的时序仍未专项验证；④ `PML4[511]` 与 `kernel_view_for_user_root` 已提前删除，K-1f 收口条目相应缩减。
+    - **未决/边界**：① TSS.RSP0 当时仍指向任务内核栈（已由窗口 6 B 批关闭：RSP0 固定 per-CPU entry stack）；② 全局根共享，entry area 热插拔新增 PTE 当时未做远程 TLB 失效（已由窗口 7 C 批关闭：entry area VA 范围 shootdown + INVPCID type 1）；③ K-1a 的 AP 早期 GS 窗口、NMI 看到下一任务根的时序仍未专项验证；④ `PML4[511]` 与 `kernel_view_for_user_root` 已提前删除，K-1f 收口条目相应缩减。
 
   - **窗口 4 施工记录（K-1e 完成，2026-12-01）**：
     - **boot 栈高半区化**：`boot.asm::trampoline64_high` 在切 runtime 根前把 RSP/canary 改为 `KERNEL_BASE + rbx + offset` 的高半区别名；`kernel_init` 全程在高半区栈执行，低半区不再有执行面。
@@ -311,7 +311,7 @@
     - **暴露并修复**：`fork_cow_failure_rolls_back` 原先在描述符分配失败时把 NULL 写入物理 0 号页，靠低恒等“侥幸”通过；K-1e 清零后立即 #PF。`alloc_process` 改为分配失败返回 NULL，`sys_fork` 释放 pid 返回 0，`clone::vm_child_alloc` 返回 `None`；测试注入档位由 `0..4` 改为 `1..5`，先让描述符分配成功，再逐一命中 COW 的 PML4/PDPT/PD/PT 失败。
     - **形状锁**：QEMU `global_root_low_identity_retired`（`0x8000` 保留、`0x1000/0x100000/0x400000/0x3FFF0000` 为零、`KERNEL_BASE+0x100000` 仍可译）、`user_root_low_half_empty`（新建用户根低半区五档 VA 全零）；host `map_text_region_uses_high_alias_only`（必须有 `KERNEL_BASE + phys,`，禁止 `map_text_page(user_pml4, phys, phys,` 与 `LINKER_VMA_OFFSET`）；kexec 单测改为低指针拒绝。
     - **门禁读数**：`make test-unit` **297/297**（QEMU exit 33；新增 1 例）；`bash scripts/qemu_boot_test.sh x86_64` **1/1**，KPTI-09、K-00、K-07a、D7 S1、A-10、EEVDF、glibc G0-G4/C1/L1、musl、wasm W-7、双核 EL0（cpu=0/1）、DHCPv6、TCP/UDP e2e 全过；`make test-host` **ALL 180 TESTS PASSED（44 skipped）**；`make test-kernel-host` **657 passed**；`./ci/build.sh all` **6 passed / 0 failed**；`make -f Makefile.ci ci-rustdoc` 双架构 exit 0、PASS；`bash ci/audit.sh full` 0 ✗、未执行腿 0、QEMU 双架构 2/2、Lockbud 4/4、clippy pedantic 双架构 + host-tests/user/rust 全过。
-    - **未决/边界**：① TSS.RSP0 当时仍指向任务内核栈（已由窗口 6 B 批关闭）；② entry area 热插拔新增 PTE 未做远程 TLB 失效压测；③ K-1a 的 AP 早期 GS 窗口、NMI 看到下一任务根的时序仍未专项验证；④ `retire` 只刷本核 TLB，依赖“调用时无 AP 上线”，AP 上线后不得再调用；⑤ K-1f 仍需清剩余 boot 期临时恒等表、`mm::kview::*` 文档/名称与形状锁；⑥ 低半区清零改变了 OOM 下“写 0 地址”的旧行为，`alloc_process` 已改为 fail-closed，但其他裸 `alloc` 调用点未逐点审计。
+    - **未决/边界**：① TSS.RSP0 当时仍指向任务内核栈（已由窗口 6 B 批关闭）；② entry area 热插拔新增 PTE 当时未做远程 TLB 失效（已由窗口 7 C 批关闭）；③ K-1a 的 AP 早期 GS 窗口、NMI 看到下一任务根的时序仍未专项验证；④ `retire` 只刷本核 TLB，依赖“调用时无 AP 上线”，AP 上线后不得再调用；⑤ K-1f 仍需清剩余 boot 期临时恒等表、`mm::kview::*` 文档/名称与形状锁；⑥ 低半区清零改变了 OOM 下“写 0 地址”的旧行为，`alloc_process` 已改为 fail-closed，但其他裸 `alloc` 调用点未逐点审计。
 
   - **窗口 5 施工记录（K-1f + 补片完成，2026-12-01）**：
     - **测试组/名称改写**：QEMU `test_mm.rs` 的 `mm::kview` 组改为 `mm::global_root`；`aarch64` 跳过文案改为“x86_64 全局根语义”；host `test_kview_build_has_no_boot_identity_source` 改为 `test_global_root_has_no_boot_identity_source`，断言文案改为“全局根真退役 (D-2 前置③/K-1f)”。
@@ -321,7 +321,7 @@
     - **剩余 boot 期临时恒等表**：Rust 侧 `boot_identity_tables` 已零引用，源码锁禁止复活。K-1f 补先按“导出 boot 符号 + 全清 11 页”施工，QEMU 单测在 `[VMM] huge split` 后直接退出（无 isa-debug-exit）：实测 `KERNEL_PML4 == boot_page_tables_start == 0x102000`，`pml4` 就是当前 runtime 根，全清等于清零正在使用的根表。修正为只清 K-1e 已解除引用的 `pd_low2..pd_low4` 三页（`boot_low_identity_pd_start/end` 导出），保留 `pml4`/`pdpt_low`/`pd_low`/`pdpt_high`/`pd_high*` 这些活跃根页；三页清零后 `pdpt_low[1..]` 与 `PML4[1..256]` 已为零，不再指向旧页表。QEMU 新增 `boot_low_identity_pd_tables_zeroed` 直读直射区断言三页全零。
     - **测试路径顺序修正**：`kernel_test` 的 retire 块从 `smp::init()`/`scheduler::init()` 之后前移到 `smp::init()` 之前，与生产 `idt_init → retire → apic_init → smp::init` 对齐；复核确认 `smp::init()` 只登记 BSP，AP 由 `secondary_cpu_bringup()` 启动，原注释“此时 SMP 已完成，所有核均已使用 runtime 根”不成立 —— 这是注释误导，不是实际 TLB 契约违反，但顺序仍应显式对齐并锁死。新增 host `test_kernel_test_retire_precedes_smp_init` 顺序锁，把 retire 移回 `smp::init()` 之后即红。
     - **门禁读数**：`make test-unit` **298/298**（QEMU exit 33；新增 `boot_low_identity_pd_tables_zeroed` 1 例）；`bash scripts/qemu_boot_test.sh x86_64` **1/1**（KPTI-09、K-00、K-07a、D7 S1、A-10、EEVDF、glibc G0-G4/C1/L1、musl、wasm W-7、双核 EL0 cpu=0/1、DHCPv6、TCP/UDP e2e 全过；日志含 `orphaned pd_low2..pd_low4 zeroed` 且 `[SMP] online CPUs: 2`）；`make test-host` RC=0、自定义汇总 **ALL 180 TESTS PASSED（45 skipped）**，新增 `test_boot_low_identity_pd_exported_for_zeroing` 单跑 **1 passed**（该集成二进制不在自定义汇总的 180 计数内）；`make test-kernel-host` **12 + 746 + 657 passed / 0 failed**；`./ci/build.sh all` **6 passed / 0 failed**；`make -f Makefile.ci ci-rustdoc` 双架构 exit 0、PASS；`bash ci/audit.sh full` **AUDIT-RC=0**、**0 ✗**、未执行腿 0、QEMU 双架构 2/2、Lockbud 4/4、clippy pedantic 双架构 + host-tests/user/rust 全过。
-    - **未决/边界**：① `pd_low2..pd_low4` 三页孤儿 PD 已物理清零；`pml4`/`pdpt_low`/`pd_low`/`pdpt_high`/`pd_high*` 是当前 runtime `KERNEL_PML4` 的活跃页表，不能清零（全清 11 页的首版已在 QEMU 单测中自毁，见上条），若后续要求映像内零残留须先把活跃枝复制到新根并切换 CR3，属更大批次；② TSS.RSP0 当时仍指向任务内核栈（已由窗口 6 B 批关闭）；③ entry area 热插拔新增 PTE 未做远程 TLB 失效压测；④ K-1a 的 AP 早期 GS 窗口、NMI 看到下一任务根的时序仍未专项验证；⑤ `retire` 只刷本核 TLB，AP 上线后不得再调用；⑥ 其他裸 `alloc` 调用点未逐点审计。
+    - **未决/边界**：① `pd_low2..pd_low4` 三页孤儿 PD 已物理清零；`pml4`/`pdpt_low`/`pd_low`/`pdpt_high`/`pd_high*` 是当前 runtime `KERNEL_PML4` 的活跃页表，不能清零（全清 11 页的首版已在 QEMU 单测中自毁，见上条），若后续要求映像内零残留须先把活跃枝复制到新根并切换 CR3，属更大批次；② TSS.RSP0 当时仍指向任务内核栈（已由窗口 6 B 批关闭）；③ entry area 热插拔新增 PTE 当时未做远程 TLB 失效（已由窗口 7 C 批关闭）；④ K-1a 的 AP 早期 GS 窗口、NMI 看到下一任务根的时序仍未专项验证；⑤ `retire` 只刷本核 TLB，AP 上线后不得再调用；⑥ 其他裸 `alloc` 调用点未逐点审计。
 
   - **窗口 6 施工记录（B 批 TSS.RSP0→entry stack 完成，2026-12-01）**：
     - **entry stack 页对齐 + TSS.RSP0 固定**：`PER_CPU_SYSCALL_STACK_SIZE` 改名 `PER_CPU_ENTRY_STACK_SIZE`（64 KiB），`PerCpuGdt.syscall_stack: [u8; N]` 改为 `entry_stack: AlignedStack<N>`，栈顶页对齐；新增 `entry_stack_top_of(gdt)`，`init_stack_tops()` 同时设置 TSS.RSP0、IST 栈顶与 `trampoline_top`；BSP `gdt_init` / AP `gdt_init_ap` 的 `SyscallPerCpu.kernel_rsp` 初值改为 entry stack 顶。`cpu::arch::set_kernel_stack` 只更新 `gdt_set_kernel_rsp`，任务切换不再改 TSS.RSP0；`tss_set_kernel_stack` 删除。
@@ -332,6 +332,16 @@
     - **关键 bug（本轮抓出并修复）**：首版 `isr_common` / `irq_common` 在 `rep movsq` 后直接 `mov rsp, rdi`，而 `rep movsq` 结束时 RDI 已指向目标末尾 ⇒ RSP 被设成任务栈顶而不是帧首，handler 读到垃圾帧。QEMU 首跑报 `[FORENSIC] BAD IRQ FRAME stage=irq-entry`（`int=0xc78948050f000001`，恰是用户代码 `mov rdi, rax` 的字节），随后 cpu0 LOCKUP。修复为两处 copy 后补 `sub rdi, ISR_USER_FRAME_BYTES` 再 `mov rsp, rdi`。
     - **门禁读数**：`./ci/build.sh x86_64` 2/0；`bash scripts/qemu_boot_test.sh x86_64` **1/1**（2292 行；KPTI-09、K-00、K-07a、D7 S1、A-10、EEVDF、A-14、musl D5/D6、glibc G0-G4/C1/L1、W-7、双核 EL0 cpu=0/1、DHCPv6、TCP/UDP e2e 全过；日志 14 处 `rsp0_stack ... NOT MAPPED (expected...) ✓`）；`make test-unit` **298/298**；`make test-host` RC=0、自定义汇总 **ALL 180 TESTS PASSED（45 skipped）**；`make test-kernel-host` **12 + 746 + 657 passed / 0 failed**。
     - **未决/边界**：① entry area 热插拔新增 PTE 未做远程 TLB 失效压测；② AP 早期 GS/NMI 时序未专项验证；③ 其他裸 `alloc` 调用点未逐点审计；④ `isr0x82`（IST3）与未接线的 `syscall_handler` 出口仍从各自栈 `iretq`，非生产路径，未纳入本批；⑤ `USER_CR3_SAVE` 仍是全局槽而非 per-CPU，本轮用户出口用 `[gs:USER_PML4_OFF]`，未依赖该槽。
+
+  - **窗口 7 施工记录（C 批 entry area 范围 TLB 失效完成，2026-12-01）**：
+    - **用户裁定**：B 相对完整路径 —— 新增按 entry area VA 范围的定向失效载荷与接收端 `invlpg`，不退化为「无失效」，也不只做全量广播。
+    - **范围载荷（单槽 + 代差回退）**：`smp/mod.rs` 新增 `TLB_RANGE_GEN/START/END` 与 seqlock 序号 `TLB_RANGE_SEQ`。发布顺序固定为：`tlb_gen_publish()` 预留代 g → 奇序号 → `fence(Release)` → 写 start/end → `TLB_RANGE_GEN.store(g, Release)` → `fence(Release)` → 偶序号 → 发送侧先按 `tlb_catch_up_local()` 追平本核 → 再向全部在线核发 `0xFD`。接收端先读偶序号、读 payload、`fence(Acquire)` 后复核同一序号，只有快照稳定且 `g == 本核已追平代 + 1 && TLB_RANGE_GEN == g && end > start` 时才调用 `tlb_flush_range(start,end)`；任何跳代（并发范围发布/全量发布）或载荷不匹配一律回退 `tlb_flush_all()`，保证不漏刷中间代。`tlb_gen_set_self` 改为 `fetch_max`，迟到的 IPI/自投 IPI 不会把已追平代写回旧值。
+    - **发送侧不违反 P2**：发送侧不自行「只刷当前范围就声明本代」，而是调用接收端同一 `tlb_catch_up_local()`；若本核尚有更早代挂起，代差 > 1 自动回退全量，避免把更早代地址误声明为已追平。
+    - **x86 范围失效**：`MmuArch`/`Arch` 新增 `tlb_flush_range(start,end)` 委托；x86_64 覆写为：PCIDE 开启且支持 INVPCID 时逐页 `INVPCID type 1`（单地址、全部 PCID，不含 global），否则回退 `invlpg`。新增 `kpti::invpcid_flush_single_all_pcid` 与 `INVPCID_TYPE_SINGLE_ALL_PCID = 1`。aarch64 不在接收端使用范围路径（仍全量），默认实现只作接口占位。
+    - **接线**：`gdt::alloc_ap_gdt` 在 `map_entry_area_in_all_user_roots(cpu)` 返回后，取 `[entry_area_va(cpu), +ENTRY_AREA_STRIDE)` 发布范围 shootdown；不再以 `smp::is_enabled()` 为前置，首个 AP 也执行本核范围追平（`targets=1`），避免关中断时自投 IPI 未达导致 `min` 卡住。`map_entry_area_in_all_user_roots` 文档明确「只改页表，不负责 TLB 失效」。
+    - **形状锁**：新增 host `entry_area_tlb_range_shape_test` 5 例（alloc_ap_gdt 顺序、发布顺序、接收端代差/载荷判定、x86 全 PCID 失效、补映射契约）；`smp/mod.rs` 新增 `range_payload_matches` 的 4 个 `#[cfg(test)]` 单测（恰好下一代、跳代、陈旧载荷、空/反范围）。
+    - **门禁读数**：`./ci/build.sh x86_64` 2/0、`./ci/build.sh all` **6/0**；`bash scripts/qemu_boot_test.sh x86_64` **1/1**；**手动 `-smp 3` 真实启动**：gen1 `mode=range targets=1`（cpu1）、gen2 `mode=range targets=2`（cpu2，远端 cpu1 收范围 IPI），`[SMP] online CPUs: 3`、`VFS ready`；`make test-unit` **298/298**；`make test-host` **1700/1700**（新增 5 例）；`make test-kernel-host` **1419/1419 = 12 + 746 + 661**（新增 4 例）；`./ci/audit.sh full` 全腿通过（档位 full）；双架构 rustdoc 0/0。
+    - **未决/边界**：① 单槽载荷在并发范围发布时退化为全量（正确性优先，非漏刷）；② 范围覆盖整个 `ENTRY_AREA_STRIDE`（64 页），未按实际已映射页裁剪，热插拔路径可接受；③ aarch64 不使用范围载荷，接收端仍全量；④ AP 早期 GS/NMI 时序、其他裸 `alloc`、`isr0x82`/未接线 `syscall_handler`、`USER_CR3_SAVE` 全局槽仍开放；⑤ 当前生产 AP 上线仍只在 boot 阶段串行发生，范围路径的主要运行载体是 `-smp 3` 与 kernel_test 的 `alloc_ap_gdt`。
 
 ### K-2：批量 pin 写入
 
@@ -370,7 +380,8 @@
 | 8 | K-1e runtime 低半区归零（已完成 2026-12-01） | P2 | 窗口 4 | K-1d | 低半区内核恒等为零；boot 表退役；MMIO/ACPI 全走 `phys_to_virt` |
 | 9 | K-1f 收口 + 孤儿 boot 页清零补片（已完成 2026-12-01） | P1 | 窗口 4 | K-1e | 旧符号/链接槽零引用；`pd_low2..pd_low4` 物理清零；全门槛 0 ✗ |
 | 10 | B 批 TSS.RSP0→entry stack + 用户出口 trampoline（已完成 2026-12-01） | P1 | 窗口 6 | K-1f | RSP0 固定 entry stack；任务内核栈页不进用户页表；QEMU 全量判据 1/1；全门槛 0 ✗ |
-| 11 | K-4 P8 用户线程 RIP=0 | P3 | 触发式；K-1c 收口后首轮 ≥1000 轮，K-1e 后再复跑 | 同签名样本 | 根因 + 回归锁，或有界结论并保留观察 |
+| 11 | C 批 entry area 范围 TLB 失效（已完成 2026-12-01） | P1 | 窗口 7 | K-1f | 单槽 seqlock 范围载荷 + 代差全量回退；x86 INVPCID type 1；-smp 3 远端范围 IPI 实测；全门槛 0 ✗ |
+| 12 | K-4 P8 用户线程 RIP=0 | P3 | 触发式；K-1c 收口后首轮 ≥1000 轮，K-1e 后再复跑 | 同签名样本 | 根因 + 回归锁，或有界结论并保留观察 |
 
 > 排期以“窗口”而非日历日期表达：窗口 1 = 下一个施工窗口；窗口 2 = K-1a/b 收口后；窗口 3 = K-1c 收口后；窗口 4 = K-1d 收口后。K-2/K-3 可与 K-1d 评审并行，但不得与 K-1d 的 entry area 改动混在同一提交。
 

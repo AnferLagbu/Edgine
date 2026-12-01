@@ -55,6 +55,8 @@ pub const PCID_USER: u64 = 2;
 ///
 /// 供 VMM 页表修改 (COW/mprotect) 后刷除特定 PCID 的 TLB 条目.
 const INVPCID_TYPE_SINGLE: u64 = 0;
+/// INVPCID 指令类型: 按单地址刷新**所有 PCID** 的 TLB（不含 global 页）
+const INVPCID_TYPE_SINGLE_ALL_PCID: u64 = 1;
 /// INVPCID 指令类型: 刷新所有 TLB (包括 global 页)
 const INVPCID_TYPE_ALL_INCL_GLOBAL: u64 = 2;
 
@@ -111,6 +113,26 @@ pub unsafe fn invpcid_flush_single(pcid: u16, vaddr: u64) {
     // 硬件契约: INVPCID 指令在支持的 CPU 上原子刷新单条 TLB.
     unsafe {
         invpcid(u64::from(pcid), vaddr, INVPCID_TYPE_SINGLE);
+    }
+}
+
+/// 按虚拟地址刷新**所有 PCID** 的 TLB 条目 (INVPCID type 1, 不含 global 页).
+///
+/// entry area 热插拔时同一 VA 同时出现在内核根与多份用户根, 且可能分属不同
+/// PCID; 只刷当前 PCID 会漏掉其它根上的陈旧条目.
+///
+/// # Safety
+///
+/// 调用方须保证 CPU 支持 INVPCID (通过 CPUID.07H:EBX.IVPCID 确认), 且 `vaddr`
+/// 页对齐. type 1 不检查 PCID, 无需当前 CR3 归属.
+#[inline]
+pub unsafe fn invpcid_flush_single_all_pcid(vaddr: u64) {
+    // SAFETY: INVPCID type 1 (按地址刷新全部 PCID, 不含 global 页).
+    // 前提: CPUID.07H:EBX.IVPCID=1, vaddr 页对齐.
+    // 调用方: tlb_flush_range 仅在 pcid_is_enabled() && has_invpcid() 分支调用.
+    // 硬件契约: 该指令原子刷新此 VA 在所有 PCID 下的条目, 不切换 CR3, 不修改 PCID.
+    unsafe {
+        invpcid(0, vaddr, INVPCID_TYPE_SINGLE_ALL_PCID);
     }
 }
 

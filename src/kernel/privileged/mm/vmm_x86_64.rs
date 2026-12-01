@@ -1017,8 +1017,12 @@ impl VirtualMemoryManager {
     /// 把指定 CPU 的 entry area 入口页补映射进所有现存用户根（AP 热插拔）。
     ///
     /// K-1d：AP 入口区在 SIPI 前分配；若此时已有用户根，必须逐份补映射，否则该
-    /// CPU 上的用户态中断/syscall 入口按固定 VA 取 GDT/TSS/栈时 #PF。新增 present
-    /// 叶不需要远程 TLB 失效（此前无翻译）。
+    /// CPU 上的用户态中断/syscall 入口按固定 VA 取 GDT/TSS/栈时 #PF。
+    ///
+    /// 本函数只改页表，**不负责 TLB 失效**；调用方（`gdt::alloc_ap_gdt`）必须在
+    /// 返回后发布一次 entry area VA 范围的跨核失效。原因：同一 VA 同时出现在内核
+    /// 根与多份用户根，入口页可能被不同 PCID 缓存，且其它在线核可能已缓存该 VA
+    /// 的非 present 中间项；单靠本核 invlpg 不足以覆盖。
     pub fn map_entry_area_in_all_user_roots(&self, cpu: u32) {
         #[cfg(feature = "host-test")]
         {

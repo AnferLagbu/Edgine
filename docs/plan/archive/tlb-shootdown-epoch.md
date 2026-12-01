@@ -44,7 +44,7 @@
 
 **P1（读代必须在 flush 之前）**：设接收核 X 于 `t0` 读代得 `g0`、于 `t1 ≥ t0` 完成 flush、随后声明 `CPU_TLB_GEN[X] = g0`。要证"所有代 ≤ `g0` 的页表修改在 `t1` 前已发生"：代 `g` 的发布经 `fetch_add`（AcqRel），若 `g ≤ g0` 且 `g0` 取自 `t0`，则 `g` 的 `fetch_add` 不晚于 `t0`；该批修改又先于其 `fetch_add`（同临界区、早于 `release_lock`）⇒ 修改早于 `t0 ≤ t1` ⇒ 被全量 flush 覆盖。**反序（flush 后读代）不成立**：若读到 `g0' > g0`，只能推出 `fetch_add(g0')` 早于**读**时刻，推不出早于**flush**时刻，中间发布的批次的修改可能未被本次 flush 覆盖却被声明为已追平。⇒ 接收侧与发送侧本核一律"先读代、再 flush、再声明"。
 
-**P2（发送侧本核不能自行声明"本批代"）**：发送核 A 在临界区内只对**本批**地址做了逐页 `invlpg`。若 A 在临界区前有挂起未处理的 `0xFD`（对应更早代 `G'`），则 `G'` 的地址未被 A 的逐页失效覆盖，而 A 声明"本批代 `> G'`"即为假追平。⇒ 出路有二：(a) A 额外做一次**全量** flush 后再声明；(b) **把 IPI 也发给自己**，令 A 走与接收核完全相同的"读代 → 全量 flush → 声明"路径。选 (b)（D3）：路径统一，无需为发送侧单列论证，且 `send_ipi` 已支持任意 APIC ID（[apic.rs:153-160](../../../src/kernel/privileged/arch/x86_64/apic.rs#L153-L160)）。
+**P2（发送侧本核不能自行声明"本批代"）**：发送核 A 在临界区内只对**本批**地址做了逐页 `invlpg`。若 A 在临界区前有挂起未处理的 `0xFD`（对应更早代 `G'`），则 `G'` 的地址未被 A 的逐页失效覆盖，而 A 声明"本批代 `> G'`"即为假追平。⇒ 出路有二：(a) A 额外做一次**全量** flush 后再声明；(b) **把 IPI 也发给自己**，令 A 走与接收核完全相同的"读代 → 全量 flush → 声明"路径。选 (b)（D3）：路径统一，无需为发送侧单列论证，且 `send_ipi` 已支持任意 APIC ID（[apic.rs:153-160](../../../src/kernel/privileged/arch/x86_64/apic.rs#L153-L160)）。**范围失效同样受 P2 约束**：发送侧不得"只刷当前范围就声明本代"；`tlb_gen_publish_range_and_shoot` 先调用接收端同一 `tlb_catch_up_local()`，恰好差一代才走范围，否则回退全量（见 S-16）。
 
 ### 2.4 复核补充
 
@@ -159,6 +159,12 @@
   - 状态：[X]
   - 详情：① **门槛实测（主 agent 串行执行取脚本自身退出码）**：`./ci/build.sh all` RC=0（`Passed: 5 Failed: 0`）；`./ci/audit.sh quick` RC=0；`make test-host` RC=0；`make test-unit` RC=0（QEMU exit 33）；`make test-smp`（2 核）RC=0；`make test-smp-multicore`（2/3/4 核）RC=0；`scripts/qemu_boot_test.sh x86_64` / `aarch64` 各 RC=0。② **日志复验（修复只消除误报，不改行为）**：2/3/4 核日志中 `[IDT] user exception` 由 1 次降为 **0 次**、旧 `user_stack_rsp_page` 判据消失、`user_stack_guard_page … NOT MAPPED (expected: guard page) ✓` 各出现 1 次；同一次缺页位置仍按序出现 `TLB shootdown #24` → `deferred-free admitted_total=15 released_total=15 pending=false` → `Y` → 两个 `[PROC] exit: pid=N code=0`，即 COW 恢复路径与帧计数与改前**一致**（`admitted == released`，无新增分配）。
   - 详情：③ **负向验证（fail-closed 复核门控未把真故障一起吞掉）**：临时改 `handlers.rs` 的 `PfResult::Fixed => return RecoveryAction::Recovered` 为 `PfResult::Fixed => {}`（标 `TEMP-INJECT-5`，令该 #PF 恢复失败并落到 `TerminateProcess`），`make test-smp`（2 核）日志重新出现 `[ERR] [KERN] [IDT] user exception: vec=14 err=0x7 rip=0x400048 rsp=… cr2=<rsp+6>`（同一位置）⇒ 门控仅在 `Recovered` 时静默，未恢复异常仍照常打印现场；还原后 `grep -rn "TEMP-INJECT" src/` 为空、`git diff --stat src/kernel/privileged/idt/handlers.rs` 为空无残留。④ **改动面**：仅 `idt/idt.rs`（埋点位置 + 门控）与 `proc/user_proc.rs`（guard 判据）两文件，无新增 API、无 unsafe 变化。
+
+- **S-16. entry area 热插拔范围失效（C 批，2026-12-01）**
+  - 描述：AP 入口区在 SIPI 前补映射进内核根与所有现存用户根；同一 VA 可能被不同 PCID 缓存，且全局根新增 PTE 不能沿用 per-process 的局部失效假设。旧论证「新增 present 叶无陈旧 TLB 条目」只覆盖"此前从未访问"的情形，不构成可审计契约。
+  - 方案（用户裁定：B 相对完整路径）：① `smp/mod.rs` 新增单槽 seqlock 范围载荷 `TLB_RANGE_GEN/START/END` + `TLB_RANGE_SEQ`；发布顺序为「预留代 → 奇序号 → 写 start/end → Release 发布范围代 → 偶序号 → 发送侧 `tlb_catch_up_local()` → 发 `0xFD`」。② 接收端先按 seqlock 序号复核快照，仅在 `g == last + 1 && range_gen == g && end > start` 时 `tlb_flush_range`，否则 `tlb_flush_all`；单槽被并发范围发布覆盖时 seqlock 序号失配，退化为全量，不漏刷。③ `tlb_gen_set_self` 改 `fetch_max`，迟到 IPI 不回退已追平代。④ x86 `tlb_flush_range` 在 PCIDE 下逐页 `INVPCID type 1`（单地址、全部 PCID），否则 `invlpg`。⑤ `gdt::alloc_ap_gdt` 在 `map_entry_area_in_all_user_roots` 后按 `[entry_area_va(cpu), +ENTRY_AREA_STRIDE)` 发布，首个 AP 也执行本核追平。
+  - 状态：[X]
+  - 详情：① **P2 一致性**：发送侧调用 `tlb_catch_up_local()`，本核若有更早代挂起则代差 > 1 自动全量；不再出现"只刷当前范围就声明本代"的假追平。② **运行证据**：`bash scripts/qemu_boot_test.sh x86_64` 1/1；`make test-unit` 298/298、`make test-host` 1700/1700、`make test-kernel-host` 1419/1419；`./ci/audit.sh full` 与双架构 rustdoc 均通过；手动 `-smp 3` 启动日志 gen1 `mode=range targets=1`（cpu1）、gen2 `mode=range targets=2`（cpu2，远端 cpu1 收范围 IPI），随后 `[SMP] online CPUs: 3`、`VFS ready`。③ **判别力**：`range_payload_matches` 4 个单测覆盖恰好下一代/跳代/陈旧载荷/空反范围；host `entry_area_tlb_range_shape_test` 5 例锁死发布顺序、接收端回退、x86 全 PCID 与 `alloc_ap_gdt` 接线。④ **边界**：范围取整个 `ENTRY_AREA_STRIDE`（64 页）未按实际映射页裁剪；aarch64 接收端仍全量；当前生产 AP 上线仅 boot 阶段串行，范围路径的主要运行载体是 `-smp 3` 与 kernel_test 的 `alloc_ap_gdt`。
 
 ## 4. 验证门槛（§2.3 五条底线 + 本工程附加项）
 
