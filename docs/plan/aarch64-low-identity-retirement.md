@@ -39,6 +39,24 @@
   AP 入口（`ApBootInfo.ttbr0/ttbr1`）、`kernel_l0`、KPTI `kernel_ttbr0`、MMIO/DTB/UART
   早期消费者、`DIRECT_MAP_LIMIT = 2GiB` 的 `phys_to_virt` 契约。不能用“清表项”代替
   根表拆分：TTBR0/TTBR1 共用根时清低半区会同时打断高半区别名。
+- **已定位的硬前置**（A-1 完成后复核）：
+  1. **BSP boot 栈仍在低半区**：`start.S` 4.8 只把 PC 切到高 VMA，`sp` 仍是
+     `_boot_stack_top`（`.bootbss`，低半区）；撤掉低恒等后，任何一次栈访问都会 fault。
+     需在 `entry` 前把 `sp` 切到 `KERNEL_BASE + PA`，或先建立高半区 boot 栈。
+  2. **AP 入口在低 `.text.boot` 执行到开 MMU 之后**：`ap_entry_asm` 在
+     `msr sctlr_el1` 后下一条低地址取指仍依赖 TTBR0 恒等；若 TTBR0 为空根，会在
+     `br x14` 前 fault。需保留 AP 低窗、或让 AP 的 `TTBR0` 先指向高根、
+     进入 `ap_main` 后再切空根。
+  3. **`vmm_aarch64::init` 把 TTBR0 的根存成 `kernel_l0`**：`map_page` /
+     `build_el1_view` / `create_user_page_table` 都依赖该字段；拆根后必须改为
+     TTBR1 高根，并新增独立的空/用户 TTBR0 根。
+  4. `zero_boot_page_tables` 当前经低恒等写；A-2 撤掉低恒等后需改走高别名
+     `phys_to_virt(start)`，否则 A-1 的清零路径会先 fault。
+- **建议分两批**：
+  - **A-2a 结构准备（不改变外部行为）**：boot 栈高半区化、AP 入口低窗/高根切换、
+    `kernel_l0` 改 TTBR1 高根、独立空 TTBR0 根；低恒等仍保留，所有现有腿保持绿。
+  - **A-2b 真退役**：撤 TTBR0 低恒等，只保留 AP 最小 trampoline；逐项审计 KPTI
+    EL1 视图/`phys_to_virt`/MMIO/UART/DTB 消费者，跑双架构全腿与负控制。
 - **状态**：[]
 - **详情**：可选优化（不属于 A-2 验收）：`L2_DEVICE` 覆盖 1GiB Device 窗口，实际设备稀疏；
   若确认 `[0,1GiB)` 全同属性，可用 L1 的 1GiB Device block 替代 `L2_DEVICE`，省 1 页。
