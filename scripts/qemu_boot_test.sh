@@ -961,6 +961,13 @@ if [ "$ARCH" = "all" ] || [ "$ARCH" = "aarch64" ]; then
             -netdev "user,id=n0,hostfwd=tcp::${A64_E2E_HOST_PORT}-:${E2E_GUEST_PORT}"; then
             # A-127d: lockdep 覆盖面读数行 + 四项硬零 (与 x86_64 分支同判据).
             lockdep_coverage_check "aarch64" "$A64_LOG" || RESULT=1
+            # A-1: 三页 boot 页表退役后必须物理清零并读回自检 (fail-closed).
+            if grep -q "\[BOOT\] aarch64 boot page tables zeroed" "$A64_LOG"; then
+                ok "[aarch64] boot 页表三页已物理清零 (A-1)"
+            else
+                warn "[aarch64] 未观察到 boot 页表清零里程碑 (A-1 回归?)"
+                [ "$FAIL_OK" = "0" ] && RESULT=1
+            fi
             # ISSUE-RT-002: GICv3 初始化成功里程碑 (初始化后置条件自检通过).
             # 缺失即表示 GIC 初始化 fail-fast 或回退静默路径 (fail-closed).
             if grep -q "GICv3 ready" "$A64_LOG"; then

@@ -305,8 +305,12 @@ _fdt_addr:
 _ap_boot_info:
     .space 80
 
-// 引导页表: L0 / L1 / L2 各 4KB, 连续排布 (4.3 的清零循环依赖连续性)
+// 引导页表: L0 / L1 / L2 各 4KB, 连续排布 (4.3 的清零循环依赖连续性).
+// `boot_page_tables_start/end` 导出连续三页边界, 供 `mmu::zero_boot_page_tables`
+// 在 TTBR0/TTBR1 切到 `.bss` 运行时表后物理清零.
 .align 12
+.global boot_page_tables_start
+boot_page_tables_start:
 .global _boot_l0
 _boot_l0:
     .space 4096
@@ -318,6 +322,9 @@ _boot_l1:
 .global _boot_l2
 _boot_l2:
     .space 4096
+.align 12
+.global boot_page_tables_end
+boot_page_tables_end:
 
 // Boot 栈
 // 注: Rust 侧 process.rs 引用的 `stack_bottom` 由链接脚本 (aarch64.ld) 定义为

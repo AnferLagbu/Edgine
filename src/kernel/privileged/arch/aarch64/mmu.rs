@@ -13,7 +13,7 @@
 
 use core::ptr;
 
-use crate::privileged::mm::virt_to_phys;
+use crate::privileged::mm::{DIRECT_MAP_LIMIT, PAGE_SIZE, virt_to_phys};
 
 // ============================================================================
 // 页表常量 (ARMv8-A 4KB granule)
@@ -68,6 +68,18 @@ static mut L1_IDMAP: AlignedPageTable = AlignedPageTable([0; 512]);
 /// - **并发**: 写入时系统单线程 (AP 未启动), 无竞争
 /// - **对齐**: 4KB 对齐 (ARM MMU 硬件要求)
 static mut L2_DEVICE: AlignedPageTable = AlignedPageTable([0; 512]);
+
+/// aarch64 引导页表页数: `_boot_l0` / `_boot_l1` / `_boot_l2` 三页连续排布.
+const BOOT_PAGE_TABLES_PAGES: usize = 3;
+
+// SAFETY: 两个符号由链接脚本 `link/aarch64.ld` 定义为 `.bootbss` 三页 boot 页表
+// 边界的**高半区别名**（`_kernel_base + PA`），Rust 代码链接在高半区，`adrp`
+// 可达；运行时经 TTBR1 取址后再由 `virt_to_phys` 还原物理地址。Rust 侧只取地址
+// 做范围校验与清零，不读取未初始化内容。
+unsafe extern "C" {
+    static boot_page_tables_start_alias: u8;
+    static boot_page_tables_end_alias: u8;
+}
 
 // === unsafe 依据单源 (本文件页表写入与翻译控制寄存器位点共用) ===
 //
@@ -204,6 +216,78 @@ pub unsafe fn init() {
         // 设置 TTBR1 内核页表 (映射高地址 → 物理地址)
         init_kernel_ttbr1();
     }
+}
+
+/// 返回 aarch64 引导页表三页的 `[start, end)` 物理地址区间。
+///
+/// 仅在边界严格为三页连续、页对齐且落在低 2GiB 直射区时返回 `Some`；
+/// 否则返回 `None`，调用方必须 fail-closed。
+fn boot_page_tables_range() -> Option<(usize, usize)> {
+    // SAFETY: 符号由 `link/aarch64.ld` 定义为 `.bootbss` 三页边界的高半区别名，
+    // `addr_of!` 只取地址，不解引用；`virt_to_phys` 是纯 `VA - KERNEL_BASE` 减法.
+    let start = usize::try_from(virt_to_phys(
+        core::ptr::addr_of!(boot_page_tables_start_alias) as u64,
+    ))
+    .ok()?;
+    // SAFETY: 同上，仅取 `boot_page_tables_end_alias` 的地址.
+    let end = usize::try_from(virt_to_phys(
+        core::ptr::addr_of!(boot_page_tables_end_alias) as u64,
+    ))
+    .ok()?;
+    let page_size = usize::try_from(PAGE_SIZE).ok()?;
+    let expected = BOOT_PAGE_TABLES_PAGES.checked_mul(page_size)?;
+    if start == 0 || start % page_size != 0 {
+        return None;
+    }
+    if end != start.checked_add(expected)? {
+        return None;
+    }
+    if u64::try_from(end).ok()? > DIRECT_MAP_LIMIT {
+        return None;
+    }
+    Some((start, end))
+}
+
+/// 物理清零已退役的 aarch64 引导页表 `_boot_l0` / `_boot_l1` / `_boot_l2`。
+///
+/// 必须在 [`init`] 已把 TTBR0/TTBR1 切到 `.bss` 运行时表之后调用；清零后
+/// 三页不再被任何硬件/软件路径引用。返回 `false` 表示符号边界不符或写入
+/// 后仍有非零字节，调用方必须 fail-closed。
+#[must_use]
+pub fn zero_boot_page_tables() -> bool {
+    let Some((start, end)) = boot_page_tables_range() else {
+        return false;
+    };
+    let len = end - start;
+    // SAFETY: `start..end` 已由 `boot_page_tables_range` 限定为 `.bootbss` 内
+    // 连续三页、页对齐且位于低 2GiB 直射区；TTBR0/TTBR1 已切到 `.bss` 运行时表，
+    // 这三页不再被硬件遍历，单核启动阶段也没有并发读者/写者.
+    unsafe {
+        ptr::write_bytes(start as *mut u8, 0, len);
+    }
+    boot_page_tables_zeroed()
+}
+
+/// 检查 aarch64 引导页表三页是否全零。
+///
+/// 返回 `false` 同时覆盖“边界不符”和“仍有非零字节”两种失败形态；调用方
+/// 必须在 UART 可用后据此 fail-fast，不能把清零失败当成可忽略的诊断.
+#[must_use]
+pub fn boot_page_tables_zeroed() -> bool {
+    let Some((start, end)) = boot_page_tables_range() else {
+        return false;
+    };
+    let len = end - start;
+    let mut offset = 0;
+    while offset < len {
+        // SAFETY: `start..end` 已由 `boot_page_tables_range` 限定为 `.bootbss` 内
+        // 连续三页、页对齐且位于低 2GiB 直射区；`offset < len` 保证不越界.
+        if unsafe { ptr::read_volatile((start as *const u8).add(offset)) } != 0 {
+            return false;
+        }
+        offset += 1;
+    }
+    true
 }
 
 /// 初始化 `TTBR1_EL1` 内核页表。

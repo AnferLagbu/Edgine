@@ -87,6 +87,11 @@ pub unsafe extern "C" fn entry() -> ! {
         //    在 MMU 启用前该地址为无效物理地址, 会导致立即崩溃.
         crate::privileged::arch::mmu::init();
 
+        // 2.0 物理清零已退役的 `_boot_l0/_boot_l1/_boot_l2` 三页 boot 页表.
+        //     TTBR0/TTBR1 已在 `init()` 内切到 `.bss` 运行时表, 这三页不再被
+        //     硬件/软件引用; 结果暂存, 待 UART 可用后与读回自检一起 fail-fast.
+        let boot_tables_zeroed_ok = crate::privileged::arch::mmu::zero_boot_page_tables();
+
         // 2.1 从设备树 (DTB) 探测硬件资源并覆盖默认基址
         //     须在 MMU 之后 (DTB 经高半区别名访问),
         //     须在 UART 之前 (探测到的 UART 基址须在首次输出前生效).
@@ -95,6 +100,15 @@ pub unsafe extern "C" fn entry() -> ! {
         // 3. 初始化 UART (使用 TTBR1 高半区地址, 依赖 MMU)
         uart::init();
         uart::puts("[BOOT] Edgine starting...");
+
+        // 3.0 A-1: 三页 boot 页表必须已物理清零; 写结果与读回自检任一失败即停机.
+        if !boot_tables_zeroed_ok || !crate::privileged::arch::mmu::boot_page_tables_zeroed() {
+            uart::puts("[BOOT] FATAL: aarch64 boot page tables not zeroed");
+            loop {
+                core::hint::spin_loop();
+            }
+        }
+        uart::puts("[BOOT] aarch64 boot page tables zeroed");
 
         // 3.0 输出设备树探测结果 (UART 已可用)
         if let Some(info) = fdt_info {

@@ -76,6 +76,13 @@ SECTIONS
      * (VA = _kernel_base + PA). */
     ap_entry_asm_alias = _kernel_base + ap_entry_asm;
 
+    /* A-1: 三页 boot 页表边界 (`boot_page_tables_start/end`, 位于低半区
+     * `.bootbss`) 的高半区别名. 与 `stack_bottom` 同理: 低半区符号距高半区内核
+     * 代码超出 `adrp` 的 ±4GB 可达范围, 故 Rust 侧经高半区别名取址, 再用
+     * `virt_to_phys` 还原为物理地址后清零. */
+    boot_page_tables_start_alias = _kernel_base + boot_page_tables_start;
+    boot_page_tables_end_alias = _kernel_base + boot_page_tables_end;
+
     /* ── 高半区内核区 (VMA = 高半区, LMA = 物理地址) ────────────────────
      * 内核代码/数据/向量表链接于高半区, 运行时经 TTBR1 取指取数; LMA 决定物理
      * 装载位置, 二者差值恒为 `_kernel_base`.
