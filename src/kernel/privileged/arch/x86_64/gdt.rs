@@ -461,11 +461,16 @@ fn verify_cached_cpu_index(expected: u32) {
     );
 }
 
-/// 每个 CPU 独立的 syscall 内核栈大小 (64KB, syscall 入口与调度切换共用).
+/// 每个 CPU 独立的入口栈大小 (64KB; 用户态中断/异常入口与首个 syscall 共用).
+///
+/// TSS.RSP0 固定指向本栈栈顶: 用户态中断/异常的硬件帧先落在本栈, 入口汇编
+/// 随即把完整帧搬到当前任务内核栈. 本栈不再承担任务 syscall 栈的角色
+/// (`SyscallPerCpu.kernel_rsp` 由调度器更新为任务内核栈).
+///
 /// 与内核栈容量惯例对齐 (`KERNEL_STACK_SIZE` / `AP_STACK_SIZE` 均为 64KB).
 /// 实证: 8KB 回归测试中 fork 路径三重故障 (脚本 -no-reboot, 日志止于 X),
 /// 64KB 下 fork 连续回归稳定 — d8330ef9 增大栈容量为 fork 必要条件而非临时诊断.
-const PER_CPU_SYSCALL_STACK_SIZE: usize = 65536;
+const PER_CPU_ENTRY_STACK_SIZE: usize = 65536;
 
 /// 每个 CPU 独立的 GDT + TSS + IST 栈 + syscall 数据
 ///
@@ -475,7 +480,7 @@ const PER_CPU_SYSCALL_STACK_SIZE: usize = 65536;
 /// # Safety: repr(C) 强制
 ///
 /// `#[repr(C)]` 保证字段按声明顺序排列且偏移可预测。
-/// 去掉 repr(C) 时 Rust 编译器可能将大数组 (`syscall_stack`) 重排到
+/// 去掉 repr(C) 时 Rust 编译器可能将大数组 (`entry_stack`) 重排到
 /// entries 之前, 导致 `kernel_rsp` == GDT base, 栈 push 覆盖 GDT
 /// entries → CPU 取指到 RIP=0x3 → #UD.
 #[repr(C)]
@@ -484,7 +489,7 @@ struct PerCpuGdt {
     ptr: GdtPtr,
     tss: super::tss::TaskStateSegment,
     syscall: SyscallPerCpu,
-    syscall_stack: [u8; PER_CPU_SYSCALL_STACK_SIZE],
+    entry_stack: AlignedStack<PER_CPU_ENTRY_STACK_SIZE>,
     ist0: AlignedStack<PER_CPU_IST_SIZE>,
     ist1: AlignedStack<PER_CPU_IST_SIZE>,
     ist2: AlignedStack<PER_CPU_IST_SIZE>,
@@ -535,7 +540,7 @@ static HOST_GDT: RacyCell<PerCpuGdt> = RacyCell::new(PerCpuGdt {
         scratch_r15: 0,
         cpu_index: 0,
     },
-    syscall_stack: [0u8; PER_CPU_SYSCALL_STACK_SIZE],
+    entry_stack: AlignedStack([0u8; PER_CPU_ENTRY_STACK_SIZE]),
     ist0: AlignedStack([0u8; PER_CPU_IST_SIZE]),
     ist1: AlignedStack([0u8; PER_CPU_IST_SIZE]),
     ist2: AlignedStack([0u8; PER_CPU_IST_SIZE]),
@@ -740,18 +745,22 @@ unsafe fn init_gdt_entries(entries: &mut [GdtEntry; GDT_MAX_ENTRIES]) {
     );
 }
 
-/// 初始化本槽位的 IST 栈顶、KPTI trampoline 栈顶 (均为高半区 VA).
+/// 初始化本槽位的入口栈顶、IST 栈顶、KPTI trampoline 栈顶 (均为高半区 VA).
 ///
-/// 二者必须取高半区 VA: 用户态异常交付时 CPU 在 `isr_common` 切内核页表**之前**
-/// 就用 `TSS.ist[N-1]` 压入异常帧; `process_switch_asm` 的用户态出口同样在切 CR3
-/// 之前 (以及之后) 使用 `trampoline_top`. 因此这些栈顶页必须能在**用户页表**中
-/// 按同一 VA 访问 —— 由 `kpti::map_kernel_pages_in_user_pml4` 逐 CPU 显式映射
-/// 栈顶页 (KPTI-08: 用户页表不再复制内核高半区别名).
+/// `TSS.RSP0` 固定指向本槽位 `entry_stack` 栈顶: 用户态中断/异常交付时 CPU 在
+/// `isr_common`/`irq_common` 切内核页表**之前**就把硬件帧压入该栈; 入口汇编随后
+/// 把完整帧搬到当前任务内核栈. 因此该栈顶页必须能在**用户页表**中按同一 VA
+/// 访问 —— 由 `kpti::map_kernel_pages_in_user_pml4` 逐 CPU 显式映射栈顶页
+/// (KPTI-08: 用户页表不再复制内核高半区别名).
+///
+/// IST 栈顶同样在切内核页表前被 CPU 使用; trampoline 栈顶供用户态出口在切 CR3
+/// 前后构建/读取 iretq 帧. 三类栈都必须取高半区 VA.
 ///
 /// 若改用低半区恒等 VA, 就必须把内核栈页恒等映射进用户页表低半区, 那份映射会与
 /// 用户 ELF 装载区 (0x400000) 争用同一 VA — 内核静态布局一旦漂移到该地址, ELF
 /// 代码段便无法映射 → Ring 3 取指 #PF. 故统一走高半区 VA.
 fn init_stack_tops(gdt: &mut PerCpuGdt) {
+    gdt.tss.set_kernel_stack(entry_stack_top_of(gdt));
     let tops = ist_tops_of(gdt);
     for (i, top) in tops.iter().enumerate() {
         gdt.tss.set_ist(i, *top);
@@ -770,6 +779,17 @@ fn gdt_obj_phys(addr: u64) -> u64 {
     } else {
         addr
     }
+}
+
+/// 由静态布局推导指定槽位的入口栈顶 VA (高半区, 页对齐).
+///
+/// 与 `init_stack_tops` 共用同一公式: 该函数写入 `TSS.RSP0`, 本函数供 KPTI 在
+/// **`gdt_init` 之前** (见 `kpti_init` 的调用时序) 计算待映射的栈顶页 —— 那时
+/// `TSS.RSP0` 仍为 0, 不能读运行时字段.
+#[inline]
+fn entry_stack_top_of(gdt: &PerCpuGdt) -> u64 {
+    let s = &gdt.entry_stack.0;
+    crate::privileged::mm::KERNEL_BASE + gdt_obj_phys(s.as_ptr() as u64) + s.len() as u64
 }
 
 /// 由静态布局推导指定槽位的 IST0..3 栈顶 VA (高半区, 页对齐).
@@ -877,16 +897,17 @@ pub fn gdt_init() -> i32 {
 
         // 统一内核栈契约 (D5): `kernel_rsp` 恒为**高半区 VA**.
         // 运行期由 `gdt_set_kernel_rsp` (经 `cpu::arch::set_kernel_stack`) 按当前
-        // 任务内核栈更新, 与 TSS.RSP0 同值; 此处初值指向本 CPU `syscall_stack`
-        // 的高半区别名, 仅覆盖"首个任务被调度之前"这一窗口 —— 该窗口内不可能
-        // 出现用户态 syscall (用户态首次进入由 `enter_user` / 调度器完成).
+        // 任务内核栈更新; TSS.RSP0 已由 `init_stack_tops` 固定为 per-CPU
+        // `entry_stack` 栈顶, 不再与任务内核栈同值. 此处初值指向本 CPU
+        // `entry_stack` 的高半区别名, 仅覆盖"首个任务被调度之前"这一窗口 ——
+        // 该窗口内不可能出现用户态 syscall (用户态首次进入由 `enter_user` /
+        // 调度器完成).
         //
-        // 地址换算与 `ist_tops_of` 同源: 先 `gdt_obj_phys` 归一再加 `KERNEL_BASE`.
-        // entry area 已是高半区 VA, 直接叠基数会折叠 bit47 产生非规范栈顶
-        // (D-2 前置③ 实证: 初值被打印为 `0xffff0000_…`), 必须经 `gdt_obj_phys` 归一.
-        gdt.syscall.kernel_rsp = crate::privileged::mm::KERNEL_BASE
-            + gdt_obj_phys(gdt.syscall_stack.as_ptr() as u64)
-            + gdt.syscall_stack.len() as u64;
+        // 地址换算与 `entry_stack_top_of` 同源: 先 `gdt_obj_phys` 归一再加
+        // `KERNEL_BASE`. entry area 已是高半区 VA, 直接叠基数会折叠 bit47 产生
+        // 非规范栈顶 (D-2 前置③ 实证: 初值被打印为 `0xffff0000_…`), 必须经
+        // `gdt_obj_phys` 归一.
+        gdt.syscall.kernel_rsp = entry_stack_top_of(gdt);
 
         // 本核逻辑索引 0 (BSP): 热路径经 gs:[CPU_INDEX_OFFSET] 直读.
         gdt.syscall.cpu_index = 0;
@@ -1033,10 +1054,8 @@ pub fn gdt_init_ap(cpu_index: u32) {
         reload_cs();
 
         // 统一内核栈契约 (D5): 与 BSP 路径 (gdt_init) 一致, `kernel_rsp` 取高半区 VA,
-        // 理由见该处注释.
-        ap.syscall.kernel_rsp = crate::privileged::mm::KERNEL_BASE
-            + gdt_obj_phys(ap.syscall_stack.as_ptr() as u64)
-            + ap.syscall_stack.len() as u64;
+        // 理由见该处注释; TSS.RSP0 已由 `init_stack_tops` 固定为 entry stack.
+        ap.syscall.kernel_rsp = entry_stack_top_of(ap);
 
         // KPTI 激活后, 全局 kernel_pml4 (含 PCID 编码) 由 kpti_init 写入 BSP GDT;
         // AP 的动态 GDT 在 SIPI 之前才分配 (清零), 故从 BSP GDT 复制内核根,
@@ -1105,15 +1124,14 @@ pub fn per_cpu_gdt_head_range(cpu: u32) -> (u64, u64) {
     )
 }
 
-/// 获取指定 CPU 的 syscall entry stack 栈顶 VA（高半区）。
+/// 获取指定 CPU 的入口栈栈顶 VA（高半区）。
 ///
-/// 该栈是普通字节数组（非 `AlignedStack`），栈顶不保证页对齐；KPTI 用户根须映射
-/// **包含 `top - 1` 的那一页**（不能直接 `top - PAGE_SIZE`）。syscall 入口在首个
-/// 任务调度前使用该栈，运行期 `kernel_rsp` 会被切换到任务内核栈。
+/// 该栈是 `AlignedStack`，栈顶页对齐；KPTI 用户根映射 **`top - PAGE_SIZE`** 一页，
+/// 供 TSS.RSP0 在切内核页表前接收用户态中断/异常硬件帧。入口汇编随后把完整帧
+/// 搬到当前任务内核栈，运行期 `kernel_rsp` 仍指向任务内核栈。
 #[must_use]
-pub fn syscall_stack_top_virt(cpu: u32) -> u64 {
-    let g = per_cpu_gdt(cpu);
-    core::ptr::from_ref(&g.syscall_stack) as u64 + g.syscall_stack.len() as u64
+pub fn entry_stack_top_virt(cpu: u32) -> u64 {
+    entry_stack_top_of(per_cpu_gdt(cpu))
 }
 
 /// 获取指定 CPU 的 IST0..3 栈顶 VA (高半区, 页对齐)。
@@ -1253,12 +1271,13 @@ pub fn gdt_peek_kernel_cr3() -> u64 {
 ///
 /// 该字段是 `syscall` 指令入口读取内核栈顶的唯一来源 (见 `boot/isr.asm`)。
 /// 契约 (D5 统一内核栈契约): 恒为**当前任务内核栈的高半区栈顶 VA**
-/// (`Process::allocate_kernel_stack` 写入的 `phys + KERNEL_BASE + KERNEL_STACK_SIZE`),
-/// 与 `TSS.RSP0` 同值 —— 二者由 `cpu::arch::set_kernel_stack` 一并更新。
+/// (`Process::allocate_kernel_stack` 写入的 `phys + KERNEL_BASE + KERNEL_STACK_SIZE`)。
+/// 自 B 批起 TSS.RSP0 **不再**与本字段同值: TSS.RSP0 固定指向 per-CPU
+/// `entry_stack`, 仅 `kernel_rsp` 随任务切换更新。
 ///
-/// 若只更新 `TSS.RSP0` 而漏掉本字段, syscall 会落到每 CPU 共享的
-/// `syscall_stack`: 任务在 syscall 中被让出后, 其内核栈帧会被同一核上后续
-/// 任务的 syscall 覆盖, 恢复时局部量与返回地址失真.
+/// 若漏掉本字段, syscall 会落到每 CPU 共享的 `entry_stack`: 任务在 syscall 中
+/// 被让出后, 其内核栈帧会被同一核上后续任务的 syscall 覆盖, 恢复时局部量与
+/// 返回地址失真.
 #[inline]
 pub fn gdt_set_kernel_rsp(rsp: u64) {
     current_per_cpu_gdt_mut().syscall.kernel_rsp = rsp;

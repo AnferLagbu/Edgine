@@ -140,12 +140,13 @@ impl TaskStateSegment {
         }
     }
 
-    /// 设置内核态栈指针 (RSP0)
+    /// 设置特权级 0 栈指针 (RSP0)
     ///
-    /// **必须在 `gdt_init()` 之后、任何用户进程运行之前调用!**
+    /// **必须在 `gdt_init()` 初始化本核 TSS 时调用一次, 指向 per-CPU
+    /// `entry_stack` 栈顶**; 任务切换不再改本字段.
     ///
     /// # Arguments
-    /// * `stack_top` - 内核栈顶地址 (高地址, 因为 x86 栈向下增长)
+    /// * `stack_top` - 入口栈顶地址 (高地址, 因为 x86 栈向下增长)
     ///
     /// # Example
     /// ```ignore
@@ -234,20 +235,12 @@ impl Default for TaskStateSegment {
     }
 }
 
-/// 设置当前 CPU TSS 的 RSP0 (内核栈顶), 供中断/特权切换使用。
-pub fn tss_set_kernel_stack(rsp0: u64) {
-    // SAFETY: `get_tss_mut` 的契约是「初始化完成后调用, 调用方自行保证并发安全」.
-    // 本函数只被当前核在启动/内核栈切换路径调用, 访问的是本核 `per_cpu_gdt` 内的
-    // TSS; 其他核不触碰该 per-CPU 结构, 故同一时刻无并发写.
-    unsafe {
-        let tss = super::gdt::get_tss_mut();
-        tss.set_kernel_stack(rsp0);
-    }
-}
-
+// [已删除] `tss_set_kernel_stack`: B 批起 TSS.RSP0 固定指向 per-CPU entry stack,
+// 任务切换只更新 `SyscallPerCpu.kernel_rsp`, 该 setter 失去全部调用者
+// (F9 死代码零容忍)。TSS 初始化路径直接调用 `TaskStateSegment::set_kernel_stack`。
 // [已删除] `tss_get_kernel_stack`: 原唯一调用者 (VMM `create_user_page_table`
-// 的 RSP0 内联映射块) 已随 KPTI-08 迁移到 `kpti::map_rsp0_page`, 该访问器失去
-// 全部调用者 (F9 死代码零容忍)。
+// 的 RSP0 内联映射块) 已随 KPTI-08 删除; B 批起用户页表不再映射任务内核栈页,
+// 该访问器不再需要.
 
 // ============================================================================
 // 单元测试

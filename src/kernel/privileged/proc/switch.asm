@@ -277,6 +277,7 @@ process_switch_asm:
 ; 此时除 rax (fork 返回值) 外全部通用寄存器已是用户值, 不可再借作中间量,
 ; 故 CR3 由帧内取回.
 section .kpti_trampoline progbits alloc exec nowrite
+global kpti_exit_trampoline
 kpti_exit_trampoline:
     ; Phase 3: 在切 CR3 之前校验最终 iretq 帧; 此时 rsp 仍指向 RIP 槽.
     FORENSIC_IRETQ_CHECK 4

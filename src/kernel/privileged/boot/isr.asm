@@ -19,6 +19,60 @@ section .text
 extern exception_handler
 extern irq_handler
 extern iretq_bad_frame
+extern kpti_exit_trampoline
+
+; B: 用户态入口帧搬迁与出口 trampoline.
+;
+; TSS.RSP0 固定指向 per-CPU entry stack：普通用户态中断/异常（非 IST 向量）
+; 的硬件帧先落在该栈；IST 向量（NMI/#DF/#MC）仍落各自 IST 栈。入口在切到内核
+; 页表后，无论帧来自哪个入口栈，都把完整帧 (15 regs + int_no/err + 5 硬件帧
+; = 22 qword) 搬到当前任务内核栈，handler 因此始终在任务栈运行。
+; 出口不切回用户 CR3 后从任务栈 iretq (任务栈不在用户页根中)，而是在 per-CPU
+; trampoline 栈上重建 5 项 iretq 帧 + CR3，交给 `kpti_exit_trampoline` 切表并
+; iretq。trampoline 栈顶页已由 KPTI 映射进每份用户页表。
+ISR_USER_FRAME_QWORDS equ 22
+ISR_USER_FRAME_BYTES  equ (ISR_USER_FRAME_QWORDS * 8)
+
+; SyscallPerCpu 字段偏移 (与 gdt.rs 布局一致). 前移到入口宏之前: 入口帧搬迁与
+; 出口 trampoline 在文件前部就要用 [gs:KERNEL_RSP_OFF] / [gs:USER_PML4_OFF].
+KERNEL_RSP_OFF  equ 0
+KERNEL_PML4_OFF equ 8
+USER_PML4_OFF   equ 16
+USER_RSP_OFF    equ 24
+; TRAMPOLINE_TOP_OFF: 本文件出口 trampoline 构建帧前读取; 消费方还包括
+; proc/switch.asm 的用户态出口. 三者偏移必须与 gdt.rs 字段顺序严格一致.
+TRAMPOLINE_TOP_OFF equ 32
+; SCRATCH_R12/R14/R15_OFF (SYSCALL-CLOBBER-R12R14R15): syscall 入口在切到内核栈
+; 之前暂存用户 r12/r14/r15 的 per-CPU 槽位 (见 syscall_entry 入口注释).
+SCRATCH_R12_OFF equ 40
+SCRATCH_R14_OFF equ 48
+SCRATCH_R15_OFF equ 56
+
+; 保存用户 rax/rdi/rcx，建立帧基址 rax.
+; 布局: [rax]=user rcx, [rax+8]=user rdi, [rax+16]=user rax,
+;       [rax+24]=硬件 iretq 帧 (RIP/CS/RFLAGS/RSP/SS).
+%macro SAVE_USER_AND_FRAME_BASE 0
+    push rax
+    push rdi
+    push rcx
+    mov rax, rsp
+%endmacro
+
+; 入参: rax = 上面的帧基址, rdi = 用户 CR3.
+; 出参: rsp = trampoline 栈上的 [RIP,CS,RFLAGS,RSP,SS,CR3] 帧;
+;       用户 rax/rdi/rcx 已恢复. 调用方负责最后的 swapgs.
+%macro BUILD_TRAMPOLINE_FROM_BASE 0
+    mov rsp, [gs:TRAMPOLINE_TOP_OFF]
+    push rdi
+    push qword [rax + 24 + 32]
+    push qword [rax + 24 + 24]
+    push qword [rax + 24 + 16]
+    push qword [rax + 24 + 8]
+    push qword [rax + 24 + 0]
+    mov rcx, [rax + 0]
+    mov rdi, [rax + 8]
+    mov rax, [rax + 16]
+%endmacro
 
 ; ── Phase 3: iretq 前最终帧校验 ─────────────────────────────────────
 ; stage: 1=isr_common, 2=syscall_entry, 3=irq_common.
@@ -329,6 +383,22 @@ isr_common:
     mov rax, [rax]                  ; 故意 #PF: supervisor 读 not-present
 .isr_p5_done:
 
+    ; ── B: 用户硬件帧搬到当前任务内核栈 ──────────────────────────────
+    ; TSS.RSP0 指向 per-CPU entry stack: 普通用户态中断/异常的硬件帧落在入口
+    ; 栈上, IST 向量仍落各自 IST 栈. 切到内核页表/内核 GS 后, 无论帧来自哪个
+    ; 入口栈, 都把完整帧 (15 regs + int_no/err + 5 硬件帧 = 22 qword) 搬到
+    ; [gs:KERNEL_RSP_OFF] 指向的任务内核栈, 使 handler 在任务栈运行.
+    cmp word [rsp+144], 0x23    ; 15 push 后 CS 槽 = 24+120
+    jne .isr_frame_on_task_stack
+    mov rsi, rsp
+    mov rdi, [gs:KERNEL_RSP_OFF]
+    sub rdi, ISR_USER_FRAME_BYTES
+    mov rcx, ISR_USER_FRAME_QWORDS
+    cld
+    rep movsq
+    sub rdi, ISR_USER_FRAME_BYTES
+    mov rsp, rdi
+.isr_frame_on_task_stack:
     mov rdi, rsp
     call exception_handler
 
@@ -348,6 +418,12 @@ isr_common:
     pop rbx
     pop rax
     add rsp, 16
+
+    ; ── B: 用户帧统一走 trampoline 出口 ─────────────────────────────
+    ; 任务内核栈不再映射进用户页表, 不能在切回用户 CR3 后从任务栈 iretq.
+    ; 用户帧改建 trampoline 帧, 由 `kpti_exit_trampoline` 切表并 iretq.
+    cmp word [rsp+8], 0x23
+    je .isr_user_exit
 
     ; ── F-A 出口: 按本帧记账还原, 不再用 CS 猜 ──────────────────────
     ; 记账非 0 ⇒ 入口做过 swapgs + 换表, 必须原样还回去.
@@ -390,18 +466,46 @@ isr_common:
     pop rax
 
     FORENSIC_IRETQ_CHECK 1
+    iretq
 
-    ; ── KPTI 旧路径: 仅无记账的帧才会走到 (内核态且入口未换过表) ──────
-    cmp word [rsp+8], 0x23
-    jne .isr_no_kpti_exit
-    push rax
-    mov rax, [gs:USER_PML4_OFF]
+; ── B: 用户帧出口 (trampoline) ─────────────────────────────────────────
+; 入栈时 rsp 指向任务栈上的 5 项硬件帧. 帧 CS 槽高 48 位带入口记账:
+;   非 0: 高 12 位是 user CR3; bit63=1 表示入口 GS 已是内核, 出口不 swapgs.
+;   为 0: 无记账 (窗口内 NMI 等), 退回本核 USER_PML4_OFF 并 swapgs.
+; 用户 rax/rdi/rcx 由宏保存/恢复; 其余寄存器在 pop 后已是用户值.
+.isr_user_exit:
+    FORENSIC_IRETQ_CHECK 1
+    SAVE_USER_AND_FRAME_BASE
+    mov rdi, [rax + 24 + 8]     ; CS 槽 + 记账
+    shr rdi, 16
+    jz .isr_user_no_acct
+    bt rdi, 47
+    jc .isr_user_no_swapgs
+    ; 有记账, 且入口做过 swapgs
+    shl rdi, 17
+    shr rdi, 17
+    shl rdi, 12
+    and qword [rax + 24 + 8], 0xFFFF
+    BUILD_TRAMPOLINE_FROM_BASE
     swapgs
-    mov cr3, rax
-    pop rax
-.isr_no_kpti_exit:
-.isr_acct_done:
+    jmp kpti_exit_trampoline
+.isr_user_no_swapgs:
+    ; 有记账, 但入口 GS 已是内核 (syscall 窗口), 出口不再 swapgs
+    shl rdi, 17
+    shr rdi, 17
+    shl rdi, 12
+    and qword [rax + 24 + 8], 0xFFFF
+    BUILD_TRAMPOLINE_FROM_BASE
+    jmp kpti_exit_trampoline
+.isr_user_no_acct:
+    ; 无记账: 入口未换表; 当前 GS 为内核, 用本核用户根并 swapgs
+    mov rdi, [gs:USER_PML4_OFF]
+    and qword [rax + 24 + 8], 0xFFFF
+    BUILD_TRAMPOLINE_FROM_BASE
+    swapgs
+    jmp kpti_exit_trampoline
 
+.isr_acct_done:
     iretq
 
 ; ── SYSCALL 指令入口 (替代 int 0x80) ─────────────────────────────────────
@@ -420,20 +524,7 @@ isr_common:
 ; 后仍保有私有内核栈 (D5 统一内核栈契约). IA32_KERNEL_GS_BASE 在
 ; gdt_init/gdt_init_ap 中分别设置。
 
-; SyscallPerCpu 字段偏移 (与 gdt.rs SyscallPerCpu 结构体布局一致)
-KERNEL_RSP_OFF  equ 0
-KERNEL_PML4_OFF equ 8
-USER_PML4_OFF   equ 16
-USER_RSP_OFF    equ 24
-; TRAMPOLINE_TOP_OFF: 本文件不使用, 仅作 SyscallPerCpu 布局锚点 —— 消费方是
-; proc/switch.asm 的用户态出口 (KPTI-08 方案 B), 二者偏移必须与 gdt.rs 字段
-; 顺序严格一致; 在此列出以免新增字段时遗漏同步.
-TRAMPOLINE_TOP_OFF equ 32
-; SCRATCH_R12/R14/R15_OFF (SYSCALL-CLOBBER-R12R14R15): syscall 入口在切到内核栈
-; 之前暂存用户 r12/r14/r15 的 per-CPU 槽位 (见 syscall_entry 入口注释).
-SCRATCH_R12_OFF equ 40
-SCRATCH_R14_OFF equ 48
-SCRATCH_R15_OFF equ 56
+; SyscallPerCpu 字段偏移已在文件前部定义 (入口帧搬迁 / 出口 trampoline 使用).
 
 global syscall_entry
 syscall_entry:
@@ -544,48 +635,16 @@ syscall_entry:
 
     FORENSIC_IRETQ_CHECK 2
 
-    ; ── 返回路径: 使用 iretq 代替 sysretq ──────────────────────────
-    ; 栈上已有完整的 iretq 帧: RIP, CS, RFLAGS, RSP, SS
-    ; 不需要 xchg rsp 切换到用户栈 (iretq 从栈上读取 RSP),
-    ; 避免在 Ring 0 使用用户栈时被中断导致中断帧推入用户栈.
-    ;
-    ; 栈布局 (add rsp, 16 后):
-    ;   [rsp+0]  = RIP   (用户返回地址)
-    ;   [rsp+8]  = CS    (0x23, 用户代码段)
-    ;   [rsp+16] = RFLAGS
-    ;   [rsp+24] = RSP   (用户栈)
-    ;   [rsp+32] = SS    (0x1B, 用户数据段)
-
-    cli                                ; 禁用中断: KPTI 切换 CR3 期间不可中断
-
-    ; ── KPTI: 切换到用户页表 ──────────────────────────────────────
-    ; iretq 前 CR3 必须切回 USER_PML4, 否则用户态无法寻址.
-    ; 当前在内核栈上, [gs:OFF] 可安全访问.
-    ;
-    ; 教训: mov cr3, rax 会覆盖 RAX, 入口路径有 push/pop rax 保护,
-    ; 但退出路径此前遗漏了该保护, 导致所有 syscall 返回值被用户页表
-    ; 物理地址覆盖, 表现为用户态看到随机的 "成功" 返回值.
-    ;
-    ; 不再做 KERNEL_BASE 别名转换 (原 TRACK-INIT-RING3-SYSCALL-RET 的
-    ; `add rsp, KERNEL_BASE` 已删除): 统一内核栈契约 (D5) 规定
-    ; [gs:KERNEL_RSP_OFF] 恒为高半区 VA (任务内核栈 phys + KERNEL_BASE,
-    ; 见 cpu::arch::set_kernel_stack / gdt_set_kernel_rsp), 本栈在高半区
-    ; 直接映射 (共享 pd_high) 中已映射, 切换用户页表后 pop/iretq 仍可读
-    ; 同一物理帧. 若再叠加一次别名偏移, RSP 落到 phys + 2*KERNEL_BASE
-    ; (未映射) → #PF.
-    push rax                           ; 保护 syscall 返回值 (高半区内核栈)
-    mov rax, [gs:USER_PML4_OFF]
-    ; ── F-A2 出口换序: swapgs 提到换表之前 (与 irq_common 出口同一形态) ──
-    ; 原顺序 (mov cr3 → swapgs) 留下「GS=内核 / CR3=用户」窗口: 落进窗口的
-    ; NMI 在 isr_common 里被 GS_BASE≠0 分支放过, 带用户页表取指 → F-C 护栏
-    ; 静默停机。换序后中间态恒为「GS=用户 / CR3=内核」, 由 F-A 入口的
-    ; GS_BASE==0 分支正确覆盖。代码位于 entry 页, 内核栈在用户页表有映射
-    ; (共享 pd_high), pop/iretq 在换表后仍可读同一物理帧。
-    swapgs                            ; 先还 GS
-    mov cr3, rax                       ; 再切回用户页表
-    pop rax                            ; 恢复 syscall 返回值 (同一物理帧)
-
-    iretq                             ; iretq 帧从内核栈读取 (用户表已映射)
+    ; ── B: 用户出口改走 per-CPU trampoline 栈 ──────────────────────
+    ; 任务内核栈不再映射进用户页表, 不能切回用户 CR3 后从任务栈 iretq.
+    ; 帧布局 (add rsp,16 后): [rsp+0]=RIP [rsp+8]=CS [rsp+16]=RFLAGS
+    ; [rsp+24]=RSP [rsp+32]=SS. 在 trampoline 栈上重建 5 项帧 + CR3.
+    cli
+    SAVE_USER_AND_FRAME_BASE
+    mov rdi, [gs:USER_PML4_OFF]
+    BUILD_TRAMPOLINE_FROM_BASE
+    swapgs                             ; 先还用户 GS; 中间态 GS=用户/CR3=内核
+    jmp kpti_exit_trampoline           ; 切用户 CR3 并从 trampoline 栈 iretq
 
 ; ── 通用入口: 保存寄存器 → irq_handler ──────────────────────────────────
 ; 栈布局同 isr_common
@@ -641,6 +700,21 @@ irq_common:
     push r14
     push r15
 
+    ; ── B: 用户 IRQ 硬件帧搬到任务内核栈 ────────────────────────────
+    ; TSS.RSP0 指向 per-CPU entry stack; 用户态 IRQ 的硬件帧先落在入口栈.
+    ; 切到内核页表/内核 GS 后, 把完整帧搬到 [gs:KERNEL_RSP_OFF] 指向的任务
+    ; 内核栈, irq_handler 在任务栈运行.
+    cmp word [rsp+144], 0x23    ; 15 push 后 CS 槽 = 24+120
+    jne .irq_frame_on_task_stack
+    mov rsi, rsp
+    mov rdi, [gs:KERNEL_RSP_OFF]
+    sub rdi, ISR_USER_FRAME_BYTES
+    mov rcx, ISR_USER_FRAME_QWORDS
+    cld
+    rep movsq
+    sub rdi, ISR_USER_FRAME_BYTES
+    mov rsp, rdi
+.irq_frame_on_task_stack:
     mov rdi, rsp
     call irq_handler
 
@@ -663,22 +737,16 @@ irq_common:
 
     FORENSIC_IRETQ_CHECK 3
 
-    ; ── KPTI: 如果返回用户态, 切换到用户页表 ──────────────────────
-    ; add rsp, 16 后栈布局: [rsp+0]=RIP, [rsp+8]=CS, [rsp+16]=RFLAGS
-    ; CS 在 [rsp+8], 不是 [rsp+24] (入口时 CS 在 [rsp+24] 是因为
-    ; ISR stub 推入了 int_no+err_code, 但 add rsp,16 已跳过它们)
+    ; ── B: 用户 IRQ 出口走 per-CPU trampoline 栈 ────────────────────
+    ; 任务内核栈不在用户页根中, 不能切回用户 CR3 后从任务栈 iretq.
     cmp word [rsp+8], 0x23
     jne .irq_no_kpti_exit
-    ; 此时 GS = 内核 GS (入口已 swapgs 一次), 直接读 per-CPU 用户 PML4
-    ; 保护 RAX: 否则中断返回后用户 RAX 被覆盖成用户 PML4 物理地址.
-    ; F-A: swapgs 提到换表之前. 原顺序留下「GS=内核 / CR3=用户」窗口,
-    ; NMI 落进去时 isr_common 判 GS_BASE≠0 而不动 CR3, 于是带用户页表取指 → 停摆.
-    ; 换序后中间态是「GS=用户 / CR3=内核」, 由 GS_BASE==0 分支正确覆盖.
-    push rax
-    mov rax, [gs:USER_PML4_OFF]
-    swapgs
-    mov cr3, rax
-    pop rax
+    cli
+    SAVE_USER_AND_FRAME_BASE
+    mov rdi, [gs:USER_PML4_OFF]
+    BUILD_TRAMPOLINE_FROM_BASE
+    swapgs                             ; 先还用户 GS; 中间态 GS=用户/CR3=内核
+    jmp kpti_exit_trampoline           ; 切用户 CR3 并从 trampoline 栈 iretq
 .irq_no_kpti_exit:
     iretq
 

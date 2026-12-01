@@ -2436,13 +2436,13 @@ fn test_global_root_ap_gdt_head_visible() -> TestResult {
         "AP 热插拔必须补映射进现存用户根 (K-1d)"
     );
 
-    // syscall entry stack 栈顶不保证页对齐；用户根必须映射「包含 top-1 的页」，
-    // 不能映射 `top - PAGE_SIZE`（后者会落到前一页并写入非对齐 PA）。
-    let syscall_page = (crate::privileged::arch::x86_64::gdt::syscall_stack_top_virt(new_cpu) - 1)
-        & !(crate::privileged::mm::PAGE_SIZE - 1);
+    // 入口栈是 `AlignedStack`，栈顶页对齐；用户根映射 `top - PAGE_SIZE` 一页，
+    // 供 TSS.RSP0 在切内核页表前接收用户态硬件帧。
+    let entry_top = crate::privileged::arch::x86_64::gdt::entry_stack_top_virt(new_cpu);
+    let entry_page = entry_top - crate::privileged::mm::PAGE_SIZE;
     check!(
-        vmm_get_physical_in_table(existing_user, syscall_page) == pa + (syscall_page - va),
-        "syscall entry stack 栈顶页必须按包含 top-1 的页映射 (K-1d)"
+        vmm_get_physical_in_table(existing_user, entry_page) == pa + (entry_page - va),
+        "entry stack 栈顶页必须按 top-PAGE_SIZE 映射 (K-1d/B)"
     );
 
     let new_user = vmm_create_user_page_table();
@@ -2468,8 +2468,8 @@ fn test_entry_area_owns_gdt_and_stacks() -> TestResult {
 #[cfg(all(target_arch = "x86_64", not(feature = "host-test")))]
 fn test_entry_area_owns_gdt_and_stacks() -> TestResult {
     use crate::privileged::arch::x86_64::gdt::{
-        ENTRY_AREA_STRIDE, entry_area_va, get_gdt_ptr, get_tss_mut, ist_tops_virt,
-        syscall_stack_top_virt, trampoline_top_virt,
+        ENTRY_AREA_STRIDE, entry_area_va, entry_stack_top_virt, get_gdt_ptr, get_tss_mut,
+        ist_tops_virt, trampoline_top_virt,
     };
 
     let start = entry_area_va(0);
@@ -2486,8 +2486,16 @@ fn test_entry_area_owns_gdt_and_stacks() -> TestResult {
     let tss = core::ptr::from_ref(tss_ref) as u64;
     check!(in_area(tss), "BSP TSS 必须位于入口区槽位内 (K-1d)");
     check!(
-        in_area(syscall_stack_top_virt(0)),
-        "BSP syscall entry stack 栈顶必须在入口区槽位内 (K-1d)"
+        in_area(entry_stack_top_virt(0)),
+        "BSP entry stack 栈顶必须在入口区槽位内 (K-1d/B)"
+    );
+    check!(
+        tss_ref.get_kernel_stack() == entry_stack_top_virt(0),
+        "BSP TSS.RSP0 必须固定指向 entry stack 栈顶 (B)"
+    );
+    check!(
+        tss_ref.get_kernel_stack() & (crate::privileged::mm::PAGE_SIZE - 1) == 0,
+        "BSP TSS.RSP0 必须页对齐 (B)"
     );
     for top in &ist_tops_virt(0) {
         check!(

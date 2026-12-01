@@ -5,8 +5,10 @@
 //   - KPTI-07: 用户页表只映射 `.text` 的**入口区段**
 //     `_kernel_text_start ~ _kpti_trampoline_end` (收窄), 不再映射整段 `.text`.
 //   - KPTI-08: 移除三处 `KERNEL_PML4[256..511]` 高半区整段复制, 改为逐页显式
-//     映射"入口依赖面"必需内核页; 装配入口统一为 `kpti::assemble_kernel_half`,
-//     每任务内核栈顶页由 `kpti::map_rsp0_page` 按任务追加.
+//     映射"入口依赖面"必需内核页; 装配入口统一为 `kpti::assemble_kernel_half`.
+//   - B 批: TSS.RSP0 固定指向 per-CPU entry stack, 用户态入口帧先落入口栈,
+//     再由入口汇编搬到任务栈; 用户出口在 per-CPU trampoline 栈重建 iretq 帧.
+//     任务内核栈页不再出现在任何用户页表中 (`map_rsp0_page` 已删除).
 //   - KPTI-10: `kpti_init` (共享 `USER_PML4` 模板) 与
 //     `VirtualMemoryManager::create_user_page_table` (每进程页表) 共用同一装配函数,
 //     保证两条路径的映射面恒等.
@@ -20,9 +22,9 @@
 //      均经统一入口, 且**不再**出现高半区整段复制 (fail-closed)
 //   5. 链接脚本把 `*(.kpti_trampoline)` 与 `other/build/x86_64/isr.o(.text)` 排在
 //      `_kpti_trampoline_end` 之前 (入口代码可取指)
-//   6. 入口依赖面必需页 (USER_CR3_SAVE / IDT / per-CPU GDT 头区 / IST+栈顶页)
-//      仍由 `map_kpti_data_pages` 逐页映射
-//   7. `map_rsp0_page` 已接线到调度切换与用户态入口两条路径
+//   6. 入口依赖面必需页 (USER_CR3_SAVE / IDT / per-CPU GDT 头区 /
+//      entry stack + IST 栈顶页) 仍由 `map_kpti_data_pages` 逐页映射
+//   7. `map_rsp0_page` 已删除, 调度切换/用户态入口都不得再映射任务内核栈页
 //   8. `sys_fork` 经 `user_proc_clone` 为子进程注册 `UserProc` 镜像 (APS-05 根因回归)
 
 use std::fs;
@@ -312,7 +314,7 @@ fn test_removed_apis_are_gone() {
     );
     assert!(
         !vmm.contains("fn map_kernel_page_in_table"),
-        "map_kernel_page_in_table 已删除 (唯一调用者迁至 map_rsp0_page)"
+        "map_kernel_page_in_table 已删除 (映射面统一走 map_kpti_data_pages)"
     );
     for needle in [
         "build_kernel_view_for_user_root_locked",
@@ -359,7 +361,7 @@ fn test_map_kpti_data_pages_covers_entry_dependency_face() {
     let entry_body = window(&kpti, entry_def, 6000);
     for needle in [
         "entry_area_head_range(cpu)",
-        "syscall_stack_top_virt(cpu)",
+        "entry_stack_top_virt(cpu)",
         "ist_tops_virt(cpu)",
         "trampoline_top_virt(cpu)",
         "entry_area_phys(cpu)",
@@ -402,35 +404,28 @@ fn test_map_text_region_uses_high_alias_only() {
 }
 
 #[test]
-fn test_map_rsp0_page_is_wired_on_switch_and_enter() {
-    // KPTI-08: 内核栈顶页随任务变化, 不在统一装配面内 ⇒ 必须在
-    // (a) 上下文切换 (COW fork 子进程页表靠此处补齐) 与
-    // (b) 用户态入口 (init 不经调度器) 两处按任务映射.
+fn test_task_kernel_stack_page_not_mapped_in_user_table() {
+    // B 批形状锁: TSS.RSP0 固定指向 per-CPU entry stack, 出口走 trampoline 栈.
+    // 任务内核栈页只经内核根可达, 不得再出现在用户页表中.
+    let kpti = code_only(&read(KPTI));
+    assert!(
+        !kpti.contains("fn map_rsp0_page"),
+        "map_rsp0_page 必须删除 —— 任务内核栈页不应再进用户页表"
+    );
+
     let sched = code_only(&read(SCHED));
     let proc = code_only(&read(USER_PROC));
     assert!(
-        sched.contains("map_rsp0_page(user_cr3, next_kernel_stack)"),
-        "调度切换路径必须为切换目标映射内核栈顶页"
+        !sched.contains("map_rsp0_page"),
+        "调度切换路径不得再映射任务内核栈顶页"
     );
     assert!(
-        proc.contains("map_rsp0_page(cr3, kstack)"),
-        "用户态入口路径必须为本任务映射内核栈顶页"
-    );
-
-    // 该映射不得设 USER 位 (内核栈暴露给用户态 = 提权风险):
-    // 权限字面量必须是 PRESENT|WRITABLE (0x3), 而非含 USER 的 0x7.
-    let kpti = code_only(&read(KPTI));
-    let def = kpti
-        .find("pub unsafe fn map_rsp0_page(")
-        .expect("kpti.rs 必须定义 map_rsp0_page");
-    let body = window(&kpti, def, 1000);
-    assert!(
-        body.contains("0x3"),
-        "map_rsp0_page 必须用 PRESENT|WRITABLE (0x3)"
+        !proc.contains("map_rsp0_page"),
+        "用户态入口路径不得再映射任务内核栈顶页"
     );
     assert!(
-        !body.contains("0x7"),
-        "map_rsp0_page 不得设 USER 位 (0x7) —— 内核栈暴露给用户态即提权"
+        proc.contains("task kernel stack stays out of user page table"),
+        "用户态入口自检必须以 NOT MAPPED 作为任务内核栈页的期望形状"
     );
 }
 

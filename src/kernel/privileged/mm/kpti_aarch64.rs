@@ -25,8 +25,9 @@
 //!
 //! 内核栈页**不出现在任何 EL0 可见页表**中 (trampoline 表只映射 `.vectors` 与
 //! [`KPTI_GLOBALS`] 两页), 这是"先切表再压帧"相对"把栈顶页映射进用户页表"的
-//! 隔离收益. 与 x86_64 的差异: x86 的用户 PML4 能映射高 VA, 故其 RSP0 栈页
-//! 仍走"映射进用户页表"形态 (见 `kpti::map_rsp0_page`).
+//! 隔离收益. x86_64 在 B 批后也达到同一形态: TSS.RSP0 固定指向 per-CPU entry
+//! stack, 入口帧搬到任务栈, 出口在 per-CPU trampoline 栈重建 iretq 帧; 任务
+//! 内核栈页不再出现在用户页表中.
 //!
 //! # SMP 前提与每核隔离 (KPTI-PCPU-01, DECISION-084)
 //!

@@ -758,8 +758,10 @@ impl VirtualMemoryManager {
         // CR3, 不依赖低半部分映射; 用户进程的 ELF 段由加载器按需映射, 不应继承
         // 内核恒等映射.
         //
-        // 每任务的内核栈顶页 (`TSS.RSP0` / 内核栈) 不在此装配: 该页随任务变化,
-        // 由上下文切换路径 (`kpti::map_rsp0_page`) 在切换到该任务时追加.
+        // 每任务的内核栈顶页**不再**在此装配, 也不再随任务切换追加:
+        // B 批起 TSS.RSP0 固定指向 per-CPU entry stack, 用户态中断/异常帧先落
+        // 入口栈再由入口汇编搬到任务栈; 用户出口在 per-CPU trampoline 栈重建
+        // iretq 帧. 任务内核栈只经内核根可达, 不出现在用户页表.
         //
         // SAFETY: pml4_phys 由 PMM 分配并已清零; boot/进程创建路径, 无并发修改本页表.
         unsafe {
@@ -786,8 +788,8 @@ impl VirtualMemoryManager {
         // 其后的内联映射块 (sgdt/sidt/get_tss_base + 逐页 map_page_in_table + RSP0
         // 的 USER 映射) 已整体删除 —— 它与 `map_kpti_data_pages` 的映射面重复, 且
         // `get_tss_base` 依赖 TSS 描述符的运行时读取 (在 `create_user_page_table`
-        // 早于 `gdt_init` 的时序下不可用). RSP0/内核栈顶页改由
-        // `kpti::map_rsp0_page` 在上下文切换到该任务时按任务映射.
+        // 早于 `gdt_init` 的时序下不可用). B 批起 TSS.RSP0 固定指向 per-CPU
+        // entry stack, 每任务内核栈顶页不再映射进用户页表.
 
         Some(pml4_phys.as_u64())
     }

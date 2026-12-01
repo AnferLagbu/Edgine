@@ -631,9 +631,10 @@ impl Process {
     /// —— x86 SDM, 无法完成内核线程的栈切换, 见 `proc/switch.asm`).
     ///
     /// 因此 `rsp` 必须是可直接使用的真实栈地址: 取 `allocate_kernel_stack()`
-    /// 存下的**高半区**栈顶 (phys + `KERNEL_BASE` + `KERNEL_STACK_SIZE`). 该地址与
-    /// TSS RSP0 (用户态中断入口栈, 见 `allocate_kernel_stack` 与
-    /// `tss_set_kernel_stack`) 是同一个地址, 内核在直接映射区跑栈是既定约定;
+    /// 存下的**高半区**栈顶 (phys + `KERNEL_BASE` + `KERNEL_STACK_SIZE`). 该地址是
+    /// 任务内核栈顶 (内核线程执行栈; 运行期同时作为 `SyscallPerCpu.kernel_rsp`),
+    /// **不是** `TSS.RSP0`: B 批起 TSS.RSP0 固定指向 per-CPU `entry_stack`,
+    /// 用户态中断/异常先落入口栈, 再由入口汇编搬到本任务内核栈;
     /// 内核线程的 save/restore 对称, 不再有 `add rsp, KERNEL_BASE` 别名修正.
     ///
     /// `cr3` 取内核页表, 保证 `entry` (低 LMA 代码地址) 与高半区内核栈均可寻址.

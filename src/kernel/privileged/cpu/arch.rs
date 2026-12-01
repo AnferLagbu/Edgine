@@ -56,22 +56,23 @@ pub fn broadcast_ipi(vector: u8) {
     <crate::privileged::arch::CurrentArch as Arch>::broadcast_ipi(vector);
 }
 
-/// 设置当前 CPU 的内核栈指针 —— x86_64 **统一内核栈契约 (D5) 的唯一写入点**。
+/// 设置当前 CPU 的**任务内核栈**指针 —— x86_64 上只更新 `SyscallPerCpu.kernel_rsp`.
 ///
-/// `x86_64`: 同时写入两处, 二者语义都是"当前任务内核栈顶", 必须同值 ——
-/// - `TSS.RSP0`: 用户态中断/异常交付时 CPU 自动切换到的栈顶;
-/// - `SyscallPerCpu.kernel_rsp`: `syscall` 指令入口读取的栈顶 (`boot/isr.asm`)。
+/// `x86_64`:
+/// - `SyscallPerCpu.kernel_rsp`: `syscall` 指令入口读取的栈顶 (`boot/isr.asm`),
+///   由调度器在任务切换时更新为当前任务内核栈顶;
+/// - `TSS.RSP0`: **不再由本函数更新**. 自 B 批起 TSS.RSP0 固定指向 per-CPU
+///   `entry_stack` (见 `gdt::init_stack_tops`), 用户态中断/异常先落 entry stack,
+///   入口汇编再把帧搬到任务内核栈; 任务切换只改变 `kernel_rsp`.
 ///
-/// 只写 `TSS.RSP0` 会让 syscall 落到每 CPU 共享的 `syscall_stack`: 任务在
+/// 只写 `TSS.RSP0` 会让 syscall 落到每 CPU 共享的 `entry_stack`: 任务在
 /// syscall 中让出 CPU 后, 其内核栈帧被同一核上后续任务的 syscall 覆盖, 恢复时
-/// 局部量与返回地址失真 (D5 缺陷)。
+/// 局部量与返回地址失真 (D5 缺陷).
 /// aarch64: 无操作 — `SP_EL1` 由上下文切换直接管理。
 #[inline]
 pub fn set_kernel_stack(stack: u64) {
     #[cfg(target_arch = "x86_64")]
     {
-        crate::privileged::arch::tss::tss_set_kernel_stack(stack);
-
         crate::privileged::arch::gdt::gdt_set_kernel_rsp(stack);
     }
     #[cfg(not(target_arch = "x86_64"))]

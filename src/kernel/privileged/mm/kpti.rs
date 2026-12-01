@@ -280,7 +280,7 @@ pub unsafe fn kpti_exit_to_user() {
 /// `interrupt_late_init` 顺序), 故装配时**不得**读 `TSS.ist[]` / `SyscallPerCpu` /
 /// `sidt` 等尚未初始化的运行时值: 待映射页一律由静态布局推导 (K-1d 起为
 /// `ENTRY_AREA_BASE` 固定槽位 + `entry_area_head_range` / `ist_tops_virt` /
-/// `trampoline_top_virt` / `syscall_stack_top_virt`, idt.rs `idt_entries_base_lma`)。
+/// `trampoline_top_virt` / `entry_stack_top_virt`, idt.rs `idt_entries_base_lma`)。
 /// BSP 入口区由 `VirtualMemoryManager::init` 在本函数之前分配并映射。
 ///
 /// # Safety
@@ -453,9 +453,11 @@ pub unsafe fn kpti_init(kernel_pml4: u64) {
 ///    ⇒ 入口 stub / `syscall_entry` / `enter_user_asm` / KPTI 出口 stub 均可取指;
 ///    其余内核代码页不进用户页表.
 /// 2. 入口路径必需数据页 `map_kpti_data_pages`:
-///    `USER_CR3_SAVE` + IDT 条目表 + 每 CPU 的 GDT 头区 / IST0..3 栈顶页 /
-///    KPTI trampoline 栈顶页.
-/// 3. 每任务的内核栈顶页由 `map_rsp0_page` 在上下文切换时按需追加.
+///    `USER_CR3_SAVE` + IDT 条目表 + 每 CPU 的 GDT 头区 / entry stack 栈顶页 /
+///    IST0..3 栈顶页 / KPTI trampoline 栈顶页.
+/// 3. **不再**按任务映射内核栈顶页: B 批起 TSS.RSP0 固定指向 per-CPU entry
+///    stack, 用户态中断/异常帧先落入口栈再由入口汇编搬到任务栈; 用户出口在
+///    per-CPU trampoline 栈重建 iretq 帧. 任务内核栈只经内核根可达.
 ///
 /// # Safety
 ///
@@ -543,17 +545,16 @@ unsafe fn map_entry_area_pages(user_pml4: *mut u64, cpu: u32) -> u64 {
             p += PAGE_SIZE;
         }
 
-        // syscall entry stack 是普通字节数组（非 `AlignedStack`），栈顶不保证
-        // 页对齐；映射**包含 top-1 的那一页**，而不是 `top - PAGE_SIZE`（后者在
-        // 非对齐时会落到前一页并把非对齐 PA 写进 PTE）。
-        let syscall_top = crate::privileged::arch::gdt::syscall_stack_top_virt(cpu);
-        let syscall_page = (syscall_top - 1) & !(PAGE_SIZE - 1);
+        // 入口栈是 `AlignedStack`，栈顶页对齐；TSS.RSP0 指向该栈顶，用户态
+        // 中断/异常的硬件帧与入口汇编的 15 个 push 都落在 `top - PAGE_SIZE` 页内。
+        let entry_top = crate::privileged::arch::gdt::entry_stack_top_virt(cpu);
+        let entry_page = entry_top - PAGE_SIZE;
         map_text_page(
             user_pml4,
-            syscall_page,
-            pa_of(syscall_page),
+            entry_page,
+            pa_of(entry_page),
             FLAGS,
-            "entry area syscall stack",
+            "entry area entry stack",
         );
         pages += 1;
 
@@ -612,51 +613,6 @@ pub unsafe fn assemble_kernel_half(user_pml4_phys: u64, kernel_pml4_phys: u64) {
         let src = PhysAddr(kernel_pml4_phys).to_virt().0 as *const u64;
         let dst = PhysAddr(user_pml4_phys).to_virt().0 as *mut u64;
         core::ptr::copy_nonoverlapping(src.add(256), dst.add(256), 256);
-    }
-}
-
-/// 把给定任务的内核栈**顶页**映射进指定用户页表 (KPTI-08, 上下文切换路径调用).
-///
-/// 触发场景: 用户态 → 内核态的入口在**切换 CR3 之前**就要用 `TSS.RSP0` /
-/// `[gs:kernel_rsp]` 指向的内核栈压入内容 (5 项 iretq 帧 / 保存现场).
-/// KPTI-08 移除高半区别名复制后, 该栈顶页不再自动可见 ⇒ 必须显式映射.
-///
-/// 页选择: `(kernel_stack_top - 1) & !0xFFF` —— 内核栈自顶向下增长, 首次压入必然
-/// 落在栈顶页内, 故 1 页足够. aarch64 侧不需此形态: 其异常入口改为**先切 TTBR
-/// 再压帧**, 内核栈只经 TTBR1 可达, 从不出现在 EL0 可见页表中.
-/// 入参 `kernel_stack_top` 系 `Process::allocate_kernel_stack` 产物, 恒为高半区 VA
-/// 且页对齐 (`PhysAddr::to_virt() + KERNEL_STACK_SIZE`).
-///
-/// 权限: `PRESENT | WRITABLE`, **不设 USER** —— 访问路径 CPL 恒为 0, 设 USER 等于
-/// 把内核栈暴露给用户态 (提权风险).
-///
-/// **不做远程 TLB 失效**: 该 VA 由内核栈分配唯一确定 (`KERNEL_BASE + phys`, 每次
-/// 分配得唯一 phys), 故一个用户页表内同一 VA 的 PTE 值恒定; 重复映射写回相同值,
-/// 旧 TLB 条目依旧有效. 首次映射时不存在旧条目. (页表遍历 + 幂等写入属可接受代价:
-/// 仅在切换目标为不同任务的第一次发生实际分配.)
-///
-/// # Safety
-///
-/// 调用方须保证 `user_pml4_phys` 是有效用户页表根物理地址 (低 12 位可为 PCID 编码,
-/// 本函数自行去掉); `kernel_stack_top` 是该任务内核栈顶的高半区 VA.
-pub unsafe fn map_rsp0_page(user_pml4_phys: u64, kernel_stack_top: u64) {
-    // 符号桩化 (host-test): host 无页表上下文与 PMM, 真机分支整段跳过.
-    #[cfg(feature = "host-test")]
-    let _ = (user_pml4_phys, kernel_stack_top);
-
-    #[cfg(not(feature = "host-test"))]
-    // SAFETY: 调用方须保证 user_pml4_phys 有效; 目标 VA 属该进程私有页表,
-    // 每次切换 PA 值恒定, 无并发写冲突 (见本函数文档).
-    unsafe {
-        let top_page = (kernel_stack_top - 1) & !(PAGE_SIZE - 1);
-        let user_pml4 = PhysAddr(user_pml4_phys & !(PAGE_SIZE - 1)).to_virt().0 as *mut u64;
-        map_text_page(
-            user_pml4,
-            top_page,
-            top_page - KERNEL_BASE,
-            0x3,
-            "RSP0 top page",
-        );
     }
 }
 

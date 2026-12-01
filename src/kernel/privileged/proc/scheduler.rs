@@ -1520,8 +1520,8 @@ impl Scheduler {
             return None;
         }
 
-        // 内核栈顶同步必须 hoist 到闭包外: 该值随后要交给
-        // `kpti::map_rsp0_page` 映射进切换目标的用户页表 (KPTI-08).
+        // 内核栈顶同步必须 hoist 到闭包外: 该值随后要写入本核
+        // `SyscallPerCpu.kernel_rsp` (B 批起 TSS.RSP0 固定 entry stack).
         //
         // P-21 投送屏障**唯一置位点**: 必须早于下面 `per_cpu.current.store(next)` ——
         // 屏障的语义是"该任务正在占用本核", 而从写入 `current` 到真正切走 prev 之间
@@ -1859,9 +1859,7 @@ impl Scheduler {
             return;
         }
         // SAFETY: user_cr3 来自 PROCESS_TABLE 的权威 Process, 是目标进程有效
-        // 用户页表 PML4 物理地址; next_kernel_stack 是该进程内核栈顶高半区 VA
-        // (页对齐), 该 VA 在目标页表内 PTE 值恒定 (见 map_rsp0_page 文档);
-        // 当前处于调度器临界区, 独占访问本核 per-CPU 数据.
+        // 用户页表 PML4 物理地址; 当前处于调度器临界区, 独占访问本核 per-CPU 数据.
         #[cfg(target_arch = "x86_64")]
         unsafe {
             // K-1c: 所有任务的内核态 CR3 统一为全局 KERNEL_PML4；用户根仍按
@@ -1870,11 +1868,9 @@ impl Scheduler {
                 crate::privileged::mm::get_kernel_pml4(),
             );
             crate::privileged::arch::gdt::gdt_set_user_cr3(user_cr3);
-            // KPTI-08: 切换目标的用户页表必须含其内核栈顶页 ——
-            // 该页随任务变化, 不在 `assemble_kernel_half` 的统一装配面内,
-            // 故在此 (上下文切换) 按目标任务追加. COW fork 出的子进程页表
-            // 只经 `assemble_kernel_half` 装配, 必须靠此处补齐.
-            crate::privileged::mm::map_rsp0_page(user_cr3, next_kernel_stack);
+            // B 批起不再向用户页表追加任务内核栈顶页: TSS.RSP0 固定指向
+            // per-CPU entry stack, 用户态入口帧先落入口栈, 再由入口汇编搬到
+            // 任务栈; 用户出口在 per-CPU trampoline 栈重建 iretq 帧.
         }
         let _ = (user_cr3, next_kernel_stack);
     }

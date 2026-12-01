@@ -1328,7 +1328,7 @@ impl UserProcManager {
     ///
     /// `enter_user_asm` 快路径保持不变: 二者是同一状态的两个入口, 择一胜出结果
     /// 一致 (调度器侧亦执行 `set_kernel_stack` / `gdt_set_user_cr3` /
-    /// `map_rsp0_page`, 见 `Scheduler::schedule`).
+    /// `gdt_set_kernel_cr3`, 见 `Scheduler::schedule`).
     ///
     /// # Safety
     ///
@@ -1418,20 +1418,10 @@ impl UserProcManager {
         #[cfg(not(target_arch = "x86_64"))]
         let _ = cr3;
 
-        // 将本任务的内核栈顶页映射到其用户页表 (KPTI-08).
-        // 用户态→内核态入口在切换 CR3 **之前**就要用 TSS.RSP0 压入 5 项 iretq 帧,
-        // 故内核栈顶页必须在用户页表中可见. 映射面收窄后不再继承高半区别名,
-        // 必须显式映射 —— 统一走 `kpti::map_rsp0_page` (与调度器切换路径同源).
-        // 权限 PRESENT|WRITABLE 且**不设 USER** (访问路径 CPL 恒为 0, 设 USER 即提权).
-        // 仅 x86_64 需要 (TSS RSP0 机制); aarch64 的异常入口先切 TTBR1 再压帧,
-        // 内核栈只经 TTBR1 可达, 无需在用户页表内为其保留任何映射.
-        #[cfg(target_arch = "x86_64")]
-        // SAFETY: cr3 是本进程有效用户页表 PML4 物理地址 (低 12 位可为 PCID);
-        // kstack 是本进程内核栈顶的高半区 VA (页对齐). 当前在调度器上下文,
-        // 独占访问 per-CPU 数据.
-        unsafe {
-            crate::privileged::mm::map_rsp0_page(cr3, kstack);
-        }
+        // B 批起不再把本任务内核栈顶页映射进用户页表: TSS.RSP0 固定指向
+        // per-CPU entry stack, 用户态入口帧先落入口栈, 再由入口汇编搬到任务栈;
+        // 用户出口在 per-CPU trampoline 栈重建 iretq 帧. 任务内核栈只经内核根
+        // 可达, 不出现在用户页表中 (aarch64 同形态: 先切 TTBR1 再压帧).
 
         // 注意: 不再需要低地址恒等映射。
         // enter_user_asm 在切换 CR3 前已清除所有寄存器 (包括 RBP/RSP),
@@ -1561,20 +1551,21 @@ impl UserProcManager {
             );
         }
 
-        // 检查内核栈页 (RSP0, iretq 帧所在页)
+        // 检查任务内核栈顶页 **不在**用户页表 (B 批后的形状锁):
+        // 入口帧先落 per-CPU entry stack, 任务栈只经内核根可达.
         let rsp0_check_virt = (kstack - 40) & !(PAGE_SIZE - 1);
         if let Some(phys) = crate::privileged::mm::Vmm::get_physical_in_pml4(
             cr3,
             crate::privileged::mm::VirtAddr(rsp0_check_virt),
         ) {
             crate::klog_boot_info!(
-                "[USER] SELF-CHECK: rsp0_stack virt={:#X} -> phys={:#X} ✓",
+                "[USER] SELF-CHECK: rsp0_stack virt={:#X} -> phys={:#X} (unexpected: must not be in user page table)",
                 rsp0_check_virt,
                 phys.0
             );
         } else {
             crate::klog_boot_info!(
-                "[USER] SELF-CHECK: rsp0_stack virt={:#X} NOT MAPPED ✗",
+                "[USER] SELF-CHECK: rsp0_stack virt={:#X} NOT MAPPED (expected: task kernel stack stays out of user page table) ✓",
                 rsp0_check_virt
             );
         }
