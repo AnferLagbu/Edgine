@@ -306,6 +306,23 @@ impl InterruptArch for X8664 {
         }
 
         crate::privileged::idt::idt_init();
+
+        // K-1e: IDT 已切到高半区、boot 栈已在 boot.asm 切到高半区别名、
+        // 低半区不再有任何执行面。此处清零全局根低半区内核镜像恒等，只保留
+        // AP SIPI trampoline 的 0x8000 页（实模式按物理地址取指，无法改别名）。
+        // 失败即 fail-closed：继续带低恒等运行会掩盖后续低半区残留访问。
+        #[cfg(target_arch = "x86_64")]
+        {
+            let retired = crate::privileged::mm::retire_boot_identity_low_half();
+            assert!(
+                retired,
+                "[K-1e] retire_boot_identity_low_half failed: global root low half not in boot-identity layout"
+            );
+            crate::klog_boot_info!(
+                "[MM] boot identity low half retired: only 0x8000 AP trampoline page remains"
+            );
+        }
+
         crate::privileged::arch::x86_64::apic::apic_init();
         crate::privileged::smp::init();
         // 次级核上线不在此处: 见 `secondary_cpu_bringup` —— LAPIC 是每核私有寄存器,

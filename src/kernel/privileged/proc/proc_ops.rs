@@ -68,7 +68,13 @@ pub mod raw {
         // SAFETY: alloc/dealloc 配对, 见 dealloc_process。
         unsafe {
             let layout = alloc::alloc::Layout::new::<Process>();
-            let ptr = alloc::alloc::alloc(layout) as usize as *mut Process;
+            let ptr = alloc::alloc::alloc(layout) as usize;
+            // K-1e: 低半区恒等退役后, 空指针写不再被 0 号物理页静默吞掉;
+            // 分配失败必须返回 null 由调用方 fail-closed, 不能写 0 地址.
+            if ptr == 0 {
+                return core::ptr::null_mut();
+            }
+            let ptr = ptr as *mut Process;
             core::ptr::write(ptr, Process::new(pid, name, parent));
             ptr
         }
@@ -1054,6 +1060,10 @@ pub extern "C" fn sys_fork_with_exit_signal(exit_signal: u64) -> Pid {
         .with_process(parent_pid, Process::tgid)
         .unwrap_or(parent_pid);
     let child_ptr = raw::alloc_process(child_pid, "", Some(ProcessId(parent_tgid)));
+    if child_ptr.is_null() {
+        PROCESS_TABLE.free_pid(child_pid);
+        return 0;
+    }
     let child = raw::process_ref_mut(child_ptr);
     child.exit_signal.store(
         crate::privileged::glue::low_u32_from_u64(exit_signal),

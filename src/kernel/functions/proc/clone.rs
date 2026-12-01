@@ -321,6 +321,9 @@ fn vm_child_alloc(
         ))
     };
     let child_ptr = raw::alloc_process(child_pid, name_str.as_str(), parent_record);
+    if child_ptr.is_null() {
+        return None;
+    }
     let child = raw::process_ref_mut(child_ptr);
 
     // 共享地址空间: 子进程使用父进程的 CR3

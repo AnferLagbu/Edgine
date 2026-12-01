@@ -396,12 +396,18 @@ trampoline64:
 
 BITS 64
 trampoline64_high:
-    lea rsp, [rbx + (stack_top - _start)]
+    ; K-1e: boot 栈切换到高半区别名 (KERNEL_BASE + 物理低 VMA). 此后所有
+    ; 取指/压栈/返回都在高半区, runtime 才能安全清零低半区内核镜像恒等.
+    ; `rbx` 是 32 位期算出的内核低 LMA 基址; boot 页表 pd_high 覆盖 [0,4GiB),
+    ; 故 `KERNEL_BASE + rbx + offset` 与低 VMA 指向同一物理页.
+    mov rax, 0xFFFF800000000000
+    add rax, rbx
+    lea rsp, [rax + (stack_top - _start)]
 
     ; 写入 boot 栈 canary 到 stack_bottom (栈溢出检测)
     ; 若栈溢出至 stack_bottom, canary 被覆盖, Rust 侧 check_boot_stack_canary() 可检测.
-    mov rax, 0xDEADBEEFCAFEBABE
-    mov qword [rbx + (stack_bottom - _start)], rax
+    mov rdx, 0xDEADBEEFCAFEBABE
+    mov qword [rax + (stack_bottom - _start)], rdx
 
     mov edi, dword [rbx + (saved_multiboot_magic - _start)]
     mov esi, dword [rbx + (saved_multiboot_info - _start)]

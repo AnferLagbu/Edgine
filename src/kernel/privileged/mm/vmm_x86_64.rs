@@ -1295,6 +1295,78 @@ impl VirtualMemoryManager {
         ok
     }
 
+    /// K-1e: 把 runtime 全局内核根的低半区内核镜像恒等映射清零。
+    ///
+    /// 只保留 [`super::BOOT_TRAMPOLINE_BASE`] 这一页的 4KiB 恒等映射：AP 在
+    /// 实模式 / MMU 关闭阶段按物理 `0x8000` 取指，SIPI 向量固定为 0x08，无法
+    /// 改为高半区别名。其余低半区（含内核映像 LMA、boot 栈、boot IDT、旧
+    /// 4GiB 直射低半区副本）全部清零。
+    ///
+    /// 调用前提（启动期单线程，由 `interrupt_late_init` / `kernel_test` 架构初始化
+    /// 末尾保证）：
+    /// 1. 当前 RSP 已在 `KERNEL_BASE + boot_stack` 高半区（boot.asm 已切换）；
+    /// 2. `idt_init` 已把 IDTR.BASE 指向高半区 IDT，trampoline IDT 不再使用；
+    /// 3. 尚无 AP 上线（本函数只清 BSP 当前根，AP 入口区/高半区不受影响）。
+    ///
+    /// 返回 `false` 表示根表结构不符合 boot 恒等布局（未初始化 / `PML4[0]` 非表 /
+    /// 拆分 2MiB 页失败），调用方必须 fail-closed；不得静默继续。
+    #[must_use]
+    pub fn retire_boot_identity_low_half() -> bool {
+        let guard = Self::acquire_lock();
+        let pml4_base = KERNEL_PML4.load(Ordering::Acquire);
+        if pml4_base == 0 {
+            Self::release_lock(guard);
+            return false;
+        }
+
+        // SAFETY: KERNEL_PML4 是有效根表；VMM_LOCK 保证独占修改；只操作低半区
+        // 页表项；拆分 2MiB 页使用与普通映射相同的 PMM 分配路径。
+        let ok = unsafe {
+            let pml4 = PhysAddr(pml4_base).to_virt().0 as *mut PageTableEntry;
+            let pml4_entry0 = &*pml4;
+            if !pml4_entry0.is_present() || pml4_entry0.is_huge() {
+                false
+            } else {
+                let pdpt = pml4_entry0.frame().to_virt().0 as *mut PageTableEntry;
+                // PDPT[0] -> PD（0..1GiB）。PD[0] 是 2MiB 大页，先拆成 4KiB PT，
+                // 再把除 0x8000 外的 4KiB 项清零。
+                let (pd, _) = Self::get_or_create_table_entry(pdpt.add(0), true, HUGE_PAGE_2M_SIZE);
+                if pd.is_null() {
+                    false
+                } else {
+                    let (pt, _) = Self::get_or_create_table_entry(pd.add(0), true, PAGE_SIZE);
+                    if pt.is_null() {
+                        false
+                    } else {
+                        for i in 0..512 {
+                            (*pt.add(i)).set_value(0);
+                        }
+                        let trampoline =
+                            &mut *pt.add(VirtAddr(super::BOOT_TRAMPOLINE_BASE).pt_idx());
+                        trampoline.set_frame(PhysAddr(super::BOOT_TRAMPOLINE_BASE));
+                        trampoline.set_flags(PageFlags::PRESENT | PageFlags::WRITABLE);
+
+                        // PD[1..] = 2MiB..1GiB；PDPT[1..] = 1GiB..4GiB；
+                        // PML4[1..256] = 4GiB..128TiB。全部清为 not-present。
+                        for i in 1..512 {
+                            (*pd.add(i)).set_value(0);
+                            (*pdpt.add(i)).set_value(0);
+                        }
+                        for i in 1..256 {
+                            (*pml4.add(i)).set_value(0);
+                        }
+
+                        // 全量刷新本核 TLB（当前仍是 boot 根；换 CR3 会清除非全局项）。
+                        Self::write_cr3(Self::read_cr3());
+                        true
+                    }
+                }
+            }
+        };
+        Self::release_lock(guard);
+        ok
+    }
+
     fn map_2mb_page(virt: VirtAddr, phys: PhysAddr, flags: PageFlags) -> Result<(), &'static str> {
         let pml4_base = KERNEL_PML4.load(Ordering::Acquire);
         if pml4_base == 0 {
@@ -2052,6 +2124,16 @@ pub fn vmm_debug_state() -> u8 {
 /// 返回内核 PML4 物理地址.
 pub fn get_kernel_pml4() -> u64 {
     KERNEL_PML4.load(Ordering::Acquire)
+}
+
+/// K-1e: 清零 runtime 全局根低半区内核镜像恒等（只保留 AP trampoline 0x8000）。
+///
+/// 自由函数包装 [`VirtualMemoryManager::retire_boot_identity_low_half`]，供
+/// 启动编排 / `kernel_test` 架构初始化调用；返回 `false` 表示根表不符合 boot
+/// 恒等布局，调用方必须 fail-closed。
+#[must_use]
+pub fn retire_boot_identity_low_half() -> bool {
+    VirtualMemoryManager::retire_boot_identity_low_half()
 }
 
 /// 返回当前任务的**用户**根表物理地址 (无用户地址空间时回退内核根表).

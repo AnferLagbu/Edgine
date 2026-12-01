@@ -202,10 +202,11 @@ fn read_bochs_disp_mode() -> Option<(u32, u32, u8)> {
 /// - 偏移计算: `VBE_DISPI_MMIO_BASE` + reg * 2 (每寄存器 2 字节间距)
 #[cfg(target_arch = "x86_64")]
 unsafe fn read_bochs_disp_mode_mmio(mmio_base: u64) -> Option<(u32, u32, u8)> {
-    // SAFETY: mmio_base 来自 `probe_vga_fb_via_pci` 读到的 VGA BAR0 映射; 本处按
-    // DISPI 寄存器布局做 volatile 读, 最高偏移 = 0x500 + 4*2 = 0x508, 落在 BAR0 内.
+    // K-1e: runtime 低半区恒等已退役, MMIO 必须经 `phys_to_virt` 高半区别名.
+    // SAFETY: mmio_base 是 VGA BAR0 物理地址且已由启动页表覆盖; 本处按 DISPI
+    // 寄存器布局做 volatile 读, 最高偏移 = 0x500 + 4*2 = 0x508, 落在 BAR0 内.
     unsafe {
-        let base = mmio_base + VBE_DISPI_MMIO_BASE;
+        let base = crate::privileged::mm::phys_to_virt(mmio_base) + VBE_DISPI_MMIO_BASE;
         let read_reg = |reg: u16| -> u16 {
             core::ptr::read_volatile((base + u64::from(reg) * 2) as *const u16)
         };
@@ -357,7 +358,7 @@ pub fn display_init() -> infra::Result<()> {
 
     let format = infer_pixel_format(bpp, 16, 8, 0);
 
-    // SAFETY: 帧缓冲物理地址来自 bootloader, 由 map_framebuffer 恒等映射
+    // SAFETY: 帧缓冲物理地址来自 bootloader, 已由 map_framebuffer 建高半区直射区别名
     let fb_iomem = unsafe {
         IoMem::new(
             PhysAddr(fb_addr),

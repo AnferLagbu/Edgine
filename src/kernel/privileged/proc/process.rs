@@ -67,8 +67,9 @@ unsafe extern "C" {
 
 /// 检查 boot 栈 canary 是否完整.
 ///
-/// boot 栈位于低半区恒等映射区 (`.bootbss`), 经其高半区别名访问: x86_64 由本函数
+/// boot 栈按低 VMA 链接 (`.bootbss`), 运行期只经高半区别名访问: x86_64 由本函数
 /// 加 `KERNEL_BASE` 别名化, aarch64 的 `stack_bottom` 本身即链接脚本给出的高别名.
+/// K-1e 起低半区恒等已退役, 任何低 VMA 直访都会 #PF.
 /// 返回 true 表示 canary 未被覆盖 (栈未溢出至栈底).
 #[must_use]
 pub fn check_boot_stack_canary() -> bool {

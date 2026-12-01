@@ -329,6 +329,23 @@ pub fn initrd_blob() -> Option<&'static [u8]> {
     Some(blob)
 }
 
+/// 把引导器物理地址换算为可解引用指针。
+///
+/// 真机: K-1e 起低半区恒等已退役，统一经 `phys_to_virt` 高半区直射区别名。
+/// host-test: 无启动页表，测试把栈上模拟块地址当“物理地址”传入，故保持直读。
+#[cfg(target_arch = "x86_64")]
+#[inline]
+fn boot_phys_ptr(phys: u64) -> *const u8 {
+    #[cfg(feature = "host-test")]
+    {
+        phys as *const u8
+    }
+    #[cfg(not(feature = "host-test"))]
+    {
+        crate::privileged::mm::phys_to_virt(phys) as *const u8
+    }
+}
+
 /// 取回引导器传入的启动信息块物理地址; 未经引导入口登记时为 0.
 ///
 /// ACPI 发现面 (`arch::x86_64::acpi::find_rsdp`) 由此拿 Multiboot2 信息块 ——
@@ -354,10 +371,12 @@ pub fn multiboot2_info_region() -> Option<(u64, u64)> {
     if ptr.is_null() {
         return None;
     }
+    let virt = boot_phys_ptr(ptr as u64);
     // SAFETY: 该指针由引导入口 `boot_set_multiboot_info` 登记, 指向引导器装入的
-    // MB2 信息块; 首 4 字节按协议是 total_size. 启动期低半区恒等映射覆盖 0-4 GiB,
-    // 而 MB2 spec 保证信息块位于 4 GiB 以下, 故物理地址可直读; 只读且无别名写.
-    let total_size = u64::from(unsafe { ptr.cast::<u32>().read_unaligned() });
+    // MB2 信息块; 首 4 字节按协议是 total_size. K-1e 起低半区恒等仅在 boot 期
+    // 短暂存在, 此处统一经 `phys_to_virt` 高半区直射区读取; MB2 spec 保证信息块
+    // 位于 4 GiB 以下, 落在直射区覆盖范围; 只读且无别名写.
+    let total_size = u64::from(unsafe { virt.cast::<u32>().read_unaligned() });
     Some((ptr as u64, total_size))
 }
 
@@ -384,9 +403,10 @@ pub extern "C" fn boot_set_multiboot_info(magic: u32, ptr: *const u8) {
 
 #[cfg(target_arch = "x86_64")]
 fn parse_multiboot1(ptr: *const u8) -> (u64, usize, (u64, u64), FirmwareRegions) {
+    let ptr = boot_phys_ptr(ptr as u64);
     // SAFETY: `ptr` 是 `boot_set_multiboot_info` 保存的引导器 multiboot info 指针
-    // (GRUB 置于 4 GiB 以下), 启动期低端物理内存经恒等映射可直读; 此处用
-    // `read_unaligned` 按值拷出头部结构, 不构造引用.
+    // (GRUB 置于 4 GiB 以下). K-1e 起统一经 `phys_to_virt` 高半区直射区别名读取;
+    // 此处用 `read_unaligned` 按值拷出头部结构, 不构造引用.
     let mbi = unsafe { ptr.cast::<Multiboot1Info>().read_unaligned() };
     let mut mem_size: u64 = 128 * 1024 * 1024;
     let mut mmap_entries: usize = 0;
@@ -394,9 +414,10 @@ fn parse_multiboot1(ptr: *const u8) -> (u64, usize, (u64, u64), FirmwareRegions)
 
     // 引导模块 (initrd): flags bit3 且 mods_count>0 时取首模块的物理区间.
     let initrd = if mbi.flags & MBOOT1_FLAG_MODS != 0 && mbi.mods_count > 0 && mbi.mods_addr != 0 {
-        // SAFETY: `mods_addr` 由引导器保证指向 `mods_count` 个 Mb1Module 的物理数组,
-        // 启动期低端物理内存经 boot 恒等映射可直读; 只读借用首元素.
-        let first = unsafe { (mbi.mods_addr as *const Mb1Module).read_unaligned() };
+        let mods = boot_phys_ptr(u64::from(mbi.mods_addr)) as usize as *const Mb1Module;
+        // SAFETY: `mods_addr` 由引导器保证指向 `mods_count` 个 Mb1Module 的物理数组;
+        // 经 `phys_to_virt` 高半区直射区别名读取首元素, 只读借用.
+        let first = unsafe { mods.read_unaligned() };
         match first.mod_end.checked_sub(first.mod_start) {
             Some(sz) if sz > 0 && first.mod_start != 0 => {
                 (u64::from(first.mod_start), u64::from(sz))
@@ -412,12 +433,12 @@ fn parse_multiboot1(ptr: *const u8) -> (u64, usize, (u64, u64), FirmwareRegions)
     }
 
     if mbi.flags & MBOOT1_FLAG_MMAP != 0 {
-        let mmap_start = mbi.mmap_addr as *const MemoryMapEntry;
-        let mmap_end = (mbi.mmap_addr + mbi.mmap_length) as *const MemoryMapEntry;
+        let mmap_start = boot_phys_ptr(u64::from(mbi.mmap_addr)) as usize as *const MemoryMapEntry;
+        let mmap_end = (mmap_start as usize).wrapping_add(mbi.mmap_length as usize);
         let mut max_addr: u64 = 0;
 
         let mut current = mmap_start;
-        while current < mmap_end {
+        while (current as usize) < mmap_end {
             // SAFETY: `current` 由循环条件约束在 `[mmap_start, mmap_end)` 内, 指向
             // 引导器写入的 MB1 内存图条目起点 (`MemoryMapEntry` 为 `repr(C)` 4 字节
             // 对齐); 启动期只读该条目, 不写.
@@ -448,8 +469,10 @@ fn parse_multiboot1(ptr: *const u8) -> (u64, usize, (u64, u64), FirmwareRegions)
 
 #[cfg(target_arch = "x86_64")]
 fn parse_multiboot2(ptr: *const u8) -> (u64, usize, (u64, u64), FirmwareRegions) {
-    // SAFETY: `ptr` 指向 MB2 信息块起始 (引导器置于 4 GiB 以下), 启动期恒等映射
-    // 可直读; 此处只读首个 u32 (total_size), 用 `read_unaligned` 不假设对齐.
+    let ptr = boot_phys_ptr(ptr as u64);
+    // SAFETY: `ptr` 指向 MB2 信息块起始 (引导器置于 4 GiB 以下). K-1e 起统一
+    // 经 `phys_to_virt` 高半区直射区别名读取; 此处只读首个 u32 (total_size),
+    // 用 `read_unaligned` 不假设对齐.
     let total_size = unsafe { ptr.cast::<u32>().read_unaligned() };
     // D4-g: 内存图 (tag 6) 权威, 基本内存信息 (tag 4) 仅在无图时兜底.
     // 两者必须**与标签出现次序无关**: GRUB 在 SeaBIOS 与 OVMF 下都把 tag 4 排在

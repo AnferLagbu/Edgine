@@ -633,6 +633,21 @@ fn kernel_init_test_arch() {
     crate::privileged::proc::scheduler::init();
     crate::klog_boot_info!("Test mode: Scheduler ready");
 
+    // K-1e: 测试模式同样在 arch 初始化末尾退役低半区内核镜像恒等，使
+    // `test_global_root_low_identity_retired` 能直接读 KERNEL_PML4 验证。
+    // 前提与生产路径一致：boot 栈已高半区化、IDT 已高半区化、尚无 AP 上线。
+    #[cfg(all(target_arch = "x86_64", feature = "kernel_test"))]
+    {
+        let retired = crate::privileged::mm::retire_boot_identity_low_half();
+        assert!(
+            retired,
+            "[K-1e] test-mode retire_boot_identity_low_half failed"
+        );
+        crate::klog_boot_info!(
+            "[MM] test-mode boot identity low half retired: only 0x8000 AP trampoline page remains"
+        );
+    }
+
     #[cfg(feature = "fault_injection")]
     {
         let rate = option_env!("FAULT_RATE")

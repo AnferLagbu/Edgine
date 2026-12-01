@@ -2298,24 +2298,66 @@ fn test_uaccess_pin_lifecycle() -> TestResult {
 
 /// host / aarch64 无 x86_64 全局内核根 → 跳过.
 #[cfg(not(all(target_arch = "x86_64", not(feature = "host-test"))))]
-fn test_global_root_low_identity() -> TestResult {
-    TestResult::Skip("全局内核根为 x86_64 专属 (K-1c), host/aarch64 跳过")
+fn test_global_root_low_identity_retired() -> TestResult {
+    TestResult::Skip("全局内核根为 x86_64 专属 (K-1e), host/aarch64 跳过")
 }
 
-/// K-1c 降险中间态: 全局内核根的低半区 0..4GiB 恒等必须仍在.
+/// host / aarch64 无 x86_64 用户根页表 → 跳过.
+#[cfg(not(all(target_arch = "x86_64", not(feature = "host-test"))))]
+fn test_user_root_low_half_empty() -> TestResult {
+    TestResult::Skip("x86_64 用户根页表为专属 (K-1e), host/aarch64 跳过")
+}
+
+/// K-1e: 新建用户根的低半区必须为空 (只允许后续按需装入用户页).
 ///
-/// **判别力**: 若 K-1c 误把低半区清空, 首个 4KiB 的恒等断言变红; 该恒等是
-/// GDT/TSS 低物理基址与 boot 栈在全局根下可达的前提.
+/// **判别力**: 若 `create_user_page_table` 重新引入内核镜像恒等 / 旧链接别名 /
+/// AP trampoline 低半区副本, 对应 VA 翻译非 0 即变红. 入口面只允许高半区固定
+/// VA (`ENTRY_AREA_BASE`), 不得回流到低半区.
 #[cfg(all(target_arch = "x86_64", not(feature = "host-test")))]
-fn test_global_root_low_identity() -> TestResult {
+fn test_user_root_low_half_empty() -> TestResult {
+    use crate::privileged::mm::mechanism::{
+        vmm_create_user_page_table, vmm_destroy_page_table, vmm_get_physical_in_table,
+    };
+
+    let user = vmm_create_user_page_table();
+    check!(user != 0, "create_user_page_table 应成功");
+    for va in [0x1000u64, 0x8000, 0x0010_0000, 0x0040_0000, 0x3FFF_0000] {
+        check!(
+            vmm_get_physical_in_table(user, va) == 0,
+            "K-1e 后新建用户根低半区必须为空 (va={va:#X})"
+        );
+    }
+    vmm_destroy_page_table(user);
+    TestResult::Pass
+}
+
+/// K-1e: runtime 全局根低半区内核镜像恒等必须退役，只保留 AP trampoline 页.
+///
+/// **判别力**: 若 0x8000（SIPI trampoline 实模式取指页）丢失，AP 上线即红；
+/// 若 0x1000 / 内核 LMA / 用户代码窗 / 4GiB 顶端仍有恒等，说明低半区清零
+/// 漏项。高半区 `KERNEL_BASE + 0x100000` 必须仍可翻译，证明只清了低半区。
+#[cfg(all(target_arch = "x86_64", not(feature = "host-test")))]
+fn test_global_root_low_identity_retired() -> TestResult {
+    use crate::privileged::mm::KERNEL_BASE;
     use crate::privileged::mm::mechanism::vmm_get_physical_in_table;
     use crate::privileged::mm::vmm::get_kernel_pml4;
 
     let global = get_kernel_pml4();
     check!(global != 0, "KERNEL_PML4 未初始化");
     check!(
-        vmm_get_physical_in_table(global, 0x1000) == 0x1000,
-        "K-1c 保留的全局根低半区恒等缺失 (0x1000 应映射到 0x1000)"
+        vmm_get_physical_in_table(global, crate::privileged::mm::BOOT_TRAMPOLINE_BASE)
+            == crate::privileged::mm::BOOT_TRAMPOLINE_BASE,
+        "AP SIPI trampoline 0x8000 必须保留恒等映射"
+    );
+    for va in [0x1000u64, 0x0010_0000, 0x0040_0000, 0x3FFF_0000] {
+        check!(
+            vmm_get_physical_in_table(global, va) == 0,
+            "K-1e 后全局根低半区不得再映射内核恒等 (va={va:#X})"
+        );
+    }
+    check!(
+        vmm_get_physical_in_table(global, KERNEL_BASE + 0x0010_0000) == 0x0010_0000,
+        "K-1e 只清低半区，高半区内核映像直射别名必须仍在"
     );
     TestResult::Pass
 }
@@ -2571,7 +2613,8 @@ pub fn register_mm_tests() {
         "mm::kview": {
             "user_root_slot_511_retired": test_user_root_slot_511_retired,
             "global_root_no_user_mirror": test_global_root_no_user_mirror,
-            "global_root_low_identity": test_global_root_low_identity,
+            "global_root_low_identity_retired": test_global_root_low_identity_retired,
+            "user_root_low_half_empty": test_user_root_low_half_empty,
             "global_root_ap_gdt_head_visible": test_global_root_ap_gdt_head_visible,
             "entry_area_owns_gdt_and_stacks": test_entry_area_owns_gdt_and_stacks,
             "cow_child_shares_user_root_only": test_cow_child_shares_user_root_only,

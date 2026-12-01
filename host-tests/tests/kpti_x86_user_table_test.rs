@@ -381,22 +381,22 @@ fn test_map_kpti_data_pages_covers_entry_dependency_face() {
 }
 
 #[test]
-fn test_map_text_region_maps_all_three_aliases() {
-    // KPTI-08 实证: LSTAR 与 IDT 门目标走 `KERNEL_BASE + LMA`, 汇编绝对寻址走 LMA,
-    // 链接脚本 `_kernel_text_vma` 镜像别名需保留 ⇒ 每物理页映射 3 个别名.
+fn test_map_text_region_uses_high_alias_only() {
+    // K-1e: 用户根低半区只放用户页. 入口代码只映射 `KERNEL_BASE + phys`
+    // 高半区直映别名; 低半区恒等与旧 linker 镜像别名必须零残留.
     let kpti = code_only(&read(KPTI));
     let def = kpti
         .find("pub(super) unsafe fn map_text_region_in_user_pml4(")
         .expect("kpti.rs 必须定义 map_text_region_in_user_pml4");
     let body = window(&kpti, def, 2600);
-    for needle in [
-        "map_text_page(user_pml4, phys, phys,",
-        "KERNEL_BASE + phys,",
-        "LINKER_VMA_OFFSET + phys,",
-    ] {
+    assert!(
+        body.contains("KERNEL_BASE + phys,"),
+        "map_text_region_in_user_pml4 必须映射 KERNEL_BASE 高半区别名"
+    );
+    for forbidden in ["map_text_page(user_pml4, phys, phys,", "LINKER_VMA_OFFSET"] {
         assert!(
-            body.contains(needle),
-            "map_text_region_in_user_pml4 必须映射别名: {needle}"
+            !body.contains(forbidden),
+            "K-1e 后 map_text_region_in_user_pml4 不得再映射低半区/旧链接别名: {forbidden}"
         );
     }
 }

@@ -447,10 +447,11 @@ pub unsafe fn kpti_init(kernel_pml4: u64) {
 ///
 /// 映射面 (KPTI-08 移除高半区整段复制后) 即"入口依赖面":
 /// 1. `.text` 的**入口区段** `_kernel_text_start ~ _kpti_trampoline_end`
-///    (低半区恒等 + `KERNEL_BASE` 直映别名 + 链接脚本镜像别名,
-///    见 `map_text_region_in_user_pml4`). 链接脚本把 `*(.kpti_trampoline)` 与
-///    `other/build/x86_64/isr.o(.text)` 排在该区段内 ⇒ 入口 stub / `syscall_entry` /
-///    `enter_user_asm` / KPTI 出口 stub 均可取指; 其余内核代码页不进用户页表.
+///    (仅 `KERNEL_BASE` 高半区直映别名；K-1e 后用户根低半区不再有内核 text
+///    恒等/旧链接镜像别名, 见 `map_text_region_in_user_pml4`). 链接脚本把
+///    `*(.kpti_trampoline)` 与 `other/build/x86_64/isr.o(.text)` 排在该区段内
+///    ⇒ 入口 stub / `syscall_entry` / `enter_user_asm` / KPTI 出口 stub 均可取指;
+///    其余内核代码页不进用户页表.
 /// 2. 入口路径必需数据页 `map_kpti_data_pages`:
 ///    `USER_CR3_SAVE` + IDT 条目表 + 每 CPU 的 GDT 头区 / IST0..3 栈顶页 /
 ///    KPTI trampoline 栈顶页.
@@ -659,56 +660,6 @@ pub unsafe fn map_rsp0_page(user_pml4_phys: u64, kernel_stack_top: u64) {
     }
 }
 
-/// 把 boot 栈窗口页显式映射进用户页表 (D-2 前置③ 引导残留消费者, 仅 x86_64).
-///
-/// kview 恒等窗真退役后, 低半区基线无任何 boot 恒等兜底; 但 BSP 首次进入用户态的
-/// 过渡窗内仍在 **boot 栈 (低半区 VMA==PA)** 上执行: `user_proc::enter()` 在切 CR3
-/// 到 kview 之后、`enter_user_asm` 切栈到用户栈之前的所有取返回地址/压栈都落在
-/// boot 栈上 (QEMU 实证: 恒等窗归零后 `write_page_table_base` 的 `ret` 即读
-/// 0x12cd38 #PF)。按 GDT 头区同款范式把 boot 栈页显式映射 (va==pa 恒等,
-/// PRESENT|WRITABLE, 不设 USER ⇒ 用户态访问仍 #PF, KPTI-09 隔离不受影响),
-/// 经用户 PDE 镜像进入 kview —— 显式命名映射, 不是恒等兜底.
-///
-/// # Safety
-///
-/// `user_pml4` 须是有效的用户页表虚拟地址指针; boot 阶段单线程执行或持
-/// `VMM_LOCK`, 无并发修改页表.
-#[cfg(not(feature = "host-test"))]
-unsafe fn map_boot_stack_pages(user_pml4: *mut u64, linker_vma_offset: u64) {
-    // 权限与 `map_kpti_data_pages` 主体一致: PRESENT | WRITABLE, 不设 USER.
-    const FLAGS: u64 = 0x3;
-
-    // SAFETY: C ABI 互操作, 两符号为链接脚本/boot.asm 定义的 boot 栈尾界
-    // (x86 低 VMA==LMA==PA), `&raw const` 取地址不解引用. 侧名避开
-    // `stack_top` 裸名 (会误伤 implicit_deps 审计对 functions 层同名方法的
-    // 依赖收割), 链接符号经 `link_name` 归位.
-    unsafe extern "C" {
-        #[link_name = "stack_bottom"]
-        static boot_stack_bottom_sym: u8;
-        #[link_name = "stack_top"]
-        static boot_stack_top_sym: u8;
-    }
-    let boot_start = &raw const boot_stack_bottom_sym as u64 & !(PAGE_SIZE - 1);
-    let boot_end = (&raw const boot_stack_top_sym as u64 + PAGE_SIZE - 1) & !(PAGE_SIZE - 1);
-    let mut p = boot_start;
-    while p < boot_end {
-        // SAFETY: user_pml4 有效 (函数契约); 页地址来自链接器符号, 合法;
-        // 无并发修改 (调用时机与 `map_kpti_data_pages` 主体一致).
-        unsafe {
-            map_page_three_aliases(
-                user_pml4,
-                p,
-                FLAGS,
-                linker_vma_offset,
-                "boot stack LMA",
-                "boot stack KERNEL_BASE",
-                "boot stack linker VMA",
-            );
-        }
-        p += PAGE_SIZE;
-    }
-}
-
 // ── .text 入口区段映射 ────────────────────────────────────────────
 
 // 符号桩化 (host-test): 唯一调用点 (`map_kernel_pages_in_user_pml4`) 已整段 cfg,
@@ -716,19 +667,11 @@ unsafe fn map_boot_stack_pages(user_pml4: *mut u64, linker_vma_offset: u64) {
 #[cfg(not(feature = "host-test"))]
 /// 在用户页表中映射 `.text` 入口区段 (PRESENT only, SMEP-safe).
 ///
-/// 对区段内每个物理页映射 **3 个别名**, 三者分别被不同路径使用 (KPTI-08 实证,
-/// D-2 前置高半区化后语义沿用):
-/// 1. **低半区恒等** `phys`: 保留的 LMA 恒等镜像 —— 高半区化后内核取指/函数指针
-///    已走 `KERNEL_BASE` 别名, 该恒等映射保留为防误伤余量 (退役属 #67 恒等窗归零
-///    的验收面, 不以"试删后能启动"为依据);
-/// 2. **`KERNEL_BASE` 直映别名** `KERNEL_BASE + phys`: 高半区化后即链接 VMA ——
-///    内核取指/函数指针/LSTAR (syscall 入口)/IDT 全部门目标/汇编绝对寻址
-///    (`mov [USER_CR3_SAVE], ...`) 全部落在该别名; **KPTI-08 前该别名靠继承的
-///    高半区副本才可达**, 移除副本后必须显式映射, 否则 Ring 3 的
-///    syscall/中断入口即刻 #PF;
-/// 3. **链接脚本镜像别名** `0xFFFF800001000000 + phys`: 旧布局
-///    `_kernel_text_vma = 0xFFFF800001000000 + .` 的镜像偏移, 保留以免误伤未识别
-///    的使用点 (其去留需独立验证, 不以"试删后能启动"为依据).
+/// 对区段内每个物理页只映射 **`KERNEL_BASE + phys` 高半区直映别名**：
+/// 高半区化后即链接 VMA —— 内核取指/函数指针/LSTAR (syscall 入口)/IDT 全部
+/// 门目标/汇编 RIP 相对寻址全部落在该别名。低半区恒等与旧
+/// `0xFFFF800001000000 + phys` 链接镜像别名已由 K-1e 退役：用户根低半区只放
+/// 用户页，不再保留任何内核 text 映射。
 ///
 /// 原因: 异常处理代码 (isr0-isr31, irq0-irq15, `syscall_entry`) 位于该区段,
 /// 用户态触发异常/系统调用时 CPU 使用用户页表寻址, 必须能取指执行这些代码页.
@@ -750,9 +693,6 @@ pub(super) unsafe fn map_text_region_in_user_pml4(
     text_start_phys: u64,
     text_end_phys: u64,
 ) {
-    // 链接脚本镜像别名偏移 (旧布局 `_kernel_text_vma = 0xFFFF800001000000 + .`, D-2 前置后保留镜像).
-    const LINKER_VMA_OFFSET: u64 = 0xFFFF_8000_0100_0000;
-
     // 权限位: PRESENT (bit 0) = 0x1
     // 不设置 USER (bit 2): SMEP 启用时 Ring 0 不能执行 USER 页,
     // syscall_entry/isr_common 等入口在 CR3 切换前从用户页表取指,
@@ -776,7 +716,7 @@ pub(super) unsafe fn map_text_region_in_user_pml4(
     let page_end_phys = (text_end_phys + PAGE_SIZE - 1) & !(PAGE_SIZE - 1);
 
     crate::klog_boot_info!(
-        "[KPTI] map_text_region: lma={:#X}-{:#X}, aliases=identity/KERNEL_BASE/linker-vma ({} pages)",
+        "[KPTI] map_text_region: lma={:#X}-{:#X}, alias=KERNEL_BASE ({} pages)",
         text_start_phys,
         text_end_phys,
         (page_end_phys - page_start_phys) / PAGE_SIZE
@@ -787,20 +727,14 @@ pub(super) unsafe fn map_text_region_in_user_pml4(
     unsafe {
         let mut phys = page_start_phys;
         while phys < page_end_phys {
-            map_text_page(user_pml4, phys, phys, FLAGS, "low-half identity");
+            // KPTI 入口代码的**唯一**内核映射：高半区 KERNEL_BASE 直映别名。
+            // 用户根低半区只放用户页；低恒等/旧 linker VMA 别名已由 K-1e 退役。
             map_text_page(
                 user_pml4,
                 KERNEL_BASE + phys,
                 phys,
                 FLAGS,
-                "KERNEL_BASE alias (LSTAR/IDT gates)",
-            );
-            map_text_page(
-                user_pml4,
-                LINKER_VMA_OFFSET + phys,
-                phys,
-                FLAGS,
-                "linker _kernel_text_vma alias",
+                "KERNEL_BASE alias (entry/syscall/IDT)",
             );
             phys += PAGE_SIZE;
         }
@@ -939,44 +873,11 @@ unsafe fn map_text_page(user_pml4: *mut u64, vma: u64, phys: u64, flags: u64, _d
 // 符号桩化 (host-test): 唯一调用点 (`map_kernel_pages_in_user_pml4`) 与
 // USER_CR3_SAVE 汇编符号在 host 维均不存在, 函数整体不编译 (避免 dead_code).
 #[cfg(not(feature = "host-test"))]
-/// 把单个物理页按三别名 (恒等 / `KERNEL_BASE` / 链接镜像) 映入用户 PML4.
-///
-/// D-2 前置高半区化后, 入口依赖数据 (`USER_CR3_SAVE` / IDT 门) 的真实寻址面横跨
-/// 三种地址形态 (`mov [符号]` 绝对寻址取 LMA 恒等、`IDTR.BASE` 取高半区 VMA、
-/// 链接镜像别名兜 RIP 相对寻址), 只能逐别名覆盖. 单别名实现曾致 `mov
-/// [USER_CR3_SAVE]` 撞不可写映射 (P5-02) / F-C 行为面复现 (I4) —— 别名矩阵
-/// 增删须过 `host-tests` kpti 文本契约.
-///
-/// # Safety
-///
-/// 同 [`map_kpti_data_pages`]: `user_pml4` 有效且无并发修改页表.
-unsafe fn map_page_three_aliases(
-    user_pml4: *mut u64,
-    phys: u64,
-    flags: u64,
-    linker_offset: u64,
-    label_lma: &'static str,
-    label_hi: &'static str,
-    label_link: &'static str,
-) {
-    // SAFETY: 页地址为内核静态区物理页 (链接器符号 / 静态布局推导的物理页号),
-    // 三别名均为合法内核 VA→PA 翻译; user_pml4 为有效 USER_PML4 指针,
-    // boot 阶段单线程执行或持 VMM_LOCK, 无并发修改页表.
-    unsafe {
-        map_text_page(user_pml4, phys, phys, flags, label_lma);
-        map_text_page(user_pml4, KERNEL_BASE + phys, phys, flags, label_hi);
-        map_text_page(user_pml4, linker_offset + phys, phys, flags, label_link);
-    }
-}
-
-// 符号桩化 (host-test): 唯一调用点 (`map_kernel_pages_in_user_pml4`) 与
-// USER_CR3_SAVE 汇编符号在 host 维均不存在, 函数整体不编译 (避免 dead_code).
-#[cfg(not(feature = "host-test"))]
 /// KPTI 中断/系统调用入口在 CR3 切换前需要访问的数据页面。
 ///
 /// 当 CPU 在用户态触发中断/异常/系统调用时, `isr_common / irq_common /
 /// syscall_entry` 在切换到内核页表前需要:
-/// 1. `mov [USER_CR3_SAVE], rax` — 保存用户 CR3 到 .bss 变量 (绝对寻址 = 链接低地址);
+/// 1. `mov [rel USER_CR3_SAVE], rax` — 保存用户 CR3 到 .bss 变量 (RIP 相对);
 /// 2. CPU 经 `IDTR.BASE` 取门描述符 (IDT 条目表);
 /// 3. CPU 经 `GDTR.BASE` 取门目标 CS 的描述符, 经 TSS 描述符取 `RSP0` / `IST[]`;
 /// 4. `mov rax, [gs:KERNEL_PML4_OFF]` — swapgs 后从 `SyscallPerCpu` 读内核 PML4
@@ -987,9 +888,10 @@ unsafe fn map_page_three_aliases(
 /// 上述访问全部发生在 CR3 切换前 (此时仍为用户页表), 故相关页必须在用户页表中
 /// 有 PRESENT | WRITABLE 映射, 否则触发 #PF → Double Fault。
 ///
-/// 映射别名 (KPTI-08 实证, 与被访问方的寻址方式严格对应):
-/// - `USER_CR3_SAVE` / IDT / GDT 头区: **低半区恒等** (汇编绝对寻址 / `IDTR.BASE` /
-///   `GDTR.BASE` / TSS 描述符基址 / `GS_BASE` 全部是链接低地址) + 两高半区别名;
+/// 映射别名 (K-1e 后统一为高半区):
+/// - `USER_CR3_SAVE` / IDT / GDT 头区: **仅 `KERNEL_BASE` 高半区别名**
+///   (D-2 高半区化后 `IDTR.BASE` / `GDTR.BASE` / TSS 描述符基址 / `GS_BASE` /
+///   `USER_CR3_SAVE` 全是链接高 VMA；低半区恒等与旧 linker 镜像已退役);
 /// - IST / trampoline / RSP0 栈顶页: **仅 `KERNEL_BASE` 高半区别名**
 ///   (`TSS.ist[]` 与 `trampoline_top` 由 `init_stack_tops` 写成
 ///   `KERNEL_BASE + phys`, 而 CPU/stub 正是按该 VA 压栈)。
@@ -1022,13 +924,11 @@ pub(super) unsafe fn map_kpti_data_pages(user_pml4: *mut u64) {
     // 移除 USER 位防止用户态 (CPL=3) 读 USER_CR3_SAVE / SyscallPerCpu,
     // 避免暴露内核 PML4 物理地址与 per-CPU 内核栈.
     const FLAGS: u64 = 0x3; // PRESENT | WRITABLE
-    // 链接脚本镜像别名偏移 (与 `map_text_region_in_user_pml4` 同源).
-    const LINKER_VMA_OFFSET: u64 = 0xFFFF_8000_0100_0000;
 
     // 1. USER_CR3_SAVE 所在页
-    //    USER_CR3_SAVE 位于 .bss 段, isr.asm 用绝对寻址 `mov [USER_CR3_SAVE], rax`:
-    //    D-2 前置高半区化后该绝对地址即 `KERNEL_BASE + 物理`, 故按物理归一后映射
-    //    三别名 (恒等 / KERNEL_BASE / 链接镜像), 三种寻址面全覆盖.
+    //    USER_CR3_SAVE 位于 .bss 段, isr.asm 用 RIP 相对寻址 `mov [rel USER_CR3_SAVE]`;
+    //    高半区化后该符号地址即 `KERNEL_BASE + 物理`。K-1e 起用户根低半区只放
+    //    用户页，本页只映射高半区别名。
     let user_cr3_page = crate::privileged::mm::virt_to_phys(core::ptr::addr_of!(
         super::super::mm::USER_CR3_SAVE_ASM
     ) as u64)
@@ -1037,21 +937,19 @@ pub(super) unsafe fn map_kpti_data_pages(user_pml4: *mut u64) {
     // SAFETY: user_pml4 有效; 页地址来自链接器符号 / 静态布局, 合法;
     // boot 阶段单线程执行或持 VMM_LOCK, 无并发修改.
     unsafe {
-        map_page_three_aliases(
+        map_text_page(
             user_pml4,
+            KERNEL_BASE + user_cr3_page,
             user_cr3_page,
             FLAGS,
-            LINKER_VMA_OFFSET,
-            "USER_CR3_SAVE LMA",
             "USER_CR3_SAVE KERNEL_BASE",
-            "USER_CR3_SAVE linker VMA",
         );
     }
 
     // 2. IDT 条目表所在页 (`lidt` 装载的 `IDTR.BASE` 就是条目表链接地址,
     //    用户态触发中断时 CPU 在切 CR3 前按该地址取门描述符).
-    //    D-2 前置: 高半区化后 `IDTR.BASE` = `KERNEL_BASE + 物理`, 故按物理归一后
-    //    同样映射三别名 (旧布局的"仅低半区恒等"不再覆盖真实寻址面).
+    //    D-2 前置: 高半区化后 `IDTR.BASE` = `KERNEL_BASE + 物理`；K-1e 起只映射
+    //    该高半区别名，低半区不再保留 IDT 恒等页.
     //    IDT 表 256 项 × 16B = 4KB, 但 `IdtState.entries` 之前还有其它字段, 故可能跨页;
     //    这里以区间方式逐页映射.
     let idt_base =
@@ -1065,14 +963,12 @@ pub(super) unsafe fn map_kpti_data_pages(user_pml4: *mut u64) {
     unsafe {
         let mut p = idt_page_start;
         while p < idt_page_end {
-            map_page_three_aliases(
+            map_text_page(
                 user_pml4,
+                KERNEL_BASE + p,
                 p,
                 FLAGS,
-                LINKER_VMA_OFFSET,
-                "IDT entries LMA",
                 "IDT entries KERNEL_BASE",
-                "IDT entries linker VMA",
             );
             p += PAGE_SIZE;
         }
@@ -1111,10 +1007,6 @@ pub(super) unsafe fn map_kpti_data_pages(user_pml4: *mut u64) {
                 entry_area_pages
             );
         }
-
-        // 4. boot 栈窗口页 (D-2 前置③ 引导残留消费者, 仅 x86_64).
-        #[cfg(not(feature = "host-test"))]
-        map_boot_stack_pages(user_pml4, LINKER_VMA_OFFSET);
     }
 
     crate::klog_boot_info!(

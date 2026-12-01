@@ -424,10 +424,12 @@ fn test_fork_cow_failure_rolls_back() -> TestResult {
     Scheduler::set_current(pid);
 
     let result = (|| -> TestResult {
-        // 首轮迭代可能触发内核分配器缓存增长 (子进程描述符), 故以首轮后的空闲页数
-        // 为稳定基线; 其后每轮克隆失败都必须回到该基线 (已建子树页表帧全部归还).
+        // `sys_fork` 先分配子进程描述符 (Process > 2KiB, 走 PMM 一页), 再进入
+        // COW 克隆的四级页表帧分配. 故 skip=1..4 才逐一命中 PML4 → PDPT → PD → PT,
+        // skip=0 会先让描述符分配失败而测不到克隆回滚.
+        // 首轮迭代可能触发分配器缓存增长, 故以首轮后的空闲页数为稳定基线.
         let mut free_baseline = 0u64;
-        for (round, skip) in (0..4u32).enumerate() {
+        for (round, skip) in (1..5u32).enumerate() {
             pmm.arm_alloc_failure(skip);
             let child = sys_fork();
             pmm.disarm_alloc_failure();

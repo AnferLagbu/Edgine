@@ -389,6 +389,14 @@ pub const DIRECT_MAP_LIMIT: u64 = 4 * 1024 * 1024 * 1024;
 #[cfg(target_arch = "aarch64")]
 pub const DIRECT_MAP_LIMIT: u64 = 2 * 1024 * 1024 * 1024;
 
+/// x86_64 AP SIPI trampoline 的低半区物理/虚拟页 (`0x08 << 12`).
+///
+/// K-1e runtime 低半区归零后，这是全局内核根低半区**唯一**保留的恒等页：
+/// AP 在实模式/MMU 关闭阶段必须按物理地址 `0x8000` 取指，SIPI 向量固定为
+/// 0x08，无法改成高半区别名。其余低半区内核镜像恒等全部退役。
+#[cfg(target_arch = "x86_64")]
+pub const BOOT_TRAMPOLINE_BASE: u64 = 0x8000;
+
 /// 用户空间低地址保护阈值.
 /// 低于此地址的指针视为空指针/不可解引用区域, 用于 canary 校验、
 /// 地址合法性检查等场景.
@@ -899,9 +907,9 @@ impl Default for PageTableEntry {
 
 /// 将帧缓冲物理地址映射到内核虚拟地址空间
 ///
-/// 帧缓冲位于 PCI MMIO 区域（高位物理地址），启动页表的恒等映射
-/// 仅覆盖低 1GB 物理内存。此函数通过 VMM 动态建立 2MB 大页映射，
-/// 确保帧缓冲可被内核访问。
+/// 帧缓冲位于 PCI MMIO 区域（高位物理地址）。K-1e 起 runtime 低半区恒等已
+/// 退役，本函数经 `phys_to_virt` 在**高半区直射区别名**上动态建立 2MB 大页
+/// 映射，确保帧缓冲与 DISPI 寄存器可被内核访问；低半区不再保留任何副本。
 ///
 /// G1 阶段暂不配置 Write-Combining 缓存模式 (通过 PAT)，
 /// 这不会阻止像素正常显示；WC 优化将在 G3 阶段添加。

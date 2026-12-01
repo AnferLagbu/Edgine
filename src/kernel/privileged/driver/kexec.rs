@@ -102,8 +102,9 @@ pub enum KexecState {
 
 /// 把内核切片指针换算为物理区间.
 ///
-/// 仅在能证明指针落在**内核高半区直射区**或**低半区恒等面**时返回 `Some`;
-/// 高半区的内核文本/rodata 别名 (非直射) 无法由地址反推物理页, 返回 `None`.
+/// 仅在能证明指针落在**内核高半区直射区**时返回 `Some`；K-1e 起低半区恒等
+/// 已退役，低半区指针不再可解引用，必须拒绝。高半区的内核文本/rodata 别名
+/// (非直射) 无法由地址反推物理页，同样返回 `None`.
 fn kernel_slice_phys(ptr: u64, len: usize) -> Option<(u64, usize)> {
     let len_u64 = u64::try_from(len).ok()?;
     let end = ptr.checked_add(len_u64)?;
@@ -111,11 +112,6 @@ fn kernel_slice_phys(ptr: u64, len: usize) -> Option<(u64, usize)> {
     let direct_end = kernel_base.checked_add(crate::privileged::mm::DIRECT_MAP_LIMIT)?;
     if ptr >= kernel_base && end <= direct_end {
         return Some((ptr - kernel_base, len));
-    }
-    if ptr < crate::privileged::mm::DIRECT_MAP_LIMIT
-        && end <= crate::privileged::mm::DIRECT_MAP_LIMIT
-    {
-        return Some((ptr, len));
     }
     None
 }
@@ -628,8 +624,8 @@ mod tests {
     }
 
     #[test]
-    fn kernel_slice_phys_maps_low_identity() {
-        assert_eq!(kernel_slice_phys(0x1000, 0x100), Some((0x1000, 0x100)));
+    fn kernel_slice_phys_rejects_low_identity() {
+        assert_eq!(kernel_slice_phys(0x1000, 0x100), None);
     }
 
     #[test]

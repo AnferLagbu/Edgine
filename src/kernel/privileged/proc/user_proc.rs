@@ -1410,8 +1410,9 @@ impl UserProcManager {
                 crate::privileged::mm::get_kernel_pml4(),
             );
             // CR3 由 `enter_user_asm` 在构建 iretq 帧前直接切到用户页表; 此前
-            // 仍运行在 boot 栈 (低半区恒等 VA)，该恒等由全局内核根保留，故
-            // 不提前切用户根，避免函数返回取指/压栈时落到用户页表未映射区.
+            // 仍运行在 boot 栈的高半区直射区别名上 (K-1e 起低半区恒等已退役,
+            // 全局根只保留 AP trampoline 0x8000)。故不提前切用户根, 避免函数
+            // 返回取指/压栈时落到用户页表未映射区.
         }
         // aarch64 无 per-CPU 用户页表 CR3 更新路径 (cr3 仅参与上方日志)
         #[cfg(not(target_arch = "x86_64"))]

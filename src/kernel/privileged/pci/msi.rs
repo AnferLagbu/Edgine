@@ -422,9 +422,12 @@ pub fn msix_enable(dev: &pci::PciDevice, num_vectors: u16) -> Option<MsixConfig>
     if (table_bar as usize) < dev.bar_count {
         let bar = &dev.bars[table_bar as usize];
         if bar.bar_type == pci::BarType::Memory32 || bar.bar_type == pci::BarType::Memory64 {
-            let table_virt = (bar.base_addr + u64::from(table_offset)) as *mut MsixTableEntry;
+            // K-1e: runtime 低半区恒等已退役, BAR MMIO 必须经高半区直射区别名.
+            let table_virt =
+                crate::privileged::mm::phys_to_virt(bar.base_addr + u64::from(table_offset))
+                    as *mut MsixTableEntry;
 
-            // SAFETY: table_virt 指向 MSI-X Table MMIO 区域
+            // SAFETY: table_virt 指向 MSI-X Table 的高半区 MMIO 别名
             unsafe {
                 // 写入第一个 entry
                 let entry = &mut *table_virt;
@@ -519,8 +522,9 @@ pub fn msix_mask_vector(dev: &pci::PciDevice, config: &MsixConfig, index: u16) {
         let bar = &dev.bars[config.table_bar as usize];
         if bar.bar_type == pci::BarType::Memory32 || bar.bar_type == pci::BarType::Memory64 {
             let table_virt =
-                (bar.base_addr + u64::from(config.table_offset)) as *mut MsixTableEntry;
-            // SAFETY: MMIO 访问
+                crate::privileged::mm::phys_to_virt(bar.base_addr + u64::from(config.table_offset))
+                    as *mut MsixTableEntry;
+            // SAFETY: 经高半区直射区别名访问 MSI-X Table MMIO
             unsafe {
                 let entry = &mut *table_virt.add(index as usize);
                 entry.vector_ctrl |= 1; // Mask
@@ -538,8 +542,9 @@ pub fn msix_unmask_vector(dev: &pci::PciDevice, config: &MsixConfig, index: u16)
         let bar = &dev.bars[config.table_bar as usize];
         if bar.bar_type == pci::BarType::Memory32 || bar.bar_type == pci::BarType::Memory64 {
             let table_virt =
-                (bar.base_addr + u64::from(config.table_offset)) as *mut MsixTableEntry;
-            // SAFETY: MMIO 访问
+                crate::privileged::mm::phys_to_virt(bar.base_addr + u64::from(config.table_offset))
+                    as *mut MsixTableEntry;
+            // SAFETY: 经高半区直射区别名访问 MSI-X Table MMIO
             unsafe {
                 let entry = &mut *table_virt.add(index as usize);
                 entry.vector_ctrl &= !1; // Unmask
