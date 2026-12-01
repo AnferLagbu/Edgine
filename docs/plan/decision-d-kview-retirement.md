@@ -387,8 +387,8 @@
 
 - **描述**：批次 8 只修了 `sys_bpf` 的用户指针直访；BPF 解释器 helper 的寄存器指针 provenance 仍未验证——`r2`/`r3` 来自被加载程序，验证器未做指针类型追踪，等价于 helper 可收任意标量当指针。
 - **方案**：为每个寄存器维护类型状态（未初始化 / 标量 / 映射值指针 / 栈指针），沿 MOV、ALU、LDX、STX、跳转传播；helper 调用按签名校验参数类型；映射值访问做边界检查；拒绝指针算术逃逸、未初始化使用、标量冒充指针。
-- **状态**：[]
-- **详情**：与批次 8 的 `bpf_syscall_user_pointers_go_through_copy_paths` 形状锁衔接；新增负测试覆盖伪造指针、标量传 helper、越界读写、未初始化寄存器；正测试覆盖合法 map lookup/update 与栈访问。该项属安全关键，独立于 K-1，可与 K-1c 评审并行但单独提交。
+- **状态**：`[X]`（2026-12-01 收口：寄存器类型/栈偏移追踪 + helper 参数签名 + 栈/ctx 宽度边界 + 运行时指针校验）
+- **详情**：`ebpf_verifier.rs` 的 `RegState` 增加 `stack_off`，`StackPtr` 显式记录相对 R10 的字节偏移，新增 `RegState::stack_ptr` / `ctx_ptr`；MOV 原样传播指针 provenance，ADD/SUB 立即数只对 `StackPtr` 调整偏移，寄存器运算、越界调整、CtxPtr 算术一律拒绝；ALU32 不得搬运或运算 64 位指针（`MOV32 cannot copy pointer` / `ALU32 on pointer`）；R10 只读规则扩到 `ST/STX/ALU/ALU64/LD/LDX` 的写 dst 面。`verify_ldx` / `verify_store` 按 `access_size`（W/H/B/DW）校验 `[base_off+off, +size)` 落在 `[R10-512, R10)`，ctx 按 ±4096 窗口校验；从 Scalar/NotInit 加载、写入 Scalar、STX 源未初始化均拒绝。helper 签名改为 `ArgKind::{Scalar,Pointer}`：`MAP_UPDATE_ELEM=[Scalar,Pointer,Pointer]`、`MAP_LOOKUP/DELETE_ELEM=[Scalar,Pointer]`、`TRACE_PRINTK=[Pointer,Scalar,Scalar]`、无参 helper `=[]`；指针参数只接受栈内 `StackPtr` 或 `CtxPtr`，标量冒充直接拒绝，调用后 R0 置标量。运行时 `BpfHelperArgs` 增加 `stack_base` / `stack_top` / `ctx_data`，新增 `arg_bytes` 做 `[ptr, ptr+len)` 的整体边界校验；MAP_LOOKUP/UPDATE/DELETE 的 key/value 全部经 `arg_bytes`，非法指针返回 `-1` 而非解引用。测试：验证器内联 **39** 例（原 27，新增标量冒充 key、栈/ctx 指针接受、越界、宽度、写标量、ALU32 指针、MOV32 指针等负例），`privileged/debug/ebpf.rs` **2** 例（合法栈 key 返回 1；越界 key 返回 `u64::MAX` 且不解引用），host `bpf_verifier_types_shape_test` **4** 例。**门禁**：`make test-unit` **300/300**、`make test-host` **1723/1723**、`make test-kernel-host` **1433/1433 = 12 + 758 + 663**、QEMU x86 **1/1**、QEMU aarch64 **1/1**、`./ci/build.sh all` **6/0**、`ci/audit.sh full` **PASS（档位 full / 0 未执行腿）**、`ci-rustdoc` **PASS（双架构）**。**边界**：`MAP_LOOKUP_ELEM` 当前运行时仍返回 0/1 状态码，不返回 map value 指针，故本 ABI 下没有 `MapValuePtr` 生产者，`helper_args` 注释登记为未来扩展；ctx 访问为验证器静态 ±4096 窗口，不含 map value 生命周期面。该项属安全关键，独立于 K-1，可与 K-1c 评审并行但单独提交。
 
 ### K-4：P8 用户线程 control flow 落到 RIP=0
 
@@ -409,7 +409,7 @@
 | 4 | K-1c 全局内核页表切换 + 删除 per-process kview | P1 | 窗口 2 | K-1a/b | 无 per-process kview；K-1c 验收全过 |
 | 5 | K-2 批量 pin 写入（已完成 2026-12-01） | P2 | 窗口 2（与 K-1c 评审并行，独立提交） | 无 | 写路径无裸翻译；unmap 两侧腿/跨页/跨 2 MiB/失败零写通过；性能按结构性证据记录 |
 | 6 | K-1d per-CPU entry area + GDT/TSS 搬迁（已完成 2026-12-01） | P2 | 窗口 3 | K-1c | entry area 双映射；`map_gdt_head_identity` 零引用；`PML4[511]` 退役后 KPTI 全绿 |
-| 7 | K-3 BPF 验证器类型追踪 | P2 | 窗口 3 | K-2 后 | 类型状态 + helper 签名校验 + 负测试 |
+| 7 | K-3 BPF 验证器类型追踪（已完成 2026-12-01） | P2 | 窗口 3 | K-2 后 | 类型状态 + helper 签名校验 + 负测试 |
 | 8 | K-1e runtime 低半区归零（已完成 2026-12-01） | P2 | 窗口 4 | K-1d | 低半区内核恒等为零；boot 表退役；MMIO/ACPI 全走 `phys_to_virt` |
 | 9 | K-1f 收口 + 孤儿 boot 页清零补片（已完成 2026-12-01） | P1 | 窗口 4 | K-1e | 旧符号/链接槽零引用；`pd_low2..pd_low4` 物理清零；全门槛 0 ✗ |
 | 10 | B 批 TSS.RSP0→entry stack + 用户出口 trampoline（已完成 2026-12-01） | P1 | 窗口 6 | K-1f | RSP0 固定 entry stack；任务内核栈页不进用户页表；QEMU 全量判据 1/1；全门槛 0 ✗ |

@@ -51,6 +51,8 @@ enum RegType {
 struct RegState {
     r#type: RegType,
     range: Option<(u64, u64)>,
+    /// `StackPtr` 相对 R10 的字节偏移 (R10 自身为 0, 栈内为负).
+    stack_off: i32,
 }
 
 impl RegState {
@@ -58,12 +60,14 @@ impl RegState {
         Self {
             r#type: RegType::NotInit,
             range: None,
+            stack_off: 0,
         }
     }
     fn scalar() -> Self {
         Self {
             r#type: RegType::Scalar,
             range: None,
+            stack_off: 0,
         }
     }
     /// 已知单点常量值 (用于溢出检测)
@@ -71,6 +75,7 @@ impl RegState {
         Self {
             r#type: RegType::Scalar,
             range: Some((v, v)),
+            stack_off: 0,
         }
     }
     /// 以已知范围构造
@@ -78,6 +83,23 @@ impl RegState {
         Self {
             r#type: RegType::Scalar,
             range,
+            stack_off: 0,
+        }
+    }
+    /// 栈指针, `off` 相对 R10 (0 = 栈顶, 栈内为负).
+    fn stack_ptr(off: i32) -> Self {
+        Self {
+            r#type: RegType::StackPtr,
+            range: None,
+            stack_off: off,
+        }
+    }
+    /// 上下文指针 (R1 入口状态).
+    fn ctx_ptr() -> Self {
+        Self {
+            r#type: RegType::CtxPtr,
+            range: None,
+            stack_off: 0,
         }
     }
 }
@@ -105,6 +127,10 @@ mod opcode {
     pub const JMP: u8 = 0x05;
     pub const JMP32: u8 = 0x06;
     pub const ALU64: u8 = 0x07;
+    pub const W: u8 = 0x00; // 访问宽度: 32 位
+    pub const H: u8 = 0x08; // 访问宽度: 16 位
+    pub const B: u8 = 0x10; // 访问宽度: 8 位
+    pub const DW: u8 = 0x18; // 访问宽度: 64 位
     pub const MOV: u8 = 0xb0; // ALU 操作子码
     pub const ADD: u8 = 0x00; // ALU 操作子码
     pub const SUB: u8 = 0x10; // ALU 操作子码
@@ -116,6 +142,7 @@ mod opcode {
 }
 
 mod reg {
+    pub const R0: usize = 0;
     pub const R1: usize = 1;
     pub const R10: usize = 10;
 }
@@ -130,16 +157,26 @@ mod helper_id {
     pub const MAP_DELETE_ELEM: u32 = 3;
 }
 
-/// B07-18: helper 签名 — 每个 helper 最少需要的已初始化参数寄存器数.
-///
-/// 按 helper 的实际参数契约 (R1=map/R2=key/R3=value 等), 校验调用前
-/// R1..Rn 全部已初始化, 拒绝参数缺失 (原实现 R2-R5 未初始化仅 break 不拒绝).
-fn helper_min_args(id: u32) -> usize {
+/// Helper 参数类型契约 (K-3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ArgKind {
+    /// map FD / 长度 / 标量参数.
+    Scalar,
+    /// 指向栈或上下文的指针.
+    Pointer,
+}
+
+/// 每个 helper 的参数类型 (R1..Rn). 当前 ABI 中 map lookup 只返回状态码,
+/// 不返回 map value 指针, 故暂无 `MapValuePtr` 生产者; 若未来新增, 必须同步
+/// 加入该类型与生命周期规则, 不能直接复用 `Scalar`.
+fn helper_args(id: u32) -> &'static [ArgKind] {
     match id {
-        helper_id::MAP_UPDATE_ELEM => 3, // R1=map, R2=key, R3=value
-        helper_id::MAP_LOOKUP_ELEM | helper_id::MAP_DELETE_ELEM => 2, // R1=map, R2=key
-        helper_id::TRACE_PRINTK => 1,    // R1=fmt
-        _ => 0,                          // KTIME_GET_NS / GET_SMP_PROCESSOR 无参数
+        helper_id::MAP_UPDATE_ELEM => &[ArgKind::Scalar, ArgKind::Pointer, ArgKind::Pointer],
+        helper_id::MAP_LOOKUP_ELEM | helper_id::MAP_DELETE_ELEM => {
+            &[ArgKind::Scalar, ArgKind::Pointer]
+        }
+        helper_id::TRACE_PRINTK => &[ArgKind::Pointer, ArgKind::Scalar, ArgKind::Scalar],
+        _ => &[],
     }
 }
 
@@ -193,14 +230,8 @@ impl BpfVerifier for StandardBpfVerifier {
 
         // 初始化寄存器状态
         let mut regs = [RegState::new(); BPF_REG_NUM];
-        regs[reg::R1] = RegState {
-            r#type: RegType::CtxPtr,
-            range: None,
-        };
-        regs[reg::R10] = RegState {
-            r#type: RegType::StackPtr,
-            range: None,
-        };
+        regs[reg::R1] = RegState::ctx_ptr();
+        regs[reg::R10] = RegState::stack_ptr(0);
 
         // 逐条验证
         let mut visited = [false; BPF_MAX_INSNS as usize];
@@ -239,6 +270,59 @@ fn verify_program_checks(prog: &BpfProg) -> Option<VerifyResult> {
     None
 }
 
+/// 取 LDX/ST/STX 的访问宽度 (字节); 未知宽度返回 `None`.
+fn access_size(op: u8) -> Option<usize> {
+    match op & 0x18 {
+        opcode::W => Some(4),
+        opcode::H => Some(2),
+        opcode::B => Some(1),
+        opcode::DW => Some(8),
+        _ => None,
+    }
+}
+
+/// 栈指针访问是否落在 `[R10-512, R10)` 内 (含访问宽度, 不允许越过栈顶).
+fn stack_access_ok(stack_off: i32, insn_off: i16, size: usize) -> bool {
+    let Some(eff) = stack_off.checked_add(i32::from(insn_off)) else {
+        return false;
+    };
+    let Ok(size_i32) = i32::try_from(size) else {
+        return false;
+    };
+    let Some(end) = eff.checked_add(size_i32) else {
+        return false;
+    };
+    eff >= -(i32::try_from(BPF_STACK_SIZE).unwrap_or(i32::MAX)) && end <= 0
+}
+
+/// 上下文指针访问边界 (简化: 统一按 ±4096 上下文窗口).
+fn ctx_access_ok(insn_off: i16, size: usize) -> bool {
+    let Ok(size_i32) = i32::try_from(size) else {
+        return false;
+    };
+    i32::from(insn_off) >= -4096
+        && i32::from(insn_off)
+            .checked_add(size_i32)
+            .is_some_and(|end| end <= 4096)
+}
+
+/// 栈指针的 ADD/SUB 立即数调整; 越界/寄存器运算返回 `None`.
+fn adjust_stack_ptr(state: RegState, op_low: u8, imm: i32) -> Option<RegState> {
+    let base = i64::from(state.stack_off);
+    let delta = i64::from(imm);
+    let next = match op_low {
+        opcode::ADD => base.checked_add(delta)?,
+        opcode::SUB => base.checked_sub(delta)?,
+        _ => return None,
+    };
+    let next = i32::try_from(next).ok()?;
+    if next <= 0 && next >= -(i32::try_from(BPF_STACK_SIZE).unwrap_or(i32::MAX)) {
+        Some(RegState::stack_ptr(next))
+    } else {
+        None
+    }
+}
+
 /// 单条指令验证 (规则 2/7 前置检查, 之后按指令类别分派)
 fn verify_insn(
     regs: &mut [RegState; BPF_REG_NUM],
@@ -256,13 +340,12 @@ fn verify_insn(
         ));
     }
 
-    // 规则 7: R10 只读
+    // 规则 7: R10 只读 (帧指针只能作为基址, 不能被任何写寄存器指令改写).
     if dst == reg::R10
-        && insn.class() != opcode::ALU
-        && insn.class() != opcode::ALU64
-        && insn.class() != opcode::JMP
-        && insn.class() != opcode::JMP32
-        && (insn.class() == opcode::ST || insn.class() == opcode::STX)
+        && matches!(
+            insn.class(),
+            opcode::ST | opcode::STX | opcode::ALU | opcode::ALU64 | opcode::LD | opcode::LDX
+        )
     {
         return Err(VerifyResult::Err(
             alloc::format!("write to R10 (frame pointer) at pc={pc}").into_bytes(),
@@ -291,7 +374,7 @@ fn verify_insn(
 
     // ST/STX: 存储操作
     if class == opcode::ST || class == opcode::STX {
-        verify_store(regs, pc, dst, src, class)?;
+        verify_store(regs, pc, insn, dst, src, class)?;
     }
 
     Ok(())
@@ -369,7 +452,7 @@ fn count_backward_jump(pc: usize, insn: BpfInsn, path_depth: &mut u32) -> Result
     Ok(())
 }
 
-/// Helper 调用验证 (规则 8: R1 已初始化; 规则 12: 按签名校验 R1..Rn 已初始化)
+/// Helper 调用验证 (K-3: 按签名校验标量/指针类型, 拒绝标量冒充指针).
 fn verify_helper_call(
     regs: &mut [RegState; BPF_REG_NUM],
     pc: usize,
@@ -381,28 +464,38 @@ fn verify_helper_call(
             alloc::format!("unknown helper {helper_id} at pc={pc}").into_bytes(),
         ));
     }
-    // EBPF-3 规则 8: helper 调用前 R1 必须已初始化
-    // 简化策略: 仅要求 R1 初始化 (即非 NotInit), 不深究类型
-    // (实际 BPF verifier 会按 helper 签名校验参数类型, 此处简化)
-    if regs[reg::R1].r#type == RegType::NotInit {
-        return Err(VerifyResult::Err(
-            alloc::format!("helper call at pc={pc} with uninitialized R1").into_bytes(),
-        ));
-    }
-    // B07-18 规则 12: 按 helper 签名校验 R1..Rn 已初始化.
-    // 原实现 R2-R5 未初始化仅 break (不拒绝), 恶意程序可绕过
-    // 参数契约调用 helper (如 map 操作缺 key 指针).
-    let min_args = helper_min_args(helper_id);
-    for (arg_reg, reg_state) in regs.iter().enumerate().skip(1).take(min_args) {
-        if reg_state.r#type == RegType::NotInit {
-            return Err(VerifyResult::Err(
-                alloc::format!("helper {helper_id} at pc={pc} requires R{arg_reg} initialized")
-                    .into_bytes(),
-            ));
+    for (idx, kind) in helper_args(helper_id).iter().enumerate() {
+        let arg_reg = idx + 1;
+        let state = regs[arg_reg];
+        match kind {
+            ArgKind::Scalar => {
+                if state.r#type != RegType::Scalar {
+                    return Err(VerifyResult::Err(
+                        alloc::format!(
+                            "helper {helper_id} at pc={pc} requires R{arg_reg} scalar, got {:?}",
+                            state.r#type
+                        )
+                        .into_bytes(),
+                    ));
+                }
+            }
+            ArgKind::Pointer => match state.r#type {
+                RegType::StackPtr if state.stack_off < 0 => {}
+                RegType::CtxPtr => {}
+                _ => {
+                    return Err(VerifyResult::Err(
+                        alloc::format!(
+                            "helper {helper_id} at pc={pc} requires R{arg_reg} pointer, got {:?}",
+                            state.r#type
+                        )
+                        .into_bytes(),
+                    ));
+                }
+            },
         }
     }
-    // 调用后 R1 视为已初始化的标量
-    regs[reg::R1] = RegState::scalar();
+    // 调用后 R0 为标量返回值; R1..R5 由 helper 语义决定, 当前不假设仍为指针.
+    regs[reg::R0] = RegState::scalar();
     Ok(())
 }
 
@@ -416,56 +509,82 @@ fn verify_alu(
     class: u8,
 ) -> Result<(), VerifyResult> {
     let op_low = insn.op & 0xf0;
-    // MOV 是写 dst 而非读 dst (MOV imm 即为寄存器初始化), 故不要求 dst 已初始化;
-    // 其余 ALU 运算读 dst, 要求已初始化.
-    // (原实现先判 dst NotInit 再判 MOV, 使 `MOV R0, 1` 等全部被误拒;
-    //  2026-09-24 UT-06 修复)
-    if op_low != opcode::MOV && regs[dst].r#type == RegType::NotInit {
-        return Err(VerifyResult::Err(
-            alloc::format!("use of uninitialized R{dst} at pc={pc}").into_bytes(),
-        ));
-    }
+    let src_is_reg = (insn.op & opcode::X) != 0;
+    // MOV 是写 dst 而非读 dst, 且必须原样复制指针类型; 先处理再走标量路径.
     if op_low == opcode::MOV {
-        if (insn.op & opcode::X) != 0 {
-            // MOV reg: 复制源类型
+        if src_is_reg {
             if regs[src].r#type == RegType::NotInit {
                 return Err(VerifyResult::Err(
                     alloc::format!("use of uninitialized R{src} at pc={pc}").into_bytes(),
                 ));
             }
-            regs[dst] = regs[src];
-        } else {
-            // B07-18: MOV imm 记录单点常量范围 (供后续 ALU 溢出检测)
-            regs[dst] = RegState::const_value(crate::functions::intcast::u64_from_i32(insn.imm));
-        }
-    } else {
-        // B07-18 规则 13: ALU64 单点常量运算溢出检测.
-        // 原实现一律置 Scalar, 无法拦截 u64::MAX+1 等常量折叠溢出.
-        if class == opcode::ALU64 {
-            let src_is_reg = (insn.op & opcode::X) != 0;
-            if src_is_reg && regs[src].r#type == RegType::NotInit {
+            // 32 位 MOV 会截断指针高 32 位, 不能保留指针 provenance.
+            if class != opcode::ALU64
+                && matches!(regs[src].r#type, RegType::StackPtr | RegType::CtxPtr)
+            {
                 return Err(VerifyResult::Err(
-                    alloc::format!("use of uninitialized R{src} at pc={pc}").into_bytes(),
+                    alloc::format!("MOV32 cannot copy pointer at pc={pc}").into_bytes(),
                 ));
             }
-            match alu_checked_range(
-                op_low,
-                regs[dst].range,
-                regs[src].range,
-                src_is_reg,
-                insn.imm,
-            ) {
-                Ok(range) => regs[dst] = RegState::with_range(range),
-                Err(()) => {
-                    return Err(VerifyResult::Err(
-                        alloc::format!("ALU overflow at pc={pc}").into_bytes(),
-                    ));
-                }
-            }
+            regs[dst] = regs[src];
         } else {
-            // ALU32: 32 位截断运算, 结果范围未知
-            regs[dst] = RegState::scalar();
+            regs[dst] = RegState::const_value(crate::functions::intcast::u64_from_i32(insn.imm));
         }
+        return Ok(());
+    }
+
+    // 指针只能做受限的栈偏移加减; 任何寄存器运算或对 CtxPtr 的算术都拒绝.
+    let dst_is_ptr = matches!(regs[dst].r#type, RegType::StackPtr | RegType::CtxPtr);
+    let src_is_ptr = src_is_reg && matches!(regs[src].r#type, RegType::StackPtr | RegType::CtxPtr);
+    // 32 位 ALU 会截断 64 位指针, 任何指针参与 ALU32 都必须拒绝.
+    if class != opcode::ALU64 && (dst_is_ptr || src_is_ptr) {
+        return Err(VerifyResult::Err(
+            alloc::format!("ALU32 on pointer at pc={pc}").into_bytes(),
+        ));
+    }
+    if dst_is_ptr || src_is_ptr {
+        if regs[dst].r#type == RegType::StackPtr
+            && !src_is_reg
+            && let Some(next) = adjust_stack_ptr(regs[dst], op_low, insn.imm)
+        {
+            regs[dst] = next;
+            return Ok(());
+        }
+        return Err(VerifyResult::Err(
+            alloc::format!("invalid pointer arithmetic at pc={pc}").into_bytes(),
+        ));
+    }
+
+    if regs[dst].r#type == RegType::NotInit {
+        return Err(VerifyResult::Err(
+            alloc::format!("use of uninitialized R{dst} at pc={pc}").into_bytes(),
+        ));
+    }
+    if src_is_reg && regs[src].r#type == RegType::NotInit {
+        return Err(VerifyResult::Err(
+            alloc::format!("use of uninitialized R{src} at pc={pc}").into_bytes(),
+        ));
+    }
+
+    // B07-18 规则 13: ALU64 单点常量运算溢出检测.
+    if class == opcode::ALU64 {
+        match alu_checked_range(
+            op_low,
+            regs[dst].range,
+            regs[src].range,
+            src_is_reg,
+            insn.imm,
+        ) {
+            Ok(range) => regs[dst] = RegState::with_range(range),
+            Err(()) => {
+                return Err(VerifyResult::Err(
+                    alloc::format!("ALU overflow at pc={pc}").into_bytes(),
+                ));
+            }
+        }
+    } else {
+        // ALU32: 32 位截断运算, 结果范围未知.
+        regs[dst] = RegState::scalar();
     }
     Ok(())
 }
@@ -489,7 +608,7 @@ fn verify_ld(
     Ok(())
 }
 
-/// LDX 验证 (规则 10: 源必须是已知指针; 规则 14: 栈读偏移深度)
+/// LDX 验证 (规则 10: 源必须是已知指针; 规则 14: 按访问宽度做栈/上下文边界).
 fn verify_ldx(
     regs: &mut [RegState; BPF_REG_NUM],
     pc: usize,
@@ -502,19 +621,18 @@ fn verify_ldx(
             alloc::format!("use of uninitialized R{src} at pc={pc}").into_bytes(),
         ));
     }
-    // EBPF-4 规则 10: LDX 加载要求 src 必须是已知指针 (StackPtr 或 MapValue)
-    // 简化: 拒绝从 scalar 加载 (避免将标量当指针)
+    let Some(size) = access_size(insn.op) else {
+        return Err(VerifyResult::Err(
+            alloc::format!("LDX with invalid width at pc={pc}").into_bytes(),
+        ));
+    };
     match regs[src].r#type {
         RegType::StackPtr => {
-            // B07-18 规则 14: 栈读偏移深度验证 — R10 基地址的 off
-            // 必须在 [-BPF_STACK_SIZE, 0] (R10 指向栈底+512, 负偏移访问栈内).
-            // 原实现不校验 off, 恶意程序可 [R10+large] 越界读.
-            if insn.off < -crate::functions::intcast::low_i16_from_usize(BPF_STACK_SIZE)
-                || insn.off > 0
-            {
+            if !stack_access_ok(regs[src].stack_off, insn.off, size) {
                 return Err(VerifyResult::Err(
                     alloc::format!(
-                        "stack load offset out of range at pc={pc}: off={}",
+                        "stack load out of range at pc={pc}: base_off={} off={} size={size}",
+                        regs[src].stack_off,
                         insn.off
                     )
                     .into_bytes(),
@@ -522,7 +640,12 @@ fn verify_ldx(
             }
         }
         RegType::CtxPtr => {
-            // 合法: 已知指针
+            if !ctx_access_ok(insn.off, size) {
+                return Err(VerifyResult::Err(
+                    alloc::format!("ctx load out of range at pc={pc}: off={}", insn.off)
+                        .into_bytes(),
+                ));
+            }
         }
         _ => {
             return Err(VerifyResult::Err(
@@ -540,10 +663,11 @@ fn verify_ldx(
     Ok(())
 }
 
-/// ST/STX 验证 (目标必须是可以写指针, STX 源必须已初始化)
+/// ST/STX 验证 (目标必须是可以写指针, 访问必须落在栈/上下文边界内).
 fn verify_store(
     regs: &[RegState; BPF_REG_NUM],
     pc: usize,
+    insn: BpfInsn,
     dst: usize,
     src: usize,
     class: u8,
@@ -553,9 +677,32 @@ fn verify_store(
             alloc::format!("store to uninitialized R{dst} at pc={pc}").into_bytes(),
         ));
     }
+    let Some(size) = access_size(insn.op) else {
+        return Err(VerifyResult::Err(
+            alloc::format!("store with invalid width at pc={pc}").into_bytes(),
+        ));
+    };
     match regs[dst].r#type {
-        // StackPtr/CtxPtr: 允许写入
-        RegType::StackPtr | RegType::CtxPtr => {}
+        RegType::StackPtr => {
+            if !stack_access_ok(regs[dst].stack_off, insn.off, size) {
+                return Err(VerifyResult::Err(
+                    alloc::format!(
+                        "stack store out of range at pc={pc}: base_off={} off={} size={size}",
+                        regs[dst].stack_off,
+                        insn.off
+                    )
+                    .into_bytes(),
+                ));
+            }
+        }
+        RegType::CtxPtr => {
+            if !ctx_access_ok(insn.off, size) {
+                return Err(VerifyResult::Err(
+                    alloc::format!("ctx store out of range at pc={pc}: off={}", insn.off)
+                        .into_bytes(),
+                ));
+            }
+        }
         _ => {
             return Err(VerifyResult::Err(
                 alloc::format!(
@@ -781,6 +928,8 @@ mod tests {
                 0,
                 helper_id::KTIME_GET_NS as i32,
             ),
+            make_insn(opcode::ALU64 | opcode::MOV, 2, 0, 0, 0),
+            make_insn(opcode::ALU64 | opcode::MOV, 3, 0, 0, 0),
             make_insn(
                 opcode::JMP | opcode::CALL,
                 0,
@@ -818,12 +967,16 @@ mod tests {
             match h as u32 {
                 helper_id::MAP_UPDATE_ELEM => {
                     insns.push(make_insn(opcode::ALU64 | opcode::MOV, 1, 0, 0, 0));
-                    insns.push(make_insn(opcode::ALU64 | opcode::MOV, 2, 0, 0, 0));
-                    insns.push(make_insn(opcode::ALU64 | opcode::MOV, 3, 0, 0, 0));
+                    insns.extend(stack_ptr_reg(2, -8));
+                    insns.extend(stack_ptr_reg(3, -16));
                 }
                 helper_id::MAP_LOOKUP_ELEM | helper_id::MAP_DELETE_ELEM => {
                     insns.push(make_insn(opcode::ALU64 | opcode::MOV, 1, 0, 0, 0));
+                    insns.extend(stack_ptr_reg(2, -8));
+                }
+                helper_id::TRACE_PRINTK => {
                     insns.push(make_insn(opcode::ALU64 | opcode::MOV, 2, 0, 0, 0));
+                    insns.push(make_insn(opcode::ALU64 | opcode::MOV, 3, 0, 0, 0));
                 }
                 _ => {}
             }
@@ -932,16 +1085,30 @@ mod tests {
         assert!(matches!(result, VerifyResult::Err(_)));
     }
 
-    /// 合法: LDX 从 R10 (StackPtr) 加载 (栈读)
+    /// 合法: LDX 从 R10 (StackPtr) 的栈内偏移加载
     #[test]
     fn test_ebpf_4_ldx_from_stack_ptr_ok() {
-        // LDX R0 = [R10+0] (从栈指针加载, 合法)
+        // LDX R0 = [R10-8] (从栈指针加载, 合法)
         let insns = vec![
-            make_insn(opcode::LDX, 0, 10, 0, 0), // R0 = [R10+0]
+            make_insn(opcode::LDX, 0, 10, -8, 0), // R0 = [R10-8]
             make_insn(opcode::JMP | opcode::EXIT, 0, 0, 0, 0),
         ];
         let prog = make_prog(insns);
         assert!(matches!(STANDARD_VERIFIER.verify(&prog), VerifyResult::Ok));
+    }
+
+    /// 回归: R10 指向栈顶之后, [R10+0] 读 4 字节必须拒绝.
+    #[test]
+    fn test_ebpf_4_ldx_at_stack_top_rejected() {
+        let insns = vec![
+            make_insn(opcode::LDX, 0, 10, 0, 0),
+            make_insn(opcode::JMP | opcode::EXIT, 0, 0, 0, 0),
+        ];
+        let prog = make_prog(insns);
+        assert!(matches!(
+            STANDARD_VERIFIER.verify(&prog),
+            VerifyResult::Err(_)
+        ));
     }
 
     // EBPF-6 规则 11: helper 调用前 R1-R5 (弱化: 仅文档化, 不强制)
@@ -1024,6 +1191,33 @@ mod tests {
         );
     }
 
+    // K-3 回归: 32 位 MOV 不能复制 64 位指针 (高 32 位被截断).
+    #[test]
+    fn test_mov32_pointer_rejected() {
+        let insns = vec![
+            make_insn(opcode::ALU | opcode::MOV | opcode::X, 3, 10, 0, 0), // MOV32 R3, R10
+            make_insn(opcode::JMP | opcode::EXIT, 0, 0, 0, 0),
+        ];
+        let prog = make_prog(insns);
+        assert!(matches!(
+            STANDARD_VERIFIER.verify(&prog),
+            VerifyResult::Err(_)
+        ));
+    }
+
+    // K-3 回归: 32 位 ALU 不能调整栈指针 (解释器会截断 R10).
+    #[test]
+    fn test_alu32_stack_pointer_arithmetic_rejected() {
+        let mut insns = stack_ptr_reg(2, -8);
+        insns.push(make_insn(opcode::ALU | opcode::ADD, 2, 0, 0, -8));
+        insns.push(make_insn(opcode::JMP | opcode::EXIT, 0, 0, 0, 0));
+        let prog = make_prog(insns);
+        assert!(matches!(
+            STANDARD_VERIFIER.verify(&prog),
+            VerifyResult::Err(_)
+        ));
+    }
+
     // B07-18 回归: helper 参数缺失被拒绝 (MAP_LOOKUP_ELEM 缺 R2=key)
     #[test]
     fn test_helper_missing_arg_rejected() {
@@ -1045,5 +1239,179 @@ mod tests {
             matches!(result, VerifyResult::Err(_)),
             "helper missing required arg should be rejected"
         );
+    }
+
+    // K-3: 指针 provenance 与 helper 签名类型.
+
+    fn stack_ptr_reg(reg: u8, off: i32) -> Vec<BpfInsn> {
+        vec![
+            make_insn(opcode::ALU64 | opcode::MOV | opcode::X, reg, 10, 0, 0),
+            make_insn(opcode::ALU64 | opcode::ADD, reg, 0, 0, off),
+        ]
+    }
+
+    #[test]
+    fn test_helper_scalar_as_key_pointer_rejected() {
+        // R1=0 (scalar map fd); R2=0 (scalar) 冒充 key 指针 → 拒绝
+        let insns = vec![
+            make_insn(opcode::ALU64 | opcode::MOV, 1, 0, 0, 0),
+            make_insn(opcode::ALU64 | opcode::MOV, 2, 0, 0, 0),
+            make_insn(
+                opcode::JMP | opcode::CALL,
+                0,
+                0,
+                0,
+                helper_id::MAP_LOOKUP_ELEM as i32,
+            ),
+            make_insn(opcode::JMP | opcode::EXIT, 0, 0, 0, 0),
+        ];
+        let prog = make_prog(insns);
+        assert!(matches!(
+            STANDARD_VERIFIER.verify(&prog),
+            VerifyResult::Err(_)
+        ));
+    }
+
+    #[test]
+    fn test_helper_stack_pointer_key_accepted() {
+        let mut insns = vec![make_insn(opcode::ALU64 | opcode::MOV, 1, 0, 0, 0)];
+        insns.extend(stack_ptr_reg(2, -8));
+        insns.push(make_insn(
+            opcode::JMP | opcode::CALL,
+            0,
+            0,
+            0,
+            helper_id::MAP_LOOKUP_ELEM as i32,
+        ));
+        insns.push(make_insn(opcode::JMP | opcode::EXIT, 0, 0, 0, 0));
+        let prog = make_prog(insns);
+        assert!(matches!(STANDARD_VERIFIER.verify(&prog), VerifyResult::Ok));
+    }
+
+    #[test]
+    fn test_helper_ctx_pointer_key_accepted() {
+        // R2 = R1 (CtxPtr), R1 = 0 (scalar map fd)
+        let insns = vec![
+            make_insn(opcode::ALU64 | opcode::MOV | opcode::X, 2, 1, 0, 0),
+            make_insn(opcode::ALU64 | opcode::MOV, 1, 0, 0, 0),
+            make_insn(
+                opcode::JMP | opcode::CALL,
+                0,
+                0,
+                0,
+                helper_id::MAP_LOOKUP_ELEM as i32,
+            ),
+            make_insn(opcode::JMP | opcode::EXIT, 0, 0, 0, 0),
+        ];
+        let prog = make_prog(insns);
+        assert!(matches!(STANDARD_VERIFIER.verify(&prog), VerifyResult::Ok));
+    }
+
+    #[test]
+    fn test_helper_update_requires_value_pointer() {
+        // R1=0 scalar; R2 栈指针; R3=0 scalar → 拒绝 (value 必须是指针)
+        let mut insns = vec![make_insn(opcode::ALU64 | opcode::MOV, 1, 0, 0, 0)];
+        insns.extend(stack_ptr_reg(2, -8));
+        insns.push(make_insn(opcode::ALU64 | opcode::MOV, 3, 0, 0, 0));
+        insns.push(make_insn(
+            opcode::JMP | opcode::CALL,
+            0,
+            0,
+            0,
+            helper_id::MAP_UPDATE_ELEM as i32,
+        ));
+        insns.push(make_insn(opcode::JMP | opcode::EXIT, 0, 0, 0, 0));
+        let prog = make_prog(insns);
+        assert!(matches!(
+            STANDARD_VERIFIER.verify(&prog),
+            VerifyResult::Err(_)
+        ));
+    }
+
+    #[test]
+    fn test_stack_pointer_escape_rejected() {
+        // R2 = R10; R2 += 8 → 越过栈顶, 拒绝
+        let insns = vec![
+            make_insn(opcode::ALU64 | opcode::MOV | opcode::X, 2, 10, 0, 0),
+            make_insn(opcode::ALU64 | opcode::ADD, 2, 0, 0, 8),
+            make_insn(opcode::JMP | opcode::EXIT, 0, 0, 0, 0),
+        ];
+        let prog = make_prog(insns);
+        assert!(matches!(
+            STANDARD_VERIFIER.verify(&prog),
+            VerifyResult::Err(_)
+        ));
+    }
+
+    #[test]
+    fn test_stack_access_width_bounds() {
+        // [R10-4] 读 8 字节越过栈顶 → 拒绝
+        let bad = vec![
+            make_insn(opcode::LDX | opcode::DW, 0, 10, -4, 0),
+            make_insn(opcode::JMP | opcode::EXIT, 0, 0, 0, 0),
+        ];
+        assert!(matches!(
+            STANDARD_VERIFIER.verify(&make_prog(bad)),
+            VerifyResult::Err(_)
+        ));
+        // [R10-8] 读 8 字节恰好落在栈内 → 接受
+        let good = vec![
+            make_insn(opcode::LDX | opcode::DW, 0, 10, -8, 0),
+            make_insn(opcode::JMP | opcode::EXIT, 0, 0, 0, 0),
+        ];
+        assert!(matches!(
+            STANDARD_VERIFIER.verify(&make_prog(good)),
+            VerifyResult::Ok
+        ));
+    }
+
+    #[test]
+    fn test_store_to_scalar_rejected() {
+        // R1=0 scalar; STX [R1+0] = R0 → 拒绝
+        let insns = vec![
+            make_insn(opcode::ALU64 | opcode::MOV, 1, 0, 0, 0),
+            make_insn(opcode::ALU64 | opcode::MOV, 0, 0, 0, 1),
+            make_insn(opcode::STX, 1, 0, 0, 0),
+            make_insn(opcode::JMP | opcode::EXIT, 0, 0, 0, 0),
+        ];
+        let prog = make_prog(insns);
+        assert!(matches!(
+            STANDARD_VERIFIER.verify(&prog),
+            VerifyResult::Err(_)
+        ));
+    }
+
+    #[test]
+    fn test_trace_printk_missing_arg_rejected() {
+        // R1 是合法 CtxPtr, 但 R2/R3 未初始化 → 拒绝
+        let insns = vec![
+            make_insn(
+                opcode::JMP | opcode::CALL,
+                0,
+                0,
+                0,
+                helper_id::TRACE_PRINTK as i32,
+            ),
+            make_insn(opcode::JMP | opcode::EXIT, 0, 0, 0, 0),
+        ];
+        let prog = make_prog(insns);
+        assert!(matches!(
+            STANDARD_VERIFIER.verify(&prog),
+            VerifyResult::Err(_)
+        ));
+    }
+
+    #[test]
+    fn test_alu_write_to_r10_rejected() {
+        // R10 不能被 ALU 改写 (原规则只拦 ST/STX).
+        let insns = vec![
+            make_insn(opcode::ALU64 | opcode::ADD, 10, 0, 0, -8),
+            make_insn(opcode::JMP | opcode::EXIT, 0, 0, 0, 0),
+        ];
+        let prog = make_prog(insns);
+        assert!(matches!(
+            STANDARD_VERIFIER.verify(&prog),
+            VerifyResult::Err(_)
+        ));
     }
 }

@@ -593,6 +593,33 @@ pub struct BpfHelperArgs<'a> {
     pub r3: u64,
     /// Map FD → `Arc<BpfMap>` 映射
     pub maps: &'a BTreeMap<u32, Arc<BpfMap>>,
+    /// 当前解释器栈的起始地址 (含).
+    pub stack_base: u64,
+    /// 当前解释器栈的结束地址 (不含).
+    pub stack_top: u64,
+    /// 当前程序上下文数据, helper 指针参数只允许落在此区间或栈内.
+    pub ctx_data: &'a [u8],
+}
+
+/// 校验 helper 指针参数并转为切片: 必须整体落在解释器栈或上下文中.
+fn arg_bytes<'a>(args: &'a BpfHelperArgs<'_>, ptr: u64, len: usize) -> Option<&'a [u8]> {
+    if len == 0 {
+        return Some(&[]);
+    }
+    let Ok(len_u64) = u64::try_from(len) else {
+        return None;
+    };
+    let end = ptr.checked_add(len_u64)?;
+    let in_stack = ptr >= args.stack_base && end <= args.stack_top;
+    let ctx_base = args.ctx_data.as_ptr() as u64;
+    let ctx_end = ctx_base.saturating_add(args.ctx_data.len() as u64);
+    let in_ctx = ptr >= ctx_base && end <= ctx_end;
+    if !in_stack && !in_ctx {
+        return None;
+    }
+    // SAFETY: 上面已确认 [ptr, ptr+len) 完整落在解释器栈或 ctx_data 内;
+    // 两者在 execute 调用期间均保持有效, 返回切片只在本函数内使用.
+    Some(unsafe { core::slice::from_raw_parts(ptr as *const u8, len) })
 }
 
 impl BpfHelper {
@@ -626,6 +653,7 @@ impl BpfHelper {
             r2,
             r3,
             maps,
+            ..
         } = *args;
         match id {
             helper_id::KTIME_GET_NS => {
@@ -659,14 +687,12 @@ impl BpfHelper {
             }
             helper_id::MAP_LOOKUP_ELEM => {
                 // r1 = map_fd, r2 = key_ptr
-                // 简化: 在内核态直接操作, 不做 copy_from_user
                 let map_fd = crate::privileged::glue::low_u32_from_u64(r1);
                 maps.get(&map_fd).map_or(0, |map| {
-                    // key 从 r2 指向的内存读取 (内核态直接访问)
                     let key_size = map.def().key_size as usize;
-                    let key_ptr = r2 as *const u8;
-                    // SAFETY: 验证器保证 key_ptr 指向有效内存, key_size 与 map 定义一致
-                    let key = unsafe { core::slice::from_raw_parts(key_ptr, key_size) };
+                    let Some(key) = arg_bytes(args, r2, key_size) else {
+                        return (-(1i64)).cast_unsigned();
+                    };
                     let mut value = alloc::vec![0u8; map.def().value_size as usize];
                     // 返回 1 表示找到 (简化: 不返回 value 指针)
                     u64::from(map.lookup(key, &mut value))
@@ -678,12 +704,11 @@ impl BpfHelper {
                 maps.get(&map_fd).map_or((-(1i64)).cast_unsigned(), |map| {
                     let key_size = map.def().key_size as usize;
                     let val_size = map.def().value_size as usize;
-                    let key_ptr = r2 as *const u8;
-                    let val_ptr = r3 as *const u8;
-                    // SAFETY: 验证器保证 key_ptr/val_ptr 指向有效内存, 大小与 map 定义一致
-                    let key = unsafe { core::slice::from_raw_parts(key_ptr, key_size) };
-                    // SAFETY: 同上
-                    let value = unsafe { core::slice::from_raw_parts(val_ptr, val_size) };
+                    let (Some(key), Some(value)) =
+                        (arg_bytes(args, r2, key_size), arg_bytes(args, r3, val_size))
+                    else {
+                        return (-(1i64)).cast_unsigned();
+                    };
                     if map.update(key, value) {
                         0
                     } else {
@@ -695,9 +720,9 @@ impl BpfHelper {
                 let map_fd = crate::privileged::glue::low_u32_from_u64(r1);
                 maps.get(&map_fd).map_or((-(1i64)).cast_unsigned(), |map| {
                     let key_size = map.def().key_size as usize;
-                    let key_ptr = r2 as *const u8;
-                    // SAFETY: 验证器保证 key_ptr 指向有效内存
-                    let key = unsafe { core::slice::from_raw_parts(key_ptr, key_size) };
+                    let Some(key) = arg_bytes(args, r2, key_size) else {
+                        return (-(1i64)).cast_unsigned();
+                    };
                     if map.delete(key) {
                         0
                     } else {
@@ -759,7 +784,7 @@ impl BpfInterpreter {
                     pc += 1;
                 }
                 opcode::JMP | opcode::JMP32 => {
-                    if let Some(next) = Self::exec_jmp(*insn, &mut regs, pc, ctx.maps) {
+                    if let Some(next) = Self::exec_jmp(*insn, &mut regs, pc, ctx.maps, ctx.data) {
                         pc = next;
                     } else {
                         break; // EXIT
@@ -1003,6 +1028,7 @@ impl BpfInterpreter {
         regs: &mut [u64; BPF_REG_NUM],
         pc: usize,
         maps: &BTreeMap<u32, Arc<BpfMap>>,
+        ctx_data: &[u8],
     ) -> Option<usize> {
         let dst = insn.dst() as usize;
         let src = insn.src() as usize;
@@ -1016,12 +1042,17 @@ impl BpfInterpreter {
             opcode::EXIT => None,
             opcode::CALL => {
                 let helper_id = insn.imm.cast_unsigned();
+                let stack_base = regs[reg::R10]
+                    .saturating_sub(u64::try_from(BPF_STACK_SIZE).unwrap_or(u64::MAX));
                 regs[reg::R0] = BpfHelper::execute(&BpfHelperArgs {
                     id: helper_id,
                     r1: regs[reg::R1],
                     r2: regs[reg::R2],
                     r3: regs[reg::R3],
                     maps,
+                    stack_base,
+                    stack_top: regs[reg::R10],
+                    ctx_data,
                 });
                 Some(pc + 1)
             }
@@ -1530,4 +1561,44 @@ fn bpf_cmd_prog_load(attr: u64, size: u64) -> i64 {
         });
     }
     bpf_subsystem().prog_load(pt, insns)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn lookup_with_key_ptr(key_ptr: u64, stack_base: u64) -> u64 {
+        let map = BpfMap::create(BpfMapType::Hash, 8, 8, 8).expect("map create");
+        assert!(map.update(&[0u8; 8], &[1u8; 8]));
+        let mut maps = BTreeMap::new();
+        maps.insert(0u32, Arc::new(map));
+        BpfHelper::execute(&BpfHelperArgs {
+            id: helper_id::MAP_LOOKUP_ELEM,
+            r1: 0,
+            r2: key_ptr,
+            r3: 0,
+            maps: &maps,
+            stack_base,
+            stack_top: stack_base + u64::try_from(BPF_STACK_SIZE).unwrap_or(u64::MAX),
+            ctx_data: &[],
+        })
+    }
+
+    #[test]
+    fn helper_map_lookup_accepts_stack_key_pointer() {
+        let mut stack = [0u8; BPF_STACK_SIZE];
+        let base = stack.as_mut_ptr() as u64;
+        // 8 字节 key 恰好落在栈内最后 8 字节.
+        assert_eq!(lookup_with_key_ptr(base + 504, base), 1);
+    }
+
+    #[test]
+    fn helper_map_lookup_rejects_out_of_bounds_key_pointer() {
+        let mut stack = [0u8; BPF_STACK_SIZE];
+        let base = stack.as_mut_ptr() as u64;
+        // 起始在栈内但 key 8 字节越过栈顶 → 必须返回 -1, 不得解引用.
+        assert_eq!(lookup_with_key_ptr(base + 505, base), u64::MAX);
+        // 完全在栈外的伪造指针同样拒绝.
+        assert_eq!(lookup_with_key_ptr(0xdead_beef, base), u64::MAX);
+    }
 }
