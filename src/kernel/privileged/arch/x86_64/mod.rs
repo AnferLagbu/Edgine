@@ -310,6 +310,8 @@ impl InterruptArch for X8664 {
         // K-1e: IDT 已切到高半区、boot 栈已在 boot.asm 切到高半区别名、
         // 低半区不再有任何执行面。此处清零全局根低半区内核镜像恒等，只保留
         // AP SIPI trampoline 的 0x8000 页（实模式按物理地址取指，无法改别名）。
+        // K-1f 补: 随后把 K-1e 已解除引用的 pd_low2..pd_low4 三页物理清零
+        // （此时尚无 AP 上线；pml4/pdpt_low/pd_low/pd_high* 仍是 runtime 根，不能清）。
         // 失败即 fail-closed：继续带低恒等运行会掩盖后续低半区残留访问。
         #[cfg(target_arch = "x86_64")]
         {
@@ -319,7 +321,7 @@ impl InterruptArch for X8664 {
                 "[K-1e] retire_boot_identity_low_half failed: global root low half not in boot-identity layout"
             );
             crate::klog_boot_info!(
-                "[MM] boot identity low half retired: only 0x8000 AP trampoline page remains"
+                "[MM] boot identity low half retired: only 0x8000 AP trampoline page remains; orphaned pd_low2..pd_low4 zeroed"
             );
         }
 

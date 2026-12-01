@@ -1295,21 +1295,28 @@ impl VirtualMemoryManager {
         ok
     }
 
-    /// K-1e: 把 runtime 全局内核根的低半区内核镜像恒等映射清零。
+    /// K-1e/K-1f 补: 把 runtime 全局内核根的低半区内核镜像恒等映射清零，
+    /// 并物理清零 K-1e 已解除引用的 `pd_low2..pd_low4` 三页低半区 PD。
     ///
     /// 只保留 [`super::BOOT_TRAMPOLINE_BASE`] 这一页的 4KiB 恒等映射：AP 在
     /// 实模式 / MMU 关闭阶段按物理 `0x8000` 取指，SIPI 向量固定为 0x08，无法
     /// 改为高半区别名。其余低半区（含内核映像 LMA、boot 栈、boot IDT、旧
     /// 4GiB 直射低半区副本）全部清零。
     ///
+    /// 根表清零后，`pdpt_low[1..]` 与 `PML4[1..256]` 已解除对 `pd_low2..pd_low4`
+    /// 的引用；本函数继续经直射区把这三页物理写零。`pml4` / `pdpt_low` /
+    /// `pd_low` / `pdpt_high` / `pd_high*` 是当前 runtime 根的活跃页表，不能清零。
+    ///
     /// 调用前提（启动期单线程，由 `interrupt_late_init` / `kernel_test` 架构初始化
     /// 末尾保证）：
     /// 1. 当前 RSP 已在 `KERNEL_BASE + boot_stack` 高半区（boot.asm 已切换）；
     /// 2. `idt_init` 已把 IDTR.BASE 指向高半区 IDT，trampoline IDT 不再使用；
-    /// 3. 尚无 AP 上线（本函数只清 BSP 当前根，AP 入口区/高半区不受影响）。
+    /// 3. boot 页表已不再被任何核/`CR3` 取用（生产在 AP 上线前；`kernel_test` 在
+    ///    `smp::init` 完成后）；本函数只由 BSP 单线程调用。
     ///
     /// 返回 `false` 表示根表结构不符合 boot 恒等布局（未初始化 / `PML4[0]` 非表 /
-    /// 拆分 2MiB 页失败），调用方必须 fail-closed；不得静默继续。
+    /// 拆分 2MiB 页失败）或 boot 页表符号布局不符预期，调用方必须 fail-closed；
+    /// 不得静默继续。
     #[must_use]
     pub fn retire_boot_identity_low_half() -> bool {
         let guard = Self::acquire_lock();
@@ -1363,6 +1370,14 @@ impl VirtualMemoryManager {
                 }
             }
         };
+        // K-1f 补: 根表已切换/低半区已清，静态 boot 页表不再被任何核取用；
+        // 仅在根表清理成功时清零，布局不符则保留现场供 fail-closed 诊断。
+        #[cfg(all(target_arch = "x86_64", not(feature = "host-test")))]
+        if ok {
+            let boot_tables_zeroed = zero_boot_low_identity_pd_tables();
+            Self::release_lock(guard);
+            return boot_tables_zeroed;
+        }
         Self::release_lock(guard);
         ok
     }
@@ -2134,6 +2149,87 @@ pub fn get_kernel_pml4() -> u64 {
 #[must_use]
 pub fn retire_boot_identity_low_half() -> bool {
     VirtualMemoryManager::retire_boot_identity_low_half()
+}
+
+/// K-1e 后已解除引用的低半区 PD 页数 (`pd_low2..pd_low4`).
+///
+/// `pml4` / `pdpt_low` / `pd_low` / `pdpt_high` / `pd_high*` 仍是 runtime
+/// `KERNEL_PML4` 的活跃页表，不能清零；K-1e 已清掉它们的低半区项，并把
+/// `pdpt_low[1..]` 清零，使 `pd_low2..pd_low4` 三页成为孤儿.
+#[cfg(all(target_arch = "x86_64", not(feature = "host-test")))]
+const ORPHANED_BOOT_LOW_PD_PAGES: usize = 3;
+
+// boot.asm 导出的孤儿低半区 PD 页边界（`pd_low2..pd_low4`）.
+//
+// `.bootbss` 的 VMA == LMA == PA，故符号地址可直接当物理地址；runtime 只能经
+// `phys_to_virt` 直射区访问，低半区恒等已在 K-1e 清零.
+// SAFETY: 符号由 boot.asm `global` 导出、链接脚本固定 .bootbss 区间；仅取地址，
+// 不解引用，地址即物理地址.
+#[cfg(all(target_arch = "x86_64", not(feature = "host-test")))]
+unsafe extern "C" {
+    static boot_low_identity_pd_start: u8;
+    static boot_low_identity_pd_end: u8;
+}
+
+#[cfg(all(target_arch = "x86_64", not(feature = "host-test")))]
+#[inline]
+fn orphaned_boot_low_pd_range() -> Option<(usize, usize)> {
+    // SAFETY: 符号由 boot.asm 导出，addr_of! 只取地址，不解引用.
+    let start = core::ptr::addr_of!(boot_low_identity_pd_start) as usize;
+    let end = core::ptr::addr_of!(boot_low_identity_pd_end) as usize;
+    let page_size = usize::try_from(super::PAGE_SIZE).ok()?;
+    let expected = ORPHANED_BOOT_LOW_PD_PAGES.checked_mul(page_size)?;
+    if start == 0
+        || end <= start
+        || end - start != expected
+        || !start.is_multiple_of(page_size)
+        || end as u64 > super::DIRECT_MAP_LIMIT
+    {
+        return None;
+    }
+    Some((start, end))
+}
+
+/// K-1f 补: 物理清零 K-1e 已解除引用的 `pd_low2..pd_low4` 三页低半区 PD.
+///
+/// `retire_boot_identity_low_half` 清掉 `pdpt_low[1..]` 与 `PML4[1..256]` 后，
+/// 这三页已无根表引用，只剩旧 1GiB..4GiB 恒等页表内容. 本函数在 BSP 单线程、
+/// boot 页表不再被任何核取用后，经高半区直射区把它们整段写零.
+///
+/// **不**清零 `pml4` / `pdpt_low` / `pd_low` / `pdpt_high` / `pd_high*`：
+/// 这些页就是 runtime `KERNEL_PML4` 及其高半区活跃枝，清零会立即自毁当前地址空间.
+/// 返回 `false` 表示链接符号布局不符合预期，调用方必须 fail-closed.
+#[cfg(all(target_arch = "x86_64", not(feature = "host-test")))]
+#[must_use]
+pub fn zero_boot_low_identity_pd_tables() -> bool {
+    let Some((start, end)) = orphaned_boot_low_pd_range() else {
+        return false;
+    };
+    let len = end - start;
+    let va = super::phys_to_virt(start as u64) as *mut u8;
+    // SAFETY: start/end 由链接符号界定，已校验页对齐、3 页长度且落在直射区
+    // [0, DIRECT_MAP_LIMIT) 内；`phys_to_virt` 给出该物理区的唯一高半区别名.
+    // 调用前提（三页已无根表引用、BSP 单线程）由 `retire` 的调用契约保证.
+    unsafe {
+        core::ptr::write_bytes(va, 0, len);
+    }
+    true
+}
+
+/// K-1f 补: `kernel_test` 断言三页孤儿低半区 PD 已物理清零.
+#[cfg(all(
+    target_arch = "x86_64",
+    not(feature = "host-test"),
+    feature = "kernel_test"
+))]
+#[must_use]
+pub fn boot_low_identity_pd_tables_zeroed() -> bool {
+    let Some((start, end)) = orphaned_boot_low_pd_range() else {
+        return false;
+    };
+    let va = super::phys_to_virt(start as u64) as *const u8;
+    // SAFETY: 区间同 `zero_boot_low_identity_pd_tables`；清零后该区只读扫描，不越界.
+    unsafe { (0..end - start).all(|i| core::ptr::read_volatile(va.add(i)) == 0) }
 }
 
 /// 返回当前任务的**用户**根表物理地址 (无用户地址空间时回退内核根表).

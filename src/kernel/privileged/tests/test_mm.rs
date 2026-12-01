@@ -2349,7 +2349,15 @@ fn test_global_root_low_identity_retired() -> TestResult {
             == crate::privileged::mm::BOOT_TRAMPOLINE_BASE,
         "AP SIPI trampoline 0x8000 必须保留恒等映射"
     );
-    for va in [0x1000u64, 0x0010_0000, 0x0040_0000, 0x3FFF_0000] {
+    for va in [
+        0x1000u64,
+        0x0010_0000,
+        0x0040_0000,
+        0x3FFF_0000,
+        0x4000_0000,
+        0x8000_0000,
+        0xC000_0000,
+    ] {
         check!(
             vmm_get_physical_in_table(global, va) == 0,
             "K-1e 后全局根低半区不得再映射内核恒等 (va={va:#X})"
@@ -2358,6 +2366,26 @@ fn test_global_root_low_identity_retired() -> TestResult {
     check!(
         vmm_get_physical_in_table(global, KERNEL_BASE + 0x0010_0000) == 0x0010_0000,
         "K-1e 只清低半区，高半区内核映像直射别名必须仍在"
+    );
+    TestResult::Pass
+}
+
+/// host / aarch64 无 x86_64 `.bootbss` 静态页表 → 跳过.
+#[cfg(not(all(target_arch = "x86_64", not(feature = "host-test"))))]
+fn test_boot_low_identity_pd_tables_zeroed() -> TestResult {
+    TestResult::Skip("静态 boot 低半区 PD 为 x86_64 专属 (K-1f 补), host/aarch64 跳过")
+}
+
+/// K-1f 补: K-1e 解除引用的 `pd_low2..pd_low4` 三页必须物理清零.
+///
+/// **判别力**: 若清零未调用/写错地址/漏页，直射区读回非零字节即变红；
+/// 活跃根页 (`pml4`/`pdpt_low`/`pd_low`/`pd_high*`) 不在清零范围内，误清会
+/// 在清零当刻自毁地址空间，QEMU 无法进入测试.
+#[cfg(all(target_arch = "x86_64", not(feature = "host-test")))]
+fn test_boot_low_identity_pd_tables_zeroed() -> TestResult {
+    check!(
+        crate::privileged::mm::boot_low_identity_pd_tables_zeroed(),
+        "K-1f 补后 pd_low2..pd_low4 三页孤儿 PD 必须全零"
     );
     TestResult::Pass
 }
@@ -2614,6 +2642,7 @@ pub fn register_mm_tests() {
             "user_root_slot_511_retired": test_user_root_slot_511_retired,
             "global_root_no_user_mirror": test_global_root_no_user_mirror,
             "global_root_low_identity_retired": test_global_root_low_identity_retired,
+            "boot_low_identity_pd_tables_zeroed": test_boot_low_identity_pd_tables_zeroed,
             "user_root_low_half_empty": test_user_root_low_half_empty,
             "global_root_ap_gdt_head_visible": test_global_root_ap_gdt_head_visible,
             "entry_area_owns_gdt_and_stacks": test_entry_area_owns_gdt_and_stacks,

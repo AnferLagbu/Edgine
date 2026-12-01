@@ -263,3 +263,42 @@ fn test_kview_symbols_retired() {
         }
     }
 }
+
+/// K-1f 补: boot.asm 必须导出孤儿低半区 PD 边界，Rust 侧必须存在清零入口.
+///
+/// **判别力**: 若 `boot_low_identity_pd_start` / `end` 任一 `global` 丢失，
+/// 运行期无法定位 `pd_low2..pd_low4`；若清零函数被删，QEMU 物理清零断言也
+/// 无法成立. 本锁只检查源码契约，真实清零由
+/// `test_boot_low_identity_pd_tables_zeroed` 判.
+#[test]
+fn test_boot_low_identity_pd_exported_for_zeroing() {
+    let asm =
+        std::fs::read_to_string("../src/kernel/privileged/boot/boot.asm").expect("read boot.asm");
+    for needle in [
+        "global boot_page_tables_start",
+        "boot_page_tables_start:",
+        "global boot_page_tables_end",
+        "boot_page_tables_end:",
+        "global boot_low_identity_pd_start",
+        "boot_low_identity_pd_start:",
+        "global boot_low_identity_pd_end",
+        "boot_low_identity_pd_end:",
+    ] {
+        assert!(
+            asm.contains(needle),
+            "K-1f 补后 boot.asm 必须导出静态页表边界: 缺少 {needle}"
+        );
+    }
+
+    let vmm_mod =
+        std::fs::read_to_string("../src/kernel/privileged/mm/vmm_x86_64.rs").expect("read vmm");
+    for needle in [
+        "zero_boot_low_identity_pd_tables",
+        "boot_low_identity_pd_tables_zeroed",
+    ] {
+        assert!(
+            vmm_mod.contains(needle),
+            "K-1f 补后 vmm_x86_64.rs 必须保留孤儿 PD 清零入口: 缺少 {needle}"
+        );
+    }
+}

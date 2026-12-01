@@ -48,6 +48,10 @@ KERNEL_VIRT_BASE     equ 0xFFFF800001000000
 
 section .bootbss
 align 4096
+; K-1f 补: 导出静态 boot 页表边界，供 runtime 在切根后物理清零。
+; 符号 VMA == LMA == PA（.bootbss 属 .boot 段），Rust 侧按物理地址经直射区写零。
+global boot_page_tables_start
+boot_page_tables_start:
 pml4:
     resb 4096
 pdpt_low:
@@ -56,12 +60,16 @@ pdpt_high:
     resb 4096
 pd_low:
     resb 4096
+global boot_low_identity_pd_start
+boot_low_identity_pd_start:
 pd_low2:
     resb 4096
 pd_low3:
     resb 4096
 pd_low4:
     resb 4096
+global boot_low_identity_pd_end
+boot_low_identity_pd_end:
 pd_high:
     resb 4096
 ; 决策 D 批次 0: 直射区 (PML4[256]) 由 1 GiB 补足为 4 GiB, 与 pdpt_low 同覆盖,
@@ -72,6 +80,8 @@ pd_high3:
     resb 4096
 pd_high4:
     resb 4096
+global boot_page_tables_end
+boot_page_tables_end:
 gdt64:
     resb 30
 align 16
