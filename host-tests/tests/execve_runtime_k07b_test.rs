@@ -339,8 +339,19 @@ fn test_user_stack_writes_envp_strings_and_sentinel() {
     );
     assert_contains(
         &setup,
-        "raw::write_user_u64(cr3, auxv_start_off + i * 16, *kind);",
+        "if !Self::write_stack_auxv(",
+        "auxv 必须交给独立 writer 统一落栈",
+    );
+    let auxv_writer = fn_body(&code, "fn write_stack_auxv(");
+    assert_contains(
+        &auxv_writer,
+        "if !Self::stack_write_u64(stack, stack_base, auxv_start_off + i * 16, *kind) {",
         "auxv type 必须写入用户栈",
+    );
+    assert_contains(
+        &auxv_writer,
+        "if !Self::stack_write_u64(stack, stack_base, auxv_start_off + i * 16 + 8, actual) {",
+        "auxv value 必须按 kind 取值后写入用户栈",
     );
     assert_contains(
         &setup,
@@ -354,7 +365,12 @@ fn test_user_stack_writes_envp_strings_and_sentinel() {
     );
     assert_contains(
         &setup,
-        "raw::write_user_u64(cr3, envp_start_off + i * 8, env_str_off as u64);",
+        "envp_start_off + i * 8,",
+        "每个 envp 槽必须写入指针",
+    );
+    assert_contains(
+        &setup,
+        "env_str_off as u64",
         "每个 envp 槽写真实字符串地址 (批2 前整段写 NULL)",
     );
     assert_absent(
@@ -363,8 +379,10 @@ fn test_user_stack_writes_envp_strings_and_sentinel() {
         "不得再有\"整段写 NULL\"的旧形态",
     );
     assert_contains(
-        &setup,
-        "raw::write_user_u64(cr3, envp_start_off + env_count * 8, 0u64);",
+        &norm(&setup),
+        &norm(
+            "if !Self::stack_write_u64(&mut stack, stack_base, envp_start_off + env_count * 8, 0u64) {",
+        ),
         "envp 末尾必须有 NULL 哨兵",
     );
     assert_contains(&setup, "env_str_off += l;", "字符串区游标推进");

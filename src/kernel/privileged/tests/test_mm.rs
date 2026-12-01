@@ -2296,6 +2296,127 @@ fn test_uaccess_pin_lifecycle() -> TestResult {
     TestResult::Pass
 }
 
+/// host-test 不运行 QEMU 单测.
+#[cfg(feature = "host-test")]
+fn test_uaccess_batch_write() -> TestResult {
+    TestResult::Skip("host-test 不运行 QEMU 单测")
+}
+
+/// K-2: 批量 pin 写入 —— 目标页全部 pin 后才写, 跨页/跨 2 MiB 边界可写,
+/// 任一页只读则返回 false 且已 pin 页零写入.
+#[cfg(not(feature = "host-test"))]
+fn test_uaccess_batch_write() -> TestResult {
+    use crate::privileged::mm::PhysAddr;
+    use crate::privileged::mm::mechanism::{
+        vmm_create_user_page_table, vmm_destroy_page_table, vmm_map_page_in_table,
+    };
+    use crate::privileged::mm::pmm::get_pmm;
+    use crate::privileged::proc::user_proc::raw;
+
+    let base = crate::privileged::config::memory::USER_CODE_BASE;
+    let pml4 = vmm_create_user_page_table();
+    check!(pml4 != 0, "create_user_page_table failed");
+    let Some(p0) = get_pmm().alloc_page() else {
+        vmm_destroy_page_table(pml4);
+        return TestResult::Fail("pmm alloc_page failed");
+    };
+    let Some(p1) = get_pmm().alloc_page() else {
+        vmm_destroy_page_table(pml4);
+        return TestResult::Fail("pmm alloc_page failed");
+    };
+    let Some(ro) = get_pmm().alloc_page() else {
+        vmm_destroy_page_table(pml4);
+        return TestResult::Fail("pmm alloc_page failed");
+    };
+    let cross_lo = base + 2 * 1024 * 1024 - PAGE_SIZE;
+    let cross_hi = base + 2 * 1024 * 1024;
+    let Some(c0) = get_pmm().alloc_page() else {
+        vmm_destroy_page_table(pml4);
+        return TestResult::Fail("pmm alloc_page failed");
+    };
+    let Some(c1) = get_pmm().alloc_page() else {
+        vmm_destroy_page_table(pml4);
+        return TestResult::Fail("pmm alloc_page failed");
+    };
+    let map = |va: u64, page: PhysAddr, flags: u64| {
+        vmm_map_page_in_table(pml4, va, page.as_u64(), flags);
+    };
+    let rw = (PageFlags::PRESENT | PageFlags::USER | PageFlags::WRITABLE).bits();
+    let ro_flags = (PageFlags::PRESENT | PageFlags::USER).bits();
+    map(base, p0, rw);
+    map(base + PAGE_SIZE, p1, rw);
+    map(base + 2 * PAGE_SIZE, ro, ro_flags);
+    map(cross_lo, c0, rw);
+    map(cross_hi, c1, rw);
+    let read_at = |page: PhysAddr, off: usize| -> u8 {
+        // SAFETY: 页来自 pmm alloc_page, 直射区别名覆盖整页; off < PAGE_SIZE.
+        unsafe { core::ptr::read(page.to_virt().0.wrapping_add(off as u64) as *const u8) }
+    };
+    // SAFETY: p1 来自 pmm alloc_page, 直射区别名覆盖整页; 只清零 p1 供失败零写断言.
+    unsafe {
+        core::ptr::write_bytes(
+            p1.to_virt().0 as *mut u8,
+            0,
+            crate::privileged::glue::usize_from_u64(PAGE_SIZE),
+        );
+    }
+
+    let cross_page = [0x11u8, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88];
+    let ok_cross = raw::write_user_bytes_in_table(
+        pml4,
+        crate::privileged::glue::usize_from_u64(base + PAGE_SIZE - 4),
+        &cross_page,
+    );
+    let p0_last = read_at(p0, 4092);
+    let p1_first = read_at(p1, 0);
+
+    let cross_2m = [0xAAu8; 8];
+    let ok_2m = raw::write_user_bytes_in_table(
+        pml4,
+        crate::privileged::glue::usize_from_u64(cross_lo + PAGE_SIZE - 4),
+        &cross_2m,
+    );
+    let c0_last = read_at(c0, 4092);
+    let c1_first = read_at(c1, 0);
+
+    // 失败零写入: 起点跨 p1 与只读 p2; p1 已 pin 成功, p2 只读 pin 失败.
+    let before = read_at(p1, 4092);
+    let fail_data = [0xEEu8; 8];
+    let fail = raw::write_user_bytes_in_table(
+        pml4,
+        crate::privileged::glue::usize_from_u64(base + 2 * PAGE_SIZE - 4),
+        &fail_data,
+    );
+    let after = read_at(p1, 4092);
+
+    // unmap -> pin 失败侧: 映射已拆除时批量写必须 EFAULT, 不得直写残留 PA.
+    crate::privileged::mm::get_vmm().unmap_page_in_table(pml4, VirtAddr(base + PAGE_SIZE));
+    let unmapped = raw::write_user_bytes_in_table(
+        pml4,
+        crate::privileged::glue::usize_from_u64(base + PAGE_SIZE),
+        &fail_data,
+    );
+
+    vmm_destroy_page_table(pml4);
+    check!(ok_cross, "跨页批量写应成功");
+    check!(
+        p0_last == 0x11 && p1_first == 0x55,
+        "跨页字节应落在两页正确偏移"
+    );
+    check!(ok_2m, "跨 2 MiB 边界批量写应成功");
+    check!(
+        c0_last == 0xAA && c1_first == 0xAA,
+        "跨 2 MiB 字节应落在两页正确偏移"
+    );
+    check!(!fail, "只读目标页必须让批量写失败");
+    check!(
+        before == 0 && after == 0,
+        "失败路径不得留下半写 (已 pin 的 p1 也必须原样)"
+    );
+    check!(!unmapped, "已 unmap 的目标页必须让批量写失败");
+    TestResult::Pass
+}
+
 /// host / aarch64 无 x86_64 全局内核根 → 跳过.
 #[cfg(not(all(target_arch = "x86_64", not(feature = "host-test"))))]
 fn test_global_root_low_identity_retired() -> TestResult {
@@ -2660,6 +2781,7 @@ pub fn register_mm_tests() {
         },
         "mm::uaccess_pin": {
             "lifecycle": test_uaccess_pin_lifecycle,
+            "batch_write": test_uaccess_batch_write,
         },
         "mm::uaccess_userptr": {
             "window": test_uaccess_userptr_window,

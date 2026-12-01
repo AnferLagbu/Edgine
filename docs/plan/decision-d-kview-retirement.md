@@ -380,8 +380,8 @@
 
 - **描述**：`user_proc.rs` 的 `write_user_byte` / `write_user_u64` 仍在每次写入时 `vmm_get_physical_in_table` + `KERNEL_BASE` 别名直写，未 pin；exec 栈构造按字节/字循环，既放大翻译开销，也在 unmap/COW 并发下留下 PA 生命周期窗口（批次 9 未决①）。
 - **方案**：写入前按目标页批量 `pin_user_page_in`，整段经直射区别名写入，末尾统一 unpin；跨页按页循环；pin 失败或页不可写一律 `EFAULT`；exec 栈构造改为先 pin 目标页再批量写，避免逐字节翻译。
-- **状态**：[]
-- **详情**：复用批次 4 的 pin-then-verify 协议与批次 6 的 `UserWritePtr` 单页直射/跨页暂存形态；形状锁禁止 `write_user_byte` / `write_user_u64` 回退到裸 `vmm_get_physical_in_table` 直写。验收含 unmap 并发腿、跨页/跨 2MiB 边界、写失败零写入、性能不回退。
+- **状态**：`[X]`（2026-12-01 收口：批量 pin 写入 + exec 栈内核缓冲一次性提交；旧裸翻译写助手退役）
+- **详情**：`user_proc.rs` 新增 `raw::write_user_bytes_in_table(cr3, off, data)`：先按 `[off, off+len)` 覆盖页 `try_reserve_exact`，逐页 `pin_user_page_in(cr3, va, true)`；任一页未映射/非用户叶子/只读即全部 `unpin` 并返回 `false`，此时零字节写入；全部 pin 成功后才逐页经 `pin.phys().to_virt()` 直射拷贝，末尾统一 `unpin`。旧 `write_user_byte` / `write_user_u64`（`vmm_get_physical_in_table` + `KERNEL_BASE` 逐字节/逐字直写）删除。`setup_user_stack_in_table` 改为先在内核 `Vec<u8>` 构造 argc/argv/envp/auxv/AT_RANDOM，`write_strvec_string` 只经 `copy_from_user` 读旧空间，末尾一次 `write_user_bytes_in_table(cr3, stack_base, &stack)` 提交；失败返回 0，用户栈零半写。**判别力**：kernel_test `mm::uaccess_pin::batch_write` 覆盖跨页、跨 2 MiB、只读失败零写、unmap 后 pin 失败零写；既有 `mm::uaccess_pin::lifecycle` 覆盖 pin 后 unmap 帧不回收、unpin 后才延迟释放；host `batch_pin_write_shape_test` 4 例锁「先 pin 全页再直射拷贝/统一 unpin」「栈先内核缓冲再一次提交」「旧裸翻译助手不存在」「strvec 只读入内核缓冲」。**门禁**：unit **300/300**、host **1719/1719**、kernel-host **1419/1419 = 12 + 746 + 661**、QEMU x86 **1/1**、QEMU aarch64 **1/1**、`./ci/build.sh all` **6/0**、release x86 clippy / `kernel_test` clippy / host clippy 全绿、`ci/audit.sh full` **PASS（档位 full / 0 未执行腿）**、`ci-rustdoc` **PASS（双架构）**。**边界**：未单列吞吐微基准；性能腿按结构性证据记录——翻译/加锁次数由 O(bytes) 降为 O(pages)，exec 栈由 N 次用户写降为 1 次批量提交，不宣称实测吞吐提升。
 
 ### K-3：BPF 验证器类型追踪
 
@@ -407,7 +407,7 @@
 | 2 | K-1a `get_current_pml4` 显式保存用户根 | P1 | 窗口 1 | K-1 评审 | 反查删除；切换/异常/迁移测试通过 |
 | 3 | K-1b AP GDT 重定位后的 `map_gdt_head_identity` 增量刷新 | P1 | 窗口 1 | K-1 评审 | AP 上线/重定位后 GDT/TSS 可读；全局表低恒等覆盖时降为验证 + 删冗余 |
 | 4 | K-1c 全局内核页表切换 + 删除 per-process kview | P1 | 窗口 2 | K-1a/b | 无 per-process kview；K-1c 验收全过 |
-| 5 | K-2 批量 pin 写入 | P2 | 窗口 2（与 K-1c 评审并行，独立提交） | 无 | 写路径无裸翻译；unmap 竞态/跨页/性能腿通过 |
+| 5 | K-2 批量 pin 写入（已完成 2026-12-01） | P2 | 窗口 2（与 K-1c 评审并行，独立提交） | 无 | 写路径无裸翻译；unmap 两侧腿/跨页/跨 2 MiB/失败零写通过；性能按结构性证据记录 |
 | 6 | K-1d per-CPU entry area + GDT/TSS 搬迁（已完成 2026-12-01） | P2 | 窗口 3 | K-1c | entry area 双映射；`map_gdt_head_identity` 零引用；`PML4[511]` 退役后 KPTI 全绿 |
 | 7 | K-3 BPF 验证器类型追踪 | P2 | 窗口 3 | K-2 后 | 类型状态 + helper 签名校验 + 负测试 |
 | 8 | K-1e runtime 低半区归零（已完成 2026-12-01） | P2 | 窗口 4 | K-1d | 低半区内核恒等为零；boot 表退役；MMIO/ACPI 全走 `phys_to_virt` |

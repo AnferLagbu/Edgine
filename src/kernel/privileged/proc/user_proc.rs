@@ -503,28 +503,66 @@ pub(crate) mod raw {
         }
     }
 
-    /// 写一个 u8 到用户页表中的某个字节。
-    pub fn write_user_byte(cr3: u64, off: usize, v: u8) {
-        // SAFETY: vmm_get_physical_in_table 保证返回的物理页对应 vaddr, KERNEL_BASE 偏移后内核可访问。
-        unsafe {
-            let phys = vmm_get_physical_in_table(cr3, off as u64 & !(PAGE_SIZE - 1));
-            if phys != 0 {
-                let addr = (phys + KERNEL_BASE + (off as u64 & 0xFFF)) as *mut u8;
-                *addr = v;
-            }
+    /// 在目标用户页表内批量写入一段字节 (K-2).
+    ///
+    /// 先把 `[off, off + data.len())` 覆盖的所有 4 KiB 页在 `cr3` 内 pin 住,
+    /// 任一页未映射 / 非用户叶子 / 只读 / 直射区外即全部退钉并返回 `false`;
+    /// 只有全部 pin 成功后才经直射区别名逐页写入, 因此失败路径不会留下半写.
+    /// 跨页与跨 2 MiB 边界由逐页推进自然覆盖.
+    pub fn write_user_bytes_in_table(cr3: u64, off: usize, data: &[u8]) -> bool {
+        if data.is_empty() {
+            return true;
         }
-    }
-
-    /// 写一个 u64 到用户页表中的某个偏移 (unaligned)。
-    pub fn write_user_u64(cr3: u64, off: usize, v: u64) {
-        // SAFETY: vmm_get_physical_in_table 保证返回的物理页对应 vaddr, KERNEL_BASE 偏移后内核可访问。
-        unsafe {
-            let phys = vmm_get_physical_in_table(cr3, off as u64 & !(PAGE_SIZE - 1));
-            if phys != 0 {
-                let ptr = (phys + KERNEL_BASE + (off as u64 & 0xFFF)) as *mut u64;
-                core::ptr::write_unaligned(ptr, v);
-            }
+        let start = off as u64;
+        let Some(end) = start.checked_add(data.len() as u64) else {
+            return false;
+        };
+        let first = start & !(PAGE_SIZE - 1);
+        let last = (end - 1) & !(PAGE_SIZE - 1);
+        let Ok(pages) = usize::try_from((last - first) / PAGE_SIZE + 1) else {
+            return false;
+        };
+        let mut pins: alloc::vec::Vec<crate::privileged::mm::pin::PinnedUserFrame> =
+            alloc::vec::Vec::new();
+        if pins.try_reserve_exact(pages).is_err() {
+            return false;
         }
+        let page_bytes = crate::privileged::glue::usize_from_u64(PAGE_SIZE);
+        let mut va = first;
+        while va <= last {
+            let Some(pin) = crate::privileged::mm::pin::pin_user_page_in(cr3, va, true) else {
+                for pin in pins {
+                    pin.unpin();
+                }
+                return false;
+            };
+            pins.push(pin);
+            va += PAGE_SIZE;
+        }
+        let mut done = 0usize;
+        for (i, pin) in pins.iter().enumerate() {
+            let page_va = first + (i as u64) * PAGE_SIZE;
+            let page_off = if i == 0 {
+                usize::try_from(start - page_va).unwrap_or(0)
+            } else {
+                0
+            };
+            let chunk = core::cmp::min(data.len() - done, page_bytes - page_off);
+            // SAFETY: pin 已钉住该帧, unpin 前帧不会被归还/重分配; 直射区别名恒映射;
+            // page_off + chunk 不超过 4 KiB 页内范围, data 切片在 done..done+chunk 内.
+            unsafe {
+                core::ptr::copy_nonoverlapping(
+                    data.as_ptr().add(done),
+                    (pin.phys().to_virt().0 + page_off as u64) as *mut u8,
+                    chunk,
+                );
+            }
+            done += chunk;
+        }
+        for pin in pins {
+            pin.unpin();
+        }
+        done == data.len()
     }
 
     /// 物理页零初始化 + 映射到用户页表。
@@ -1901,27 +1939,58 @@ impl UserProcManager {
         }
     }
 
-    /// 把一条 argv/envp 字符串从用户源复制到目标栈偏移.
+    /// 把一条 argv/envp 字符串从用户源复制到内核栈镜像缓冲.
     ///
-    /// `len` 含 NUL; 源内容经 `copy_from_user` 逐页 pin 复制, 再逐字节写入
-    /// `cr3` 指向的用户页表. 返回 `false` 表示源区间不可读.
-    fn write_strvec_string(cr3: u64, dst_off: usize, src: u64, len: usize) -> bool {
-        let mut kbuf = alloc::vec![0u8; len];
+    /// `len` 含 NUL; 源内容经 `copy_from_user` 逐页 pin 复制到 `stack` 的
+    /// `dst_off` 处 (绝对地址, 由 `stack_base` 换算), 末尾补 NUL.
+    /// 返回 `false` 表示源区间不可读或目标偏移越界.
+    fn write_strvec_string(
+        stack: &mut [u8],
+        stack_base: usize,
+        dst_off: usize,
+        src: u64,
+        len: usize,
+    ) -> bool {
+        if len == 0 {
+            return true;
+        }
+        let Some(rel) = dst_off.checked_sub(stack_base) else {
+            return false;
+        };
+        let Some(end) = rel.checked_add(len) else {
+            return false;
+        };
+        let Some(dst) = stack.get_mut(rel..end) else {
+            return false;
+        };
         if len > 1 {
-            let Ok(copied) = crate::privileged::mm::copy_user::copy_from_user(
-                &mut kbuf[..len - 1],
-                src,
-                len - 1,
-            ) else {
+            let Ok(copied) =
+                crate::privileged::mm::copy_user::copy_from_user(&mut dst[..len - 1], src, len - 1)
+            else {
                 return false;
             };
             if copied != len - 1 {
                 return false;
             }
         }
-        for (j, &b) in kbuf.iter().enumerate() {
-            raw::write_user_byte(cr3, dst_off + j, b);
+        if let Some(last) = dst.last_mut() {
+            *last = 0;
         }
+        true
+    }
+
+    /// 把 u64 写入内核栈镜像缓冲的绝对偏移处.
+    fn stack_write_u64(stack: &mut [u8], stack_base: usize, off: usize, v: u64) -> bool {
+        let Some(rel) = off.checked_sub(stack_base) else {
+            return false;
+        };
+        let Some(end) = rel.checked_add(8) else {
+            return false;
+        };
+        let Some(dst) = stack.get_mut(rel..end) else {
+            return false;
+        };
+        dst.copy_from_slice(&v.to_ne_bytes());
         true
     }
 
@@ -1964,6 +2033,50 @@ impl UserProcManager {
             total += len + 1;
         }
         Some(total)
+    }
+
+    /// 把 auxv 类型/值与 `AT_EXECFN` / `AT_RANDOM` 的实际栈地址写入内核栈镜像.
+    fn write_stack_auxv(
+        stack: &mut [u8],
+        stack_base: usize,
+        auxv_start_off: usize,
+        execfn: u64,
+        random_off: usize,
+        auxv: &[(u64, u64)],
+    ) -> bool {
+        for (i, (kind, value)) in auxv.iter().enumerate() {
+            let actual = match *kind {
+                raw::AT_EXECFN => execfn,
+                raw::AT_RANDOM => random_off as u64,
+                _ => *value,
+            };
+            if !Self::stack_write_u64(stack, stack_base, auxv_start_off + i * 16, *kind) {
+                return false;
+            }
+            if !Self::stack_write_u64(stack, stack_base, auxv_start_off + i * 16 + 8, actual) {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// 派生 `AT_RANDOM` 的 16 字节 (D3 口径: 栈址 / cr3 / 栈内地址).
+    fn stack_random_bytes(stack_top: u64, random_off: usize, cr3: u64) -> [u8; 16] {
+        let seed = stack_top
+            ^ (random_off as u64).rotate_left(7)
+            ^ cr3.rotate_left(29)
+            ^ 0xA5A5_5A5A_1234_5678;
+        let r0 = seed;
+        let r1 = seed.rotate_left(17) ^ 0x5A5A_A5A5_8765_4321;
+        let mut random = [0u8; 16];
+        for (i, byte) in random.iter_mut().enumerate() {
+            *byte = if i < 8 {
+                r0.to_le_bytes()[i]
+            } else {
+                r1.to_le_bytes()[i - 8]
+            };
+        }
+        random
     }
 
     /// 将 argc/argv/envp 写入指定用户页表内 `stack_top` 下方的栈区
@@ -2016,7 +2129,11 @@ impl UserProcManager {
         }
 
         let new_sp = (stack_top - total as u64) & !15u64;
-        let mut pos = crate::privileged::glue::usize_from_u64(new_sp);
+        let stack_base = crate::privileged::glue::usize_from_u64(new_sp);
+        // 先在纯内核缓冲里构造完整初始栈; 所有用户源读取完成后再一次性
+        // pin 目标页并直射写入, 任一页 pin 失败都保持用户栈原样 (零半写).
+        let mut stack = alloc::vec![0u8; total];
+        let mut pos = stack_base;
 
         // 写入 argc
         let arg_count_off = pos;
@@ -2035,71 +2152,86 @@ impl UserProcManager {
         let random_off = strings_off + string_bytes;
 
         // Write argc
-        raw::write_user_u64(cr3, arg_count_off, arg_count as u64);
+        if !Self::stack_write_u64(&mut stack, stack_base, arg_count_off, arg_count as u64) {
+            return 0;
+        }
 
         // 写入 argv 字符串与指针
         let mut str_off = strings_off;
         for i in 0..arg_count {
             let abs_addr = str_off as u64;
-            raw::write_user_u64(cr3, argv_start_off + i * 8, abs_addr);
+            if !Self::stack_write_u64(&mut stack, stack_base, argv_start_off + i * 8, abs_addr) {
+                return 0;
+            }
 
             if !argv.is_null() && (i < arg_count) {
                 let src = arg_srcs.get(i).copied().unwrap_or(0);
                 let l = arg_lens.get(i).copied().unwrap_or(0);
-                if !Self::write_strvec_string(cr3, str_off, src, l) {
+                if !Self::write_strvec_string(&mut stack, stack_base, str_off, src, l) {
                     return 0;
                 }
                 str_off += l;
             }
         }
         // argv 末尾 NULL 哨兵
-        raw::write_user_u64(cr3, argv_start_off + arg_count * 8, 0u64);
+        if !Self::stack_write_u64(&mut stack, stack_base, argv_start_off + arg_count * 8, 0u64) {
+            return 0;
+        }
 
         // 写入 envp 字符串与指针 (字符串区紧接 argv 字符串之后)
         let mut env_str_off = str_off;
         for i in 0..env_count {
-            raw::write_user_u64(cr3, envp_start_off + i * 8, env_str_off as u64);
+            if !Self::stack_write_u64(
+                &mut stack,
+                stack_base,
+                envp_start_off + i * 8,
+                env_str_off as u64,
+            ) {
+                return 0;
+            }
 
             if !envp.is_null() {
                 let src = env_srcs.get(i).copied().unwrap_or(0);
                 let l = env_lens.get(i).copied().unwrap_or(0);
-                if !Self::write_strvec_string(cr3, env_str_off, src, l) {
+                if !Self::write_strvec_string(&mut stack, stack_base, env_str_off, src, l) {
                     return 0;
                 }
                 env_str_off += l;
             }
         }
         // envp 末尾 NULL 哨兵
-        raw::write_user_u64(cr3, envp_start_off + env_count * 8, 0u64);
+        if !Self::stack_write_u64(&mut stack, stack_base, envp_start_off + env_count * 8, 0u64) {
+            return 0;
+        }
 
         // auxv: AT_EXECFN / AT_RANDOM 需要实际栈地址，其余来自装载期事实.
         let execfn = if arg_count > 0 { strings_off as u64 } else { 0 };
-        for (i, (kind, value)) in auxv.iter().enumerate() {
-            let actual = match *kind {
-                raw::AT_EXECFN => execfn,
-                raw::AT_RANDOM => random_off as u64,
-                _ => *value,
-            };
-            raw::write_user_u64(cr3, auxv_start_off + i * 16, *kind);
-            raw::write_user_u64(cr3, auxv_start_off + i * 16 + 8, actual);
+        if !Self::write_stack_auxv(
+            &mut stack,
+            stack_base,
+            auxv_start_off,
+            execfn,
+            random_off,
+            auxv,
+        ) {
+            return 0;
         }
 
         // D3 先用 ASLR 栈址 / cr3 / AT_RANDOM 地址派生 16 字节；不在装载期
         // 调时钟或 canary CAS 熵池（x86 上实测会卡住 exec 探针）。D7 再接
         // getrandom/硬件熵源.
-        let seed = stack_top
-            ^ (random_off as u64).rotate_left(7)
-            ^ cr3.rotate_left(29)
-            ^ 0xA5A5_5A5A_1234_5678;
-        let r0 = seed;
-        let r1 = seed.rotate_left(17) ^ 0x5A5A_A5A5_8765_4321;
-        for i in 0..16 {
-            let byte = if i < 8 {
-                r0.to_le_bytes()[i]
-            } else {
-                r1.to_le_bytes()[i - 8]
-            };
-            raw::write_user_byte(cr3, random_off + i, byte);
+        let random = Self::stack_random_bytes(stack_top, random_off, cr3);
+        let Some(random_rel) = random_off.checked_sub(stack_base) else {
+            return 0;
+        };
+        let Some(random_dst) = stack.get_mut(random_rel..random_rel + 16) else {
+            return 0;
+        };
+        random_dst.copy_from_slice(&random);
+
+        // K-2: 目标页全部 pin 成功后才写, 失败路径零写入.
+        if !raw::write_user_bytes_in_table(cr3, stack_base, &stack) {
+            return 0;
         }
 
         new_sp
