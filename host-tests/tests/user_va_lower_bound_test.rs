@@ -2,7 +2,7 @@
 //!
 //! ## 背景
 //!
-//! x86_64 的 kview (每进程内核视图根表) 低半区曾保留 boot 恒等映射窗, 用户映射
+//! x86_64 的 per-process kview 已随 K-1c/K-1d 退役; 全局根低半区曾保留 boot 恒等映射窗, 用户映射
 //! 一旦落进该窗口, 内核态 `copy_*_user` / 缺页路径就会解析到恒等物理页而非用户帧
 //! (I4 代理面失真). D-2 前置③ (真退役) 起恒等窗已整体归零, 但下界策略保留
 //! (D-1 裁定): 三条用户映射入口 (hint-less mmap / 带 hint 的 mmap / ELF `PT_LOAD`)
@@ -197,12 +197,12 @@ fn elf_pt_load_at_lower_bound_passes_floor_gate() {
     assert_ne!(err, FLOOR_ERR, "下界之上的 PT_LOAD 不得被下界门拒绝");
 }
 
-/// D-2 前置③ (真退役) 源码形状锁: kview 构建/同步不得再引用任何 boot 恒等表.
+/// D-2 前置③ (真退役) + K-1f 源码形状锁: 全局根构建/同步不得再引用任何 boot 恒等表.
 ///
 /// **判别力**: 恒等窗以任何形式复活 (重新拷贝 boot `pd_low` / `pdpt_low` 行、
 /// 恢复 `boot_get_boot_region_end` 上界推导) 都会命中本锁的禁词.
 #[test]
-fn test_kview_build_has_no_boot_identity_source() {
+fn test_global_root_has_no_boot_identity_source() {
     let vmm = std::fs::read_to_string("../src/kernel/privileged/mm/vmm_x86_64.rs")
         .expect("read vmm_x86_64.rs");
     for needle in [
@@ -213,7 +213,53 @@ fn test_kview_build_has_no_boot_identity_source() {
     ] {
         assert!(
             !vmm.contains(needle),
-            "kview 真退役 (D-2 前置③) 后 vmm_x86_64.rs 不得再出现 {needle}"
+            "全局根真退役 (D-2 前置③/K-1f) 后 vmm_x86_64.rs 不得再出现 {needle}"
         );
+    }
+}
+
+/// K-1f: per-process kview 构建/解析/链接符号必须全仓零引用.
+///
+/// **判别力**: 任一旧符号在 `src/kernel/**/*.rs` 复活即命中; 只扫代码符号,
+/// 不扫历史文档/注释中的自然语言 "kview".
+#[test]
+fn test_kview_symbols_retired() {
+    fn collect(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+        for entry in std::fs::read_dir(dir).expect("read src/kernel dir") {
+            let path = entry.expect("dir entry").path();
+            if path.is_dir() {
+                collect(&path, out);
+            } else if path.extension().is_some_and(|ext| ext == "rs") {
+                out.push(path);
+            }
+        }
+    }
+
+    let mut files = Vec::new();
+    collect(std::path::Path::new("../src/kernel"), &mut files);
+    let forbidden = [
+        "KVIEW_LINK_SLOT",
+        "KVIEW_TAG_IN_USER",
+        "KVIEW_TAG_IN_KVIEW",
+        "tagged_frame",
+        "link_user_root_to_global_kernel_root",
+        "kernel_view_for_user_root",
+        "user_root_for_kernel_view",
+        "build_kernel_view_for_user_root_locked",
+        "KVIEW_ZERO_USER_MIRROR",
+        "P_KVIEW",
+        "map_gdt_head_identity",
+        "refresh_kview",
+        "boot_identity_tables",
+    ];
+    for file in files {
+        let src = std::fs::read_to_string(&file).expect("read kernel source");
+        for needle in forbidden {
+            assert!(
+                !src.contains(needle),
+                "K-1f 后 per-process kview 符号必须零引用: {} 命中 {needle}",
+                file.display()
+            );
+        }
     }
 }

@@ -997,7 +997,7 @@ pub fn acpi_reboot() -> ! {
                 }
                 ResetTarget::Mmio { addr, width, value } => {
                     // 直射区地址: `phys_to_virt` 给唯一内核别名, 与当前 CR3
-                    // (KERNEL_PML4 / kview) 无关, 不依赖低半区恒等窗是否被用户映射
+                    // (KERNEL_PML4 / 用户根) 无关, 不依赖低半区恒等窗是否被用户映射
                     // 覆盖. `decode_reset_register` 已保证 addr 非 0、在
                     // `[0, DIRECT_MAP_LIMIT)` 内且按 width 自然对齐.
                     let va = crate::privileged::mm::phys_to_virt(addr);

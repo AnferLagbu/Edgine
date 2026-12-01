@@ -181,7 +181,7 @@ static TL_SEQ: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
 /// CR3 == 全局内核根表的次数 (两核合计).
 static P_GLOBAL: AtomicU64 = AtomicU64::new(0);
 /// CR3 == 本核入口槽值 (K-1c 后槽=全局根, 正常恒 0) 的次数 (两核合计).
-static P_KVIEW: AtomicU64 = AtomicU64::new(0);
+static P_SLOT: AtomicU64 = AtomicU64::new(0);
 /// 两者皆不等的次数 —— 命题的反例计数.
 static P_ODD: AtomicU64 = AtomicU64::new(0);
 /// 最后一个反例的硬件 CR3.
@@ -539,7 +539,7 @@ fn probe_cr3() {
     if cr3 == global {
         P_GLOBAL.fetch_add(1, Ordering::Relaxed);
     } else if cr3 == slot {
-        P_KVIEW.fetch_add(1, Ordering::Relaxed);
+        P_SLOT.fetch_add(1, Ordering::Relaxed);
     } else {
         P_ODD.fetch_add(1, Ordering::Relaxed);
         P_ODD_CR3.store(cr3, Ordering::Relaxed);
@@ -547,12 +547,12 @@ fn probe_cr3() {
     }
 }
 
-/// CR3 归属断言读数: `(global 命中, kview 命中, 反例数, 末例 cr3, 末例 slot)`.
+/// CR3 归属断言读数: `(global 命中, 入口槽命中, 反例数, 末例 cr3, 末例 slot)`.
 #[must_use]
 pub fn cr3_probe() -> (u64, u64, u64, u64, u64) {
     (
         P_GLOBAL.load(Ordering::Relaxed),
-        P_KVIEW.load(Ordering::Relaxed),
+        P_SLOT.load(Ordering::Relaxed),
         P_ODD.load(Ordering::Relaxed),
         P_ODD_CR3.load(Ordering::Relaxed),
         P_ODD_SLOT.load(Ordering::Relaxed),

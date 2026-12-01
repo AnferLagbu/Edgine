@@ -887,7 +887,7 @@ impl VirtualMemoryManager {
             }
         }
 
-        // 零用户镜像: kview 低半区无用户条目, 没有结构镜像需要同步.
+        // K-1c 起 per-process kview 已退役; 全局根不含用户条目, 没有第二份镜像需要同步.
     }
 
     /// 在指定页表中拆除单页翻译并触发远程失效; `pml4 == 0` 为空操作.
@@ -1006,7 +1006,7 @@ impl VirtualMemoryManager {
             }
         }
 
-        // 零用户镜像: kview 低半区无用户条目, 没有结构镜像需要同步.
+        // K-1c 起 per-process kview 已退役; 全局根不含用户条目, 没有第二份镜像需要同步.
 
         self.total_unmaps.fetch_add(1, Ordering::Relaxed);
         Self::release_lock(guard);

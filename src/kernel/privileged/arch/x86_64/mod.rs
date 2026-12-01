@@ -673,7 +673,7 @@ enter_user_asm:
 
     // ⚠ 关键修复 (TRACK-INIT-RING3):
     // 先切 CR3 到用户页表, 再在用户栈上构建 iretq 帧.
-    // 零镜像实验下 kview 不再映射任何用户页 —— 若仍按旧顺序在 kview 下写用户栈,
+    // K-1d 起全局根不再映射任何用户页 —— 若仍按旧顺序在全局根下写用户栈,
     // 首次进入用户态即 #PF. 用户页表已映射本 trampoline 段
     // (map_text_region_in_user_pml4) 与用户栈, 故切后仍可取指/压帧.
     // rax 保存 user_cr3.

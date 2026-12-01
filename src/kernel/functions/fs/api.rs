@@ -42,7 +42,7 @@ pub(crate) const PCACHE_FAST_MIN_BYTES: usize =
 /// 把用户地址上的 NUL 终止路径/名称复制到内核堆缓冲 (含终止符).
 ///
 /// VFS 旧接口以 `*const u8` C 字符串为入参, 历史上直接在 ring0 扫描用户虚拟
-/// 地址. 该做法依赖内核页表镜像用户条目 (kview), 且 SMAP 开启时会 #PF.
+/// 地址. 该做法在 D-2 前依赖 kview 用户镜像，且 SMAP 开启时会 #PF；kview 已退役。
 /// 本助手先在 syscall 边界经 `copy_string_from_user` 逐页 pin 复制, 再把**内核
 /// 指针**交给 VFS; 非法/未映射/超长/非 UTF-8 统一映射为 `EFAULT`.
 pub(crate) fn copy_user_cstr(

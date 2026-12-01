@@ -1203,7 +1203,7 @@ pub unsafe fn gdt_set_user_cr3(user_cr3: u64) {
 /// 只读窥视本核显式保存的用户根表 (`gs:USER_PML4_OFF`).
 ///
 /// 返回 0 表示当前 CPU 没有用户地址空间 (内核线程 / idle / 启动早期).
-/// 这是 `get_current_pml4` 的唯一正常路径来源，替代按 CR3 反查 kview 互指标记.
+/// 这是 `get_current_pml4` 的唯一正常路径来源，替代旧 kview 互指标记反查（kview 已退役）.
 #[cfg(not(feature = "host-test"))]
 #[must_use]
 pub fn gdt_peek_user_cr3() -> u64 {

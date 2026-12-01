@@ -258,7 +258,7 @@
   - **K-1d per-CPU entry area（已完成）**：在固定高半区建立 per-CPU entry area，放 GDT、TSS、entry stack、trampoline stack 与 `SyscallPerCpu`，同时映射进全局内核根和每个用户根；删除 `map_gdt_head_identity`，AP 上线 / GDT 重定位只更新对应 entry area；entry area 提供 `kernel_pml4` 字段后，退役用户根 `PML4[511]` 槽。
   - **K-1e runtime 低半区归零**：boot 期保留临时恒等表；切到 runtime 全局根后，低半区不再保留内核镜像恒等映射；所有 MMIO / ACPI / 引导残留访问改走 `phys_to_virt` 高半区别名，用户低半区只含用户映射。
   - **K-1f 收口**：`kernel_view_for_user_root` / `user_root_for_kernel_view` / `build_kernel_view_for_user_root_locked` / `KVIEW_LINK_SLOT` 已随 K-1c/K-1d 提前删除；K-1f 清剩余 boot 期临时恒等表与 `mm::kview::*` 文档/名称，改写形状锁；全门槛。
-- **状态**：[]（K-1a/K-1b/K-1c/K-1d/K-1e 已完成；K-1f 未开始）
+- **状态**：[X]（K-1a/K-1b/K-1c/K-1d/K-1e/K-1f 已完成，2026-12-01）
 - **详情**：
   - **现行形态（K-1e 后）**：所有任务内核态 CR3 统一为 `KERNEL_PML4`；GDT/TSS/`SyscallPerCpu`/entry stack/IST/trampoline 全部位于固定高半区 per-CPU entry area，全局根与每个用户根按同一固定 VA 映射；用户根表只含用户映射与入口区最小窗口，槽 511 链接已退役；`get_current_pml4` 读本核 `SyscallPerCpu.user_pml4`。全局根低半区只保留 AP SIPI trampoline `0x8000` 一页，其余内核镜像恒等已清零；用户根低半区为空，KPTI 入口只经高半区别名。
   - **目标形态（K-1e 已落地）**：全局内核根承担高半区内核映射、入口区映射与所有内核栈；用户根表只含用户映射与 KPTI 入口所需最小内核面。内核态 CR3 在所有任务间相同，用户态 CR3 仍按进程切换。runtime 全局根低半区已归零（仅 `0x8000`），K-1f 只做收口与残留清理。
@@ -269,7 +269,7 @@
   - **验收（K-1c）**：`kernel_view_for_user_root` / `user_root_for_kernel_view` 零引用（或仅 boot 期别名）；所有任务的内核 CR3 相同、用户 CR3 仍互异；`get_current_pml4` 不再调用反查；`cow.rs` 子进程无 kview 构建；每个在线 CPU 的 GDT/TSS 在全局内核根下可读；KPTI-09、K-00、K-07a、D7 S1、A-10、EEVDF、glibc G0-G4/C1/L1、musl、wasm W-7、双核 EL0、DHCPv6、TCP/UDP e2e 全过；双架构 build/clippy、unit/host/kernel-host、rustdoc、`ci/audit.sh full` 0 ✗。
   - **验收（K-1d）**：GDT/TSS/entry stack/trampoline 栈全部位于 per-CPU entry area，并在全局根与每个用户根可见；`map_gdt_head_identity` 零引用；AP 入口区分配（含对现存用户根补映射）与新建用户根遍历腿通过；`PML4[511]` 槽退役后 KPTI 入口/出口仍全绿。
   - **验收（K-1e，已完成 2026-12-01）**：runtime 全局根低半区内核镜像恒等为零；boot 期临时恒等表在切换后不可达并退役；MMIO/ACPI/引导残留全走 `phys_to_virt`；用户低半区只含用户映射；全门槛复跑 0 ✗。
-  - **验收（K-1f）**：per-process kview 构建/配对/形状锁全部删除；`KVIEW_LINK_SLOT`、`user_root_for_kernel_view`、`build_kernel_view_for_user_root_locked` 零引用；全门槛 0 ✗。
+  - **验收（K-1f，已完成 2026-12-01）**：per-process kview 构建/配对/形状锁全部删除；`KVIEW_LINK_SLOT`、`user_root_for_kernel_view`、`build_kernel_view_for_user_root_locked` 及全部旧 kview 符号零引用；`mm::kview` 测试组与文档名称改为 `mm::global_root`；全门槛 0 ✗。静态 boot 页表仍随内核映像留在 `.bootbss`，切 runtime 根后无 CR3/符号引用，按“零运行时引用 + 源码形状锁”收口（不在 K-1f 物理清零，避免与 AP SIPI 早期路径竞争）。
   - **已商定口径（用户拍板）**：六个原开放问题全部收口，不再作为设计评审的可选项。
     1. **全局根**：复用 `KERNEL_PML4` 的存储，重定义契约为唯一 runtime 全局根；不新建第二套全局根，不做 per-process 副本。
     2. **低半区**：K-1c 保留 `0..4GiB` 恒等作为降险中间态；K-1e 再归零；boot 期临时恒等表在切 runtime 根后退役，MMIO/ACPI 走 `phys_to_virt`。
@@ -313,6 +313,15 @@
     - **门禁读数**：`make test-unit` **297/297**（QEMU exit 33；新增 1 例）；`bash scripts/qemu_boot_test.sh x86_64` **1/1**，KPTI-09、K-00、K-07a、D7 S1、A-10、EEVDF、glibc G0-G4/C1/L1、musl、wasm W-7、双核 EL0（cpu=0/1）、DHCPv6、TCP/UDP e2e 全过；`make test-host` **ALL 180 TESTS PASSED（44 skipped）**；`make test-kernel-host` **657 passed**；`./ci/build.sh all` **6 passed / 0 failed**；`make -f Makefile.ci ci-rustdoc` 双架构 exit 0、PASS；`bash ci/audit.sh full` 0 ✗、未执行腿 0、QEMU 双架构 2/2、Lockbud 4/4、clippy pedantic 双架构 + host-tests/user/rust 全过。
     - **未决/边界**：① TSS.RSP0 仍指向任务内核栈，未改为 entry stack；② entry area 热插拔新增 PTE 未做远程 TLB 失效压测；③ K-1a 的 AP 早期 GS 窗口、NMI 看到下一任务根的时序仍未专项验证；④ `retire` 只刷本核 TLB，依赖“调用时无 AP 上线”，AP 上线后不得再调用；⑤ K-1f 仍需清剩余 boot 期临时恒等表、`mm::kview::*` 文档/名称与形状锁；⑥ 低半区清零改变了 OOM 下“写 0 地址”的旧行为，`alloc_process` 已改为 fail-closed，但其他裸 `alloc` 调用点未逐点审计。
 
+  - **窗口 5 施工记录（K-1f 完成，2026-12-01）**：
+    - **测试组/名称改写**：QEMU `test_mm.rs` 的 `mm::kview` 组改为 `mm::global_root`；`aarch64` 跳过文案改为“x86_64 全局根语义”；host `test_kview_build_has_no_boot_identity_source` 改为 `test_global_root_has_no_boot_identity_source`，断言文案改为“全局根真退役 (D-2 前置③/K-1f)”。
+    - **旧符号源码锁**：新增 host `test_kview_symbols_retired`，递归扫描 `src/kernel/**/*.rs`，禁止 13 个旧符号：`KVIEW_LINK_SLOT`、`KVIEW_TAG_IN_USER`、`KVIEW_TAG_IN_KVIEW`、`tagged_frame`、`link_user_root_to_global_kernel_root`、`kernel_view_for_user_root`、`user_root_for_kernel_view`、`build_kernel_view_for_user_root_locked`、`KVIEW_ZERO_USER_MIRROR`、`P_KVIEW`、`map_gdt_head_identity`、`refresh_kview`、`boot_identity_tables`；只扫代码符号，不把历史文档/注释里的自然语言 `kview` 当命中。
+    - **硬锁读数改名**：`timer/hardlockup.rs` 的 `P_KVIEW` 改为 `P_SLOT`，`cr3_probe()` 第二分量文档改为“入口槽命中”（K-1c 后槽=全局根，正常恒 0），避免把已退役的 kview 名称留在运行时诊断面。
+    - **注释口径清理**：`functions/fs/api.rs` 标明 D-2 前依赖 kview、现已退役；`functions/mm/mmap.rs` 改“全局根低半区恒等窗”；`arch/x86_64/gdt.rs` 改“旧 kview 互指标记反查已退役”；`acpi.rs`/`apic.rs`/`ioapic.rs` 的 CR3 语境改“全局根/用户根”；`arch/x86_64/mod.rs`、`mm/mod.rs`、`mm/vmm_x86_64.rs`、`proc/user_proc.rs` 改“K-1c 起 per-process kview 已退役，全局根不含用户映射”。
+    - **剩余 boot 期临时恒等表**：Rust 侧 `boot_identity_tables` 已零引用，源码锁禁止复活；`boot.asm` 的 `pml4/pdpt_low/pd_low/pd_high*` 作为 boot 页表仍在 `.bootbss` 内核映像内，切 runtime `KERNEL_PML4` 后无 CR3 引用、无 Rust 符号引用。K-1f 按“零运行时引用 + 源码形状锁”收口，**不物理清零/释放**这些静态页（它们属内核映像 `.bootbss`，且需避免与 AP SIPI 早期路径竞争）；静态页表不进入 runtime 全局根，故不构成低半区恒等暴露面。
+    - **门禁读数**：`make test-unit` **297/297**（QEMU exit 33）；`bash scripts/qemu_boot_test.sh x86_64` **1/1**（KPTI-09、K-00、K-07a、D7 S1、A-10、EEVDF、glibc G0-G4/C1/L1、musl、wasm W-7、双核 EL0 cpu=0/1、DHCPv6、TCP/UDP e2e 全过）；`make test-host` RC=0、自定义汇总 **ALL 180 TESTS PASSED（44 skipped）**，新增 `test_kview_symbols_retired` 单跑 **1 passed**（该集成二进制不在自定义汇总的 180 计数内）；`make test-kernel-host` **12 + 746 + 657 passed / 0 failed**；`./ci/build.sh all` **6 passed / 0 failed**；`make -f Makefile.ci ci-rustdoc` 双架构 exit 0、PASS；`bash ci/audit.sh full` **AUDIT-RC=0**、**0 ✗**、未执行腿 0、QEMU 双架构 2/2、Lockbud 4/4、clippy pedantic 双架构 + host-tests/user/rust 全过。
+    - **未决/边界**：① 静态 boot 页表未物理清零/释放，按上述“零运行时引用”口径收口，若后续要求映像内零残留需另立 boot 符号导出与清页批次；② TSS.RSP0 仍指向任务内核栈，未改为 entry stack；③ entry area 热插拔新增 PTE 未做远程 TLB 失效压测；④ K-1a 的 AP 早期 GS 窗口、NMI 看到下一任务根的时序仍未专项验证；⑤ `retire` 只刷本核 TLB，AP 上线后不得再调用；⑥ 其他裸 `alloc` 调用点未逐点审计。
+
 ### K-2：批量 pin 写入
 
 - **描述**：`user_proc.rs` 的 `write_user_byte` / `write_user_u64` 仍在每次写入时 `vmm_get_physical_in_table` + `KERNEL_BASE` 别名直写，未 pin；exec 栈构造按字节/字循环，既放大翻译开销，也在 unmap/COW 并发下留下 PA 生命周期窗口（批次 9 未决①）。
@@ -348,7 +357,7 @@
 | 6 | K-1d per-CPU entry area + GDT/TSS 搬迁（已完成 2026-12-01） | P2 | 窗口 3 | K-1c | entry area 双映射；`map_gdt_head_identity` 零引用；`PML4[511]` 退役后 KPTI 全绿 |
 | 7 | K-3 BPF 验证器类型追踪 | P2 | 窗口 3 | K-2 后 | 类型状态 + helper 签名校验 + 负测试 |
 | 8 | K-1e runtime 低半区归零（已完成 2026-12-01） | P2 | 窗口 4 | K-1d | 低半区内核恒等为零；boot 表退役；MMIO/ACPI 全走 `phys_to_virt` |
-| 9 | K-1f 收口与全门槛 | P1 | 窗口 4（K-1e 后，未开始） | K-1e | 旧符号/链接槽/临时表零引用；全门槛 0 ✗ |
+| 9 | K-1f 收口与全门槛（已完成 2026-12-01） | P1 | 窗口 4 | K-1e | 旧符号/链接槽/临时表零引用；全门槛 0 ✗ |
 | 10 | K-4 P8 用户线程 RIP=0 | P3 | 触发式；K-1c 收口后首轮 ≥1000 轮，K-1e 后再复跑 | 同签名样本 | 根因 + 回归锁，或有界结论并保留观察 |
 
 > 排期以“窗口”而非日历日期表达：窗口 1 = 下一个施工窗口；窗口 2 = K-1a/b 收口后；窗口 3 = K-1c 收口后；窗口 4 = K-1d 收口后。K-2/K-3 可与 K-1d 评审并行，但不得与 K-1d 的 entry area 改动混在同一提交。

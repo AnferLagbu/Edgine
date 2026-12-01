@@ -487,7 +487,7 @@ pub(crate) mod raw {
 
     /// 在用户页表中建立映射。
     ///
-    /// 零用户镜像: kview 不含用户映射, 此处只写用户页表; 内核态用户内存访问
+    /// K-1c 起全局根不含用户映射, 此处只写用户页表; 内核态用户内存访问
     /// 统一走 `copy_*_user` 的页表遍历 + 直接映射, 不做第二份写入.
     pub fn vmm_map_user_page(cr3: u64, vaddr: u64, paddr: u64, flags: u64) {
         // SAFETY: cr3 来自 user proc 的 cr3 字段, 已建立。

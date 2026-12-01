@@ -2572,10 +2572,10 @@ fn test_reject_user_1g_huge() -> TestResult {
     TestResult::Pass
 }
 
-/// aarch64 无 kview (EL1 视图直接镜像块描述符, 1GiB 块合法) → 跳过.
+/// aarch64 无 x86_64 全局根 (EL1 视图直接镜像块描述符, 1GiB 块合法) → 跳过.
 #[cfg(not(target_arch = "x86_64"))]
 fn test_reject_user_1g_huge() -> TestResult {
-    TestResult::Skip("1GiB 拒绝为 x86_64 kview 语义 (D-1), aarch64 跳过")
+    TestResult::Skip("1GiB 拒绝为 x86_64 全局根语义 (D-1), aarch64 跳过")
 }
 
 pub fn register_mm_tests() {
@@ -2610,7 +2610,7 @@ pub fn register_mm_tests() {
         "mm::vmm": {
             "count_present_user_pages": test_count_present_user_pages,
         },
-        "mm::kview": {
+        "mm::global_root": {
             "user_root_slot_511_retired": test_user_root_slot_511_retired,
             "global_root_no_user_mirror": test_global_root_no_user_mirror,
             "global_root_low_identity_retired": test_global_root_low_identity_retired,

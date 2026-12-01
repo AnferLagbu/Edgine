@@ -62,7 +62,7 @@ static IOAPIC_COUNT: AtomicU32 = AtomicU32::new(0);
 fn ioapic_read_on(base: u64, reg: u32) -> u32 {
     // SAFETY: `base` 是 `init_from_acpi` 从 MADT 枚举取得的 IOAPIC MMIO 基址
     // (物理地址); 解引用经 `phys_to_virt` 高半区直射区别名 (决策 D 批次 0: 不再依赖
-    // 启动恒等映射, 与当前 CR3 是全局根表还是 kview 无关); IOREGSEL/IOWIN 是 4 字节
+    // 高半区直射区别名, 与当前 CR3 是全局根还是用户根无关); IOREGSEL/IOWIN 是 4 字节
     // 对齐寄存器偏移, u32 访问自然对齐; 先写选择寄存器再读窗口寄存器的次序是
     // IOAPIC 协议要求; 两次 volatile 访问.
     unsafe {

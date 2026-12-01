@@ -92,7 +92,7 @@ pub fn apic_read(reg: u32) -> u32 {
     let base = APIC_BASE.load(Ordering::Acquire);
     // SAFETY: `APIC_BASE` 在 `init()` 中由 `rdmsr(APIC_BASE_MSR)` 取出并 store, 是
     // LAPIC MMIO 帧物理地址; 解引用经 `phys_to_virt` 高半区直射区别名 (决策 D 批次 0:
-    // 不依赖低半区恒等窗, 与当前 CR3 是全局根表还是 kview 无关); `reg` 为 4 的倍数
+    // 不依赖低半区恒等窗, 与当前 CR3 是全局根还是用户根无关); `reg` 为 4 的倍数
     // (APIC 寄存器偏移), u32 访问自然对齐; `read_volatile` 只读且不被优化消除.
     unsafe {
         core::ptr::read_volatile(
