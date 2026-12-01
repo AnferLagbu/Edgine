@@ -929,159 +929,122 @@ irq_stub 254, 0xFE
 ; ── syscall / recovery ─────────────────────────────────────────────────
 extern syscall_dispatch_from_frame
 
+; ── legacy int 入口统一契约 (F 批) ─────────────────────────────────────
+;
+; `syscall_handler` (int 0x80, 当前未安装) 与 `isr0x82` (FREG 恢复, DPL0/IST3)
+; 保留符号, 但不再各自维护一套 KPTI/GS 序列, 统一走本宏:
+;
+;   1. 入口 push err/vector + 15 通用寄存器后, 用 frame CS 判来源;
+;   2. 用户帧: 先用 rdx 保存实际用户 CR3, 经 KERNEL_ROOT_SAVE 切全局内核根
+;      (该页在用户根常映射, 不依赖 GS), 再 swapgs 建立内核 GS, 写
+;      [gs:USER_CR3_OFF], 最后切本核 kview. 中间态只有
+;      「GS=用户 / CR3=内核」或「GS=内核 / CR3=内核」, 不再出现
+;      「GS=内核 / CR3=用户」;
+;   3. 用户帧搬到 [gs:KERNEL_RSP_OFF] 任务内核栈, handler 始终在任务栈 +
+;      内核 GS 下运行; 0x82 的 panic 内核帧留在 IST3 栈;
+;   4. 出口: 用户帧在 per-CPU trampoline 栈重建 5 项 + CR3, swapgs 后跳
+;      `kpti_exit_trampoline`; 内核帧直接 iretq.
+;
+; 与 `syscall_entry` / `irq_common` 的契约一致: handler 内 GS 必为内核,
+; 因而页 fault 的 per-CPU `USER_CR3_OFF` 回落读取有确定语义.
+;
+; 参数: %1 = 向量, %2 = Rust handler, %3 = FORENSIC_IRETQ_CHECK stage.
+%macro LEGACY_INT_ENTRY 3
+    cli
+    ; DF 归一: 与 isr_common/irq_common/syscall_entry 同一不变量.
+    cld
+    push 0
+    push %1
+
+    push rax
+    push rbx
+    push rcx
+    push rdx
+    push rbp
+    push rsi
+    push rdi
+    push r8
+    push r9
+    push r10
+    push r11
+    push r12
+    push r13
+    push r14
+    push r15
+
+    ; 15 push 后 CS 槽 = 24 + 120 = 144.
+    cmp word [rsp+144], 0x23
+    jne %%frame_on_current
+
+    ; ── 用户帧: 先换内核根, 再 swapgs, 最后精化到本核 kview ──────────
+    ; rdx 已在帧中保存; KERNEL_ROOT_SAVE 页在每份用户根常映射.
+    mov rdx, cr3
+    mov rax, [rel KERNEL_ROOT_SAVE]
+    mov cr3, rax
+    swapgs
+    mov [gs:USER_CR3_OFF], rdx
+    mov rax, [gs:KERNEL_PML4_OFF]
+    mov cr3, rax
+
+%%frame_on_current:
+    ; ── 用户帧搬到任务内核栈; 内核帧留在入口/IST 栈 ──────────────────
+    cmp word [rsp+144], 0x23
+    jne %%call_handler
+    mov rsi, rsp
+    mov rdi, [gs:KERNEL_RSP_OFF]
+    sub rdi, ISR_USER_FRAME_BYTES
+    mov rcx, ISR_USER_FRAME_QWORDS
+    cld
+    rep movsq
+    sub rdi, ISR_USER_FRAME_BYTES
+    mov rsp, rdi
+
+%%call_handler:
+    mov rdi, rsp
+    call %2
+
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop r11
+    pop r10
+    pop r9
+    pop r8
+    pop rdi
+    pop rsi
+    pop rbp
+    pop rdx
+    pop rcx
+    pop rbx
+    pop rax
+    add rsp, 16
+
+    ; 用户帧出口: 不能在任务栈上先切用户 CR3 (任务栈不在用户根).
+    cmp word [rsp+8], 0x23
+    jne %%kernel_exit
+    cli
+    FORENSIC_IRETQ_CHECK %3
+    SAVE_USER_AND_FRAME_BASE
+    mov rdi, [gs:USER_PML4_OFF]
+    BUILD_TRAMPOLINE_FROM_BASE
+    swapgs
+    jmp kpti_exit_trampoline
+
+%%kernel_exit:
+    FORENSIC_IRETQ_CHECK %3
+    iretq
+%endmacro
+
+; `syscall_handler` 保留 global 符号与可接线契约, 当前不由 IDT 引用;
+; 未来若安装 int 0x80 门, 必须使用中断门 (DPL3) 并保持本宏契约.
 global syscall_handler
 syscall_handler:
-    cli
-    ; DF 归一: 与 irq_common/isr_common 同一不变量 —— cld 必须在任何 `rep`
-    ; 之前. 原先放在寄存器保存之后 (mov rdi,rsp 处) 虽暂无 rep 在中间,
-    ; 但一旦后续在此段加入 rep 就会重新引入 DF 漏入.
-    cld
-    push 0
-    push 0x80
+    LEGACY_INT_ENTRY 0x80, syscall_dispatch_from_frame, 2
 
-    ; ── KPTI: 如果来自用户态, 切换到内核页表 ──────────────────────
-    cmp word [rsp+24], 0x23
-    jne .syscall_handler_no_kpti_enter
-    swapgs
-    ; 保护用户 RAX (读 CR3 借 RAX 暂存, 否则保存的帧 RAX 被污染)
-    push rax
-    ; 保存用户 CR3
-    mov rax, cr3
-    mov [gs:USER_CR3_OFF], rax
-    mov rax, [gs:KERNEL_PML4_OFF]
-    mov cr3, rax
-    pop rax
-    swapgs
-.syscall_handler_no_kpti_enter:
-
-    push rax
-    push rbx
-    push rcx
-    push rdx
-    push rbp
-    push rsi
-    push rdi
-    push r8
-    push r9
-    push r10
-    push r11
-    push r12
-    push r13
-    push r14
-    push r15
-
-    mov rdi, rsp
-    call syscall_dispatch_from_frame
-
-    pop r15
-    pop r14
-    pop r13
-    pop r12
-    pop r11
-    pop r10
-    pop r9
-    pop r8
-    pop rdi
-    pop rsi
-    pop rbp
-    pop rdx
-    pop rcx
-    pop rbx
-    pop rax
-    add rsp, 16
-
-    ; ── KPTI: 如果返回用户态, 切换到用户页表 ──────────────────────
-    ; add rsp, 16 后栈布局: [rsp+0]=RIP, [rsp+8]=CS, [rsp+16]=RFLAGS
-    ; CS 在 [rsp+8], 不是 [rsp+24]
-    cmp word [rsp+8], 0x23
-    jne .syscall_handler_no_kpti_exit
-    swapgs
-    ; 保护 RAX (否则返回值被用户 PML4 物理地址覆盖)
-    push rax
-    mov rax, [gs:USER_PML4_OFF]
-    mov cr3, rax
-    pop rax
-    swapgs
-.syscall_handler_no_kpti_exit:
-
-    ; Phase 3b 覆盖缺口补齐: syscall 返回 iretq 前也做最终帧校验.
-    FORENSIC_IRETQ_CHECK 2
-    iretq
-
+; FREG 恢复门: IdtManager::init 以 DPL0 / IST3 安装; 正常只从 panic 内核
+; 上下文进入, 走宏的 kernel 分支. `handle_exception` 的 0x82 分支另对
+; 用户帧 fail-closed, 因而 0x82 不会走用户 trampoline 出口.
 global isr0x82
 isr0x82:
-    cli
-    ; DF 归一: 同 syscall_handler —— cld 前移到入口第一条可执行指令之后.
-    cld
-    push 0
-    push 0x82
-
-    ; ── KPTI: 如果来自用户态, 切换到内核页表 ──────────────────────
-    cmp word [rsp+24], 0x23
-    jne .isr0x82_no_kpti_enter
-    swapgs
-    ; 保护用户 RAX (读 CR3 借 RAX 暂存, 否则保存的帧 RAX 被污染)
-    push rax
-    ; 保存用户 CR3
-    mov rax, cr3
-    mov [gs:USER_CR3_OFF], rax
-    mov rax, [gs:KERNEL_PML4_OFF]
-    mov cr3, rax
-    pop rax
-    swapgs
-.isr0x82_no_kpti_enter:
-
-    push rax
-    push rbx
-    push rcx
-    push rdx
-    push rbp
-    push rsi
-    push rdi
-    push r8
-    push r9
-    push r10
-    push r11
-    push r12
-    push r13
-    push r14
-    push r15
-
-    mov rdi, rsp
-    call exception_handler
-
-    pop r15
-    pop r14
-    pop r13
-    pop r12
-    pop r11
-    pop r10
-    pop r9
-    pop r8
-    pop rdi
-    pop rsi
-    pop rbp
-    pop rdx
-    pop rcx
-    pop rbx
-    pop rax
-    add rsp, 16
-
-    ; ── KPTI: 如果返回用户态, 切换到用户页表 ──────────────────────
-    ; add rsp, 16 后栈布局: [rsp+0]=RIP, [rsp+8]=CS, [rsp+16]=RFLAGS
-    ; CS 在 [rsp+8], 不是 [rsp+24]
-    cmp word [rsp+8], 0x23
-    jne .isr0x82_no_kpti_exit
-    swapgs
-    ; 保护 RAX (否则返回值被用户 PML4 物理地址覆盖)
-    push rax
-    mov rax, [gs:USER_PML4_OFF]
-    mov cr3, rax
-    pop rax
-    swapgs
-.isr0x82_no_kpti_exit:
-
-    ; Phase 3b 覆盖缺口补齐: isr0x82 返回 iretq 前也做最终帧校验.
-    FORENSIC_IRETQ_CHECK 6
-    iretq
-
+    LEGACY_INT_ENTRY 0x82, exception_handler, 6

@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: MPL-2.0
 //! E 批形状锁: 入口保存的用户 CR3 已从全局单槽迁到 per-CPU.
 //!
-//! 缺陷形态: 五个用户态入口 (`isr_common` / `irq_common` / `syscall_entry` /
-//! `syscall_handler` / `isr0x82`) 在切内核 CR3 前都写 `.bss` 全局 `USER_CR3_SAVE`;
+//! 缺陷形态: 五个用户态入口 (`isr_common` / `irq_common` / `syscall_entry`
+//! 显式三处 + `LEGACY_INT_ENTRY` 宏承载 `syscall_handler` / `isr0x82` 两处)
+//! 在切内核 CR3 前都写 `.bss` 全局 `USER_CR3_SAVE`;
 //! SMP 下另一 CPU 会覆盖该槽, 页 fault handler 回落读取时可能拿到别的地址空间,
 //! 把页映射进错误页表并反复缺页.
 //!
@@ -63,10 +64,17 @@ fn assembly_saves_user_cr3_into_percpu_slot_only() {
         !asm.contains("USER_CR3_SAVE"),
         "E 批后 isr.asm 不得再定义或引用全局 USER_CR3_SAVE"
     );
+    // 三个显式入口各一处 + LEGACY_INT_ENTRY 宏一处, 宏被 syscall_handler /
+    // isr0x82 各实例化一次 ⇒ 运行期仍是五个写点.
     assert_eq!(
         asm.matches("mov [gs:USER_CR3_OFF],").count(),
-        5,
-        "五个用户态入口都必须写 per-CPU user_cr3 槽"
+        4,
+        "三个显式入口 + legacy 宏都必须写 per-CPU user_cr3 槽"
+    );
+    assert_eq!(
+        asm.matches("LEGACY_INT_ENTRY").count(),
+        3,
+        "LEGACY_INT_ENTRY 必须有定义且被 syscall_handler / isr0x82 各调用一次"
     );
     assert!(
         !asm.contains("mov [rel USER_CR3_SAVE]"),

@@ -756,6 +756,14 @@ impl IdtManager {
             // `vector < 32` 分发链对 0x82 走"其他向量"分支, 不会重复处理.
             #[cfg(target_arch = "x86_64")]
             if vector == 0x82 {
+                // 0x82 门在 IDT 中是 DPL0/IST3, 正常只从 panic 内核上下文进入.
+                // F 批统一入口契约把 handler 放在内核 GS + 任务/IST 栈上; 但若
+                // 门配置被改成用户可达, `handle_recovery_vector` 会把 RIP 改到
+                // 内核 halt 点, 再按用户 CS 走 trampoline 出口会形成非法返回.
+                // 因此用户帧一律 fail-closed, 不尝试恢复.
+                if (*frame).is_user_mode() {
+                    crate::privileged::idt::forensic::fatal(b"FREG-USER-FRAME", &*frame);
+                }
                 // 回滚恢复域并把返回帧 RIP 重定向到停机点. panic 上下文不可恢复
                 // 执行, 故恢复成功/失败都只停机 (与 aarch64 的 `wfi` 分支同语义),
                 // 这也使 `panic_halt` 的 `options(noreturn)` 成立.

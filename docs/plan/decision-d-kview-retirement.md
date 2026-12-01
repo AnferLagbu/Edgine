@@ -363,7 +363,18 @@
     - **初始化**：BSP `gdt_init` 与 AP `prepare_ap_gdt_for_sipi` 都显式把 `syscall.user_cr3` 清零；`PerCpuGdt` host 静态实例补字段，模块级 `offset_of!` 断言锁 72。
     - **形状锁**：新增 host `user_cr3_percpu_shape_test` 4 例（五个入口只写 `[gs:USER_CR3_OFF]` 且无全局符号、`SyscallPerCpu.user_cr3` 偏移 72、页 fault 优先进程 cr3 再 per-CPU 回退、KPTI 锚点改为 `KERNEL_ROOT_SAVE`）；`kpti_x86_user_table_test` 改为断言锚点 `KERNEL_ROOT_SAVE_ASM` 且禁止 `USER_CR3_SAVE_ASM`。
     - **门禁读数**：`./ci/build.sh x86_64` **2/0**；`./ci/build.sh all` **6/0**；`bash scripts/qemu_boot_test.sh x86_64` **1/1**（KPTI-09、K-00、K-07a、D7 S1、A-10、EEVDF、A-14、musl D5/D6、glibc G0-G4/C1/L1、W-7、双核 EL0 cpu=0/1、DHCPv6、TCP/UDP e2e 全过；日志 `data pages mapped: KERNEL_ROOT_SAVE=0x12E000`、`entry area 7 page(s) over 1 cpu`、`[GDT] AP slot verified: cpu=1`、`[SMP] online CPUs: 2`）；手动 `-smp 3` + boot_module ISO：`[GDT] AP slot verified: cpu=1/cpu=2`、`[SMP] online CPUs: 3`、`[SMP] first user syscall from pid=6`、`entry area 21 page(s) over 3 cpu(s)`；`make test-unit` **298/298**；`make test-host` **1710/1710**（较 D 批 +4）；`make test-kernel-host` **1419/1419 = 12 + 746 + 661**（布局单测扩了 `user_cr3` 断言，未新增用例数）；`ci/audit.sh full` **档位 full、0 ✗、未执行腿 0**（QEMU 双架构 2/2、Lockbud 4/4、P-62 feature 4/4）；`make -f Makefile.ci ci-rustdoc` **双架构 0/0、PASS**。
-    - **未决/边界**：① 本批只搬 `USER_CR3_SAVE`；`syscall_handler` 未接线、`isr0x82`（IST3）出口从各自栈 `iretq` 的独立问题仍在，留待下一窗口；② `KERNEL_ROOT_SAVE` 仍是全局常量槽（所有核同值），不属 per-CPU 竞争面；③ `gdt_peek_saved_user_cr3` 假定调用时 GS 已指向本核 `SyscallPerCpu`（生产页 fault 路径成立；`syscall_handler`/`isr0x82` 的出口 GS 问题归入上条）。
+    - **未决/边界**：① 本批只搬 `USER_CR3_SAVE`；`syscall_handler` / `isr0x82` 的出口 GS 语义已由窗口 10 F 批统一（`syscall_handler` 保留符号但不装 IDT，`isr0x82` 收窄为 DPL0/IST3 的 panic 内核路径）；② `KERNEL_ROOT_SAVE` 仍是全局常量槽（所有核同值），不属 per-CPU 竞争面；③ `gdt_peek_saved_user_cr3` 假定调用时 GS 已指向本核 `SyscallPerCpu`（生产页 fault 路径成立；`syscall_handler`/`isr0x82` 的出口 GS 问题归入上条）。
+
+  - **窗口 10 施工记录（F 批 legacy 入口统一契约完成，2026-12-01）**：
+    - **用户裁定**：B 相对完整路径 —— 保留 `syscall_handler` / `isr0x82` 两个符号，统一入口契约，保留未来接线能力。`syscall_handler` 仍不由 IDT 安装；`isr0x82` 仍由 IDT 以 DPL0 / IST3 安装。
+    - **统一入口宏**：`isr.asm` 新增 `LEGACY_INT_ENTRY vector, handler, stage`。两条入口都 push 22 qword 帧后，用户帧先用 `rdx` 保存实际 CR3，经 `KERNEL_ROOT_SAVE` 切全局内核根、`swapgs` 建立内核 GS、写 `[gs:USER_CR3_OFF]`，再切本核 kview；随后把完整帧搬到 `[gs:KERNEL_RSP_OFF]` 任务内核栈。handler 因此在 **kernel GS + 任务栈** 运行；0x82 的 panic 内核帧留在 IST3 栈。
+    - **出口**：用户帧在 per-CPU trampoline 栈重建 5 项 iretq 帧 + CR3，`swapgs` 后跳 `kpti_exit_trampoline`；内核帧直接 `iretq`。与 `syscall_entry` / `irq_common` 的 KPTI 契约一致。
+    - **0x82 收窄**：`handle_exception` 的 `vector == 0x82` 分支先检查 `frame.is_user_mode()`，用户帧一律 `forensic::fatal("FREG-USER-FRAME")`，不进入恢复/trampoline；当前门 DPL0 下该分支不可达，属 fail-closed 防御面。
+    - **syscall_handler 保留**：仍 `global` 导出，`kernel.map` 可见；`IdtManager::init` 只安装 `isr0x82`，0x80 不指向该符号。未来若安装 int 0x80，必须使用中断门（DPL3）并继续走 `LEGACY_INT_ENTRY`。
+    - **形状锁**：新增 host `legacy_int_entry_shape_test` 5 例（宏的 kernel GS/任务栈/trampoline、两条符号同宏、0x82 gate 形状、Rust 只声明 FREG 符号）；负控：把宏内 `mov [gs:USER_CR3_OFF], rdx` 临时改成 `rax`，5 例中 1 例按预期失败，恢复后 sha256 一致；E 批 `user_cr3_percpu_shape_test` 同步为「三显式写点 + 宏一处 + 两实例化 = 五运行写点」。
+    - **运行时探针**：新增 kernel_test `idt::safety::legacy_idt_gate_runtime_shape`，直接读 `lidt` 实际装载的 IDT：0x82 handler == `isr0x82`、`IDT_TYPE_TRAP`、DPL0、IST3；0x80 不指向 `syscall_handler`。该测试同时以 extern 引用保活 `syscall_handler` 符号。
+    - **门禁读数**：`./ci/build.sh x86_64` **2/0**；`./ci/build.sh all` **6/0**；QEMU x86 启动 **1/1**；`make test-unit` **299/299**（新增运行时 IDT 探针 1 例）；`make test-host` **1715/1715**（新增 5 例）；`make test-kernel-host` **1419/1419 = 12 + 746 + 661**；手动 `-smp 3` 启动到 `online CPUs: 3` / `AP slot verified: cpu=1,2` / `first user syscall pid=6` / `entry area 21 pages / 3 cpus`（脚本随后在 TCP 监听等待外部对端，90s 超时与 E 批同形，无 panic）；`ci/audit.sh full` **PASS**（档位 **full** / **0 未执行腿**，含 Lockbud / QEMU 双架构 / reboot 真重启腿）；`ci-rustdoc` **PASS**（x86_64 + aarch64 双绿）。
+    - **未决/边界**：① `syscall_handler` 的用户路径没有安装门，因而没有运行时入口；当前以宏形状锁 + 未来接线契约覆盖，不主张已实测；② `isr0x82` 门 DPL0，用户帧在 Rust 侧 fail-closed，也无用户运行时路径；③ 0x82 的 panic 路径仍从 IST3 栈 `iretq`（内核返回，非用户出口），属预期；④ `KERNEL_ROOT_SAVE` 仍是全局同值常量槽；⑤ 若未来给 0x80 装门，必须同步更新 `init` / MSI 保留段 / 形状锁，不能只改 `syscall_handler` 符号。
 
 ### K-2：批量 pin 写入
 
@@ -405,7 +416,8 @@
 | 11 | C 批 entry area 范围 TLB 失效（已完成 2026-12-01） | P1 | 窗口 7 | K-1f | 单槽 seqlock 范围载荷 + 代差全量回退；x86 INVPCID type 1；-smp 3 远端范围 IPI 实测；全门槛 0 ✗ |
 | 12 | D 批 AP 早启 GDT/TSS/IDT/GS 预装（已完成 2026-12-01） | P1 | 窗口 8 | C 批 | ApStartupInfo 72B；trampoline GS→LTR→LIDT；gdt_init_ap 只复核；-smp 2/3 AP slot verified；全门槛 0 ✗ |
 | 13 | E 批 USER_CR3_SAVE per-CPU 化（已完成 2026-12-01） | P1 | 窗口 9 | D 批 | SyscallPerCpu.user_cr3@72；五入口统一 `[gs:72]`；全局槽删除；KPTI 锚点改 KERNEL_ROOT_SAVE；全门槛 0 ✗ |
-| 14 | K-4 P8 用户线程 RIP=0 | P3 | 触发式；K-1c 收口后首轮 ≥1000 轮，K-1e 后再复跑 | 同签名样本 | 根因 + 回归锁，或有界结论并保留观察 |
+| 14 | F 批 legacy 入口统一契约（已完成 2026-12-01） | P1 | 窗口 10 | E 批 | LEGACY_INT_ENTRY 宏统一 kernel GS + 任务栈 + trampoline；syscall_handler 保留不装 IDT；0x82 DPL0/IST3 + 用户帧 fail-closed；全门槛 0 ✗ |
+| 15 | K-4 P8 用户线程 RIP=0 | P3 | 触发式；K-1c 收口后首轮 ≥1000 轮，K-1e 后再复跑 | 同签名样本 | 根因 + 回归锁，或有界结论并保留观察 |
 
 > 排期以“窗口”而非日历日期表达：窗口 1 = 下一个施工窗口；窗口 2 = K-1a/b 收口后；窗口 3 = K-1c 收口后；窗口 4 = K-1d 收口后。K-2/K-3 可与 K-1d 评审并行，但不得与 K-1d 的 entry area 改动混在同一提交。
 

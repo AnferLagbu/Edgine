@@ -35,11 +35,68 @@ fn cpu_features_no_panic() -> TestResult {
     TestResult::Pass
 }
 
+/// F 批: 运行时 IDT 探针. 静态形状锁只能证明源码写了什么, 这里读 `lidt`
+/// 实际装载的 IDT 条目, 钉住两件事: 0x82 仍指向 `isr0x82`, 且是 DPL0 /
+/// IST3 的 FREG 恢复门; 0x80 没有指向保留的 `syscall_handler` (系统调用
+/// 只走 `syscall`).
+///
+/// `syscall_handler` 的 global 符号由本测试的 extern 引用保活, 防止链接期
+/// 被当作死代码裁掉; 其用户路径由 host 形状锁与统一入口宏覆盖.
+fn legacy_idt_gate_runtime_shape() -> TestResult {
+    #[cfg(target_arch = "x86_64")]
+    {
+        use crate::privileged::idt::table::idt_entries_base_lma;
+        use crate::privileged::idt::{IDT_DPL_USER, IDT_TYPE_TRAP, IdtEntry};
+
+        // SAFETY: 两个符号均由 isr.asm 以 global 导出, 本测试只取地址比较.
+        unsafe extern "C" {
+            fn syscall_handler();
+            fn isr0x82();
+        }
+
+        let base = idt_entries_base_lma();
+        // SAFETY: base 指向 IdtManager 的 256 项静态 entries 数组, 0x80/0x82
+        // 均在界内; IdtEntry 是 repr(C, packed), 必须 read_unaligned.
+        let entries = base as *const IdtEntry;
+        // SAFETY: entries 指向静态 IDT 数组, 0x82 在界内; packed 条目用 read_unaligned.
+        let e82 = unsafe { core::ptr::read_unaligned(entries.add(0x82)) };
+        // SAFETY: 同上, 0x80 在界内且只读.
+        let e80 = unsafe { core::ptr::read_unaligned(entries.add(0x80)) };
+
+        check!(
+            e82.handler_address() == isr0x82 as *const () as usize as u64,
+            "0x82 gate must point at isr0x82"
+        );
+        check!(
+            e82.type_attr == IDT_TYPE_TRAP,
+            "0x82 gate must remain IDT_TYPE_TRAP"
+        );
+        check!(
+            (e82.type_attr & IDT_DPL_USER) == 0,
+            "0x82 gate must be DPL0"
+        );
+        check!(e82.ist == 3, "0x82 gate must use IST3");
+        check!(
+            e80.handler_address() != syscall_handler as *const () as usize as u64,
+            "0x80 must not install the retired syscall_handler"
+        );
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        TestResult::Skip("x86_64 only")
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        TestResult::Pass
+    }
+}
+
 pub fn register_idt_safety_tests() {
     let r = runner();
     register_tests_inner! { r:
         "idt::safety": {
             "cpu_features_no_panic": cpu_features_no_panic,
+            "legacy_idt_gate_runtime_shape": legacy_idt_gate_runtime_shape,
         },
     }
 }

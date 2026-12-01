@@ -297,8 +297,9 @@ unsafe extern "C" {
     fn irq253();
     fn irq254();
     fn isr0x82();
-    // `isr.asm` 仍导出 `syscall_handler` / `isr0x82` 两个标签; `syscall_handler`
-    // 不再被 IDT 引用 (系统调用只走 `syscall`), `isr0x82` 仍用于 FREG 恢复门.
+    // `isr.asm` 仍导出 `syscall_handler` / `isr0x82` 两个标签; 二者共用
+    // `LEGACY_INT_ENTRY` 入口契约. `syscall_handler` 不再被 IDT 引用
+    // (系统调用只走 `syscall`), `isr0x82` 仍用于 FREG 恢复门.
 }
 
 /// 异常 stub 表 (异常向量 0-31)
