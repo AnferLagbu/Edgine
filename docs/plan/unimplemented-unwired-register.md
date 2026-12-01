@@ -1,10 +1,14 @@
-# BPF 未实现/未接线记录册
+# 未实现与未接线记录册
 
-> 本册登记 Edgine BPF 子系统中已确认的**未实现**、**未接线**和“接口已接受但语义退化”的项，不把 `MapValuePtr` 单项当成全部债务。`[]` = 未关闭；关闭必须同时给出代码、测试和文档契约三面证据。
+> 这是跨子系统的统一登记册，不是 BPF 单册。每个子系统一个 `##` 节，条目编号用 `<子系统前缀>-NN`；`[]` = 未关闭，关闭必须同时给出代码、测试和文档契约三面证据。
 >
-> 当前 BPF 是**封闭的解释器子集**：Hash/Array map、6 个 helper、3 个 prog type 枚举，能创建 map、加载并验证程序，但没有完整的挂载/执行闭环。若目标是运行真实 Linux eBPF 工具链，先做 ABI 对齐（B-01）；若目标是内部探针，应按私有 ABI 收口，并删掉会误导的 Linux 兼容面。
+> 当前已登记：**BPF**（B-01..B-17）。后续其他子系统的记录直接在本册末尾追加新节，不再另开单册。
+>
+> BPF 当前是**封闭的解释器子集**：Hash/Array map、6 个 helper、3 个 prog type 枚举，能创建 map、加载并验证程序，但没有完整的挂载/执行闭环。若目标是运行真实 Linux eBPF 工具链，先做 ABI 对齐（B-01）；若目标是内部探针，应按私有 ABI 收口，并删掉会误导的 Linux 兼容面。
 
-## 索引
+## BPF
+
+### 索引
 
 | 编号 | 条目 | 类型 | 影响 |
 | --- | --- | --- | --- |
@@ -26,7 +30,7 @@
 | B-16 | JIT 未实现 | 未实现 | 仅解释执行 |
 | B-17 | `BPF_PROG_LOAD` attr/日志未接线 | 未接线 | 可观测性 |
 
-## 系统调用与 ABI
+### 系统调用与 ABI
 
 - **B-01 ABI 常量与 Linux 不一致**
   - 描述：**未实现/决策缺口**。syscall 号用 Linux `SYS_BPF=321`、cmd 0/1/2/3/5 也按 Linux 布局，但枚举值与 Linux UAPI 不一致：`BpfMapType::PerCpuHash=3` / `PerCpuArray=4`（Linux 3=`PROG_ARRAY`、4=`PERF_EVENT_ARRAY`、5=`PERCPU_HASH`、6=`PERCPU_ARRAY`），`BpfProgType::Tracepoint=3`（Linux 3=`SCHED_CLS`、5=`TRACEPOINT`）。用户态按 Linux 常量调用会得到错误类型，且 `PerCpuHash` 还会被静默接受为共享 Hash。
@@ -58,7 +62,7 @@
   - 状态：[]
   - 详情：`sys_bpf` 仅有 `if !bpf_is_initialized() { return -EAGAIN }`；`dispatch_other` 的 `SYS_BPF` 分支直接调用，无额外检查。
 
-## Map 语义
+### Map 语义
 
 - **B-06 Per-CPU map 类型退化为共享 map**
   - 描述：**部分实现/语义退化**。`BpfMapType::PerCpuHash/PerCpuArray` 被 `from_u32` 接受，但 `BpfMap::create` 分别落到 `Hash`/`Array`；没有 per-CPU value 数组、CPU 索引选择、并发无锁语义。用户态以为拿到 per-CPU map，实际是全局共享 map。
@@ -84,7 +88,7 @@
   - 状态：[]
   - 详情：`BpfMap::create` 只做非零检查；Array 用 `(0..max_entries).map(|_| None).collect()` 预分配；`key_to_index` 的 `_ => None`；`bpf_cmd_map_create` 不校验上限。
 
-## 验证器
+### 验证器
 
 - **B-10 验证器路径不敏感**
   - 描述：**未实现（完整 CFG/路径敏感分析）**。`StandardBpfVerifier::verify` 用单个 `regs` 线性遍历所有指令，条件跳转不分叉/不合并；`visited` 数组被写但从未读取。分支中“只在一路初始化”的寄存器在合流点会被当成已初始化；跳转目标/回边只做静态计数，不做路径状态验证。
@@ -104,7 +108,7 @@
   - 状态：[]
   - 详情：`verify_ld` 的 `if insn.off < -4096 ...` 没有 op 判断；`exec_ld` 的 `LD|IMM|DW` 用 `insn.off << 32` 组装高 32 位。
 
-## 解释器与 Helper
+### 解释器与 Helper
 
 - **B-13 `LD_ABS/LD_IND` 包读取返回 0**
   - 描述：**未实现**。解释器对 `LD_ABS_W` / `LD_IND_W` 直接 `regs[dst] = 0`；SocketFilter 无法读取 packet。其他宽度（B/H/DW）没有分支，dst 保持原值，语义不一致。
@@ -124,7 +128,7 @@
   - 状态：[]
   - 详情：`BpfHelper::is_valid` 的 6 个 ID；`execute` 的 `TRACE_PRINTK` / `KTIME_GET_NS`；`exec_jmp` 的 `CALL` 直接 `insn.imm` 当 helper id。
 
-## 低优先级/可观测性
+### 低优先级/可观测性
 
 - **B-16 JIT 未实现**
   - 描述：**未实现（优化）**。模块文档明确“当前仅解释执行，JIT 编译后续实现”；`BpfInterpreter` 是唯一执行引擎。不是安全缺口，但性能与 Linux 差距大。
@@ -138,14 +142,14 @@
   - 状态：[]
   - 详情：`bpf_cmd_prog_load` 只读 `attr_u32(0)` / `attr_u32(4)` / `attr_u64(8)`；`BpfProg::new` 的 `name` 固定 `[0u8; 16]`；`prog_load` 的 `Err` 只走 klog。
 
-## 关闭顺序
+### BPF 关闭顺序
 
 - **先决策 B-01**：ABI 对齐还是私有 ABI，决定后面是否值得补命令面；未决策前不扩 B-02/B-17。
 - **再补安全边界**：B-05 权限门、B-04 所有权/生命周期、B-10 路径敏感、B-11 指令预算。四项都比“多支持几个 helper”优先。
 - **再补 map 语义**：B-06 Per-CPU、B-07 flags、B-08 `MapValuePtr`、B-09 配额。B-08 仍按旧册口径：当前保持 status-only，出现真实指针语义需求再按 A 方案立项。
 - **最后补执行闭环**：B-02/B-03 挂载与 `PROG_TEST_RUN` → B-13 包读取 → B-14 原子 → B-15 helper 集 → B-16 JIT/B-17 日志。
 
-## 关联
+### BPF 关联
 
 - K-3 条目：[decision-d-kview-retirement.md](./decision-d-kview-retirement.md) 的「K-3：BPF 验证器类型追踪」。
 - K-4 路径：[k4-p8-implementation-path.md](./k4-p8-implementation-path.md)。
