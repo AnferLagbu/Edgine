@@ -278,9 +278,10 @@ pub unsafe fn kpti_exit_to_user() {
 ///
 /// **时序约束**: 本函数早于 `gdt_init` / `idt_init` (见 `lib.rs` 的 `vmm_init` →
 /// `interrupt_late_init` 顺序), 故装配时**不得**读 `TSS.ist[]` / `SyscallPerCpu` /
-/// `sidt` 等尚未初始化的运行时值: 待映射页一律由静态布局推导 (gdt.rs
-/// `ist_tops_virt` / `trampoline_top_virt` / `per_cpu_gdt_head_range`, idt.rs
-/// `idt_entries_base_lma`)。
+/// `sidt` 等尚未初始化的运行时值: 待映射页一律由静态布局推导 (K-1d 起为
+/// `ENTRY_AREA_BASE` 固定槽位 + `entry_area_head_range` / `ist_tops_virt` /
+/// `trampoline_top_virt` / `syscall_stack_top_virt`, idt.rs `idt_entries_base_lma`)。
+/// BSP 入口区由 `VirtualMemoryManager::init` 在本函数之前分配并映射。
 ///
 /// # Safety
 ///
@@ -490,6 +491,94 @@ pub unsafe fn map_kernel_pages_in_user_pml4(user_pml4_phys: u64) {
         map_text_region_in_user_pml4(user_pml4, text_start, trampoline_end);
         map_kpti_data_pages(user_pml4);
     }
+}
+
+/// 把指定 CPU 的 entry area 入口页映射进一份用户页表（物理根口径）。
+///
+/// K-1d 热插拔路径：AP 入口区在用户根已存在后才分配时，由 VMM 在 `VMM_LOCK`
+/// 下遍历现存用户根补映射（新增 present 叶不产生陈旧 TLB 条目）。
+///
+/// # Safety
+///
+/// `user_pml4_phys` 必须是有效用户页表根物理地址；调用方持 `VMM_LOCK` 或处于
+/// 单线程 boot 路径。
+#[cfg(not(feature = "host-test"))]
+pub(super) unsafe fn map_entry_area_in_user_pml4(user_pml4_phys: u64, cpu: u32) -> u64 {
+    // SAFETY: 入参契约保证根表有效；phys_to_virt 给出可写内核别名.
+    unsafe {
+        let user_pml4 = PhysAddr(user_pml4_phys & !(PAGE_SIZE - 1)).to_virt().0 as *mut u64;
+        map_entry_area_pages(user_pml4, cpu)
+    }
+}
+
+/// 把指定 CPU 的 entry area 入口页映射进给定用户页表；返回映射页数。
+///
+/// K-1d：GDT 头区（entries/TSS/SyscallPerCpu）、syscall entry stack 栈顶页、
+/// IST0..3 栈顶页与 KPTI trampoline 栈顶页统一按固定高半区 VA 映射。物理页由
+/// `entry_area_phys(cpu)` 加偏移换算（entry area 位于直射窗之外，不能 `va-KERNEL_BASE`）。
+///
+/// # Safety
+///
+/// `user_pml4` 必须是已清零/已装配的用户页表根虚拟指针；调用方持 `VMM_LOCK` 或处于
+/// 单线程 boot 路径，无并发修改。
+#[cfg(not(feature = "host-test"))]
+unsafe fn map_entry_area_pages(user_pml4: *mut u64, cpu: u32) -> u64 {
+    // 权限: PRESENT | WRITABLE，不设 USER（CPL0 访问；用户态不可见）。
+    const FLAGS: u64 = 0x3;
+
+    let virt_base = crate::privileged::arch::gdt::entry_area_va(cpu);
+    let phys_base = crate::privileged::arch::gdt::entry_area_phys(cpu);
+    let pa_of = |va: u64| phys_base + (va - virt_base);
+    let mut pages = 0u64;
+
+    // SAFETY: user_pml4 有效；页地址由 entry area 布局推导；无并发修改.
+    unsafe {
+        let (head_start, head_end) = crate::privileged::arch::gdt::entry_area_head_range(cpu);
+        let mut p = head_start & !(PAGE_SIZE - 1);
+        let end = (head_end + PAGE_SIZE - 1) & !(PAGE_SIZE - 1);
+        while p < end {
+            map_text_page(user_pml4, p, pa_of(p), FLAGS, "entry area GDT head");
+            pages += 1;
+            p += PAGE_SIZE;
+        }
+
+        // syscall entry stack 是普通字节数组（非 `AlignedStack`），栈顶不保证
+        // 页对齐；映射**包含 top-1 的那一页**，而不是 `top - PAGE_SIZE`（后者在
+        // 非对齐时会落到前一页并把非对齐 PA 写进 PTE）。
+        let syscall_top = crate::privileged::arch::gdt::syscall_stack_top_virt(cpu);
+        let syscall_page = (syscall_top - 1) & !(PAGE_SIZE - 1);
+        map_text_page(
+            user_pml4,
+            syscall_page,
+            pa_of(syscall_page),
+            FLAGS,
+            "entry area syscall stack",
+        );
+        pages += 1;
+
+        for top in crate::privileged::arch::gdt::ist_tops_virt(cpu) {
+            map_text_page(
+                user_pml4,
+                top - PAGE_SIZE,
+                pa_of(top - PAGE_SIZE),
+                FLAGS,
+                "entry area IST",
+            );
+            pages += 1;
+        }
+
+        let tramp_top = crate::privileged::arch::gdt::trampoline_top_virt(cpu);
+        map_text_page(
+            user_pml4,
+            tramp_top - PAGE_SIZE,
+            pa_of(tramp_top - PAGE_SIZE),
+            FLAGS,
+            "entry area trampoline",
+        );
+        pages += 1;
+    }
+
+    pages
 }
 
 // ── 其它用户页表的装配入口 + 每任务 RSP0 页 (KPTI-08) ─────────────
@@ -989,55 +1078,37 @@ pub(super) unsafe fn map_kpti_data_pages(user_pml4: *mut u64) {
         }
     }
 
-    // 3. 逐 CPU: GDT 头区 (GDT entries + TSS + `SyscallPerCpu`) 与各栈顶页
+    // 3. 逐 CPU: per-CPU entry area 的入口页
     //
-    //    GDT 头区页: CPU 取段描述符 / TSS 里的 RSP0/IST 需要; `GS_BASE` 取
-    //    `&gdt.syscall` 原始指针值 —— D-2 前置后 BSP 静态实例为高半区
-    //    (`KERNEL_BASE + 物理`), AP 槽位为物理地址, 三别名映射恒有一份覆盖.
-    //    栈顶页: IST0..3 与 trampoline 栈均由 CPU/stub 按 `KERNEL_BASE + phys`
-    //    的高半区 VA 压栈 ⇒ 只需该别名 (1 页/栈).
-    let cpu_count = crate::privileged::smp::get_cpu_count().max(1);
-    let mut gdt_head_pages = 0u64;
+    //    K-1d 起 GDT entries / TSS / SyscallPerCpu / syscall entry stack /
+    //    IST0..3 / KPTI trampoline stack 全部位于固定高半区 entry area
+    //    (`ENTRY_AREA_BASE + cpu * ENTRY_AREA_STRIDE`)。用户根只映射这些页的
+    //    固定 VA；CPU 在切 CR3 前按 GDTR/TSS/GS_BASE 中的同一 VA 访问，不再依赖
+    //    GDT 对象的低半区物理布局。
+    let mut entry_area_pages = 0u64;
+    let mut mapped_cpus = 0u32;
 
-    // SAFETY: user_pml4 有效; 各地址由静态布局推导, 页对齐且属内核; 无并发修改.
+    // SAFETY: user_pml4 有效; 各地址由 entry area 固定布局推导, 页对齐且属内核;
+    // 无并发修改.
     unsafe {
-        for cpu in 0..cpu_count {
-            let (head_start, head_end) = crate::privileged::arch::gdt::per_cpu_gdt_head_range(cpu);
-            let mut p = head_start & !(PAGE_SIZE - 1);
-            let end = (head_end + PAGE_SIZE - 1) & !(PAGE_SIZE - 1);
-            while p < end {
-                map_text_page(user_pml4, p, p, FLAGS, "GDT head LMA");
-                map_text_page(user_pml4, KERNEL_BASE + p, p, FLAGS, "GDT head KERNEL_BASE");
-                map_text_page(
-                    user_pml4,
-                    LINKER_VMA_OFFSET + p,
-                    p,
-                    FLAGS,
-                    "GDT head linker VMA",
-                );
-                gdt_head_pages += 1;
-                p += PAGE_SIZE;
+        // K-1d: 遍历全部槽位而非 `get_cpu_count()`。AP 入口区可在 SIPI 前分配
+        // (尚未 register_cpu)，此时新建用户根也必须覆盖该固定 VA，否则 AP 上线
+        // 后切到该用户根会在入口处 #PF。
+        for cpu in
+            0..crate::privileged::glue::low_u32_from_usize(crate::privileged::config::MAX_CPUS)
+        {
+            if crate::privileged::arch::gdt::entry_area_ready(cpu) {
+                entry_area_pages += map_entry_area_pages(user_pml4, cpu);
+                mapped_cpus += 1;
             }
+        }
 
-            // IST0..3 栈顶页: 栈顶页对齐, 故页 = top - PAGE_SIZE.
-            for top in crate::privileged::arch::gdt::ist_tops_virt(cpu) {
-                map_text_page(
-                    user_pml4,
-                    top - PAGE_SIZE,
-                    top - PAGE_SIZE - KERNEL_BASE,
-                    FLAGS,
-                    "IST top page",
-                );
-            }
-
-            // KPTI trampoline 栈顶页 (`process_switch_asm` 出口用).
-            let tramp_top = crate::privileged::arch::gdt::trampoline_top_virt(cpu);
-            map_text_page(
-                user_pml4,
-                tramp_top - PAGE_SIZE,
-                tramp_top - PAGE_SIZE - KERNEL_BASE,
-                FLAGS,
-                "trampoline top page",
+        if entry_area_pages > 0 {
+            crate::klog_boot_info!(
+                "[KPTI] entry area mapped into user pml4={:#X}: cpus={} pages={}",
+                user_pml4 as u64,
+                mapped_cpus,
+                entry_area_pages
             );
         }
 
@@ -1047,13 +1118,13 @@ pub(super) unsafe fn map_kpti_data_pages(user_pml4: *mut u64) {
     }
 
     crate::klog_boot_info!(
-        "[KPTI] data pages mapped: USER_CR3_SAVE={:#X}, IDT={:#X}-{:#X} ({} pages), GDT head {} page(s)/cpu, {} cpu(s)",
+        "[KPTI] data pages mapped: USER_CR3_SAVE={:#X}, IDT={:#X}-{:#X} ({} pages), entry area {} page(s) over {} cpu(s)",
         user_cr3_page,
         idt_page_start,
         idt_page_end,
         (idt_page_end - idt_page_start) / PAGE_SIZE,
-        gdt_head_pages / u64::from(cpu_count),
-        cpu_count
+        entry_area_pages,
+        mapped_cpus
     );
 
     // F-A: 该页现已映射进每份用户页表, 发布全局内核根表供汇编入口无依赖读取.

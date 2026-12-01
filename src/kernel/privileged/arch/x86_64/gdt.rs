@@ -31,8 +31,9 @@
 
 #![deny(missing_docs)]
 
-use core::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
+#[cfg(feature = "host-test")]
 use crate::privileged::racy_cell::RacyCell;
 
 // ============================================================================
@@ -495,18 +496,31 @@ struct PerCpuGdt {
 // 全局状态 (Per-CPU)
 // ============================================================================
 
-/// BSP 的静态 GDT 存储.
+/// 每个 CPU 的固定入口区基址（高半区，避开 `KERNEL_BASE` 的 0..4GiB 直射窗）。
 ///
-/// BSP 的 GDT 在启动早期 (页分配器就绪之前) 就必须可用, 故固定为静态实例.
-/// 初值全零, 该实例落入 `.bss` (不占镜像 `.data`); 大数组 (`syscall_stack` /
-/// IST 栈) 直接写在 `static` 初值里 —— 静态初值不经函数体, 不会被
-/// `large_stack_arrays` 误判为栈上分配.
-///
-/// # Safety 不变量
-///
-/// - **写入时机**: 仅 `gdt_init` (BSP, 单线程早期) 写入
-/// - **运行时**: 各 CPU 只读访问; BSP 独占本槽位
-static BSP_GDT: RacyCell<PerCpuGdt> = RacyCell::new(PerCpuGdt {
+/// K-1d：GDT/TSS/entry stack/trampoline stack 与 `SyscallPerCpu` 统一搬入该区，
+/// 使 KPTI 用户根只需按同一组固定 VA 映射入口页，不再依赖 GDT 对象的物理布局。
+pub const ENTRY_AREA_BASE: u64 = crate::privileged::mm::KERNEL_BASE + 0x1_0000_0000;
+
+/// 每个 CPU 入口区的 VA 步长（256KiB，覆盖 `PerCpuGdt` 及其 4KiB 对齐栈）。
+pub const ENTRY_AREA_STRIDE: u64 = 0x4_0000;
+
+const _: () = assert!(
+    core::mem::size_of::<PerCpuGdt>() as u64 <= ENTRY_AREA_STRIDE,
+    "PerCpuGdt 必须完整落入单个 per-CPU entry area 槽位"
+);
+
+/// 入口区槽位是否已经分配并映射（BSP 在 VMM init 期、AP 在 SIPI 前置位）。
+static ENTRY_AREA_READY: [AtomicBool; crate::privileged::config::MAX_CPUS] =
+    [const { AtomicBool::new(false) }; crate::privileged::config::MAX_CPUS];
+
+/// 入口区槽位的物理基址（诊断与形状锁使用；0 表示未分配）。
+static ENTRY_AREA_PHYS: [AtomicU64; crate::privileged::config::MAX_CPUS] =
+    [const { AtomicU64::new(0) }; crate::privileged::config::MAX_CPUS];
+
+/// host-test 无页表/PMM 上下文，保留一个静态实例供纯逻辑 API 编译与调用。
+#[cfg(feature = "host-test")]
+static HOST_GDT: RacyCell<PerCpuGdt> = RacyCell::new(PerCpuGdt {
     entries: [GdtEntry::null(); GDT_MAX_ENTRIES],
     ptr: GdtPtr { limit: 0, base: 0 },
     tss: super::tss::TaskStateSegment::zeroed(),
@@ -529,20 +543,87 @@ static BSP_GDT: RacyCell<PerCpuGdt> = RacyCell::new(PerCpuGdt {
     trampoline_stack: AlignedStack([0u8; PER_CPU_TRAMPOLINE_SIZE]),
 });
 
-/// AP 的 GDT 物理地址表 (按 `cpu_index` 索引, 槽位 0 保留给 BSP).
-///
-/// AP 的 GDT 由 `alloc_ap_gdt` 在 SIPI 之前按需从 PMM 分配, 以**低半区物理地址**
-/// 存放 —— boot 建立的恒等映射 (phys 0..4GB) 与 `KERNEL_PML4` 保留的低半区使该
-/// 地址在 AP 运行期始终可访问, 且 `&gdt.syscall as u64 == phys` 与 KPTI 用户页表
-/// 的 "LMA 恒等" 映射自洽 (见 `per_cpu_gdt_head_range`).
-///
-/// 槽位为 `null` 表示尚未分配 (对应 AP 未上线).
-static AP_GDT: [AtomicPtr<PerCpuGdt>; crate::privileged::config::MAX_CPUS] =
-    [const { AtomicPtr::new(core::ptr::null_mut()) }; crate::privileged::config::MAX_CPUS];
+/// 返回指定 CPU 的入口区 VA（槽位未分配时地址仍可计算，调用方须先查 ready）。
+#[inline]
+#[must_use]
+pub fn entry_area_va(cpu: u32) -> u64 {
+    ENTRY_AREA_BASE + u64::from(cpu) * ENTRY_AREA_STRIDE
+}
 
-// ============================================================================
-// 内部辅助函数
-// ============================================================================
+/// 入口区槽位是否已分配并映射。
+#[inline]
+#[must_use]
+pub fn entry_area_ready(cpu: u32) -> bool {
+    ENTRY_AREA_READY[gdt_slot(cpu)].load(Ordering::Acquire)
+}
+
+/// 入口区槽位物理基址（未分配返回 0）。
+#[inline]
+#[must_use]
+pub fn entry_area_phys(cpu: u32) -> u64 {
+    ENTRY_AREA_PHYS[gdt_slot(cpu)].load(Ordering::Acquire)
+}
+
+/// 分配并映射指定 CPU 的入口区（幂等）。
+///
+/// 必须在 `gdt_init` / `gdt_init_ap` 之前调用：BSP 由 `VirtualMemoryManager::init`
+/// 在 `kpti_init` 之前准备（KPTI 需要按固定 VA 映射入口页），AP 由 `alloc_ap_gdt`
+/// 在 SIPI 之前准备。分配失败返回 `false`，调用方不得继续上线该 CPU。
+#[must_use]
+pub fn prepare_entry_area(cpu: u32) -> bool {
+    let idx = gdt_slot(cpu);
+    if ENTRY_AREA_READY[idx].load(Ordering::Acquire) {
+        return true;
+    }
+    #[cfg(feature = "host-test")]
+    {
+        let _ = cpu;
+        false
+    }
+    #[cfg(not(feature = "host-test"))]
+    {
+        let page = crate::privileged::glue::usize_from_u64(crate::privileged::mm::PAGE_SIZE);
+        let pages = core::mem::size_of::<PerCpuGdt>().div_ceil(page);
+        let Some(phys) = crate::privileged::mm::pmm_alloc_pages_phys(pages) else {
+            return false;
+        };
+
+        // SAFETY: PMM 返回连续、页对齐的独占物理页；直射区恒等映射使其在 boot 期可写；
+        // 清零后该槽位才发布 ready。
+        unsafe {
+            core::ptr::write_bytes(phys.to_virt().0 as *mut u8, 0, pages * page);
+        }
+
+        for i in 0..pages {
+            let va = entry_area_va(cpu) + (i as u64) * crate::privileged::mm::PAGE_SIZE;
+            let pa = phys.as_u64() + (i as u64) * crate::privileged::mm::PAGE_SIZE;
+            if !crate::privileged::mm::vmm::VirtualMemoryManager::map_kernel_entry_area_page(va, pa)
+            {
+                crate::klog_err!(
+                    Boot,
+                    "[GDT] entry area map failed: cpu={} va={:#x} pa={:#x}",
+                    cpu,
+                    va,
+                    pa
+                );
+                // 映射可能部分成功，PTE 已指向这些页；不得释放后留悬空翻译。
+                // 启动期失败即放弃该 CPU，泄漏仅发生在不可恢复路径。
+                return false;
+            }
+        }
+
+        ENTRY_AREA_PHYS[idx].store(phys.as_u64(), Ordering::Release);
+        ENTRY_AREA_READY[idx].store(true, Ordering::Release);
+        crate::klog_boot_info!(
+            "[GDT] per-CPU entry area armed: cpu={} va={:#x} phys={:#x} pages={}",
+            cpu,
+            entry_area_va(cpu),
+            phys.as_u64(),
+            pages
+        );
+        true
+    }
+}
 
 /// 将 CPU 编号映射到 GDT 槽位下标.
 ///
@@ -556,24 +637,29 @@ fn gdt_slot(cpu: u32) -> usize {
 ///
 /// # 不变量
 ///
-/// 调用方保证目标槽位已分配 (启动时序: `alloc_ap_gdt` 早于 SIPI, `register_cpu`
-/// 晚于 `gdt_init_ap`). 若 AP 槽位为 `null` (目标 `cpu_index` 尚未分配 GDT),
-/// 回退 BSP GDT 以保证内存安全.
+/// 调用方保证目标槽位已分配 (`prepare_entry_area` 由 VMM init / `alloc_ap_gdt`
+/// 在 `gdt_init` 之前完成)。未分配槽位回退 BSP 入口区仅为避免 null 解引用；
+/// 该情形只可能出现在 BSP 初始化之前的诊断路径。
 #[inline]
 fn per_cpu_gdt(cpu: u32) -> &'static PerCpuGdt {
-    let idx = gdt_slot(cpu);
-    if idx == 0 {
-        // SAFETY: BSP_GDT 为静态实例; 启动期由 gdt_init 独占写入, 运行期只读.
-        return unsafe { BSP_GDT.get() };
+    #[cfg(feature = "host-test")]
+    {
+        let _ = cpu;
+        // SAFETY: HOST_GDT 为静态实例，host 侧无并发初始化。
+        unsafe { HOST_GDT.get() }
     }
-    let ptr = AP_GDT[idx].load(Ordering::Acquire);
-    if ptr.is_null() {
-        // SAFETY: 回退 BSP GDT 仅用于避免 null 解引用 (见 doc 的槽位未分配情形).
-        return unsafe { BSP_GDT.get() };
+    #[cfg(not(feature = "host-test"))]
+    {
+        let idx = if entry_area_ready(cpu) {
+            gdt_slot(cpu)
+        } else {
+            0
+        };
+        // SAFETY: 槽位由 prepare_entry_area 映射为常驻内核高半区地址；只读访问。
+        unsafe {
+            &*(entry_area_va(crate::privileged::glue::low_u32_from_usize(idx)) as *const PerCpuGdt)
+        }
     }
-    // SAFETY: 指针由 alloc_ap_gdt 以 Release 发布, 指向 PMM 分配且已清零的
-    // PerCpuGdt; 低半区恒等映射使其运行期始终可访问; 只读访问.
-    unsafe { &*ptr }
 }
 
 /// 获取指定 CPU 的 GDT 可变引用.
@@ -583,18 +669,25 @@ fn per_cpu_gdt(cpu: u32) -> &'static PerCpuGdt {
 /// 同 `per_cpu_gdt`: 调用方保证对目标槽位独占访问 (启动期单线程 / 运行期本核).
 #[inline]
 fn per_cpu_gdt_mut(cpu: u32) -> &'static mut PerCpuGdt {
-    let idx = gdt_slot(cpu);
-    if idx == 0 {
-        // SAFETY: BSP_GDT 为静态实例; 该槽位由写入侧的串行调用契约保证独占访问.
-        return BSP_GDT.get_mut().into_inner();
+    #[cfg(feature = "host-test")]
+    {
+        let _ = cpu;
+        // SAFETY: HOST_GDT 为静态实例；写入侧由串行调用契约保证独占。
+        HOST_GDT.get_mut().into_inner()
     }
-    let ptr = AP_GDT[idx].load(Ordering::Acquire);
-    if ptr.is_null() {
-        // SAFETY: 回退 BSP GDT 仅用于避免 null 解引用 (见 per_cpu_gdt 的槽位未分配情形).
-        return BSP_GDT.get_mut().into_inner();
+    #[cfg(not(feature = "host-test"))]
+    {
+        let idx = if entry_area_ready(cpu) {
+            gdt_slot(cpu)
+        } else {
+            0
+        };
+        // SAFETY: 槽位由 prepare_entry_area 映射为常驻内核高半区地址；独占访问由调用契约保证。
+        unsafe {
+            &mut *(entry_area_va(crate::privileged::glue::low_u32_from_usize(idx))
+                as *mut PerCpuGdt)
+        }
     }
-    // SAFETY: 指针由 alloc_ap_gdt 以 Release 发布; 该槽位由写入侧的串行调用契约保证独占访问.
-    unsafe { &mut *ptr }
 }
 
 /// 获取当前 CPU 的 GDT 不可变引用
@@ -668,8 +761,8 @@ fn init_stack_tops(gdt: &mut PerCpuGdt) {
 
 /// 对象地址归一为物理地址 (D-2 前置: 内核映像高半区化后的符号地址换算).
 ///
-/// - `BSP_GDT` 等静态实例: 高半区 VMA (`KERNEL_BASE + 物理装载地址`) ⇒ 减 `KERNEL_BASE`;
-/// - `alloc_ap_gdt` 发布的 AP GDT: 以物理地址登记 (低半区恒等) ⇒ 原样返回.
+/// - entry area 槽位: 高半区固定 VA (`ENTRY_AREA_BASE + cpu * stride`) ⇒ 减 `KERNEL_BASE`
+///   后仅为物理页偏移口径，供诊断/形状锁使用；映射本身按 `entry_area_phys` 加偏移换算。
 #[inline]
 fn gdt_obj_phys(addr: u64) -> u64 {
     if addr >= crate::privileged::mm::KERNEL_BASE {
@@ -741,6 +834,12 @@ pub fn gdt_init() -> i32 {
         );
     }
 
+    // K-1d: BSP 入口区必须在 KPTI init 之前就绪; VMM init 已准备, 此处为幂等兜底.
+    if !prepare_entry_area(0) {
+        crate::klog_err!(Boot, "[GDT] BSP entry area unavailable");
+        return -1;
+    }
+
     // SAFETY: 启动期 BSP 单线程, `per_cpu_gdt_mut(0)` 返回槽 0 的独占 `&mut`
     // (契约见该函数 `# 不变量`). 块内先填 `ptr.limit/base` 与段描述符, 再填 TSS
     // 描述符, 最后 `gdt_flush`/`tss_flush` 才 `lgdt`/`ltr` —— 加载时被指向的结构已完整.
@@ -783,8 +882,8 @@ pub fn gdt_init() -> i32 {
         // 出现用户态 syscall (用户态首次进入由 `enter_user` / 调度器完成).
         //
         // 地址换算与 `ist_tops_of` 同源: 先 `gdt_obj_phys` 归一再加 `KERNEL_BASE`.
-        // BSP 静态实例已是高半区 VMA, 直接叠基数会折叠 bit47 产生非规范栈顶
-        // (D-2 前置③ 实证: 初值被打印为 `0xffff0000_…`), 必须经归一.
+        // entry area 已是高半区 VA, 直接叠基数会折叠 bit47 产生非规范栈顶
+        // (D-2 前置③ 实证: 初值被打印为 `0xffff0000_…`), 必须经 `gdt_obj_phys` 归一.
         gdt.syscall.kernel_rsp = crate::privileged::mm::KERNEL_BASE
             + gdt_obj_phys(gdt.syscall_stack.as_ptr() as u64)
             + gdt.syscall_stack.len() as u64;
@@ -857,42 +956,24 @@ pub fn gdt_init() -> i32 {
     0
 }
 
-/// 为指定 AP 分配独立的 `PerCpuGdt` (SIPI 之前调用).
+/// 为指定 AP 分配并映射入口区 (SIPI 之前调用).
 ///
-/// 从 PMM 分配连续物理页并以**低半区物理地址**登记到 `AP_GDT[cpu_index]`:
-/// boot 阶段的恒等映射 (phys 0..4GB) 与 `KERNEL_PML4` 保留的低半区使其在 AP
-/// 运行期始终可访问, 无需 `map_page` (内核高半区映射对已恒等的低地址是冗余的).
-/// 分配到的页清零, 与 `BSP_GDT` 的全零初值格式一致.
-///
-/// 返回 `false` 表示 PMM 分配失败 (无可用页), 调用方应放弃启动该 AP.
-///
-/// 取代原先 `static mut PER_CPU_GDT: [MaybeUninit<PerCpuGdt>; 256]` 的编译期
-/// 预置 (34MiB `.data`), 改为按在线核数按需分配.
+/// K-1d 起 AP 的 GDT/TSS/栈与 `SyscallPerCpu` 不再落在低半区物理页，而是落在
+/// `ENTRY_AREA_BASE + cpu * ENTRY_AREA_STRIDE` 的固定高半区槽位；本函数从 PMM
+/// 分配连续页、在全局内核根映射该槽位并清零。返回 `false` 表示分配/映射失败，
+/// 调用方应放弃启动该 AP。
+#[must_use]
 pub fn alloc_ap_gdt(cpu_index: u32) -> bool {
-    let idx = gdt_slot(cpu_index);
-    if idx == 0 {
-        // 槽位 0 保留给 BSP 静态实例.
+    if gdt_slot(cpu_index) == 0 {
+        // 槽位 0 保留给 BSP 入口区.
         return false;
     }
-    if !AP_GDT[idx].load(Ordering::Acquire).is_null() {
-        return true;
-    }
-
-    let page = crate::privileged::glue::usize_from_u64(crate::privileged::mm::PAGE_SIZE);
-    let pages = core::mem::size_of::<PerCpuGdt>().div_ceil(page);
-    let Some(phys) = crate::privileged::mm::pmm_alloc_pages_phys(pages) else {
+    if !prepare_entry_area(cpu_index) {
         return false;
-    };
-    let ptr = phys.0 as *mut PerCpuGdt;
-
-    // SAFETY: phys 是 PMM 新分配的连续页起点 (页对齐, 满足 PerCpuGdt 的 4096
-    // 对齐要求); 低半区恒等映射 (phys 0..4GB, boot 建立且 KERNEL_PML4 保留)
-    // 使其可直接写; 此路径在 AP 启动期单线程执行.
-    unsafe {
-        core::ptr::write_bytes(ptr.cast::<u8>(), 0, pages * page);
     }
-
-    AP_GDT[idx].store(ptr, Ordering::Release);
+    // K-1d 热插拔：若已有用户根，把该 CPU 的入口页补映射进去；新 root 在创建时
+    // 会自行遍历全部 ready 槽位。
+    crate::privileged::mm::get_vmm().map_entry_area_in_all_user_roots(cpu_index);
     true
 }
 
@@ -901,6 +982,14 @@ pub fn alloc_ap_gdt(cpu_index: u32) -> bool {
 /// Trampoline 已通过 `lgdt [gdt_ptr]` 加载了 BSP 的 GDT 作为过渡，
 /// 本函数在 AP 进入长模式后调用，为目标 CPU 初始化独立的 GDT + TSS。
 pub fn gdt_init_ap(cpu_index: u32) {
+    if !entry_area_ready(cpu_index) {
+        crate::klog_err!(
+            Boot,
+            "[GDT] gdt_init_ap without entry area: cpu={}",
+            cpu_index
+        );
+        return;
+    }
     // SAFETY: 本函数在 AP 进入长模式后由**该 AP 自身**执行, 且 `per_cpu_gdt_mut`
     // 的契约要求目标槽位独占访问 —— AP 的槽位在 SIPI 前由 `alloc_ap_gdt` 发布,
     // 上线前无其他核写它. 块内填完段/TSS 描述符后才 `gdt_flush`/`tss_flush`.
@@ -946,7 +1035,7 @@ pub fn gdt_init_ap(cpu_index: u32) {
         // 统一内核栈契约 (D5): 与 BSP 路径 (gdt_init) 一致, `kernel_rsp` 取高半区 VA,
         // 理由见该处注释.
         ap.syscall.kernel_rsp = crate::privileged::mm::KERNEL_BASE
-            + ap.syscall_stack.as_ptr() as u64
+            + gdt_obj_phys(ap.syscall_stack.as_ptr() as u64)
             + ap.syscall_stack.len() as u64;
 
         // KPTI 激活后, 全局 kernel_pml4 (含 PCID 编码) 由 kpti_init 写入 BSP GDT;
@@ -986,28 +1075,45 @@ pub fn gdt_init_ap(cpu_index: u32) {
     }
 }
 
-/// 获取指定 CPU 的 `PerCpuGdt` **头区** [start, end) **物理地址** (低半区 LMA)。
+/// 获取指定 CPU 的入口区**头区** [start, end) **VA**。
 ///
 /// 头区 = `entries` + `ptr` + `tss` + `syscall`, 是 KPTI 用户页表在中断交付
 /// 路径上必须可达的全部 GDT 侧对象: CPU 读 IDT 门目标 CS 的描述符 (GDT entries)、
 /// RSP0/IST 栈指针 (TSS), swapgs 后读内核 PML4 (`SyscallPerCpu`)。
 ///
-/// 这里**不**返回单个"基址页": `SyscallPerCpu` 起始于结构体偏移 0x620 处, 若
-/// `PerCpuGdt` 基址非页对齐, 头区会跨两页 —— 故返回区间, 由调用方按页逐页映射。
+/// 返回区间而非单个"基址页": 头区字段可能随布局调整跨页; 由调用方按页逐页
+/// 映射。当前布局头区约 248 字节, 落在入口区首页内。
+#[must_use]
+pub fn entry_area_head_range(cpu: u32) -> (u64, u64) {
+    let g = per_cpu_gdt(cpu);
+    let start = core::ptr::from_ref(g) as u64;
+    let end = core::ptr::from_ref(&g.syscall) as u64 + core::mem::size_of::<SyscallPerCpu>() as u64;
+    (start, end)
+}
+
+/// 获取指定 CPU 的 `PerCpuGdt` 头区 [start, end) **物理地址**。
 ///
-/// D-2 前置: 区间按物理口径返回 (`gdt_obj_phys` 归一) —— BSP 静态实例高半区化后
-/// 符号地址 = `KERNEL_BASE + 物理`, AP 槽位本就以物理地址登记。调用方须同时映射
-/// `KERNEL_BASE + 区间` 与区间本身 (可再加链接镜像别名): `GS_BASE` 取自
-/// `&gdt.syscall` 的原始指针值 (见 `gdt_init` 的 `IA32_GS_BASE` 写入) —— BSP 为
-/// 高半区 VMA 落在前一个别名, AP 为物理地址落在后一个别名。
+/// 仅用于诊断/形状锁；KPTI 装配直接使用 [`entry_area_head_range`] 的固定 VA。
 #[must_use]
 pub fn per_cpu_gdt_head_range(cpu: u32) -> (u64, u64) {
+    let (start, end) = entry_area_head_range(cpu);
+    let virt_base = entry_area_va(cpu);
+    let phys_base = entry_area_phys(cpu);
+    (
+        phys_base + (start - virt_base),
+        phys_base + (end - virt_base),
+    )
+}
+
+/// 获取指定 CPU 的 syscall entry stack 栈顶 VA（高半区）。
+///
+/// 该栈是普通字节数组（非 `AlignedStack`），栈顶不保证页对齐；KPTI 用户根须映射
+/// **包含 `top - 1` 的那一页**（不能直接 `top - PAGE_SIZE`）。syscall 入口在首个
+/// 任务调度前使用该栈，运行期 `kernel_rsp` 会被切换到任务内核栈。
+#[must_use]
+pub fn syscall_stack_top_virt(cpu: u32) -> u64 {
     let g = per_cpu_gdt(cpu);
-    let start = gdt_obj_phys(core::ptr::from_ref(g) as u64);
-    let end = gdt_obj_phys(
-        core::ptr::from_ref(&g.syscall) as u64 + core::mem::size_of::<SyscallPerCpu>() as u64,
-    );
-    (start, end)
+    core::ptr::from_ref(&g.syscall_stack) as u64 + g.syscall_stack.len() as u64
 }
 
 /// 获取指定 CPU 的 IST0..3 栈顶 VA (高半区, 页对齐)。
@@ -1179,8 +1285,8 @@ unsafe fn gdt_flush(gdt_ptr: GdtPtr) {
     // 两个调用方 (`gdt_init` BSP / `gdt_init_ap` AP) 都在调用前填好 ptr.limit =
     // size_of::<[GdtEntry; GDT_MAX_ENTRIES]>() - 1 与 ptr.base = entries.as_ptr(), 并已
     // 写完 `init_gdt_entries` 与 entries[5]/[6] 的 TSS 描述符对; GDT 本体是 per-CPU 常驻
-    // 存储 (静态 BSP_GDT / `alloc_ap_gdt` 发布的 AP_GDT 槽), 生命周期覆盖内核运行, 且位于
-    // 内核高半区 ⇒ 在 KPTI 共享的内核半区里恒映射, CPU 后续按 GDTR.base 取描述符不缺页.
+    // 存储 (per-CPU entry area 槽位), 生命周期覆盖内核运行, 且按固定高半区 VA 映射进
+    // 全局根与每个用户根 ⇒ CPU 后续按 GDTR.base 取描述符不缺页.
     // options 只声明 nostack + preserves_flags, **不声明 nomem**: lgdt 真读那 10 字节.
     // 本指令只换 GDTR, 不重载 CS 等段寄存器 (AP 路径随后必须调 `reload_cs`).
     unsafe {

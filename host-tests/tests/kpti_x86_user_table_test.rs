@@ -335,7 +335,8 @@ fn test_removed_apis_are_gone() {
 
 #[test]
 fn test_map_kpti_data_pages_covers_entry_dependency_face() {
-    // 入口依赖面必需页: USER_CR3_SAVE / IDT / per-CPU GDT 头区 / IST+trampoline 栈顶页.
+    // 入口依赖面必需页: USER_CR3_SAVE / IDT / per-CPU entry area
+    // (GDT 头区 + syscall entry stack + IST0..3 + trampoline).
     let kpti = code_only(&read(KPTI));
     let def = kpti
         .find("pub(super) unsafe fn map_kpti_data_pages(")
@@ -344,19 +345,38 @@ fn test_map_kpti_data_pages_covers_entry_dependency_face() {
     for needle in [
         "USER_CR3_SAVE_ASM",
         "idt_entries_base_lma()",
-        "per_cpu_gdt_head_range(cpu)",
-        "ist_tops_virt(cpu)",
-        "trampoline_top_virt(cpu)",
+        "map_entry_area_pages(user_pml4, cpu)",
     ] {
         assert!(
             body.contains(needle),
             "map_kpti_data_pages 必须映射入口依赖面必需页: {needle}"
         );
     }
+
+    let entry_def = kpti
+        .find("unsafe fn map_entry_area_pages(")
+        .expect("kpti.rs 必须定义 map_entry_area_pages");
+    let entry_body = window(&kpti, entry_def, 6000);
+    for needle in [
+        "entry_area_head_range(cpu)",
+        "syscall_stack_top_virt(cpu)",
+        "ist_tops_virt(cpu)",
+        "trampoline_top_virt(cpu)",
+        "entry_area_phys(cpu)",
+    ] {
+        assert!(
+            entry_body.contains(needle),
+            "map_entry_area_pages 必须映射 entry area 页: {needle}"
+        );
+    }
     // 时序约束: 全部地址须由静态布局推导, 不得读运行时 TSS / sidt.
     assert!(
         !body.contains("sidt") && !body.contains("get_tss_mut"),
         "map_kpti_data_pages 在 gdt_init/idt_init 之前执行, 不得读运行时 TSS / IDTR"
+    );
+    assert!(
+        !entry_body.contains("sidt") && !entry_body.contains("get_tss_mut"),
+        "map_entry_area_pages 在 gdt_init/idt_init 之前执行, 不得读运行时 TSS / IDTR"
     );
 }
 

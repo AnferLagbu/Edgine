@@ -166,14 +166,6 @@ fn clone_user_page_table_cow_inner(parent_pml4: u64) -> Option<u64> {
         return None;
     }
 
-    // K-1c: 子用户根只保留指向全局内核根的单向标记链接；不再建 per-process
-    // kview。此时子表尚未发布（阶段 2 未执行），写入不影响硬件翻译。
-    #[cfg(target_arch = "x86_64")]
-    // SAFETY: 子表刚由 PMM 分配并清零，尚未发布；外层持 VMM_LOCK，无并发遍历。
-    unsafe {
-        super::vmm::link_user_root_to_global_kernel_root(child_pml4_phys.as_u64());
-    }
-
     // 阶段 2: 无分配的"登记持有者 + 清 WRITABLE". 阶段 1 已保证所有页表帧分配成功,
     // 故阶段 2 不可能失败, 无需回滚路径.
     //

@@ -1539,38 +1539,34 @@ fn user_test_va() -> u64 {
     crate::privileged::config::memory::USER_CODE_BASE
 }
 
-/// host / aarch64 无 x86_64 全局内核根链接 → 跳过.
+/// host / aarch64 无 x86_64 全局内核根 → 跳过.
 #[cfg(not(all(target_arch = "x86_64", not(feature = "host-test"))))]
-fn test_user_root_links_global_root() -> TestResult {
-    TestResult::Skip("全局内核根链接为 x86_64 专属 (K-1c), host/aarch64 跳过")
+fn test_user_root_slot_511_retired() -> TestResult {
+    TestResult::Skip("全局内核根为 x86_64 专属 (K-1d), host/aarch64 跳过")
 }
 
-/// K-1c: 用户根表槽 511 必须单向指向全局 `KERNEL_PML4`.
+/// K-1d: 用户根表槽 511 已退役, 不得再写全局根链接.
 ///
-/// **判别力**: 若仍写 per-process kview, `== Some(global)` 变红；若哨兵值被当成
-/// 用户根表, 全局根/0 的 `None` 断言变红.
+/// **判别力**: 若任一创建路径恢复写槽 511, 原值非 0 即变红；KPTI 入口/出口
+/// 已完全依赖 `SyscallPerCpu.kernel_pml4`，槽 511 不再承载任何语义.
 #[cfg(all(target_arch = "x86_64", not(feature = "host-test")))]
-fn test_user_root_links_global_root() -> TestResult {
+fn test_user_root_slot_511_retired() -> TestResult {
+    use crate::privileged::mm::PhysAddr;
     use crate::privileged::mm::mechanism::{vmm_create_user_page_table, vmm_destroy_page_table};
-    use crate::privileged::mm::vmm::{get_kernel_pml4, kernel_view_for_user_root};
 
-    let global = get_kernel_pml4();
-    check!(global != 0, "KERNEL_PML4 未初始化");
     let pml4 = vmm_create_user_page_table();
     check!(pml4 != 0, "create_user_page_table 应成功");
+    // SAFETY: pml4 是本测试刚创建的用户页表根物理地址; 槽 511 位于该 4KiB 根页内,
+    // volatile 读取不修改页表状态.
+    let slot = unsafe {
+        (PhysAddr(pml4).to_virt().0 as *const u64)
+            .add(511)
+            .read_volatile()
+    };
     check!(
-        kernel_view_for_user_root(pml4) == Some(global),
-        "用户根表槽 511 必须单向指向全局 KERNEL_PML4 (K-1c)"
+        slot == 0,
+        "K-1d 后用户根表槽 511 必须退役 (实测非 0)，KPTI 入口只读 SyscallPerCpu"
     );
-    check!(
-        kernel_view_for_user_root(global).is_none(),
-        "全局内核根不得被当作用户根表"
-    );
-    check!(
-        kernel_view_for_user_root(0).is_none(),
-        "0 不得解析出全局内核根"
-    );
-
     vmm_destroy_page_table(pml4);
     TestResult::Pass
 }
@@ -2327,33 +2323,111 @@ fn test_global_root_low_identity() -> TestResult {
 /// host / aarch64 无 x86_64 全局内核根 → 跳过.
 #[cfg(not(all(target_arch = "x86_64", not(feature = "host-test"))))]
 fn test_global_root_ap_gdt_head_visible() -> TestResult {
-    TestResult::Skip("全局内核根/AP GDT 为 x86_64 专属 (K-1c), host/aarch64 跳过")
+    TestResult::Skip("全局内核根/入口区为 x86_64 专属 (K-1d), host/aarch64 跳过")
 }
 
-/// K-1c: AP GDT 头区必须经全局内核根的低恒等直接可达 (K-1b 降级为验证覆盖).
+/// K-1d: AP 入口区必须在全局根与每个用户根按同一固定 VA 可见.
 ///
-/// **判别力**: 若全局根未保留低半区恒等 (或 AP GDT 落在未覆盖区), 该页在
-/// `KERNEL_PML4` 下为 0, 断言变红.
+/// **判别力**: 若 AP 入口区仍走低半区物理布局, 固定 VA 翻译为 0 即变红；
+/// 若用户根只映射 BSP 入口区, AP 槽位断言变红.
 #[cfg(all(target_arch = "x86_64", not(feature = "host-test")))]
 fn test_global_root_ap_gdt_head_visible() -> TestResult {
-    use crate::privileged::arch::x86_64::gdt::{alloc_ap_gdt, per_cpu_gdt_head_range};
-    use crate::privileged::mm::mechanism::vmm_get_physical_in_table;
+    use crate::privileged::arch::x86_64::gdt::{
+        alloc_ap_gdt, entry_area_phys, entry_area_ready, entry_area_va,
+    };
+    use crate::privileged::mm::mechanism::{
+        vmm_create_user_page_table, vmm_destroy_page_table, vmm_get_physical_in_table,
+    };
     use crate::privileged::mm::vmm::get_kernel_pml4;
 
     let global = get_kernel_pml4();
     check!(global != 0, "KERNEL_PML4 未初始化");
     let new_cpu = crate::privileged::smp::get_cpu_count().max(1);
     if new_cpu as usize >= crate::privileged::config::MAX_CPUS {
-        return TestResult::Skip("CPU 槽位耗尽, 无法构造 AP GDT");
+        return TestResult::Skip("CPU 槽位耗尽, 无法构造 AP 入口区");
     }
+
+    // 先建用户根, 再分配 AP 入口区: 覆盖热插拔路径对**现存**用户根的补映射.
+    let existing_user = vmm_create_user_page_table();
+    check!(existing_user != 0, "create_user_page_table 应成功");
     if !alloc_ap_gdt(new_cpu) {
+        vmm_destroy_page_table(existing_user);
         return TestResult::Fail("alloc_ap_gdt failed");
     }
-    let (head_start, _head_end) = per_cpu_gdt_head_range(new_cpu);
-    let head_page = head_start & !(PAGE_SIZE - 1);
+    check!(entry_area_ready(new_cpu), "AP entry area 必须就绪");
+    let va = entry_area_va(new_cpu);
+    let pa = entry_area_phys(new_cpu);
     check!(
-        vmm_get_physical_in_table(global, head_page) == head_page,
-        "AP GDT 头区页必须在全局内核根下低恒等可达 (K-1c)"
+        vmm_get_physical_in_table(global, va) == pa,
+        "AP entry area 必须在全局内核根按固定 VA 可见 (K-1d)"
+    );
+    check!(
+        vmm_get_physical_in_table(existing_user, va) == pa,
+        "AP 热插拔必须补映射进现存用户根 (K-1d)"
+    );
+
+    // syscall entry stack 栈顶不保证页对齐；用户根必须映射「包含 top-1 的页」，
+    // 不能映射 `top - PAGE_SIZE`（后者会落到前一页并写入非对齐 PA）。
+    let syscall_page = (crate::privileged::arch::x86_64::gdt::syscall_stack_top_virt(new_cpu) - 1)
+        & !(crate::privileged::mm::PAGE_SIZE - 1);
+    check!(
+        vmm_get_physical_in_table(existing_user, syscall_page) == pa + (syscall_page - va),
+        "syscall entry stack 栈顶页必须按包含 top-1 的页映射 (K-1d)"
+    );
+
+    let new_user = vmm_create_user_page_table();
+    check!(new_user != 0, "create_user_page_table 应成功");
+    check!(
+        vmm_get_physical_in_table(new_user, va) == pa,
+        "AP entry area 必须映射进新建用户根 (K-1d)"
+    );
+    vmm_destroy_page_table(new_user);
+    vmm_destroy_page_table(existing_user);
+    TestResult::Pass
+}
+
+/// host / aarch64 无 x86_64 入口区 → 跳过.
+#[cfg(not(all(target_arch = "x86_64", not(feature = "host-test"))))]
+fn test_entry_area_owns_gdt_and_stacks() -> TestResult {
+    TestResult::Skip("per-CPU entry area 为 x86_64 专属 (K-1d), host/aarch64 跳过")
+}
+
+/// K-1d: BSP 的 GDT/TSS/entry stack/IST/trampoline 必须全部落在入口区槽位内.
+///
+/// **判别力**: 若任一结构仍指向内核静态区或低半区, 地址区间断言即变红.
+#[cfg(all(target_arch = "x86_64", not(feature = "host-test")))]
+fn test_entry_area_owns_gdt_and_stacks() -> TestResult {
+    use crate::privileged::arch::x86_64::gdt::{
+        ENTRY_AREA_STRIDE, entry_area_va, get_gdt_ptr, get_tss_mut, ist_tops_virt,
+        syscall_stack_top_virt, trampoline_top_virt,
+    };
+
+    let start = entry_area_va(0);
+    let end = start + ENTRY_AREA_STRIDE;
+    let in_area = |addr: u64| addr > start && addr <= end;
+
+    let gdt_base = get_gdt_ptr().base;
+    check!(
+        gdt_base >= start && gdt_base < end,
+        "BSP GDTR.BASE 必须在入口区槽位内 (K-1d)"
+    );
+    // SAFETY: 测试运行在 boot 后单核上下文, 仅读取本核 TSS 地址, 不修改.
+    let tss_ref = unsafe { get_tss_mut() };
+    let tss = core::ptr::from_ref(tss_ref) as u64;
+    check!(in_area(tss), "BSP TSS 必须位于入口区槽位内 (K-1d)");
+    check!(
+        in_area(syscall_stack_top_virt(0)),
+        "BSP syscall entry stack 栈顶必须在入口区槽位内 (K-1d)"
+    );
+    for top in &ist_tops_virt(0) {
+        check!(
+            *top > start && *top <= end,
+            "BSP IST 栈顶必须在入口区槽位内 (K-1d)"
+        );
+    }
+    check!(
+        in_area(trampoline_top_virt(0)),
+        "BSP KPTI trampoline 栈顶必须在入口区槽位内 (K-1d)"
     );
     TestResult::Pass
 }
@@ -2495,10 +2569,11 @@ pub fn register_mm_tests() {
             "count_present_user_pages": test_count_present_user_pages,
         },
         "mm::kview": {
-            "user_root_links_global_root": test_user_root_links_global_root,
+            "user_root_slot_511_retired": test_user_root_slot_511_retired,
             "global_root_no_user_mirror": test_global_root_no_user_mirror,
             "global_root_low_identity": test_global_root_low_identity,
             "global_root_ap_gdt_head_visible": test_global_root_ap_gdt_head_visible,
+            "entry_area_owns_gdt_and_stacks": test_entry_area_owns_gdt_and_stacks,
             "cow_child_shares_user_root_only": test_cow_child_shares_user_root_only,
             "user_va_lower_bound_is_user_code_base": test_user_va_lower_bound_is_user_code_base,
             "reject_user_1g_huge": test_reject_user_1g_huge,

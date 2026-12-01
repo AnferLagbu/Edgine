@@ -255,19 +255,19 @@
   - **K-1a 显式保存用户根**：以 per-CPU `CURRENT_USER_ROOT`（放 `SyscallPerCpu`）取代 `get_current_pml4` 的 `user_root_for_kernel_view(cr3)` 反查；在上下文切换到用户任务、用户态入口、exec/fork/exit 时维护，内核线程 / idle 显式清零；用户内存访问入口读到 0 一律 fail-closed。
   - **K-1b AP GDT 增量刷新**：`map_gdt_head_identity` 从 boot 时快照改为 AP 上线 / GDT 重定位后的增量刷新；全局内核页表若保留低半区恒等覆盖，则本项降为「验证覆盖 + 删除冗余映射」。
   - **K-1c 全局内核页表切换**：scheduler 与 `user_proc::enter` 的内核 CR3 统一指向全局内核根；删除 per-process kview 构建与配对；COW 子进程只建用户根表；本阶段保留 `KERNEL_PML4` 低半区 `0..4GiB` 恒等作为降险中间态，并保留用户根 → 全局根的单向带标记 `PML4[511]` 链接；复核 KPTI 入口/出口、TLB shootdown 与 CR3 切换点。
-  - **K-1d per-CPU entry area**：在固定高半区建立 per-CPU entry area，放 GDT、TSS、entry stack、trampoline stack 与 `SyscallPerCpu`，同时映射进全局内核根和每个用户根；删除 `map_gdt_head_identity`，AP 上线 / GDT 重定位只更新对应 entry area；entry area 提供 `kernel_pml4` 字段后，退役用户根 `PML4[511]` 槽。
+  - **K-1d per-CPU entry area（已完成）**：在固定高半区建立 per-CPU entry area，放 GDT、TSS、entry stack、trampoline stack 与 `SyscallPerCpu`，同时映射进全局内核根和每个用户根；删除 `map_gdt_head_identity`，AP 上线 / GDT 重定位只更新对应 entry area；entry area 提供 `kernel_pml4` 字段后，退役用户根 `PML4[511]` 槽。
   - **K-1e runtime 低半区归零**：boot 期保留临时恒等表；切到 runtime 全局根后，低半区不再保留内核镜像恒等映射；所有 MMIO / ACPI / 引导残留访问改走 `phys_to_virt` 高半区别名，用户低半区只含用户映射。
-  - **K-1f 收口**：删除 `kernel_view_for_user_root` / `user_root_for_kernel_view` / `build_kernel_view_for_user_root_locked`、`KVIEW_LINK_SLOT` 及 boot 期临时恒等表；改写 `mm::kview::*` 形状锁；全门槛。
-- **状态**：[]（K-1a/K-1b/K-1c 已完成；K-1d–f 未开始）
+  - **K-1f 收口**：`kernel_view_for_user_root` / `user_root_for_kernel_view` / `build_kernel_view_for_user_root_locked` / `KVIEW_LINK_SLOT` 已随 K-1c/K-1d 提前删除；K-1f 清剩余 boot 期临时恒等表与 `mm::kview::*` 文档/名称，改写形状锁；全门槛。
+- **状态**：[]（K-1a/K-1b/K-1c/K-1d 已完成；K-1e/K-1f 未开始）
 - **详情**：
-  - **现行形态（K-1c 后）**：所有任务内核态 CR3 统一为 `KERNEL_PML4`；用户根表只含用户映射、KPTI 入口依赖面与槽 511 指向全局根的单向带标记链接。per-process kview 的构建/销毁/双向解析、COW 子进程 kview、K-1b 的 GDT 增量刷新均已删除；`kernel_view_for_user_root` 仅测试使用，`user_root_for_kernel_view` 已删除；`get_current_pml4` 读本核 `SyscallPerCpu.user_pml4`。全局根低半区 `0..4GiB` 恒等保留为 K-1e 前的降险中间态，AP GDT/TSS 经该恒等可达。
-  - **目标形态（K-1c 已落地）**：全局内核根承担高半区内核映射、低半区 GDT/TSS（或引导残留）映射与所有内核栈；用户根表只含用户映射与 KPTI 入口所需最小内核面。内核态 CR3 在所有任务间相同，用户态 CR3 仍按进程切换。
+  - **现行形态（K-1d 后）**：所有任务内核态 CR3 统一为 `KERNEL_PML4`；GDT/TSS/`SyscallPerCpu`/entry stack/IST/trampoline 全部位于固定高半区 per-CPU entry area，全局根与每个用户根按同一固定 VA 映射；用户根表只含用户映射与入口区最小窗口，槽 511 链接已退役；`get_current_pml4` 读本核 `SyscallPerCpu.user_pml4`。全局根低半区 `0..4GiB` 恒等保留为 K-1e 前的降险中间态。
+  - **目标形态（K-1d 已落地）**：全局内核根承担高半区内核映射、入口区映射与所有内核栈；用户根表只含用户映射与 KPTI 入口所需最小内核面。内核态 CR3 在所有任务间相同，用户态 CR3 仍按进程切换。K-1e 再把 runtime 低半区内核镜像恒等归零。
   - **参考形态**：xv6 是一张全局 `kernel_pagetable` + 每进程用户 `pagetable`；Linux/FreeBSD/Windows/seL4 的内核映射也全局共享，KPTI/PTI/KVA Shadow 只增加用户侧最小入口视图。Linux KPTI 的 per-mm kernel PGD 副本是同一批共享内核页表上的实现细节，不是 per-process 内核映射需求；Edgine 不需要这层副本。
   - **长期形态（已商定）**：`xv6` 式单一全局内核根 + Linux `cpu_entry_area` 式 per-CPU 入口区 + 高半区直射区。GDT/TSS/entry stack 从低恒等搬到 per-CPU entry area；runtime 全局根低半区归零，boot 期临时恒等表退役；用户根只保留用户映射与 entry area 最小窗口。不采用 Linux 的 per-mm kernel PGD 副本——Edgine 没有 per-mm 内核映射需求，单一全局根更简单。
   - **预期收益**：删除每进程骨架页与 COW 子进程 kview 构建；`get_current_pml4` 从反查变 O(1) 读 per-CPU 变量；CR3 配对与形状锁简化；为后续低半区绝对零映射（若要做）留出单点改造面。
   - **主要风险**：① 全局内核根低半区若保留 `0..4GiB` 恒等，K-1b 的增量刷新可能被覆盖而看似“已解决”，必须以形状锁证明 AP GDT 页面确实可达，不能只看 QEMU 启动；② K-1d 把 GDT/TSS 搬进 entry area 时，必须同时覆盖 BSP/AP、TSS RSP0、IST 与 trampoline 栈，漏一个就是开机 #PF；③ per-CPU `CURRENT_USER_ROOT` 与抢占/迁移、NMI/异常从用户态进入的时序必须逐点验证；④ `PML4[511]` 在 K-1c 仍是 KPTI trampoline 的契约，只有 K-1d 的 entry area 提供 `kernel_pml4` 后才能退役；⑤ K-1e 低半区归零依赖 MMIO/ACPI/引导路径全量 `phys_to_virt` 化，不能与 K-1c 同批；⑥ 全局内核页表 PTE 变更（entry area 热插拔、GDT 重定位）需要全局 TLB 失效，不能沿用 per-process kview 的局部失效假设。
   - **验收（K-1c）**：`kernel_view_for_user_root` / `user_root_for_kernel_view` 零引用（或仅 boot 期别名）；所有任务的内核 CR3 相同、用户 CR3 仍互异；`get_current_pml4` 不再调用反查；`cow.rs` 子进程无 kview 构建；每个在线 CPU 的 GDT/TSS 在全局内核根下可读；KPTI-09、K-00、K-07a、D7 S1、A-10、EEVDF、glibc G0-G4/C1/L1、musl、wasm W-7、双核 EL0、DHCPv6、TCP/UDP e2e 全过；双架构 build/clippy、unit/host/kernel-host、rustdoc、`ci/audit.sh full` 0 ✗。
-  - **验收（K-1d）**：GDT/TSS/entry stack/trampoline 栈全部位于 per-CPU entry area，并在全局根与每个用户根可见；`map_gdt_head_identity` 零引用；AP 上线 / GDT 重定位腿通过；`PML4[511]` 槽退役后 KPTI 入口/出口仍全绿。
+  - **验收（K-1d）**：GDT/TSS/entry stack/trampoline 栈全部位于 per-CPU entry area，并在全局根与每个用户根可见；`map_gdt_head_identity` 零引用；AP 入口区分配（含对现存用户根补映射）与新建用户根遍历腿通过；`PML4[511]` 槽退役后 KPTI 入口/出口仍全绿。
   - **验收（K-1e）**：runtime 全局根低半区内核镜像恒等为零；boot 期临时恒等表在切换后不可达并退役；MMIO/ACPI/引导残留全走 `phys_to_virt`；用户低半区只含用户映射；全门槛复跑 0 ✗。
   - **验收（K-1f）**：per-process kview 构建/配对/形状锁全部删除；`KVIEW_LINK_SLOT`、`user_root_for_kernel_view`、`build_kernel_view_for_user_root_locked` 零引用；全门槛 0 ✗。
   - **已商定口径（用户拍板）**：六个原开放问题全部收口，不再作为设计评审的可选项。
@@ -291,6 +291,16 @@
     - **门禁读数**：`./ci/build.sh x86_64` / `aarch64` 各 **2 passed / 0 failed**；`make test-unit` **295/295**（QEMU exit 33）；QEMU 真实启动 **1/1**，KPTI-09、K-00、K-07a、D7 S1、A-10、EEVDF、glibc G0-G4/C1/L1、musl、wasm W-7、双核 EL0（cpu=0/1）、DHCPv6、TCP/UDP e2e 全过；`make test-host` RC=0；`make test-kernel-host` **660 passed**；`bash ci/audit.sh full` 完成且未执行腿 0、QEMU 双架构 2/2、Lockbud 4/4、clippy pedantic 双架构 + host-tests/user/rust 全过；`make -f Makefile.ci ci-rustdoc` 双架构 exit 0、PASS。`./ci/build.sh all` 仍为 **5 passed / 1 failed**，唯一失败是 `check_forbidden_patterns` 的 9 处存量 `asm!`（`idt/forensic*.rs`、`timer/hardlockup.rs`），均不在 K-1c 改动文件，核心门禁以 `audit.sh full` 为准。
     - **负控制**：临时删除 `create_user_page_table` 中的 `link_user_root_to_global_kernel_root` 调用，`make test-unit` 由 295/295 变为 **294 passed / 1 FAILED**，唯一失败为 `mm::kview::user_root_links_global_root`（“用户根表槽 511 必须单向指向全局 KERNEL_PML4”）；恢复后 295/295。
     - **未决/边界**：① 全局根低半区恒等与用户 VA 重叠，测试判据已改为「不得命中用户页帧」而非「必须为 0」；② AP GDT 头区可达性以 QEMU 运行时断言锁定，K-1d 搬 entry area 后删除该依赖；③ `PML4[511]` 链接仍保留，K-1d 提供 `kernel_pml4` 字段后退役；④ 全局根是共享页表，K-1c 本身不修改全局根 PTE；K-1d 的 entry area/GDT 热插拔必须补全局 TLB 失效；⑤ K-1a 的 AP 早期 GS 窗口、NMI 看到下一任务根的时序仍未专项验证，留 K-1d/K-1f 收口。
+
+  - **窗口 3 施工记录（K-1d 完成，2026-12-01）**：
+    - **固定入口区**：新增 `ENTRY_AREA_BASE = KERNEL_BASE + 0x1_0000_0000`（`0xFFFF8001_0000_0000`，同一 PML4[256] 下、PDPT 槽 4，避开 boot 直射窗）、`ENTRY_AREA_STRIDE = 0x4_0000`（256KiB）与 `MAX_CPUS=1024` 上限；`PerCpuGdt` 34 页（约 136KiB），编译期断言落入单槽。BSP 在 `VirtualMemoryManager::init` 写完 `KERNEL_PML4` 后、`kpti_init` 前调用 `prepare_entry_area(0)`；AP 在 SIPI 前由 `alloc_ap_gdt` 调 `prepare_entry_area(cpu)`。分配连续物理页、清零、逐页映射到固定 VA；失败不释放已映射页，避免全局根悬空 PTE。
+    - **入口区内容**：GDT entries/ptr、TSS、`SyscallPerCpu`、syscall entry stack、IST0..3、KPTI trampoline stack 全部搬入槽位；删除 `BSP_GDT` 与 `AP_GDT: [AtomicPtr]`，改为 `ENTRY_AREA_READY` / `ENTRY_AREA_PHYS` 数组；`per_cpu_gdt` / `per_cpu_gdt_mut` 直接按 `entry_area_va(cpu)` 取结构，host-test 保留 `HOST_GDT` 回退。
+    - **双根映射**：`VirtualMemoryManager::map_kernel_entry_area_page` 在 `VMM_LOCK` 下手工走表，映射 `PRESENT|WRITABLE`（不设 USER），绕过普通 `map_page` 的高半区 fail-closed 门；`map_entry_area_in_all_user_roots(cpu)` 对现存用户根补映射。新建用户根仍遍历全部 `entry_area_ready(cpu)` 槽位。
+    - **KPTI 收窄**：用户根只映射入口区头区（GDT entries + TSS + `SyscallPerCpu`，当前布局 1 页）、syscall entry stack 栈顶页、IST0..3 栈顶页、trampoline 栈顶页；不再映射 GDT 头区低半区恒等/`KERNEL_BASE`/链接镜像三别名。2 CPU 时实测每用户根 14 页入口区映射。物理页按 `entry_area_phys + (va - entry_area_va)` 换算，修正首版误用 `va - KERNEL_BASE` 导致 Ring 3 入口挂死。syscall entry stack 是普通字节数组（非 `AlignedStack`），栈顶不一定页对齐；KPTI 映射取「包含 `top-1` 的那一页」，不能直接用 `top - PAGE_SIZE`（否则落到前一页且 PTE 物理地址低 12 位非零）。
+    - **`PML4[511]` 退役**：删除 `KVIEW_LINK_SLOT` / `KVIEW_TAG_IN_USER` / `PHYS_ADDR_MASK` / `tagged_frame` / `link_user_root_to_global_kernel_root` / `kernel_view_for_user_root`；`create_user_page_table`、深拷贝、COW 路径不再写槽 511。QEMU 用例改为 `user_root_slot_511_retired`，新建用户根后直接读物理根第 511 项断言为 0；KPTI 入口/出口只读 `SyscallPerCpu.kernel_pml4` / `user_pml4`。
+    - **形状锁**：`global_root_ap_gdt_head_visible` 改为「先建用户根 → `alloc_ap_gdt` → 断言全局根与**现存**用户根均按固定 VA 命中同一 PA → 新建用户根同样命中」；新增 `entry_area_owns_gdt_and_stacks`，断言 BSP GDTR.BASE、TSS、syscall stack top、IST0..3 top、trampoline top 全部落在 `entry_area_va(0)..+STRIDE`。
+    - **门禁读数**：`make test-unit` **296/296**（QEMU exit 33；新增 1 例）；`bash scripts/qemu_boot_test.sh x86_64` **1/1**，KPTI-09、K-00、K-07a、D7 S1、A-10、EEVDF、glibc G0-G4/C1/L1、musl、wasm W-7、双核 EL0（cpu=0/1）、DHCPv6、TCP/UDP e2e 全过；`make test-host` 222 个测试二进制全 ok、自定义汇总 **ALL 180 TESTS PASSED（43 skipped）**；`make test-kernel-host` **657 passed**；`./ci/build.sh all` **6 passed / 0 failed**；`make -f Makefile.ci ci-rustdoc` 双架构 exit 0、PASS；`bash ci/audit.sh full` 0 ✗、未执行腿 0、QEMU 双架构 2/2、Lockbud 4/4、clippy pedantic 双架构 + host-tests/user/rust 全过。
+    - **未决/边界**：① TSS.RSP0 仍指向任务内核栈，未改为 entry stack（K-1d 只要求 TSS 本体在入口区；RSP0→entry stack 的栈切换留 K-1f 或后续）；② 全局根共享，entry area 热插拔新增 PTE 未做远程 TLB 失效，按「新增 present 叶无陈旧 TLB 条目」论证，未专项压测；③ K-1a 的 AP 早期 GS 窗口、NMI 看到下一任务根的时序仍未专项验证；④ `PML4[511]` 与 `kernel_view_for_user_root` 已提前删除，K-1f 收口条目相应缩减。
 
 ### K-2：批量 pin 写入
 
@@ -324,7 +334,7 @@
 | 3 | K-1b AP GDT 重定位后的 `map_gdt_head_identity` 增量刷新 | P1 | 窗口 1 | K-1 评审 | AP 上线/重定位后 GDT/TSS 可读；全局表低恒等覆盖时降为验证 + 删冗余 |
 | 4 | K-1c 全局内核页表切换 + 删除 per-process kview | P1 | 窗口 2 | K-1a/b | 无 per-process kview；K-1c 验收全过 |
 | 5 | K-2 批量 pin 写入 | P2 | 窗口 2（与 K-1c 评审并行，独立提交） | 无 | 写路径无裸翻译；unmap 竞态/跨页/性能腿通过 |
-| 6 | K-1d per-CPU entry area + GDT/TSS 搬迁 | P2 | 窗口 3 | K-1c | entry area 双映射；`map_gdt_head_identity` 零引用；`PML4[511]` 退役后 KPTI 全绿 |
+| 6 | K-1d per-CPU entry area + GDT/TSS 搬迁（已完成 2026-12-01） | P2 | 窗口 3 | K-1c | entry area 双映射；`map_gdt_head_identity` 零引用；`PML4[511]` 退役后 KPTI 全绿 |
 | 7 | K-3 BPF 验证器类型追踪 | P2 | 窗口 3 | K-2 后 | 类型状态 + helper 签名校验 + 负测试 |
 | 8 | K-1e runtime 低半区归零 | P2 | 窗口 4 | K-1d | 低半区内核恒等为零；boot 表退役；MMIO/ACPI 全走 `phys_to_virt` |
 | 9 | K-1f 收口与全门槛 | P1 | 窗口 4（K-1e 后） | K-1e | 旧符号/链接槽/临时表零引用；全门槛 0 ✗ |
