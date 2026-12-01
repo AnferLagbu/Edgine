@@ -27,19 +27,19 @@
 - **P10-1：syscall 入口 per-CPU 环**
   - 描述：在 `syscall_dispatch_from_frame` 入口记录最近 8 次 `(pid, syscall_nr, user_rip, user_rsp)`；数据来自已构建的 `InterruptFrame`，不额外解引用用户指针。
   - 方案：per-CPU 固定数组 + 原子 head，禁止分配、禁止拿会睡眠的锁；只在用户态异常且 `rip < 0x10000` 时由异常打印路径读取本核环。记录点放在 `src/kernel/privileged/syscall/dispatch.rs` 的 `syscall_dispatch_from_frame` 开头，syscall 号取 `frame.rax` 的入口值（在 dispatch 改写返回值之前）。
-  - 状态：[]
-  - 详情：`syscall_entry` 已在 [src/kernel/privileged/boot/isr.asm](../../src/kernel/privileged/boot/isr.asm) 构建 `InterruptFrame` 并调用 `syscall_dispatch_from_frame`；P10 不需要改入口汇编，避免破坏 `SYSCALL-CLOBBER-R12R14R15` 的寄存器契约。
+  - 状态：[X]
+  - 详情：`syscall_entry` 已在 [src/kernel/privileged/boot/isr.asm](../../src/kernel/privileged/boot/isr.asm) 构建 `InterruptFrame` 并调用 `syscall_dispatch_from_frame`；P10 不需要改入口汇编，避免破坏 `SYSCALL-CLOBBER-R12R14R15` 的寄存器契约。实现复用既有 P13 `forensic::syscall_note` 的 per-CPU 8 槽环，只增加 `SW_NR` 维度，记录点仍为 `dispatch.rs` 入口的 `f.rax`。
 
 - **P10-2：退出清理 CLEARTID 环**
   - 描述：在 `robust::exit_cleanup` 记录最近 8 次 `(pid, clear_tid)`；用于一次性排除/坐实“CLEARTID 写到了线程栈”。
   - 方案：记录点放在读取 `clear_child_tid` 之后、`write_u32_user` 之前；只记录原始用户地址，不读该地址。异常打印时与 P10-1 的 `(rip, rsp)` 对齐展示。
-  - 状态：[]
+  - 状态：[X]
   - 详情：`robust::exit_cleanup` 已按 `api::process_with` 取 `clear_child_tid`，并在写成功后才 futex 唤醒；见 [src/kernel/privileged/proc/robust.rs](../../src/kernel/privileged/proc/robust.rs)。`clear_tid` 与 `THREAD_TID`（`0x40A004`）或栈范围重叠时，直接指向 CLEARTID 假设。
 
 - **P10-3：异常现场打印**
-  - 描述：在 `idt/table.rs` 的 `[IDT] user exception` 打印点增加 P8 专用 dump：异常帧 `rip/rsp/cr2/err`、本核 P10-1/P10-2 环、以及 `[rsp, rsp+64)` 的 8 个 qword。
-  - 方案：仅在 `vector == 14 && is_user_mode() && rip < 0x10000` 时触发；栈 qword 用 `copy_from_user` 有界读取，失败填 `NA`，禁止裸解引用。打印后仍走原 `TerminateProcess`，不改变控制流。
-  - 状态：[]
+  - 描述：在 `idt/table.rs` 的 `[IDT] user exception` 打印点增加 P8 专用 dump：异常帧 `rip/rsp/cr2/err`、本核 P10-1/P10-2 环、以及 `[rsp-64, rsp+64)` 的 16 个 qword。
+  - 方案：仅在 `vector == 14 && is_user_mode() && rip < 0x10000` 时触发；栈 qword 分 `below`/`above` 两段用 `copy_from_user` 有界读取，失败填 `NA`，禁止裸解引用。打印后仍走原 `TerminateProcess`，不改变控制流。
+  - 状态：[X]
   - 详情：现有打印点在 [src/kernel/privileged/idt/table.rs](../../src/kernel/privileged/idt/table.rs) 的 `[IDT] user exception` 分支；该分支已经在 `Recovered` 时跳过，P8 属未恢复，位置正确。
 
 - **P10-4：1000 轮取样器**
@@ -49,9 +49,9 @@
   - 详情：现有脚本已检查 `[THREAD] PASS` / `[TIDCLEAR] PASS` / `conserve=ok`，但 P8 异常后仍可能继续走完后续探针；独立指纹可避免“下游 PASS 掩盖上游异常”。`THREAD_STRESS_HOLD_SECONDS` 用于覆盖 `SNAP END` 之后的窗口。
 
 - **P10-5：按环判读根因**
-  - 描述：用 P10-1 最后一条 syscall 的 `rsp` 与异常 `rsp` 的差值、P10-2 的 `clear_tid`、以及 `[rsp..rsp+64)` 内容分流，不再靠猜测。
+  - 描述：用 P10-1 最后一条 syscall 的 `rsp` 与异常 `rsp` 的差值、P10-2 的 `clear_tid`、以及 `[rsp-64, rsp+64)` 内容分流，不再靠猜测。
   - 方案：
-    - 最后 syscall `rsp == fault rsp` 或相差 8：优先查 syscall 返回路径/`ret` 槽，结合 `[rsp]` 是否为 0 区分 (b) `ret` 与 (a) 间接跳转。
+    - 最后 syscall `rsp == fault rsp` 或相差 8：优先查 syscall 返回路径/`ret` 槽，结合 `[rsp-8]`（`ret` 弹出的返回地址）与 `[rsp]` 是否为 0 区分 (b) `ret` 与 (a) 间接跳转。
     - `clear_tid` 落在故障线程栈范围：查 `CLONE_CHILD_CLEARTID` 的登记/回填是否把栈地址当 TID 槽，修登记校验或 clone 参数路径。
     - 最后 syscall `rsp` 明显高于 fault `rsp` 且中间有 `call`：查被调用函数指针/寄存器来源，重点看 `thread_trampoline` 的 `entry` 与 `thread_body` 的间接调用。
     - 最近无 syscall：纯用户态控制流，优先查 `thread_body` 栈帧与 `sub rsp,8` 伪返回槽。

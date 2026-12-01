@@ -801,6 +801,12 @@ impl IdtManager {
                         rsp,
                         cr2
                     );
+                    // P8: 用户 RIP 落到低地址时, 追加 syscall/CLEARTID 环与故障栈
+                    // `[rsp-64, rsp+64)`. 只读取证, 不改变 TerminateProcess 语义.
+                    #[cfg(target_arch = "x86_64")]
+                    if vector == 14 && rip < 0x10000 {
+                        crate::privileged::idt::forensic::p8_dump(&*frame);
+                    }
                 }
 
                 self.detailed_stats.record_recovery_action(&action);

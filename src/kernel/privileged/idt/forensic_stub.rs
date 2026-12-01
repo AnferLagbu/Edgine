@@ -125,7 +125,13 @@ pub fn fault_record(_vector: u64, _err: u64, _rip: u64, _cr2: u64) {}
 pub fn fault_ring_dump() {}
 
 /// aarch64 无 syscall 现场取证槽, 空转。
-pub fn syscall_note(_pid: u64, _rip: u64, _rsp: u64) {}
+pub fn syscall_note(_pid: u64, _nr: u64, _rip: u64, _rsp: u64) {}
+
+/// aarch64 无 CLEARTID 取证槽, 空转。
+pub fn clear_tid_note(_pid: u64, _clear_tid: u64) {}
+
+/// aarch64 无 P8 用户 #PF 取证, 空转。
+pub fn p8_dump(_frame: &InterruptFrame) {}
 
 /// aarch64 无停摆判据链路 (P13 判据为 x86_64 syscall 窗口语义), 空转。
 pub fn stall_watch(_tick: u64) {}

@@ -730,17 +730,23 @@ static SW_RIP: [[AtomicU64; SW_N]; SW_CPUS] =
     [const { [const { AtomicU64::new(0) }; SW_N] }; SW_CPUS];
 static SW_RSP: [[AtomicU64; SW_N]; SW_CPUS] =
     [const { [const { AtomicU64::new(0) }; SW_N] }; SW_CPUS];
+/// 每次 syscall 的入口编号 (P10-1); 与 `SW_PID/SW_RIP/SW_RSP` 同槽位.
+static SW_NR: [[AtomicU64; SW_N]; SW_CPUS] =
+    [const { [const { AtomicU64::new(0) }; SW_N] }; SW_CPUS];
 static STALL_LAST_SEQ: AtomicU64 = AtomicU64::new(0);
 static STALL_MISS: AtomicU32 = AtomicU32::new(0);
 static STALL_REPORTS: AtomicU32 = AtomicU32::new(0);
 
 /// syscall 入口落位. 只读语义: 不参与任何调度/退出判定.
-pub fn syscall_note(pid: u64, rip: u64, rsp: u64) {
+///
+/// `nr` 是入口 `rax` (syscall 号), 必须在 dispatch 改写返回值之前取值.
+pub fn syscall_note(pid: u64, nr: u64, rip: u64, rsp: u64) {
     SYSCALL_SEQ.fetch_add(1, Ordering::Relaxed);
     let cpu = (crate::arch!(cpu_id()) as usize) % SW_CPUS;
     let s = SW_SEQ[cpu].fetch_add(1, Ordering::Relaxed);
     let i = usize::try_from(s).unwrap_or(usize::MAX) % SW_N;
     SW_PID[cpu][i].store(pid, Ordering::Relaxed);
+    SW_NR[cpu][i].store(nr, Ordering::Relaxed);
     SW_RIP[cpu][i].store(rip, Ordering::Relaxed);
     SW_RSP[cpu][i].store(rsp, Ordering::Relaxed);
 }
@@ -798,12 +804,121 @@ fn stall_dump(tick: u64, seq: u64, miss: u32) {
                 hex(SW_RIP[cpu][idx].load(Ordering::Relaxed));
                 serial_write_bytes(b":");
                 hex(SW_RSP[cpu][idx].load(Ordering::Relaxed));
+                serial_write_bytes(b":");
+                dec(SW_NR[cpu][idx].load(Ordering::Relaxed));
                 k += 1;
             }
             serial_write_bytes(b"\n");
         }
         cpu += 1;
     }
+}
+
+// ── 二十一之二、P8: CLEARTID 环与用户 #PF 现场 ─────────────────────────────
+//
+// P8 的失败签名是用户态取指缺页 `rip=0/cr2=0`; P13 的 syscall 环只能回答
+// "最后一次 syscall 的用户 rip/rsp", 不能回答 "退出清理是否把 CLEARTID 写到
+// 线程栈". 本段补一条独立的 per-CPU CLEARTID 环, 并在用户 #PF 且 RIP 落在
+// 低地址时把两条环 + 故障栈 `[rsp-64, rsp+64)` 一次性落串口.
+//
+// 约束同 P13: 只做常量次原子写, 不分配、不取锁、不解引用用户指针; 故障栈
+// 通过 `copy_from_user` 的逐页 pin 路径读取, 失败输出 NA。
+
+const CT_CPUS: usize = 4;
+const CT_N: usize = 8;
+
+static CT_SEQ: [AtomicU64; CT_CPUS] = [const { AtomicU64::new(0) }; CT_CPUS];
+static CT_PID: [[AtomicU64; CT_N]; CT_CPUS] =
+    [const { [const { AtomicU64::new(0) }; CT_N] }; CT_CPUS];
+static CT_TID: [[AtomicU64; CT_N]; CT_CPUS] =
+    [const { [const { AtomicU64::new(0) }; CT_N] }; CT_CPUS];
+
+/// 退出清理读取到非零 CLEARTID 时落位; 只记原始用户地址, 不读该地址.
+pub fn clear_tid_note(pid: u64, clear_tid: u64) {
+    let cpu = (crate::arch!(cpu_id()) as usize) % CT_CPUS;
+    let s = CT_SEQ[cpu].fetch_add(1, Ordering::Relaxed);
+    let i = usize::try_from(s).unwrap_or(usize::MAX) % CT_N;
+    CT_PID[cpu][i].store(pid, Ordering::Relaxed);
+    CT_TID[cpu][i].store(clear_tid, Ordering::Relaxed);
+}
+
+/// P8 用户 #PF 现场: 异常帧 + 本核 syscall/CLEARTID 环 + `[rsp-64, rsp+64)`.
+///
+/// 只由 `idt/table.rs` 在 `vector == 14 && user && rip < 0x10000` 时调用.
+/// 输出走 COM1 裸写, 不依赖 klog 锁; 任何环为空/栈读取失败都显式打印 NA/0.
+pub fn p8_dump(frame: &InterruptFrame) {
+    let cpu = (crate::arch!(cpu_id()) as usize) % SW_CPUS;
+    let rip = frame.rip;
+    let rsp = frame.rsp;
+    let err = frame.err_code;
+    // SAFETY: 由 IDT #PF 处理器在 Ring 0 的中断上下文调用, CR2 即本次异常现场.
+    let cr2 = unsafe { InterruptFrame::fault_address() };
+
+    serial_write_bytes(b"\n[P8] fault");
+    field(b"rip", rip);
+    field(b"rsp", rsp);
+    field(b"err", err);
+    field(b"cr2", cr2);
+
+    let n = SW_SEQ[cpu].load(Ordering::Relaxed);
+    serial_write_bytes(b"\n[P8] sys");
+    field(b"cpu", cpu as u64);
+    field(b"n", n);
+    let mut k = 0u64;
+    while k < SW_N as u64 && k < n {
+        let idx = usize::try_from(n - 1 - k).unwrap_or(usize::MAX) % SW_N;
+        serial_write_bytes(b"\n[P8] s");
+        dec(k);
+        field(b"pid", SW_PID[cpu][idx].load(Ordering::Relaxed));
+        field(b"nr", SW_NR[cpu][idx].load(Ordering::Relaxed));
+        field(b"rip", SW_RIP[cpu][idx].load(Ordering::Relaxed));
+        field(b"rsp", SW_RSP[cpu][idx].load(Ordering::Relaxed));
+        k += 1;
+    }
+
+    let cn = CT_SEQ[cpu].load(Ordering::Relaxed);
+    serial_write_bytes(b"\n[P8] clear");
+    field(b"n", cn);
+    let mut j = 0u64;
+    while j < CT_N as u64 && j < cn {
+        let idx = usize::try_from(cn - 1 - j).unwrap_or(usize::MAX) % CT_N;
+        serial_write_bytes(b"\n[P8] c");
+        dec(j);
+        field(b"pid", CT_PID[cpu][idx].load(Ordering::Relaxed));
+        field(b"tid", CT_TID[cpu][idx].load(Ordering::Relaxed));
+        j += 1;
+    }
+
+    let mut below = [0u8; 64];
+    let mut above = [0u8; 64];
+    let below_ok = rsp >= 64
+        && matches!(
+            crate::privileged::mm::copy_user::copy_from_user(&mut below, rsp - 64, 64),
+            Ok(64)
+        );
+    let above_ok = matches!(
+        crate::privileged::mm::copy_user::copy_from_user(&mut above, rsp, 64),
+        Ok(64)
+    );
+    serial_write_bytes(b"\n[P8] stack");
+    field(b"rsp", rsp);
+    serial_write_bytes(b" below=");
+    if below_ok {
+        for word in below.as_chunks::<8>().0 {
+            field(b"q", u64::from_ne_bytes(*word));
+        }
+    } else {
+        serial_write_bytes(b"NA");
+    }
+    serial_write_bytes(b" above=");
+    if above_ok {
+        for word in above.as_chunks::<8>().0 {
+            field(b"q", u64::from_ne_bytes(*word));
+        }
+    } else {
+        serial_write_bytes(b"NA");
+    }
+    serial_write_bytes(b"\n");
 }
 
 // ── 二十二、P15: 停摆核的 NMI 取样 (判「内核自旋」还是「宿主没调度」) ──────────

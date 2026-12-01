@@ -47,6 +47,7 @@ pub fn exit_cleanup(pid: u32) {
     let clear_tid =
         api::process_with(pid, |p| p.clear_child_tid.load(Ordering::Acquire)).unwrap_or(0);
     if clear_tid != 0 {
+        crate::privileged::idt::forensic::clear_tid_note(u64::from(pid), clear_tid);
         api::process_with(pid, |p| p.clear_child_tid.store(0, Ordering::Release));
         if write_u32_user(clear_tid, 0) {
             let _ = crate::privileged::syscall::futex::futex_wake(clear_tid, 1);

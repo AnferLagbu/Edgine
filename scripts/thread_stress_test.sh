@@ -63,6 +63,11 @@ STRICT="${THREAD_STRESS_STRICT:-0}"
 # K-07b 批3 起里程碑取 `[SCHED] SNAP END`: 用户态 sched_snapshot 在 [THREAD] PASS
 # 之后触发, 命中该行即证明线程组判据与本轮观测导出都已走到 (单次启动覆盖两条腿).
 MARKER="\[SCHED\] SNAP END"
+# K-4/P8 独立失败指纹: 用户态取指缺页 rip=0. 该异常后探针仍可能继续走完,
+# 只看 SNAP END/PASS 会被下游里程碑掩盖, 因此必须单独 grep.
+P8_MARKER="\[IDT\] user exception: vec=14 err=0x14 rip=0x0"
+# P10-3 现场标记: 任何低 RIP 用户 #PF 都会打印; 比精确签名更宽, 防止变体漏检.
+P8_DUMP_MARKER="\[P8\] fault"
 
 case "$ARCHS" in
     x86_64) ARCH_LIST="x86_64" ;;
@@ -169,6 +174,12 @@ boot_once() {
 
     kill "$qpid" 2>/dev/null || true
     wait "$qpid" 2>/dev/null || true
+    # K-4/P8: 独立指纹优先于下游 PASS; 命中即失败并保留日志.
+    # 精确签名与 P10-3 低 RIP 现场标记都算命中, 后者覆盖非 0 变体.
+    if grep -aq "$P8_MARKER" "$log" 2>/dev/null || grep -aq "$P8_DUMP_MARKER" "$log" 2>/dev/null; then
+        echo "[thread-stress] P8 失败指纹命中: user #PF rip=0/低 RIP (日志 $log)" >&2
+        hit=1
+    fi
     if [ "$hit" -eq 0 ]; then
         # 里程碑命中外, 还要求本轮线程组判据与观测账目守恒同时成立: 任一缺失
         # 或出现 conserve=BAD 即判本次启动失败 (fail-closed).
@@ -185,6 +196,7 @@ FAILED=0
 SLOWED=0
 echo "[thread-stress] 次数: $ITER/架构  架构: $ARCH_LIST  单次超时: ${TIMEOUT}s  SMP: ${SMP}"
 echo "[thread-stress] 里程碑断言: '$MARKER' + '[THREAD] PASS:' + '[TIDCLEAR] PASS:' + conserve=ok (无 BAD)"
+echo "[thread-stress] P8 独立失败指纹: '$P8_MARKER' (或 P10-3 现场 '$P8_DUMP_MARKER')"
 [ -n "$QEMU_EXTRA" ] && echo "[thread-stress] 附加 QEMU 参数: $QEMU_EXTRA"
 [ "$HOLD_SECONDS" -gt 0 ] && echo "[thread-stress] 里程碑后保活观察: ${HOLD_SECONDS}s (静默 6s 判停摆)"
 [ "$STRICT" = "1" ] && echo "[thread-stress] STRICT: SLOW 轮按失败收口"
@@ -202,7 +214,11 @@ for arch in $ARCH_LIST; do
     echo "[$arch]"
     for i in $(seq 1 "$ITER"); do
         TOTAL=$((TOTAL + 1))
-        log="$LOG_DIR/thread_stress_${arch}_iter.log"
+        if [ "$KEEP_LOG" = "1" ]; then
+            log="$LOG_DIR/thread_stress_${arch}_iter_${i}.log"
+        else
+            log="$LOG_DIR/thread_stress_${arch}_iter.log"
+        fi
         rc=0
         boot_once "$arch" "$log" || rc=$?
         if [ "$rc" -eq 0 ]; then
