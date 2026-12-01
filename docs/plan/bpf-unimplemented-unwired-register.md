@@ -1,0 +1,154 @@
+# BPF 未实现/未接线记录册
+
+> 本册登记 Edgine BPF 子系统中已确认的**未实现**、**未接线**和“接口已接受但语义退化”的项，不把 `MapValuePtr` 单项当成全部债务。`[]` = 未关闭；关闭必须同时给出代码、测试和文档契约三面证据。
+>
+> 当前 BPF 是**封闭的解释器子集**：Hash/Array map、6 个 helper、3 个 prog type 枚举，能创建 map、加载并验证程序，但没有完整的挂载/执行闭环。若目标是运行真实 Linux eBPF 工具链，先做 ABI 对齐（B-01）；若目标是内部探针，应按私有 ABI 收口，并删掉会误导的 Linux 兼容面。
+
+## 索引
+
+| 编号 | 条目 | 类型 | 影响 |
+| --- | --- | --- | --- |
+| B-01 | ABI 常量与 Linux 不一致 | 未实现/决策缺口 | 兼容性陷阱 |
+| B-02 | 程序挂载/执行命令未接线 | 未接线 | 加载后无法运行 |
+| B-03 | 程序类型到挂载点未实现 | 未实现 | 三种 prog type 只有枚举 |
+| B-04 | BPF FD 生命周期/所有权未接线 | 未接线 | 无 close/refcount/隔离 |
+| B-05 | `sys_bpf` 权限门未接线 | 未接线 | 安全边界 |
+| B-06 | Per-CPU map 退化为共享 map | 部分实现 | 正确性/并发语义 |
+| B-07 | map update flags 被忽略 | 未实现 | 条件更新语义 |
+| B-08 | `MapValuePtr` / lookup 指针语义缺失 | 未实现 | ABI 不完整 |
+| B-09 | map 参数/内存配额校验不足 | 未实现 | 资源耗尽 |
+| B-10 | 验证器路径不敏感 | 未实现 | 验证器完整性 |
+| B-11 | 运行时无指令预算/循环上界 | 未实现 | CPU DoS |
+| B-12 | `LD_IMM64` 与 ctx LD 校验混用 | 部分实现 | 合法常量被误拒 |
+| B-13 | `LD_ABS/LD_IND` 包读取返回 0 | 未实现 | SocketFilter 不可用 |
+| B-14 | `STX ATOMIC` 退化为普通 store | 未实现 | 并发语义 |
+| B-15 | helper 集与语义不完整 | 部分实现 | 真实程序不兼容 |
+| B-16 | JIT 未实现 | 未实现 | 仅解释执行 |
+| B-17 | `BPF_PROG_LOAD` attr/日志未接线 | 未接线 | 可观测性 |
+
+## 系统调用与 ABI
+
+- **B-01 ABI 常量与 Linux 不一致**
+  - 描述：**未实现/决策缺口**。syscall 号用 Linux `SYS_BPF=321`、cmd 0/1/2/3/5 也按 Linux 布局，但枚举值与 Linux UAPI 不一致：`BpfMapType::PerCpuHash=3` / `PerCpuArray=4`（Linux 3=`PROG_ARRAY`、4=`PERF_EVENT_ARRAY`、5=`PERCPU_HASH`、6=`PERCPU_ARRAY`），`BpfProgType::Tracepoint=3`（Linux 3=`SCHED_CLS`、5=`TRACEPOINT`）。用户态按 Linux 常量调用会得到错误类型，且 `PerCpuHash` 还会被静默接受为共享 Hash。
+  - 方案：二选一。**A 对齐 Linux**：枚举、attr 布局、fd 语义全部按 UAPI 对齐，补 `PROG_ARRAY`/`PERF_EVENT_ARRAY` 或明确拒绝；**B 私有 ABI**：改独立 syscall 号/命令命名，文档声明“不接受 Linux bpf(2) 程序”，并在入口拒绝未知类型。决策前不继续扩命令面。
+  - 状态：[]
+  - 详情：枚举见 [src/kernel/privileged/debug/ebpf.rs](../../src/kernel/privileged/debug/ebpf.rs) 的 `BpfMapType` / `BpfProgType`；syscall 号见 `src/kernel/privileged/syscall/types.rs` 的 `SYS_BPF`；Linux 侧对照 `/usr/include/linux/bpf.h`。
+
+- **B-02 程序挂载/执行命令未接线**
+  - 描述：**未接线**。`sys_bpf` 只接受 0/1/2/3/5，没有 `BPF_PROG_ATTACH`、`BPF_PROG_DETACH`、`BPF_PROG_TEST_RUN`、`BPF_OBJ_*`；`BpfSubsystem::prog_run` 存在但全仓无调用者。结果：`BPF_PROG_LOAD` 只能拿到一个 handle，程序永远不会执行。
+  - 方案：先做最小闭环：`BPF_PROG_TEST_RUN`（用户给 ctx，内核跑一次并回写 retval）或 `BPF_PROG_ATTACH` 到 SocketFilter；在挂载点/执行入口落地前，不要把 `prog_load` 标成“可用”。补正测试：加载→执行→返回值可见；负测试：未 attach 的程序不可被外部触发。
+  - 状态：[]
+  - 详情：`sys_bpf` 的 match 只有 `0|1|2|3|5`；`prog_run` 只在 [src/kernel/privileged/debug/ebpf.rs](../../src/kernel/privileged/debug/ebpf.rs) 定义，无调用者；全仓无 `BPF_PROG_ATTACH` / `BPF_PROG_TEST_RUN` 符号。
+
+- **B-03 程序类型到挂载点未实现**
+  - 描述：**未实现**。枚举有 `SocketFilter` / `Kprobe` / `Tracepoint`，但没有 socket filter hook、kprobe 注册、tracepoint 注册；`prog_type` 不参与验证器的 ctx 布局校验，所有类型共用 `ctx_access_ok` 的 ±4096 静态窗口。
+  - 方案：为每个类型定义 ctx ABI（SocketFilter 的最小 `__sk_buff` 字段、Kprobe 的 `pt_regs`、Tracepoint 的数据布局），验证器按类型校验偏移/宽度；挂载点单独实现并纳入 B-02 的执行闭环。若暂不做，verifier 应拒绝未实现的 prog type，而不是接受后无法使用。
+  - 状态：[]
+  - 详情：`BpfProgType::from_u32` 只做枚举转换；`verify_ld/verify_ldx` 的 ctx 检查固定为 ±4096；全仓无 attach/kprobe/tracepoint 注册路径。
+
+- **B-04 BPF FD 生命周期/所有权未接线**
+  - 描述：**未接线/部分实现**。`map_create` / `prog_load` 返回 `next_map_fd` / `next_prog_fd` 生成的全局 u32，不是进程 fd 表项；`BpfProg.refcnt` 只有初始化，无 get/put；没有 `close`、`BPF_OBJ_GET`、`BPF_OBJ_PIN`、fd passing。任何持有该数字的进程都能使用，对象只在关机前存活。
+  - 方案：二选一。**进程 fd 语义**：接入 fd 表、`close` 回调、refcount 和 `BPF_OBJ_GET`；**全局 handle 语义**：明确不是 fd，文档改称 handle，禁止 `close`/`dup`/`SCM_RIGHTS` 预期，并补所有权检查。无论哪条，都要有释放/回收测试。
+  - 状态：[]
+  - 详情：`BpfSubsystem` 的 `maps`/`progs` 是全局 `BTreeMap<u32, Arc<...>>`；`refcnt` 未使用；`get_map/get_prog` 无调用者；`sys_bpf` 直接返回 i64 ID。
+
+- **B-05 `sys_bpf` 权限门未接线**
+  - 描述：**未接线（安全相关）**。`sys_bpf` 入口只检查 `bpf_is_initialized()`，没有 capability / UID / namespace / ownership 校验；任何用户进程都可创建 map、加载程序、读写任意 map ID。若上层没有统一拦截，这是权限边界缺口。
+  - 方案：在 `functions::debug::ebpf::bpf_syscall` 或 `sys_bpf` 入口加能力门（至少 root/CAP_BPF 等价物），并按进程记录 map/prog 所有权；补负测试：无权限调用返回 `EPERM`，跨进程 handle 不可用。若设计上只允许内核内部使用，直接不暴露 `SYS_BPF` 分支。
+  - 状态：[]
+  - 详情：`sys_bpf` 仅有 `if !bpf_is_initialized() { return -EAGAIN }`；`dispatch_other` 的 `SYS_BPF` 分支直接调用，无额外检查。
+
+## Map 语义
+
+- **B-06 Per-CPU map 类型退化为共享 map**
+  - 描述：**部分实现/语义退化**。`BpfMapType::PerCpuHash/PerCpuArray` 被 `from_u32` 接受，但 `BpfMap::create` 分别落到 `Hash`/`Array`；没有 per-CPU value 数组、CPU 索引选择、并发无锁语义。用户态以为拿到 per-CPU map，实际是全局共享 map。
+  - 方案：要么实现 per-CPU 存储（每 CPU 一份 value，lookup/update 按当前 CPU，必要时支持 all-CPU 聚合），要么在 `map_create` 直接拒绝 3/4，避免静默退化；若保留私有 ABI，文档明确“PerCpu* 暂等同共享 map”。补测试：两个 CPU 写同 key 互不覆盖（实现后）或 create 返回 EINVAL（拒绝后）。
+  - 状态：[]
+  - 详情：`BpfMap::create` 的 match 把 `PerCpuHash` 并入 `Hash`、`PerCpuArray` 并入 `Array`；全仓没有 per-CPU 分支，只有枚举与这处映射。
+
+- **B-07 map update flags 被忽略**
+  - 描述：**未实现**。`bpf_cmd_map_update_elem` 要求 attr ≥28 字节，但只读 `map_fd` / `key_ptr` / `value_ptr`，偏移 24 的 `flags` 从未使用；`BpfMap::update` 总是插入/替换。`BPF_NOEXIST` / `BPF_EXIST` / `BPF_ANY` 语义缺失。
+  - 方案：解析 flags，按 `BPF_ANY`（默认）、`BPF_NOEXIST`（仅不存在时插入）、`BPF_EXIST`（仅存在时替换）实现条件更新；非法 flags 返回 `EINVAL`；补三种语义的正/负测试。
+  - 状态：[]
+  - 详情：`bpf_cmd_map_update_elem` 没有 `attr_u64(&buf, 24)`；`BpfMap::update` 的 Hash 分支只检查容量后 `insert`，Array 分支直接覆盖。
+
+- **B-08 MapValuePtr / lookup 指针语义缺失**
+  - 描述：**未实现（ABI 不完整）**。`MAP_LOOKUP_ELEM` 分配临时 `Vec<u8>`，调用 `BpfMap::lookup` 复制 value，然后返回 `u64::from(bool)`；临时 value 随即释放。验证器 `RegType` 只有 `NotInit` / `Scalar` / `StackPtr` / `CtxPtr`，helper R0 置标量；无法支持 `*(u64 *)(map_value + off)` 的 Linux 惯用写法。
+  - 方案：当前保持 status-only（C 方案），不把状态码当指针，不用 `Scalar` 冒充 `MapValuePtr`。若需 Linux 语义，按 A 方案做稳定存储（`Arc<[u8]>` 或固定槽 slab）+ `MapValuePtr { map_id, size, generation }` + 验证器 map 元数据 + update/delete/free 失效规则；B 方案 scratch 仅限内部探针。关闭验收：类型面（不可与 `Scalar`/`StackPtr`/`CtxPtr` 互冒充）、生命周期面（update/delete/free/下一次 lookup 失效）、边界面（LDX/STX 与 helper 参数按 `value_size`）、负测试面（标量冒充、越界、失效后访问、map 释放后访问全部拒绝）。
+  - 状态：[]
+  - 详情：`BpfHelper::execute` 的 `MAP_LOOKUP_ELEM`；`BpfMap` 存储为 `BTreeMap<Vec<u8>, Vec<u8>>` / `Vec<Option<Vec<u8>>>`；`BpfVerifier::verify` 只接收 `BpfProg`，不接收 map 表。当前 status-only 路径本身不暴露指针，**不是已可利用漏洞**，但属于 ABI 不完整。
+
+- **B-09 map 参数/内存配额校验不足**
+  - 描述：**未实现（资源/参数校验）**。`BpfMap::create` 只拒绝 0；`max_entries` 直接用于 Array 预分配，`key_size` / `value_size` 无上限；`BPF_MAP_CREATE` 可由用户传入巨大值，`bpf_copy_in` 按 `value_size` 分配。Array 的 `key_size` 只支持 1/2/4/8，create 不拒绝其他值，后续所有操作静默失败。
+  - 方案：定义 `BPF_MAX_KEY_SIZE` / `BPF_MAX_VALUE_SIZE` / `BPF_MAX_ENTRIES` 并在 create 拒绝；Array 仅允许 1/2/4/8，或统一转为 u32 索引；分配失败返回 `ENOMEM`，不 panic；补边界测试（0、上限、上限+1、Array 非标准 key_size）。
+  - 状态：[]
+  - 详情：`BpfMap::create` 只做非零检查；Array 用 `(0..max_entries).map(|_| None).collect()` 预分配；`key_to_index` 的 `_ => None`；`bpf_cmd_map_create` 不校验上限。
+
+## 验证器
+
+- **B-10 验证器路径不敏感**
+  - 描述：**未实现（完整 CFG/路径敏感分析）**。`StandardBpfVerifier::verify` 用单个 `regs` 线性遍历所有指令，条件跳转不分叉/不合并；`visited` 数组被写但从未读取。分支中“只在一路初始化”的寄存器在合流点会被当成已初始化；跳转目标/回边只做静态计数，不做路径状态验证。
+  - 方案：改为 CFG 工作队列，按边传播 `RegState`，在合流点取交集（`NotInit` 优先）；对每个可达块做状态合并；补 branch-uninit / pointer provenance 负测试。短期至少在 EXIT 检查 R0 已初始化，并对条件跳转的 dst/src 状态做路径约束。
+  - 状态：[]
+  - 详情：`verify` 的 `for (pc, insn) in prog.insns.iter().enumerate()`；`visited[pc] = true` 后无读取；`BPF_MAX_PATH_DEPTH` 仅用于回边计数。该缺口是否可构造为实际绕过，需要负测试确认，不能只凭代码形态判定可利用。
+
+- **B-11 运行时无指令预算/循环上界**
+  - 描述：**未实现（DoS 防护）**。验证器只限制“回边指令条数”不超过 `BPF_MAX_PATH_DEPTH`，不是循环迭代次数；解释器 `while pc < max_pc` 没有 fuel/时间片，程序可用一个回边跑任意多轮。恶意或错误程序可长期占用 CPU。
+  - 方案：给 `BpfInterpreter::run` 增加指令预算（如 `BPF_MAX_EXEC_INSNS`），超限终止并返回错误；或验证器做真正的有界循环分析（限制迭代次数并证明）。补“单回边长循环被预算截断”的正/负测试。
+  - 状态：[]
+  - 详情：`BpfInterpreter::run` 的 `while pc < max_pc` 无计数器；`count_backward_jump` 只对静态指令计数，不分析循环条件。
+
+- **B-12 `LD_IMM64` 与 ctx LD 校验混用**
+  - 描述：**部分实现/语义错误**。`verify_ld` 对所有 `class == LD` 都用 `insn.off` 做 ctx ±4096 检查；但 `LD_IMM64` 的 `off` 是高 32 位立即数，不是 ctx 偏移。高位较大的 64 位常量会被误判为 ctx 越界；同时 `verify_ld` 把 dst 置标量，丢失常量范围。
+  - 方案：按 `op` 区分 `LD_IMM64` 与 `LD_ABS/IND/MEM`；`LD_IMM64` 不做 ctx 检查，按 64 位常量建模（可保留 range）；`LD_ABS/IND` 单独做 packet 边界。补高位常量正测试和高位越界负测试。
+  - 状态：[]
+  - 详情：`verify_ld` 的 `if insn.off < -4096 ...` 没有 op 判断；`exec_ld` 的 `LD|IMM|DW` 用 `insn.off << 32` 组装高 32 位。
+
+## 解释器与 Helper
+
+- **B-13 `LD_ABS/LD_IND` 包读取返回 0**
+  - 描述：**未实现**。解释器对 `LD_ABS_W` / `LD_IND_W` 直接 `regs[dst] = 0`；SocketFilter 无法读取 packet。其他宽度（B/H/DW）没有分支，dst 保持原值，语义不一致。
+  - 方案：按 `ctx.data` 做有界 packet 读取（检查 `offset + size <= data.len()`），支持 B/H/W/DW；越界返回 0 或错误；补 socket filter 读包测试。若暂不支持，verifier 应拒绝 ABS/IND，而不是运行时静默返回 0。
+  - 状态：[]
+  - 详情：`exec_ld` 的 `LD|ABS|W` / `LD|IND|W` 分支注释“简化: 返回 0”；`verify_ld` 未拒绝 ABS/IND。
+
+- **B-14 `STX ATOMIC` 退化为普通 store**
+  - 描述：**未实现/静默降级**。`opcode::ATOMIC` 已定义，但 `exec_st` 的 STX 分支只按 W/H/B/DW 做普通 `write_unaligned`，没有 XADD/CMPXCHG/FETCH_* 语义；verifier 也未拒绝 ATOMIC 模式。程序写 `STX | ATOMIC` 会被静默当成非原子 store，破坏并发语义。
+  - 方案：要么实现原子操作（至少 XADD/CMPXCHG），要么 verifier 明确拒绝 `op & ATOMIC`；不能静默降级。补负测试确认拒绝，或正测试确认原子性。
+  - 状态：[]
+  - 详情：`opcode::ATOMIC = 0xc0`；`exec_st` 的 `match insn.op & 0x18` 只处理宽度，不含原子子码；`verify_store` 没有 ATOMIC 分支。
+
+- **B-15 helper 集与语义不完整**
+  - 描述：**部分实现/未实现**。只有 6 个 helper（`TRACE_PRINTK`、`KTIME_GET_NS`、`GET_SMP_PROCESSOR`、`MAP_LOOKUP/UPDATE/DELETE`），没有 `bpf_get_current_pid_tgid`、`bpf_get_current_comm`、`bpf_probe_read*`、`bpf_ringbuf_output`、`bpf_perf_event_output`、`bpf_tail_call` 等；`TRACE_PRINTK` 不格式化，只记 ftrace 并返回 r2；`KTIME_GET_NS` 返回 raw TSC/CVCT，不是纳秒；`CALL` 的 `imm` 一律当 helper id，没有 BPF-to-BPF call。
+  - 方案：先按 prog type 定义最小可用 helper 集，逐项实现并补签名/边界测试；`ktime_get_ns` 必须做频率换算；`trace_printk` 要么实现格式化，要么标注为“ftrace 标记”并改返回语义；`CALL` 用 `src_reg`/`imm` 区分 helper 与 pseudo call。
+  - 状态：[]
+  - 详情：`BpfHelper::is_valid` 的 6 个 ID；`execute` 的 `TRACE_PRINTK` / `KTIME_GET_NS`；`exec_jmp` 的 `CALL` 直接 `insn.imm` 当 helper id。
+
+## 低优先级/可观测性
+
+- **B-16 JIT 未实现**
+  - 描述：**未实现（优化）**。模块文档明确“当前仅解释执行，JIT 编译后续实现”；`BpfInterpreter` 是唯一执行引擎。不是安全缺口，但性能与 Linux 差距大。
+  - 方案：保持解释器为正确性基线；JIT 另立项，不阻塞 B-10/B-11 的验证器与预算；JIT 前先锁定位/边界契约，避免 JIT 绕过 verifier。
+  - 状态：[]
+  - 详情：模块头注释第 3 条；全仓无 JIT 符号。
+
+- **B-17 `BPF_PROG_LOAD` attr/日志未接线**
+  - 描述：**未接线（可观测性）**。`bpf_cmd_prog_load` 只读 `prog_type` / `insn_cnt` / `insns_ptr`；`name` 字段未读（`BpfProg.name` 保持全 0），license / log_level / log_buf 未处理；验证失败只返回 `EINVAL`，没有 verifier log 回用户。
+  - 方案：按 Linux attr 布局解析 license/name/log_level/log_size/log_buf；验证失败把 `VerifyResult::Err` 文案写入 log_buf；补“失败日志可读”测试。若只支持私有 ABI，明确文档并拒绝非零 log 请求。
+  - 状态：[]
+  - 详情：`bpf_cmd_prog_load` 只读 `attr_u32(0)` / `attr_u32(4)` / `attr_u64(8)`；`BpfProg::new` 的 `name` 固定 `[0u8; 16]`；`prog_load` 的 `Err` 只走 klog。
+
+## 关闭顺序
+
+- **先决策 B-01**：ABI 对齐还是私有 ABI，决定后面是否值得补命令面；未决策前不扩 B-02/B-17。
+- **再补安全边界**：B-05 权限门、B-04 所有权/生命周期、B-10 路径敏感、B-11 指令预算。四项都比“多支持几个 helper”优先。
+- **再补 map 语义**：B-06 Per-CPU、B-07 flags、B-08 `MapValuePtr`、B-09 配额。B-08 仍按旧册口径：当前保持 status-only，出现真实指针语义需求再按 A 方案立项。
+- **最后补执行闭环**：B-02/B-03 挂载与 `PROG_TEST_RUN` → B-13 包读取 → B-14 原子 → B-15 helper 集 → B-16 JIT/B-17 日志。
+
+## 关联
+
+- K-3 条目：[decision-d-kview-retirement.md](./decision-d-kview-retirement.md) 的「K-3：BPF 验证器类型追踪」。
+- K-4 路径：[k4-p8-implementation-path.md](./k4-p8-implementation-path.md)。
+- 验证器：[src/kernel/functions/debug/ebpf_verifier.rs](../../src/kernel/functions/debug/ebpf_verifier.rs)。
+- 运行时/Map/Helper：[src/kernel/privileged/debug/ebpf.rs](../../src/kernel/privileged/debug/ebpf.rs)。
+- 形状锁：[host-tests/tests/bpf_verifier_types_shape_test.rs](../../host-tests/tests/bpf_verifier_types_shape_test.rs)。
