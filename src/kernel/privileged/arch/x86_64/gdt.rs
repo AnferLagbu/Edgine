@@ -405,9 +405,10 @@ const _: () = assert!(
 
 /// GS 基址是否已指向本 CPU 已初始化的 `SyscallPerCpu` (快路径可用性闸门)。
 ///
-/// BSP 在 `gdt_init` 写完 `IA32_GS_BASE` 后置位; AP 的 GS 基址由 `gdt_init_ap`
-/// 建立, 且 `ap_entry` 在该点之前不调用 `current_cpu_index` (见 `ap_entry`
-/// 调用序), 故全局置位对 AP 同样成立.
+/// BSP 在 `gdt_init` 写完 `IA32_GS_BASE` 后置位; AP 的 GS 基址由
+/// `trampoline64` 在进入 `ap_entry` 前按 `ApStartupInfo.gs_base` 写入, 因此
+/// 全局标志对 AP 同样成立 —— AP 一进入 Rust 就能走 `gs:[64]` 快路径, 不再有
+/// 「BSP 已置位、AP 的 GS 仍为 0」的窗口.
 static CACHED_CPU_INDEX_READY: AtomicBool = AtomicBool::new(false);
 
 /// 经 GS 基址读取本 CPU 缓存逻辑索引的快路径。
@@ -977,19 +978,85 @@ pub fn gdt_init() -> i32 {
     0
 }
 
+/// SIPI 之前由 BSP 在目标 AP 槽位内预建 GDT 段/TSS 描述符与 `SyscallPerCpu`.
+///
+/// 调用前提: [`prepare_entry_area`] 已成功映射并清零该槽位. 本函数只写目标槽位,
+/// 不执行 `lgdt`/`ltr`/`lidt`/`wrmsr` —— 这些动作由 AP 的 `trampoline64` 在
+/// 长模式、分页开启后按 `ApStartupInfo` 里的指针完成. 提前在 BSP 侧填好描述符,
+/// 是为了让 AP 在进入 Rust 之前就能以合法 GDT/TSS/IDT/GS 交付 NMI, 而不是等到
+/// `gdt_init_ap` 才建立这些状态.
+fn prepare_ap_gdt_for_sipi(cpu_index: u32) -> bool {
+    if !entry_area_ready(cpu_index) {
+        return false;
+    }
+    // SAFETY: 槽位由 `prepare_entry_area` 独占分配并清零; SIPI 尚未发出, 目标 AP
+    // 不可能并发访问. `per_cpu_gdt_mut` 的独占契约由本函数的唯一调用点
+    // (`alloc_ap_gdt`, BSP 串行启动循环) 满足.
+    unsafe {
+        let ap = per_cpu_gdt_mut(cpu_index);
+
+        ap.ptr.limit = crate::privileged::glue::low_u16_from_usize(
+            core::mem::size_of::<[GdtEntry; GDT_MAX_ENTRIES]>() - 1,
+        );
+        ap.ptr.base = ap.entries.as_ptr() as u64;
+
+        init_gdt_entries(&mut ap.entries);
+
+        ap.tss = super::tss::TaskStateSegment::zeroed();
+        init_stack_tops(ap);
+        ap.tss.iomap_base = crate::privileged::glue::low_u16_from_usize(core::mem::size_of::<
+            super::tss::TaskStateSegment,
+        >());
+
+        let tss_addr = &raw const ap.tss as u64;
+        let tss_size = crate::privileged::glue::low_u16_from_usize(
+            core::mem::size_of::<super::tss::TaskStateSegment>() - 1,
+        );
+        ap.entries[5] = GdtEntry::tss_low(tss_addr, tss_size);
+        ap.entries[6] = GdtEntry::tss_high(tss_addr);
+
+        // `kernel_rsp` 与 TSS.RSP0 同取本槽位 entry stack 栈顶; `user_rsp` /
+        // scratch 槽保持全零, 首个用户任务由调度器显式写入.
+        ap.syscall.kernel_rsp = entry_stack_top_of(ap);
+        ap.syscall.user_rsp = 0;
+        ap.syscall.scratch_r12 = 0;
+        ap.syscall.scratch_r14 = 0;
+        ap.syscall.scratch_r15 = 0;
+        ap.syscall.cpu_index = u64::from(cpu_index);
+
+        // AP 启动时 `cr3` 取全局内核根; KPTI 激活时内核根/用户根必须分开,
+        // AP 首个用户任务上线前 `user_pml4 = 0` (K-1a). 非 KPTI 两者同值.
+        if crate::privileged::mm::kpti::kpti_is_active() {
+            let bsp = per_cpu_gdt(0);
+            ap.syscall.kernel_pml4 = bsp.syscall.kernel_pml4;
+            ap.syscall.user_pml4 = 0;
+        } else {
+            let current_cr3: u64;
+            core::arch::asm!("mov {}, cr3", out(reg) current_cr3, options(nomem, nostack));
+            ap.syscall.kernel_pml4 = current_cr3;
+            ap.syscall.user_pml4 = current_cr3;
+        }
+    }
+    true
+}
+
 /// 为指定 AP 分配并映射入口区 (SIPI 之前调用).
 ///
 /// K-1d 起 AP 的 GDT/TSS/栈与 `SyscallPerCpu` 不再落在低半区物理页，而是落在
 /// `ENTRY_AREA_BASE + cpu * ENTRY_AREA_STRIDE` 的固定高半区槽位；本函数从 PMM
 /// 分配连续页、在全局内核根映射该槽位并清零。返回 `false` 表示分配/映射失败，
 /// 调用方应放弃启动该 AP。
+///
+/// D 批起本函数在清零后立即调用 `prepare_ap_gdt_for_sipi` 预建 AP 的 GDT/TSS/
+/// `SyscallPerCpu`, 使 AP 的 trampoline 能在进入 Rust 前完成 `lgdt`/`ltr`/`lidt`/
+/// GS MSR 装载, 消除「GS=0 但 IDT 已有效」的 NMI 误判窗口.
 #[must_use]
 pub fn alloc_ap_gdt(cpu_index: u32) -> bool {
     if gdt_slot(cpu_index) == 0 {
         // 槽位 0 保留给 BSP 入口区.
         return false;
     }
-    if !prepare_entry_area(cpu_index) {
+    if !prepare_entry_area(cpu_index) || !prepare_ap_gdt_for_sipi(cpu_index) {
         return false;
     }
     // K-1d 热插拔：若已有用户根，把该 CPU 的入口页补映射进去；新 root 在创建时
@@ -1009,100 +1076,58 @@ pub fn alloc_ap_gdt(cpu_index: u32) -> bool {
     true
 }
 
-/// 初始化 AP 的 per-CPU GDT 和独立 TSS
+/// 复核 AP 的 per-CPU GDT/TSS/GS 预装状态，并把 trampoline 的过渡 CS 重载为 0x08.
 ///
-/// Trampoline 已通过 `lgdt [gdt_ptr]` 加载了 BSP 的 GDT 作为过渡，
-/// 本函数在 AP 进入长模式后调用，为目标 CPU 初始化独立的 GDT + TSS。
-pub fn gdt_init_ap(cpu_index: u32) {
+/// D 批起 GDT entries/TSS 描述符由 BSP 在 [`alloc_ap_gdt`] 内预建，IDT/GS 由 AP
+/// 的 `trampoline64` 在进入本函数前装载。因此本函数**不再** `gdt_flush` /
+/// `tss_flush` / `wrmsr`：重复 `ltr` 会因 TSS 描述符已 busy 触发 #GP，而重建
+/// TSS 会覆盖已生效的 RSP0/IST。这里只验证关键不变量、重载 CS 并逐核自校验。
+#[must_use]
+pub fn gdt_init_ap(cpu_index: u32) -> bool {
     if !entry_area_ready(cpu_index) {
         crate::klog_err!(
             Boot,
             "[GDT] gdt_init_ap without entry area: cpu={}",
             cpu_index
         );
-        return;
+        return false;
     }
-    // SAFETY: 本函数在 AP 进入长模式后由**该 AP 自身**执行, 且 `per_cpu_gdt_mut`
-    // 的契约要求目标槽位独占访问 —— AP 的槽位在 SIPI 前由 `alloc_ap_gdt` 发布,
-    // 上线前无其他核写它. 块内填完段/TSS 描述符后才 `gdt_flush`/`tss_flush`.
+
+    let ap = per_cpu_gdt(cpu_index);
+    let expected_gs = &raw const ap.syscall as u64;
+    let gdt_base = ap.ptr.base;
+    let rsp0 = ap.tss.get_kernel_stack();
+    // SAFETY: rdmsr 只读 IA32_GS_BASE, 无内存副作用; 本函数运行在 AP 自身上下文.
+    let actual_gs = unsafe { crate::privileged::cpu::msr::read_msr(0xC000_0101) };
+
+    if actual_gs != expected_gs
+        || ap.syscall.cpu_index != u64::from(cpu_index)
+        || gdt_base != ap.entries.as_ptr() as u64
+        || rsp0 != entry_stack_top_of(ap)
+    {
+        crate::klog_err!(
+            Boot,
+            "[GDT] AP slot verify FAILED: cpu={} gs={:#x}/{:#x} gdt={:#x} rsp0={:#x}",
+            cpu_index,
+            actual_gs,
+            expected_gs,
+            gdt_base,
+            rsp0
+        );
+        return false;
+    }
+
+    // SAFETY: trampoline 以 CS=0x18 进入长模式, 而当前 GDTR 已由 `lgdt` 指向 AP
+    // 槽位 (entry[1] 是 64-bit 内核代码段 0x08). 本调用只做 push/push/retfq,
+    // 栈深度不变; 中断仍处于 ap_entry 首行 `cli` 之后的关闭状态.
     unsafe {
-        const IA32_GS_BASE: u32 = 0xC000_0101;
-        const IA32_KERNEL_GS_BASE: u32 = 0xC000_0102;
-        let ap = per_cpu_gdt_mut(cpu_index);
-
-        ap.ptr.limit = crate::privileged::glue::low_u16_from_usize(
-            core::mem::size_of::<[GdtEntry; GDT_MAX_ENTRIES]>() - 1,
-        );
-        ap.ptr.base = ap.entries.as_ptr() as u64;
-
-        init_gdt_entries(&mut ap.entries);
-
-        ap.tss = super::tss::TaskStateSegment::zeroed();
-
-        // IST 栈顶 / KPTI trampoline 栈顶与 BSP 路径 (gdt_init) 一致, 理由见 init_stack_tops.
-        init_stack_tops(ap);
-
-        ap.tss.iomap_base = crate::privileged::glue::low_u16_from_usize(core::mem::size_of::<
-            super::tss::TaskStateSegment,
-        >());
-
-        let tss_addr = &raw const ap.tss as u64;
-        let tss_size = crate::privileged::glue::low_u16_from_usize(
-            core::mem::size_of::<super::tss::TaskStateSegment>() - 1,
-        );
-
-        ap.entries[5] = GdtEntry::tss_low(tss_addr, tss_size);
-        ap.entries[6] = GdtEntry::tss_high(tss_addr);
-
-        gdt_flush(ap.ptr);
-        tss_flush(SELECTOR_TSS);
-
-        // AP 由 trampoline 以 CS=0x18 进入长模式, 而内核 per-CPU GDT 的
-        // entry[3] (0x18) 是 user_data 数据段. lgdt 只换 GDTR 不重载 CS,
-        // CPU 仍缓存 trampoline GDT 的 0x18 代码段描述符. 若不显式重载
-        // CS=0x08, 首个中断返回路径的 iretq 会以陈旧 CS=0x18 在当前 GDT
-        // 中重载 → #GP(0x18) → #DF → triple fault.
         reload_cs();
-
-        // 统一内核栈契约 (D5): 与 BSP 路径 (gdt_init) 一致, `kernel_rsp` 取高半区 VA,
-        // 理由见该处注释; TSS.RSP0 已由 `init_stack_tops` 固定为 entry stack.
-        ap.syscall.kernel_rsp = entry_stack_top_of(ap);
-
-        // KPTI 激活后, 全局 kernel_pml4 (含 PCID 编码) 由 kpti_init 写入 BSP GDT;
-        // AP 的动态 GDT 在 SIPI 之前才分配 (清零), 故从 BSP GDT 复制内核根,
-        // 不能依赖 kpti_init 的广播 (其只覆盖启动期已存在的 BSP 实例).
-        // `user_pml4` 不复制: AP 上线后先是 idle/内核线程, 没有用户地址空间;
-        // K-1a 起该槽是 `get_current_pml4` 的权威来源, 复制 BSP 当前用户根会让
-        // AP 把别的进程地址空间当成自己的. 首个用户任务由调度器显式写入.
-        // KPTI 未激活时 `user_pml4` 与内核根同值, 保持汇编 `mov cr3` 的
-        // 「无实际切换」契约; K-1a 只在 KPTI 激活路径把 AP 用户根从 0 起算.
-        if crate::privileged::mm::kpti::kpti_is_active() {
-            let bsp = per_cpu_gdt(0);
-            ap.syscall.kernel_pml4 = bsp.syscall.kernel_pml4;
-            ap.syscall.user_pml4 = 0;
-        } else {
-            let current_cr3: u64;
-            core::arch::asm!("mov {}, cr3", out(reg) current_cr3, options(nomem, nostack));
-            ap.syscall.kernel_pml4 = current_cr3;
-            ap.syscall.user_pml4 = current_cr3;
-        }
-
-        // 本核逻辑索引: 与 `register_cpu` 的稠密分配一致 (调用方传入).
-        ap.syscall.cpu_index = u64::from(cpu_index);
-
-        // 内核态 GS 基址约定与 BSP `gdt_init` 完全一致 (见该处注释):
-        //   内核态: IA32_GS_BASE = per_cpu_addr, IA32_KERNEL_GS_BASE = 0
-        //   用户态: IA32_GS_BASE = 0,            IA32_KERNEL_GS_BASE = per_cpu_addr
-        // 此前本函数只写 IA32_KERNEL_GS_BASE, 使 AP 内核态 IA32_GS_BASE 保持
-        // `mov gs` 遗留的 0 ⇒ `process_switch_asm` 的 `[gs:TRAMPOLINE_TOP_OFF]`
-        // 读到线性地址 0x20 的垃圾值, 用户态出口栈错乱 (首次上下文切换即
-        // #PF → #DF); 且用户态 syscall 的 swapgs 也拿不到 per-CPU 基址。
-        crate::privileged::cpu::msr::write_msr(IA32_GS_BASE, &raw const ap.syscall as u64);
-        crate::privileged::cpu::msr::write_msr(IA32_KERNEL_GS_BASE, 0);
-
-        // 逐核自校验: 本核 gs:[64] 必须读回传入的逻辑索引.
-        verify_cached_cpu_index(cpu_index);
     }
+
+    // 逐核自校验: 本核 gs:[64] 必须读回传入的逻辑索引.
+    verify_cached_cpu_index(cpu_index);
+    crate::klog_boot_info!("[GDT] AP slot verified: cpu={}", cpu_index);
+    true
 }
 
 /// 获取指定 CPU 的入口区**头区** [start, end) **VA**。
@@ -1184,6 +1209,22 @@ pub unsafe fn get_gdt_table() -> &'static [GdtEntry; GDT_MAX_ENTRIES] {
 #[must_use]
 pub fn get_gdt_ptr() -> &'static GdtPtr {
     &per_cpu_gdt(0).ptr
+}
+
+/// 取指定 CPU 已预建的 GDT 指针 (SIPI 前由 `alloc_ap_gdt` 写入).
+///
+/// # Panics
+/// `cpu` 槽位尚未 `prepare_entry_area` 时 `per_cpu_gdt` 会回落到槽位 0; 调用方
+/// (`start_ap`) 必须紧接 `alloc_ap_gdt(cpu) == true` 之后调用本函数.
+#[must_use]
+pub fn gdt_ptr_for_cpu(cpu: u32) -> GdtPtr {
+    per_cpu_gdt(cpu).ptr
+}
+
+/// 取指定 CPU 的 `SyscallPerCpu` 基址, 供 trampoline 写入 `IA32_GS_BASE`.
+#[must_use]
+pub fn syscall_base_for_cpu(cpu: u32) -> u64 {
+    core::ptr::from_ref(&per_cpu_gdt(cpu).syscall) as u64
 }
 
 /// 获取当前 CPU 的 TSS 可变引用 (用于设置栈指针等)
@@ -1312,9 +1353,11 @@ unsafe fn gdt_flush(gdt_ptr: GdtPtr) {
     // 恒有效; 只取裸指针不构造引用. `GdtPtr` 是 `#[repr(C, packed)]` (limit@0 / base@2,
     // 共 10 字节无填充), 与硬件布局逐字节一致 —— packed 使 base 落在非 8 对齐偏移, 而
     // x86 的 lgdt 内存操作数不要求对齐, 故无对齐故障面.
-    // 两个调用方 (`gdt_init` BSP / `gdt_init_ap` AP) 都在调用前填好 ptr.limit =
+    // 唯一 Rust 调用方 `gdt_init` (BSP) 在调用前填好 ptr.limit =
     // size_of::<[GdtEntry; GDT_MAX_ENTRIES]>() - 1 与 ptr.base = entries.as_ptr(), 并已
-    // 写完 `init_gdt_entries` 与 entries[5]/[6] 的 TSS 描述符对; GDT 本体是 per-CPU 常驻
+    // 写完 `init_gdt_entries` 与 entries[5]/[6] 的 TSS 描述符对; AP 的 `lgdt` 由
+    // `trampoline64` 在长模式下按 `ApStartupInfo.gdt_limit/base` 执行, 不经过本函数.
+    // GDT 本体是 per-CPU 常驻
     // 存储 (per-CPU entry area 槽位), 生命周期覆盖内核运行, 且按固定高半区 VA 映射进
     // 全局根与每个用户根 ⇒ CPU 后续按 GDTR.base 取描述符不缺页.
     // options 只声明 nostack + preserves_flags, **不声明 nomem**: lgdt 真读那 10 字节.
@@ -1338,13 +1381,15 @@ unsafe fn gdt_flush(gdt_ptr: GdtPtr) {
 #[inline]
 unsafe fn tss_flush(selector: u16) {
     // SAFETY: ltr 是 Ring-0 指令, 把选择子装入 TR 并由 CPU 将对应 TSS 描述符置 busy.
-    // 唯一实参 SELECTOR_TSS = 0x28 ⇒ 描述符索引 0x28 >> 3 = 5, 正是两个调用方
-    // (`gdt_init` / `gdt_init_ap`) 在**本次 gdt_flush 之后**写入的 entries[5]/[6] 那对
-    // 64-bit TSS 描述符 (`tss_low` + `tss_high`): base = 本核 `gdt.tss` 地址, limit =
+    // 唯一实参 SELECTOR_TSS = 0x28 ⇒ 描述符索引 0x28 >> 3 = 5, 正是 BSP `gdt_init`
+    // 在**本次 gdt_flush 之后**写入的 entries[5]/[6] 那对 64-bit TSS 描述符
+    // (`tss_low` + `tss_high`): base = 本核 `gdt.tss` 地址, limit =
     // size_of::<TaskStateSegment>() - 1, 覆盖整个 TSS; 该 TSS 已 `zeroed` 并经
     // `init_stack_tops` 填好 RSP0 / IST 栈顶, 存储与 GDT 同属 per-CPU 常驻区.
+    // AP 的 `ltr 0x28` 由 `trampoline64` 在 `lgdt` 之后执行, 描述符由
+    // `prepare_ap_gdt_for_sipi` 预建.
     // 次序硬约束: 必须先 gdt_flush 再 tss_flush (TR 装载按当前 GDTR 解析描述符);
-    // 每核只调一次 (BSP 与每个 AP 各一次), 装载后描述符即 busy, 不具幂等性.
+    // 每核只调一次 (BSP 由本函数, AP 由 trampoline), 装载后描述符即 busy, 不具幂等性.
     // TSS 此后被 CPU 在每次特权级切换时读 (RSP0 / IST), 故须保持映射并随任务更新
     // (运行期由 `gdt_set_kernel_rsp` 与 `cpu::arch::set_kernel_stack` 维护).
     // `in(reg) selector` 以 16 位寄存器形态传入 (`{0:x}`), 指令本身无内存操作数;

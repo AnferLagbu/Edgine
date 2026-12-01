@@ -257,8 +257,23 @@ pub fn idt_entries_base_lma() -> u64 {
     core::ptr::from_ref(&state.entries).cast::<u8>() as u64
 }
 
+/// 返回当前全局 IDT 的 `(limit, base)`，供 AP trampoline 在进入 Rust 前 `lidt`.
+///
+/// 表由 BSP 的 `IdtManager::init()` 一次性填充，所有 CPU 共享同一张表；基址复用
+/// [`idt_entries_base_lma`] 的既有取锁点，本函数只补算长度，不新增锁序节点。
+#[cfg(target_arch = "x86_64")]
+#[must_use]
+pub fn idt_base_and_limit() -> (u16, u64) {
+    let base = idt_entries_base_lma();
+    let limit = crate::privileged::glue::low_u16_from_usize(
+        IDT_ENTRIES * core::mem::size_of::<IdtEntry>() - 1,
+    );
+    (limit, base)
+}
+
 impl IdtManager {
     /// 获取全局 IDT 管理器实例
+    #[must_use]
     pub fn instance() -> &'static Self {
         IDT_MANAGER_INSTANCE.get_or_init(|slot| {
             slot.write(Self {

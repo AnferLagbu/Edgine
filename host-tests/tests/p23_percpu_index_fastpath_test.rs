@@ -6,9 +6,10 @@
 //! 都付这笔开销 (fx3 gdb 快照曾见一核停在 `apic::get_id()`)。
 //!
 //! 修复形态: `SyscallPerCpu` 尾部 (`offset 64`, 与汇编已用的 `0..56` 不冲突)
-//! 存放本核逻辑索引, BSP/AP 在 `gdt_init` / `gdt_init_ap` 写 GS 基址后一次性
-//! 写入并自校验; 热路径改为「就绪标志读 + 一条 `gs:[64]` 读」, 就绪标志未置位
-//! (BSP `gdt_init` 之前 / host-test) 或自校验失败时回落硬件 id 反查。
+//! 存放本核逻辑索引; BSP 在 `gdt_init` 写 GS 基址后一次性写入, AP 的 GS 基址
+//! 由 `trampoline64` 在进入 `ap_entry` 前按 `ApStartupInfo.gs_base` 预装,
+//! `gdt_init_ap` 只做复核. 热路径改为「就绪标志读 + 一条 `gs:[64]` 读」,
+//! 就绪标志未置位 (BSP `gdt_init` 之前 / host-test) 或自校验失败时回落硬件 id 反查。
 //!
 //! 运行期到达由 QEMU 启动日志 `[GDT] cpu_index fast path armed: cpu=N` 见证;
 //! 本文件锁定接线形态与回落安全网本身。

@@ -23,9 +23,10 @@
 //! host-tests 不链接 edgine 静态库 (裸二进制), 也无法直接读取 trampoline.asm.
 //! 本测试复刻 `ApStartupInfo` 的字段顺序与类型, 在 std 环境下**重放**编译期布局断言:
 //!
-//! - `ApStartupInfo` 总大小 = 54 字节
+//! - `ApStartupInfo` 总大小 = 72 字节
 //! - `ready` 字段偏移 = 38 (汇编端 `SINFO_READY` 同值)
 //! - `done` 字段偏移 = 46 (汇编端 `SINFO_DONE` 同值)
+//! - `gs_base` = 54 / `idt_limit` = 62 / `idt_base` = 64
 //! - 8 字节字段对齐无填充 (C packed 布局)
 //!
 //! 数值常量与 `smp_init.rs` `AP_STARTUP_INFO_SIZE` / `READY_OFFSET` / `DONE_OFFSET`
@@ -56,12 +57,15 @@ struct ApStartupInfo {
     cpu_index: u32, // offset 42
     done: u32,      // offset 46
     _pad: u32,      // offset 50
+    gs_base: u64,   // offset 54
+    idt_limit: u16, // offset 62
+    idt_base: u64,  // offset 64
 }
 
-/// 总大小 = 54 字节 (10 字段 packed, 无填充).
+/// 总大小 = 72 字节 (13 字段 packed, 无填充).
 ///
 /// 必须等于 `smp_init.rs` `AP_STARTUP_INFO_SIZE` 与 trampoline.asm SINFO 总长.
-const EXPECTED_TOTAL_SIZE: usize = 54;
+const EXPECTED_TOTAL_SIZE: usize = 72;
 
 /// `ready` 字段字节偏移 = 38.
 ///
@@ -76,12 +80,17 @@ const EXPECTED_DONE_OFFSET: usize = 46;
 /// `cpu_index` 字段字节偏移 = 42 (推导 `done` 偏移前的字段).
 const EXPECTED_CPU_INDEX_OFFSET: usize = 42;
 
+/// D 批新增字段偏移.
+const EXPECTED_GS_BASE_OFFSET: usize = 54;
+const EXPECTED_IDT_LIMIT_OFFSET: usize = 62;
+const EXPECTED_IDT_BASE_OFFSET: usize = 64;
+
 #[test]
-fn apstartup_info_total_size_is_54() {
+fn apstartup_info_total_size_is_72() {
     assert_eq!(
         size_of::<ApStartupInfo>(),
         EXPECTED_TOTAL_SIZE,
-        "ApStartupInfo 总大小必须 = 54 字节 (与 smp_init.rs/trampoline.asm 一致)",
+        "ApStartupInfo 总大小必须 = 72 字节 (与 smp_init.rs/trampoline.asm 一致)",
     );
 }
 
@@ -116,11 +125,30 @@ fn apstartup_info_cpu_index_offset_is_42() {
 fn apstartup_info_packed_has_no_padding() {
     // 若 `packed` 失效 (例如 Rust 优化决定插入 padding),
     // 字段间会出现 1+ 字节填充, 偏移将不再连续. 此测试通过总大小反向验证.
-    // 8+8+2+8+8+4+4+4+4+4 = 54 (无填充).
-    const FIELD_SIZES_SUM: usize = 8 + 8 + 2 + 8 + 8 + 4 + 4 + 4 + 4 + 4;
+    // 8+8+2+8+8+4+4+4+4+4+8+2+8 = 72 (无填充).
+    const FIELD_SIZES_SUM: usize = 8 + 8 + 2 + 8 + 8 + 4 + 4 + 4 + 4 + 4 + 8 + 2 + 8;
     assert_eq!(
         FIELD_SIZES_SUM, EXPECTED_TOTAL_SIZE,
         "字段累加大小应 = 总大小 (无填充)"
+    );
+}
+
+#[test]
+fn apstartup_info_d_batch_fields_have_expected_offsets() {
+    assert_eq!(
+        offset_of!(ApStartupInfo, gs_base),
+        EXPECTED_GS_BASE_OFFSET,
+        "gs_base 必须紧跟 _pad (offset 54), 与 SINFO_GS_BASE 同值",
+    );
+    assert_eq!(
+        offset_of!(ApStartupInfo, idt_limit),
+        EXPECTED_IDT_LIMIT_OFFSET,
+        "idt_limit 必须为 offset 62, 与 SINFO_IDT_LIMIT 同值",
+    );
+    assert_eq!(
+        offset_of!(ApStartupInfo, idt_base),
+        EXPECTED_IDT_BASE_OFFSET,
+        "idt_base 必须为 offset 64, lidt 内存操作数 [SINFO_IDT_LIMIT] 才能读到 limit+base",
     );
 }
 

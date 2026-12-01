@@ -33,9 +33,9 @@ const AP_ENTRY_TIMEOUT_LOOPS: u32 = 500;
 /// AP 启动握手结构体大小 (字节).
 ///
 /// 必须与 `arch/x86_64/trampoline.asm` 中 `ApStartupInfo` 的汇编布局完全一致.
-/// 编译期断言 `assert_eq_size!` 在 `smp_init` 加载时强制; 若后续字段重排,
-/// 链接器/汇编端未同步, 编译立即失败 (见 P1.A + DECISION-050).
-const AP_STARTUP_INFO_SIZE: usize = 54;
+/// V1 为 54 字节; D 批追加 `gs_base` / `idt_limit` / `idt_base` 三个字段 (共 18
+/// 字节) 后为 72 字节, trampoline 代码起点随之后移到 0x8050.
+const AP_STARTUP_INFO_SIZE: usize = 72;
 
 #[repr(C, packed)]
 struct ApStartupInfo {
@@ -50,11 +50,17 @@ struct ApStartupInfo {
     /// AP 初始化完成标志: AP 在 `register_cpu` / per-CPU 队列 / per-CPU 调度器初始化完成后置 1
     done: u32,
     _pad: u32,
+    /// AP 内核态 `IA32_GS_BASE`, 指向该 CPU 的 `SyscallPerCpu`.
+    gs_base: u64,
+    /// 全局 IDT 的 limit (字节数 - 1), 供 trampoline `lidt`.
+    idt_limit: u16,
+    /// 全局 IDT 基址, 供 trampoline `lidt`.
+    idt_base: u64,
 }
 
 // 编译期断言: ApStartupInfo 字节大小 = AP_STARTUP_INFO_SIZE.
 // SAFETY: `repr(C, packed)` 保证字段按声明顺序紧密排列, 无填充字节;
-// 字段大小 = u64×5 + u16 + u64×3 + u32×4 + u32 = 8+8+2+8+8+4+4+4+4+4 = 54.
+// 字段大小 = 8+8+2+8+8+4+4+4+4+4+8+2+8 = 72.
 // 若结构体修改后大小不一致, 编译立即失败, 提示同步 trampoline.asm.
 const _: () = assert!(
     core::mem::size_of::<ApStartupInfo>() == AP_STARTUP_INFO_SIZE,
@@ -195,7 +201,7 @@ pub fn init() {
 unsafe fn copy_trampoline() {
     // SAFETY: 源区间由链接符号 `ap_trampoline_start` / `ap_trampoline_end` 界定
     // (trampoline.asm `section .trampoline` 的首尾), size = end - start 覆盖「2 字节 jmp
-    // + 6 字节填充 + 54 字节 ApStartupInfo 预留槽 + 全部引导代码」; 二者是同一 section 内
+    // + 6 字节填充 + 72 字节 ApStartupInfo 预留槽 + 全部引导代码」; 二者是同一 section 内
     // 按序放置的代码符号, 取址只读不解引用, 区间恒有效且 end >= start, 故 `src.add(i)` /
     // `dst.add(i)` 在 i ∈ [0, size) 内均不越界.
     // 目的址 TRAMPOLINE_BASE = 0x8000 是 trampoline 的**物理**落点; BSP 写侧经
@@ -234,9 +240,9 @@ unsafe fn start_ap(lapic_id: u32, cpu_index: u32) {
     //    `Arch::secondary_cpu_bringup()` 调一次 (依据见下方 AP_STARTUP_LOCK 退役注释,
     //    回归守卫 host-tests/tests/arch_ap_startup_lock_removed_test.rs).
     // ② info 槽写: TRAMPOLINE_BASE + AP_INFO_OFFSET = 0x8008 落在 `copy_trampoline` 刚
-    //    拷好的页内; `ApStartupInfo` 是 `#[repr(C, packed)]` 54 字节 (编译期 size 断言,
+    //    拷好的页内; `ApStartupInfo` 是 `#[repr(C, packed)]` 72 字节 (编译期 size 断言,
     //    READY_OFFSET / DONE_OFFSET 由 `offset_of!` 派生并与 trampoline.asm 的 SINFO_*
-    //    互校), 10 个字段写均在槽内. packed 字段以裸指针 place 写, **不构造字段引用**
+    //    互校), 13 个字段写均在槽内. packed 字段以裸指针 place 写, **不构造字段引用**
     //    (packed 字段取引用即对齐 UB). 这些是普通写, 随后 `sfence` + INIT-SIPI; sfence
     //    声明 options(nomem) ⇒ 只约束 CPU 侧 store 次序, 不是编译器屏障, 跨核可见性由
     //    x86 TSO 与 SIPI 前 INIT_WAIT_US (10 ms) 延时保证; AP 侧 MMU 关闭时以物理地址读
@@ -295,7 +301,9 @@ unsafe fn start_ap(lapic_id: u32, cpu_index: u32) {
         AP_PER_CPU[cpu_index as usize] = Some(per_cpu);
 
         let cr3_val = crate::privileged::mm::get_kernel_pml4();
-        let gdt_ptr = super::gdt::get_gdt_ptr();
+        let gdt_ptr = super::gdt::gdt_ptr_for_cpu(cpu_index);
+        let gs_base = super::gdt::syscall_base_for_cpu(cpu_index);
+        let (idt_limit, idt_base) = crate::privileged::idt::idt_base_and_limit();
         let entry_addr = ap_entry as *const () as u64;
 
         let info = crate::privileged::mm::phys_to_virt(TRAMPOLINE_BASE + AP_INFO_OFFSET)
@@ -309,6 +317,9 @@ unsafe fn start_ap(lapic_id: u32, cpu_index: u32) {
         (*info).ready = 0;
         (*info).cpu_index = cpu_index;
         (*info).done = 0;
+        (*info).gs_base = gs_base;
+        (*info).idt_limit = idt_limit;
+        (*info).idt_base = idt_base;
 
         core::arch::asm!("sfence", options(nomem, nostack));
 
@@ -407,7 +418,7 @@ extern "C" fn ap_entry(lapic_id: u32) -> ! {
     }
 
     // SAFETY: `TRAMPOLINE_BASE + AP_INFO_OFFSET` (0x8008) 指向 `copy_trampoline` 已拷入
-    // 的 `ApStartupInfo`: 该结构 `repr(C, packed)` 54 字节, 编译期 size 断言与 asm
+    // 的 `ApStartupInfo`: 该结构 `repr(C, packed)` 72 字节, 编译期 size 断言与 asm
     // SINFO_* 偏移互校; trampoline32 已装载 `SINFO_CR3` (全局内核根表) 并开分页后才
     // 跳入本函数, 解引用经 `phys_to_virt` 直射区别名 (决策 D 批次 0: 不依赖低半区恒等
     // 窗), `read_volatile` 整体读取避免撕裂, 且只读.
@@ -420,7 +431,18 @@ extern "C" fn ap_entry(lapic_id: u32) -> ! {
 
     super::apic::init();
 
-    super::gdt::gdt_init_ap(cpu_index);
+    // D 批起 GDT entries/TSS 由 BSP 预建, IDT/GS 已由 trampoline64 装载; 本函数只做
+    // 不变量复核与 CS 重载. 失败即视为本核运行状态不可信, 不进入后续上线握手.
+    if !super::gdt::gdt_init_ap(cpu_index) {
+        crate::klog_err!(
+            Boot,
+            "[SMP] AP cpu_index={} GDT/TSS/GS verify failed, abort bring-up",
+            cpu_index
+        );
+        loop {
+            crate::arch!(halt());
+        }
+    }
 
     // AP 本核 CPU 特性初始化 (使能 FPU/SSE + 装载 SYSCALL 入口 MSR)。
     // BSP 侧由 `cpu_init` → `init_msr` 完成, AP 上电路径此前遗漏: 这些状态
@@ -439,15 +461,9 @@ extern "C" fn ap_entry(lapic_id: u32) -> ! {
         );
     }
 
-    // AP 必须在本核加载 IDT 之后才能开中断: gdt_init_ap 只装 GDT+TSS,
-    // 而 BSP 的 idt_init() 里的 lidt 只对 BSP 本核生效. 若 AP 在 IDTR.BASE=0
-    // 状态下开中断, 首个本核 tick (向量 TICK_VECTOR) 即触发 #GP → #DF → triple fault.
-    // SAFETY: `IdtManager::init()` 已在 BSP 上完成, IDT 表全局共享; 本核在
-    // ap_entry 入口已 cli, 且 sti 在其后, 故加载期间中断处于屏蔽状态.
-    unsafe {
-        crate::privileged::idt::load_idt_on_current_cpu();
-    }
-
+    // IDT 已在 `trampoline64` 进入本函数前由 `lidt [SINFO_IDT_LIMIT]` 装载, 且 TSS
+    // 已 `ltr`、GS 基址已写入. 因此这里不再重复 `load_idt_on_current_cpu`; 保留
+    // 该调用会多一次不必要的 `lidt`, 也会掩盖「AP 在 IDTR=0 下进入 Rust」的回归.
     // 上线前一次性构造本核全部 per-CPU 状态 (CpuQueue / 调度器 / RCU / softirq,
     // 均幂等)。任一步分配失败即放弃本 AP 上线: 不登记 CPU、不握手 done ——
     // BSP 侧等待 done 超时后视本 AP 离线 (与上方 GDT 分配失败跳过本 AP 的语义
@@ -492,8 +508,8 @@ extern "C" fn ap_entry(lapic_id: u32) -> ! {
     // 本核 tick 设备自装配 (E-II-b): LAPIC 是每核私有寄存器, BSP 无法代写.
     // 次序硬约束: ① 必在 `register_cpu` 之后 —— `clockevent` 的每核装填状态按
     // `smp::current_cpu_index()` 寻址, 而该函数靠 `register_cpu` 填入的硬件 id 表
-    // 反查索引, 未登记时恒返 0 (会误写 BSP 槽位); ② 必在 `load_idt_on_current_cpu`
-    // 之后 (首个 tick 需有门); ③ 必在 done 握手之前, 使 "BSP 见 done" 蕴含
+    // 反查索引, 未登记时恒返 0 (会误写 BSP 槽位); ② 必须已有 IDT 门 ——
+    // `trampoline64` 在进入 `ap_entry` 前已 `lidt`, 本处无需再装载; ③ 必在 done 握手之前, 使 "BSP 见 done" 蕴含
     // "本核 tick 已装填" (全局 tick 源参数由启动编排 7.6 先于本函数发布, 故
     // `arm_local` 不会因未就绪而空转).
     crate::privileged::timer::clockevent::arm_local();

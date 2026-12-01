@@ -8,8 +8,8 @@
 ; │  内存布局 (0x8000):                                                   │
 ; │    0x8000:        jmp trampoline_entry                                │
 ; │    0x8002-0x8007: padding (6 bytes)                                   │
-; │    0x8008-0x803D: ApStartupInfo (BSP 写入，AP 读取，54 bytes packed)  │
-; │    0x803E+:       Trampoline 代码                                     │
+; │    0x8008-0x804F: ApStartupInfo (BSP 写入，AP 读取，72 bytes packed)  │
+; │    0x8050+:       Trampoline 代码                                     │
 ; │                                                                      │
 ; │  ApStartupInfo 与 Rust struct 保证字节级兼容 (repr(C, packed)):        │
 ; │    +0x00: cr3       (u64, 8B)                                        │
@@ -22,6 +22,9 @@
 ; │    +0x2A: cpu_index (u32, 4B)                                        │
 ; │    +0x2E: done      (u32, 4B)                                        │
 ; │    +0x32: _pad      (u32, 4B)                                        │
+; │    +0x36: gs_base   (u64, 8B)   ← D 批: AP 内核态 GS 基址            │
+; │    +0x3E: idt_limit (u16, 2B)   ← D 批: 全局 IDT limit               │
+; │    +0x40: idt_base  (u64, 8B)   ← D 批: 全局 IDT 基址                │
 ; └──────────────────────────────────────────────────────────────────────┘
 
 section .trampoline progbits alloc exec
@@ -38,7 +41,7 @@ ap_trampoline_16:
 ; ── 对齐填充 ───────────────────────────────────────────────────────────
 times 6 db 0
 
-; ── ApStartupInfo (repr(C, packed), 54 bytes) ──────────────────────────
+; ── ApStartupInfo (repr(C, packed), 72 bytes) ──────────────────────────
 ; 对应 sptr (startup info pointer) = 0x8008
 ; CR3 (offset +0):
 times 8 db 0
@@ -60,6 +63,12 @@ dd 0
 dd 0
 ; _pad (offset +50, 4 bytes):
 dd 0
+; gs_base (offset +54, 8 bytes): AP 内核态 IA32_GS_BASE
+times 8 db 0
+; idt_limit (offset +62, 2 bytes):
+dw 0
+; idt_base (offset +64, 8 bytes):
+times 8 db 0
 
 ; ── ApStartupInfo 基址 (BSP 写入 / AP 读取) ────────────────────────────
 SINFO_BASE equ 0x8008
@@ -72,6 +81,9 @@ SINFO_GDT_BASE  equ SINFO_BASE + 18
 SINFO_STACK     equ SINFO_BASE + 26
 SINFO_LAPIC_ID  equ SINFO_BASE + 34
 SINFO_READY     equ SINFO_BASE + 38
+SINFO_GS_BASE   equ SINFO_BASE + 54
+SINFO_IDT_LIMIT equ SINFO_BASE + 62
+SINFO_IDT_BASE  equ SINFO_BASE + 64
 
 ; ── 实际入口 (16-bit Real Mode) ────────────────────────────────────────
 trampoline_entry:
@@ -152,6 +164,31 @@ trampoline64:
     mov fs, ax
     mov gs, ax
     mov ss, ax
+
+    ; ── D 批: 在进入 Rust 之前武装 AP 的运行状态 ──────────────────────
+    ; 次序: GS → LTR → LIDT. GS 必须最先装, 因为 `isr_common` 以
+    ; `IA32_GS_BASE != 0` 判定内核 GS; 若先 LIDT 再装 GS, 这段窗口内到达的
+    ; NMI 会被误判为用户 GS (swapgs 后仍读 gs:[0x10] → #PF). 反过来, 在
+    ; LIDT 之前到达的 NMI 仍会因 IDTR=0 三重故障 —— 这是「IDT 尚未存在」
+    ; 的固有窗口, 只能靠最短指令序列压缩, 不能靠换序消除.
+    mov ecx, 0xC0000101              ; IA32_GS_BASE
+    mov rax, [SINFO_GS_BASE]
+    mov rdx, rax
+    shr rdx, 32
+    wrmsr
+
+    mov ecx, 0xC0000102              ; IA32_KERNEL_GS_BASE
+    xor eax, eax
+    xor edx, edx
+    wrmsr
+
+    ; TSS 描述符已由 BSP 在 AP GDT entry[5]/[6] 预建; LTR 后 TSS.RSP0/IST
+    ; 即可供 NMI/异常交付使用.
+    mov ax, 0x28                     ; SELECTOR_TSS
+    ltr ax
+
+    ; 全局 IDT 由 BSP 初始化完成; LIDT 之后任何 NMI/异常都有合法门与 IST.
+    lidt [SINFO_IDT_LIMIT]
 
     mov rsp, [SINFO_STACK]
 
