@@ -223,10 +223,9 @@ handle_el0_sync:
     str  x4, [x3, #16]                  // tramp_save1 ← 用户 x3
     msr  tpidrro_el0, xzr               // 清中转 (防 EL0 经 TPIDRRO_EL0 读内核残留)
 
-    // 第一步: 切完整内核表 (TTBR0) + 完整内核 TTBR1. 这是**读取保留槽的前提** ——
-    // 此刻 TTBR0 仍指向用户表 (不含内核 DRAM 的恒等映射); TTBR1 仍是 tramp 表,
-    // 只映射 .vectors / 全局量页 / 每核槽页 ⇒ 高半区别名同样取不到用户表所在 PA.
-    // 只有先切内核表, 内核映像/栈/页表所在物理页才可达.
+    // 第一步: 切空内核根 (TTBR0) + 完整内核 TTBR1. 这是**读取保留槽的前提** ——
+    // A-2b 后 kernel_ttbr0 是空根，不再承载低恒等；内核映像/栈/页表只经 TTBR1
+    // 高别名可达，TTBR0 仅用于随后精化为本进程 EL1 视图.
     mrs  x4, ttbr0_el1                  // 旧 TTBR0 = 用户页表
     str  x4, [x3, #0]                   // 本核 user_ttbr0
     // kernel_ttbr0 / kernel_ttbr1 属 boot 期只读单实例全局量 (x4 兼作基址与取值).
@@ -400,7 +399,7 @@ handle_el0_irq:
     str  x4, [x3, #0]                   // 本核 user_ttbr0
     adrp x4, {kpti_globals}
     add  x4, x4, #:lo12:{kpti_globals}
-    ldr  x4, [x4, #16]                  // kernel_ttbr0 (完整内核表)
+    ldr  x4, [x4, #16]                  // kernel_ttbr0 (空内核根)
     cbz  x4, 5f
     dsb  ish
     msr  ttbr0_el1, x4

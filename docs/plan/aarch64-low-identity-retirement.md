@@ -35,14 +35,15 @@
   `vmm_aarch64::init()` 明确注释“不替换 mmu.rs 已建立的低半区恒等映射”，TTBR0/TTBR1
   共用同一张 `L0_TABLE`。与 x86 K-1e/K-1f 后只剩 `0x8000` 的形态不同，aarch64 仍是
   全程低恒等。
-- **方案**：A-2a 已按“先拆根、后撤映射”落地；A-2b 仍待实施。硬前提是拆出独立的 TTBR0 内核恒等根与 TTBR1 高半区根，并逐项审计
+- **方案**：按“先拆根、后撤映射”落地，A-2a/A-2b 均已完成。硬前提是拆出独立的 TTBR0 内核恒等根与 TTBR1 高半区根，并逐项审计
   AP 入口（`ApBootInfo.ttbr0/ttbr1`）、`kernel_l0`、KPTI `kernel_ttbr0`、MMIO/DTB/UART
   早期消费者、`DIRECT_MAP_LIMIT = 2GiB` 的 `phys_to_virt` 契约。不能用“清表项”代替
   根表拆分：TTBR0/TTBR1 共用根时清低半区会同时打断高半区别名。
-- **已定位的硬前置**（A-1 完成后复核）：
+- **实施前定位的硬前置**（均已在 A-2a/A-2b 解决）：
   1. **BSP boot 栈仍在低半区**：`start.S` 4.8 只把 PC 切到高 VMA，`sp` 仍是
      `_boot_stack_top`（`.bootbss`，低半区）；撤掉低恒等后，任何一次栈访问都会 fault。
      需在 `entry` 前把 `sp` 切到 `KERNEL_BASE + PA`，或先建立高半区 boot 栈。
+     **解决（A-2a）**：`start.S` 开 MMU 后把 `sp` 切到 `_boot_stack_top + KERNEL_BASE`。
   2. **AP 入口在低 `.text.boot` 执行到开 MMU 之后**：`ap_entry_asm` 在
      `msr sctlr_el1` 后下一条低地址取指仍依赖 TTBR0 恒等；若 TTBR0 为空根，会在
      `br x14` 前 fault。需保留 AP 低窗、或让 AP 的 `TTBR0` 先指向高根、
@@ -52,13 +53,15 @@
      TTBR1 高根，并新增独立的空/用户 TTBR0 根。
   4. `zero_boot_page_tables` 当前经低恒等写；A-2 撤掉低恒等后需改走高别名
      `phys_to_virt(start)`，否则 A-1 的清零路径会先 fault。
+     **解决（A-2b）**：清零与读回均改走 `phys_to_virt(PA)` 高别名。
 - **建议分两批**：
   - **A-2a 结构准备（不改变外部行为）**：`[X]` boot 栈高半区化、TTBR0/TTBR1 根表拆分、
     `kernel_l0` 改 TTBR1 高根；低恒等仍保留，所有现有腿保持绿。AP 侧经既有
     `ApBootInfo.ttbr0/ttbr1` 双槽自然分流到两张根；AP 最小低窗 trampoline 归 A-2b。
-  - **A-2b 真退役**：`[ ]` 撤 TTBR0 低恒等，只保留 AP 最小 trampoline；逐项审计 KPTI
-    EL1 视图/`phys_to_virt`/MMIO/UART/DTB 消费者，跑双架构全腿与负控制。
-- **状态**：[] A-2a 已完成，A-2b 未开始。
+  - **A-2b 真退役**：`[X]` 撤 TTBR0 低恒等，只保留 AP 2MiB trampoline；UART 先切
+    TTBR1 高别名、A-1 清零改走高别名、KPTI `kernel_ttbr0` 为空根；双架构全腿与
+    `AT S1E0R` 负控制均通过。
+- **状态**：[X] A-2a + A-2b 已完成。
 - **A-2a 落地读数（2026-12-02）**：
   - `start.S` 在 `msr sctlr_el1` 后把 `sp` 切到 `_boot_stack_top + KERNEL_BASE` 高别名；
   - `mmu.rs` 新增 `L0_IDMAP` 作 TTBR0 低恒等根，`L0_TABLE` 作 TTBR1 高根，二者共享
@@ -67,6 +70,22 @@
   - `./ci/build.sh all` 6/0；`ci/audit.sh full` RC=0（QEMU 2/2、未执行腿 0）；
     `make test-kernel-host` 663/663；`make test-unit` QEMU 全过；
   - aarch64 COW 真启动 4/4，`[SMP] online CPUs: 2`、`[TLS] PASS`、`[COW] PASS`。
+- **A-2b 落地读数（2026-12-02）**：
+  - BSP：`entry` 在 boot 页表清零后调用 `retire_ttbr0_identity()` 清 `L0_IDMAP[0]`，
+    再用 `AT S1E0R` 对 `0x4008_0000` 做负控制（必须 PAR.F=1），启动日志
+    `[BOOT] aarch64 TTBR0 low identity retired`；
+  - AP：`L0_AP_TRAMP/L1_AP_TRAMP/L2_AP_TRAMP` 只映射 `0x4000_0000..0x4020_0000`
+    的 2MiB；`ap_main` 首步 `retire_ap_low_window()` 切空根并做同一负控制；
+  - UART：`entry` 在 DTB 覆盖后、`uart::init()` 前 `switch_to_high_half()`，不再经
+    TTBR0 低恒等访问 PL011；
+  - 清零：`zero_boot_page_tables`/`boot_page_tables_zeroed` 改走
+    `phys_to_virt(PA)` 高别名，A-1 在撤低恒等后仍可执行；
+  - 形状锁：`host-tests/tests/aarch64_low_identity_retirement_test.rs` 3/3；
+  - 门禁：`./ci/build.sh all` 6/0；`ci/audit.sh full` RC=0（QEMU 2/2、未执行腿 0、
+    P-62 4/4）；`make test-kernel-host` 12+758+663 全过；`make test-unit` QEMU 全过；
+    aarch64 COW 4/4，`[SMP] online CPUs: 2`、`[TLS] PASS`、`[COW] PASS`。
+    证据：`other/build/a2b_build_all4.log`、`a2b_audit5.log`、`a2b_kernel_host2.log`、
+    `a2b_unit2.log`、`a2b_cow3.log`。
 - **详情**：可选优化（不属于 A-2 验收）：`L2_DEVICE` 覆盖 1GiB Device 窗口，实际设备稀疏；
   若确认 `[0,1GiB)` 全同属性，可用 L1 的 1GiB Device block 替代 `L2_DEVICE`，省 1 页。
   该优化与低恒等退役独立，先不做。

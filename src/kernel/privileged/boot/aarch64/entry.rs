@@ -2,8 +2,8 @@
 //!
 //! 从 start.S 跳转后的第一个 Rust 函数。负责:
 //!   1. BSS 清零 + 栈 canary 写入
-//!   2. MMU 初始化 (identity mapping + TTBR1, 必须在 UART 之前)
-//!   3. PL011 UART 初始化 (使用 TTBR1 高半区地址 `0xFFFF_0000_0900_0000`)
+//!   2. MMU 初始化 (TTBR1 高别名 + AP 2MiB trampoline 根, 必须在 UART 之前)
+//!   3. PL011 UART 初始化 (先切 TTBR1 高半区地址 `0xFFFF_0000_0900_0000`)
 //!   4. 异常向量表设置
 //!   5. `GICv3` 初始化 (使用 TTBR1 高半区地址)
 //!   6. Timer 初始化
@@ -97,7 +97,11 @@ pub unsafe extern "C" fn entry() -> ! {
         //     须在 UART 之前 (探测到的 UART 基址须在首次输出前生效).
         let fdt_info = apply_fdt_overrides();
 
-        // 3. 初始化 UART (使用 TTBR1 高半区地址, 依赖 MMU)
+        // 3. 初始化 UART (使用 TTBR1 高半区地址, 依赖 MMU).
+        //    A-2b 起 UART 不再经 TTBR0 低恒等访问: 先把 DTB 覆盖后的基址切到
+        //    KERNEL_BASE 高别名，再 init/puts；否则 retire_ttbr0_identity 后
+        //    首次输出即 Data Abort.
+        uart::switch_to_high_half();
         uart::init();
         uart::puts("[BOOT] Edgine starting...");
 
@@ -109,6 +113,27 @@ pub unsafe extern "C" fn entry() -> ! {
             }
         }
         uart::puts("[BOOT] aarch64 boot page tables zeroed");
+
+        // 3.0b A-2b: 清零完成后撤掉 BSP 的 TTBR0 低恒等槽。此前 mmu::init 已把
+        //      TTBR0 指到 L0_IDMAP；清 [0] 后 TTBR0 为空根，内核只经 TTBR1 高别名
+        //      运行。AP 不使用本根（start_ap 另给 2MiB trampoline 根）。
+        if !crate::privileged::arch::mmu::retire_ttbr0_identity()
+            || !crate::privileged::arch::mmu::ttbr0_low_identity_retired()
+        {
+            uart::puts("[BOOT] FATAL: aarch64 TTBR0 low identity still present");
+            loop {
+                core::hint::spin_loop();
+            }
+        }
+        // 负控制：内核物理页 0x4008_0000 经 TTBR0 必须已不可译；若仍可译，
+        // 说明撤的是别的根或 TLB 未失效，按 fail-closed 停机.
+        if crate::privileged::arch::mmu::ttbr0_maps_address(0x4008_0000) {
+            uart::puts("[BOOT] FATAL: aarch64 TTBR0 still maps low kernel page");
+            loop {
+                core::hint::spin_loop();
+            }
+        }
+        uart::puts("[BOOT] aarch64 TTBR0 low identity retired");
 
         // 3.0 输出设备树探测结果 (UART 已可用)
         if let Some(info) = fdt_info {

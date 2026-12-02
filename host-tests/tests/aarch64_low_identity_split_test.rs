@@ -67,12 +67,12 @@ fn kernel_l0_is_anchored_to_ttbr1_and_ap_keeps_both_roots() {
 
     let smp = read(SMP_RS);
     for needle in [
-        "ttbr0: super::mmu::read_ttbr0()",
+        "ttbr0: super::mmu::ap_trampoline_ttbr0()",
         "ttbr1: super::mmu::read_ttbr1()",
     ] {
         assert!(
             smp.contains(needle),
-            "A-2a 要求 AP 启动槽分别携带 TTBR0/TTBR1 两张根: {needle}"
+            "A-2a/A-2b 要求 AP 启动槽携带独立 TTBR0 根与 TTBR1 高根: {needle}"
         );
     }
 }

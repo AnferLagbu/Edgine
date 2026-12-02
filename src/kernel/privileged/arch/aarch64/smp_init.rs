@@ -30,7 +30,7 @@ const DONE_TIMEOUT_LOOPS: u32 = 100_000_000;
 /// 全部字段为 64 位, 共 10 项 (80 字节), 由编译期断言强制。
 #[repr(C)]
 struct ApBootInfo {
-    /// `[0x00]` `TTBR0_EL1` 值 (BSP 预写的当前页表基址)。
+    /// `[0x00]` `TTBR0_EL1` 值 (AP 专用 2MiB 低窗 trampoline 根物理地址)。
     ttbr0: u64,
     /// `[0x08]` `TTBR1_EL1` 值。
     ttbr1: u64,
@@ -195,7 +195,8 @@ fn start_ap(mpidr: u64, cpu_index: u32) -> Result<(), ()> {
         unsafe { (&raw const (*stack).bytes).cast::<u8>() as u64 } + AP_STACK_SIZE as u64;
 
     let info = ApBootInfo {
-        ttbr0: super::mmu::read_ttbr0(),
+        // AP 专用 2MiB 低窗根，不是 BSP 当前的空 TTBR0（A-2b）.
+        ttbr0: super::mmu::ap_trampoline_ttbr0(),
         ttbr1: super::mmu::read_ttbr1(),
         mair: super::mmu::read_mair(),
         tcr: super::mmu::read_tcr(),
@@ -274,6 +275,16 @@ fn start_ap(mpidr: u64, cpu_index: u32) -> Result<(), ()> {
 /// 并进入本核 idle 调度循环 (装载本核定时器 + `schedule()` 循环)。任一前置步骤
 /// 失败则放弃上线 (不置 `done`, 由 BSP 判定离线)。
 extern "C" fn ap_main(cpu_index: u64) -> ! {
+    // 0.0 A-2b: 已在高半区执行，立即把本核 TTBR0 从 2MiB AP trampoline 根切到
+    //     空根；此后本核只经 TTBR1 访问内核，不再保留任何低恒等面.
+    crate::privileged::arch::mmu::retire_ap_low_window();
+    // 负控制: AP 的 2MiB 低窗撤掉后，内核物理页经本核 TTBR0 必须不可译.
+    if crate::privileged::arch::mmu::ttbr0_maps_address(0x4008_0000) {
+        loop {
+            crate::arch!(halt());
+        }
+    }
+
     let idx = crate::privileged::glue::low_u32_from_u64(cpu_index);
 
     // 0. 使能本核 FP/SIMD 访问 (CPACR_EL1.FPEN[21:20] = 0b11)。

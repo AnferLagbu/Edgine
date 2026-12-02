@@ -13,7 +13,7 @@
 
 use core::ptr;
 
-use crate::privileged::mm::{DIRECT_MAP_LIMIT, PAGE_SIZE, virt_to_phys};
+use crate::privileged::mm::{DIRECT_MAP_LIMIT, PAGE_SIZE, phys_to_virt, virt_to_phys};
 
 // ============================================================================
 // 页表常量 (ARMv8-A 4KB granule)
@@ -48,13 +48,25 @@ pub struct AlignedPageTable([u64; 512]);
 /// - **对齐**: 4KB 对齐 (ARM MMU 硬件要求)
 static mut L0_TABLE: AlignedPageTable = AlignedPageTable([0; 512]);
 
-/// TTBR0 专用的低恒等 L0 根表 (512 entries × 8 bytes = 4KB)。
+/// TTBR0 根表 (512 entries × 8 bytes = 4KB)。
 ///
-/// 与 [`L0_TABLE`] 拆开后，TTBR1 高半区根的生命周期不再被 TTBR0 低恒等绑定；
-/// A-2a 仍把 `L0_IDMAP[0]` 指向 `L1_IDMAP`（低恒等保留），A-2b 撤除该槽即可让
-/// TTBR0 变空，而 TTBR1 的高半区别名不受影响。写入时机/并发/对齐不变量同
-/// [`L0_TABLE`]：只在 `init()` 单核阶段写一次。
+/// `init()` 先令 `L0_IDMAP[0] → L1_IDMAP` 保留 A-2a 的低恒等；`entry()` 在
+/// boot 页表清零后调用 [`retire_ttbr0_identity`] 清掉该槽，TTBR0 随之为空根，
+/// 而 TTBR1 的高半区别名不受影响（高别名走 `L0_TABLE[0]`）。写入时机/并发/
+/// 对齐不变量同 [`L0_TABLE`]。
 static mut L0_IDMAP: AlignedPageTable = AlignedPageTable([0; 512]);
+
+/// AP 启动 trampoline 的 TTBR0 L0 根表。
+///
+/// AP 在 MMU 关闭时按物理地址执行 `.text.boot` 的 `ap_entry_asm`，并读取
+/// `.bootbss` 的启动槽；这两个对象都落在 `0x4000_0000` 起的 2MiB 内。AP 根只
+/// 映射这一块，避免把 `[0,2GiB)` 低恒等重新带回 AP；进入 `ap_main` 后立即切到
+/// 空根。写入/对齐不变量同 [`L0_TABLE`]。
+static mut L0_AP_TRAMP: AlignedPageTable = AlignedPageTable([0; 512]);
+/// AP trampoline 的 L1 表：`[1]` → `L2_AP_TRAMP`（VA `0x4000_0000` 的 1GiB 槽）。
+static mut L1_AP_TRAMP: AlignedPageTable = AlignedPageTable([0; 512]);
+/// AP trampoline 的 L2 表：`[0]` = 2MiB Normal block，覆盖 `0x4000_0000..0x4020_0000`。
+static mut L2_AP_TRAMP: AlignedPageTable = AlignedPageTable([0; 512]);
 
 /// L1 页表 (512 entries × 8 bytes = 4KB), 覆盖 0-2GB (L1 块描述符, 每项 1GB)
 ///
@@ -158,6 +170,9 @@ pub unsafe fn init() {
         ptr::write_bytes((&raw mut L0_IDMAP.0).cast::<u64>(), 0, 512);
         ptr::write_bytes((&raw mut L1_IDMAP.0).cast::<u64>(), 0, 512);
         ptr::write_bytes((&raw mut L2_DEVICE.0).cast::<u64>(), 0, 512);
+        ptr::write_bytes((&raw mut L0_AP_TRAMP.0).cast::<u64>(), 0, 512);
+        ptr::write_bytes((&raw mut L1_AP_TRAMP.0).cast::<u64>(), 0, 512);
+        ptr::write_bytes((&raw mut L2_AP_TRAMP.0).cast::<u64>(), 0, 512);
 
         // 表内条目存的是**下一级表的物理地址** (硬件按 PA 遍历), 而四张 static
         // 表链接于高半区 (VMA = PA + KERNEL_BASE), 故必须经 virt_to_phys 转换。
@@ -185,6 +200,14 @@ pub unsafe fn init() {
 
         // L1[1]: VA 1-2GB → PA 1-2GB (DRAM, kernel @ 0x40080000, Normal 内存)
         L1_IDMAP.0[1] = 0x4000_0000 | PT_TYPE_BLOCK | PT_AF | PT_ATTR_NORMAL | PT_AP_EL1_RW;
+
+        // AP trampoline 根：只映射 0x4000_0000 起的 2MiB（`.text.boot` +
+        // `.bootbss` 启动槽），不携带 TTBR0 的 [0,2GiB) 低恒等。
+        L0_AP_TRAMP.0[0] =
+            virt_to_phys((&raw const L1_AP_TRAMP.0).cast::<u64>() as u64) | PT_TYPE_TABLE;
+        L1_AP_TRAMP.0[1] =
+            virt_to_phys((&raw const L2_AP_TRAMP.0).cast::<u64>() as u64) | PT_TYPE_TABLE;
+        L2_AP_TRAMP.0[0] = 0x4000_0000 | PT_TYPE_BLOCK | PT_AF | PT_ATTR_NORMAL | PT_AP_EL1_RW;
 
         // 设置 TTBR0_EL1 到独立低恒等根（TTBR1 仍由 init_kernel_ttbr1 设到 L0_TABLE）
         set_ttbr0(virt_to_phys((&raw const L0_IDMAP.0).cast::<u64>() as u64));
@@ -274,11 +297,18 @@ pub fn zero_boot_page_tables() -> bool {
         return false;
     };
     let len = end - start;
+    let Ok(start_phys) = u64::try_from(start) else {
+        return false;
+    };
+    // A-2b: 清零路径不再经 TTBR0 低恒等，统一走 TTBR1 高别名
+    // (`phys_to_virt(PA) = KERNEL_BASE + PA`)；这样撤掉低恒等后 A-1 仍可执行.
+    let start_alias = phys_to_virt(start_phys) as *mut u8;
     // SAFETY: `start..end` 已由 `boot_page_tables_range` 限定为 `.bootbss` 内
     // 连续三页、页对齐且位于低 2GiB 直射区；TTBR0/TTBR1 已切到 `.bss` 运行时表，
-    // 这三页不再被硬件遍历，单核启动阶段也没有并发读者/写者.
+    // 这三页不再被硬件遍历，单核启动阶段也没有并发读者/写者；高别名由
+    // `init()` 建立的 TTBR1 根覆盖.
     unsafe {
-        ptr::write_bytes(start as *mut u8, 0, len);
+        ptr::write_bytes(start_alias, 0, len);
     }
     boot_page_tables_zeroed()
 }
@@ -293,11 +323,16 @@ pub fn boot_page_tables_zeroed() -> bool {
         return false;
     };
     let len = end - start;
+    let Ok(start_phys) = u64::try_from(start) else {
+        return false;
+    };
+    let start_alias = phys_to_virt(start_phys) as *const u8;
     let mut offset = 0;
     while offset < len {
         // SAFETY: `start..end` 已由 `boot_page_tables_range` 限定为 `.bootbss` 内
-        // 连续三页、页对齐且位于低 2GiB 直射区；`offset < len` 保证不越界.
-        if unsafe { ptr::read_volatile((start as *const u8).add(offset)) } != 0 {
+        // 连续三页、页对齐且位于低 2GiB 直射区；`offset < len` 保证不越界；
+        // 高别名由 `init()` 建立的 TTBR1 根覆盖.
+        if unsafe { ptr::read_volatile(start_alias.add(offset)) } != 0 {
             return false;
         }
         offset += 1;
@@ -485,6 +520,96 @@ pub fn read_ttbr1() -> u64 {
         core::arch::asm!("mrs {}, ttbr1_el1", out(reg) val);
     }
     val
+}
+
+/// 返回 AP 启动 trampoline 的 `TTBR0_EL1` 物理根。
+///
+/// 该根只映射 `0x4000_0000..0x4020_0000`（`.text.boot` 的 `ap_entry_asm` 与
+/// `.bootbss` 的 `_ap_boot_info` 所在 2MiB），供 AP 在 MMU 关闭阶段取指/读槽；
+/// 不含 `[0,2GiB)` 低恒等。AP 进入 `ap_main` 后由 [`retire_ap_low_window`] 切到空根.
+#[inline]
+#[must_use]
+pub fn ap_trampoline_ttbr0() -> u64 {
+    // SAFETY: 只取 L0_AP_TRAMP 的地址交给 virt_to_phys 做纯减法; 表在 `init()`
+    // 单核阶段填好后只读，AP 启动前无并发写者.
+    unsafe { virt_to_phys((&raw const L0_AP_TRAMP.0).cast::<u64>() as u64) }
+}
+
+/// 撤掉 BSP 的 TTBR0 低恒等槽（`L0_IDMAP[0]`），使 TTBR0 成为空根。
+///
+/// 必须在该核已切到高半区、A-1 boot 页表清零完成、且不再需要低恒等之后调用；
+/// 只改 TTBR0 根，TTBR1 的 `L0_TABLE[0] → L1_IDMAP` 高别名保持不变。返回读回
+/// 校验结果，调用方应 fail-closed。
+#[must_use]
+pub fn retire_ttbr0_identity() -> bool {
+    // SAFETY: slot 指向 `.bss` 中 4KB 对齐的 L0_IDMAP[0]；写 0 后以 dsb/tlbi
+    // 使本核旧翻译失效，再读回确认。调用时本核已只经 TTBR1 取指/访存，清空
+    // TTBR0 不影响当前执行流；AP 尚未上电，无跨核使用者.
+    unsafe {
+        let slot = (&raw mut L0_IDMAP.0).cast::<u64>();
+        ptr::write_volatile(slot, 0);
+        core::arch::asm!(
+            "dsb ish",
+            "tlbi vmalle1",
+            "dsb ish",
+            "isb",
+            options(nostack)
+        );
+        ptr::read_volatile(slot) == 0
+    }
+}
+
+/// 用 `AT S1E0R` 检查给定低半区 VA 在当前 TTBR0 下是否有可读翻译。
+///
+/// 该指令只做地址翻译并写 `PAR_EL1`，不产生 Data Abort；`PAR_EL1.F=1` 表示
+/// 翻译失败。A-2b 在撤掉低恒等后用它对内核物理页做负控制：必须返回 `false`。
+#[inline]
+#[must_use]
+pub fn ttbr0_maps_address(va: u64) -> bool {
+    let par: u64;
+    // SAFETY: at s1e0r 是只读翻译查询，不访存；输入 VA 任意，失败只置 PAR.F.
+    // isb 保证 AT 完成后才读 PAR_EL1；本函数可在任意 EL1 上下文调用.
+    unsafe {
+        core::arch::asm!(
+            "at s1e0r, {}",
+            "isb",
+            "mrs {}, par_el1",
+            in(reg) va,
+            out(reg) par,
+            options(nostack),
+        );
+    }
+    (par & 1) == 0
+}
+
+/// 检查 BSP 的 TTBR0 低恒等槽是否已清零。
+#[inline]
+#[must_use]
+pub fn ttbr0_low_identity_retired() -> bool {
+    // SAFETY: 只读 `.bss` 中 4KB 对齐的 L0_IDMAP[0]；启动期单核写者已退出.
+    unsafe { ptr::read_volatile((&raw const L0_IDMAP.0).cast::<u64>()) == 0 }
+}
+
+/// AP 进入 `ap_main` 后立即把本核 TTBR0 从 2MiB trampoline 根切到空根。
+///
+/// 调用时 AP 已在高半区执行，后续只经 TTBR1 访问内核；清空 TTBR0 后本核不再
+/// 保留任何低恒等面。本函数只切本核，且 `tlbi vmalle1` 为本核局部失效.
+pub fn retire_ap_low_window() {
+    // SAFETY: empty 是 `L0_IDMAP` 根的物理地址（其 [0] 已由 BSP 清零）；写
+    // TTBR0 后立即 isb/tlbi，当前取指与栈均经 TTBR1 高半区，切表无低地址依赖.
+    unsafe {
+        let empty = virt_to_phys((&raw const L0_IDMAP.0).cast::<u64>() as u64);
+        core::arch::asm!(
+            "dsb ish",
+            "msr ttbr0_el1, {}",
+            "isb",
+            "tlbi vmalle1",
+            "dsb ish",
+            "isb",
+            in(reg) empty,
+            options(nostack),
+        );
+    }
 }
 
 /// 写入 `TTBR0_EL1` 并执行 ISB 使改动生效。

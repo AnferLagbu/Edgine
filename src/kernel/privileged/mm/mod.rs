@@ -376,8 +376,9 @@ pub const PHYSICAL_BASE: u64 = 0x0000_0000_0000_0000_u64;
 /// `phys_to_virt` 访问. 【2026-11-29 决策 D 批次 0】补足前 `PML4[256]` 实际只建
 /// 1 GiB (单 `pd_high`), 本注释宣称的 4 GiB 属文档漂移 —— LAPIC/IOAPIC 帧
 /// (`0xFEE0_0000` / `0xFEC0_0000`) 的直射别名曾 #PF, 由 boot.asm 补 `pd_high2/3/4` 修正.
-/// aarch64: `TTBR0`/`TTBR1` 复用同一 4 级根, 低 1 GiB 为 Device、次 1 GiB 为
-/// DRAM (Normal), 直射区覆盖 `[0, 2 GiB)`.
+/// aarch64: TTBR0 在 boot 后为空根（仅 AP 启动前短暂使用 2 MiB trampoline 根）；
+/// TTBR1 的 `L0_TABLE` 经 `L1_IDMAP` 提供 `KERNEL_BASE + PA` 高别名，低 1 GiB
+/// 为 Device、次 1 GiB 为 DRAM (Normal)，直射区覆盖 `[0, 2 GiB)`.
 ///
 /// 本常量只描述**地址可经直射区访问**的上界, 不代表该区间全是可用 RAM (其中仍有
 /// MMIO 洞与固件保留区, 见 PMM 早期预留表).

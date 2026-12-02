@@ -31,7 +31,10 @@ SAFE_PATTERNS = [
     "SOFTIRQ",           # IRQ 串行化
     "EARLY_ALLOC",       # 初始化期间
     "L0_TABLE",          # MMU 初始化独占
-    "L0_IDMAP",          # TTBR0 低恒等根, MMU 初始化独占
+    "L0_IDMAP",          # TTBR0 根, MMU 初始化独占
+    "L0_AP_TRAMP",       # AP 低窗 L0 根, MMU 初始化独占
+    "L1_AP_TRAMP",       # AP 低窗 L1, MMU 初始化独占
+    "L2_AP_TRAMP",       # AP 低窗 L2, MMU 初始化独占
     "L1_IDMAP",          # MMU 初始化独占
     "L2_DEVICE",         # MMU 初始化独占
     "TTBR1",             # MMU 初始化独占

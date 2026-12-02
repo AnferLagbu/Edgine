@@ -304,14 +304,13 @@ impl Aarch64Vmm {
     // ─── 初始化 ──────────────────────────────────────────────
 
     /// 初始化内核高半区页表 (`TTBR1_EL1`).
-    /// 不替换 mmu.rs 已建立的低半区恒等映射.
+    /// 不重建 mmu.rs 已建立的内核高半区根与直射别名.
     pub fn init(&self) {
-        // 内核 MMU 恒等映射已由 mmu::init() 建立.
-        // 我们保留它用于低层访问 (MMIO 等), 并在 TTBR1_EL1 中建立
-        // 规范的高半区内核映射以供常规使用.
+        // A-2b 后 BSP 的 TTBR0 已是空根；内核代码/数据/MMIO 一律经 TTBR1
+        // 高别名访问，不能再把 TTBR0 当内核锚点.
 
         // 读取当前 TTBR1_EL1 (mmu.rs 建立的独立内核高半区根 `L0_TABLE`).
-        // TTBR0 现在是低恒等根 `L0_IDMAP`，不能再把它当 `kernel_l0` —— 内核
+        // TTBR0 现在是空根 `L0_IDMAP`，不能再把它当 `kernel_l0` —— 内核
         // map_page/protect_page/build_el1_view 都必须以高半区根为锚.
         let current_ttbr1: u64;
         // SAFETY: mrs ttbr1_el1 是系统寄存器读取指令，无副作用；

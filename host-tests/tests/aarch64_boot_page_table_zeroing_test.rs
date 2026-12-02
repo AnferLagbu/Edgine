@@ -66,8 +66,10 @@ fn boot_page_tables_exported_and_zeroing_entry_present() {
         "virt_to_phys(",
         "pub fn zero_boot_page_tables() -> bool",
         "pub fn boot_page_tables_zeroed() -> bool",
-        "ptr::write_bytes(start as *mut u8, 0, len);",
-        "ptr::read_volatile((start as *const u8).add(offset))",
+        "let start_alias = phys_to_virt(start_phys) as *mut u8;",
+        "ptr::write_bytes(start_alias, 0, len);",
+        "let start_alias = phys_to_virt(start_phys) as *const u8;",
+        "ptr::read_volatile(start_alias.add(offset))",
         "DIRECT_MAP_LIMIT",
     ] {
         assert!(
