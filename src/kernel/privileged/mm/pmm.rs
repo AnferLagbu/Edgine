@@ -148,6 +148,12 @@ static COW_PENDING_COUNT: AtomicUsize = AtomicUsize::new(0);
 /// 延迟清标待处理环; 仅持 PMM 锁时访问.
 static COW_PENDING_RING: CowPendingCell = CowPendingCell(UnsafeCell::new(CowPendingRing::new()));
 
+/// 待处理环进入溢出态的次数 (每次 `reset` 后可再次计数).
+///
+/// 溢出本身不丢正确性: 环满时帧保留 COW=3, 排空走全量扫描兜底. 本计数只用于
+/// 让"全量扫描被触发"从不可见变为可观测; 日志在每次进入溢出态时打一条.
+static COW_PENDING_OVERFLOW_EVENTS: AtomicU64 = AtomicU64::new(0);
+
 /// 分配失败注入的"未武装"标记 (见 `PhysicalMemoryManager::alloc_fail_countdown`).
 #[cfg(any(test, feature = "kernel_test"))]
 const ALLOC_FAIL_DISARMED: u32 = u32::MAX;
@@ -2028,6 +2034,7 @@ impl PhysicalMemoryManager {
             return;
         }
         let flags = self.acquire_lock();
+        let mut overflowed = false;
         if let Some(pfn) = self.frame_counts_pfn(addr)
             && self.frame_cow_read(pfn) == 2
             && self.frame_cow_token_read(pfn) == token
@@ -2036,11 +2043,25 @@ impl PhysicalMemoryManager {
             let ring = Self::cow_pending_ring();
             // 环内已有同 pfn 时不再计数: 旧条目会在排空时覆盖本次状态;
             // 环满时 push 置 overflow, 保留 3, 由全量扫描兜底.
+            let was_overflow = ring.overflow;
             if ring.push(pfn) {
                 COW_PENDING_COUNT.fetch_add(1, Ordering::Relaxed);
+            } else if !was_overflow && ring.overflow {
+                overflowed = true;
             }
         }
         self.release_lock(flags);
+        if overflowed {
+            let events = COW_PENDING_OVERFLOW_EVENTS
+                .fetch_add(1, Ordering::Relaxed)
+                .saturating_add(1);
+            crate::klog_warn!(
+                Memory,
+                "[MM] COW pending ring overflow (cap={}), event {}: drain falls back to full scan",
+                COW_PENDING_CAP,
+                events
+            );
+        }
     }
 
     /// 观测单页帧是否带 COW 待破标记 (缺页恢复支路的准入判据, 见
@@ -3401,5 +3422,33 @@ pub fn pmm_register_freg_domain() {
     if let Some(dom) = crate::privileged::freg::RECOVERY_MANAGER.lock().find(3) {
         *dom.capture_cb.lock() = Some(pmm_freg_capture_cb);
         *dom.rollback_cb.lock() = Some(pmm_freg_rollback_cb);
+    }
+}
+
+#[cfg(test)]
+mod cow_pending_ring_tests {
+    use super::{COW_PENDING_CAP, CowPendingRing};
+
+    /// 环满后溢出标必须置位并保持到 `reset`; 重复 pfn 不能掩盖溢出.
+    ///
+    /// 判别力: 若把 `self.overflow = true` 删掉, 第 1025 个唯一 pfn 的断言变红,
+    /// `drain` 会误走"逐项 pop"路径, 遗留未入环的 COW=3 帧.
+    #[test]
+    fn overflow_is_sticky_until_reset() {
+        let mut ring = CowPendingRing::new();
+        for pfn in 1..=COW_PENDING_CAP {
+            assert!(ring.push(pfn), "容量内唯一 pfn 应入环: {pfn}");
+        }
+        assert!(!ring.overflow, "恰好装满不应置溢出");
+
+        assert!(!ring.push(COW_PENDING_CAP + 1), "超容 pfn 不得入环");
+        assert!(ring.overflow, "首个超容唯一 pfn 必须置溢出");
+        assert!(!ring.push(1), "重复 pfn 仍不得入环");
+        assert!(ring.overflow, "重复 pfn 不得清除溢出标");
+
+        ring.reset();
+        assert!(!ring.overflow, "reset 必须清溢出标");
+        assert_eq!(ring.len, 0, "reset 必须清空环");
+        assert!(ring.push(1), "reset 后应可重新入环");
     }
 }
