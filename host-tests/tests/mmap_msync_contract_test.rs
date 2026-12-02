@@ -1,15 +1,21 @@
 // SPDX-License-Identifier: MPL-2.0
-// mmap 匿名共享 fail-closed 与 msync 写回闭环的源码契约锁.
+// mmap 匿名共享语义与 msync 写回闭环的契约锁.
 //
 // 这些行为需要真实 PMM/VFS 才能端到端跑; host 侧锁的是"接线没有断":
-// 1. 匿名分支在构造 `Vma::new` 之前拒绝 MAP_SHARED, 且 errno 是 ENOTSUP;
-// 2. msync 的 Linux 编号 / 标志位与 dispatch 路由一致;
+// 1. 匿名 MAP_SHARED 成功并绑定 AnonShared 对象，私有匿名不绑定；
+// 2. msync 的 Linux 编号 / 标志位与 dispatch 路由一致；
 // 3. msync 策略体确实消费 Page Cache 脏位并经 VFS 按 inode 写回.
 //
-// 判别力: 把拒绝分支移到 `Vma::new` 之后, 或删掉 `pcache_is_dirty` /
+// 判别力: 把匿名共享分支退回 ENOTSUP，或删掉 `pcache_is_dirty` /
 // `vfs_writeback_inode` 调用, 本文件对应断言即变红.
 
 use std::fs;
+
+use edgine::kernel::functions::mm::mmap::{
+    MAP_ANONYMOUS, MAP_PRIVATE, MAP_SHARED, MS_SYNC, MmapRequest, mmap_syscall, msync_syscall,
+};
+use edgine::kernel::privileged::mm::{MmStruct, PAGE_SIZE};
+use edgine::kernel::privileged::syscall::Errno;
 
 const MMAP: &str = "../src/kernel/functions/mm/mmap.rs";
 const DISPATCH: &str = "../src/kernel/functions/syscall/dispatch.rs";
@@ -30,20 +36,49 @@ fn code_only(src: &str) -> String {
 }
 
 #[test]
-fn anonymous_map_shared_fails_closed_before_vma_creation() {
-    let src = code_only(&read(MMAP));
-    let branch = src.find("if map_anonymous {").expect("匿名分支必须存在");
-    let reject = src[branch..]
-        .find("return Err(Errno::Enotsup)")
-        .map(|i| branch + i)
-        .expect("匿名分支必须显式返回 ENOTSUP");
-    let vma_new = src[branch..]
-        .find("Vma::new(")
-        .map(|i| branch + i)
-        .expect("匿名分支仍应有私有 VMA 构造");
+fn anonymous_map_shared_binds_a_shared_object() {
+    let mm = MmStruct::new();
+    let shared = MmapRequest {
+        addr_hint: 0,
+        length: PAGE_SIZE,
+        prot: 0x1 | 0x2,
+        flags: MAP_SHARED | MAP_ANONYMOUS,
+        fd: -1,
+        offset: 0,
+        pwm: 0,
+    };
+    let addr = mmap_syscall(&mm, shared).expect("匿名 MAP_SHARED 必须成功");
+    let vma = mm.find_vma(addr).expect("共享映射必须插入 VMA");
+    assert!(vma.shared, "匿名 MAP_SHARED 的 VMA.shared 必须为 true");
+    let object = vma.anon_shared.as_ref().expect("必须绑定 AnonShared 对象");
+    assert_eq!(object.len(), PAGE_SIZE as usize);
+    assert!(!object.is_empty());
     assert!(
-        reject < vma_new,
-        "MAP_SHARED 拒绝必须发生在 Vma::new 之前, 否则会先留下 shared=false 的私有 VMA"
+        object.get_or_alloc(PAGE_SIZE as usize).is_none(),
+        "对象范围外的偏移必须拒绝，不得分配错误页"
+    );
+    assert!(object.get_or_alloc(1).is_none(), "未页对齐的偏移必须拒绝");
+    assert_eq!(
+        msync_syscall(&mm, addr as u64, PAGE_SIZE, MS_SYNC),
+        Ok(()),
+        "匿名共享映射的 msync 必须是合法 no-op"
+    );
+    assert_eq!(
+        mm.mremap(addr, PAGE_SIZE as usize, (PAGE_SIZE * 2) as usize, 1, 0),
+        Err(Errno::Enotsup),
+        "匿名共享对象的扩容必须显式 ENOTSUP，不得静默扩 VMA"
+    );
+
+    let private = MmapRequest {
+        flags: MAP_PRIVATE | MAP_ANONYMOUS,
+        ..shared
+    };
+    let private_addr = mmap_syscall(&mm, private).expect("匿名 MAP_PRIVATE 必须成功");
+    let private_vma = mm.find_vma(private_addr).expect("私有映射必须插入 VMA");
+    assert!(!private_vma.shared);
+    assert!(
+        private_vma.anon_shared.is_none(),
+        "私有匿名映射不得绑定共享对象"
     );
 }
 

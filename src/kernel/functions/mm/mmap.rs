@@ -16,7 +16,7 @@
 //! - 文件映射 Page Cache 引用释放
 
 use crate::functions::fs::MmapBacking;
-use crate::privileged::mm::{FileBackedVma, MmStruct, Vma, VmaType};
+use crate::privileged::mm::{AnonShared, FileBackedVma, MmStruct, Vma, VmaType};
 use crate::privileged::mm::{PAGE_SIZE, PageFlags as VmaFlags};
 use crate::privileged::syscall::Errno;
 
@@ -97,7 +97,6 @@ pub struct MmapRequest {
 ///
 /// 以下情况返回 `Err`:
 /// - `length == 0`、映射同时或都不带 `MAP_SHARED`/`MAP_PRIVATE`、或文件映射 `offset` 未按页对齐 → `EINVAL`
-/// - 匿名映射带 `MAP_SHARED` (shmem 尚未实现, 不得静默降级为私有) → `ENOTSUP`
 /// - 文件映射的 `fd` 无效 → `EBADF`
 /// - 文件映射的对象不可作页缓存后端 (目录 / 管道 / 事件对象等) → `ENODEV`
 /// - 地址分配或 VMA 插入失败(内存不足) → `ENOMEM`
@@ -148,14 +147,6 @@ fn mmap_syscall_inner(mm: &MmStruct, req: MmapRequest, cr3: Option<u64>) -> Resu
 
     // ── 匿名映射 ──
     if map_anonymous {
-        // 匿名 MAP_SHARED 需要 shmem 式的跨进程共享匿名页; 当前匿名分支只有
-        // `Vma::new` 的私有语义 (shared = false, 写时 COW). 若静默接受
-        // `MAP_SHARED|MAP_ANONYMOUS`, 调用方会以为父子/多进程看到同一份页,
-        // 实际各写各的私有副本 —— 这是数据可见性契约的错误, 不是性能差异.
-        // 在实现 shmem 前显式 fail-closed, 用 ENOTSUP 表明"合法但未支持".
-        if map_shared {
-            return Err(Errno::Enotsup);
-        }
         let addr = if let Some(fixed) = fixed_addr {
             fixed
         } else {
@@ -165,7 +156,18 @@ fn mmap_syscall_inner(mm: &MmStruct, req: MmapRequest, cr3: Option<u64>) -> Resu
 
         let final_flags = page_flags;
         prepare_fixed_range(mm, fixed_addr, addr, len_aligned, map_fixed_noreplace, cr3)?;
-        let vma = Vma::new(addr, addr + len_aligned, final_flags, VmaType::Anonymous);
+        // `MAP_SHARED|MAP_ANONYMOUS`: 建共享页对象，缺页时父子/多进程映射同一
+        // 物理页；`MAP_PRIVATE|MAP_ANONYMOUS` 仍走 `Vma::new` 的私有 COW 语义.
+        let vma = if map_shared {
+            Vma::anon_shared(
+                addr,
+                addr + len_aligned,
+                final_flags,
+                alloc::sync::Arc::new(AnonShared::new(len_aligned)),
+            )
+        } else {
+            Vma::new(addr, addr + len_aligned, final_flags, VmaType::Anonymous)
+        };
         match mm.insert_vma(vma) {
             Ok(()) => {}
             Err(_) => return Err(Errno::Enomem),
@@ -648,11 +650,11 @@ mod tests {
     }
 
     #[test]
-    fn test_anonymous_map_shared_is_enotsup() {
+    fn test_anonymous_map_shared_binds_object() {
         let _ = crate::privileged::boot::init();
         let mm = MmStruct::new();
         let page = crate::privileged::glue::usize_from_u64(PAGE_SIZE);
-        let r = mmap_syscall(
+        let addr = mmap_syscall(
             &mm,
             MmapRequest {
                 addr_hint: 0,
@@ -663,15 +665,13 @@ mod tests {
                 offset: 0,
                 pwm: 0,
             },
-        );
-        assert_eq!(
-            r,
-            Err(Errno::Enotsup),
-            "匿名 MAP_SHARED 必须显式 fail-closed, 不得静默降级为私有映射"
-        );
+        )
+        .expect("匿名 MAP_SHARED 必须成功");
+        let vma = mm.find_vma(addr).expect("共享映射必须插入 VMA");
+        assert!(vma.shared, "共享 VMA 的 shared 必须为 true");
         assert!(
-            mm.vmas.lock().is_empty(),
-            "拒绝后不得留下任何 VMA (静默私有会在这里留下一条 shared=false 的条目)"
+            vma.anon_shared.is_some(),
+            "共享 VMA 必须绑定 AnonShared 对象"
         );
     }
 

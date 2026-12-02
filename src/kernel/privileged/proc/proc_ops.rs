@@ -15,7 +15,7 @@ use core::sync::atomic::Ordering;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
-use crate::privileged::mm::{PageFlags, SharedFileRange};
+use crate::privileged::mm::{PageFlags, SharedAnonRange, SharedFileRange};
 
 use super::process::{PROCESS_TABLE, Process};
 use super::scheduler::{SCHEDULER, Scheduler};
@@ -1042,8 +1042,7 @@ pub extern "C" fn sys_fork() -> Pid {
 /// fork 前快照父进程的文件映射区间.
 ///
 /// 必须在取 `VMM_LOCK` 之前调用: 克隆路径的锁序不允许在 `VMM_LOCK` 内反向获取
-/// `VMA_LOCK`. 收全部文件后端 VMA (`shared` 字段区分共享/私有); 匿名
-/// `MAP_SHARED` 当前尚未接入共享语义.
+/// `VMA_LOCK`. 收全部文件后端 VMA (`shared` 字段区分共享/私有).
 fn fork_file_ranges(parent_pid: Pid) -> Vec<SharedFileRange> {
     let parent_mm = PROCESS_TABLE
         .with_process(parent_pid, |p| p.mm.load(Ordering::Acquire))
@@ -1066,6 +1065,27 @@ fn fork_file_ranges(parent_pid: Pid) -> Vec<SharedFileRange> {
         .collect()
 }
 
+/// fork 前快照父进程的匿名共享区间.
+///
+/// 与 `fork_file_ranges` 同锁序约束；只收 `anon_shared.is_some()` 的 VMA.
+fn fork_anon_ranges(parent_pid: Pid) -> Vec<SharedAnonRange> {
+    let parent_mm = PROCESS_TABLE
+        .with_process(parent_pid, |p| p.mm.load(Ordering::Acquire))
+        .unwrap_or_default();
+    if parent_mm.is_null() {
+        return Vec::new();
+    }
+    // SAFETY: parent_pid 正在执行 fork, 其 mm 至少持有一份引用; 指针在快照期间有效.
+    let vmas = unsafe { (*parent_mm).vmas.lock() };
+    vmas.iter()
+        .filter(|v| v.anon_shared.is_some())
+        .map(|v| SharedAnonRange {
+            start: v.start as u64,
+            end: v.end as u64,
+        })
+        .collect()
+}
+
 /// 带 `exit_signal` 的 fork 内部实现.
 ///
 /// `exit_signal` 在子进程进入运行队列前写入，避免 clone(2)/clone3 的
@@ -1082,6 +1102,7 @@ pub extern "C" fn sys_fork_with_exit_signal(exit_signal: u64) -> Pid {
         return 0;
     }
     let shared_ranges = fork_file_ranges(parent_pid);
+    let anon_ranges = fork_anon_ranges(parent_pid);
     let child_pid = proc_alloc_pid();
     if child_pid == 0 {
         return 0;
@@ -1105,9 +1126,10 @@ pub extern "C" fn sys_fork_with_exit_signal(exit_signal: u64) -> Pid {
     // KPTI 修复: page fault handler 现在使用 get_user_pml4() 获取正确的用户页表
     // G2 修复: 克隆失败必须回滚 (原 `.unwrap_or(parent_cr3)` 在 OOM 时静默共享父页表,
     // 造成父子双所有权且 COW 语义静默降级为共享写)
-    let Some(child_cr3) = crate::privileged::mm::cow::clone_user_page_table_cow_with_shared(
+    let Some(child_cr3) = crate::privileged::mm::cow::clone_user_page_table_cow_with_ranges(
         parent_cr3,
         &shared_ranges,
+        &anon_ranges,
     ) else {
         // 此刻子进程尚无内核栈 (`allocate_kernel_stack` 在下方) 且未插入进程表,
         // 直接释放其描述符 + 归还已分配的 PID (否则失败 fork 会泄漏 PID 位图位)

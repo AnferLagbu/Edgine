@@ -18,6 +18,9 @@ use userlib::sys::{
     sched_yield, send, set_tid_address, setsockopt, shutdown, socket, tgkill, timerfd_create,
     timerfd_settime, wait_pid, wait_pid_status, wait_pid_status_nohang,
 };
+// 仅 x86_64 探针用到的匿名映射标志; aarch64 无 MM-01 e2e 腿, 分列以免未用导入告警.
+#[cfg(target_arch = "x86_64")]
+use userlib::sys::{MAP_ANONYMOUS, MAP_PRIVATE};
 // 仅 x86_64 探针 (ipv6_udp_probe / udp_connect_probe / mcast_probe / udp_echo_probe) 用到的
 // UDP 与组播成员管理 ABI; aarch64 无对应 NIC/RA/注帧环境, 故按架构分列以免未用导入告警.
 #[cfg(target_arch = "x86_64")]
@@ -64,6 +67,10 @@ pub extern "C" fn _start() -> ! {
     // 覆盖真实用户态 mmap(MAP_SHARED) → 写入 → msync → munmap/close → 重开读回;
     // 另用 5 字节短文件验证末页写回按 stat.size 截断, 不把文件扩到整页.
     msync_probe();
+    // MM-01 匿名共享 e2e: 父写 → fork → 子读可见 → 子写 → 父读可见;
+    // 同时用 MAP_PRIVATE 负测试锁 COW 隔离. 须在 switch_root 前完成, 不依赖文件.
+    #[cfg(target_arch = "x86_64")]
+    anon_shared_probe();
     // ── D5-h: Linux 式 switch_root (须在所有探针之前) ──────────────────────
     // 带盘时把视图根从引导根 (ramfs) pivot 到磁盘真实根 /disk, 此后下方所有
     // 探针的路径都落到 EGFS; 无盘时打印 SKIP, 探针仍在引导根下跑 (既有腿不变).
@@ -2100,6 +2107,174 @@ const COW_MAGIC_PARENT: u64 = 0xC0C0_A800_0000_0001;
 const COW_MAGIC_CHILD: u64 = 0xC0C0_A800_0000_0002;
 #[cfg(target_arch = "aarch64")]
 const COW_MAGIC_LATE: u64 = 0xC0C0_A800_0000_0003;
+// ============================================================
+// MM-01 匿名共享映射 e2e (x86_64)
+// ============================================================
+
+/// MM-01 探针页大小 (用户 ABI 固定 4 KiB).
+#[cfg(target_arch = "x86_64")]
+const ANON_SHARED_PAGE: u64 = 4096;
+/// 共享映射长度 = 两页: 第一页 fork 前写, 第二页 fork 后由子进程首次触页,
+/// 分别覆盖“已存在共享页”和“fork 后新建共享页”两条路径.
+#[cfg(target_arch = "x86_64")]
+const ANON_SHARED_LEN: u64 = ANON_SHARED_PAGE * 2;
+/// 父进程写入共享页的初值.
+#[cfg(target_arch = "x86_64")]
+const ANON_SHARED_PARENT: u64 = 0x414E_4F4E_0000_0001;
+/// 子进程写入共享页的值; 父进程回读必须等于它.
+#[cfg(target_arch = "x86_64")]
+const ANON_SHARED_CHILD: u64 = 0x414E_4F4E_0000_0002;
+/// 子进程在 fork 后首次触页写入的值.
+#[cfg(target_arch = "x86_64")]
+const ANON_SHARED_LATE: u64 = 0x414E_4F4E_0000_0003;
+/// 私有映射负测试的父子值.
+#[cfg(target_arch = "x86_64")]
+const ANON_PRIVATE_PARENT: u64 = 0x5052_4956_0000_0001;
+#[cfg(target_arch = "x86_64")]
+const ANON_PRIVATE_CHILD: u64 = 0x5052_4956_0000_0002;
+
+/// 真实双进程验证匿名 `MAP_SHARED`：
+/// 父写 → fork → 子读可见 → 子写 → 父读可见；`MAP_PRIVATE` 同形负测试锁 COW 隔离；
+/// 最后验证匿名共享 `msync` 返回 0 且不破坏数据.
+#[cfg(target_arch = "x86_64")]
+fn anon_shared_probe() {
+    let shared = mmap(
+        0,
+        ANON_SHARED_LEN,
+        PROT_READ | PROT_WRITE,
+        MAP_SHARED | MAP_ANONYMOUS,
+        -1,
+        0,
+    );
+    if shared <= 0 {
+        print("[ANONSHARED] FAIL: mmap shared rc=");
+        print_dec(shared);
+        print_char(b'\n');
+        return;
+    }
+    let Ok(shared_addr) = u64::try_from(shared) else {
+        print("[ANONSHARED] FAIL: mmap shared addr overflow\n");
+        return;
+    };
+    // SAFETY: `shared_addr` 是刚由 mmap 返回的可读写页, 8 字节 u64 写入在页内且对齐;
+    // volatile 防止编译器把父子写读折叠成常量, 折叠后判据不再证明真实缺页/共享.
+    unsafe { core::ptr::write_volatile(shared_addr as *mut u64, ANON_SHARED_PARENT) };
+
+    let child = fork();
+    if child == 0 {
+        // SAFETY: fork 后子进程持同一 VA 布局, `shared` 在子侧仍指向有效可读写页.
+        let seen = unsafe { core::ptr::read_volatile(shared_addr as *const u64) };
+        // SAFETY: 同上; 这条写必须落在父进程同一物理页上, 父侧回读才可见.
+        unsafe { core::ptr::write_volatile(shared_addr as *mut u64, ANON_SHARED_CHILD) };
+        // SAFETY: 同上.
+        let after = unsafe { core::ptr::read_volatile(shared_addr as *const u64) };
+        // 第二页 fork 前未触页: 子进程首次写由缺页创建共享对象页, 父进程随后
+        // 读同一 VA 必须看到该值. 这条腿覆盖“fork 后新建共享页”而非仅复制已有 PTE.
+        let late_addr = shared_addr + ANON_SHARED_PAGE;
+        // SAFETY: 第二页仍在 mmap 的两页映射内, 页对齐且可读写.
+        unsafe { core::ptr::write_volatile(late_addr as *mut u64, ANON_SHARED_LATE) };
+        // SAFETY: 同上.
+        let late = unsafe { core::ptr::read_volatile(late_addr as *const u64) };
+        exit_group(
+            if seen == ANON_SHARED_PARENT && after == ANON_SHARED_CHILD && late == ANON_SHARED_LATE
+            {
+                0
+            } else {
+                11
+            },
+        );
+    }
+    let Ok(shared_pid) = i32::try_from(child) else {
+        print("[ANONSHARED] FAIL: fork pid overflow\n");
+        return;
+    };
+    let mut status = 0i32;
+    let reaped = wait_pid_status(shared_pid, &mut status);
+    // SAFETY: 子进程已收割, `shared` 仍是本进程有效映射; volatile 读见上.
+    let parent_sees = unsafe { core::ptr::read_volatile(shared_addr as *const u64) };
+    // SAFETY: 第二页仍在 mmap 映射内; 父进程首次读该页, 应命中子进程创建的共享页.
+    let parent_late =
+        unsafe { core::ptr::read_volatile((shared_addr + ANON_SHARED_PAGE) as *const u64) };
+    let shared_ok = reaped == i64::from(shared_pid)
+        && status == 0
+        && parent_sees == ANON_SHARED_CHILD
+        && parent_late == ANON_SHARED_LATE;
+
+    let private_ok = anon_private_isolation();
+
+    let msync_ok = msync(shared_addr, ANON_SHARED_LEN, MS_SYNC) == 0;
+    // SAFETY: `shared` 仍是有效共享映射; msync 是 no-op, 数据必须保持子进程写入值.
+    // SAFETY: `shared_addr` 仍是有效共享映射; msync 是 no-op, 数据必须保持子进程写入值.
+    let msync_data_ok = unsafe { core::ptr::read_volatile(shared_addr as *const u64) }
+        == ANON_SHARED_CHILD
+        // SAFETY: 第二页同样仍在映射内; no-op 不得清掉子进程创建页的内容.
+        && unsafe { core::ptr::read_volatile((shared_addr + ANON_SHARED_PAGE) as *const u64) }
+            == ANON_SHARED_LATE;
+    let msync_ok = msync_ok && msync_data_ok;
+
+    let unmap_ok = munmap(shared_addr, ANON_SHARED_LEN) == 0 && private_ok;
+
+    if shared_ok && private_ok && msync_ok && unmap_ok {
+        print("[ANONSHARED] PASS: fork-shared-write+private-isolated+msync-noop\n");
+    } else {
+        print("[ANONSHARED] FAIL: shared=");
+        print_dec(i64::from(shared_ok));
+        print(" private=");
+        print_dec(i64::from(private_ok));
+        print(" msync=");
+        print_dec(i64::from(msync_ok));
+        print(" unmap=");
+        print_dec(i64::from(unmap_ok));
+        print_char(b'\n');
+    }
+}
+
+/// `MAP_PRIVATE|MAP_ANONYMOUS` 负测试: fork 后子进程写入不得改变父进程页;
+/// 返回是否 COW 隔离成立且私有映射已成功解除.
+#[cfg(target_arch = "x86_64")]
+fn anon_private_isolation() -> bool {
+    let private = mmap(
+        0,
+        ANON_SHARED_PAGE,
+        PROT_READ | PROT_WRITE,
+        MAP_PRIVATE | MAP_ANONYMOUS,
+        -1,
+        0,
+    );
+    if private <= 0 {
+        print("[ANONSHARED] FAIL: mmap private rc=");
+        print_dec(private);
+        print_char(b'\n');
+        return false;
+    }
+    let Ok(private_addr) = u64::try_from(private) else {
+        print("[ANONSHARED] FAIL: mmap private addr overflow\n");
+        return false;
+    };
+    // SAFETY: `private_addr` 是刚返回的可读写页, 写 8 字节 u64 在页内且对齐.
+    unsafe { core::ptr::write_volatile(private_addr as *mut u64, ANON_PRIVATE_PARENT) };
+
+    let child = fork();
+    if child == 0 {
+        // SAFETY: fork 后子侧同一 VA 布局; 这条写触发 COW, 不得改父进程页.
+        unsafe { core::ptr::write_volatile(private_addr as *mut u64, ANON_PRIVATE_CHILD) };
+        // SAFETY: 同上; 子侧必须读到自己刚写的值.
+        let after = unsafe { core::ptr::read_volatile(private_addr as *const u64) };
+        exit_group(if after == ANON_PRIVATE_CHILD { 0 } else { 12 });
+    }
+    let Ok(private_pid) = i32::try_from(child) else {
+        print("[ANONSHARED] FAIL: fork2 pid overflow\n");
+        return false;
+    };
+    let mut status = 0i32;
+    let reaped = wait_pid_status(private_pid, &mut status);
+    // SAFETY: 子进程已收割, `private_addr` 仍是本进程有效映射; volatile 读见上.
+    let intact = unsafe { core::ptr::read_volatile(private_addr as *const u64) };
+    let isolated = reaped == i64::from(private_pid) && status == 0 && intact == ANON_PRIVATE_PARENT;
+    let unmapped = munmap(private_addr, ANON_SHARED_PAGE) == 0;
+    isolated && unmapped
+}
+
 /// 深栈腿每帧字节数与下降层数: 二者之积必须严格大于装载期预映射的用户栈
 /// (`config::memory::USER_STACK_SIZE` = 64KB) 才碰得到未映射页. 取 400 × 512
 /// = 200KB. 单帧小于页, 故不引入编译器栈探针 (probestack) 依赖.

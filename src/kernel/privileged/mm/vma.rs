@@ -178,6 +178,9 @@ pub struct Vma {
     pub inode_id: Option<u32>,
     /// 文件映射: 是否为 `MAP_SHARED` (true) 或 `MAP_PRIVATE` (false)
     pub shared: bool,
+    /// 匿名 `MAP_SHARED`: 共享页对象. `Some` 时 `shared` 恒为 true，缺页走对象
+    /// 取页而非私有 COW; `None` 为普通匿名/文件 VMA.
+    pub anon_shared: Option<alloc::sync::Arc<super::AnonShared>>,
     /// 文件映射: 创建该 VMA 的 pwm (用于 #PF 时 `vfs_pread_inode` 权限校验).
     /// 匿名/堆/栈/设备/保护 VMA 始终为 0.
     pub file_pwm: u64,
@@ -226,6 +229,31 @@ impl Vma {
             offset: 0,
             inode_id: None,
             shared: false,
+            anon_shared: None,
+            file_pwm: 0,
+            mount_idx: None,
+            vm_flags: VmFlags::EMPTY,
+            numa: None,
+        }
+    }
+
+    /// 创建匿名共享 VMA：`shared = true`，缺页由 `object` 提供同一物理页.
+    #[must_use]
+    pub fn anon_shared(
+        start: usize,
+        end: usize,
+        flags: PageFlags,
+        object: alloc::sync::Arc<super::AnonShared>,
+    ) -> Self {
+        Self {
+            start,
+            end,
+            flags,
+            kind: VmaType::Anonymous,
+            offset: 0,
+            inode_id: None,
+            shared: true,
+            anon_shared: Some(object),
             file_pwm: 0,
             mount_idx: None,
             vm_flags: VmFlags::EMPTY,
@@ -259,10 +287,29 @@ impl Vma {
             offset,
             inode_id: Some(inode_id),
             shared,
+            anon_shared: None,
             file_pwm: pwm,
             mount_idx,
             vm_flags: VmFlags::EMPTY,
             numa: None,
+        }
+    }
+
+    /// 以当前 VMA 为模板生成子区间片段（保留后端/共享对象/策略字段）.
+    fn fragment(&self, start: usize, end: usize, flags: PageFlags, offset: u64) -> Self {
+        Self {
+            start,
+            end,
+            flags,
+            kind: self.kind,
+            offset,
+            inode_id: self.inode_id,
+            shared: self.shared,
+            anon_shared: self.anon_shared.clone(),
+            file_pwm: self.file_pwm,
+            mount_idx: self.mount_idx,
+            vm_flags: self.vm_flags,
+            numa: self.numa,
         }
     }
 
@@ -380,6 +427,7 @@ fn madvise_split_prefix(
         offset: vmas[i].offset,
         inode_id: vmas[i].inode_id,
         shared: vmas[i].shared,
+        anon_shared: vmas[i].anon_shared.clone(),
         file_pwm: vmas[i].file_pwm,
         mount_idx: vmas[i].mount_idx,
         vm_flags: vmas[i].vm_flags,
@@ -393,6 +441,7 @@ fn madvise_split_prefix(
         offset: vmas[i].offset + (start - vma_start) as u64,
         inode_id: vmas[i].inode_id,
         shared: vmas[i].shared,
+        anon_shared: vmas[i].anon_shared.clone(),
         file_pwm: vmas[i].file_pwm,
         mount_idx: vmas[i].mount_idx,
         vm_flags: vmas[i].vm_flags.insert(flag),
@@ -426,6 +475,7 @@ fn madvise_split_suffix(
         offset: vmas[i].offset,
         inode_id: vmas[i].inode_id,
         shared: vmas[i].shared,
+        anon_shared: vmas[i].anon_shared.clone(),
         file_pwm: vmas[i].file_pwm,
         mount_idx: vmas[i].mount_idx,
         vm_flags: vmas[i].vm_flags.insert(flag),
@@ -439,6 +489,7 @@ fn madvise_split_suffix(
         offset: vmas[i].offset + (end_addr - vma_start) as u64,
         inode_id: vmas[i].inode_id,
         shared: vmas[i].shared,
+        anon_shared: vmas[i].anon_shared.clone(),
         file_pwm: vmas[i].file_pwm,
         mount_idx: vmas[i].mount_idx,
         vm_flags: vmas[i].vm_flags,
@@ -728,7 +779,7 @@ impl MmStruct {
                 let mut truncated = vmas.remove(i);
                 let delta = end - vma_start;
                 truncated.start = end;
-                if truncated.inode_id.is_some() {
+                if truncated.inode_id.is_some() || truncated.anon_shared.is_some() {
                     // 文件映射舍弃头部片段后, 剩余片段的文件偏移必须前移.
                     truncated.offset += delta as u64;
                 }
@@ -747,7 +798,7 @@ impl MmStruct {
                 let mut right = original;
                 left.end = start;
                 right.start = end;
-                if right.inode_id.is_some() {
+                if right.inode_id.is_some() || right.anon_shared.is_some() {
                     // 尾部片段起点后移, 文件偏移同步后移, 保留 inode/pwm/mount.
                     right.offset += (end - vma_start) as u64;
                 }
@@ -886,19 +937,7 @@ impl MmStruct {
 
             // 前段: [vma.start, start)
             if vma.start < start {
-                fragments.push(Vma {
-                    start: vma.start,
-                    end: start,
-                    flags: vma.flags,
-                    kind: vma.kind,
-                    offset: vma.offset,
-                    inode_id: vma.inode_id,
-                    shared: vma.shared,
-                    file_pwm: vma.file_pwm,
-                    mount_idx: vma.mount_idx,
-                    vm_flags: vma.vm_flags,
-                    numa: vma.numa,
-                });
+                fragments.push(vma.fragment(vma.start, start, vma.flags, vma.offset));
             }
 
             // 中段: [overlap, overlap_end) — 新权限
@@ -906,45 +945,21 @@ impl MmStruct {
             let overlap_end = vma.end.min(end);
             // 文件映射按 VMA 起点换算文件偏移; 中段/后段起点前移后必须同步
             // 前移 offset, 否则重新缺页会读回文件开头而不是对应片段.
-            let mid_offset = if vma.inode_id.is_some() {
+            let mid_offset = if vma.inode_id.is_some() || vma.anon_shared.is_some() {
                 vma.offset + (overlap_start - vma.start) as u64
             } else {
                 vma.offset
             };
-            fragments.push(Vma {
-                start: overlap_start,
-                end: overlap_end,
-                flags: new_flags,
-                kind: vma.kind,
-                offset: mid_offset,
-                inode_id: vma.inode_id,
-                shared: vma.shared,
-                file_pwm: vma.file_pwm,
-                mount_idx: vma.mount_idx,
-                vm_flags: vma.vm_flags,
-                numa: vma.numa,
-            });
+            fragments.push(vma.fragment(overlap_start, overlap_end, new_flags, mid_offset));
 
             // 后段: [end, vma.end)
             if vma.end > end {
-                let back_offset = if vma.inode_id.is_some() {
+                let back_offset = if vma.inode_id.is_some() || vma.anon_shared.is_some() {
                     vma.offset + (end - vma.start) as u64
                 } else {
                     vma.offset
                 };
-                fragments.push(Vma {
-                    start: end,
-                    end: vma.end,
-                    flags: vma.flags,
-                    kind: vma.kind,
-                    offset: back_offset,
-                    inode_id: vma.inode_id,
-                    shared: vma.shared,
-                    file_pwm: vma.file_pwm,
-                    mount_idx: vma.mount_idx,
-                    vm_flags: vma.vm_flags,
-                    numa: vma.numa,
-                });
+                fragments.push(vma.fragment(end, vma.end, vma.flags, back_offset));
             }
         }
 
@@ -1045,6 +1060,10 @@ impl MmStruct {
         }
 
         // 扩大: 必须 MAYMOVE
+        if new_size_aligned > old_size_aligned && old_vma.anon_shared.is_some() {
+            // 共享对象按创建时的页数固定；扩容需对象 grow + 旧页迁移，0.1 不实装.
+            return Err(Errno::Enotsup);
+        }
         if flags & MREMAP_MAYMOVE == 0 {
             // 原地扩展: 检查 old_addr+old_size 邻接空区
             let mut vmas = self.vmas.lock();
@@ -1085,6 +1104,7 @@ impl MmStruct {
             offset: old_vma.offset,
             inode_id: old_vma.inode_id,
             shared: old_vma.shared,
+            anon_shared: old_vma.anon_shared.clone(),
             file_pwm: old_vma.file_pwm,
             mount_idx: old_vma.mount_idx,
             vm_flags: old_vma.vm_flags,

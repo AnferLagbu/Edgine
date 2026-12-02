@@ -424,8 +424,51 @@ fn handle_vma_fault_with_mm(
         return handle_file_fault(mm, vma, inode_id, info, aligned, user_cr3);
     }
 
-    if info.access.write && !vma.flags.contains(PageFlags::WRITABLE) {
+    if info.access.write && !vma.flags.contains(PageFlags::WRITABLE) && vma.anon_shared.is_none() {
         return do_cow_copy_with_mm(mm, vma, aligned, user_cr3);
+    }
+
+    // ── 匿名 MAP_SHARED: 从共享对象取页 ──
+    // 共享页不复制：对象按页内偏移持有唯一物理页，父子/多进程的 leaf 都映射到
+    // 同一帧。对象自身持一份引用，本 leaf 在映射前补一份，unmap 时由 leaf
+    // 拆除路径注销.
+    if let Some(shared) = vma.anon_shared.as_ref() {
+        if info.access.write && !vma.flags.contains(PageFlags::WRITABLE) {
+            return PfResult::SignalSegv;
+        }
+        if aligned < vma.start {
+            return PfResult::SignalSegv;
+        }
+        let delta = u64::try_from(aligned - vma.start).unwrap_or(u64::MAX);
+        let Some(object_offset) = vma
+            .offset
+            .checked_add(delta)
+            .and_then(|off| usize::try_from(off).ok())
+        else {
+            return PfResult::Oom;
+        };
+        let Some(phys) = shared.get_or_alloc(object_offset) else {
+            return PfResult::Oom;
+        };
+        // 同一 leaf 的重复缺页（如 TLB 竞态）不再重复计数.
+        if let Some(existing) = super::Vmm::get_physical_in_pml4(user_cr3, VirtAddr(aligned as u64))
+            && existing == phys
+        {
+            return PfResult::Fixed;
+        }
+        let pmm_inst = pmm::get_pmm();
+        if !pmm_inst.frame_inc(phys) {
+            return PfResult::Oom;
+        }
+        let flags = vma.flags | PageFlags::PRESENT;
+        crate::privileged::mm::Vmm::map_page_in_table(
+            user_cr3,
+            VirtAddr(aligned as u64),
+            phys,
+            flags,
+        );
+        PAGE_FAULT_COUNT.fetch_add(1, Ordering::Relaxed);
+        return PfResult::Fixed;
     }
 
     // ── 普通匿名页分配 ──

@@ -123,6 +123,19 @@ pub struct SharedFileRange {
     pub shared: bool,
 }
 
+/// fork 时从父进程 VMA 快照出的匿名共享区间.
+///
+/// 落在区间内的用户 leaf 已经映射到 `AnonShared` 对象持有的物理页；fork 只
+/// 补一份帧引用并保持原权限，不清写、不打 COW 标记。页表结构仍由
+/// `clone_child_user_half` 复制.
+#[derive(Clone, Copy)]
+pub struct SharedAnonRange {
+    /// 区间起始虚拟地址 (含).
+    pub start: u64,
+    /// 区间结束虚拟地址 (不含).
+    pub end: u64,
+}
+
 /// COW 感知的页表克隆: 共享用户空间物理页, 双方标记只读
 /// 相比 deep copy 版本, 该版本不分配新物理页, 也不复制数据
 ///
@@ -131,7 +144,7 @@ pub struct SharedFileRange {
 /// 函数返回前刷新全部 TLB 条目使被清除 WRITABLE 位的 PTE 失效。
 #[must_use]
 pub fn clone_user_page_table_cow(parent_pml4: u64) -> Option<u64> {
-    clone_user_page_table_cow_with_shared(parent_pml4, &[])
+    clone_user_page_table_cow_with_ranges(parent_pml4, &[], &[])
 }
 
 /// 带文件映射区间快照的 COW 感知克隆.
@@ -149,8 +162,18 @@ pub fn clone_user_page_table_cow_with_shared(
     parent_pml4: u64,
     shared_ranges: &[SharedFileRange],
 ) -> Option<u64> {
+    clone_user_page_table_cow_with_ranges(parent_pml4, shared_ranges, &[])
+}
+
+/// 文件映射 + 匿名共享区间的 COW 感知克隆.
+#[must_use]
+pub fn clone_user_page_table_cow_with_ranges(
+    parent_pml4: u64,
+    shared_ranges: &[SharedFileRange],
+    anon_ranges: &[SharedAnonRange],
+) -> Option<u64> {
     let guard = super::Vmm::acquire_lock();
-    let result = clone_user_page_table_cow_inner(parent_pml4, shared_ranges);
+    let result = clone_user_page_table_cow_inner(parent_pml4, shared_ranges, anon_ranges);
     super::Vmm::release_lock(guard);
     result
 }
@@ -158,6 +181,7 @@ pub fn clone_user_page_table_cow_with_shared(
 fn clone_user_page_table_cow_inner(
     parent_pml4: u64,
     shared_ranges: &[SharedFileRange],
+    anon_ranges: &[SharedAnonRange],
 ) -> Option<u64> {
     if parent_pml4 == 0 {
         return None;
@@ -230,6 +254,11 @@ fn clone_user_page_table_cow_inner(
             // fork: 父子各持引用 (每 leaf 一次), PMM 帧持有计数 +1
             let leaf_phys = PhysAddr(parent_pte & 0x000F_FFFF_FFFF_F000);
             pmm.frame_inc(leaf_phys);
+            // 匿名共享: 父子 leaf 已指向同一 `AnonShared` 物理页; 只补帧引用,
+            // 保持原权限, 不进入 COW.
+            if anon_range_for_va(va, anon_ranges).is_some() {
+                return;
+            }
             // 文件映射: 除帧计数 +1 外, 还要补登页缓存映射持有 (与子进程
             // unmap 侧的 pcache_release_for_va 配对). 私有映射继续走 COW;
             // MAP_SHARED 页不进入 COW, 子页表在阶段 1 已原值复制, 父子两侧
@@ -440,6 +469,11 @@ fn clone_child_pt(parent_pde: u64, child_pd_virt: *mut u64, k: usize) -> Option<
 
 /// 返回包含 `va` 的文件映射快照区间.
 fn file_range_for_va(va: u64, ranges: &[SharedFileRange]) -> Option<&SharedFileRange> {
+    ranges.iter().find(|r| va >= r.start && va < r.end)
+}
+
+/// 返回包含 `va` 的匿名共享快照区间.
+fn anon_range_for_va(va: u64, ranges: &[SharedAnonRange]) -> Option<&SharedAnonRange> {
     ranges.iter().find(|r| va >= r.start && va < r.end)
 }
 

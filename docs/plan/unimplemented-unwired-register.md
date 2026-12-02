@@ -2,7 +2,7 @@
 
 > 这是跨子系统的统一登记册，不是 BPF 单册。每个子系统一个 `##` 节，条目编号用 `<子系统前缀>-NN`；`[]` = 未关闭，关闭必须同时给出代码、测试和文档契约三面证据。
 >
-> 当前已登记：**BPF**（B-01..B-17）、**MM**（MM-01）。后续其他子系统的记录直接在本册末尾追加新节，不再另开单册。
+> 当前已登记：**BPF**（B-01..B-17）、**MM**（MM-01、MM-02）。后续其他子系统的记录直接在本册末尾追加新节，不再另开单册。
 >
 > BPF 当前是**封闭的解释器子集**：Hash/Array map、6 个 helper、3 个 prog type 枚举，能创建 map、加载并验证程序，但没有完整的挂载/执行闭环。若目标是运行真实 Linux eBPF 工具链，先做 ABI 对齐（B-01）；若目标是内部探针，应按私有 ABI 收口，并删掉会误导的 Linux 兼容面。
 
@@ -164,12 +164,19 @@
 
 | 编号 | 条目 | 类型 | 影响 |
 | --- | --- | --- | --- |
-| MM-01 | 匿名 `MAP_SHARED` 未实现（入口 fail-closed） | 0.1 发布阻塞/兼容性缺口 | 依赖匿名共享 IPC 的 Linux 程序在 `mmap` 处失败；用户已裁定 0.1 转实装 |
+| MM-01 | 匿名 `MAP_SHARED` 已转实装（0.1 功能闭） | 0.1 发布阻塞（待帧计数） | QEMU 父子写读 e2e 通过；退出帧计数留 R5-2；独立 `munmap` 归 `MM-02` |
+| MM-02 | fork 后独立 `munmap` / VMA 描述符未分离 | 后置（M2 架构限制） | VMA 跨 fork 共享，任一侧 `munmap` 会影响双方；需 `dup_mm` |
 
 ### 匿名共享映射
 
-- **MM-01 匿名 `MAP_SHARED` 未实现（入口 fail-closed）**
-  - 描述：**未实现（兼容性缺口，0.1 发布阻塞）**。用户已把既有“暂不实现”裁定覆盖为“0.1 转实装”，施工编排见 [v0.1-release-closure.md](./v0.1-release-closure.md) 的 R1-3 与 §4。`mmap` 匿名分支在构造 `Vma::new` 之前检查 `MAP_SHARED`，命中直接返回 `ENOTSUP`；当前没有 shmem 对象、没有跨进程共享匿名页、没有 `fork` 后的共享视图。Linux/BSD 扩展用法 `MAP_SHARED|MAP_ANONYMOUS` 的典型消费者（Python `multiprocessing` 的共享 arena、nginx `ngx_shm_alloc` 在 `MAP_ANON` 平台上的共享区、父进程 fork 前建共享结构再交给子进程的 C 程序）会在 `mmap` 处失败；文件后端 `MAP_SHARED` + `msync` 不受影响，`MAP_PRIVATE|MAP_ANONYMOUS`（malloc / 线程栈 / JIT）也不受影响。
-  - 方案：按最小 shmem 对象实现：匿名页对象 + 引用计数/生命周期 + `fork` 共享（跳过 COW）+ `munmap`/进程退出释放 + `msync` no-op。禁止静默降级为 `shared=false` 私有映射。只做单进程内共享不算关闭，必须满足 IPC 语义。**关闭验收** = 至少一个双进程（fork 后父子）写读可见的 e2e + 私有映射仍隔离的负测试 + `msync` 不破坏的负测试 + 文档契约同步；边界 = 无 swap、无文件后端、`mremap` 未实现时显式 `ENOTSUP`。
-  - 状态：[]（0.1 发布阻塞，施工中）
-  - 详情：入口见 [src/kernel/functions/mm/mmap.rs](../../src/kernel/functions/mm/mmap.rs) 匿名分支；契约锁见 [host-tests/tests/mmap_msync_contract_test.rs](../../host-tests/tests/mmap_msync_contract_test.rs)；依赖扫描读数 `other/build/p8d_anonshared_scan.log`；施工设计与验收矩阵见 [v0.1-release-closure.md](./v0.1-release-closure.md) §4；生态影响示例（nginx / Python）不是本仓验收依赖。
+- **MM-01 匿名 `MAP_SHARED` 已转实装（0.1 范围）**
+  - 描述：**0.1 范围已闭**。用户已把既有“暂不实现”裁定覆盖为“0.1 转实装”，施工编排见 [v0.1-release-closure.md](./v0.1-release-closure.md) 的 R1-3 与 §4。当前 `mmap` 匿名分支对 `MAP_SHARED` 创建 `AnonShared` 对象并绑定到 VMA；缺页从对象取同一物理页；`fork` 页表克隆对共享区间只加 leaf 帧引用、跳过 COW；`munmap`/进程退出随 VMA 的 `Arc` 归零释放；`msync` 对匿名共享校验范围后 no-op。已通过：QEMU 30s 启动的父子写读 e2e（含 fork 前已触页与 fork 后子进程首次触页）、`MAP_PRIVATE` COW 隔离负测试、`msync` no-op 不破坏数据、两页共享映射解除；日志 `other/build/log/anon_shared_boot3.log` 打印 `[ANONSHARED] PASS`，无 panic。退出无泄漏尚未做帧计数专项读数，留 R5-2 门禁观测。M2 的 VMA 列表仍跨 fork 共享，独立 `munmap` 另立 `MM-02`，0.1 不宣称完整 Linux `munmap` 语义。
+  - 方案：最小 shmem 对象 + 引用计数/生命周期 + `fork` 共享（跳过 COW）+ `munmap`/进程退出释放 + `msync` no-op。禁止静默降级为 `shared=false` 私有映射。**关闭验收** = 至少一个双进程（fork 后父子）写读可见的 e2e + 私有映射仍隔离的负测试 + `msync` 不破坏的负测试 + 文档契约同步；边界 = 无 swap、无文件后端、`mremap` 扩容显式 `ENOTSUP`、独立 `munmap` 归 `MM-02`。
+  - 状态：[~]（0.1 功能与 e2e 已闭；待 R5-2 退出帧计数；独立 `munmap` 由 `MM-02` 后置）
+  - 详情：对象见 [src/kernel/privileged/mm/anon_shared.rs](../../src/kernel/privileged/mm/anon_shared.rs)；入口见 [src/kernel/functions/mm/mmap.rs](../../src/kernel/functions/mm/mmap.rs) 匿名分支；缺页见 [src/kernel/privileged/mm/page_fault.rs](../../src/kernel/privileged/mm/page_fault.rs)；fork 共享见 [src/kernel/privileged/mm/cow.rs](../../src/kernel/privileged/mm/cow.rs) 与 [src/kernel/privileged/proc/proc_ops.rs](../../src/kernel/privileged/proc/proc_ops.rs)；契约锁见 [host-tests/tests/mmap_msync_contract_test.rs](../../host-tests/tests/mmap_msync_contract_test.rs)；施工设计与验收矩阵见 [v0.1-release-closure.md](./v0.1-release-closure.md) §4。
+
+- **MM-02 fork 后独立 `munmap` / VMA 描述符未分离**
+  - 描述：**后置（M2 架构限制）**。fork 子进程按指针继承父进程的 `MmStruct`，VMA 列表不复制；因此任一进程 `munmap` 会移除双方共享的 VMA 描述符，另一侧随后访问会缺 VMA。Linux 语义要求 fork 后地址空间描述符独立，需 `dup_mm` 级改造。
+  - 方案：另立 `dup_mm` 工程：fork 时复制 VMA 列表与 brk/mmap 元数据，页表仍 COW；匿名共享对象按 `Arc` 加引用。触发条件：出现依赖“fork 后一侧独立 `munmap`、另一侧继续使用”的真实用户态程序，或 0.1 对外宣称完整 `munmap` 语义前。
+  - 状态：[~]（后置；触发条件见上）
+  - 详情：M2 语义见 [docs/explain/explain-address-space.md](../explain/explain-address-space.md)；fork 继承点见 [src/kernel/privileged/proc/process.rs](../../src/kernel/privileged/proc/process.rs) 的 `inherit_mm_from`；`mm_release` 见 [src/kernel/privileged/mm/vma.rs](../../src/kernel/privileged/mm/vma.rs)。

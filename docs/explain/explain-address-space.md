@@ -22,6 +22,16 @@
 
 缺页与 VMA 系统调用经当前任务的 `Process.mm` 取 mm。该借用成立的依据是：**当前任务自身持有一份 mm 引用**，只要任务还在运行，计数就不会归零，对象不会被 `mm_release` 回收。`fork` 出的子进程与 `CLONE_VM` 线程各自持有独立引用，先退出的一方只减计数。
 
+## 匿名共享映射（0.1）
+
+`mmap(MAP_SHARED | MAP_ANONYMOUS)` 不再 fail-closed，而是绑定一个 `AnonShared` 对象：
+
+- **对象**：`AnonShared { len, pages: BTreeMap<页内偏移, PhysAddr> }`，按需分配零页；对象自身对每页持一份 PMM 引用，每个用户页表 leaf 另持一份。
+- **缺页**：按 `VMA.offset + (fault_va - VMA.start)` 取对象页；首次访问分配并清零，后续父子/多进程命中同一物理页；不复制、不标 COW。
+- **fork**：M2 仍共享 `MmStruct` 与 VMA 列表；页表克隆对匿名共享区间只 `frame_inc` 子 leaf，跳过 COW 只读化。父子写读可见依赖同一物理页，不依赖对象引用计数复制。
+- **释放**：`munmap`/进程退出移除 VMA，`Arc<AnonShared>` 归零时对象归还自身那份页引用；各页表 leaf 拆除时再各归还一份。
+- **边界**：无 swap、无文件后端；`msync` 对匿名共享是合法 no-op（校验范围后返回 0）；`mremap` 扩容显式 `ENOTSUP`；独立 `munmap` 受 VMA 跨 fork 共享限制，见 `docs/plan/unimplemented-unwired-register.md` 的 `MM-02`。
+
 ## 边界（不在本层解决）
 
 - **VMA 列表仍跨 fork 共享**：子进程 `mmap`/`brk` 会改动父进程看到的描述符。这是 M2「B 相对完整」的既定语义，M5 只补所有权注销，不改共享策略；要改成 Linux `dup_mm` 语义需另立工程（含 COW 化的 VMA 容器）。

@@ -223,6 +223,8 @@ pub use vmm::Aarch64Vmm as Vmm;
 
 /// 全局分配器尾随元数据布局算式 (对齐偏移 / 页数, host 可单测)
 pub mod alloc_meta;
+/// MM-01: 匿名 `MAP_SHARED` 共享页对象.
+pub mod anon_shared;
 /// T-02: 物理页帧分配决策 trait
 pub mod alloc_trait;
 pub mod api;
@@ -230,7 +232,8 @@ pub mod arch;
 pub mod copy_user;
 pub mod cow;
 
-pub use cow::SharedFileRange;
+pub use anon_shared::AnonShared;
+pub use cow::{SharedAnonRange, SharedFileRange};
 pub mod cross_process;
 /// 跨架构共用的 TLB shootdown 延迟释放机制 (x86_64 与 aarch64 共用, 禁平行实现)
 pub(crate) mod deferred_free;
