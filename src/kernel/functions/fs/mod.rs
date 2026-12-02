@@ -306,7 +306,7 @@ pub use api::{
     vfs_read_safe, vfs_readdir, vfs_readlink, vfs_rename, vfs_rmdir, vfs_seek, vfs_set_cwd,
     vfs_stat, vfs_stat_internal, vfs_symlink, vfs_sync, vfs_truncate_internal, vfs_umount,
     vfs_unlink, vfs_unlink_safe, vfs_utimensat_safe, vfs_write, vfs_write_internal,
-    vfs_write_kernel, vfs_write_pod, vfs_write_safe,
+    vfs_write_kernel, vfs_write_pod, vfs_write_safe, vfs_writeback_inode,
 };
 pub use flock::{
     F_GETLK, F_SETLK, F_SETLKW, FlockResult, PosixLockConflict, PosixLockResult, flock_release_fd,
@@ -440,6 +440,7 @@ mod tests {
     fn test_fd_mmap_backing_downstream() {
         use crate::functions::fs::ramfs_core::{RAMFS_DATA, init as ramfs_init};
         use crate::functions::fs::{api, vfs_get_fd_handle};
+        use crate::privileged::mm::PAGE_SIZE;
 
         let _lock = FS_GLOBAL_TEST_LOCK.lock();
         crate::functions::fs::init();
@@ -459,6 +460,11 @@ mod tests {
 
             let fd = api::vfs_open_safe("/fd_down_t", 0, 0);
             assert!(fd >= 0, "open /fd_down_t 应成功");
+            assert_eq!(
+                api::vfs_write_kernel(fd as u32, b"hello"),
+                5,
+                "写入初始内容"
+            );
 
             // 下游消费者: mmap 文件映射的后端凭据 — 未接线时为 ENODEV ⇒ mmap 拒绝
             let backing = crate::functions::mm::mmap::fd_mmap_backing(fd)
@@ -475,6 +481,29 @@ mod tests {
                 vfs_get_fd_handle(fd as usize).is_some(),
                 "per-process fd 表条目应存在"
             );
+
+            // msync 写回底层: 按 (mount_idx, inode_id) 写回, 且按当前文件大小截断.
+            // 判别力: 直接 Inode::write 整页会把 5 字节文件扩到 4096 字节.
+            let mut page = alloc::vec![0u8; crate::functions::intcast::usize_from_u64(PAGE_SIZE)];
+            page[..5].copy_from_slice(b"world");
+            assert_eq!(
+                vfs_writeback_inode(backing.mount_idx, backing.inode_id, 0, &page, 0),
+                5,
+                "写回长度须按文件大小截断"
+            );
+            assert_eq!(api::vfs_seek_safe(fd as u32, 0, 0), 0, "回卷 fd 偏移");
+            let mut readback = [0u8; 8];
+            assert_eq!(
+                api::vfs_read_kernel(fd as u32, &mut readback),
+                5,
+                "按 fd 读回"
+            );
+            assert_eq!(&readback[..5], b"world", "写回内容必须落盘");
+            let size = RAMFS_DATA
+                .lock()
+                .get_file_size(node_id)
+                .expect("文件应存在");
+            assert_eq!(size, 5, "末页写回不得扩展文件");
 
             assert_eq!(api::vfs_close_safe(fd as u32), 0, "close 应成功");
         });

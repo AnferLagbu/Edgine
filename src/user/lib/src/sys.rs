@@ -2048,6 +2048,12 @@ pub fn tgkill(tgid: i32, thread_id: i32, sig: i32) -> i64 {
 
 pub const SYS_MMAP: u64 = 9;
 pub const SYS_MUNMAP: u64 = 11;
+pub const SYS_MSYNC: u64 = 26;
+
+// msync 标志 (Linux asm-generic 值域)
+pub const MS_ASYNC: i32 = 0x01;
+pub const MS_INVALIDATE: i32 = 0x02;
+pub const MS_SYNC: i32 = 0x04;
 
 // 保护位 (Linux asm-generic 值域, 与内核 functions::mm::mmap 的 prot_to_vma_flags 对齐)
 pub const PROT_READ: i32 = 0x1;
@@ -2089,4 +2095,12 @@ pub fn munmap(addr: u64, len: u64) -> i64 {
     // SAFETY: S 类 — addr / len 是先前 mmap 返回的区间数值, 本层不解引用;
     // 内核按该数值区间解除页表映射.
     unsafe { sys2(SYS_MUNMAP, addr, len) }
+}
+
+/// `msync(addr, len, flags)` — 把共享文件映射的脏页写回文件, 成功返 0.
+#[must_use]
+pub fn msync(addr: u64, len: u64, flags: i32) -> i64 {
+    // SAFETY: S 类 — addr / len / flags 全是数值; 本层不解引用用户内存,
+    // 内核只遍历该进程 VMA 并把 Page Cache 页写回文件.
+    unsafe { sys3(SYS_MSYNC, addr, len, arg_bits(i64::from(flags))) }
 }

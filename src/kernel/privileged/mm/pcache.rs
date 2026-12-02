@@ -364,6 +364,21 @@ pub fn pcache_retain_if_cached(inode_id: u32, page_index: u64, phys: u64) -> boo
     false
 }
 
+/// 查询缓存页是否被标记为脏 (`MAP_SHARED` 可写映射建立过).
+///
+/// 当前没有硬件脏位消费面, `dirty` 的语义是「该页可能被写过」的保守标记:
+/// 可写共享映射的页在第一次建立映射时置位, 之后**不因 msync 写回而清除**
+/// (清除后同一映射上的后续写入不会再触发缺页, 无法重新置位 ⇒ 会漏写).
+/// `msync` 因此只把 `dirty == true` 的页写回, 且同一页的后续 `msync` 仍会再写.
+pub fn pcache_is_dirty(inode_id: u32, page_index: u64) -> bool {
+    let idx = pcache_hash(inode_id, page_index);
+    let guard = PAGE_CACHE[idx].lock();
+    guard
+        .entries
+        .iter()
+        .any(|e| e.occupied && e.inode_id == inode_id && e.page_index == page_index && e.dirty)
+}
+
 /// 标记脏页 (`MAP_SHARED` 写入后调用)
 pub fn pcache_mark_dirty(inode_id: u32, page_index: u64) {
     let idx = pcache_hash(inode_id, page_index);

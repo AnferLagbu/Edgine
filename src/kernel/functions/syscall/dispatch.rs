@@ -1305,8 +1305,8 @@ fn dispatch_net_msg(num: u64, args: [u64; 6]) -> Option<i64> {
 fn dispatch_mm(num: u64, args: [u64; 6]) -> Option<i64> {
     use crate::functions::syscall::types::{
         SYS_BRK, SYS_GET_MEMPOLICY, SYS_GETCPU, SYS_MADVISE, SYS_MBIND, SYS_MIGRATE_PAGES,
-        SYS_MINCORE, SYS_MLOCK, SYS_MLOCKALL, SYS_MMAP, SYS_MPROTECT, SYS_MREMAP, SYS_MUNLOCK,
-        SYS_MUNLOCKALL, SYS_MUNMAP, SYS_SET_MEMPOLICY, SYS_USERFAULTFD,
+        SYS_MINCORE, SYS_MLOCK, SYS_MLOCKALL, SYS_MMAP, SYS_MPROTECT, SYS_MREMAP, SYS_MSYNC,
+        SYS_MUNLOCK, SYS_MUNLOCKALL, SYS_MUNMAP, SYS_SET_MEMPOLICY, SYS_USERFAULTFD,
     };
     let [a0, a1, a2, a3, a4, a5] = args;
 
@@ -1329,6 +1329,7 @@ fn dispatch_mm(num: u64, args: [u64; 6]) -> Option<i64> {
             a5,
         ),
         SYS_MUNMAP => crate::functions::mm::mmap::munmap_syscall_entry(a0, a1),
+        SYS_MSYNC => crate::functions::mm::mmap::msync_syscall_entry(a0, a1, a2),
         SYS_MREMAP => {
             // mremap (DECISION-J 第十八批: 自 privileged dispatch 迁入, 策略主体本就在 functions)
             use crate::privileged::mm::vma_get_current_mm;

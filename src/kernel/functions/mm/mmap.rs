@@ -375,6 +375,121 @@ fn release_file_pages(mm: &MmStruct, start: usize, end: usize, cr3: u64) {
 }
 
 // ============================================================================
+// msync 策略实现
+// ============================================================================
+
+/// `MS_ASYNC`: 请求异步写回 (当前实现同步完成, 语义上不阻塞等待设备).
+pub const MS_ASYNC: i32 = 0x01;
+/// `MS_INVALIDATE`: 使其它映射的缓存副本失效 (统一 Page Cache 下无需额外动作).
+pub const MS_INVALIDATE: i32 = 0x02;
+/// `MS_SYNC`: 请求同步写回并等待完成.
+pub const MS_SYNC: i32 = 0x04;
+
+/// 执行 msync 系统调用: 把共享文件映射的脏页写回文件.
+///
+/// 语义边界:
+/// - 只处理 `MAP_SHARED` 的文件 VMA; 只读别名也处理 (同一 inode/page 可能由
+///   另一可写映射置脏, 是否写回由 Page Cache 脏位决定). `MAP_PRIVATE` / 匿名
+///   映射按 POSIX 允许 no-op (私有页不写回文件).
+/// - `MS_ASYNC` 与 `MS_SYNC` 都走同一条同步写回路径: 当前没有异步回写线程,
+///   `MS_ASYNC` 仅表示调用方不要求等待, 同步完成不违反该契约.
+/// - `MS_INVALIDATE` 接受但无需动作: 所有映射共享同一份 Page Cache 帧,
+///   不存在需要失效的私有缓存副本.
+/// - `dirty` 是保守的"可能写过"标记 (无硬件脏位); 本函数**不清除**它,
+///   否则同一映射后续写入不会再次缺页, 无法重新置位而漏写. 因此同一页
+///   在后续 `msync` 中仍会被再写一次.
+///
+/// # Errors
+///
+/// - `addr` 未按页对齐、`MS_ASYNC`/`MS_SYNC` 未二选一、或含未知标志 → `EINVAL`
+/// - 区间不是完整映射 (存在空洞或越过地址空间) → `ENOMEM`
+/// - Page Cache 读取或 inode 写回失败 → `EIO`
+pub fn msync_syscall(mm: &MmStruct, addr: u64, length: u64, flags: i32) -> Result<(), Errno> {
+    let page_size = crate::functions::intcast::usize_from_u64(PAGE_SIZE);
+    if !addr.is_multiple_of(PAGE_SIZE) {
+        return Err(Errno::Einval);
+    }
+    let sync_requested = flags & MS_SYNC != 0;
+    let async_requested = flags & MS_ASYNC != 0;
+    let allowed = MS_ASYNC | MS_INVALIDATE | MS_SYNC;
+    if sync_requested == async_requested || flags & !allowed != 0 {
+        return Err(Errno::Einval);
+    }
+    if length == 0 {
+        return Ok(());
+    }
+
+    let start = crate::functions::intcast::usize_from_u64(addr);
+    let len = crate::functions::intcast::usize_from_u64(length);
+    let len_aligned = len.checked_add(page_size - 1).ok_or(Errno::Enomem)? & !(page_size - 1);
+    let end = start.checked_add(len_aligned).ok_or(Errno::Enomem)?;
+
+    // 先快照并校验覆盖: VMA 锁内不做 VFS I/O / 分配, 避免把 VMA_LOCK 带进
+    // 文件系统锁序. 区间必须被 VMA 完整覆盖, 否则按 Linux 口径返回 ENOMEM.
+    let mut vmas: alloc::vec::Vec<Vma> = mm.vmas.lock().iter().cloned().collect();
+    vmas.sort_by_key(|vma| vma.start);
+    let mut covered = start;
+    for vma in &vmas {
+        if vma.end <= covered {
+            continue;
+        }
+        if vma.start > covered {
+            break;
+        }
+        covered = vma.end;
+        if covered >= end {
+            break;
+        }
+    }
+    if covered < end {
+        return Err(Errno::Enomem);
+    }
+
+    // 只保留与请求区间相交的可写共享文件 VMA; 逐页写回其 Page Cache 脏页.
+    let mut page_buf = alloc::vec![0u8; page_size];
+    for vma in &vmas {
+        if vma.kind != VmaType::FileBacked || !vma.shared {
+            continue;
+        }
+        let Some(inode_id) = vma.inode_id else {
+            continue;
+        };
+        let range_start = vma.start.max(start);
+        let range_end = vma.end.min(end);
+        if range_start >= range_end {
+            continue;
+        }
+        let mut va = range_start;
+        while va < range_end {
+            let file_offset = vma.offset + (va - vma.start) as u64;
+            let page_index = file_offset / PAGE_SIZE;
+            if crate::privileged::mm::pcache::pcache_is_dirty(inode_id, page_index) {
+                if !crate::privileged::mm::pcache::pcache_read_to_slice(
+                    inode_id,
+                    page_index,
+                    &mut page_buf,
+                ) {
+                    return Err(Errno::Eio);
+                }
+                let written = crate::functions::fs::vfs_writeback_inode(
+                    vma.mount_idx,
+                    inode_id,
+                    file_offset,
+                    &page_buf,
+                    vma.file_pwm,
+                );
+                if written < 0 {
+                    return Err(Errno::Eio);
+                }
+            }
+            va += page_size;
+        }
+    }
+
+    Ok(())
+}
+
+// ============================================================================
 // mprotect 策略实现
 // ============================================================================
 
@@ -495,6 +610,19 @@ pub fn munmap_syscall_entry(addr: u64, size: u64) -> i64 {
     }
 }
 
+/// msync syscall 策略入口
+#[must_use]
+pub fn msync_syscall_entry(addr: u64, size: u64, flags: u64) -> i64 {
+    let flags = crate::functions::intcast::low_i32_from_u64(flags);
+    let Some(mm) = crate::privileged::mm::vma_get_current_mm() else {
+        return Errno::Enomem.as_ret();
+    };
+    match msync_syscall(mm, addr, size, flags) {
+        Ok(()) => 0,
+        Err(e) => e.as_ret(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -544,6 +672,63 @@ mod tests {
         assert!(
             mm.vmas.lock().is_empty(),
             "拒绝后不得留下任何 VMA (静默私有会在这里留下一条 shared=false 的条目)"
+        );
+    }
+
+    #[test]
+    fn test_msync_rejects_bad_arguments() {
+        let _ = crate::privileged::boot::init();
+        let mm = MmStruct::new();
+        let base = 0x60_0000u64;
+        assert_eq!(
+            msync_syscall(&mm, base + 1, PAGE_SIZE, MS_SYNC),
+            Err(Errno::Einval),
+            "addr 未页对齐必须 EINVAL"
+        );
+        assert_eq!(
+            msync_syscall(&mm, base, PAGE_SIZE, 0),
+            Err(Errno::Einval),
+            "MS_ASYNC/MS_SYNC 必须二选一"
+        );
+        assert_eq!(
+            msync_syscall(&mm, base, PAGE_SIZE, MS_SYNC | MS_ASYNC),
+            Err(Errno::Einval),
+            "MS_ASYNC 与 MS_SYNC 不得同时置位"
+        );
+        assert_eq!(
+            msync_syscall(&mm, base, PAGE_SIZE, 0x08),
+            Err(Errno::Einval),
+            "未知标志必须 EINVAL"
+        );
+        assert_eq!(
+            msync_syscall(&mm, base, PAGE_SIZE, MS_SYNC),
+            Err(Errno::Enomem),
+            "未映射区间必须 ENOMEM"
+        );
+    }
+
+    #[test]
+    fn test_msync_shared_mapping_without_cache_page_is_noop() {
+        let _ = crate::privileged::boot::init();
+        let mm = MmStruct::new();
+        let page = crate::functions::intcast::usize_from_u64(PAGE_SIZE);
+        let base = 0x70_0000usize;
+        mm.insert_vma(Vma::file_backed(&FileBackedVma {
+            start: base,
+            end: base + page,
+            flags: VmaFlags::USER | VmaFlags::PRESENT | VmaFlags::WRITABLE,
+            offset: 0,
+            inode_id: 0xDEAD,
+            pwm: 0,
+            shared: true,
+            mount_idx: None,
+        }))
+        .expect("插入文件 VMA");
+
+        assert_eq!(
+            msync_syscall(&mm, base as u64, PAGE_SIZE, MS_SYNC),
+            Ok(()),
+            "VMA 完整覆盖但 Page Cache 无脏页时应为成功 no-op"
         );
     }
 

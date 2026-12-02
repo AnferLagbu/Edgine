@@ -75,6 +75,8 @@ pub const SYS_MMAP: u64 = 9;
 pub const SYS_MPROTECT: u64 = 10;
 /// `SYS_MUNMAP` — 解除内存映射
 pub const SYS_MUNMAP: u64 = 11;
+/// `SYS_MSYNC` — 把共享文件映射的脏页写回文件
+pub const SYS_MSYNC: u64 = 26;
 /// `SYS_BRK` — 调整进程数据段上界
 pub const SYS_BRK: u64 = 12;
 
@@ -974,6 +976,7 @@ const _: () = {
         SYS_MMAP,
         SYS_MPROTECT,
         SYS_MUNMAP,
+        SYS_MSYNC,
         SYS_BRK,
         SYS_RT_SIGACTION,
         SYS_RT_SIGPROCMASK,

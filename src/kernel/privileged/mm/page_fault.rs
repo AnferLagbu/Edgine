@@ -540,9 +540,9 @@ fn handle_file_fault(
         );
 
         // 共享可写页一旦建立映射, 后续写入不再触发缺页; 当前内核没有硬件脏位
-        // 消费面, 也没有 msync/writeback 路径. 因此这里在"建立可写共享映射"
-        // 时保守标脏: dirty = "该页可能被写过". 只读共享映射不标脏.
-        // 这保证将来接上写回消费者时不会漏掉任何写过页 (最多多写回未改页).
+        // 消费面. 因此这里在"建立可写共享映射"时保守标脏: dirty = "该页可能
+        // 被写过". 只读共享映射不标脏; msync 消费该标记写回文件, 且写回后不
+        // 清标 (清掉后同一映射的后续写入不再缺页, 无法重新置位 ⇒ 漏写).
         if vma.flags.contains(PageFlags::WRITABLE) {
             super::pcache::pcache_mark_dirty(inode_id, page_index);
         }

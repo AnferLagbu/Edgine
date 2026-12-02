@@ -14,7 +14,8 @@ use super::open_file_table::OPEN_FILE_TABLE;
 use super::open_guard::{OpenSource, authorize_open};
 use super::vfs_manager::VFS_MANAGER;
 use super::vfs_types::{
-    KernelError, OpenFile, VFS_MAX_PATH, VfsDirEntry, VfsOpenFlags, VfsSeekWhence, VfsStat,
+    FileSystem, KernelError, OpenFile, VFS_MAX_PATH, VfsDirEntry, VfsOpenFlags, VfsSeekWhence,
+    VfsStat,
 };
 use crate::privileged::fd_notify;
 use crate::privileged::mm::{PAGE_SIZE, pcache};
@@ -385,6 +386,19 @@ pub fn vfs_read_kernel(fd: u32, dst: &mut [u8]) -> i32 {
     vfs_read_slice(fd, dst)
 }
 
+/// 按挂载点索引取已挂载的 `FileSystem` (调用方持有返回的 `'static` 引用).
+///
+/// 单点封装 `VFS_MANAGER.mounts` 取锁: 按 inode 寻址的读写路径共用, 避免
+/// 每新增一个 helper 就多一处未分类取锁点.
+fn fs_for_mount(mount_idx: Option<usize>) -> Option<&'static dyn FileSystem> {
+    let mount_idx = mount_idx?;
+    let mounts = VFS_MANAGER.mounts.lock();
+    match mounts.get(mount_idx) {
+        Some(m) if m.used => m.get_fs(),
+        _ => None,
+    }
+}
+
 /// 按 `inode_id` 直接读取文件数据 (B2: mmap prewarm 用)
 ///
 /// 区别于 `vfs_read_internal`: 不依赖 fd, 而是按 inode 寻址.
@@ -410,19 +424,57 @@ pub fn vfs_pread_inode(
     // 非 RamFS (EGFS/DevFS 等) 挂载 mmap 时无法工作. 现按 mount_idx
     // 派发, 无挂载则返回 -1 (EIO). mmap prewarm 由 page_fault 传入
     // vma.mount_idx (mmap 时已解析).
+    let Some(fs) = fs_for_mount(mount_idx) else {
+        return -1;
+    };
+    fs.fs_pread_inode(node_id, file_offset, dst, SubjectId::new(pwm))
+        .map_or(-1, crate::functions::intcast::low_i32_from_usize)
+}
+
+/// 按 `inode_id` 把一段页缓存数据写回文件 (msync 写回路径).
+///
+/// 与 [`vfs_pread_inode`] 对称: 不依赖 fd, 按挂载点 + inode 直接寻址.
+/// `src` 通常是一页 `PAGE_SIZE` 数据; 写入长度按当前文件大小截断, 避免
+/// 文件末页因页粒度写回而被意外扩到页边界.
+///
+/// 返回: 实际写回的字节数, 负数表示错误; `0` 表示偏移已在文件末尾之外.
+#[must_use]
+pub fn vfs_writeback_inode(
+    mount_idx: Option<usize>,
+    node_id: u32,
+    file_offset: u64,
+    src: &[u8],
+    pwm: u64,
+) -> i32 {
     let Some(mount_idx) = mount_idx else {
         return -1;
     };
-    let fs = {
-        let mounts = VFS_MANAGER.mounts.lock();
-        match mounts.get(mount_idx) {
-            Some(m) if m.used => m.get_fs(),
-            _ => return -1,
-        }
+    let Ok(mount_idx_u32) = u32::try_from(mount_idx) else {
+        return -1;
     };
-    let Some(fs) = fs else { return -1 };
-    fs.fs_pread_inode(node_id, file_offset, dst, SubjectId::new(pwm))
-        .map_or(-1, crate::functions::intcast::low_i32_from_usize)
+    let Some(fs) = fs_for_mount(Some(mount_idx)) else {
+        return -1;
+    };
+    let Some(inode) = fs.fs_resolve_inode(node_id, mount_idx_u32) else {
+        return -1;
+    };
+    let size = match inode.stat(pwm) {
+        Ok(stat) => u64::from(stat.size),
+        Err(_) => return -1,
+    };
+    if file_offset >= size {
+        return 0;
+    }
+    let writable = core::cmp::min(
+        src.len(),
+        crate::functions::intcast::usize_from_u64(size - file_offset),
+    );
+    match inode.write(file_offset, &src[..writable], pwm) {
+        Ok(n) if n == writable => crate::functions::intcast::low_i32_from_usize(n),
+        // 短写/零写意味着文件系统没有完整落盘; 若静默返回部分长度, msync 会把
+        // 半页当成功. 统一返回 -1, 由 msync 映射为 EIO.
+        _ => -1,
+    }
 }
 
 /// 截断 fd 对应文件到 `size` 字节.
