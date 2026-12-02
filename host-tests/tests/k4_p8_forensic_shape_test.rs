@@ -65,7 +65,7 @@ fn clear_tid_ring_precedes_user_write() {
 }
 
 #[test]
-fn p8_dump_is_low_rip_gated_and_uses_usercopy() {
+fn p8_dump_is_low_rip_gated_and_uses_phys_read() {
     let table = code_only(&read_src("src/kernel/privileged/idt/table.rs"));
     assert_contains(
         &table,
@@ -80,15 +80,25 @@ fn p8_dump_is_low_rip_gated_and_uses_usercopy() {
     let forensic = code_only(&read_src("src/kernel/privileged/idt/forensic.rs"));
     assert_contains(
         &forensic,
-        "copy_from_user(&mut below, rsp - 64, 64)",
-        "故障栈下方（ret 弹出的返回地址）必须走 copy_from_user",
+        "fn p8_dump_stack(root: u64, rsp: u64)",
+        "故障栈窗口必须由独立 helper 读取",
     );
     assert_contains(
         &forensic,
-        "copy_from_user(&mut above, rsp, 64)",
-        "故障栈上方必须走 copy_from_user",
+        "let read_phys = |va: u64| -> u64",
+        "故障栈必须经页表翻译后直读物理帧",
     );
-    assert_contains(&forensic, "if below_ok", "栈读取失败必须显式 NA，不得静默");
+    assert_contains(
+        &forensic,
+        "core::ptr::read_volatile(",
+        "物理帧读取必须是 volatile，避免编译器合并/省略取证读",
+    );
+    assert!(
+        !forensic.contains("copy_from_user"),
+        "故障栈读取不得走 copy_from_user：页缺失会清零整页，抹掉待取证旧栈"
+    );
+    assert_contains(&forensic, "if rsp >= 64", "栈下方窗口必须防下溢");
+    assert_contains(&forensic, "field(b\"q\", word)", "栈字必须逐字打印");
 }
 
 #[test]

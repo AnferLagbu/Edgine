@@ -253,9 +253,10 @@ impl ExceptionHandler for PageFaultHandler {
         //
         // 正常路径由 uaccess 写前预检 (`page_fault::validate_user_writable`) 主动破 COW,
         // 不应走到这里; 本支路只兜底“预检与 store 之间另一线程 mprotect/COW 竞态”.
-        // 判据仍是同 EL 写 + present + 用户半区 + 用户 leaf/只读/帧带 COW 标记, 全在
-        // `break_cow_for_kernel_page` 内收窄; 命中即破 COW 返回重试, 不命中仍按内核缺陷
-        // panic —— 不把未映射/真只读的竞态静默吞掉.
+        // 判据仍是同 EL 写 + present + 用户半区, 页侧再由
+        // `break_cow_for_kernel_page` 收窄为二选一: 页表已可写 ⇒ 他核破 COW 后本核
+        // TLB 陈旧 (刷本页重试); 页表只读 + 帧带 COW 标 ⇒ 真 COW 待破. 命中即返回
+        // 重试, 不命中仍按内核缺陷 panic —— 不把未映射/真只读的竞态静默吞掉.
         #[cfg(target_arch = "x86_64")]
         {
             // SAFETY: `frame` 由 trait 契约保证指向完整对齐的异常帧; 只读错误码字段.

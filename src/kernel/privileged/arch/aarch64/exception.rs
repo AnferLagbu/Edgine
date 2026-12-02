@@ -916,7 +916,8 @@ pub extern "C" fn sync_exception_handler(frame: &ExceptionFrame) {
     // 为什么"内核态故障"也有恢复语义 (与上面"内核态故障是内核缺陷"的立场不冲突):
     // ARM stage-1 的 AP[2] 同时管 EL1 与 EL0 的写权限, 页表里没有"EL0 只读 / EL1 可写"
     // 这一组合 ⇒ fork 的 COW 写保护把内核写用户页的那条 store 一起挡了 (x86_64 无此形).
-    // 判据 (解码面四条 + 页侧三条: 用户 leaf / 描述符只读 / 本帧带 COW 待破标) 全在
+    // 判据 (解码面四条 + 页侧二选一: 用户 leaf 且「页表已可写 ⇒ 陈旧 TLB」或
+    // 「只读 + 本帧带 COW 待破标 ⇒ 真 COW」) 全在
     // `mm::page_fault::break_cow_for_kernel_uaccess` 内单点收窄; 不满足即返回 false,
     // 下面"打印现场 + 停机"的内核故障兜底一字未改.
     //

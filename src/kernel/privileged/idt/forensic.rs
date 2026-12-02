@@ -889,34 +889,123 @@ pub fn p8_dump(frame: &InterruptFrame) {
         j += 1;
     }
 
-    let mut below = [0u8; 64];
-    let mut above = [0u8; 64];
-    let below_ok = rsp >= 64
-        && matches!(
-            crate::privileged::mm::copy_user::copy_from_user(&mut below, rsp - 64, 64),
-            Ok(64)
+    let root = crate::privileged::mm::vmm::get_current_pml4();
+    p8_dump_page(root, rsp);
+    p8_dump_stack(root, rsp);
+    serial_write_bytes(b"\n");
+}
+
+/// P8 取证: 故障栈页的 PTE / 物理帧 / 帧计数 / COW 标记与四级页表帧归属.
+fn p8_dump_page(root: u64, rsp: u64) {
+    // P8 追加：故障栈页的 PTE / 物理帧 / 帧计数 / COW 标记，用于区分
+    // “COW 复制漏拷” 与 “帧被提前归还后重用”。只读页表与 PMM 元数据。
+    let page = rsp & !0xFFF;
+    serial_write_bytes(b"\n[P8] page");
+    field(b"va", page);
+    field(b"cr3", read_cr3());
+    field(b"uroot", root);
+    if let Some(pte) =
+        crate::privileged::mm::Vmm::get_pte_value(root, crate::privileged::mm::VirtAddr(page))
+    {
+        field(b"pte", pte);
+    }
+    if let Some(t) =
+        crate::privileged::mm::Vmm::translate_in_pml4(root, crate::privileged::mm::VirtAddr(page))
+    {
+        let phys = t.phys.as_u64() & 0x000F_FFFF_FFFF_F000;
+        field(b"phys", phys);
+        field(b"w", u64::from(t.writable));
+        let pmm = crate::privileged::mm::pmm::get_pmm();
+        field(
+            b"ref",
+            u64::from(pmm.frame_ref_count(crate::privileged::mm::PhysAddr(phys))),
         );
-    let above_ok = matches!(
-        crate::privileged::mm::copy_user::copy_from_user(&mut above, rsp, 64),
-        Ok(64)
-    );
+        field(
+            b"cow",
+            u64::from(pmm.frame_cow_test(crate::privileged::mm::PhysAddr(phys))),
+        );
+        let (af, al, rf, rl) = pmm.frame_owner_report(crate::privileged::mm::PhysAddr(phys));
+        serial_write_bytes(b" alloc=");
+        serial_write_bytes(af.as_bytes());
+        serial_write_bytes(b":");
+        field(b"", u64::from(al));
+        serial_write_bytes(b" free=");
+        serial_write_bytes(rf.as_bytes());
+        serial_write_bytes(b":");
+        field(b"", u64::from(rl));
+    }
+
+    // P8 追加：0x40D000 四级页表帧的归属（谁分配/谁归还）。若 PT 帧
+    // 的 free 槽有值或 alloc 站点来自别的进程建表路径，即页表帧被提前归还/重用。
+    if let Some(frames) =
+        crate::privileged::mm::Vmm::debug_table_frames(root, crate::privileged::mm::VirtAddr(page))
+    {
+        serial_write_bytes(b"\n[P8] tables");
+        for (i, f) in frames.iter().enumerate() {
+            serial_write_bytes(b" t");
+            dec(u64::try_from(i).unwrap_or(0));
+            field(b"", *f);
+            let pmm = crate::privileged::mm::pmm::get_pmm();
+            field(
+                b"ref",
+                u64::from(pmm.frame_ref_count(crate::privileged::mm::PhysAddr(*f))),
+            );
+            let (af, al, rf, rl) = pmm.frame_owner_report(crate::privileged::mm::PhysAddr(*f));
+            serial_write_bytes(b" alloc=");
+            serial_write_bytes(af.as_bytes());
+            serial_write_bytes(b":");
+            field(b"", u64::from(al));
+            serial_write_bytes(b" free=");
+            serial_write_bytes(rf.as_bytes());
+            serial_write_bytes(b":");
+            field(b"", u64::from(rl));
+        }
+    }
+}
+
+/// P8 取证: 只经页表 + 直接映射读故障栈窗口, 不走 `copy_from_user`
+/// (后者在页缺失时会触发匿名缺页并清零整页, 抹掉旧栈内容).
+fn p8_dump_stack(root: u64, rsp: u64) {
+    // 只经页表 + 直接映射读物理帧, 绝不走 copy_from_user: 后者会在页缺失时
+    // 触发匿名缺页并清零整页, 把待取证的旧栈内容抹掉.
+    let read_phys = |va: u64| -> u64 {
+        let page_va = va & !0xFFF;
+        let Some(pte) = crate::privileged::mm::Vmm::get_pte_value(
+            root,
+            crate::privileged::mm::VirtAddr(page_va),
+        ) else {
+            return 0;
+        };
+        if pte & 1 == 0 {
+            return 0;
+        }
+        let phys = (pte & 0x000F_FFFF_FFFF_F000) + (va & 0xFFF);
+        // SAFETY: phys 来自当前用户页表 present leaf, 直接映射可读.
+        unsafe {
+            core::ptr::read_volatile(
+                crate::privileged::mm::PhysAddr(phys).to_virt().0 as *const u64,
+            )
+        }
+    };
+    let mut below = [0u64; 8];
+    let mut above = [0u64; 8];
+    let mut i = 0usize;
+    while i < 8 {
+        if rsp >= 64 {
+            below[i] = read_phys(rsp - 64 + (i as u64) * 8);
+        }
+        above[i] = read_phys(rsp + (i as u64) * 8);
+        i += 1;
+    }
     serial_write_bytes(b"\n[P8] stack");
     field(b"rsp", rsp);
     serial_write_bytes(b" below=");
-    if below_ok {
-        for word in below.as_chunks::<8>().0 {
-            field(b"q", u64::from_ne_bytes(*word));
-        }
-    } else {
-        serial_write_bytes(b"NA");
+    for word in below {
+        field(b"q", word);
     }
     serial_write_bytes(b" above=");
-    if above_ok {
-        for word in above.as_chunks::<8>().0 {
-            field(b"q", u64::from_ne_bytes(*word));
-        }
-    } else {
-        serial_write_bytes(b"NA");
+    for word in above {
+        field(b"q", word);
     }
     serial_write_bytes(b"\n");
 }

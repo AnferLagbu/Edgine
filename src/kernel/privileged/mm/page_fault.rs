@@ -396,9 +396,11 @@ fn handle_vma_fault_with_mm(
     }
 
     // ── COW: 写入只读页 ──
-    // PTE 只读 + 帧带 COW 待破标才是 COW 的证据; 不能只看 VMA 是否可写:
-    // fork/clone 后的数据 VMA 本身仍是 WRITABLE, 但其 PTE 被置为只读共享,
-    // 若按 VMA 标志判定会漏掉这一支, 落到下方匿名页分配而把原内容替换成零页.
+    // 判据必须是“目标帧仍带 COW 待破标”。延迟清标保证该标在
+    // `tlb_gen_min_online` 追平破页代之前不清，所以另一核用旧只读 TLB 写同一页
+    // 时仍能看到标；不能再像旧补丁那样用“PTE 已可写 ⇒ 刷页重试”兜底：文件私有
+    // 映射的 PTE 也可能已可写而 TLB 仍旧，直接重试会把 page cache 帧写脏
+    // (D7 C1 的 glibc stdio 崩即此形态).
     if info.access.write
         && info.page.present
         && let Some(old) = super::Vmm::get_physical_in_pml4(user_cr3, VirtAddr(aligned as u64))
@@ -412,6 +414,7 @@ fn handle_vma_fault_with_mm(
             None => PfResult::SignalSegv,
         };
     }
+
     // ── FileBacked VMA: 从 Page Cache 获取缓存页 ──
     if vma.kind == VmaType::FileBacked
         && let Some(inode_id) = vma.inode_id
@@ -723,7 +726,8 @@ fn kernel_uaccess_cow_candidate(esr: u64, fault_addr: u64) -> bool {
 /// 也不取自 VMA**:
 /// - **用户 leaf**: 本支路只管用户半区的 4KB leaf 描述符; supervisor 页与大页/表项描述符
 ///   落在射程外 (内核写坏它们是内核缺陷, 必须保持停机)。
-/// - **描述符只读**: 与「权限故障 + 写」的解码读数互相印证。
+/// - **描述符只读或已可写**: 只读时与「权限故障 + 写」互相印证; 已可写则是他核
+///   破 COW 后本核 TLB 仍缓存旧只读条目的陈旧失效, 刷本页重试即可。
 /// - **本帧带 COW 待破标** (`pmm::frame_cow_test`, 由 fork 在真正置只读的那一刻登记,
 ///   见 `mm::cow::clone_user_page_table_cow_inner`): 这是唯一能把 **COW 只读** 与
 ///   **真·只读映射** 分开的证据 —— 描述符分不开 (`AP_BOTH_RO` 与 fork 的置位形态逐位同形),
@@ -755,7 +759,8 @@ pub fn break_cow_for_kernel_uaccess(esr: u64, fault_addr: u64) -> bool {
 ///
 /// 调用方负责先按本架构的异常编码做窄准入 (aarch64: `ESR` 同 EL + 写 + 权限故障;
 /// x86_64: `#PF` 错误码 present + write + supervisor 且恢复点活跃), 本函数只验证
-/// 用户 leaf / 只读 / COW 待破标记, 通过后破 COW 并返回 `true` 让调用方重试原 store.
+/// 用户 leaf / 「已可写 ⇒ 陈旧 TLB」或「只读 + COW 待破标记」, 命中后返回 `true`
+/// 让调用方重试原 store.
 ///
 /// 判据与 aarch64 原支路逐项一致: 页表根取 `get_current_pml4()` (KPTI 下解析回用户根),
 /// 帧标记由 fork 置只读的同一时刻登记, 是区分「COW 只读」与「真·只读映射」的唯一证据。
@@ -770,12 +775,19 @@ pub fn break_cow_for_kernel_page(fault_addr: u64) -> bool {
     if !super::is_user_leaf(pte) {
         return false;
     }
-    // 判据 2: 描述符确实只读. 越界/未映射 (MMIO 一类) 在此一并落回失败语义.
+    // 判据 2: 取 leaf 并看描述符权限. 越界/未映射 (MMIO 一类) 在此落回失败语义;
+    // 已可写按"他核破 COW 后本核 TLB 陈旧"处理, 仍只读才继续下面的 COW 标记判据.
     let Some(leaf) = super::Vmm::translate_in_pml4(user_cr3, VirtAddr(aligned)) else {
         return false;
     };
     if leaf.writable {
-        return false;
+        // 页表已可写、本核仍收到写权限故障 ⇒ 只可能是他核破 COW 后本核 TLB 条目
+        // 陈旧. 刷本页后重试即可; 这不是 COW 破页, 也不得继续走下面的标记判据.
+        crate::privileged::mm::arch::tlb_flush_page(crate::privileged::glue::usize_from_u64(
+            aligned,
+        ));
+        PAGE_FAULT_COUNT.fetch_add(1, Ordering::Relaxed);
+        return true;
     }
     // 判据 3: 本帧带 COW 待破标. 非 PMM 分配的物理地址 (MMIO) 由 `frame_cow_test`
     // fail-closed 报 false ⇒ 同样落在射程外.

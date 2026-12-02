@@ -1166,6 +1166,51 @@ impl VirtualMemoryManager {
         );
     }
 
+    /// P8 取证: 返回 `virt` 四级页表的帧地址 `[pml4, pdpt, pd, pt]`.
+    ///
+    /// 只读遍历, 不取 `VMM_LOCK`, 不改页表; 任一级缺失返回 `None`.
+    #[must_use]
+    pub fn debug_table_frames(pml4: u64, virt: VirtAddr) -> Option<[u64; 4]> {
+        if pml4 == 0 {
+            return None;
+        }
+        let mask = 0x000F_FFFF_FFFF_F000u64;
+        // SAFETY: pml4 为用户页表物理根, 经 `PhysAddr::to_virt` 的 HHDM 恒等映射可读;
+        // `pml4_idx()` 必在 0..512, 只读一个 8 字节槽位, 不越页.
+        let pml4e = unsafe {
+            (PhysAddr(pml4).to_virt().0 as *const u64)
+                .add(virt.pml4_idx())
+                .read_volatile()
+        };
+        if pml4e & 1 == 0 || pml4e & 0x80 != 0 {
+            return None;
+        }
+        let pdpt = pml4e & mask;
+        // SAFETY: `pdpt` 取自 present 且非大页的 PML4 项, 是有效页表帧; 索引在
+        // 0..512, 只读一个槽位, 不越页.
+        let pdpte = unsafe {
+            (PhysAddr(pdpt).to_virt().0 as *const u64)
+                .add(virt.pdpt_idx())
+                .read_volatile()
+        };
+        if pdpte & 1 == 0 || pdpte & 0x80 != 0 {
+            return None;
+        }
+        let pd = pdpte & mask;
+        // SAFETY: `pd` 取自 present 且非大页的 PDPT 项, 是有效页表帧; 索引在
+        // 0..512, 只读一个槽位, 不越页.
+        let pde = unsafe {
+            (PhysAddr(pd).to_virt().0 as *const u64)
+                .add(virt.pd_idx())
+                .read_volatile()
+        };
+        if pde & 1 == 0 || pde & 0x80 != 0 {
+            return None;
+        }
+        let pt = pde & mask;
+        Some([pml4 & mask, pdpt, pd, pt])
+    }
+
     /// 返回 (映射次数, 拆除次数, 缺页次数) 统计快照.
     pub fn get_stats(&self) -> (u64, u64, u64) {
         (

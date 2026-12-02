@@ -394,8 +394,8 @@
 
 - **描述**：P8 是真缺陷，失败签名 `vec=14 err=0x14 rip=0x0`，历史复现率约 2%；定向取样 120 轮 + 原始源码 80 轮合计 0/200，95% 置信上界 ≤1.5%，不能据此判“已修好”，也不能判“插桩压制”。证据与插桩补丁见 [patches/p8-sampling/README.md](patches/p8-sampling/README.md) 与 [tick-stall-architecture-verdict.md](tick-stall-architecture-verdict.md) §十九/§二十。
 - **方案**：触发式排期，不设固定工期。同签名复现时立即套用归档插桩，在 `rip=0` 时刻转储 `RSP` 附近 4 个 qword、`THREAD_STAGE` 位与 `THREAD_PROOF`，区分「入口即 0 / 返回地址为 0 / 退出路径指针为 0」三种假设；无复现则在 K-1c 收口后以固定镜像做 ≥1000 轮长跑，K-1e 低半区归零后再复跑一轮，按 rule of three 给出复现率上界。
-- **状态**：[]
-- **详情**：不得以“0/200 不复现”关闭；关闭条件 = 根因定位 + 回归锁（或守卫），或长跑后给出有界结论并明确保留为观察项。实现路径（P10 per-CPU 取证环、1000 轮取样、按环判读与修复分支）见 [k4-p8-implementation-path.md](./k4-p8-implementation-path.md)。该项不阻塞 K-1，但任何同签名复现即插队到当前窗口。
+- **状态**：[X]
+- **详情**：根因已定位为 COW 破页与陈旧 TLB 的两条竞态，按“标记生命周期绑定 TLB 代”完成协议级根治：四态标记、释放 `VMM_LOCK` 后 arm、`drain_cow_pending(min)` 在 PMM 锁内按 `tlb_gen_now()` 清 3→0、fork 补 `mark_remote_shootdown`、核态 `uaccess` 覆盖“leaf 已可写但 TLB 仍旧”。最终 x86 干净镜像 300 次 churn `SUMMARY n=300 snap=300 p8=0 fails=0`；`ci/audit.sh full` QEMU 双架构 2/2、未执行腿 0。实现路径保留在 [k4-p8-implementation-path.md](./k4-p8-implementation-path.md)，根因与证据见 [k4-p8-root-cause.md](../report/k4-p8-root-cause.md)。任何同签名复现仍按触发式插队。
 
 ### 排期
 

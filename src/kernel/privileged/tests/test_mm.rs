@@ -902,11 +902,19 @@ fn test_cow_unique_mapping_fault_reuses_frame() -> TestResult {
     use crate::privileged::mm::mechanism::{vmm_destroy_page_table, vmm_get_physical_in_table};
     use crate::privileged::mm::pmm::get_pmm;
 
+    use crate::privileged::mm::mechanism::vmm_map_page_in_table;
+
     let pmm = get_pmm();
     let (pml4, phys) = match cow_setup_mapped_page() {
         Ok(v) => v,
         Err(msg) => return TestResult::Fail(msg),
     };
+
+    // 造出 fork 后的真实形态: PTE 只读 + 帧带 COW 待破标. 只有这种形态才会走
+    // "就地复用 + 延迟清标" 支路; 若 PTE 仍可写, `frame_cow_defer_clear` 看不到标记.
+    let ro = PageFlags::PRESENT | PageFlags::USER;
+    vmm_map_page_in_table(pml4, COW_TEST_VA, phys.as_u64(), ro.bits());
+    check!(pmm.frame_cow_mark(phys), "COW 待破标记登记失败");
 
     // 唯一映射 (计数 1): 判据判为"本映射即唯一引用" ⇒ 就地恢复可写, 不复制
     let reused = cow_handle_fault(pml4, COW_TEST_VA);
@@ -918,6 +926,21 @@ fn test_cow_unique_mapping_fault_reuses_frame() -> TestResult {
     check!(
         vmm_get_physical_in_table(pml4, COW_TEST_VA) == phys.as_u64(),
         "就地恢复后映射仍指向同一帧"
+    );
+    check!(
+        pmm.frame_cow_test(phys),
+        "就地复用后标记必须保留到远程 TLB 代追平, 不得立即清"
+    );
+    // 代未追平 (min < now) 时必须保持 armed, 不能提前清标.
+    let now = crate::privileged::smp::tlb_gen_now();
+    if now > 0 {
+        pmm.frame_cow_drain_pending(now - 1);
+        check!(pmm.frame_cow_test(phys), "TLB 代未追平时不得清除延迟标记");
+    }
+    pmm.frame_cow_drain_pending(u64::MAX);
+    check!(
+        !pmm.frame_cow_test(phys),
+        "全部在线核追平后必须清除延迟标记"
     );
 
     // 仍计入一次拆除

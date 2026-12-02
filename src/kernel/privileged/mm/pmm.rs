@@ -49,6 +49,170 @@ const BUDDY_ALLOCATED: u8 = 0xFF;
 /// 不能用 0 — pfn 0 是合法物理页号.
 const SENTINEL: u64 = u64::MAX;
 
+/// 延迟清 COW 标记的待处理环容量.
+///
+/// 环只存 pfn, 不存代际: 清标判据统一取"环项入环前发布的最新 TLB 代 <= 全部在线核
+/// 已追平代". 入环发生在 `cow_handle_fault` 释放 `VMM_LOCK` 之后, 故任一已入环项
+/// 的破页代都必然早于排空时读到的 `tlb_gen_now()`.
+const COW_PENDING_CAP: usize = 1024;
+
+/// 延迟清 COW 标记的待处理环 (仅持 PMM 锁时访问).
+struct CowPendingRing {
+    entries: [u64; COW_PENDING_CAP],
+    head: usize,
+    tail: usize,
+    len: usize,
+    overflow: bool,
+}
+
+impl CowPendingRing {
+    const fn new() -> Self {
+        Self {
+            entries: [0; COW_PENDING_CAP],
+            head: 0,
+            tail: 0,
+            len: 0,
+            overflow: false,
+        }
+    }
+
+    /// 入环; 新条目返回 true, 已有同 pfn 或环满返回 false (环满另置 overflow).
+    fn push(&mut self, pfn: usize) -> bool {
+        for i in 0..self.len {
+            if crate::privileged::glue::usize_from_u64(
+                self.entries[(self.head + i) % COW_PENDING_CAP],
+            ) == pfn
+            {
+                return false;
+            }
+        }
+        if self.len == COW_PENDING_CAP {
+            self.overflow = true;
+            return false;
+        }
+        self.entries[self.tail] = pfn as u64;
+        self.tail = (self.tail + 1) % COW_PENDING_CAP;
+        self.len += 1;
+        true
+    }
+
+    /// 出环 (FIFO).
+    fn pop(&mut self) -> Option<usize> {
+        if self.len == 0 {
+            return None;
+        }
+        let pfn = crate::privileged::glue::usize_from_u64(self.entries[self.head]);
+        self.head = (self.head + 1) % COW_PENDING_CAP;
+        self.len -= 1;
+        Some(pfn)
+    }
+
+    /// 清空环并复位溢出标.
+    fn reset(&mut self) {
+        self.head = 0;
+        self.tail = 0;
+        self.len = 0;
+        self.overflow = false;
+    }
+}
+
+/// 进行中的"已破 COW、待发布代" (COW 字节值 2) 个数上限.
+///
+/// 2 状态只存在于 `cow_handle_fault` 释放 `VMM_LOCK` 到 `frame_cow_arm_clear` 之间,
+/// 窗口极短; 256 足以覆盖任何在线核并发破页数. 表满时 fail-closed 放弃延迟清标
+/// (保留 2, 不清 0), 由后续 fork/free 覆盖, 不引入提前清标.
+const COW_DEFER_SLOTS: usize = 256;
+
+/// (pfn, token) 槽: token 区分同一帧的新旧两次 COW 破页.
+#[derive(Clone, Copy)]
+struct CowDeferSlot {
+    pfn: u64,
+    token: u64,
+}
+
+/// 进行中的 2 状态帧表 (仅持 PMM 锁时访问).
+struct CowDeferTable {
+    slots: [CowDeferSlot; COW_DEFER_SLOTS],
+}
+
+impl CowDeferTable {
+    const fn new() -> Self {
+        Self {
+            slots: [CowDeferSlot {
+                pfn: u64::MAX,
+                token: 0,
+            }; COW_DEFER_SLOTS],
+        }
+    }
+
+    fn lookup(&self, pfn: usize) -> Option<u64> {
+        self.slots
+            .iter()
+            .find(|s| s.pfn == pfn as u64)
+            .map(|s| s.token)
+    }
+
+    /// 插入/更新; 表满且无同 pfn 槽时返回 false.
+    fn upsert(&mut self, pfn: usize, token: u64) -> bool {
+        for slot in &mut self.slots {
+            if slot.pfn == pfn as u64 {
+                slot.token = token;
+                return true;
+            }
+        }
+        for slot in &mut self.slots {
+            if slot.pfn == u64::MAX {
+                slot.pfn = pfn as u64;
+                slot.token = token;
+                return true;
+            }
+        }
+        false
+    }
+
+    fn remove(&mut self, pfn: usize) {
+        for slot in &mut self.slots {
+            if slot.pfn == pfn as u64 {
+                slot.pfn = u64::MAX;
+                slot.token = 0;
+                return;
+            }
+        }
+    }
+}
+
+/// `CowDeferTable` 的 `Sync` 包装 (访问约束同待处理环).
+struct CowDeferCell(UnsafeCell<CowDeferTable>);
+
+// SAFETY: 同 `CowPendingCell`: 只在持 PMM 锁时访问.
+unsafe impl Sync for CowDeferCell {}
+
+/// 进行中的 2 状态帧表; 仅持 PMM 锁时访问.
+static COW_DEFER_TABLE: CowDeferCell = CowDeferCell(UnsafeCell::new(CowDeferTable::new()));
+
+/// 延迟清标 token 发生器; 0 保留为"无 token".
+static COW_DEFER_TOKEN: AtomicU64 = AtomicU64::new(0);
+
+/// 延迟清标待处理环的 `Sync` 包装.
+///
+/// 裸 `UnsafeCell` 不是 `Sync`; 本包装把"仅持 PMM 锁访问"的约束写在类型层注释里,
+/// 供全局静态放置.
+struct CowPendingCell(UnsafeCell<CowPendingRing>);
+
+// SAFETY: `COW_PENDING_RING` 只允许在持有 PMM 自旋锁时访问 (见
+// `PhysicalMemoryManager::cow_pending_ring`), 锁保证单写者; 与 PMM 其余元数据
+// 同锁序. `Sync` 仅用于全局静态放置, 不表示可无锁并发访问.
+unsafe impl Sync for CowPendingCell {}
+
+/// 待处理环内条目数, 供 `release_tail` 廉价门控.
+///
+/// 计的是**环条目**, 不是 COW 字节为 3 的帧数: 一个已 armed 的 pfn 被重新 fork/
+/// 归还后, 旧条目仍留在环里, 由下一次代追平的排空消费; 这样计数不会与环长度脱节.
+static COW_PENDING_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+/// 延迟清标待处理环; 仅持 PMM 锁时访问.
+static COW_PENDING_RING: CowPendingCell = CowPendingCell(UnsafeCell::new(CowPendingRing::new()));
+
 /// 分配失败注入的"未武装"标记 (见 `PhysicalMemoryManager::alloc_fail_countdown`).
 #[cfg(any(test, feature = "kernel_test"))]
 const ALLOC_FAIL_DISARMED: u32 = u32::MAX;
@@ -1709,6 +1873,7 @@ impl PhysicalMemoryManager {
     /// - **pfn 越界 fail-closed**: 非 PMM 分配的物理地址 (设备/MMIO 映射) 不在计数区
     ///   范围内, 拒绝登记 (否则会越界读写计数区).
     /// - 返回 `true` 表示计数已 +1; `false` 表示帧未处于计数态 (契约违反, 计数不变).
+    #[track_caller]
     pub fn frame_inc(&self, addr: PhysAddr) -> bool {
         if addr.0 == 0 {
             return false;
@@ -1737,6 +1902,7 @@ impl PhysicalMemoryManager {
     /// - 返回 `false` = 仍有持有者, **或**该帧不处于计数态 (未计数帧无计数可减,
     ///   fail-closed: 调用方不得据此销毁). 归零恰好发生一次.
     /// - **pfn 越界 fail-closed**: 同 `frame_inc`, 未计数区地址一律返回 `false`.
+    #[track_caller]
     pub fn frame_dec(&self, addr: PhysAddr) -> bool {
         if addr.0 == 0 {
             return false;
@@ -1761,6 +1927,21 @@ impl PhysicalMemoryManager {
         zero
     }
 
+    /// 观测单页帧的分配点与最近归还点 (file, line, file, line).
+    ///
+    /// 仅供 P8 取证：帧被提前归还后重用是 RIP=0 的主要嫌疑，必须能点名
+    /// “谁分配、谁归还”，而不是只看当前 refcount。
+    #[must_use]
+    pub fn frame_owner_report(&self, addr: PhysAddr) -> (&'static str, u32, &'static str, u32) {
+        let Some(pfn) = self.frame_counts_pfn(addr) else {
+            return (OWNER_SITE_NONE, 0, OWNER_SITE_NONE, 0);
+        };
+        let (alloc, retired) = self.frame_owner(pfn);
+        let (af, al) = Self::owner_site_loc(alloc);
+        let (rf, rl) = Self::owner_site_loc(retired);
+        (af, al, rf, rl)
+    }
+
     /// 观测单页帧当前持有者数 (0 = 未计数帧; 仅用于断言/审计)
     pub fn frame_ref_count(&self, addr: PhysAddr) -> u8 {
         if addr.0 == 0 {
@@ -1777,19 +1958,15 @@ impl PhysicalMemoryManager {
     /// 给单页帧打 **COW 待破标记** —— 语义 = "fork 已把引用该帧的用户 leaf 置只读,
     /// 尚未破 COW".
     ///
-    /// 为什么需要它 (x86_64 不需要): ARM stage-1 的 `AP[2]` 对 EL1 同样生效, 页表里
-    /// 没有"EL0 只读 / EL1 可写"组合 ⇒ 内核写用户页的 store 也会被 fork 的写保护挡住
-    /// (见 `mm::cow::mark_cow_readonly`), 故核态缺页支路必须能分辨"只读"到底是 COW
-    /// 还是真·只读映射. 页表描述符本身分辨不了 (`AP_BOTH_RO` 与 COW 标记同形), 帧计数
-    /// 也分辨不了 (子进程退出后计数回到 1, 父侧 leaf 仍是 COW 待破) ⇒ 单列一份标记.
+    /// 值域: 0 = 无标; 1 = 等破 COW; 2 = 已破 COW、待发布代后转入延迟清标;
+    /// 3 = 延迟清标已 armed, 待 `tlb_gen_min_online` 追平后清 0。2/3 都仍算"带标"
+    /// (见 [`Self::frame_cow_test`])。
     ///
     /// # 契约
     /// - 值域与 [`Self::frame_inc`] 同一区 (`frame_counts_pfn` 同一边界): 越界地址
     ///   (MMIO 等非 PMM 映射) **fail-closed** 返回 `false`, 不写元数据.
-    /// - 幂等: 重复置位仍为 1.
-    /// - 生命周期由三处闭合: fork 置位 (`mm::cow` 的 COW 标记分支) / 就地恢复可写时
-    ///   清位 (`cow_handle_fault_locked` 的 `should_reuse` 支) / 帧归还与再分配时清位
-    ///   (`do_free` / `do_alloc`).
+    /// - 幂等: 重复置位仍为 1; 若旧值是 3, 本次置 1 会撤销已 armed 的延迟清标
+    ///   (新一次 fork 已重新置只读, 旧清标不得再作用于新一代).
     pub fn frame_cow_mark(&self, addr: PhysAddr) -> bool {
         if addr.0 == 0 {
             return false;
@@ -1797,6 +1974,7 @@ impl PhysicalMemoryManager {
         let flags = self.acquire_lock();
         let ok = match self.frame_counts_pfn(addr) {
             Some(pfn) => {
+                Self::cow_defer_table().remove(pfn);
                 self.frame_cow_write(pfn, 1);
                 true
             }
@@ -1806,20 +1984,80 @@ impl PhysicalMemoryManager {
         ok
     }
 
-    /// 清除单页帧的 COW 待破标记 (帧归还 / 就地恢复可写). 越界与未就绪均为空操作.
+    /// 立即清除单页帧的 COW 待破标记 (帧归还 / 分配侧不继承前手标记).
+    ///
+    /// 这是**必须立即清**的路径; 破 COW 的就地复用支路不走本函数, 而走
+    /// [`Self::frame_cow_defer_clear`] → [`Self::frame_cow_arm_clear`] 的延迟清标.
     pub fn frame_cow_clear(&self, addr: PhysAddr) {
         if addr.0 == 0 {
             return;
         }
         let flags = self.acquire_lock();
         if let Some(pfn) = self.frame_counts_pfn(addr) {
-            self.frame_cow_write(pfn, 0);
+            self.frame_cow_reset_locked(pfn);
+        }
+        self.release_lock(flags);
+    }
+
+    /// 就地复用支路的清标第一步: 1 → 2 (已破 COW, 但释放 `VMM_LOCK` 后尚未发布代).
+    ///
+    /// 必须在持 `VMM_LOCK` 期间调用: 此时本帧还不能被 unmap/free 掉, 2 状态也不会
+    /// 被排空路径清掉 (排空只认 3).
+    /// 返回本次破页的唯一 token (0 = 无需/无法延迟清标).
+    pub fn frame_cow_defer_clear(&self, addr: PhysAddr) -> Option<u64> {
+        if addr.0 == 0 {
+            return None;
+        }
+        let flags = self.acquire_lock();
+        let token = if let Some(pfn) = self.frame_counts_pfn(addr) {
+            let old = self.frame_cow_read(pfn);
+            if old == 0 {
+                None
+            } else {
+                let token = Self::cow_defer_token_next();
+                if Self::cow_defer_table().upsert(pfn, token) {
+                    self.frame_cow_write(pfn, 2);
+                    Some(token)
+                } else {
+                    // 表满: fail-closed, 保持原状态 (1/2/3), 不做提前清标.
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        self.release_lock(flags);
+        token
+    }
+
+    /// 清标第二步: 2 → 3 并挂入待处理环.
+    ///
+    /// 必须在 `cow_handle_fault` **释放 `VMM_LOCK` 之后**调用: 释放动作已发布破页代
+    /// 并向在线核发出 shootdown, 此后入环的项才可用"`min >= tlb_gen_now()`"判定安全。
+    /// 若帧在释放与 arming 之间已被重新 fork 标记 (1) 或归还 (0), 此处不动它。
+    pub fn frame_cow_arm_clear(&self, addr: PhysAddr, token: u64) {
+        if addr.0 == 0 || token == 0 {
+            return;
+        }
+        let flags = self.acquire_lock();
+        if let Some(pfn) = self.frame_counts_pfn(addr)
+            && self.frame_cow_read(pfn) == 2
+            && Self::cow_defer_table().lookup(pfn) == Some(token)
+        {
+            Self::cow_defer_table().remove(pfn);
+            self.frame_cow_write(pfn, 3);
+            let ring = Self::cow_pending_ring();
+            // 环内已有同 pfn 时不再计数: 旧条目会在排空时覆盖本次状态;
+            // 环满时 push 置 overflow, 保留 3, 由全量扫描兜底.
+            if ring.push(pfn) {
+                COW_PENDING_COUNT.fetch_add(1, Ordering::Relaxed);
+            }
         }
         self.release_lock(flags);
     }
 
     /// 观测单页帧是否带 COW 待破标记 (缺页恢复支路的准入判据, 见
-    /// `mm::page_fault::break_cow_for_kernel_uaccess`).
+    /// `mm::page_fault::break_cow_for_kernel_uaccess`). 2/3 都算带标.
     #[must_use]
     pub fn frame_cow_test(&self, addr: PhysAddr) -> bool {
         if addr.0 == 0 {
@@ -1831,6 +2069,97 @@ impl PhysicalMemoryManager {
             .is_some_and(|pfn| self.frame_cow_read(pfn) != 0);
         self.release_lock(flags);
         marked
+    }
+
+    /// 机会式排空已 armed (值 3) 的延迟清标项.
+    ///
+    /// **判据**: 在持 PMM 锁后读取 `tlb_gen_now()`, 只有 `min >= now` 才清。任一已
+    /// armed 项的破页代都在其 arm 之前发布, 而 arm 发生在本次取 `now` 之前 (PMM 锁
+    /// 串行化), 故 `min >= now` 必然覆盖该破页代; 所有在线核都已彻底失效过 TLB。
+    ///
+    /// 环满/计数不一致时退回全量扫描 COW 字节区, 只清值为 3 的项 (fail-safe:
+    /// 值 1/2 承载新一代语义, 绝不能被旧排空路径清掉).
+    pub(crate) fn frame_cow_drain_pending(&self, min: u64) {
+        if COW_PENDING_COUNT.load(Ordering::Relaxed) == 0 {
+            return;
+        }
+        let flags = self.acquire_lock();
+        if COW_PENDING_COUNT.load(Ordering::Relaxed) == 0 {
+            self.release_lock(flags);
+            return;
+        }
+        let now = crate::privileged::smp::tlb_gen_now();
+        if min < now {
+            self.release_lock(flags);
+            return;
+        }
+
+        let ring = Self::cow_pending_ring();
+        if ring.overflow || ring.len == 0 {
+            let total = crate::privileged::glue::usize_from_u64(self.get_total_pages());
+            for pfn in 0..total {
+                if self.frame_cow_read(pfn) == 3 {
+                    self.frame_cow_write(pfn, 0);
+                }
+            }
+            ring.reset();
+            COW_PENDING_COUNT.store(0, Ordering::Relaxed);
+        } else {
+            while let Some(pfn) = ring.pop() {
+                if self.frame_cow_read(pfn) == 3 {
+                    self.frame_cow_write(pfn, 0);
+                }
+                Self::cow_pending_count_dec();
+            }
+            // 计数仍非零说明有 armed 项没成功入环 (或环被异常截断): 全量兜底.
+            if COW_PENDING_COUNT.load(Ordering::Relaxed) != 0 {
+                let total = crate::privileged::glue::usize_from_u64(self.get_total_pages());
+                for pfn in 0..total {
+                    if self.frame_cow_read(pfn) == 3 {
+                        self.frame_cow_write(pfn, 0);
+                    }
+                }
+                COW_PENDING_COUNT.store(0, Ordering::Relaxed);
+            }
+        }
+        self.release_lock(flags);
+    }
+
+    /// 立即清标并维护 armed 计数 (调用方须持 PMM 锁).
+    fn frame_cow_reset_locked(&self, pfn: usize) {
+        Self::cow_defer_table().remove(pfn);
+        self.frame_cow_write(pfn, 0);
+    }
+
+    /// 递减待处理环条目计数 (调用方须持 PMM 锁; 下溢按 0 处理).
+    fn cow_pending_count_dec() {
+        let _ = COW_PENDING_COUNT
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1));
+    }
+
+    /// 取待处理环 (调用方须持 PMM 锁).
+    fn cow_pending_ring() -> &'static mut CowPendingRing {
+        // SAFETY: 模块级契约规定 COW_PENDING_RING 只在持 PMM 自旋锁时访问; 本函数的
+        // 调用点都已在 PMM 临界区内, 且返回引用不在锁外保存/跨调用复用.
+        unsafe { &mut *COW_PENDING_RING.0.get() }
+    }
+
+    /// 取进行中的 2 状态帧表 (调用方须持 PMM 锁).
+    fn cow_defer_table() -> &'static mut CowDeferTable {
+        // SAFETY: 同 `cow_pending_ring`; 该表只允许在 PMM 临界区内访问.
+        unsafe { &mut *COW_DEFER_TABLE.0.get() }
+    }
+
+    /// 生成非零破页 token (调用方须持 PMM 锁).
+    fn cow_defer_token_next() -> u64 {
+        loop {
+            let token = COW_DEFER_TOKEN
+                .fetch_add(1, Ordering::Relaxed)
+                .wrapping_add(1);
+            if token != 0 {
+                return token;
+            }
+        }
     }
 
     /// 读 COW 待破标记 (载体未就绪时返回 0 = 未标记). 调用方须持 PMM 锁.
@@ -2696,7 +3025,7 @@ impl PhysicalMemoryManager {
             self.set_bit(bit);
             // 分配即无 COW 待破标: 标记只在 fork 置只读时产生, 归还侧 (`do_free`) 已
             // 清一次, 此处再清一次把"新持有者不继承上一手的标记"钉成分配侧不变式.
-            self.frame_cow_write(bit, 0);
+            self.frame_cow_reset_locked(bit);
         }
         self.stats_alloc(npages);
         Some(PhysAddr(addr))
@@ -2757,7 +3086,7 @@ impl PhysicalMemoryManager {
         // 的映射误判成 COW 页, 复制一份无主数据.
         let cow_npages = 1u64 << u64::from(order);
         for i in 0..crate::privileged::glue::usize_from_u64(cow_npages) {
-            self.frame_cow_write(crate::privileged::glue::usize_from_u64(pfn) + i, 0);
+            self.frame_cow_reset_locked(crate::privileged::glue::usize_from_u64(pfn) + i);
         }
 
         if !self.buddy_ready.load(Ordering::Acquire) {
@@ -2967,6 +3296,16 @@ pub fn pmm_init_bitmap(reserved_after_kernel: u64) {
 /// 获取全局 PMM 单例 (未初始化则 panic).
 pub fn get_pmm() -> &'static PhysicalMemoryManager {
     GLOBAL_PMM.get_or_panic("PMM")
+}
+
+/// 机会式排空延迟 COW 清标项; PMM 尚未初始化时静默跳过.
+///
+/// 由 [`super::deferred_free::release_tail`] 在释放 `VMM_LOCK` 且发布/追平判据
+/// 计算完成后调用. `min` 是全部在线核已追平代的最小值.
+pub(crate) fn drain_cow_pending(min: u64) {
+    if let Some(pmm) = GLOBAL_PMM.get() {
+        pmm.frame_cow_drain_pending(min);
+    }
 }
 
 /// 登记引导交付区并原地预留 (不搬移), 返回表内索引.

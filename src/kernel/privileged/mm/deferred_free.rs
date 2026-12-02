@@ -350,6 +350,11 @@ pub(crate) fn release_tail(shootdown_needed: bool, batch: u64) {
         settle_batch(batch, g, min);
     }
 
+    // COW 延迟清标: 与延迟释放同一"代追平"判据. 排空函数在 PMM 锁内重读
+    // `tlb_gen_now()` 并要求 `min >= now`, 只清已 armed (值 3) 的帧; 值 1/2 属
+    // 新一代, 不会被旧排空路径误清.
+    super::pmm::drain_cow_pending(min);
+
     // SIMPLIFIED: 只统计"释放帧总数"这一聚合量, 不区分批次/来源; 影响面为排查时无法
     // 从日志区分是哪条路径释放的; 何时需扩展: 需要定位滞留来源时, 改为分路径计数.
     //

@@ -177,6 +177,7 @@ fn clone_user_page_table_cow_inner(parent_pml4: u64) -> Option<u64> {
     // KPTI 入口依赖面映射的 supervisor 页 (SyscallPerCpu 的 user_cr3 槽, GDT/IDT/TSS,
     // IST 栈, trampoline 栈, RSP0 栈), 这些页无 USER 位; 若对其清 WRITABLE, 用户态
     // 异常入口写 user_cr3 → 写保护 #PF → 死循环/Triple Fault.
+    let mut cow_protected = false;
     for_each_cow_leaf(
         parent_pml4,
         child_pml4_phys.as_u64(),
@@ -187,7 +188,6 @@ fn clone_user_page_table_cow_inner(parent_pml4: u64) -> Option<u64> {
             // fork: 父子各持引用 (每 leaf 一次), PMM 帧持有计数 +1
             let leaf_phys = PhysAddr(parent_pte & 0x000F_FFFF_FFFF_F000);
             pmm.frame_inc(leaf_phys);
-
             // 仅当 COW 标记确有变化时才写回 (已只读页与非可写 leaf 不写)
             let ro_entry = mark_cow_readonly(parent_pte);
             if ro_entry != parent_pte {
@@ -195,6 +195,7 @@ fn clone_user_page_table_cow_inner(parent_pml4: u64) -> Option<u64> {
                 // 缺页支路只能靠这份标记把 COW 只读与真·只读映射分开 (判据见
                 // `mm::page_fault::break_cow_for_kernel_uaccess`).
                 pmm.frame_cow_mark(leaf_phys);
+                cow_protected = true;
                 // SAFETY: 两槽位均为有效页表页内的 4KB leaf 槽位; 本函数外层持
                 // VMM_LOCK, 这两个槽位由本函数独占访问
                 unsafe {
@@ -205,10 +206,16 @@ fn clone_user_page_table_cow_inner(parent_pml4: u64) -> Option<u64> {
         },
     );
 
-    // SMP: 刷新 TLB 使所有被清除 WRITABLE 位的 PTE 失效
-    // 父进程可能在其他 CPU 上运行, 完整的 TLB shootdown 需要 IPI
-    // 此处至少刷新本地 TLB 确保当前 CPU 的一致性
+    // SMP: 刷新 TLB 使所有被清除 WRITABLE 位的 PTE 失效. 父进程可能在其他 CPU 上
+    // 运行并仍缓存可写条目, 只刷本地不够; 持锁期间登记远程失效, 由
+    // `Vmm::release_lock` 出临界区后统一发布新代 + 定向 IPI.
     crate::arch!(tlb_flush_all());
+    if cow_protected
+        && crate::privileged::smp::is_enabled()
+        && crate::privileged::smp::get_cpu_count() > 1
+    {
+        super::deferred_free::mark_remote_shootdown();
+    }
 
     Some(child_pml4_phys.as_u64())
 }
@@ -237,6 +244,12 @@ fn clone_child_pdpt(parent_pml4e: u64, child_pml4_virt: *mut u64, i: usize) -> O
     let pmm = super::pmm::get_pmm();
     // 分配失败即回滚: 释放已建的子树页表帧 (此刻父页表未被改动、未登记任何持有者)
     let child_pdpt_phys = pmm.alloc_page()?;
+    if child_pdpt_phys.as_u64() == (parent_pml4e & 0x000F_FFFF_FFFF_F000) {
+        crate::klog_error!(
+            "[K4PT] child PDPT == parent PDPT frame={:#X}",
+            child_pdpt_phys.as_u64()
+        );
+    }
     let child_pdpt_virt = child_pdpt_phys.to_virt().0 as *mut u64;
     // SAFETY: 类别 P; 本帧是子 PDPT (子 PML4 第 i 项的下级), 清零后逐项下探.
     unsafe {
@@ -273,6 +286,12 @@ fn clone_child_pdpt(parent_pml4e: u64, child_pml4_virt: *mut u64, i: usize) -> O
 fn clone_child_pd(parent_pdpte: u64, child_pdpt_virt: *mut u64, j: usize) -> Option<()> {
     let pmm = super::pmm::get_pmm();
     let child_pd_phys = pmm.alloc_page()?;
+    if child_pd_phys.as_u64() == (parent_pdpte & 0x000F_FFFF_FFFF_F000) {
+        crate::klog_error!(
+            "[K4PT] child PD == parent PD frame={:#X}",
+            child_pd_phys.as_u64()
+        );
+    }
     let child_pd_virt = child_pd_phys.to_virt().0 as *mut u64;
     // SAFETY: 类别 P; 本帧是子 PD (子 PDPT 第 j 项的下级).
     unsafe {
@@ -318,6 +337,12 @@ fn clone_child_pd(parent_pdpte: u64, child_pdpt_virt: *mut u64, j: usize) -> Opt
 fn clone_child_pt(parent_pde: u64, child_pd_virt: *mut u64, k: usize) -> Option<()> {
     let pmm = super::pmm::get_pmm();
     let child_table_phys = pmm.alloc_page()?;
+    if child_table_phys.as_u64() == (parent_pde & 0x000F_FFFF_FFFF_F000) {
+        crate::klog_error!(
+            "[K4PT] child PT == parent PT frame={:#X}",
+            child_table_phys.as_u64()
+        );
+    }
     let child_table_virt = child_table_phys.to_virt().0 as *mut u64;
     // SAFETY: 类别 P; 本帧是子 PT (子 PD 第 k 项的下级), leaf 槽位随后原值复制.
     unsafe {
@@ -507,7 +532,14 @@ pub fn cow_handle_fault(pml4: u64, fault_addr: u64) -> Option<u64> {
     let lock_flags = super::Vmm::acquire_lock();
     let result = cow_handle_fault_locked(pml4, fault_addr);
     super::Vmm::release_lock(lock_flags);
-    result
+    // 就地复用支路: 释放锁的动作已发布破页代并发出 shootdown, 此时才能把帧
+    // 从 2 (待发布) 转 3 (armed). 排空只认 3, 故这一步之前他核无法提前清标.
+    if let Some((phys, token)) = result
+        && token != 0
+    {
+        super::pmm::get_pmm().frame_cow_arm_clear(PhysAddr(phys), token);
+    }
+    result.map(|(phys, _)| phys)
 }
 
 /// COW fault 处理 —— **要求调用方已持 `VMM_LOCK`**
@@ -515,7 +547,11 @@ pub fn cow_handle_fault(pml4: u64, fault_addr: u64) -> Option<u64> {
 /// 判定与映射同处一个临界区, 故须用 `map_page_in_table_locked` (不自取锁) 与
 /// `release_frame_locked` (不自取锁)。读路径 `get_physical_in_pml4` 只做只读遍历,
 /// 不取 `VMM_LOCK`, 可在持锁下安全调用。
-fn cow_handle_fault_locked(pml4: u64, fault_addr: u64) -> Option<u64> {
+///
+/// 返回值 `(phys, token)`: `token != 0` 表示就地复用支路已把帧标记置 2 并登记了
+/// 本次破页的唯一 token, 调用方须在释放 `VMM_LOCK` 后调用 `frame_cow_arm_clear`
+/// 转 3；复制支路返回 token 0 (旧帧留给其他持有者, 标记不能清).
+fn cow_handle_fault_locked(pml4: u64, fault_addr: u64) -> Option<(u64, u64)> {
     let page_aligned = fault_addr & !(PAGE_SIZE - 1);
 
     let old_phys = super::Vmm::get_physical_in_pml4(pml4, VirtAddr(page_aligned))?;
@@ -526,15 +562,17 @@ fn cow_handle_fault_locked(pml4: u64, fault_addr: u64) -> Option<u64> {
     // §8.1 判据: 计数 = 持有者数. <= 1 表示本映射即该帧唯一引用 (或该帧未计数,
     // 如设备/MMIO 映射) ⇒ 就地恢复可写, 无需复制.
     let should_reuse = pmm_inst.frame_ref_count(PhysAddr(old_frame)) <= 1;
-
     if should_reuse {
         // 唯一引用: 直接恢复 WRITABLE 位, 无需分配新页
         let flags = PageFlags::PRESENT | PageFlags::WRITABLE | PageFlags::USER;
         super::Vmm::map_page_in_table_locked(pml4, VirtAddr(page_aligned), old_phys, flags);
-        // 计数 <= 1 ⇒ 不存在"另一个仍被写保护的持有者", 待破标记就此了结.
-        // 复制支路 (下面) **不**清标: 旧帧还有别的持有者, 它们的 leaf 仍是只读待破.
-        pmm_inst.frame_cow_clear(PhysAddr(old_frame));
-        return Some(old_phys.as_u64());
+        // 计数 <= 1 ⇒ 不存在"另一个仍被写保护的持有者". 但此刻仍在 VMM 临界区内,
+        // 破页代尚未发布; 先把标从 1 置 2, 出锁后再 arm 成 3, 由 TLB 代追平后的
+        // 排空路径清 0. 复制支路 (下面) **不**清标: 旧帧还有别的持有者.
+        let token = pmm_inst
+            .frame_cow_defer_clear(PhysAddr(old_frame))
+            .unwrap_or(0);
+        return Some((old_phys.as_u64(), token));
     }
 
     let new_phys = pmm_inst.alloc_page()?;
@@ -560,8 +598,7 @@ fn cow_handle_fault_locked(pml4: u64, fault_addr: u64) -> Option<u64> {
 
     let flags = PageFlags::PRESENT | PageFlags::WRITABLE | PageFlags::USER;
     super::Vmm::map_page_in_table_locked(pml4, VirtAddr(page_aligned), new_phys, flags);
-
-    Some(new_phys.as_u64())
+    Some((new_phys.as_u64(), 0))
 }
 
 #[cfg(test)]

@@ -45,6 +45,7 @@ use std::fs;
 const A64_EXCEPTION: &str = "../src/kernel/privileged/arch/aarch64/exception.rs";
 const A64_KPTI: &str = "../src/kernel/privileged/mm/kpti_aarch64.rs";
 const COW: &str = "../src/kernel/privileged/mm/cow.rs";
+const DEFERRED_FREE: &str = "../src/kernel/privileged/mm/deferred_free.rs";
 const MM_MOD: &str = "../src/kernel/privileged/mm/mod.rs";
 const PAGE_FAULT: &str = "../src/kernel/privileged/mm/page_fault.rs";
 const PMM: &str = "../src/kernel/privileged/mm/pmm.rs";
@@ -297,7 +298,7 @@ fn test_a64_esr_ec_polarity_locked() {
 /// 该支路是"AP[2] 同时挡 EL1 写"的连带后果 (裁定乙). 它一旦放宽, 代价是**把内核故障当
 /// 缺页掩盖**: 翻译故障 (真·未映射)、已可写页上的写、以及真·只读映射 (内核映射的只读页)
 /// 若被吞掉, 要么重试再故障成缺页风暴, 要么把只读页升成可写 (违 I2/I4).
-/// 故"解码四条 + 页侧三条"与"只走 `cow_handle_fault` 单点"全部锁死.
+/// 故"解码四条 + 页侧二选一"与"命中后统一返回重试"全部锁死.
 ///
 /// 页侧第三条取证凭据是 **per-frame COW 待破标** (`pmm::frame_cow_test`, 裁定乙). 本批
 /// 第一版用帧计数 (`frame_ref_count < 2` 即拒), 真机连停两次才归因到两个缺陷: 一是
@@ -335,8 +336,9 @@ fn test_kernel_uaccess_cow_branch_scope_locked() {
          两份页侧判据分叉即两份记账"
     );
 
-    // 页侧准入: 表根取当前 TTBR0 (即翻译这次核态访问的那张表); 描述符须是用户 leaf、
-    // 确实只读、且带 COW 待破标; 破 COW 走与 EL0 同一入口.
+    // 页侧准入: 表根取当前 TTBR0 (即翻译这次核态访问的那张表); 描述符须是用户 leaf,
+    // 且二选一: 已可写 ⇒ 他核破 COW 后本核 TLB 陈旧, 刷页重试; 仍只读 + 带 COW 标
+    // ⇒ 走与 EL0 同一破页入口.
     let body = norm(&fn_body(
         &src,
         "pub fn break_cow_for_kernel_page(fault_addr: u64) -> bool",
@@ -355,8 +357,18 @@ fn test_kernel_uaccess_cow_branch_scope_locked() {
         "必须先看叶子描述符 (真机读数只能证明\"权限不符\", 证不了\"这张表里它确实只读\")"
     );
     assert!(
-        body.contains("if leaf.writable { return false; }"),
-        "已可写的页上没有 COW 可破 —— 该形态是别的病灶, 不得由本支路代答"
+        body.contains("if leaf.writable { crate::privileged::mm::arch::tlb_flush_page"),
+        "已可写 leaf + 写权限故障 ⇒ 他核破 COW 后本核 TLB 陈旧, 必须刷本页重试"
+    );
+    assert!(
+        body.contains("return true;"),
+        "陈旧 TLB 分支必须返回 true 让调用方重试原 store"
+    );
+    let writable_at = body.find("if leaf.writable").unwrap_or(usize::MAX);
+    let cow_at = body.find("frame_cow_test").unwrap_or(0);
+    assert!(
+        writable_at < cow_at,
+        "已可写分支必须在 frame_cow_test 之前; 顺序反了会继续走只读判据并拒绝"
     );
     assert!(
         body.contains(
@@ -394,7 +406,8 @@ fn test_kernel_uaccess_cow_branch_scope_locked() {
 /// 标记位若只是散落在页表描述符里的一个位, 就没有"分辨 COW 与真·只读"的凭据; 若区未
 /// 被位图预留, 它自身会被 buddy 当空闲页发放 (元数据踩元数据); 若清位点缺失, 一个帧
 ///  once 被标过 COW 就永久"待破", 后续任何持有者在真·只读映射上写都会被本支路升成可写
-/// (违 I2/I4). 故四处闭合点全部锁死: 分配清位 / 归还清位 / fork 置位 / 就地恢复清位.
+/// (违 I2/I4). 故闭合点全部锁死: 分配清位 / 归还清位 / fork 置位 / 就地恢复延迟清位 /
+/// 释放 `VMM_LOCK` 后 arm / TLB 代追平后由 `release_tail` 排空.
 #[test]
 fn test_frame_cow_mark_region_and_lifecycle_locked() {
     let pmm = code_only(&read(PMM));
@@ -413,7 +426,7 @@ fn test_frame_cow_mark_region_and_lifecycle_locked() {
         );
     }
 
-    // 生命周期闭合: 置位只在 fork (cow.rs), 清位在就地恢复 + do_alloc + do_free.
+    // 生命周期闭合: 置位只在 fork (cow.rs), 就地恢复走 2→3→drain, 分配/归还走 reset.
     let cow = code_only(&read(COW));
     assert!(
         norm(&cow).contains("pmm.frame_cow_mark(leaf_phys)"),
@@ -421,11 +434,11 @@ fn test_frame_cow_mark_region_and_lifecycle_locked() {
     );
     let reuse = norm(&fn_body(
         &cow,
-        "fn cow_handle_fault_locked(pml4: u64, fault_addr: u64) -> Option<u64>",
+        "fn cow_handle_fault_locked(pml4: u64, fault_addr: u64) -> Option<(u64, u64)>",
     ));
     assert!(
-        reuse.contains("pmm_inst.frame_cow_clear(PhysAddr(old_frame))"),
-        "就地恢复可写的那一支必须清位, 否则该帧永久\"待破\""
+        reuse.contains("frame_cow_defer_clear(PhysAddr(old_frame))"),
+        "就地恢复可写的那一支必须进入延迟清标, 不能在旧 TLB 失效前立即清位"
     );
     let do_alloc = norm(&impl_fn_body(
         &pmm,
@@ -436,12 +449,28 @@ fn test_frame_cow_mark_region_and_lifecycle_locked() {
         "fn do_free(&self, addr: PhysAddr, order: u8)",
     ));
     assert!(
-        do_alloc.contains("self.frame_cow_write(bit, 0)"),
-        "再分配必须清位: 上一手的 COW 标不得跟着帧进入新持有者"
+        do_alloc.contains("self.frame_cow_reset_locked(bit)"),
+        "再分配必须清位并撤销延迟清标: 上一手的 COW 标不得跟着帧进入新持有者"
     );
     assert!(
-        do_free.contains("self.frame_cow_write("),
-        "归还必须清位 (与 do_alloc 同口径, 双向都清才不会残留)"
+        do_free.contains("self.frame_cow_reset_locked("),
+        "归还必须清位并撤销延迟清标 (与 do_alloc 同口径, 双向都清才不会残留)"
+    );
+    assert!(
+        norm(&cow).contains("frame_cow_arm_clear(PhysAddr(phys), token)"),
+        "释放 VMM_LOCK 后必须 arm; 在锁内直接挂 3 会被旧代提前清掉"
+    );
+    assert!(
+        norm(&cow).contains("mark_remote_shootdown()"),
+        "fork 的只读化必须登记远程失效, 否则父线程他核仍可写共享帧"
+    );
+    let release_tail = norm(&fn_body(
+        &read(DEFERRED_FREE),
+        "fn release_tail(shootdown_needed: bool, batch: u64)",
+    ));
+    assert!(
+        release_tail.contains("pmm::drain_cow_pending(min)"),
+        "release_tail 必须在代追平入口调用 drain_cow_pending(min)"
     );
 
     // 越界 fail-closed: MMIO 一类非 PMM 地址不得被标记 (标记区与计数区同值域).
