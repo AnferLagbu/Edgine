@@ -226,7 +226,17 @@ el1_entry:
     msr  sctlr_el1, x5
     isb
 
-    // 4.8 切至高半区内核 VMA. 内核区链接于高半区 (VMA = _kernel_base + LMA),
+    // 4.8 把 boot 栈切到高半区别名. 4.1 设的是 `.bootbss` 低 VMA，MMU 开
+    //   后该页仍有高别名（VA = KERNEL_BASE + PA）；先切 sp，`entry` 及其后所有
+    //   Rust 栈帧就不再依赖 TTBR0 低恒等，为 A-2b 撤低恒等留出前提.
+    //   `_boot_stack_top` 的低符号地址仍可被 `adrp` 取得；加 KERNEL_BASE 即高别名.
+    adrp x0, _boot_stack_top
+    add  x0, x0, #:lo12:_boot_stack_top
+    movz x1, #0xFFFF, lsl #48
+    orr  x0, x0, x1
+    mov  sp, x0
+
+    // 4.9 切至高半区内核 VMA. 内核区链接于高半区 (VMA = _kernel_base + LMA),
     //   故 entry 的符号地址远超 `bl` 的 ±128MB 范围, 必须经寄存器间接跳转.
     //   (DTB 指针已由 _start 存入 _fdt_addr, 此处与 x0 无关.)
     ldr  x9, =entry

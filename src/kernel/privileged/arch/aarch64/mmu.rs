@@ -48,6 +48,14 @@ pub struct AlignedPageTable([u64; 512]);
 /// - **对齐**: 4KB 对齐 (ARM MMU 硬件要求)
 static mut L0_TABLE: AlignedPageTable = AlignedPageTable([0; 512]);
 
+/// TTBR0 专用的低恒等 L0 根表 (512 entries × 8 bytes = 4KB)。
+///
+/// 与 [`L0_TABLE`] 拆开后，TTBR1 高半区根的生命周期不再被 TTBR0 低恒等绑定；
+/// A-2a 仍把 `L0_IDMAP[0]` 指向 `L1_IDMAP`（低恒等保留），A-2b 撤除该槽即可让
+/// TTBR0 变空，而 TTBR1 的高半区别名不受影响。写入时机/并发/对齐不变量同
+/// [`L0_TABLE`]：只在 `init()` 单核阶段写一次。
+static mut L0_IDMAP: AlignedPageTable = AlignedPageTable([0; 512]);
+
 /// L1 页表 (512 entries × 8 bytes = 4KB), 覆盖 0-2GB (L1 块描述符, 每项 1GB)
 ///
 /// # Safety 不变量
@@ -83,7 +91,7 @@ unsafe extern "C" {
 
 // === unsafe 依据单源 (本文件页表写入与翻译控制寄存器位点共用) ===
 //
-// 类别 T「静态引导页表写入」: `L0_TABLE` / `L1_IDMAP` / `L2_DEVICE` 是 BSS 中的
+// 类别 T「静态引导页表写入」: `L0_TABLE` / `L0_IDMAP` / `L1_IDMAP` / `L2_DEVICE` 是 BSS 中的
 // `static mut AlignedPageTable`, `#[repr(align(4096))]` 满足硬件对页表 4KB 对齐的要求;
 // 字段 `.0` 位于偏移 0 ⇒ `[u64; 512]` 恰 4096 字节, 故 `write_bytes(..., 0, 512)` 与
 // `iter_mut()` 都落在该数组内, 无越界面. 唯一写者是 `init()`: 它在 MMU 启用前、单核
@@ -147,13 +155,20 @@ pub unsafe fn init() {
     unsafe {
         // 清零页表 (经 &raw mut 取裸指针, 避免对 static mut 取引用触发 static_mut_refs)
         ptr::write_bytes((&raw mut L0_TABLE.0).cast::<u64>(), 0, 512);
+        ptr::write_bytes((&raw mut L0_IDMAP.0).cast::<u64>(), 0, 512);
         ptr::write_bytes((&raw mut L1_IDMAP.0).cast::<u64>(), 0, 512);
         ptr::write_bytes((&raw mut L2_DEVICE.0).cast::<u64>(), 0, 512);
 
-        // 表内条目存的是**下一级表的物理地址** (硬件按 PA 遍历), 而三张 static
+        // 表内条目存的是**下一级表的物理地址** (硬件按 PA 遍历), 而四张 static
         // 表链接于高半区 (VMA = PA + KERNEL_BASE), 故必须经 virt_to_phys 转换。
-        // L0[0] → L1_IDMAP (L0 每项覆盖 512GB, 这里只需一个)
-        L0_TABLE.0[0] = virt_to_phys((&raw const L1_IDMAP.0).cast::<u64>() as u64) | PT_TYPE_TABLE;
+        // 两张 L0 根表都指向同一张 L1_IDMAP：
+        // - L0_TABLE 是 TTBR1 高半区根（高别名 VA[47:39]=0 ⇒ 也走 L0[0]）；
+        // - L0_IDMAP 是 TTBR0 专用低恒等根。
+        // 二者共享 L1/L2 只读映射；A-2b 只需清空 L0_IDMAP[0]，高半区根不受影响。
+        let l1_idmap_desc =
+            virt_to_phys((&raw const L1_IDMAP.0).cast::<u64>() as u64) | PT_TYPE_TABLE;
+        L0_TABLE.0[0] = l1_idmap_desc;
+        L0_IDMAP.0[0] = l1_idmap_desc;
 
         // L1[0] → L2_DEVICE: 0-1GB 用 L2 2MB 块映射, Device memory 属性
         //   因为 QEMU virt 低 1GB 无 DRAM (只有 GIC@0x08000000, UART@0x09000000),
@@ -171,8 +186,8 @@ pub unsafe fn init() {
         // L1[1]: VA 1-2GB → PA 1-2GB (DRAM, kernel @ 0x40080000, Normal 内存)
         L1_IDMAP.0[1] = 0x4000_0000 | PT_TYPE_BLOCK | PT_AF | PT_ATTR_NORMAL | PT_AP_EL1_RW;
 
-        // 设置 TTBR0_EL1 (TTBR 承载表物理地址)
-        set_ttbr0(virt_to_phys((&raw const L0_TABLE.0).cast::<u64>() as u64));
+        // 设置 TTBR0_EL1 到独立低恒等根（TTBR1 仍由 init_kernel_ttbr1 设到 L0_TABLE）
+        set_ttbr0(virt_to_phys((&raw const L0_IDMAP.0).cast::<u64>() as u64));
 
         // 设置 TCR_EL1 (Translation Control Register)
         // T0SZ=16 (TTBR0 用 48-bit IPA), T1SZ=16 (TTBR1 用 48-bit IPA)
@@ -296,7 +311,8 @@ pub fn boot_page_tables_zeroed() -> bool {
 /// TCR 中 T1SZ=16 + TG1=4KB ⇒ 高半区 VA 宽 48-bit ⇒ 硬件**从 level 0 开始**遍历,
 /// 因而 `TTBR1_EL1` 必须指向 4 级根表。
 ///
-/// 本函数复用 TTBR0 使用的同一 4 级根 [`L0_TABLE`], 依据是:
+/// 本函数把 TTBR1 指向内核高半区根 [`L0_TABLE`]，与 TTBR0 的低恒等根
+/// [`L0_IDMAP`] 已拆开。高半区索引与低恒等共享同一组 L1/L2 表，依据是:
 /// 高半区别名 `VA = 0xFFFF_0000_0000_0000 + PA` 把 PA 放在 VA`[38:0]`,
 /// VA`[47:39]` 恒为 0 ⇒ L0 索引恒为 0, 而 L1/L2/L3 索引与恒等映射 `VA = PA`
 /// 完全相同。故别名与恒等走同一条遍历路径, 得到:
@@ -314,7 +330,7 @@ pub fn boot_page_tables_zeroed() -> bool {
 // SAFETY(契约): 只能在 `init()` 的单线程启动路径、MMU 已启用且 L0/L1/L2 三张表
 // 填好并经 dsb/tlbi 之后调用; 函数体各写系统寄存器与刷 TLB 步骤的依据见体内 SAFETY.
 unsafe fn init_kernel_ttbr1() {
-    // SAFETY: 类别 T (只读 `&raw const`) + R + B. 与 TTBR0 共用同一张 4 级根: 高半区
+    // SAFETY: 类别 T (只读 `&raw const`) + R + B. TTBR1 使用内核高半区根 `L0_TABLE`; 高半区
     // 别名 VA = KERNEL_BASE + PA 把 PA 放在 VA[38:0], VA[47:39] 恒 0 ⇒ L0 索引恒为 0,
     // L1/L2/L3 索引与恒等映射完全相同, 故别名与恒等走同一条遍历路径. 本块的 TLBI 不与
     // `init()` 末尾那次重复: 从 `enable_mmu` 到本次 MSR 之间, CPU 可能以 TTBR1_EL1 旧值

@@ -35,7 +35,7 @@
   `vmm_aarch64::init()` 明确注释“不替换 mmu.rs 已建立的低半区恒等映射”，TTBR0/TTBR1
   共用同一张 `L0_TABLE`。与 x86 K-1e/K-1f 后只剩 `0x8000` 的形态不同，aarch64 仍是
   全程低恒等。
-- **方案**：待设计。硬前提是拆出独立的 TTBR0 内核恒等根与 TTBR1 高半区根，并逐项审计
+- **方案**：A-2a 已按“先拆根、后撤映射”落地；A-2b 仍待实施。硬前提是拆出独立的 TTBR0 内核恒等根与 TTBR1 高半区根，并逐项审计
   AP 入口（`ApBootInfo.ttbr0/ttbr1`）、`kernel_l0`、KPTI `kernel_ttbr0`、MMIO/DTB/UART
   早期消费者、`DIRECT_MAP_LIMIT = 2GiB` 的 `phys_to_virt` 契约。不能用“清表项”代替
   根表拆分：TTBR0/TTBR1 共用根时清低半区会同时打断高半区别名。
@@ -53,11 +53,20 @@
   4. `zero_boot_page_tables` 当前经低恒等写；A-2 撤掉低恒等后需改走高别名
      `phys_to_virt(start)`，否则 A-1 的清零路径会先 fault。
 - **建议分两批**：
-  - **A-2a 结构准备（不改变外部行为）**：boot 栈高半区化、AP 入口低窗/高根切换、
-    `kernel_l0` 改 TTBR1 高根、独立空 TTBR0 根；低恒等仍保留，所有现有腿保持绿。
-  - **A-2b 真退役**：撤 TTBR0 低恒等，只保留 AP 最小 trampoline；逐项审计 KPTI
+  - **A-2a 结构准备（不改变外部行为）**：`[X]` boot 栈高半区化、TTBR0/TTBR1 根表拆分、
+    `kernel_l0` 改 TTBR1 高根；低恒等仍保留，所有现有腿保持绿。AP 侧经既有
+    `ApBootInfo.ttbr0/ttbr1` 双槽自然分流到两张根；AP 最小低窗 trampoline 归 A-2b。
+  - **A-2b 真退役**：`[ ]` 撤 TTBR0 低恒等，只保留 AP 最小 trampoline；逐项审计 KPTI
     EL1 视图/`phys_to_virt`/MMIO/UART/DTB 消费者，跑双架构全腿与负控制。
-- **状态**：[]
+- **状态**：[] A-2a 已完成，A-2b 未开始。
+- **A-2a 落地读数（2026-12-02）**：
+  - `start.S` 在 `msr sctlr_el1` 后把 `sp` 切到 `_boot_stack_top + KERNEL_BASE` 高别名；
+  - `mmu.rs` 新增 `L0_IDMAP` 作 TTBR0 低恒等根，`L0_TABLE` 作 TTBR1 高根，二者共享
+    `L1_IDMAP/L2_DEVICE`；`vmm_aarch64::init()` 改读 `ttbr1_el1` 写入 `kernel_l0`；
+  - 形状锁 `host-tests/tests/aarch64_low_identity_split_test.rs` 3/3；
+  - `./ci/build.sh all` 6/0；`ci/audit.sh full` RC=0（QEMU 2/2、未执行腿 0）；
+    `make test-kernel-host` 663/663；`make test-unit` QEMU 全过；
+  - aarch64 COW 真启动 4/4，`[SMP] online CPUs: 2`、`[TLS] PASS`、`[COW] PASS`。
 - **详情**：可选优化（不属于 A-2 验收）：`L2_DEVICE` 覆盖 1GiB Device 窗口，实际设备稀疏；
   若确认 `[0,1GiB)` 全同属性，可用 L1 的 1GiB Device block 替代 `L2_DEVICE`，省 1 页。
   该优化与低恒等退役独立，先不做。

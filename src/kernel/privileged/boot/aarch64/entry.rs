@@ -49,15 +49,15 @@ pub unsafe extern "C" fn entry() -> ! {
     // 的 ±128MB 可达范围, 故用绝对跳转):
     // ① 特权级/中断/并发: EL1h, SPSR_EL2 = 0x3C5 ⇒ DAIF 四位全屏蔽, 本块全程无中断;
     //    AP 尚未由 PSCI CPU_ON 上电 ⇒ 单核独占, 块内所有 static 写入无竞争者.
-    // ② 栈: SP = `_boot_stack_top` (`.bootbss`, VMA == PA), 位于低半区且**不在**
-    //    `clear_bss` 的清零区间内, 故第 1 步不会毁掉正在使用的栈.
+    // ② 栈: SP = `_boot_stack_top` 的**高半区别名** (`.bootbss`, VA = KERNEL_BASE + PA),
+    //    start.S 4.8 在开 MMU 后、跳 `entry` 前完成切换. 该页不在 `clear_bss` 的
+    //    清零区间内, 故第 1 步不会毁掉正在使用的栈; A-2b 撤 TTBR0 低恒等后栈仍可达.
     // ③ MMU **已启用**: start.S 4.3–4.7 已建 `_boot_l0/l1/l2` 三张引导页表 (L1[0] →
     //    512×2MB Device 块覆盖 [0, 0x4000_0000), L1[1] → PA 0x4000_0000 起的 1GB
     //    Normal 块), MAIR = 0x00FF_0000_FF44 / TCR = 0xB510_3510 与 `arch::mmu::init()`
-    //    同值, TTBR0 = TTBR1 = `_boot_l0` (高半区别名的 VA[47:39] 恒 0 ⇒ 同一张 L0
-    //    服务两半区). 故第 2 步 `mmu::init()` 是**同值重建**到 `.bss` 内的静态
-    //    AlignedPageTable 并重装 TTBR, 不是首次启用, 中间不存在未映射窗口; 高半区
-    //    `.bss` 与 UART 别名此刻已可访可写.
+    //    同值. `mmu::init()` 在 `.bss` 重建运行时表后把 TTBR0 切到独立低恒等根
+    //    `L0_IDMAP`、TTBR1 切到内核高半区根 `L0_TABLE`; 两张根当前共享 L1_IDMAP,
+    //    低恒等仍保留 (A-2a), 但根表生命周期已解耦 (A-2b 可单独撤 TTBR0).
     // ④ x0 已不再是 DTB 指针: `_start` 首条指令即把 x0 存入 `_fdt_addr`, 故第 0 步
     //    asm 以 `out("x0") _` 声明 x0 被改写是安全的; DTB 改经 `fdt_addr_ptr` 高半区
     //    别名读取 (`apply_fdt_overrides`). 第 0 步的 CPACR_EL1.FPEN = 0b11 并非冗余:

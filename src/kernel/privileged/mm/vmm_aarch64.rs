@@ -310,30 +310,22 @@ impl Aarch64Vmm {
         // 我们保留它用于低层访问 (MMIO 等), 并在 TTBR1_EL1 中建立
         // 规范的高半区内核映射以供常规使用.
 
-        // 读取当前 TTBR0_EL1 (指向 mmu.rs 建立的 L0 表)
-        let current_l0: u64;
-        // SAFETY: mrs ttbr0_el1 是系统寄存器读取指令，无副作用；
+        // 读取当前 TTBR1_EL1 (mmu.rs 建立的独立内核高半区根 `L0_TABLE`).
+        // TTBR0 现在是低恒等根 `L0_IDMAP`，不能再把它当 `kernel_l0` —— 内核
+        // map_page/protect_page/build_el1_view 都必须以高半区根为锚.
+        let current_ttbr1: u64;
+        // SAFETY: mrs ttbr1_el1 是系统寄存器读取指令，无副作用；
         // 声明 options(nomem, preserves_flags) 防止编译器重排。
         unsafe {
-            core::arch::asm!("mrs {}, ttbr0_el1", out(reg) current_l0);
+            core::arch::asm!("mrs {}, ttbr1_el1", out(reg) current_ttbr1);
         }
 
-        // 存储内核 L0 地址 (TTBR0 identity mapping, 用于内核低地址映射)
-        // 暂复用现有页表.
-        // 完整实现中应创建独立的内核表.
+        // 存储内核高半区 L0 地址 (TTBR1 root, 用于高半区映射与 EL1 视图)
         let kernel_l0_ptr = (&raw const self.kernel_l0).cast_mut();
         // SAFETY: kernel_l0_ptr 指向 self.kernel_l0 (类型对齐的 u64)；
         // write_volatile 防止编译器优化掉对页表硬件的写。
         unsafe {
-            ptr::write_volatile(kernel_l0_ptr, current_l0);
-        }
-
-        // 读取当前 TTBR1_EL1 (由 mmu::init 设置的 4 级内核根表, 含高半区映射).
-        // 不覆盖 TTBR1_EL1 — 高半区映射用于 VBAR_EL1 高地址访问异常向量表.
-        let current_ttbr1: u64;
-        // SAFETY: mrs ttbr1_el1 是系统寄存器读取指令，无副作用.
-        unsafe {
-            core::arch::asm!("mrs {}, ttbr1_el1", out(reg) current_ttbr1);
+            ptr::write_volatile(kernel_l0_ptr, current_ttbr1);
         }
 
         // 初始化 KPTI: 创建 trampoline TTBR1 页表.
