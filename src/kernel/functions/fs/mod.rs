@@ -257,6 +257,15 @@ fn install_filesystem_registry() {
         && registry
             .register_filesystem("overlay", crate::functions::fs::overlayfs::overlay_fs())
             .is_ok()
+        && registry
+            .register_filesystem("ext2", &crate::functions::fs::ext2::mount::Ext2FileSystem)
+            .is_ok()
+        && registry
+            .register_filesystem(
+                "exfat",
+                &crate::functions::fs::exfat::mount::ExfatFileSystem,
+            )
+            .is_ok()
     {
         // 重复 init 时安装失败 (表已存在) — 幂等, 保留原表
         let _ = set_fs_registry(registry);

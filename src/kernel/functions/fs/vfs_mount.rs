@@ -49,10 +49,15 @@ pub extern "C" fn vfs_mount_internal(path: *const u8, fs_name: *const u8) -> i32
             };
             return VFS_MANAGER.mount_with_fs(path, fs_name, fs).as_i32();
         }
-        // ext2 / exfat 的实例保存在私有 `Mutex<Option<..>>` (非 `'static dyn FileSystem`),
-        // 无法进注册表; 沿用旧路径只登记挂载点 (无 trait object)
-        FsType::Ext2 | FsType::ExFat => return VFS_MANAGER.mount(path, fs_name).as_i32(),
-        FsType::Egfs | FsType::TmpFs | FsType::OverlayFs | FsType::Unknown => {}
+        // ext2 / exfat 与其它后端同路: 实例已注册为 `'static dyn FileSystem`,
+        // 必须经 `fs_mount` 打开真实设备后才能登记挂载点. 旧路径只写挂载表、
+        // 不绑 trait object, 会让 `mount(2)` 假成功, 后续 `open` 无后端可用.
+        FsType::Egfs
+        | FsType::TmpFs
+        | FsType::OverlayFs
+        | FsType::Ext2
+        | FsType::ExFat
+        | FsType::Unknown => {}
     }
 
     // 通用分支: 注册表命中即按统一生命周期挂载 (`fs_init` + `fs_mount` + 登记);
