@@ -8,14 +8,15 @@ use core::sync::atomic::{AtomicI32, AtomicI64, AtomicU32, AtomicU64, Ordering};
 use userlib::sys::{
     AF_INET, ARCH_GET_FS, ARCH_SET_FS, CLOCK_MONOTONIC, CLONE_CHILD_CLEARTID, CLONE_CHILD_SETTID,
     CLONE_FILES, CLONE_FS, CLONE_PARENT_SETTID, CLONE_SETTLS, CLONE_SIGHAND, CLONE_THREAD,
-    CLONE_VM, EAGAIN, IPPROTO_TCP, InAddr, Itimerspec, O_RDONLY, POLLIN, PollFd, SHUT_WR,
-    SO_REUSEADDR, SOCK_STREAM, SOL_SOCKET, SockaddrIn, TCP_NODELAY, TFD_NONBLOCK, Timespec, accept,
-    arch_prctl, bind, clock_gettime, clone_thread, close_socket, env_chdir, env_chroot,
-    env_pivot_root, exit_group, fork, fs_close, fs_mkdir, fs_open, fs_read, fs_write, futex_wait,
-    futex_wait_bitset, futex_wake, getpid, getsockopt, gettid, kill, listen, nanosleep,
-    pipe_create, poll, proc_exec, proc_exit, recv, rt_sigaction, sched_snapshot, sched_yield, send,
-    set_tid_address, setsockopt, shutdown, socket, tgkill, timerfd_create, timerfd_settime,
-    wait_pid, wait_pid_status, wait_pid_status_nohang,
+    CLONE_VM, EAGAIN, IPPROTO_TCP, InAddr, Itimerspec, MAP_SHARED, MS_SYNC, O_CREAT, O_RDONLY,
+    O_RDWR, O_TRUNC, POLLIN, PROT_READ, PROT_WRITE, PollFd, SHUT_WR, SO_REUSEADDR, SOCK_STREAM,
+    SOL_SOCKET, SockaddrIn, TCP_NODELAY, TFD_NONBLOCK, Timespec, accept, arch_prctl, bind,
+    clock_gettime, clone_thread, close_socket, env_chdir, env_chroot, env_pivot_root, exit_group,
+    fork, fs_close, fs_mkdir, fs_open, fs_read, fs_unlink, fs_write, ftruncate, futex_wait,
+    futex_wait_bitset, futex_wake, getpid, getsockopt, gettid, kill, listen, mmap, msync, munmap,
+    nanosleep, pipe_create, poll, proc_exec, proc_exit, recv, rt_sigaction, sched_snapshot,
+    sched_yield, send, set_tid_address, setsockopt, shutdown, socket, tgkill, timerfd_create,
+    timerfd_settime, wait_pid, wait_pid_status, wait_pid_status_nohang,
 };
 // 仅 x86_64 探针 (ipv6_udp_probe / udp_connect_probe / mcast_probe / udp_echo_probe) 用到的
 // UDP 与组播成员管理 ABI; aarch64 无对应 NIC/RA/注帧环境, 故按架构分列以免未用导入告警.
@@ -59,6 +60,10 @@ fn panic(_info: &core::panic::PanicInfo) -> ! {
 pub extern "C" fn _start() -> ! {
     print_char(b'X');
     print_char(b'\n');
+    // ── P8: msync 端到端 (须在 switch_root 前, 固定落引导根 ramfs) ─────────
+    // 覆盖真实用户态 mmap(MAP_SHARED) → 写入 → msync → munmap/close → 重开读回;
+    // 另用 5 字节短文件验证末页写回按 stat.size 截断, 不把文件扩到整页.
+    msync_probe();
     // ── D5-h: Linux 式 switch_root (须在所有探针之前) ──────────────────────
     // 带盘时把视图根从引导根 (ramfs) pivot 到磁盘真实根 /disk, 此后下方所有
     // 探针的路径都落到 EGFS; 无盘时打印 SKIP, 探针仍在引导根下跑 (既有腿不变).
@@ -299,6 +304,168 @@ fn switch_root_probe() {
     print("[SWROOT] PASS: pivot to /disk, read /init bytes=");
     print_dec(i64::from(n));
     print_char(b'\n');
+}
+
+// ============================================================
+// msync 端到端探针
+// ============================================================
+
+/// 探针文件路径 (引导根 ramfs, 固定放在 `switch_root` 之前).
+const MSYNC_PROBE_PATH: &[u8] = b"/msync-probe\0";
+/// 探针页大小; 与内核页大小一致 (用户 ABI 固定 4 KiB).
+const MSYNC_PROBE_PAGE: usize = 4096;
+/// 整页写回模式.
+const MSYNC_PROBE_PATTERN: [u8; 32] = [0xA5; 32];
+/// 短文件写回模式 (8 字节写入, 文件只有 5 字节).
+const MSYNC_SHORT_PATTERN: [u8; 8] = *b"ABCDEFGH";
+
+/// 打印 msync 探针失败并返回; `rc` 为失败阶段读数.
+fn msync_fail(stage: &str, rc: i64) {
+    print("[MSYNC] FAIL: ");
+    print(stage);
+    print(" rc=");
+    print_dec(rc);
+    print_char(b'\n');
+}
+
+/// 真实用户态 msync 端到端探针.
+///
+/// 第一段在 ramfs 建 4 KiB 文件并 `MAP_SHARED` 映射, 写模式后 `msync`,
+/// 再 `munmap`/`close` 销毁页缓存与映射, 重开文件读回模式 —— 只有
+/// `vfs_writeback_inode` 真把页写回 inode, 重开才能读到.
+/// 第二段用 5 字节文件验证末页按文件大小截断, 8 字节映射写入不得把文件扩成 8 字节.
+fn msync_probe() {
+    let _ = fs_unlink(MSYNC_PROBE_PATH);
+    let page_len = u64::try_from(MSYNC_PROBE_PAGE).expect("msync 探针页大小必在 u64 范围");
+    if !msync_probe_full_page(page_len) {
+        return;
+    }
+    if !msync_probe_short_tail(page_len) {
+        return;
+    }
+    println("[MSYNC] PASS: MAP_SHARED writeback + short-tail truncation");
+}
+
+/// 第一段: 整页共享映射写回; 失败打印并返回 false.
+fn msync_probe_full_page(page_len: u64) -> bool {
+    let page_len_i64 = i64::try_from(MSYNC_PROBE_PAGE).expect("msync 探针页大小必在 i64 范围");
+    let fd = fs_open(MSYNC_PROBE_PATH, O_RDWR | O_CREAT | O_TRUNC, 0o644);
+    if fd < 0 {
+        msync_fail("open", i64::from(fd));
+        return false;
+    }
+    let trunc = ftruncate(fd, page_len_i64);
+    if trunc != 0 {
+        msync_fail("ftruncate", i64::from(trunc));
+        let _ = fs_close(fd);
+        return false;
+    }
+    let addr = mmap(0, page_len, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    if addr <= 0 {
+        msync_fail("mmap", addr);
+        let _ = fs_close(fd);
+        return false;
+    }
+    let Some(base) = usize::try_from(addr).ok() else {
+        msync_fail("mmap-addr", addr);
+        let _ = munmap(addr.cast_unsigned(), page_len);
+        let _ = fs_close(fd);
+        return false;
+    };
+    // SAFETY: `base` 来自成功的 mmap, 映射长度为 MSYNC_PROBE_PAGE 且可写;
+    // 复制 32 字节不超过该区间.
+    unsafe {
+        core::ptr::copy_nonoverlapping(
+            MSYNC_PROBE_PATTERN.as_ptr(),
+            base as *mut u8,
+            MSYNC_PROBE_PATTERN.len(),
+        );
+    }
+    let zero_rc = msync(addr.cast_unsigned(), 0, MS_SYNC);
+    if zero_rc != 0 {
+        msync_fail("msync-zero-length", zero_rc);
+        let _ = munmap(addr.cast_unsigned(), page_len);
+        let _ = fs_close(fd);
+        return false;
+    }
+    let sync_rc = msync(addr.cast_unsigned(), page_len, MS_SYNC);
+    let unmap_rc = munmap(addr.cast_unsigned(), page_len);
+    let close_rc = fs_close(fd);
+    if sync_rc != 0 || unmap_rc != 0 || close_rc != 0 {
+        msync_fail("full-sync", sync_rc + unmap_rc + i64::from(close_rc));
+        return false;
+    }
+
+    let rfd = fs_open(MSYNC_PROBE_PATH, O_RDONLY, 0);
+    if rfd < 0 {
+        msync_fail("reopen", i64::from(rfd));
+        return false;
+    }
+    let mut readback = [0u8; 32];
+    let n = fs_read(rfd, &mut readback);
+    let rclose = fs_close(rfd);
+    if n != 32 || readback != MSYNC_PROBE_PATTERN || rclose != 0 {
+        msync_fail("readback", i64::from(n));
+        return false;
+    }
+    true
+}
+
+/// 第二段: 5 字节文件末页截断; 失败打印并返回 false.
+fn msync_probe_short_tail(page_len: u64) -> bool {
+    let _ = fs_unlink(MSYNC_PROBE_PATH);
+    let fd = fs_open(MSYNC_PROBE_PATH, O_RDWR | O_CREAT | O_TRUNC, 0o644);
+    if fd < 0 {
+        msync_fail("short-open", i64::from(fd));
+        return false;
+    }
+    let wrote = fs_write(fd, b"12345");
+    if wrote != 5 {
+        msync_fail("short-write", i64::from(wrote));
+        let _ = fs_close(fd);
+        return false;
+    }
+    let addr = mmap(0, page_len, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    if addr <= 0 {
+        msync_fail("short-mmap", addr);
+        let _ = fs_close(fd);
+        return false;
+    }
+    let Some(base) = usize::try_from(addr).ok() else {
+        msync_fail("short-addr", addr);
+        let _ = munmap(addr.cast_unsigned(), page_len);
+        let _ = fs_close(fd);
+        return false;
+    };
+    // SAFETY: 同第一段; 短文件仍映射整页, 写 8 字节不超过页区间.
+    unsafe {
+        core::ptr::copy_nonoverlapping(
+            MSYNC_SHORT_PATTERN.as_ptr(),
+            base as *mut u8,
+            MSYNC_SHORT_PATTERN.len(),
+        );
+    }
+    let sync_rc = msync(addr.cast_unsigned(), page_len, MS_SYNC);
+    let unmap_rc = munmap(addr.cast_unsigned(), page_len);
+    let close_rc = fs_close(fd);
+    if sync_rc != 0 || unmap_rc != 0 || close_rc != 0 {
+        msync_fail("short-sync", sync_rc + unmap_rc + i64::from(close_rc));
+        return false;
+    }
+    let rfd = fs_open(MSYNC_PROBE_PATH, O_RDONLY, 0);
+    if rfd < 0 {
+        msync_fail("short-reopen", i64::from(rfd));
+        return false;
+    }
+    let mut readback = [0u8; 8];
+    let n = fs_read(rfd, &mut readback);
+    let rclose = fs_close(rfd);
+    let _ = fs_unlink(MSYNC_PROBE_PATH);
+    if n != 5 || readback[..5] != b"ABCDE"[..] || rclose != 0 {
+        msync_fail("short-readback", i64::from(n));
+        return false;
+    }
+    true
 }
 
 /// IPC 管道端到端探针 (回归锁: 管道已纳入 VFS fd 对象模型).
