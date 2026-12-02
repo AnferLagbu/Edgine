@@ -18,14 +18,16 @@
 #            "未被恢复的内核故障". ARM 的 AP[2] 同时挡 EL1 写, fork 置只读后核态
 #            uaccess 写用户页就是这一形; 本批的窄支路若断, 现象就是 init 在
 #            `write_struct_to_user` 的 `str` 上停机 (真机读数 0x9600004F).
-#         4. `SYNC! ESR=0000000092*` **>=1** 且 `[KPTI] EL0 kernel high-half access
-#            denied` —— 反向判据 (射程不得放宽): EC=0x24 的 EL0 真·非法访问必须仍走
-#            "终止进程", 而不是被当成缺页无限重试. 只判 1-3 时, 把恢复射程写成
-#            "任何 EL0 故障都 Fixed"同样能全绿, 而那正是缺页风暴.
+#         4. `[KPTI] EL0 high-half fault: ESR=0000000092*` **>=1** 且
+#            `[KPTI] EL0 kernel high-half access denied` —— 反向判据 (射程不得放宽):
+#            EC=0x24 的 EL0 真·非法访问必须仍走 "终止进程", 而不是被当成缺页无限重试.
+#            只判 1-3 时, 把恢复射程写成 "任何 EL0 故障都 Fixed" 同样能全绿, 而那正是
+#            缺页风暴; KPTI 预期高半区拒绝不再打裸 `SYNC!`, 但终止面判据不缩水.
 #
 # 与既有门禁的关系: 本腿只新增判定, 不改 `scripts/qemu_boot_test.sh` 的任何既有
 # 判据 (用户裁定 丙 的约束面). `SYNC!` 行的语义在 #128 施工 B 后已收窄为"未被恢复
-# 的同步异常专属签名", 本腿把该语义钉成硬零判据.
+# 的同步异常专属签名"; KPTI 预期高半区拒绝改打 `[KPTI] EL0 high-half fault:`，本腿
+# 把内核故障硬零与 KPTI 终止面分别钉住.
 #
 # 用法:
 #   ./scripts/aarch64_cow_boot_test.sh [aarch64|all]      # 默认 aarch64
@@ -149,7 +151,7 @@ else
 fi
 
 # 反向判据: EL0 真·非法访问 (KPTI-09 探针) 必须仍走 terminate, 证明恢复射程没被放宽.
-if ! A64_EL0_FAULTS=$(count_of "SYNC! ESR=0000000092"); then
+if ! A64_EL0_FAULTS=$(count_of "[KPTI] EL0 high-half fault: ESR=0000000092"); then
     err "[aarch64] EC=0x24 判据取数失败 (日志: $BOOT_LOG) —— 测不出不等于在射程内"
     FAILED=$((FAILED + 1))
 elif [ "$A64_EL0_FAULTS" -ge 1 ] \

@@ -79,7 +79,7 @@ fn test_every_judgement_has_a_red_branch() {
         "if grep -qaF \"$FAIL_MARKER\" \"$BOOT_LOG\"; then",
         "if ! A64_KERNEL_FAULTS=$(count_of \"SYNC! ESR=0000000096\"); then",
         "elif [ \"$A64_KERNEL_FAULTS\" -eq 0 ]; then",
-        "if ! A64_EL0_FAULTS=$(count_of \"SYNC! ESR=0000000092\"); then",
+        "if ! A64_EL0_FAULTS=$(count_of \"[KPTI] EL0 high-half fault: ESR=0000000092\"); then",
         "elif [ \"$A64_EL0_FAULTS\" -ge 1 ] \\",
     ] {
         assert!(script.contains(needle), "判据形态被改动: {needle:?}");
@@ -105,7 +105,7 @@ fn test_judgements_cover_both_directions_and_ec_prefixes() {
         "正向 (核态同 EL 异常硬零) 判据被撤"
     );
     assert!(
-        script.contains("SYNC! ESR=0000000092"),
+        script.contains("[KPTI] EL0 high-half fault: ESR=0000000092"),
         "反向 (EL0 真·非法访问仍在终止面) 判据被撤 —— 只判正向时放宽射程不会红"
     );
     // 前缀 10 位 = ESR 顶字节 EC<<2|IL 的十六进制: EC=0x25 -> 0x96, EC=0x24 -> 0x92.
@@ -119,7 +119,8 @@ fn test_judgements_cover_both_directions_and_ec_prefixes() {
             "EC 常量表被改动 ({needle:?}) —— 脚本里的 0x96/0x92 前缀须同步"
         );
     }
-    // `SYNC!` 行的语义 (#128 施工 B): 只在**未被恢复**的同步异常上打印.
+    // `SYNC!` 行的语义 (#128 施工 B): 只在**未被恢复**的同步异常上打印;
+    // KPTI 预期高半区拒绝走 `[KPTI] EL0 high-half fault:` 独立前缀, 不参与该计数.
     assert!(
         script.contains("AARCH64_COW_BOOT_TIMEOUT"),
         "里程碑轮询超时被删 ⇒ 启动挂死时本腿会无限等 (而非判红)"

@@ -897,7 +897,8 @@ pub extern "C" fn sync_exception_handler(frame: &ExceptionFrame) {
     //
     // 裸 UART 现场打印在恢复判定**之后**: 常规 COW 与匿名页首访都是高频事件, 若沿用
     // "先打 `SYNC!` 再处置"的次序, 每次正常缺页都会刷控制台. `SYNC!` 行由此成为
-    // "未被恢复的同步异常"专属签名 (既有取证判据的语义不变).
+    // "未被恢复的同步异常"专属签名 (既有取证判据的语义不变); 唯一分流是 KPTI 预期
+    // 高半区拒绝, 它打 `[KPTI] EL0 high-half fault:`，不参与内核故障硬零计数.
     //
     // 残留边界: 若某类故障被判"已修复"而重试仍触发同一异常, 会形成缺页风暴 (无重试
     // 计数限界) —— 上面 EL0 射程与下面核态 uaccess 支路同形。x86_64 侧同形, 两架构一并
@@ -927,17 +928,25 @@ pub extern "C" fn sync_exception_handler(frame: &ExceptionFrame) {
         return;
     }
 
+    let kpti_el0 = frame.spsr.trailing_zeros() >= 4 && far >= crate::privileged::mm::KERNEL_BASE;
+
     // 直接 UART 输出以确保能观察同步异常
+    //
+    // 前缀按来源分流：EL0 对内核高半区的访问是 KPTI 的设计性拒绝（KPTI-09 负向
+    // 探针固定打这一形），用 `[KPTI]` 行而不是裸 `SYNC!`，避免把预期负控制读成
+    // 内核故障；其余未被恢复的异常仍保留 `SYNC!` 原签名（内核故障硬零判据不变）。
     // SAFETY: 类别 X (见本文件「unsafe 依据单源」): 此处处于 EL1 同步异常兜底路径,
     // `uart::putc` 的前提「UART 已 init 且基址在当前翻译体制下可达」由启动流程保证
     // (PL011 基址在首次进入 EL0 前已改为高半区别名, EL1 异常入口已切回完整内核表).
     unsafe {
-        super::uart::putc(b'S');
-        super::uart::putc(b'Y');
-        super::uart::putc(b'N');
-        super::uart::putc(b'C');
-        super::uart::putc(b'!');
-        super::uart::putc(b' ');
+        let prefix: &[u8] = if kpti_el0 {
+            b"[KPTI] EL0 high-half fault: "
+        } else {
+            b"SYNC! "
+        };
+        for &byte in prefix {
+            super::uart::putc(byte);
+        }
         super::uart::putc(b'E');
         super::uart::putc(b'S');
         super::uart::putc(b'R');
