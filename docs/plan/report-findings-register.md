@@ -1,0 +1,111 @@
+# 报告发现登记册（0.1 治理）
+
+> **用途**：把 `docs/report` 下 55 份报告从“写完就躺着”变成“有承接、有状态、有复核 HEAD”。本册只登记“报告 → 发现 → 计划条目 → 状态”，不复制报告正文，不改写报告。
+>
+> **状态口径**：
+> - `0.1 输入`：报告含需要 0.1 收尾处理的发现，承接 `v0.1-release-closure.md` 的 R1–R3。
+> - `债务`：不阻塞 0.1 发布，但已登记为可审计债务，承接 R3。
+> - `已闭环`：报告对应工程已收口，或发现已在后续提交中消除；保留为证据，不再施工。
+> - `根因/观察`：报告解释已发生事件；仅保留观察项或触发式重开。
+> - `后置`：报告指向整项目级/远期能力，0.1 不实装。
+> - `历史/参考`：历史路径、预研或旁证；不作为当前施工项。
+>
+> **复核规则**：每行 `最后复核 HEAD` 必须随 0.1 候选版更新；超过一个发布节点未复核的报告标黄。报告中的路径/行号可能漂移，引用前先按 HEAD 复核。
+
+**登记册快照**：2026-12-03，HEAD `eb2503ad`。初判按标题与已读报告分类，R4-1 逐份复核后修正。
+
+| # | 报告 | 主题 | 类型 | 可执行发现 | 承接 | 0.1 处置 | 最后复核 HEAD |
+|---:|---|---|---|---|---|---|---|
+| 1 | `aarch64-exception-interrupt-coverage-assessment.md` | aarch64 异常/中断覆盖 | 质量评估 | 是 | R4-1；aarch64 非门槛 | 后置 | `eb2503ad` |
+| 2 | `brk-shrink-and-constant-only-surface-assessment.md` | brk 收缩/常量面 | 0.1 审计 | 是 | R1-1、R1-4 | 0.1 输入 | `eb2503ad` |
+| 3 | `codebase-entropy-and-ai-maintenance-assessment.md` | 代码库熵/维护痕迹 | 债务评估 | 是 | R3-1、R3-2、R3-3 | 债务 | `eb2503ad` |
+| 4 | `comment-promise-inventory.md` | 注释承诺/缺口 | 债务清单 | 是 | R3-1 | 债务 | `eb2503ad` |
+| 5 | `context-consistency-audit.md` | 上下文一致性 | 审计旁证 | 否 | R4-1 | 历史/参考 | `eb2503ad` |
+| 6 | `d7-a1-glibc-aarch64.md` | D7 aarch64 glibc 载体 | 验收报告 | 否 | 无 | 已闭环 | `eb2503ad` |
+| 7 | `d7-c1-glibc-clone3.md` | D7 clone3 高级字段 | 验收报告 | 否 | 无 | 已闭环 | `eb2503ad` |
+| 8 | `d7-g0-glibc-true.md` | D7 最小动态 true | 验收报告 | 否 | 无 | 已闭环 | `eb2503ad` |
+| 9 | `d7-g1-glibc-hello.md` | D7 glibc 动态 hello | 验收报告 | 否 | 无 | 已闭环 | `eb2503ad` |
+| 10 | `d7-g1-rlimit-consistency.md` | D7 rlimit 口径 | 验收报告 | 否 | 无 | 已闭环 | `eb2503ad` |
+| 11 | `d7-g2-glibc-startup-syscalls.md` | D7 启动 syscall | 验收报告 | 否 | 无 | 已闭环 | `eb2503ad` |
+| 12 | `d7-g3-glibc-time-vdso.md` | D7 时间/VDSO | 验收报告 | 否 | 无 | 已闭环 | `eb2503ad` |
+| 13 | `d7-g4-glibc-pthread.md` | D7 pthread/clone3/TLS | 验收报告 | 否 | 无 | 已闭环 | `eb2503ad` |
+| 14 | `d7-l1-glibc-dlopen.md` | D7 dlopen 多共享对象 | 验收报告 | 否 | 无 | 已闭环 | `eb2503ad` |
+| 15 | `d7-p1-prlimit-capability.md` | D7 prlimit64 权限 | 验收报告 | 否 | 无 | 已闭环 | `eb2503ad` |
+| 16 | `d7-r1-rseq.md` | D7 rseq 注册/退出 | 验收报告 | 否 | 无 | 已闭环 | `eb2503ad` |
+| 17 | `d7-s1-set-tid-address.md` | D7 set_tid_address 清理 | 验收报告 | 否 | 无 | 已闭环 | `eb2503ad` |
+| 18 | `d7-t1-rtc-epoch.md` | D7 RTC/墙钟 | 验收报告 | 否 | 无 | 已闭环 | `eb2503ad` |
+| 19 | `d7-v1-vdso-evaluation.md` | D7 VDSO 触发条件 | 预研/验收 | 否 | 无 | 已闭环 | `eb2503ad` |
+| 20 | `decision-d-preflight-audit.md` | 决策 D 预检 | 决策旁证 | 否 | 无 | 历史/参考 | `eb2503ad` |
+| 21 | `dispi-port-fallback-coverage-gap.md` | DIPI 端口回退覆盖 | 覆盖缺口 | 是 | R4-1；驱动后置 | 后置 | `eb2503ad` |
+| 22 | `driver-subsystem-coverage-assessment.md` | 驱动子系统覆盖 | 质量评估 | 是 | R4-1、R3-2 | 债务 | `eb2503ad` |
+| 23 | `egdf-driver-framework-assessment.md` | EGDF 驱动框架 | 质量评估 | 是 | R4-1、R3-3 | 后置 | `eb2503ad` |
+| 24 | `egfs-persistent-fs-assessment.md` | EGFS 持久化 | 质量评估 | 是 | R2-3；EGFS 后置 | 后置 | `eb2503ad` |
+| 25 | `elf-load-read-survey.md` | ELF 装载读入对标 | 预研/参考 | 否 | 无 | 已闭环 | `eb2503ad` |
+| 26 | `fake-success-syscall-assessment.md` | 假成功 syscall | 0.1 审计 | 是 | R1-4 | 0.1 输入 | `eb2503ad` |
+| 27 | `filesystem-subsystem-quality-assessment.md` | 文件系统质量 | 质量评估 | 是 | R4-1、R3-2 | 债务 | `eb2503ad` |
+| 28 | `framekernel-paradigm-validation.md` | Framekernel 范式验证 | 验收/架构 | 否 | 无 | 已闭环 | `eb2503ad` |
+| 29 | `gicv3-rt002-rootcause-and-index-model.md` | RT-002 根因/索引模型 | 根因报告 | 是 | RT-002 观察；aarch64 非门槛 | 根因/观察 | `eb2503ad` |
+| 30 | `hardcoded-capacity-limits-assessment.md` | 硬编码容量上限 | 债务评估 | 是 | R3-5 | 债务 | `eb2503ad` |
+| 31 | `in-kernel-service-placement-assessment.md` | 内核内服务放置 | 架构评估 | 是 | R4-1 | 后置 | `eb2503ad` |
+| 32 | `k08-headroom.md` | K-08 余量基线 | 验收报告 | 否 | 无 | 已闭环 | `eb2503ad` |
+| 33 | `k4-p8-root-cause.md` | K-4/P8 RIP=0 根因 | 根因报告 | 是 | R2-1 归档 | 历史/参考 | `eb2503ad` |
+| 34 | `kernel-0.1-milestone.md` | 0.1 里程碑审计 | 0.1 基线 | 是 | R1-1 | 0.1 输入 | `eb2503ad` |
+| 35 | `mm-frame-ownership-verification.md` | mm 帧所有权 | 验收报告 | 否 | 无 | 已闭环 | `eb2503ad` |
+| 36 | `mm-m4-wasmi.md` | mm M4 wasmi | 验收报告 | 否 | 无 | 已闭环 | `eb2503ad` |
+| 37 | `mm-vmm-quality-assessment.md` | mm/VMM 质量 | 质量评估 | 是 | R1-3、R4-1 | 0.1 输入 | `eb2503ad` |
+| 38 | `net-e2e-offcore-dequeue-window.md` | 网络 e2e offcore 窗口 | 根因报告 | 否 | 无 | 已闭环 | `eb2503ad` |
+| 39 | `net-e2e-tcp-echo-flakiness-diagnosis.md` | TCP echo 抖动诊断 | 根因/观察 | 是 | P-80 观察 | 根因/观察 | `eb2503ad` |
+| 40 | `network-stack-smoltcp-coverage.md` | smoltcp 覆盖 | 质量评估 | 是 | R4-1、R1-5 | 后置 | `eb2503ad` |
+| 41 | `p27-e2e-flake-forensic-report.md` | P27 e2e 抖动取证 | 根因报告 | 否 | 无 | 已闭环 | `eb2503ad` |
+| 42 | `p28-mode-x-freeze-verdict.md` | P28 mode-X 冻结判定 | 根因报告 | 否 | 无 | 已闭环 | `eb2503ad` |
+| 43 | `p29-scheduler-ex-smp-livelock-route-c.md` | P29 调度器活锁 | 根因报告 | 否 | 无 | 已闭环 | `eb2503ad` |
+| 44 | `p30-boot-freeze-rootcause-diagnosis.md` | P30 启动冻结根因 | 根因报告 | 否 | 无 | 已闭环 | `eb2503ad` |
+| 45 | `panic-reachability-assessment.md` | panic 可达面 | 0.1 审计 | 是 | R1-5 | 0.1 输入 | `eb2503ad` |
+| 46 | `phantom-mount-assessment.md` | 幻影挂载 | 0.1 审计 | 是 | R1-4 | 0.1 输入 | `eb2503ad` |
+| 47 | `simplified-implementations-stability-assessment.md` | 简化实现稳定性 | 债务评估 | 是 | R1-5、R3-1 | 0.1 输入 | `eb2503ad` |
+| 48 | `smp-implementation-assessment.md` | SMP 实现评估 | 质量评估 | 是 | aarch64 非门槛 | 后置 | `eb2503ad` |
+| 49 | `subsystem-gap-deep-audit.md` | 子系统缺口深审 | 0.1 审计 | 是 | R1-1 | 0.1 输入 | `eb2503ad` |
+| 50 | `subsystem-wiring-coverage-assessment.md` | 子系统接线覆盖 | 债务评估 | 是 | R3-2 | 债务 | `eb2503ad` |
+| 51 | `t7-external-musl-hello.md` | T7 外部 musl | 验收报告 | 否 | 无 | 已闭环 | `eb2503ad` |
+| 52 | `third-party-library-selection-assessment.md` | 第三方库选型 | 预研/远期 | 否 | 无 | 后置 | `eb2503ad` |
+| 53 | `trouble-ble-host-adoption-roadmap.md` | Trouble BLE 路线 | 路线图 | 否 | 无 | 后置 | `eb2503ad` |
+| 54 | `usb-host-device-side-roadmap.md` | USB 主机/设备路线 | 路线图 | 否 | 无 | 后置 | `eb2503ad` |
+| 55 | `zero-ref-pub-fn-disposition-verdict.md` | 零引用公开面处置 | 债务裁决 | 是 | R3-2 | 债务 | `eb2503ad` |
+
+---
+
+## 分诊后的动作
+
+### A. 0.1 输入（8 份）
+
+`kernel-0.1-milestone`、`subsystem-gap-deep-audit`、`fake-success-syscall-assessment`、`panic-reachability-assessment`、`phantom-mount-assessment`、`simplified-implementations-stability-assessment`、`mm-vmm-quality-assessment`、`brk-shrink-and-constant-only-surface-assessment`。
+
+这 8 份进入 R4-2，逐条提取为 R1 的施工条目；提取时必须写“报告锚点 + HEAD 复核结论”，不能直接抄报告标题当条目。
+
+### B. 债务（7 份）
+
+`codebase-entropy-and-ai-maintenance-assessment`、`comment-promise-inventory`、`hardcoded-capacity-limits-assessment`、`subsystem-wiring-coverage-assessment`、`zero-ref-pub-fn-disposition-verdict`、`driver-subsystem-coverage-assessment`、`filesystem-subsystem-quality-assessment`。
+
+这 7 份进入 R3；其中驱动/FS 质量评估的发现若涉及 0.1 对外能力，先降级宣称，不在 0.1 内补全整个子系统。
+
+### C. 已闭环（20 份）
+
+D7 系列 14 份 + `t7` + `k08` + `mm-m4` + `mm-frame-ownership` + `elf-load-read-survey` + `framekernel`。保留为证据，不再开工；若后续报告引用其结论，必须注明快照 HEAD。
+
+### D. 根因/观察（4 份）
+
+`gicv3-rt002`、`net-e2e-tcp-echo-flakiness-diagnosis`、`k4-p8-root-cause`、`context-consistency-audit`。只保留观察项/历史归档；其中 RT-002 是 aarch64 非门槛，P-80 是 0.1 soak 观察项。
+
+### E. 后置/参考（其余）
+
+驱动、EGFS、SMP、aarch64 覆盖、第三方库、USB/BLE、DIPI、in-kernel service 等；0.1 不实装，但发布说明必须写“未宣称”。
+
+---
+
+## 维护规则
+
+1. **新增报告必须先登记**：`docs/report` 新增文件后，在同一提交或下一个文档提交中补本册行；未登记报告不得作为计划依据。
+2. **报告正文只读**：本册不修改报告；发现报告过期时，在本册写“复核结论”，不涂改原文。
+3. **每条发现必须有承接**：承接可以是 `R1-*`、`R3-*`、`R2-*`、`无（已闭环）`、`后置`；不允许空白。
+4. **每发布节点复核**：0.1 候选版、0.1.x、0.2 各复核一次；超过一个节点未复核标黄。
+5. **不追求“每份报告都施工”**：`已闭环`/`后置`/`历史` 是合法终态；治理的目标是“没有无主发现”，不是“所有报告都变成待办”。

@@ -164,12 +164,12 @@
 
 | 编号 | 条目 | 类型 | 影响 |
 | --- | --- | --- | --- |
-| MM-01 | 匿名 `MAP_SHARED` 未实现（入口 fail-closed） | 未实现/兼容性缺口 | 依赖匿名共享 IPC 的 Linux 程序在 `mmap` 处失败 |
+| MM-01 | 匿名 `MAP_SHARED` 未实现（入口 fail-closed） | 0.1 发布阻塞/兼容性缺口 | 依赖匿名共享 IPC 的 Linux 程序在 `mmap` 处失败；用户已裁定 0.1 转实装 |
 
 ### 匿名共享映射
 
 - **MM-01 匿名 `MAP_SHARED` 未实现（入口 fail-closed）**
-  - 描述：**未实现（兼容性缺口，用户裁定暂不实现）**。`mmap` 匿名分支在构造 `Vma::new` 之前检查 `MAP_SHARED`，命中直接返回 `ENOTSUP`；当前没有 shmem 对象、没有跨进程共享匿名页、没有 `fork` 后的共享视图。Linux/BSD 扩展用法 `MAP_SHARED|MAP_ANONYMOUS` 的典型消费者（Python `multiprocessing` 的共享 arena、nginx `ngx_shm_alloc` 在 `MAP_ANON` 平台上的共享区、父进程 fork 前建共享结构再交给子进程的 C 程序）会在 `mmap` 处失败；文件后端 `MAP_SHARED` + `msync` 不受影响，`MAP_PRIVATE|MAP_ANONYMOUS`（malloc / 线程栈 / JIT）也不受影响。现有验收矩阵已扫描：16 个外部动态程序 169 次 `mmap` 均未请求该组合，故不阻塞当前门槛。
-  - 方案：保持 fail-closed，禁止静默降级为 `shared=false` 私有映射。**启动条件** = 出现真实验收载荷或目标应用明确依赖该组合；启动后按最小 shmem 对象实现：匿名页对象 + 引用计数/生命周期 + `fork` 共享（跳过 COW）+ `munmap`/进程退出释放 + `msync` no-op。只做单进程内共享不算关闭，必须满足 IPC 语义。**关闭验收** = 至少一个双进程（fork 后父子）写读可见的 e2e + 私有映射仍隔离的负测试 + `msync` 不破坏的负测试 + 文档契约同步。
-  - 状态：[]
-  - 详情：入口见 [src/kernel/functions/mm/mmap.rs](../../src/kernel/functions/mm/mmap.rs) 匿名分支；契约锁见 [host-tests/tests/mmap_msync_contract_test.rs](../../host-tests/tests/mmap_msync_contract_test.rs)；依赖扫描读数 `other/build/p8d_anonshared_scan.log`；判定与生态影响记录见 [progress-active-tasks.md](./progress-active-tasks.md) 的 P8 匿名 `MAP_SHARED` 条目。nginx / Python 为生态影响示例，不是本仓验收依赖。
+  - 描述：**未实现（兼容性缺口，0.1 发布阻塞）**。用户已把既有“暂不实现”裁定覆盖为“0.1 转实装”，施工编排见 [v0.1-release-closure.md](./v0.1-release-closure.md) 的 R1-3 与 §4。`mmap` 匿名分支在构造 `Vma::new` 之前检查 `MAP_SHARED`，命中直接返回 `ENOTSUP`；当前没有 shmem 对象、没有跨进程共享匿名页、没有 `fork` 后的共享视图。Linux/BSD 扩展用法 `MAP_SHARED|MAP_ANONYMOUS` 的典型消费者（Python `multiprocessing` 的共享 arena、nginx `ngx_shm_alloc` 在 `MAP_ANON` 平台上的共享区、父进程 fork 前建共享结构再交给子进程的 C 程序）会在 `mmap` 处失败；文件后端 `MAP_SHARED` + `msync` 不受影响，`MAP_PRIVATE|MAP_ANONYMOUS`（malloc / 线程栈 / JIT）也不受影响。
+  - 方案：按最小 shmem 对象实现：匿名页对象 + 引用计数/生命周期 + `fork` 共享（跳过 COW）+ `munmap`/进程退出释放 + `msync` no-op。禁止静默降级为 `shared=false` 私有映射。只做单进程内共享不算关闭，必须满足 IPC 语义。**关闭验收** = 至少一个双进程（fork 后父子）写读可见的 e2e + 私有映射仍隔离的负测试 + `msync` 不破坏的负测试 + 文档契约同步；边界 = 无 swap、无文件后端、`mremap` 未实现时显式 `ENOTSUP`。
+  - 状态：[]（0.1 发布阻塞，施工中）
+  - 详情：入口见 [src/kernel/functions/mm/mmap.rs](../../src/kernel/functions/mm/mmap.rs) 匿名分支；契约锁见 [host-tests/tests/mmap_msync_contract_test.rs](../../host-tests/tests/mmap_msync_contract_test.rs)；依赖扫描读数 `other/build/p8d_anonshared_scan.log`；施工设计与验收矩阵见 [v0.1-release-closure.md](./v0.1-release-closure.md) §4；生态影响示例（nginx / Python）不是本仓验收依赖。
