@@ -34,8 +34,9 @@
 //      `cow_handle_fault` —— 走通用 VMA 处置 (`handle_vma_fault_with_mm`) 会被"可写 VMA
 //      的权限故障"判成普通匿名页首访, 结果是**把已有页清零**.
 //   7. **COW 待破标的载体与生命周期** —— 判据 3 的证据落在 PMM 的第 6 块簿记区
-//      (`FRAME_COW`, 每帧 1 字节). 区未被位图预留 ⇒ 元数据踩元数据; 清位点缺任一处 ⇒
-//      帧永久"待破", 后续持有者在真·只读映射上的写会被本支路升成可写 (违 I2/I4).
+//      (`FRAME_COW`, 每帧 16 字节: state @0 + token @8). 区未被位图预留 ⇒ 元数据踩
+//      元数据; 清位点缺任一处 ⇒ 帧永久"待破", 后续持有者在真·只读映射上的写会被本
+//      支路升成可写 (违 I2/I4).
 //      分配侧与归还侧双向都清 + fork 置位点唯一 + 就地恢复清位, 四点同锁.
 //
 // 运行期判据 (真链路真跑通) 由 `scripts/aarch64_cow_boot_test.sh` 承担, 本文件不重复.
@@ -49,6 +50,8 @@ const DEFERRED_FREE: &str = "../src/kernel/privileged/mm/deferred_free.rs";
 const MM_MOD: &str = "../src/kernel/privileged/mm/mod.rs";
 const PAGE_FAULT: &str = "../src/kernel/privileged/mm/page_fault.rs";
 const PMM: &str = "../src/kernel/privileged/mm/pmm.rs";
+const PCACHE: &str = "../src/kernel/privileged/mm/pcache.rs";
+const PROC_OPS: &str = "../src/kernel/privileged/proc/proc_ops.rs";
 
 fn read(p: &str) -> String {
     fs::read_to_string(p).unwrap_or_else(|e| panic!("read {p}: {e}"))
@@ -138,11 +141,11 @@ fn test_a64_recovery_gate_wired_before_print() {
     assert_before(
         &body,
         "is_demand_pageable()",
-        "break_cow_for_kernel_uaccess(esr, far)",
+        "break_cow_for_kernel_uaccess(esr, far, elr)",
     );
     assert_before(
         &body,
-        "break_cow_for_kernel_uaccess(esr, far)",
+        "break_cow_for_kernel_uaccess(esr, far, elr)",
         "putc(b'S')",
     );
     assert_before(&body, "putc(b'S')", "process_exit");
@@ -328,10 +331,10 @@ fn test_kernel_uaccess_cow_branch_scope_locked() {
     // 解码准入之后统一走架构无关的破页动作: aarch64 入口只保留"解码四条 → 调共享函数".
     let entry = norm(&fn_body(
         &src,
-        "pub fn break_cow_for_kernel_uaccess(esr: u64, fault_addr: u64) -> bool",
+        "pub fn break_cow_for_kernel_uaccess(esr: u64, fault_addr: u64, fault_rip: u64) -> bool",
     ));
     assert!(
-        entry.contains("break_cow_for_kernel_page(fault_addr)"),
+        entry.contains("break_cow_for_kernel_page(fault_addr, fault_rip)"),
         "aarch64 入口必须委托给与 x86_64 共用的 break_cow_for_kernel_page —— \
          两份页侧判据分叉即两份记账"
     );
@@ -341,7 +344,7 @@ fn test_kernel_uaccess_cow_branch_scope_locked() {
     // ⇒ 走与 EL0 同一破页入口.
     let body = norm(&fn_body(
         &src,
-        "pub fn break_cow_for_kernel_page(fault_addr: u64) -> bool",
+        "pub fn break_cow_for_kernel_page(fault_addr: u64, fault_rip: u64) -> bool",
     ));
     assert!(
         body.contains("let user_cr3 = vmm::get_current_pml4();"),
@@ -401,6 +404,39 @@ fn test_kernel_uaccess_cow_branch_scope_locked() {
     );
 }
 
+/// 7.5 核态 uaccess 连续恢复预算: 必须在页表遍历/TLB 刷新之前扣减.
+///
+/// 预算若放在 `get_pte_value` 之后, 非 COW 的持续 SMAP/PAN 故障仍会先走一遍页表
+/// 遍历再返回 false, #PF 风暴没有被真正截断. 这里锁住源码次序, 防止后续重构把
+/// "先扣预算"挪回页表路径内部.
+#[test]
+fn test_uaccess_recovery_budget_before_page_table() {
+    let src = code_only(&read(PAGE_FAULT));
+    let body = norm(&fn_body(
+        &src,
+        "pub fn break_cow_for_kernel_page(fault_addr: u64, fault_rip: u64) -> bool",
+    ));
+    assert_before(
+        &body,
+        "uaccess_recovery_allowed(user_cr3, fault_rip, fault_addr)",
+        "Vmm::get_pte_value(user_cr3, VirtAddr(aligned))",
+    );
+    assert_before(
+        &body,
+        "uaccess_recovery_allowed(user_cr3, fault_rip, fault_addr)",
+        "tlb_flush_page",
+    );
+    assert_before(
+        &body,
+        "uaccess_recovery_allowed(user_cr3, fault_rip, fault_addr)",
+        "cow_handle_fault(user_cr3, fault_addr)",
+    );
+    assert!(
+        norm(&src).contains("next <= UACCESS_RECOVERY_LIMIT"),
+        "预算判据必须引用具名上限, 不得散落魔数"
+    );
+}
+
 /// 8. per-frame COW 待破标 (§裁定乙) 的元数据区与生命周期闭合点.
 ///
 /// 标记位若只是散落在页表描述符里的一个位, 就没有"分辨 COW 与真·只读"的凭据; 若区未
@@ -415,7 +451,9 @@ fn test_frame_cow_mark_region_and_lifecycle_locked() {
 
     // 区的建立: 尺寸由 total_pages 推导 (非手写常量), 载体预置, 位图预留, 有启动日志.
     for needle in [
-        "let cow_bytes = total_pages;",
+        "let cow_bytes = total_pages * COW_META_STRIDE;",
+        "fn cow_token_read(&self, idx: usize) -> u64;",
+        "fn cow_token_write(&self, idx: usize, val: u64);",
         "store.setup_cow(layout.cow_phys, layout.cow_bytes)",
         "phys_to_page(layout.cow_phys)",
         "[PMM] FRAME_COW",
@@ -485,5 +523,62 @@ fn test_frame_cow_mark_region_and_lifecycle_locked() {
     assert!(
         mark.contains("None => false"),
         "越界地址必须 fail-closed 返回 false (非 PMM 映射不参与 COW)"
+    );
+}
+
+/// `MAP_SHARED` (B 方案) 的语义链锁: fork 快照 → 跳过 COW + 补登 pcache → 文件缺页权限/标脏.
+///
+/// 这四段任一被改回旧语义, 都会在 host 全绿、只在真机表现为"子进程 unmap 把父仍在用的
+/// 缓存页释放"或"只读共享映射被缺页升成可写". 故用源码次序锁住:
+/// 1. `fork_shared_ranges` 只收 `shared && inode_id.is_some()`, 并带 `file_offset`/`writable`;
+/// 2. 克隆 shared leaf 时先 `pcache_retain_if_cached` 补登映射持有, 再可写标脏, 然后 return;
+/// 3. 文件缺页 shared 分支写只读映射必须 SIGSEGV, 映射 flags 不得强加 WRITABLE;
+/// 4. 可写共享映射建立时 `pcache_mark_dirty`, 与 fork 侧标脏同集.
+#[test]
+fn test_map_shared_semantics_locked() {
+    let proc = code_only(&read(PROC_OPS));
+    let snapshot = fn_body(&proc, "fn fork_file_ranges");
+    assert!(
+        norm(&snapshot).contains("v.inode_id.is_some()"),
+        "fork 快照必须覆盖全部文件后端 VMA: {snapshot}"
+    );
+    assert!(
+        norm(&snapshot).contains("SharedFileRange")
+            && norm(&snapshot).contains("file_offset: v.offset")
+            && norm(&snapshot).contains("writable: v.flags.contains(PageFlags::WRITABLE)")
+            && norm(&snapshot).contains("shared: v.shared"),
+        "fork 快照必须携带 inode/offset/writable: {snapshot}"
+    );
+
+    let cow = code_only(&read(COW));
+    let clone = fn_body(&cow, "fn clone_user_page_table_cow_inner");
+    assert!(
+        norm(&clone).contains("pcache_retain_if_cached")
+            && norm(&clone).contains("pcache_mark_dirty")
+            && norm(&clone).contains("if range.shared")
+            && clone.contains("return;"),
+        "shared leaf 必须在帧计数 +1 后补登 pcache 并跳过 COW: {clone}"
+    );
+
+    let pf = code_only(&read(PAGE_FAULT));
+    let file_fault = fn_body(&pf, "fn handle_file_fault");
+    assert!(
+        norm(&file_fault)
+            .contains("if info.access.write && !vma.flags.contains(PageFlags::WRITABLE)")
+            && norm(&file_fault).contains("return PfResult::SignalSegv"),
+        "只读 MAP_SHARED 的写故障必须 SIGSEGV: {file_fault}"
+    );
+    assert!(
+        norm(&file_fault).contains("let flags = vma.flags | PageFlags::PRESENT")
+            && norm(&file_fault).contains("pcache_mark_dirty(inode_id, page_index)"),
+        "shared 映射必须按 VMA flags 建映射并对可写页标脏: {file_fault}"
+    );
+
+    let pcache = code_only(&read(PCACHE));
+    let retain = fn_body(&pcache, "pub fn pcache_retain_if_cached");
+    assert!(
+        norm(&retain).contains("entry.phys == phys")
+            && norm(&retain).contains("entry.ref_count += 1"),
+        "pcache_retain_if_cached 必须按物理帧匹配后只增 ref_count: {retain}"
     );
 }

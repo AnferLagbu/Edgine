@@ -102,6 +102,27 @@ fn mark_cow_readonly(entry: u64) -> u64 {
     }
 }
 
+/// fork 时从父进程 VMA 快照出的文件映射区间.
+///
+/// `file_offset` 是该 VMA 在文件内的起始偏移; 与 `start` 一起可把 leaf VA 换算成
+/// page cache 的页索引. `shared` 决定是否跳过 COW; `writable` 决定共享映射建立
+/// 时是否保守标脏.
+#[derive(Clone, Copy)]
+pub struct SharedFileRange {
+    /// 区间起始虚拟地址 (含).
+    pub start: u64,
+    /// 区间结束虚拟地址 (不含).
+    pub end: u64,
+    /// 文件 inode 编号.
+    pub inode_id: u32,
+    /// 该 VMA 在文件内的起始偏移.
+    pub file_offset: u64,
+    /// VMA 是否可写 (决定建立共享映射时是否保守标脏).
+    pub writable: bool,
+    /// 是否为 `MAP_SHARED`; false = `MAP_PRIVATE` 文件映射, 仍走 COW.
+    pub shared: bool,
+}
+
 /// COW 感知的页表克隆: 共享用户空间物理页, 双方标记只读
 /// 相比 deep copy 版本, 该版本不分配新物理页, 也不复制数据
 ///
@@ -110,13 +131,34 @@ fn mark_cow_readonly(entry: u64) -> u64 {
 /// 函数返回前刷新全部 TLB 条目使被清除 WRITABLE 位的 PTE 失效。
 #[must_use]
 pub fn clone_user_page_table_cow(parent_pml4: u64) -> Option<u64> {
+    clone_user_page_table_cow_with_shared(parent_pml4, &[])
+}
+
+/// 带文件映射区间快照的 COW 感知克隆.
+///
+/// `shared_ranges` 是 fork 前从父进程 VMA 列表取出的文件映射半开区间;
+/// 落在其中的用户 leaf 先补登页缓存映射持有. `shared = true` 的 leaf **只增加
+/// 帧持有者计数, 不清写、不打 COW 标记**, 父子两侧保持原权限, 写入直接落到同一个
+/// page cache 帧; `shared = false` 的私有文件页继续走 COW.
+///
+/// **为什么由调用方传快照而不是在克隆里查 VMA**: `VMM_LOCK` 的锁序规定它不能
+/// 反过来获取 `VMA_LOCK` (`MmStruct::vmas`), 见 `vmm_x86_64.rs` 锁序注释. fork
+/// 在调用本函数之前先取快照, 克隆路径只做无锁区间比较.
+#[must_use]
+pub fn clone_user_page_table_cow_with_shared(
+    parent_pml4: u64,
+    shared_ranges: &[SharedFileRange],
+) -> Option<u64> {
     let guard = super::Vmm::acquire_lock();
-    let result = clone_user_page_table_cow_inner(parent_pml4);
+    let result = clone_user_page_table_cow_inner(parent_pml4, shared_ranges);
     super::Vmm::release_lock(guard);
     result
 }
 
-fn clone_user_page_table_cow_inner(parent_pml4: u64) -> Option<u64> {
+fn clone_user_page_table_cow_inner(
+    parent_pml4: u64,
+    shared_ranges: &[SharedFileRange],
+) -> Option<u64> {
     if parent_pml4 == 0 {
         return None;
     }
@@ -181,13 +223,32 @@ fn clone_user_page_table_cow_inner(parent_pml4: u64) -> Option<u64> {
     for_each_cow_leaf(
         parent_pml4,
         child_pml4_phys.as_u64(),
-        |parent_slot, child_slot, parent_pte| {
+        |parent_slot, child_slot, parent_pte, va| {
             if !is_user_leaf(parent_pte) {
                 return;
             }
             // fork: 父子各持引用 (每 leaf 一次), PMM 帧持有计数 +1
             let leaf_phys = PhysAddr(parent_pte & 0x000F_FFFF_FFFF_F000);
             pmm.frame_inc(leaf_phys);
+            // 文件映射: 除帧计数 +1 外, 还要补登页缓存映射持有 (与子进程
+            // unmap 侧的 pcache_release_for_va 配对). 私有映射继续走 COW;
+            // MAP_SHARED 页不进入 COW, 子页表在阶段 1 已原值复制, 父子两侧
+            // 都保持原权限. 可写共享页在 fork 时也保守标脏.
+            if let Some(range) = file_range_for_va(va, shared_ranges) {
+                let page_index = (va - range.start + range.file_offset) / PAGE_SIZE;
+                if super::pcache::pcache_retain_if_cached(
+                    range.inode_id,
+                    page_index,
+                    leaf_phys.as_u64(),
+                ) && range.shared
+                    && range.writable
+                {
+                    super::pcache::pcache_mark_dirty(range.inode_id, page_index);
+                }
+                if range.shared {
+                    return;
+                }
+            }
             // 仅当 COW 标记确有变化时才写回 (已只读页与非可写 leaf 不写)
             let ro_entry = mark_cow_readonly(parent_pte);
             if ro_entry != parent_pte {
@@ -377,14 +438,20 @@ fn clone_child_pt(parent_pde: u64, child_pd_virt: *mut u64, k: usize) -> Option<
     Some(())
 }
 
+/// 返回包含 `va` 的文件映射快照区间.
+fn file_range_for_va(va: u64, ranges: &[SharedFileRange]) -> Option<&SharedFileRange> {
+    ranges.iter().find(|r| va >= r.start && va < r.end)
+}
+
 /// 锁步遍历父子页表在 PD 级以下的 4KB leaf 槽位, 对每个 present leaf 回调
-/// `(父槽位, 子槽位, 父 PTE 原值)`.
+/// `(父槽位, 子槽位, 父 PTE 原值, 虚拟地址)`.
 ///
 /// 跳过 PD 级大页 (`PS` 位) —— 大页不参与 COW.
 fn for_each_cow_leaf_in_pd(
     parent_pd: *mut u64,
     child_pd: *mut u64,
-    f: &mut impl FnMut(*mut u64, *mut u64, u64),
+    pd_base_va: u64,
+    f: &mut impl FnMut(*mut u64, *mut u64, u64, u64),
 ) {
     for k in 0..512usize {
         // SAFETY: `k` 在 `0..512` 的 PD 项内; `parent_pd`/`child_pd` 是 `for_each_cow_leaf` 的调用点从已判 present 的页表项取出的 PMM 页表页 (经 `to_virt` 的 HHDM 恒等映射), 此处只做 `read_volatile`.
@@ -410,8 +477,11 @@ fn for_each_cow_leaf_in_pd(
                 continue;
             }
             // SAFETY: `l` 在 `0..512` 的 PT 项内; 两端槽位均在有效 PT 页内; 写权限由临界区外持有的 `VMM_LOCK` 保证 (调用链见 `clone_user_page_table_cow`).
+            let va = pd_base_va + ((k * 512 + l) as u64) * PAGE_SIZE;
+            // SAFETY: 同上一行 SAFETY; 四个参数均由本层已判 present 的页表页
+            // 与 0..512 界内索引推出, 回调不跨线程共享.
             unsafe {
-                f(parent_table.add(l), child_table.add(l), pte);
+                f(parent_table.add(l), child_table.add(l), pte, va);
             }
         }
     }
@@ -424,7 +494,7 @@ fn for_each_cow_leaf_in_pd(
 fn for_each_cow_leaf(
     parent_root: u64,
     child_root: u64,
-    mut f: impl FnMut(*mut u64, *mut u64, u64),
+    mut f: impl FnMut(*mut u64, *mut u64, u64, u64),
 ) {
     let parent_pml4 = PhysAddr(parent_root).to_virt().0 as *mut u64;
     let child_pml4 = PhysAddr(child_root).to_virt().0 as *mut u64;
@@ -462,7 +532,8 @@ fn for_each_cow_leaf(
             let parent_pd = PhysAddr(pdpte & 0x000F_FFFF_FFFF_F000).to_virt().0 as *mut u64;
             let child_pd = PhysAddr(child_pdpte & 0x000F_FFFF_FFFF_F000).to_virt().0 as *mut u64;
 
-            for_each_cow_leaf_in_pd(parent_pd, child_pd, &mut f);
+            let pd_base_va = ((i as u64) << 39) | ((j as u64) << 30);
+            for_each_cow_leaf_in_pd(parent_pd, child_pd, pd_base_va, &mut f);
         }
     }
 }

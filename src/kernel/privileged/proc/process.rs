@@ -958,6 +958,7 @@ impl Process {
 impl Drop for Process {
     fn drop(&mut self) {
         let cr3 = self.cr3.load(Ordering::SeqCst);
+        let mm = self.mm.load(Ordering::Acquire);
         if cr3 != 0 {
             // A-8: 这是销毁路径**唯一**的 cr3 减计点 —— UserProc 镜像 destroy
             // 不再对 cr3 减计; 两处各减一次会在两次调用之间让帧被重新分配,
@@ -968,8 +969,10 @@ impl Drop for Process {
             if crate::privileged::mm::pmm::get_pmm().frame_dec(crate::privileged::mm::PhysAddr(cr3))
             {
                 // SAFETY: cr3 由 vmm_create_user_page_table / COW 克隆产生,
-                // 且计数已归零 (无其他持有者), 本进程是最后持有者.
+                // 且计数已归零 (无其他持有者), 本进程是最后持有者. mm 为空时
+                // 无 VMA 可查 (未安装地址空间的失败半成品), 跳过缓存注销.
                 unsafe {
+                    crate::privileged::mm::release_file_mappings(mm, cr3);
                     vmm_destroy_page_table(cr3);
                 }
             }
@@ -989,7 +992,6 @@ impl Drop for Process {
         // M5: mm 持有引用单点注销. 每个持有本指针的 Process 各有一份计数
         // (创建者 1 / 每次 fork·clone 继承 +1), 先退出者只减计数; 归零时
         // `mm_release` 回收 VMA 容器. cr3 与 mm 分层计数, 二者互不代表.
-        let mm = self.mm.load(Ordering::Acquire);
         if !mm.is_null() {
             // SAFETY: mm 非空即本进程持有的一份有效引用 (见字段文档); 本 Drop 是
             // 该份引用的唯一注销点, 其他持有者各自保有引用, 不会提前释放.

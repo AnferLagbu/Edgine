@@ -263,7 +263,11 @@ impl ExceptionHandler for PageFaultHandler {
             let err_code = unsafe { (*frame).err_code };
             let info = crate::privileged::mm::PageFaultInfo::from_error_code(fault_addr, err_code);
             if crate::privileged::mm::page_fault::kernel_uaccess_cow_candidate_x86(fault_addr, info)
-                && crate::privileged::mm::page_fault::break_cow_for_kernel_page(fault_addr)
+                && crate::privileged::mm::page_fault::break_cow_for_kernel_page(
+                    fault_addr,
+                    // SAFETY: 同上, 只读异常帧的 RIP 字段.
+                    unsafe { (*frame).rip },
+                )
             {
                 return RecoveryAction::Recovered;
             }

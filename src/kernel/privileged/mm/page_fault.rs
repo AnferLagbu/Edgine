@@ -34,7 +34,8 @@ use super::pmm;
 use super::vma::{MmStruct, Vma, VmaType};
 use super::vmm;
 use super::{PAGE_SIZE, PageFlags, PhysAddr, VirtAddr};
-use core::sync::atomic::{AtomicU64, Ordering};
+use crate::privileged::config::MAX_CPUS;
+use core::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 
 /// 缺页处理结果: 指示 #PF 处理器应采取的处置动作.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -402,6 +403,7 @@ fn handle_vma_fault_with_mm(
     // 映射的 PTE 也可能已可写而 TLB 仍旧，直接重试会把 page cache 帧写脏
     // (D7 C1 的 glibc stdio 崩即此形态).
     if info.access.write
+        && !vma.shared
         && info.page.present
         && let Some(old) = super::Vmm::get_physical_in_pml4(user_cr3, VirtAddr(aligned as u64))
         && super::pmm::get_pmm().frame_cow_test(old)
@@ -524,8 +526,12 @@ fn handle_file_fault(
     let pml4 = user_cr3;
 
     if vma.shared {
-        // MAP_SHARED: 可写映射, 写入回写 Page Cache
-        let flags = vma.flags | PageFlags::PRESENT | PageFlags::WRITABLE;
+        // MAP_SHARED: 保持 VMA 的写权限, 不再像旧实现那样无条件加 WRITABLE
+        // (只读共享映射的写故障必须 SIGSEGV, 不能靠缺页把它升成可写).
+        if info.access.write && !vma.flags.contains(PageFlags::WRITABLE) {
+            return PfResult::SignalSegv;
+        }
+        let flags = vma.flags | PageFlags::PRESENT;
         crate::privileged::mm::Vmm::map_page_in_table(
             pml4,
             VirtAddr(aligned as u64),
@@ -533,8 +539,11 @@ fn handle_file_fault(
             flags,
         );
 
-        // 写入时标记脏页
-        if info.access.write {
+        // 共享可写页一旦建立映射, 后续写入不再触发缺页; 当前内核没有硬件脏位
+        // 消费面, 也没有 msync/writeback 路径. 因此这里在"建立可写共享映射"
+        // 时保守标脏: dirty = "该页可能被写过". 只读共享映射不标脏.
+        // 这保证将来接上写回消费者时不会漏掉任何写过页 (最多多写回未改页).
+        if vma.flags.contains(PageFlags::WRITABLE) {
             super::pcache::pcache_mark_dirty(inode_id, page_index);
         }
     } else {
@@ -689,6 +698,68 @@ fn do_cow_copy_with_mm(_mm: &MmStruct, _vma: &Vma, addr: usize, user_cr3: u64) -
 
 // ── 核态 uaccess 写命中 COW 只读 ──
 
+/// 同一 `(CR3/TTBR0, RIP, fault_addr)` 允许连续恢复的次数上限.
+///
+/// 正常 COW 只需一次: 破页后 PTE 已可写, 重试 store 即成功. 允许 3 次是给
+/// "破页与 store 之间又被 fork/mprotect 重新置只读"留下窄窗口; 超过即说明
+/// 不是 COW 可解释的故障, 必须回落到内核 fail-stop, 不能让 #PF 风暴无限重试.
+const UACCESS_RECOVERY_LIMIT: u8 = 3;
+
+/// 单核的核态 uaccess 恢复预算.
+///
+/// 只在当前 CPU 上读写; `cr3` 区分地址空间, `rip/fault_addr` 区分具体故障指令
+/// 与地址. 任一变化即视为新故障序列并重置计数. 不取锁, 因为 #PF 上下文禁止
+/// 阻塞, 且每个 CPU 只访问自己的槽位.
+struct UaccessRecoveryBudget {
+    cr3: AtomicU64,
+    rip: AtomicU64,
+    fault_addr: AtomicU64,
+    count: AtomicU8,
+}
+
+impl UaccessRecoveryBudget {
+    const fn new() -> Self {
+        Self {
+            cr3: AtomicU64::new(0),
+            rip: AtomicU64::new(0),
+            fault_addr: AtomicU64::new(0),
+            count: AtomicU8::new(0),
+        }
+    }
+
+    /// 记录一次恢复尝试; 返回 `false` 表示同一故障序列已超过上限.
+    fn allow(&self, cr3: u64, rip: u64, fault_addr: u64) -> bool {
+        let same = self.cr3.load(Ordering::Relaxed) == cr3
+            && self.rip.load(Ordering::Relaxed) == rip
+            && self.fault_addr.load(Ordering::Relaxed) == fault_addr;
+        if !same {
+            self.cr3.store(cr3, Ordering::Relaxed);
+            self.rip.store(rip, Ordering::Relaxed);
+            self.fault_addr.store(fault_addr, Ordering::Relaxed);
+            self.count.store(1, Ordering::Relaxed);
+            return true;
+        }
+        let next = self.count.load(Ordering::Relaxed).saturating_add(1);
+        self.count.store(next, Ordering::Relaxed);
+        next <= UACCESS_RECOVERY_LIMIT
+    }
+}
+
+/// 每 CPU 一份恢复预算; `MAX_CPUS` 是 per-CPU 数组的既有编译期上限.
+static UACCESS_RECOVERY_BUDGET: [UaccessRecoveryBudget; MAX_CPUS] =
+    [const { UaccessRecoveryBudget::new() }; MAX_CPUS];
+
+/// 检查当前 CPU 的核态 uaccess 恢复预算.
+///
+/// 入口在页表遍历之前: 超限时不再刷 TLB/改页表, 直接让调用方回到原 fail-stop.
+fn uaccess_recovery_allowed(cr3: u64, rip: u64, fault_addr: u64) -> bool {
+    let cpu = crate::privileged::smp::get_current_cpu() as usize;
+    if cpu >= MAX_CPUS {
+        return false;
+    }
+    UACCESS_RECOVERY_BUDGET[cpu].allow(cr3, rip, fault_addr)
+}
+
 /// 纯解码判据: 本次故障能否被解释成"内核写用户态的 COW 只读页". 不碰页表, 便于逐项证伪.
 ///
 /// 四条全中才成立, 其余情形一律属内核缺陷, 必须保持原有停机语义:
@@ -748,11 +819,11 @@ fn kernel_uaccess_cow_candidate(esr: u64, fault_addr: u64) -> bool {
 /// 就是内核此刻 TTBR0 里那张表 (KPTI 开时是本进程 EL1 视图根, 其下级表与用户表共享 ⇒
 /// 改同一 L3 描述符, 两视图不分叉; KPTI 关时即用户表)。
 #[must_use]
-pub fn break_cow_for_kernel_uaccess(esr: u64, fault_addr: u64) -> bool {
+pub fn break_cow_for_kernel_uaccess(esr: u64, fault_addr: u64, fault_rip: u64) -> bool {
     if !kernel_uaccess_cow_candidate(esr, fault_addr) {
         return false;
     }
-    break_cow_for_kernel_page(fault_addr)
+    break_cow_for_kernel_page(fault_addr, fault_rip)
 }
 
 /// 与架构无关的「核态 uaccess 写 COW 只读用户页」破页动作.
@@ -765,8 +836,13 @@ pub fn break_cow_for_kernel_uaccess(esr: u64, fault_addr: u64) -> bool {
 /// 判据与 aarch64 原支路逐项一致: 页表根取 `get_current_pml4()` (KPTI 下解析回用户根),
 /// 帧标记由 fork 置只读的同一时刻登记, 是区分「COW 只读」与「真·只读映射」的唯一证据。
 #[must_use]
-pub fn break_cow_for_kernel_page(fault_addr: u64) -> bool {
+pub fn break_cow_for_kernel_page(fault_addr: u64, fault_rip: u64) -> bool {
     let user_cr3 = vmm::get_current_pml4();
+    // 先扣恢复预算再碰页表: 同一 RIP/地址连续 fault 超过上限, 不再刷 TLB 重试,
+    // 让调用方按原内核故障语义停机 (防 SMAP/PAN 一类非 COW 持续故障死循环).
+    if !uaccess_recovery_allowed(user_cr3, fault_rip, fault_addr) {
+        return false;
+    }
     let aligned = fault_addr & !(PAGE_SIZE - 1);
     // 判据 1: 用户 leaf (裸 u64 判据按架构分派位布局, 与 fork/拆除两侧同一函数).
     let Some(pte) = super::Vmm::get_pte_value(user_cr3, VirtAddr(aligned)) else {
@@ -1082,15 +1158,41 @@ mod tests {
     #[test]
     fn test_break_cow_for_kernel_uaccess_rejects_before_touching_tables() {
         // EL0 来源: 本支路不代答 (走 handle_user_page_fault)
-        assert!(!break_cow_for_kernel_uaccess(0x9200_004F, 0x40A0_D0));
+        assert!(!break_cow_for_kernel_uaccess(
+            0x9200_004F,
+            0x40A0_D0,
+            0x4000
+        ));
         // 翻译故障: 真·未映射, 是内核缺陷
-        assert!(!break_cow_for_kernel_uaccess(0x9600_0007, 0x40A0_D0));
+        assert!(!break_cow_for_kernel_uaccess(
+            0x9600_0007,
+            0x40A0_D0,
+            0x4000
+        ));
         // 读权限故障: 无 COW 解释
-        assert!(!break_cow_for_kernel_uaccess(0x9600_000F, 0x40A0_D0));
+        assert!(!break_cow_for_kernel_uaccess(
+            0x9600_000F,
+            0x40A0_D0,
+            0x4000
+        ));
         // FAR 落内核高半区
         assert!(!break_cow_for_kernel_uaccess(
             0x9600_004F,
-            crate::privileged::constants::limits::USER_ADDR_MAX
+            crate::privileged::constants::limits::USER_ADDR_MAX,
+            0x4000
         ));
+    }
+    /// 同一 `(CR3, RIP, FAR)` 连续恢复 3 次后必须截断；任一键变化重置预算.
+    #[test]
+    fn test_uaccess_recovery_budget_is_bounded_and_resets_on_key_change() {
+        let budget = UaccessRecoveryBudget::new();
+        assert!(budget.allow(0x1000, 0x2000, 0x3000));
+        assert!(budget.allow(0x1000, 0x2000, 0x3000));
+        assert!(budget.allow(0x1000, 0x2000, 0x3000));
+        assert!(!budget.allow(0x1000, 0x2000, 0x3000));
+        // 同 RIP/地址、不同地址空间是新的故障序列
+        assert!(budget.allow(0x2000, 0x2000, 0x3000));
+        // 同地址空间、不同地址同样是新的序列
+        assert!(budget.allow(0x2000, 0x2000, 0x4000));
     }
 }

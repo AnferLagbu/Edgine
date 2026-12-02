@@ -343,6 +343,27 @@ pub fn pcache_lookup(inode_id: u32, page_index: u64) -> Option<u64> {
     guard.lookup(inode_id, page_index)
 }
 
+/// 为「fork 复制出的共享页表 leaf」补登一份映射持有.
+///
+/// 仅当缓存条目仍存在且其物理帧恰为 `phys` 时 `ref_count += 1`, 返回 `true`.
+/// fork 的 COW 克隆只做 `frame_inc`, 不会走 `pcache_acquire_for_va`; 若这里不补登,
+/// 子进程 unmap 时 `pcache_release_for_va` 会把父进程仍在用的 `ref_count` 减到 0
+/// 并移除条目. 帧计数由调用方另行 `frame_inc`, 本函数只维护页缓存映射计数.
+pub fn pcache_retain_if_cached(inode_id: u32, page_index: u64, phys: u64) -> bool {
+    let idx = pcache_hash(inode_id, page_index);
+    let mut guard = PAGE_CACHE[idx].lock();
+    for entry in &mut guard.entries {
+        if entry.occupied && entry.inode_id == inode_id && entry.page_index == page_index {
+            if entry.phys == phys {
+                entry.ref_count += 1;
+                return true;
+            }
+            return false;
+        }
+    }
+    false
+}
+
 /// 标记脏页 (`MAP_SHARED` 写入后调用)
 pub fn pcache_mark_dirty(inode_id: u32, page_index: u64) {
     let idx = pcache_hash(inode_id, page_index);

@@ -229,6 +229,8 @@ pub mod api;
 pub mod arch;
 pub mod copy_user;
 pub mod cow;
+
+pub use cow::SharedFileRange;
 pub mod cross_process;
 /// 跨架构共用的 TLB shootdown 延迟释放机制 (x86_64 与 aarch64 共用, 禁平行实现)
 pub(crate) mod deferred_free;
@@ -309,6 +311,41 @@ pub use alloc_trait::{
     AllocContext, AllocDecision, FallbackAllocPolicy, FrameAllocDecision, current_alloc_decision,
     register_alloc_decision,
 };
+
+/// 注销一个地址空间中所有文件映射页对 Page Cache 的映射持有.
+///
+/// `Process::drop` 与 exec 换表在销毁用户页表前调用: 这两条路径不经过
+/// `munmap` 的 `release_file_pages`, 若只 `destroy_page_table` 逐 leaf
+/// `frame_dec`, 页缓存条目的 `ref_count` 不会同步下降, 会留下永久映射持有.
+/// 本函数按 VMA 区间逐页走与 `munmap` 相同的 `pcache_release_for_va` 判据
+/// (PTE 帧恰为缓存帧才注销), 故 COW 已换出的私有页、从未缺页的页均不会误减.
+///
+/// # Safety
+///
+/// `mm` 必须为空, 或指向调用方仍持有一份引用的有效 `MmStruct`; `cr3` 必须是
+/// 该地址空间当前用户页表根, 且本调用是销毁该页表前的最后持有者.
+pub unsafe fn release_file_mappings(mm: *mut MmStruct, cr3: u64) {
+    if mm.is_null() || cr3 == 0 {
+        return;
+    }
+    // SAFETY: mm 由 Process::drop / replace_user_space 在本进程 mm 引用注销前传入,
+    // 此时指针非空且 VMA 容器未释放; VMA 锁序与 release_file_pages 拆除路径相同.
+    let vmas = unsafe { (*mm).vmas.lock() };
+    for vma in vmas.iter() {
+        if vma.kind != VmaType::FileBacked {
+            continue;
+        }
+        let Some(inode_id) = vma.inode_id else {
+            continue;
+        };
+        let mut addr = vma.start;
+        while addr < vma.end {
+            let page_index = ((addr - vma.start) as u64 + vma.offset) / PAGE_SIZE;
+            let _ = pcache::pcache_release_for_va(cr3, addr as u64, inode_id, page_index);
+            addr += crate::privileged::glue::usize_from_u64(PAGE_SIZE);
+        }
+    }
+}
 
 // pmm_trait 公共接口 re-export — T2-2 PMM 策略-机制分离
 pub use pmm_trait::{

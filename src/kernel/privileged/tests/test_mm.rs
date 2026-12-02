@@ -832,6 +832,307 @@ fn test_cow_child_write_isolated_from_parent() -> TestResult {
 
 /// host-test 无 PMM/VMM 初始化 → 跳过 (依赖裸机页表与物理页)
 #[cfg(feature = "host-test")]
+fn test_cow_shared_mapping_skips_cow() -> TestResult {
+    TestResult::Skip("E-04: host 无 VMM/PMM 初始化, 跳过 (依赖裸机页表分配)")
+}
+
+/// `MAP_SHARED` 区间: fork 只增帧计数, 不清写、不打 COW; 父子写同一物理页.
+///
+/// **判别力**: 若克隆仍走通用 COW 路径, 子侧 leaf 会变只读, 本用例的
+/// "子 leaf 可写"变红; 若只跳过清写但漏 `frame_inc`, 子退出会把父仍在用的
+/// 帧计数减到 0, 末段变红.
+#[cfg(not(feature = "host-test"))]
+fn test_cow_shared_mapping_skips_cow() -> TestResult {
+    use crate::privileged::mm::Vmm;
+    use crate::privileged::mm::cow::clone_user_page_table_cow_with_shared;
+    use crate::privileged::mm::mechanism::{vmm_destroy_page_table, vmm_get_physical_in_table};
+    use crate::privileged::mm::pmm::get_pmm;
+
+    let pmm = get_pmm();
+    let (parent, phys) = match cow_setup_mapped_page() {
+        Ok(v) => v,
+        Err(msg) => return TestResult::Fail(msg),
+    };
+    let ranges = [crate::privileged::mm::SharedFileRange {
+        start: COW_TEST_VA,
+        end: COW_TEST_VA + PAGE_SIZE,
+        inode_id: 0,
+        file_offset: 0,
+        writable: false,
+        shared: true,
+    }];
+    let Some(child) = clone_user_page_table_cow_with_shared(parent, &ranges) else {
+        vmm_destroy_page_table(parent);
+        return TestResult::Fail("clone_user_page_table_cow_with_shared failed");
+    };
+
+    check!(
+        pmm.frame_ref_count(phys) == 2,
+        "共享映射 fork 后持有者数应为 2"
+    );
+    #[cfg(target_arch = "x86_64")]
+    let (perm_mask, perm_writable) = (0b111u64, 0b111u64);
+    #[cfg(target_arch = "aarch64")]
+    let (perm_mask, perm_writable) = (0b1100_0011u64, 0b0100_0011u64);
+    let child_pte = Vmm::get_pte_value(child, VirtAddr(COW_TEST_VA));
+    let parent_pte = Vmm::get_pte_value(parent, VirtAddr(COW_TEST_VA));
+    check!(
+        child_pte.is_some_and(|pte| pte & perm_mask == perm_writable),
+        "共享页子 leaf 不得被清写 (清写会把共享写变成 COW 复制)"
+    );
+    check!(
+        parent_pte.is_some_and(|pte| pte & perm_mask == perm_writable),
+        "共享页父 leaf 不得被清写"
+    );
+    check!(
+        vmm_get_physical_in_table(child, COW_TEST_VA) == phys.as_u64(),
+        "共享映射 fork 后必须仍指向同一物理帧"
+    );
+
+    // 通过子页表解析出的同一物理帧写入, 父侧应立即可见 (共享, 非复制).
+    let child_phys = vmm_get_physical_in_table(child, COW_TEST_VA);
+    // SAFETY: child_phys 是 PMM 分配的有效帧, 经 HHDM 可直接写首字节.
+    unsafe {
+        *(PhysAddr(child_phys).to_virt().0 as *mut u8) = COW_TEST_BYTE_CHILD;
+    }
+    // SAFETY: 同上, 父侧映射同一帧, 只读首字节.
+    let parent_seen = unsafe { *(phys.to_virt().0 as *const u8) };
+    check!(parent_seen == COW_TEST_BYTE_CHILD, "共享页写入必须对父可见");
+
+    vmm_destroy_page_table(child);
+    check!(pmm.frame_ref_count(phys) == 1, "子退出只注销自己那份持有");
+    // SAFETY: 父仍持有该帧, 内容不得被拆子扰动.
+    let parent_after = unsafe { *(phys.to_virt().0 as *const u8) };
+    check!(
+        parent_after == COW_TEST_BYTE_CHILD,
+        "子退出不得释放/改写父仍在用的共享帧"
+    );
+
+    vmm_destroy_page_table(parent);
+    check!(
+        pmm.frame_ref_count(phys) == 0,
+        "最后一个持有者拆除后计数归零"
+    );
+    TestResult::Pass
+}
+
+/// host-test 无 PMM/VMM 初始化 → 跳过 (依赖裸机页表与物理页)
+#[cfg(feature = "host-test")]
+fn test_cow_shared_file_mapping_retains_pcache() -> TestResult {
+    TestResult::Skip("E-04: host 无 VMM/PMM 初始化, 跳过 (依赖裸机页表分配)")
+}
+
+/// `MAP_SHARED` 文件页: fork 必须同时补登 pcache 映射持有, 子退出不得注销父的缓存条目.
+///
+/// **判别力**: 只做 `frame_inc` 不增 `pcache.ref_count` 时, 子 unmap 的
+/// `pcache_release_for_va` 会把父仍在用的条目减到 0 并移除; 本用例的子先退出段变红.
+#[cfg(not(feature = "host-test"))]
+fn test_cow_shared_file_mapping_retains_pcache() -> TestResult {
+    use crate::privileged::mm::SharedFileRange;
+    use crate::privileged::mm::Vmm;
+    use crate::privileged::mm::cow::clone_user_page_table_cow_with_shared;
+    use crate::privileged::mm::mechanism::{
+        vmm_create_user_page_table, vmm_destroy_page_table, vmm_map_page_in_table,
+    };
+    use crate::privileged::mm::pcache::{
+        pcache_acquire_for_va, pcache_ref_count, pcache_release_for_va,
+    };
+    use crate::privileged::mm::pmm::get_pmm;
+
+    let pmm = get_pmm();
+    let parent = vmm_create_user_page_table();
+    if parent == 0 {
+        return TestResult::Fail("create_user_page_table failed");
+    }
+    let inode = 0x5A17_0001;
+    let flags = PageFlags::PRESENT | PageFlags::WRITABLE | PageFlags::USER;
+    let Some((cache_phys, _)) = pcache_acquire_for_va(parent, COW_TEST_VA, inode, 0) else {
+        vmm_destroy_page_table(parent);
+        return TestResult::Fail("pcache_acquire_for_va failed");
+    };
+    vmm_map_page_in_table(parent, COW_TEST_VA, cache_phys, flags.bits());
+    check!(pcache_ref_count(inode, 0) == Some(1), "父映射应登记 1 份");
+    check!(
+        pmm.frame_ref_count(PhysAddr(cache_phys)) == 2,
+        "父映射后帧计数应为 ref_count + 1"
+    );
+
+    let ranges = [SharedFileRange {
+        start: COW_TEST_VA,
+        end: COW_TEST_VA + PAGE_SIZE,
+        inode_id: inode,
+        file_offset: 0,
+        writable: true,
+        shared: true,
+    }];
+    let Some(child) = clone_user_page_table_cow_with_shared(parent, &ranges) else {
+        vmm_destroy_page_table(parent);
+        return TestResult::Fail("clone_user_page_table_cow_with_shared failed");
+    };
+    check!(
+        pcache_ref_count(inode, 0) == Some(2),
+        "fork 共享文件页必须补登一份 pcache 映射持有"
+    );
+    check!(
+        pmm.frame_ref_count(PhysAddr(cache_phys)) == 3,
+        "fork 后帧计数应为 ref_count + 1"
+    );
+    check!(
+        Vmm::get_pte_value(child, VirtAddr(COW_TEST_VA))
+            .is_some_and(|pte| pte & PageFlags::WRITABLE.bits() != 0),
+        "共享文件页子 leaf 必须保持可写"
+    );
+
+    // 子先退出: 先注销 pcache 持有, 再拆 leaf/页表.
+    check!(
+        pcache_release_for_va(child, COW_TEST_VA, inode, 0) == Some(cache_phys),
+        "子注销应命中同一缓存帧"
+    );
+    check!(
+        pcache_ref_count(inode, 0) == Some(1),
+        "子退出后父仍持有, 条目不得消失"
+    );
+    let vmm = crate::privileged::mm::get_vmm();
+    vmm.unmap_page_in_table(child, VirtAddr(COW_TEST_VA));
+    vmm_destroy_page_table(child);
+    check!(
+        pmm.frame_ref_count(PhysAddr(cache_phys)) == 2,
+        "子退出只注销自己那份帧持有"
+    );
+
+    // 父退出: 末个持有者释放条目与缓存帧.
+    check!(
+        pcache_release_for_va(parent, COW_TEST_VA, inode, 0) == Some(cache_phys),
+        "父注销应命中缓存帧"
+    );
+    check!(
+        pcache_ref_count(inode, 0).is_none(),
+        "末个映射注销后条目应释放"
+    );
+    vmm.unmap_page_in_table(parent, VirtAddr(COW_TEST_VA));
+    vmm_destroy_page_table(parent);
+    check!(
+        pmm.frame_ref_count(PhysAddr(cache_phys)) == 0,
+        "缓存帧应归还"
+    );
+    TestResult::Pass
+}
+
+/// host-test 无 PMM/VMM 初始化 → 跳过 (依赖裸机页表与物理页)
+#[cfg(feature = "host-test")]
+fn test_cow_private_file_mapping_keeps_pcache_on_cow() -> TestResult {
+    TestResult::Skip("E-04: host 无 VMM/PMM 初始化, 跳过 (依赖裸机页表分配)")
+}
+
+/// `MAP_PRIVATE` 文件页: fork 同样补登 pcache 持有; 子 COW 时恰好注销子那份.
+///
+/// **判别力**: fork 只对共享页补登、私有页漏登时, 子 COW 的 `pcache_put`
+/// 会把父仍在用的条目减到 0; 本用例 COW 后 `ref_count == 1` 变红.
+#[cfg(not(feature = "host-test"))]
+fn test_cow_private_file_mapping_keeps_pcache_on_cow() -> TestResult {
+    use crate::privileged::mm::SharedFileRange;
+    use crate::privileged::mm::Vmm;
+    use crate::privileged::mm::cow::{clone_user_page_table_cow_with_shared, cow_handle_fault};
+    use crate::privileged::mm::mechanism::{
+        vmm_create_user_page_table, vmm_destroy_page_table, vmm_map_page_in_table,
+    };
+    use crate::privileged::mm::pcache::{
+        pcache_acquire_for_va, pcache_put, pcache_ref_count, pcache_release_for_va,
+    };
+    use crate::privileged::mm::pmm::get_pmm;
+
+    let pmm = get_pmm();
+    let parent = vmm_create_user_page_table();
+    if parent == 0 {
+        return TestResult::Fail("create_user_page_table failed");
+    }
+    let inode = 0x5A17_0002;
+    let flags = PageFlags::PRESENT | PageFlags::WRITABLE | PageFlags::USER;
+    let Some((cache_phys, _)) = pcache_acquire_for_va(parent, COW_TEST_VA, inode, 0) else {
+        vmm_destroy_page_table(parent);
+        return TestResult::Fail("pcache_acquire_for_va failed");
+    };
+    vmm_map_page_in_table(parent, COW_TEST_VA, cache_phys, flags.bits());
+
+    let ranges = [SharedFileRange {
+        start: COW_TEST_VA,
+        end: COW_TEST_VA + PAGE_SIZE,
+        inode_id: inode,
+        file_offset: 0,
+        writable: true,
+        shared: false,
+    }];
+    let Some(child) = clone_user_page_table_cow_with_shared(parent, &ranges) else {
+        vmm_destroy_page_table(parent);
+        return TestResult::Fail("clone_user_page_table_cow_with_shared failed");
+    };
+    check!(
+        pcache_ref_count(inode, 0) == Some(2),
+        "fork 私有文件页也必须补登 pcache 持有"
+    );
+    check!(
+        pmm.frame_ref_count(PhysAddr(cache_phys)) == 3,
+        "fork 后帧计数应为 ref_count + 1"
+    );
+    check!(
+        Vmm::get_pte_value(child, VirtAddr(COW_TEST_VA))
+            .is_some_and(|pte| pte & PageFlags::WRITABLE.bits() == 0),
+        "私有文件页 fork 后子 leaf 必须只读"
+    );
+
+    let Some(new_phys) = cow_handle_fault(child, COW_TEST_VA) else {
+        vmm_destroy_page_table(child);
+        vmm_destroy_page_table(parent);
+        return TestResult::Fail("cow_handle_fault 未返回新帧");
+    };
+    // 文件缺页 COW 在复制前注销本 VA 对缓存帧的持有 (`handle_file_fault` 的
+    // `pcache_put`); 本用例直接调用通用 COW, 故在此补同一步.
+    pcache_put(inode, 0);
+    check!(
+        pcache_ref_count(inode, 0) == Some(1),
+        "子 COW 只注销子那份 pcache 持有, 父那份必须保留"
+    );
+    check!(
+        pmm.frame_ref_count(PhysAddr(cache_phys)) == 2,
+        "子 COW 后旧缓存帧应只剩条目 + 父映射"
+    );
+    check!(
+        Vmm::get_pte_value(child, VirtAddr(COW_TEST_VA))
+            .is_some_and(|pte| pte & PageFlags::WRITABLE.bits() != 0),
+        "COW 后子 leaf 必须恢复可写"
+    );
+
+    let vmm = crate::privileged::mm::get_vmm();
+    vmm.unmap_page_in_table(child, VirtAddr(COW_TEST_VA));
+    vmm_destroy_page_table(child);
+    check!(
+        pmm.frame_ref_count(PhysAddr(new_phys)) == 0,
+        "子新帧应随子页表销毁归还"
+    );
+    check!(
+        pmm.frame_ref_count(PhysAddr(cache_phys)) == 2,
+        "子退出不得动父仍在用的缓存帧"
+    );
+
+    check!(
+        pcache_release_for_va(parent, COW_TEST_VA, inode, 0) == Some(cache_phys),
+        "父注销应命中缓存帧"
+    );
+    check!(
+        pcache_ref_count(inode, 0).is_none(),
+        "末个映射注销后条目应释放"
+    );
+    vmm.unmap_page_in_table(parent, VirtAddr(COW_TEST_VA));
+    vmm_destroy_page_table(parent);
+    check!(
+        pmm.frame_ref_count(PhysAddr(cache_phys)) == 0,
+        "缓存帧应归还"
+    );
+    TestResult::Pass
+}
+
+/// host-test 无 PMM/VMM 初始化 → 跳过 (依赖裸机页表与物理页)
+#[cfg(feature = "host-test")]
 fn test_cow_shared_frame_survives_owner_exit() -> TestResult {
     TestResult::Skip("E-04: host 无 VMM/PMM 初始化, 跳过 (依赖裸机页表分配)")
 }
@@ -941,6 +1242,12 @@ fn test_cow_unique_mapping_fault_reuses_frame() -> TestResult {
     check!(
         !pmm.frame_cow_test(phys),
         "全部在线核追平后必须清除延迟标记"
+    );
+    // 立即清标接口 (帧归还/再分配侧) 必须是幂等且可观测的.
+    pmm.frame_cow_clear(phys);
+    check!(
+        !pmm.frame_cow_test(phys),
+        "frame_cow_clear 必须立即清除标记"
     );
 
     // 仍计入一次拆除
@@ -2821,6 +3128,10 @@ pub fn register_mm_tests() {
         },
         "mm::cow": {
             "child_write_isolated_from_parent": test_cow_child_write_isolated_from_parent,
+            "shared_mapping_skips_cow": test_cow_shared_mapping_skips_cow,
+            "shared_file_mapping_retains_pcache": test_cow_shared_file_mapping_retains_pcache,
+            "private_file_mapping_keeps_pcache_on_cow":
+                test_cow_private_file_mapping_keeps_pcache_on_cow,
             "shared_frame_survives_owner_exit": test_cow_shared_frame_survives_owner_exit,
             "unique_mapping_fault_reuses_frame": test_cow_unique_mapping_fault_reuses_frame,
         },

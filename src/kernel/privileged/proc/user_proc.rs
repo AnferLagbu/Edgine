@@ -1179,6 +1179,12 @@ impl UserProcManager {
             && crate::privileged::mm::pmm::get_pmm()
                 .frame_dec(crate::privileged::mm::PhysAddr(old_cr3))
         {
+            // SAFETY: old_mm 是本进程此前持有的有效引用, old_cr3 是本进程旧页表根;
+            // 本分支是旧页表的最后持有者 (frame_dec 归零), 销毁前按 VMA 注销
+            // 文件映射的 Page Cache 持有.
+            unsafe {
+                crate::privileged::mm::release_file_mappings(old_mm, old_cr3);
+            }
             raw::destroy_user_page_table(old_cr3);
         }
 

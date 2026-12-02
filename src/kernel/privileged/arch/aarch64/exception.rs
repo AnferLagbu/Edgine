@@ -899,9 +899,10 @@ pub extern "C" fn sync_exception_handler(frame: &ExceptionFrame) {
     // "未被恢复的同步异常"专属签名 (既有取证判据的语义不变); 唯一分流是 KPTI 预期
     // 高半区拒绝, 它打 `[KPTI] EL0 high-half fault:`，不参与内核故障硬零计数.
     //
-    // 残留边界: 若某类故障被判"已修复"而重试仍触发同一异常, 会形成缺页风暴 (无重试
-    // 计数限界) —— 上面 EL0 射程与下面核态 uaccess 支路同形。x86_64 侧同形, 两架构一并
-    // 作为单独立项处理, 本批不引入计数器机制.
+    // 核态 uaccess 支路由 `page_fault::UaccessRecoveryBudget` 按
+    // `(CR3/TTBR0, RIP, fault_addr)` 限制连续恢复次数；超过上限即回落到下方的
+    // 内核故障停机，不再无限重试。EL0 正常缺页不在该预算内 (它不应在同一指令上
+    // 连续失败而不产生可观察进展).
     if frame.spsr.trailing_zeros() >= 4
         && crate::privileged::mm::page_fault::A64FaultClass::from_esr(esr).is_demand_pageable()
     {
@@ -923,7 +924,7 @@ pub extern "C" fn sync_exception_handler(frame: &ExceptionFrame) {
     //
     // 该支路只改**已映射**页的权限位 (计数 1 就地恢复可写 / >1 复制新页), 与 EL0 侧 COW
     // 同一入口, 故帧记账口径不分叉; 重试同样以帧内未改动的 `ELR` eret, 汇编侧无需改动.
-    if crate::privileged::mm::page_fault::break_cow_for_kernel_uaccess(esr, far) {
+    if crate::privileged::mm::page_fault::break_cow_for_kernel_uaccess(esr, far, elr) {
         return;
     }
 

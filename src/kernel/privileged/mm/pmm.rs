@@ -56,6 +56,10 @@ const SENTINEL: u64 = u64::MAX;
 /// 的破页代都必然早于排空时读到的 `tlb_gen_now()`.
 const COW_PENDING_CAP: usize = 1024;
 
+/// 每帧 COW 元数据槽的字节数: `state: u8` @0 + 对齐填充 + `token: u64` @8.
+/// 16 字节对齐使 token 可直接按 u64 访问; 原来 1 字节的 `FRAME_COW` 区随之扩大 16 倍.
+const COW_META_STRIDE: usize = 16;
+
 /// 延迟清 COW 标记的待处理环 (仅持 PMM 锁时访问).
 struct CowPendingRing {
     entries: [u64; COW_PENDING_CAP],
@@ -121,75 +125,6 @@ impl CowPendingRing {
 /// 2 状态只存在于 `cow_handle_fault` 释放 `VMM_LOCK` 到 `frame_cow_arm_clear` 之间,
 /// 窗口极短; 256 足以覆盖任何在线核并发破页数. 表满时 fail-closed 放弃延迟清标
 /// (保留 2, 不清 0), 由后续 fork/free 覆盖, 不引入提前清标.
-const COW_DEFER_SLOTS: usize = 256;
-
-/// (pfn, token) 槽: token 区分同一帧的新旧两次 COW 破页.
-#[derive(Clone, Copy)]
-struct CowDeferSlot {
-    pfn: u64,
-    token: u64,
-}
-
-/// 进行中的 2 状态帧表 (仅持 PMM 锁时访问).
-struct CowDeferTable {
-    slots: [CowDeferSlot; COW_DEFER_SLOTS],
-}
-
-impl CowDeferTable {
-    const fn new() -> Self {
-        Self {
-            slots: [CowDeferSlot {
-                pfn: u64::MAX,
-                token: 0,
-            }; COW_DEFER_SLOTS],
-        }
-    }
-
-    fn lookup(&self, pfn: usize) -> Option<u64> {
-        self.slots
-            .iter()
-            .find(|s| s.pfn == pfn as u64)
-            .map(|s| s.token)
-    }
-
-    /// 插入/更新; 表满且无同 pfn 槽时返回 false.
-    fn upsert(&mut self, pfn: usize, token: u64) -> bool {
-        for slot in &mut self.slots {
-            if slot.pfn == pfn as u64 {
-                slot.token = token;
-                return true;
-            }
-        }
-        for slot in &mut self.slots {
-            if slot.pfn == u64::MAX {
-                slot.pfn = pfn as u64;
-                slot.token = token;
-                return true;
-            }
-        }
-        false
-    }
-
-    fn remove(&mut self, pfn: usize) {
-        for slot in &mut self.slots {
-            if slot.pfn == pfn as u64 {
-                slot.pfn = u64::MAX;
-                slot.token = 0;
-                return;
-            }
-        }
-    }
-}
-
-/// `CowDeferTable` 的 `Sync` 包装 (访问约束同待处理环).
-struct CowDeferCell(UnsafeCell<CowDeferTable>);
-
-// SAFETY: 同 `CowPendingCell`: 只在持 PMM 锁时访问.
-unsafe impl Sync for CowDeferCell {}
-
-/// 进行中的 2 状态帧表; 仅持 PMM 锁时访问.
-static COW_DEFER_TABLE: CowDeferCell = CowDeferCell(UnsafeCell::new(CowDeferTable::new()));
-
 /// 延迟清标 token 发生器; 0 保留为"无 token".
 static COW_DEFER_TOKEN: AtomicU64 = AtomicU64::new(0);
 
@@ -416,6 +351,11 @@ pub trait MetaStore {
     /// 写 COW 待破标记 (载体未就绪/越界时静默跳过)
     fn cow_write(&self, idx: usize, val: u8);
 
+    /// 读 COW 延迟清标 token (与状态 2 配对; 0 = 无 token)
+    fn cow_token_read(&self, idx: usize) -> u64;
+    /// 写 COW 延迟清标 token
+    fn cow_token_write(&self, idx: usize, val: u64);
+
     /// 读 `FREE_LINKS[idx].prev` (存前驱块头 pfn, SENTINEL=无前驱)
     fn links_read_prev(&self, idx: usize) -> u64;
     /// 读 `FREE_LINKS[idx].next` (存后继块头 pfn, SENTINEL=无后继)
@@ -455,7 +395,7 @@ pub struct RawMetaStore {
     counts: Option<NonNull<u8>>,
     /// 帧所有权槽段虚拟地址 (按 pfn 1 个 [`OwnerIndex`])
     owner: Option<NonNull<OwnerIndex>>,
-    /// COW 待破标记段虚拟地址 (按 pfn 1 字节)
+    /// COW 元数据段虚拟地址 (按 pfn 16 字节: state @0 + token @8)
     cow: Option<NonNull<u8>>,
     /// `FREE_LINKS` 段虚拟地址 (`FreeIndex` = prev/next 各 u64)
     links: Option<NonNull<FreeIndex>>,
@@ -653,15 +593,43 @@ impl MetaStore for RawMetaStore {
             // 载体未就绪 (bitmap 就绪前): 视为未标记
             return 0;
         };
-        // SAFETY: 调用方须保证 idx < total_pages; cow 在 setup_cow 中建立
-        unsafe { *cow.as_ptr().add(idx) }
+        // SAFETY: 调用方须保证 idx < total_pages; cow 在 setup_cow 中建立, 槽距 16B.
+        unsafe { *cow.as_ptr().add(idx * COW_META_STRIDE) }
     }
 
     fn cow_write(&self, idx: usize, val: u8) {
         let Some(cow) = self.cow else { return };
-        // SAFETY: 调用方须保证 idx < total_pages; cow 在 setup_cow 中建立
+        // SAFETY: 调用方须保证 idx < total_pages; cow 在 setup_cow 中建立, 槽距 16B.
         unsafe {
-            *cow.as_ptr().add(idx) = val;
+            *cow.as_ptr().add(idx * COW_META_STRIDE) = val;
+        }
+    }
+
+    fn cow_token_read(&self, idx: usize) -> u64 {
+        let Some(cow) = self.cow else { return 0 };
+        let mut bytes = [0u8; 8];
+        // SAFETY: pfn 经 `frame_counts_pfn`/`counts_in_range` 判定 idx < total_pages; 槽基址 16B 对齐, +8 起 8 字节落在 cow 区内.
+        // 用字节复制避免 *mut u8 → *mut u64 的对齐断言 (槽本身 16B 对齐).
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                cow.as_ptr().add(idx * COW_META_STRIDE + 8),
+                bytes.as_mut_ptr(),
+                8,
+            );
+        }
+        u64::from_le_bytes(bytes)
+    }
+
+    fn cow_token_write(&self, idx: usize, val: u64) {
+        let Some(cow) = self.cow else { return };
+        let bytes = val.to_le_bytes();
+        // SAFETY: 同上, 目标 8 字节在 cow 区内.
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                bytes.as_ptr(),
+                cow.as_ptr().add(idx * COW_META_STRIDE + 8),
+                8,
+            );
         }
     }
 
@@ -951,15 +919,39 @@ impl MetaStore for VecMetaStore {
 
     fn cow_read(&self, idx: usize) -> u8 {
         let cow = self.cow.borrow();
-        cow.as_ref().and_then(|c| c.get(idx)).copied().unwrap_or(0)
+        cow.as_ref()
+            .and_then(|c| c.get(idx * COW_META_STRIDE))
+            .copied()
+            .unwrap_or(0)
     }
 
     fn cow_write(&self, idx: usize, val: u8) {
         let mut cow = self.cow.borrow_mut();
         if let Some(c) = cow.as_mut()
-            && let Some(slot) = c.get_mut(idx)
+            && let Some(slot) = c.get_mut(idx * COW_META_STRIDE)
         {
             *slot = val;
+        }
+    }
+
+    fn cow_token_read(&self, idx: usize) -> u64 {
+        let cow = self.cow.borrow();
+        let Some(c) = cow.as_ref() else { return 0 };
+        let off = idx * COW_META_STRIDE + 8;
+        if off + 8 <= c.len() {
+            u64::from_le_bytes(c[off..off + 8].try_into().expect("cow token"))
+        } else {
+            0
+        }
+    }
+
+    fn cow_token_write(&self, idx: usize, val: u64) {
+        let mut cow = self.cow.borrow_mut();
+        if let Some(c) = cow.as_mut() {
+            let off = idx * COW_META_STRIDE + 8;
+            if off + 8 <= c.len() {
+                c[off..off + 8].copy_from_slice(&val.to_le_bytes());
+            }
         }
     }
 
@@ -1505,12 +1497,11 @@ impl PhysicalMemoryManager {
             Ordering::Relaxed,
         );
 
-        // ---- COW 待破标记布局 (位于所有权槽区之后, 页对齐) ----
-        // 按 pfn 索引, 每页 1 字节: 0 = 未被写保护待破, 1 = fork 已置只读且尚未破.
-        // 与计数区并列而非复用其字节: 计数回答"几个持有者", 标记回答"这批持有者是否
-        // 处于写保护等待", 二者生命周期不同步 (破 COW 的复制路径计数 -1 但标记必须
-        // 留给其余持有者). 语义与契约见 `frame_cow_mark` / `frame_cow_clear`.
-        let cow_bytes = total_pages;
+        // ---- COW 元数据布局 (位于所有权槽区之后, 页对齐) ----
+        // 按 pfn 索引, 每页 16 字节: state @0 + token @8. 2 状态需要 token 才能在
+        // 释放 VMM_LOCK 后把"本次破页"与"下一次 fork 的新一代"区分开; token 放帧内
+        // 取代原来的 256 槽固定表, 因此没有表满 fail-closed 分支.
+        let cow_bytes = total_pages * COW_META_STRIDE;
         let cow_phys = (owner_phys + owner_pages * PAGE_SIZE + PAGE_SIZE - 1) & !(PAGE_SIZE - 1);
         let cow_pages =
             cow_bytes.div_ceil(crate::privileged::glue::usize_from_u64(PAGE_SIZE)) as u64;
@@ -1974,8 +1965,8 @@ impl PhysicalMemoryManager {
         let flags = self.acquire_lock();
         let ok = match self.frame_counts_pfn(addr) {
             Some(pfn) => {
-                Self::cow_defer_table().remove(pfn);
                 self.frame_cow_write(pfn, 1);
+                self.frame_cow_token_write(pfn, 0);
                 true
             }
             None => false,
@@ -2015,13 +2006,10 @@ impl PhysicalMemoryManager {
                 None
             } else {
                 let token = Self::cow_defer_token_next();
-                if Self::cow_defer_table().upsert(pfn, token) {
-                    self.frame_cow_write(pfn, 2);
-                    Some(token)
-                } else {
-                    // 表满: fail-closed, 保持原状态 (1/2/3), 不做提前清标.
-                    None
-                }
+                // token 直接落帧元数据: 不再有 256 槽固定表, 也不会因表满返回 None.
+                self.frame_cow_token_write(pfn, token);
+                self.frame_cow_write(pfn, 2);
+                Some(token)
             }
         } else {
             None
@@ -2042,9 +2030,8 @@ impl PhysicalMemoryManager {
         let flags = self.acquire_lock();
         if let Some(pfn) = self.frame_counts_pfn(addr)
             && self.frame_cow_read(pfn) == 2
-            && Self::cow_defer_table().lookup(pfn) == Some(token)
+            && self.frame_cow_token_read(pfn) == token
         {
-            Self::cow_defer_table().remove(pfn);
             self.frame_cow_write(pfn, 3);
             let ring = Self::cow_pending_ring();
             // 环内已有同 pfn 时不再计数: 旧条目会在排空时覆盖本次状态;
@@ -2100,6 +2087,7 @@ impl PhysicalMemoryManager {
             for pfn in 0..total {
                 if self.frame_cow_read(pfn) == 3 {
                     self.frame_cow_write(pfn, 0);
+                    self.frame_cow_token_write(pfn, 0);
                 }
             }
             ring.reset();
@@ -2108,6 +2096,7 @@ impl PhysicalMemoryManager {
             while let Some(pfn) = ring.pop() {
                 if self.frame_cow_read(pfn) == 3 {
                     self.frame_cow_write(pfn, 0);
+                    self.frame_cow_token_write(pfn, 0);
                 }
                 Self::cow_pending_count_dec();
             }
@@ -2127,8 +2116,8 @@ impl PhysicalMemoryManager {
 
     /// 立即清标并维护 armed 计数 (调用方须持 PMM 锁).
     fn frame_cow_reset_locked(&self, pfn: usize) {
-        Self::cow_defer_table().remove(pfn);
         self.frame_cow_write(pfn, 0);
+        self.frame_cow_token_write(pfn, 0);
     }
 
     /// 递减待处理环条目计数 (调用方须持 PMM 锁; 下溢按 0 处理).
@@ -2142,12 +2131,6 @@ impl PhysicalMemoryManager {
         // SAFETY: 模块级契约规定 COW_PENDING_RING 只在持 PMM 自旋锁时访问; 本函数的
         // 调用点都已在 PMM 临界区内, 且返回引用不在锁外保存/跨调用复用.
         unsafe { &mut *COW_PENDING_RING.0.get() }
-    }
-
-    /// 取进行中的 2 状态帧表 (调用方须持 PMM 锁).
-    fn cow_defer_table() -> &'static mut CowDeferTable {
-        // SAFETY: 同 `cow_pending_ring`; 该表只允许在 PMM 临界区内访问.
-        unsafe { &mut *COW_DEFER_TABLE.0.get() }
     }
 
     /// 生成非零破页 token (调用方须持 PMM 锁).
@@ -2173,6 +2156,21 @@ impl PhysicalMemoryManager {
     fn frame_cow_write(&self, pfn: usize, val: u8) {
         if let Some(store) = self.meta_store() {
             store.cow_write(pfn, val);
+        }
+    }
+
+    /// 读帧内延迟清标 token. 调用方须持 PMM 锁.
+    #[inline]
+    fn frame_cow_token_read(&self, pfn: usize) -> u64 {
+        self.meta_store()
+            .map_or(0, |store| store.cow_token_read(pfn))
+    }
+
+    /// 写帧内延迟清标 token. 调用方须持 PMM 锁.
+    #[inline]
+    fn frame_cow_token_write(&self, pfn: usize, val: u64) {
+        if let Some(store) = self.meta_store() {
+            store.cow_token_write(pfn, val);
         }
     }
 
