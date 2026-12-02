@@ -1,0 +1,251 @@
+# Linux 用户态兼容矩阵与维护
+
+> 本册承接 `docs/plan/dynamic-linker-project.md` 的 T7/D7 收口结果，不重开 T7/D7。目标是把“hello / busybox / 定向探针能跑”推进到“真实 musl/glibc 用户态程序能跑”，并把兼容深度按真实消费者逐项补齐。本册施工条目均未开工。
+
+## 0. 边界与口径
+
+- **T7/D7 已收口，本册不重开**
+  - 描述：T7 已按方案一以双架构 musl 静态/动态装载与失败路径收口；D7 的 `D7-DEFERRED` 表 9 项全部 `[X]`，延后项剩余 0。本册只处理收口之后的兼容广度与深度，不把已闭项重新打开。
+  - 方案：引用 T7/D7 的既有报告作为基线；本册新增条目独立编号、独立验收，不复制其状态字段。
+  - 状态：[X]
+  - 详情：基线见 `docs/report/t7-external-musl-hello.md`、`docs/report/d7-a1-glibc-aarch64.md` 与 `docs/report/d7-v1-vdso-evaluation.md`。
+
+- **“真实应用”指外部发行版二进制，不是自建 hello**
+  - 描述：只有外部 rootfs 中的 musl/glibc 程序、带真实依赖链和真实运行时路径，才计入本册的“真实应用”面；自建探针只用于定位单点 ABI。
+  - 方案：夹具放在 `scripts/fixtures/`，记录来源、版本、大小与 `SHA256SUMS`；构建期不联网，运行期由 QEMU 启动 Edgine 执行。
+  - 状态：[X]
+  - 详情：现有 musl/busybox 与 glibc 夹具已按此口径保存；后续新增夹具沿用同一形态。
+
+- **兼容深度按真实触发补齐，不做“字段好看”式实装**
+  - 描述：VDSO、hwcaps、clone3 高级字段、扩展 rseq、匿名共享内存都只在具名程序或具名系统能力触发时才开工；没有消费者时保持 fail-closed 或显式 `ENOSYS`，并在本册记录触发条件。
+  - 方案：每个深度条目必须有“触发证据 + 消费者 + 回退行为”三件套；缺一件不进入施工。
+  - 状态：[X]
+  - 详情：VDSO 沿用 `D7-V1` 的结论：`AT_SYSINFO_EHDR=0` 下现有载荷全部 syscall fallback，五项触发条件均未触发，因此不默认实现。
+
+- **单一验收口径**
+  - 描述：所有条目先 x86_64、后 aarch64，不混线；每条必须有宿主单测、双架构 QEMU 串口标记和 fail-closed 断言，禁止只凭“程序退出码 0”判绿。
+  - 方案：用户态统一打 `[COMPAT]` 前缀标记；`scripts/qemu_boot_test.sh` 对必需标记做 fail-closed 校验，对应 FAIL 标记出现即红。
+  - 状态：[X]
+  - 详情：沿用现有 `[EXEC]`、`[DYN]`、`[GLIBC]` 的 fail-closed 风格；新标记不得和旧标记复用同名语义。
+
+## 1. 现状
+
+### 1.1 已收口基线
+
+| 面 | 当前读数 | 结论 |
+|---|---|---|
+| musl 静态 | Zig 0.13 外部 hello，x86_64/aarch64 均 `hello from external musl` + `[EXEC] PASS` | 双架构静态装载链路已通 |
+| musl 动态 | x86_64 `hello_dyn` + Alpine loader；aarch64 Alpine busybox 动态 PIE；均 `[DYN] PASS` | 双架构动态装载主链路已通 |
+| musl 失败路径 | `missing interp -> ENOENT`、`bad interp`、`relative interp -> ENOEXEC`、`malformed interp` 均 `NEG/FMT PASS` | 解释器缺失/畸形路径已覆盖 |
+| glibc x86_64 | Fedora 45 glibc 2.44：`true`、`hello`、`G2`、`TIME`、`PTHREAD`、`CLONE3`、`DLOPEN` 全绿 | 定向 ABI 探针已通 |
+| glibc aarch64 | Debian 13 glibc 2.41：同一组七个探针全绿 | 双架构 glibc 定向 ABI 已通 |
+| VDSO | `AT_SYSINFO_EHDR=0`，时间/CPU 路径全部 syscall fallback | 有意不实现，不是漏项 |
+| 匿名共享内存 | `MM-01` 已登记，`mmap` 匿名 `MAP_SHARED` 在构造 VMA 前显式 `ENOTSUP` | 维持 fail-closed，等真实载荷 |
+
+### 1.2 当前未被基线覆盖的缺口
+
+| 缺口 | 影响 | 现状 |
+|---|---|---|
+| `poll/ppoll` 正超时 | 事件循环立即返回 0，`poll(-1)` 也会忙轮询 | `poll_syscall` 忽略 `_timeout`；`ppoll` 注释仍为 SIMPLIFIED |
+| `epoll_wait` 正超时 | 带有限超时的事件循环立刻超时 | `timeout > 0` 直接返回 0，只有 `-1` 真阻塞 |
+| `select` ABI | `select` 的 `nfds/fd_set/timeout` 参数被按 `poll` 解释 | `SYS_SELECT` 的 dispatch 直接把 `a0/a1/a2` 传给 `poll_syscall` |
+| `pselect6` | 真实 libc 的 `select` 包装可能直接落 `ENOSYS` | 只有 `SYS_PSELECT6` 常量，dispatch 表无入口 |
+| musl pthread/dlopen | musl 真实多线程/动态插件未验收 | 仍是 `dynamic-linker-project.md` 的可选加分项，未作为门槛 |
+| glibc 静态 | 静态 glibc 的 TLS/brk/stdio 未单独验证 | 当前 glibc 夹具全是动态链路 |
+| glibc 多库/dlopen 广度 | 只覆盖固定 loader + libc + 一个 `.so` | 无 `RTLD_GLOBAL`、构造/析构、TLS 卸载、多级 `NEEDED` |
+| glibc 真实应用 | 只有定向探针 | 无 coreutils/bash/python 级载荷 |
+| 平台深度 | VDSO/hwcaps/`AT_PLATFORM`、clone3 `set_tid/cgroup`、扩展 rseq 未覆盖 | 均为显式延后或 `ENOSYS`，需触发条件 |
+
+### 1.3 事件等待面的源码证据
+
+- `src/kernel/functions/fs/file_ops.rs:81`：`poll_syscall` 的 `_timeout` 未使用，扫描一次就返回。
+- `src/kernel/functions/fs/file_ops.rs:141`：`ppoll` 解析 timespec 后仍委托同一扫描，注释明确标为 SIMPLIFIED。
+- `src/kernel/privileged/syscall/epoll.rs:375`：`timeout > 0` 直接返回 0，不注册定时唤醒。
+- `src/kernel/functions/syscall/dispatch.rs:410`：`SYS_SELECT` 进入 `poll_syscall`，`select` 的 `readfds` 被当成 `pollfd` 数组、`nfds` 被当成数组长度，参数布局不成立。
+- `src/kernel/privileged/syscall/types.rs:511`：`SYS_PSELECT6` 只有常量；dispatch 表无入口，当前走 `ENOSYS` 兜底。
+
+这组缺口不在 T7/D7 的验收面内：hello、busybox echo 和现有 glibc 探针都不会触发带超时的多路复用。但任何真实事件循环、网络客户端或 OH 用户态服务都会先碰到它。
+
+## 2. 目标与优先级
+
+| 优先级 | 轨道 | 目标 | 出口 |
+|---|---|---|---|
+| P0 | `LC-0` 共同底座 | 事件等待/超时/信号中断语义 | 双架构超时、唤醒、`EINTR` e2e |
+| P1 | `LC-1` musl 真实应用 | 线程、动态插件、多 applet、多库 | 一组 Alpine 真实程序稳定跑完 |
+| P2 | `LC-2` glibc 兼容深度 | 静态 glibc、多库、dlopen 广度、小型用户态 | glibc 从探针级进入小型用户态级 |
+| P3 | `LC-3` 平台 ABI 深度 | VDSO/hwcaps、clone3 高级字段、扩展 rseq、匿名共享内存 | 每个特性有真实消费者与触发证据 |
+
+`LC-0` 是 `LC-1` 和 `LC-2` 的共同前置；`LC-3` 不允许先于前两者的触发证据开工。
+
+## 3. 工作分解
+
+### 3.1 `LC-0` 事件等待语义
+
+- **`LC-0-a` poll/ppoll 超时与等待队列**
+  - 描述：让 `poll` 在无就绪事件时按毫秒超时阻塞，`timeout < 0` 无限等待，`timeout == 0` 立即返回；`ppoll` 正确解析 `timespec`，并在等待期间应用临时信号掩码。
+  - 方案：扫描 `pollfd` 数组，无就绪则把当前进程登记到相关文件的 poll 等待队列，使用现有 timed block 能力休眠到截止点；被事件唤醒或超时后重新扫描。信号到达时按 Linux 语义返回 `EINTR` 并恢复旧掩码。
+  - 状态：[]
+  - 详情：删除 `poll_syscall` 的 `_timeout` 忽略路径与 `ppoll` 的 SIMPLIFIED 注释；补宿主单测覆盖负超时、零超时、正超时、事件早到、信号中断五类。
+
+- **`LC-0-b` epoll_wait/epoll_pwait 正超时**
+  - 描述：`epoll_wait` 的 `timeout > 0` 必须至少等到超时或事件就绪，不能立即返回 0；`epoll_pwait` 同时处理信号掩码。
+  - 方案：复用 `LC-0-a` 的 timed block 与等待队列；在 epoll 现有唤醒路径上增加“事件就绪唤醒”，在 hrtimer 到期路径上增加“超时唤醒”；返回前重新收集就绪链表。
+  - 状态：[]
+  - 详情：保留 `timeout == -1` 的无限等待行为；补“无事件正超时”“事件先到”“信号中断”“零超时”四类 e2e。
+
+- **`LC-0-c` select/pselect6 ABI**
+  - 描述：`select` 按 `nfds + readfds/writefds/exceptfds + timeval` 解析；`pselect6` 按 `nfds + 三组 fd_set + timespec + sigmask` 解析；两者都不能再走 `poll` 的参数布局。
+  - 方案：实现 fd_set 与 `pollfd` 的互转或独立扫描路径；`select` 的 `timeval` 转单调截止点，`pselect6` 的 `sigmask` 在等待期间生效并在返回时恢复；移除 `SYS_SELECT → poll_syscall` 的错误别名。
+  - 状态：[]
+  - 详情：补 fd_set 边界（`nfds` 跨 64 的整字边界）、空 fd_set 纯超时、`EINTR`、`pselect6` 掩码恢复测试；`SYS_PSELECT6` 必须有真实 dispatch 入口。
+
+- **`LC-0-d` `[COMPAT]` 双架构验收腿**
+  - 描述：在 init 中增加统一的兼容探针入口，输出 `[COMPAT]` 标记；QEMU 启动脚本对每条标记做 fail-closed 断言。
+  - 方案：探针用 pipe/socketpair 构造“无事件”“延迟事件”“信号中断”三类场景；记录单调时钟差值，超时误差设上限；x86_64 先绿，再复制到 aarch64。
+  - 状态：[]
+  - 详情：新增标记不得复用 `[EXEC]`/`[DYN]`/`[GLIBC]`；任何一条 `[COMPAT] FAIL` 出现即整腿失败；宿主单测与 QEMU e2e 同时绿才可转 `[X]`。
+
+### 3.2 `LC-1` musl 真实应用
+
+- **`LC-1-a` musl pthread**
+  - 描述：用真实 musl 工具链构建 pthread 探针，覆盖 `pthread_create`、`pthread_join`、TLS、mutex、detach、栈边界。
+  - 方案：夹具预编译为 x86_64/aarch64 两份，记录 `SHA256SUMS`；init 通过 `execve` 运行，串口输出 `[COMPAT] MUSL PTHREAD PASS`。
+  - 状态：[]
+  - 详情：重点验证 musl 的 `clone` 标志、TLS 初始化、`futex` 等待/唤醒与退出清理；不复用 glibc 的 `clone3` 结论。
+
+- **`LC-1-b` musl dlopen**
+  - 描述：用 musl 编译主程序与独立 `libdlprobe.so`，覆盖 `dlopen(RTLD_NOW|RTLD_LOCAL)`、`dlsym`、缺失符号、`dlclose`、重新装载。
+  - 方案：共享对象放在 rootfs 的固定路径；主程序通过 `PT_INTERP=/lib/ld-musl-*.so.1` 启动；串口输出 `[COMPAT] MUSL DLOPEN PASS`。
+  - 状态：[]
+  - 详情：先覆盖单级依赖；多级 `NEEDED` 与 `RTLD_GLOBAL` 留给 `LC-2` 的 glibc 广度，不在 musl 首轮扩大。
+
+- **`LC-1-c` Alpine 多 applet/多应用**
+  - 描述：在 Alpine minirootfs 中运行一组真实 busybox applet 与至少一个独立动态程序，验证 VFS、进程、信号、管道、目录遍历的组合路径。
+  - 方案：首批选 `sh -c`、`ls`、`cp`、`grep`、`sed`、`awk`、`find` 七类 applet；独立程序选 `lua` 或 `sqlite3` 中体积较小者，执行一段无网络脚本。
+  - 状态：[]
+  - 详情：每个程序单独打 `[COMPAT] APP <name> PASS`；失败时保留退出码与最后一条串口输出；不以“busybox 能启动”代替 applet 全量。
+
+- **`LC-1-d` musl 多库与 rootfs 布局**
+  - 描述：构造“主程序 → 一级 `.so` → 二级 `.so`”的最小依赖链，验证 musl loader 在真实路径布局下的 `NEEDED` 解析。
+  - 方案：库放在 `/lib` 与 `/usr/lib` 两个默认路径；同时测试 `LD_LIBRARY_PATH` 覆盖；不修改内核 loader 逻辑，只验证用户态 loader + VFS 的组合。
+  - 状态：[]
+  - 详情：内核侧只保证 `openat/stat/readlink/mmap/read` 语义；若失败，先判 VFS 还是 loader，不把库搜索逻辑塞进内核。
+
+### 3.3 `LC-2` glibc 兼容深度
+
+- **`LC-2-a` 静态 glibc**
+  - 描述：用 Debian/Fedora 的静态 glibc 程序验证不经过动态 loader 的 TLS、`brk`、stdio、`getrandom` 路径。
+  - 方案：优先选发行版自带的静态 `true` 或自编译 `-static` hello；x86_64 与 aarch64 各一份，记录来源与哈希。
+  - 状态：[]
+  - 详情：静态 glibc 是低成本隔离腿：失败时可直接排除 loader，把问题收敛到 syscall/TLS/内存；成功也不代表动态 glibc 已全覆盖。
+
+- **`LC-2-b` glibc dlopen 广度**
+  - 描述：在现有 `RTLD_NOW|RTLD_LOCAL` 基础上补 `RTLD_GLOBAL`、构造/析构、`dlclose` 后 TLS 卸载、缺失依赖、两个共享对象互相引用。
+  - 方案：扩展现有 `libdlprobe.so` 与主探针；每个场景单独打 `[COMPAT] GLIBC DLOPEN <case> PASS`；失败不得靠“进程还活着”判绿。
+  - 状态：[]
+  - 详情：`RTLD_GLOBAL` 的符号提升、构造/析构顺序、TLS 模块卸载是三个独立断言；不与 `LC-1-b` 的 musl 单级 dlopen 混算。
+
+- **`LC-2-c` glibc 小型用户态**
+  - 描述：运行发行版 coreutils 子集、`bash -c`、`python3 -c`，把定向 ABI 探针推进到真实程序组合。
+  - 方案：首批 coreutils 选 `ls/cat/cp/mv/rm`；bash 只跑无作业控制脚本；python3 只跑 `-c` 的 stdlib 子集；逐项记录所需 syscall 与失败点。
+  - 状态：[]
+  - 详情：不追求完整发行版用户态；首批以“能启动、能完成一个真实任务、能正常退出”为出口，失败项回填到 `LC-3` 触发表或新条目。
+
+- **`LC-2-d` glibc 多库与 loader 搜索链**
+  - 描述：验证 `/etc/ld.so.cache`、默认库路径、`RPATH/RUNPATH`、`LD_LIBRARY_PATH` 与多级 `NEEDED`。
+  - 方案：构造带 `libm`/`libz` 的最小 rootfs；先不放 cache，验证默认路径；再生成 cache，验证 cache 命中；内核侧不为 loader 搜索新增专门 syscall。
+  - 状态：[]
+  - 详情：库搜索是用户态 loader 的职责；本条目验收的是“内核文件语义足够让 loader 完成搜索”，不是在内核里实现 `ldconfig`。
+
+### 3.4 `LC-3` 平台 ABI 深度（触发式）
+
+| 特性 | 未触发时的行为 | 触发条件 | 触发前不得做 |
+|---|---|---|---|
+| VDSO | `AT_SYSINFO_EHDR=0`，时间/CPU 全 syscall fallback | 具名程序硬依赖 VDSO 地址或性能门槛被突破 | 不映射 VDSO，不为“看起来完整”造最小页 |
+| hwcaps/`AT_PLATFORM` | `AT_HWCAP*=0`，`AT_PLATFORM` 不写 | 具名 ifunc 选择错误或程序读取 auxv 后硬失败 | 不伪造 hwcap 位，不写假平台串 |
+| clone3 `set_tid/cgroup` | 显式 `ENOSYS` | 真实 PID namespace/cgroup 消费者 | 不为字段完整而实装 namespace |
+| 扩展 rseq | 32B legacy 注册 | 真实程序注册更大结构或新 flags | 不改现有 32B 布局 |
+| `MM-01` 匿名共享 | 匿名 `MAP_SHARED` 显式 `ENOTSUP` | 真实程序使用匿名共享、`shm_open` 或 `memfd` | 不因 dlopen/真实应用失败顺手开 shmem |
+
+- **`LC-3-a` VDSO/hwcaps/`AT_PLATFORM` 触发评估**
+  - 描述：记录真实程序是否硬依赖 `AT_SYSINFO_EHDR`、`AT_HWCAP/AT_HWCAP2`、`AT_PLATFORM` 或 ifunc；只有出现具名消费者才开最小 VDSO 或补 auxv。
+  - 方案：先在 `LC-1`/`LC-2` 的程序矩阵上采集 auxv 使用与 ifunc 命中；VDSO 触发条件沿用 `D7-V1` 五项并新增“真实程序硬失败”一项；未触发时保持 `AT_SYSINFO_EHDR=0`。
+  - 状态：[]
+  - 详情：`AT_PLATFORM`/hwcaps 可以在不实现 VDSO 的前提下单独补；VDSO 本身仍不默认实现，避免为“兼容深度”造无载荷代码。
+
+- **`LC-3-b` clone3 高级字段**
+  - 描述：`set_tid`、`set_tid_size`、`cgroup` 当前显式 `ENOSYS`；只有真实程序需要 PID namespace/cgroup 时才实现。
+  - 方案：先建触发表：哪个程序、哪个参数、失败行为；触发后按 Linux `clone3` 语义补字段校验与权限检查，未触发时保留 `ENOSYS`。
+  - 状态：[]
+  - 详情：不为“字段完整”而实装；现有 `exit_signal`、`CLONE_PIDFD`、`size>=64` 分级字段已收口，不回退。
+
+- **`LC-3-c` 扩展 rseq**
+  - 描述：当前 `rseq` 是 32B legacy 口径，已满足现有 glibc 自注册；只有真实程序注册更大结构或新 flags 时才扩展。
+  - 方案：记录 `rseq` 注册长度、flags、`rseq_cs` 使用；触发后补扩展结构校验与 CPU ID 刷新语义；未触发时保持现状。
+  - 状态：[]
+  - 详情：legacy 32B 不是缺陷，是当前 ABI 面；不要为了“看起来新”而改结构布局。
+
+- **`LC-3-d` `MM-01` 匿名共享内存**
+  - 描述：匿名 `MAP_SHARED` 当前在 VMA 构造前显式 `ENOTSUP`；只有真实程序使用 `MAP_SHARED|MAP_ANONYMOUS`、`shm_open` 或 `memfd` 时才启动 shmem。
+  - 方案：在程序矩阵中记录匿名共享映射命中；触发后按 `MM-01` 启动共享内存对象、COW/写回与生命周期语义；未触发时保持 fail-closed。
+  - 状态：[]
+  - 详情：`MM-01` 已登记在 `docs/plan/unimplemented-unwired-register.md`；本条目只负责触发与启动，不重复登记。
+
+## 4. 验收矩阵
+
+| ID | 场景 | 通过判据 |
+|---|---|---|
+| `LC-0-1` | `poll` 无事件正超时 | 返回 0，耗时落在超时窗口内；不早退、不忙轮询 |
+| `LC-0-2` | `poll` 无限等待 + 延迟事件 | 事件到达后唤醒并返回就绪数；不因超时路径提前返回 |
+| `LC-0-3` | `ppoll` 信号中断 | 返回 `EINTR`，旧信号掩码恢复，进程可继续运行 |
+| `LC-0-4` | `epoll_wait` 正超时/事件先到 | 超时返回 0 或事件返回就绪数，二者时序可区分 |
+| `LC-0-5` | `select` fd_set 边界 | `nfds` 跨 64 位边界仍正确；空集合纯超时正确 |
+| `LC-0-6` | `pselect6` 掩码 | 等待期间掩码生效，返回后恢复；`ENOSYS` 消失 |
+| `LC-1-1` | musl pthread | create/join/TLS/mutex/detach 全通过，双架构 `[COMPAT]` 标记 |
+| `LC-1-2` | musl dlopen | 单级 `.so` 装载、`dlsym`、缺失符号、卸载/重载全通过 |
+| `LC-1-3` | Alpine applet 组 | 七类 applet + 一个独立动态程序全部完成真实任务 |
+| `LC-1-4` | musl 多库链 | 一级/二级 `NEEDED` 解析成功；`LD_LIBRARY_PATH` 覆盖生效 |
+| `LC-2-1` | 静态 glibc | 不经过 loader 的 TLS/brk/stdio/getrandom 路径通过 |
+| `LC-2-2` | glibc dlopen 广度 | `RTLD_GLOBAL`、构造/析构、TLS 卸载、缺失依赖逐项通过 |
+| `LC-2-3` | glibc 小型用户态 | coreutils 子集、bash 脚本、python3 `-c` 首批任务完成 |
+| `LC-2-4` | glibc 多库/cache | 默认路径、`ld.so.cache`、`RPATH/RUNPATH` 至少两条路径命中 |
+| `LC-3-1` | 深度触发表 | 每个拟实装特性都有具名消费者、失败证据与回退行为 |
+
+## 5. 依赖与批次
+
+- **批次 0：`LC-0`**
+  - 先做 `LC-0-a`/`LC-0-b`/`LC-0-c`，再接 `LC-0-d`。事件等待面是两条应用线的共同前置；不先绿，后续失败容易误判成线程或 loader 问题。
+- **批次 1：`LC-1`**
+  - `LC-1-a`/`LC-1-b` 可与 `LC-0` 后半段并行开发，但必须在 `LC-0-d` 绿后才允许转 `[X]`；`LC-1-c`/`LC-1-d` 依赖前两项的 pthread/dlopen 基础。
+- **批次 2：`LC-2`**
+  - 建议顺序：`LC-2-a` 静态 glibc → `LC-2-b` dlopen 广度 → `LC-2-d` 多库/cache → `LC-2-c` 小型用户态。静态腿先隔离 loader，多库腿再引入搜索链，最后上真实程序。
+- **批次 3：`LC-3`**
+  - 只在 `LC-1`/`LC-2` 程序矩阵产出触发证据后启动；未触发的条目保持 `[]`，不阻塞前两批收口。
+- **关联工程：OH standard 用户态**
+  - binder/netlink/uevent、OH init/samgr 不列入本册施工；它们是独立工程，本册只提供其所需的 Linux ABI 底座。
+
+## 6. 非目标
+
+- 不自研 linker/libc，不恢复 `elfld` 改写链；`PT_INTERP` 保持真实路径。
+- 不把“能跑完整 GNU 发行版”作为本册出口；`LC-2` 只到小型用户态，不承诺包管理器/桌面。
+- 不把完整 glibc testsuite 作为首批门槛；先用外部程序和定向探针收敛，测试套件按需引入。
+- 不在没有真实消费者时实现 VDSO、clone3 `set_tid/cgroup`、扩展 rseq、匿名共享内存。
+- 不为单个应用加内核特判；所有程序走同一套 syscall/ABI 路径。
+- 不修改 `docs/report/` 的既有验收正文；新证据写新报告。
+
+## 7. 风险与回退
+
+- **`LC-0` 触及调度/等待队列**：定时阻塞、唤醒与锁序是高风险面；必须补锁序审计与双架构超时 e2e，失败时回退到现有“立即返回”行为并保留 `[ ]`，不得假绿。
+- **`LC-1` dlopen 暴露 mm/VFS 旧账**：动态装载会放大 `mmap/mprotect/munmap` 与文件映射边界；匿名 `MAP_SHARED` 仍保持 `ENOTSUP`，不因 dlopen 失败而顺手开 shmem。
+- **`LC-2` glibc 版本漂移**：x86_64 2.44 与 aarch64 2.41 不同版；夹具必须记录来源、版本、大小与 `SHA256SUMS`，不以“同发行版”口头代替。
+- **`LC-3` 投机实装**：没有触发证据就开工，容易造出无载荷兼容层；触发表为空时条目保持 `[]`，这是正确状态，不是进度落后。
+- **initramfs 体积**：Alpine/Debian rootfs 可能超过现有 initramfs 预算；超限时改用磁盘 root 或分卷，不把大 rootfs 硬塞进 cpio。
+- **“hello 通过”误判**：所有新条目必须以真实程序/真实任务为出口；hello 只用于定位单点，不计入应用面。
+
+## 8. 文档与台账
+
+- 本册是 `LC-*` 条目的唯一状态源；施工后在对应条目回填 `[X]` 与报告路径，不把状态散落到报告正文。
+- 新验收报告放 `docs/report/`，文件名 kebab-case、不带日期；报告正文只读，勘误另写新报告或在计划中登记。
+- 新增未实现 syscall/能力时，同步 `docs/plan/unimplemented-unwired-register.md`；`MM-01` 不重复登记。
+- `docs/plan/progress-active-tasks.md` 的活跃任务总表在首批施工提交时补本册一行；该表已有口径漂移，本册建册不触发整表重算。
+- 所有条目先 x86_64、后 aarch64；aarch64 未复跑前不得写“双架构通过”。
