@@ -2,7 +2,7 @@
 
 > 这是跨子系统的统一登记册，不是 BPF 单册。每个子系统一个 `##` 节，条目编号用 `<子系统前缀>-NN`；`[]` = 未关闭，关闭必须同时给出代码、测试和文档契约三面证据。
 >
-> 当前已登记：**BPF**（B-01..B-17）。后续其他子系统的记录直接在本册末尾追加新节，不再另开单册。
+> 当前已登记：**BPF**（B-01..B-17）、**MM**（MM-01）。后续其他子系统的记录直接在本册末尾追加新节，不再另开单册。
 >
 > BPF 当前是**封闭的解释器子集**：Hash/Array map、6 个 helper、3 个 prog type 枚举，能创建 map、加载并验证程序，但没有完整的挂载/执行闭环。若目标是运行真实 Linux eBPF 工具链，先做 ABI 对齐（B-01）；若目标是内部探针，应按私有 ABI 收口，并删掉会误导的 Linux 兼容面。
 
@@ -156,3 +156,20 @@
 - 验证器：[src/kernel/functions/debug/ebpf_verifier.rs](../../src/kernel/functions/debug/ebpf_verifier.rs)。
 - 运行时/Map/Helper：[src/kernel/privileged/debug/ebpf.rs](../../src/kernel/privileged/debug/ebpf.rs)。
 - 形状锁：[host-tests/tests/bpf_verifier_types_shape_test.rs](../../host-tests/tests/bpf_verifier_types_shape_test.rs)。
+
+
+## MM（内存管理）
+
+### 索引
+
+| 编号 | 条目 | 类型 | 影响 |
+| --- | --- | --- | --- |
+| MM-01 | 匿名 `MAP_SHARED` 未实现（入口 fail-closed） | 未实现/兼容性缺口 | 依赖匿名共享 IPC 的 Linux 程序在 `mmap` 处失败 |
+
+### 匿名共享映射
+
+- **MM-01 匿名 `MAP_SHARED` 未实现（入口 fail-closed）**
+  - 描述：**未实现（兼容性缺口，用户裁定暂不实现）**。`mmap` 匿名分支在构造 `Vma::new` 之前检查 `MAP_SHARED`，命中直接返回 `ENOTSUP`；当前没有 shmem 对象、没有跨进程共享匿名页、没有 `fork` 后的共享视图。Linux/BSD 扩展用法 `MAP_SHARED|MAP_ANONYMOUS` 的典型消费者（Python `multiprocessing` 的共享 arena、nginx `ngx_shm_alloc` 在 `MAP_ANON` 平台上的共享区、父进程 fork 前建共享结构再交给子进程的 C 程序）会在 `mmap` 处失败；文件后端 `MAP_SHARED` + `msync` 不受影响，`MAP_PRIVATE|MAP_ANONYMOUS`（malloc / 线程栈 / JIT）也不受影响。现有验收矩阵已扫描：16 个外部动态程序 169 次 `mmap` 均未请求该组合，故不阻塞当前门槛。
+  - 方案：保持 fail-closed，禁止静默降级为 `shared=false` 私有映射。**启动条件** = 出现真实验收载荷或目标应用明确依赖该组合；启动后按最小 shmem 对象实现：匿名页对象 + 引用计数/生命周期 + `fork` 共享（跳过 COW）+ `munmap`/进程退出释放 + `msync` no-op。只做单进程内共享不算关闭，必须满足 IPC 语义。**关闭验收** = 至少一个双进程（fork 后父子）写读可见的 e2e + 私有映射仍隔离的负测试 + `msync` 不破坏的负测试 + 文档契约同步。
+  - 状态：[]
+  - 详情：入口见 [src/kernel/functions/mm/mmap.rs](../../src/kernel/functions/mm/mmap.rs) 匿名分支；契约锁见 [host-tests/tests/mmap_msync_contract_test.rs](../../host-tests/tests/mmap_msync_contract_test.rs)；依赖扫描读数 `other/build/p8d_anonshared_scan.log`；判定与生态影响记录见 [progress-active-tasks.md](./progress-active-tasks.md) 的 P8 匿名 `MAP_SHARED` 条目。nginx / Python 为生态影响示例，不是本仓验收依赖。
