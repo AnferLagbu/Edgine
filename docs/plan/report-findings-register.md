@@ -49,7 +49,7 @@
 | 31 | `in-kernel-service-placement-assessment.md` | 内核内服务放置 | 架构评估 | 是 | R4-1 | 后置 | `eb2503ad` |
 | 32 | `k08-headroom.md` | K-08 余量基线 | 验收报告 | 否 | 无 | 已闭环 | `eb2503ad` |
 | 33 | `k4-p8-root-cause.md` | K-4/P8 RIP=0 根因 | 根因报告 | 是 | R2-1 归档 | 历史/参考 | `eb2503ad` |
-| 34 | `kernel-0.1-milestone.md` | 0.1 里程碑审计 | 0.1 基线 | 是 | R1-1 | 0.1 输入 | `eb2503ad` |
+| 34 | `kernel-0.1-milestone.md` | 0.1 里程碑审计 | 0.1 基线 | 是 | R1-1 | 0.1 输入（已复核） | `139abf80` |
 | 35 | `mm-frame-ownership-verification.md` | mm 帧所有权 | 验收报告 | 否 | 无 | 已闭环 | `eb2503ad` |
 | 36 | `mm-m4-wasmi.md` | mm M4 wasmi | 验收报告 | 否 | 无 | 已闭环 | `eb2503ad` |
 | 37 | `mm-vmm-quality-assessment.md` | mm/VMM 质量 | 质量评估 | 是 | R1-3、R4-1 | 0.1 输入 | `eb2503ad` |
