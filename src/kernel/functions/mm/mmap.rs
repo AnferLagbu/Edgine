@@ -97,6 +97,7 @@ pub struct MmapRequest {
 ///
 /// 以下情况返回 `Err`:
 /// - `length == 0`、映射同时或都不带 `MAP_SHARED`/`MAP_PRIVATE`、或文件映射 `offset` 未按页对齐 → `EINVAL`
+/// - 匿名映射带 `MAP_SHARED` (shmem 尚未实现, 不得静默降级为私有) → `ENOTSUP`
 /// - 文件映射的 `fd` 无效 → `EBADF`
 /// - 文件映射的对象不可作页缓存后端 (目录 / 管道 / 事件对象等) → `ENODEV`
 /// - 地址分配或 VMA 插入失败(内存不足) → `ENOMEM`
@@ -147,6 +148,14 @@ fn mmap_syscall_inner(mm: &MmStruct, req: MmapRequest, cr3: Option<u64>) -> Resu
 
     // ── 匿名映射 ──
     if map_anonymous {
+        // 匿名 MAP_SHARED 需要 shmem 式的跨进程共享匿名页; 当前匿名分支只有
+        // `Vma::new` 的私有语义 (shared = false, 写时 COW). 若静默接受
+        // `MAP_SHARED|MAP_ANONYMOUS`, 调用方会以为父子/多进程看到同一份页,
+        // 实际各写各的私有副本 —— 这是数据可见性契约的错误, 不是性能差异.
+        // 在实现 shmem 前显式 fail-closed, 用 ENOTSUP 表明"合法但未支持".
+        if map_shared {
+            return Err(Errno::Enotsup);
+        }
         let addr = if let Some(fixed) = fixed_addr {
             fixed
         } else {
@@ -508,6 +517,34 @@ mod tests {
         assert!(rwx.contains(VmaFlags::PRESENT));
         assert!(rwx.contains(VmaFlags::WRITABLE));
         assert!(!rwx.contains(VmaFlags::NX));
+    }
+
+    #[test]
+    fn test_anonymous_map_shared_is_enotsup() {
+        let _ = crate::privileged::boot::init();
+        let mm = MmStruct::new();
+        let page = crate::privileged::glue::usize_from_u64(PAGE_SIZE);
+        let r = mmap_syscall(
+            &mm,
+            MmapRequest {
+                addr_hint: 0,
+                length: page as u64,
+                prot: 0x03,
+                flags: MAP_SHARED | MAP_ANONYMOUS,
+                fd: -1,
+                offset: 0,
+                pwm: 0,
+            },
+        );
+        assert_eq!(
+            r,
+            Err(Errno::Enotsup),
+            "匿名 MAP_SHARED 必须显式 fail-closed, 不得静默降级为私有映射"
+        );
+        assert!(
+            mm.vmas.lock().is_empty(),
+            "拒绝后不得留下任何 VMA (静默私有会在这里留下一条 shared=false 的条目)"
+        );
     }
 
     #[test]
