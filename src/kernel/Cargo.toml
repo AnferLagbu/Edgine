@@ -66,6 +66,8 @@ e1000-real-hw = ["kernel-functions/e1000-real-hw"]
 dns-selftest = ["kernel-privileged/dns-selftest"]
 # AHCI QD32 启动探针 (诊断 feature 形态, 经 KERNEL_FEATURES= 点亮, 日常构建不含).
 ahci-qd-probe = ["kernel-privileged/ahci-qd-probe", "kernel-functions/ahci-qd-probe"]
+# AHCI NCQ 强制关闭负控制 (诊断 feature, 仅与 ahci-qd-probe 同用于 QEMU 腿).
+ahci-ncq-off = ["kernel-functions/ahci-ncq-off"]
 # host-test: 剥离裸机专属顶层约束 (no_std/no_main/alloc_error_handler/panic_handler),
 # 供 host-tests 经 edgine 壳引用 functions 真实源码.
 host-test = ["kernel-privileged/host-test", "kernel-functions/host-test"]

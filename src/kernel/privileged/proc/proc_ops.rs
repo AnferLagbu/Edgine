@@ -242,6 +242,21 @@ pub extern "C" fn process_get_current_pid() -> u32 {
     Scheduler::current().unwrap_or(0)
 }
 
+/// 当前调度进程是否为内核线程 (`ProcessFlags::IS_KERNEL`).
+///
+/// 启动期内核线程在 IF=0 的上下文里执行同步块 I/O; 这类上下文的
+/// `Scheduler::block` 保存的 RFLAGS 不含 IF, 完成 MSI 在阻塞期间不可投递,
+/// 因此块层等待必须走轮询而不是睡眠. 用户进程 (含其内核态系统调用) 返回
+/// false, 仍走完成中断唤醒路径.
+#[must_use]
+pub fn process_current_is_kernel() -> bool {
+    let Some(ptr) = Scheduler::get_current_process() else {
+        return false;
+    };
+    // SAFETY: `ptr` 指向当前进程 PCB, 当前进程持自引用, 调用期间不会释放.
+    unsafe { (*ptr).is_kernel() }
+}
+
 /// 返回当前调度进程的用户页表根 (CR3); 无进程或尚未装载时返回 0.
 ///
 /// 页故障处理必须使用**当前进程**的页表根, 不能只依赖入口保存槽:
@@ -608,6 +623,19 @@ pub fn process_block_finish(pid: u32) {
     if kill_requested {
         process_exit(u32::from(super::signal::SIGKILL) << 8 | 0x7f);
     }
+}
+
+/// 清除指定线程的定时唤醒截止 tick (0 = 不定时).
+///
+/// 供阻塞等待在提前完成时撤销超时登记, 避免残留 `sleep_until` 在后续
+/// 同原因阻塞中被 tick 扫描误唤醒. `pid` 不存在时为空操作.
+pub fn process_sleep_until_clear(pid: u32) {
+    if pid == 0 {
+        return;
+    }
+    let _ = PROCESS_TABLE.with_process(pid, |p| {
+        p.sleep_until.store(0, Ordering::SeqCst);
+    });
 }
 
 /// 解除进程阻塞 (用于 futex wake / I/O 完成等)

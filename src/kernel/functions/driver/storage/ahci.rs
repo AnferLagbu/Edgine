@@ -37,11 +37,18 @@
 //! Phase 2.1.4 任务: 存储设备 (AHCI) 迁移
 
 use crate::privileged::driver::BlockDevice;
-use crate::privileged::driver::storage::{AhciCmdListHandle, H2dFis};
+use crate::privileged::driver::storage::{AhciCmdListHandle, H2dFis, ahci_irq_unregister_waiter};
 use crate::privileged::egdf::{BlockBatchOp, BlockBatchRequest};
 use crate::privileged::error::KernelError;
 use crate::privileged::iomem::IoMem;
 use crate::privileged::mm::PhysAddr;
+use crate::privileged::proc::{
+    BlockReason, process_block_finish, process_block_prepare, process_current_is_kernel,
+    process_get_current_pid, process_sleep_until_clear, scheduler_unblock,
+};
+use crate::privileged::timer::{get_ticks, ms_to_ticks, poll_until_ms};
+use crate::sync::interrupt_enable;
+use crate::sync::{disable_interrupts, restore_interrupts};
 
 use super::AHCI_CONTROLLERS;
 
@@ -75,6 +82,12 @@ const AHCI_ENGINE_TIMEOUT_MS: u64 = 1_000;
 
 /// 命令完成的墙钟预算 (毫秒; 与 Linux `ATA_TMOUT_INTERNAL_QUICK` 同量级)
 const AHCI_COMMAND_TIMEOUT_MS: u64 = 5_000;
+
+/// 启动期引导进程的 PID 上限 (pid 4 = EGFS init 所在内核引导进程).
+///
+/// 该进程在 `IS_KERNEL` 标记落位前就可能发起块 I/O, 且运行于 IF=0;
+/// 等待必须走轮询 (见 `process_current_is_kernel`).
+const AHCI_BOOT_POLL_PID_MAX: u32 = 4;
 
 /// HBA 全局复位 (`GHC.HR` 自清) 的墙钟预算 (毫秒)
 const AHCI_HBA_RESET_TIMEOUT_MS: u64 = 1_000;
@@ -208,6 +221,8 @@ pub const PX_SCTL_DET_COMRESET: u32 = 0x1;
 
 /// D2H Register FIS
 pub const PX_IS_DHRS: u32 = 1 << 0;
+/// NCQ 完成 (Set Device Bits FIS) 中断状态.
+pub const PX_IS_SDBS: u32 = 1 << 3;
 /// DMA Setup FIS
 pub const PX_IS_DPS: u32 = 1 << 5;
 /// 端口连接变更
@@ -217,6 +232,8 @@ pub const PX_IS_TFE: u32 = 1 << 30;
 
 /// D2H Register FIS 中断使能
 pub const PX_IE_DHRE: u32 = 1 << 0;
+/// NCQ 完成中断使能 (Set Device Bits).
+pub const PX_IE_SDBE: u32 = 1 << 3;
 /// Task File Error 中断使能
 pub const PX_IE_TFEE: u32 = 1 << 30;
 
@@ -341,6 +358,66 @@ pub struct AhciPort {
     ncq: bool,
     /// NCQ 队列深度 (1 表示回退单命令)
     queue_depth: u16,
+}
+
+/// 已下发但尚未收尾的 NCQ 批上下文.
+///
+/// 由 `start_batch` 在 `AHCI_CONTROLLERS` 锁内构造, 锁释放后由
+/// `wait_ncq_batch` 在锁外等待完成, 再由 `finish_ncq_batch` 在重新取锁后
+/// 校验/拷贝数据. DMA bounce buffer 由本结构持有到批收尾.
+struct AhciBatchState {
+    /// 本批占用的 tag 位图.
+    mask: u32,
+    /// 每个请求对应的 DMA bounce buffer (下标 = slot / tag).
+    dma_bufs: alloc::vec::Vec<crate::privileged::dma_buf::DmaStream>,
+}
+
+/// AHCI 的 [`BlockBatchWaitState`] 实现: 持有批上下文, 等待锁外完成,
+/// 收尾时重新取 `AHCI_CONTROLLERS` 并调用端口 finish.
+struct AhciBatchWait {
+    /// 控制器索引.
+    controller_index: usize,
+    /// 端口索引.
+    port_index: usize,
+    /// 待收尾的批上下文 (finish 时取走).
+    state: Option<AhciBatchState>,
+}
+
+impl crate::privileged::egdf::BlockBatchWaitState for AhciBatchWait {
+    fn wait(&mut self) -> bool {
+        let Some(state) = self.state.as_ref() else {
+            return false;
+        };
+        AhciBlockDevice::wait_ncq_batch(
+            self.controller_index,
+            self.port_index,
+            state.mask,
+            AHCI_COMMAND_TIMEOUT_MS,
+        )
+    }
+
+    fn finish(&mut self, requests: &mut [BlockBatchRequest], completed: bool) {
+        let Some(state) = self.state.take() else {
+            for request in requests.iter_mut() {
+                request.result = KernelError::Io.as_i32();
+            }
+            return;
+        };
+        let mut controllers = AHCI_CONTROLLERS.lock();
+        let Some(controller) = controllers.get_mut(self.controller_index) else {
+            for request in requests.iter_mut() {
+                request.result = KernelError::Io.as_i32();
+            }
+            return;
+        };
+        let Some((port, hba)) = controller.split_port_hba(self.port_index) else {
+            for request in requests.iter_mut() {
+                request.result = KernelError::Io.as_i32();
+            }
+            return;
+        };
+        port.finish_ncq_batch(hba, requests, &state, completed);
+    }
 }
 
 impl AhciPort {
@@ -537,7 +614,7 @@ impl AhciPort {
 
     /// 使能端口完成/错误中断
     pub fn enable_completion_irq(&self, hba: &AhciHba) {
-        self.set_interrupt_enable(hba, PX_IE_DHRE | PX_IE_TFEE);
+        self.set_interrupt_enable(hba, PX_IE_DHRE | PX_IE_SDBE | PX_IE_TFEE);
     }
 
     /// 端口是否忙碌 (PxTFD.BSY)
@@ -954,16 +1031,19 @@ impl AhciPort {
         self.submit_command(hba, &fis, None, false)
     }
 
-    /// 批量执行请求 (B-04).
+    /// 准备一个批: 顺序回退直接执行完毕并返回 `None`; NCQ 批下发后返回
+    /// 待等待的上下文.
     ///
-    /// NCQ 可用时把多个读写请求分别填入独立命令表, 以 tag = 槽位号
-    /// 下发 `READ/WRITE FPDMA QUEUED`; 设备可乱序完成, 软件等待
-    /// `PxCI`/`PxSACT` 对应位清零. 任一命令报错或超时都走端口复位并
-    /// 一次性失败本批全部请求, 保证不遗留未回收 slot. NCQ 不可用时
-    /// 顺序回退到单命令路径.
-    pub fn execute_batch(&mut self, hba: &AhciHba, requests: &mut [BlockBatchRequest]) {
+    /// 本函数必须在 `AHCI_CONTROLLERS` 锁内调用. NCQ 路径只负责校验、
+    /// 分配 DMA、填命令表并发布 `PxSACT/PxCI`, 完成等待由调用方在释放
+    /// 控制器锁后经 [`Self::wait_ncq_batch`] 完成, 避免持锁睡眠.
+    fn start_batch(
+        &mut self,
+        hba: &AhciHba,
+        requests: &mut [BlockBatchRequest],
+    ) -> Option<AhciBatchState> {
         if requests.is_empty() {
-            return;
+            return None;
         }
         if requests.len() > PORT_CMD_SLOTS {
             // 队列层按 `blk_queue_depth` 截断, 驱动侧再兜底: 超过 tag 宽度
@@ -971,13 +1051,13 @@ impl AhciPort {
             for request in requests {
                 request.result = KernelError::InvalidArgument.as_i32();
             }
-            return;
+            return None;
         }
         if !self.port_initialized || !self.device_present {
             for request in requests {
                 request.result = KernelError::Io.as_i32();
             }
-            return;
+            return None;
         }
 
         if !self.ncq || (requests.len() == 1 && requests[0].op == BlockBatchOp::Flush) {
@@ -985,7 +1065,7 @@ impl AhciPort {
             for request in requests {
                 request.result = self.execute_one(hba, request);
             }
-            return;
+            return None;
         }
 
         for request in requests.iter() {
@@ -994,11 +1074,55 @@ impl AhciPort {
                 for request in requests.iter_mut() {
                     request.result = KernelError::Busy.as_i32();
                 }
-                return;
+                return None;
             }
         }
 
-        self.execute_ncq_batch(hba, requests);
+        let Some(dma) = self.dma.as_ref() else {
+            for request in requests.iter_mut() {
+                request.result = KernelError::Io.as_i32();
+            }
+            return None;
+        };
+
+        // 先校验全部请求, 避免半批下发后才发现非法参数.
+        for request in requests.iter() {
+            if request.sectors == 0
+                || request.sectors > u32::from(MAX_SECTORS_PER_CMD)
+                || request.buf_len != request.sectors as usize * SECTOR_SIZE
+            {
+                for request in requests.iter_mut() {
+                    request.result = KernelError::InvalidArgument.as_i32();
+                }
+                return None;
+            }
+        }
+
+        let mut dma_bufs = alloc::vec::Vec::with_capacity(requests.len());
+        for request in requests.iter() {
+            let Some(buf) =
+                crate::privileged::driver::storage::ahci_alloc_dma_buffer(request.buf_len)
+            else {
+                for request in requests.iter_mut() {
+                    request.result = KernelError::Io.as_i32();
+                }
+                return None;
+            };
+            if request.op == BlockBatchOp::Write {
+                crate::privileged::driver::storage::ahci_copy_to_dma(
+                    buf.cpu_addr().as_ptr() as u64,
+                    request.buf_addr as u64,
+                    request.buf_len,
+                );
+            }
+            dma_bufs.push(buf);
+        }
+
+        self.clear_sata_error(hba);
+        self.ack_interrupt(hba, 0xFFFF_FFFF);
+        hba.ack_interrupt(0xFFFF_FFFF);
+        let mask = self.issue_ncq_commands(hba, dma, requests, &dma_bufs);
+        Some(AhciBatchState { mask, dma_bufs })
     }
 
     /// 单请求顺序路径 (NCQ 关闭/单请求回退).
@@ -1080,62 +1204,21 @@ impl AhciPort {
         mask
     }
 
-    /// NCQ 多命令路径: 每槽独立命令表 + tag, 一次发布 PxSACT/PxCI.
-    fn execute_ncq_batch(&mut self, hba: &AhciHba, requests: &mut [BlockBatchRequest]) {
-        let Some(dma) = self.dma.as_ref() else {
-            for request in requests.iter_mut() {
-                request.result = KernelError::Io.as_i32();
-            }
-            return;
-        };
-
-        // 先校验全部请求, 避免半批下发后才发现非法参数.
-        for request in requests.iter() {
-            if request.sectors == 0
-                || request.sectors > u32::from(MAX_SECTORS_PER_CMD)
-                || request.buf_len != request.sectors as usize * SECTOR_SIZE
-            {
-                for request in requests.iter_mut() {
-                    request.result = KernelError::InvalidArgument.as_i32();
-                }
-                return;
-            }
-        }
-
-        let mut dma_bufs = alloc::vec::Vec::with_capacity(requests.len());
-        for request in requests.iter() {
-            let Some(buf) =
-                crate::privileged::driver::storage::ahci_alloc_dma_buffer(request.buf_len)
-            else {
-                for request in requests.iter_mut() {
-                    request.result = KernelError::Io.as_i32();
-                }
-                return;
-            };
-            if request.op == BlockBatchOp::Write {
-                crate::privileged::driver::storage::ahci_copy_to_dma(
-                    buf.cpu_addr().as_ptr() as u64,
-                    request.buf_addr as u64,
-                    request.buf_len,
-                );
-            }
-            dma_bufs.push(buf);
-        }
-
-        self.clear_sata_error(hba);
-        self.ack_interrupt(hba, 0xFFFF_FFFF);
-        let mask = self.issue_ncq_commands(hba, dma, requests, &dma_bufs);
-
-        let completed = crate::privileged::timer::poll_until_ms(
-            AHCI_COMMAND_TIMEOUT_MS,
-            AHCI_COMMAND_POLL_ITERS,
-            || {
-                let pending = (self.port_cmd_issue(hba) | self.port_sata_active(hba)) & mask;
-                pending == 0 || self.interrupt_status(hba) & PX_IS_TFE != 0
-            },
-        );
-
+    /// NCQ 批收尾: 校验完成/错误, 必要时复位端口, 拷贝读数据并回填结果.
+    ///
+    /// 调用方已重新取得 `AHCI_CONTROLLERS` 锁; `completed` 为等待阶段是否在
+    /// 超时前看到本批 tag 清零. 失败统一走 `recover_port`, 保证不遗留 slot.
+    fn finish_ncq_batch(
+        &mut self,
+        hba: &AhciHba,
+        requests: &mut [BlockBatchRequest],
+        state: &AhciBatchState,
+        completed: bool,
+    ) {
+        let mask = state.mask;
+        let pending = (self.port_cmd_issue(hba) | self.port_sata_active(hba)) & mask;
         let failed = !completed
+            || pending != 0
             || self.interrupt_status(hba) & PX_IS_TFE != 0
             || self.port_has_error(hba)
             || self.port_read32(hba, PX_SERR) != 0;
@@ -1158,15 +1241,17 @@ impl AhciPort {
             for request in requests.iter_mut() {
                 request.result = KernelError::Io.as_i32();
             }
+            hba.ack_interrupt(0xFFFF_FFFF);
             return;
         }
 
         self.ack_interrupt(hba, 0xFFFF_FFFF);
+        hba.ack_interrupt(0xFFFF_FFFF);
         for (index, request) in requests.iter_mut().enumerate() {
             if request.op == BlockBatchOp::Read {
                 crate::privileged::driver::storage::ahci_copy_from_dma(
                     request.buf_addr as u64,
-                    dma_bufs[index].cpu_addr().as_ptr() as u64,
+                    state.dma_bufs[index].cpu_addr().as_ptr() as u64,
                     request.buf_len,
                 );
             }
@@ -1182,6 +1267,7 @@ impl AhciPort {
     fn recover_port(&mut self, hba: &AhciHba) {
         self.clear_sata_error(hba);
         self.ack_interrupt(hba, 0xFFFF_FFFF);
+        hba.ack_interrupt(0xFFFF_FFFF);
 
         let cmd = self.port_cmd(hba);
         self.set_port_cmd(hba, cmd & !PX_CMD_ST);
@@ -1702,6 +1788,105 @@ impl AhciBlockDevice {
         );
         (total_sectors, rotation != 1, port.queue_depth())
     }
+
+    /// 读取本批 tag 的完成/错误状态 (短临界区, 不持锁等待).
+    fn ncq_batch_done(controller_index: usize, port_index: usize, mask: u32) -> bool {
+        let mut controllers = AHCI_CONTROLLERS.lock();
+        let Some(controller) = controllers.get_mut(controller_index) else {
+            return true;
+        };
+        let Some((port, hba)) = controller.split_port_hba(port_index) else {
+            return true;
+        };
+        let pending = (port.port_cmd_issue(hba) | port.port_sata_active(hba)) & mask;
+        pending == 0 || port.interrupt_status(hba) & PX_IS_TFE != 0 || port.port_has_error(hba)
+    }
+
+    /// 在控制器锁外等待 NCQ 批完成.
+    ///
+    /// 进程上下文走「登记中断等待者 → 置 Blocked(Sleeping, 带超时死线) →
+    /// 复核纪元/完成 → `process_block_finish` 切换」路径:
+    /// - 完成中断 raise 的 Block softirq 只做 `scheduler_unblock`, 是本路径的
+    ///   正常唤醒源;
+    /// - `sleep_until` 是丢中断兜底, 到期由调度器 tick 唤醒;
+    /// - 置 Blocked 后复核中断纪元, 封闭「完成落在 Blocked 之前, unblock 被
+    ///   Running 判据丢弃」的窗口; 纪元变化时自撤销阻塞并重查完成状态.
+    ///
+    /// pid 0 (启动探针) 或等待槽满时回退到短临界区轮询, 不阻塞启动路径.
+    fn wait_ncq_batch(
+        controller_index: usize,
+        port_index: usize,
+        mask: u32,
+        timeout_ms: u64,
+    ) -> bool {
+        if Self::ncq_batch_done(controller_index, port_index, mask) {
+            return true;
+        }
+
+        let pid = process_get_current_pid();
+        // 内核线程在 IF=0 上下文运行: 睡眠阻塞保存的 RFLAGS 不含 IF,
+        // 完成 MSI 无法在阻塞窗口投递, 只能轮询收尾 (见 process_current_is_kernel).
+        if pid == 0 || pid <= AHCI_BOOT_POLL_PID_MAX || process_current_is_kernel() {
+            return poll_until_ms(timeout_ms, AHCI_COMMAND_POLL_ITERS, || {
+                Self::ncq_batch_done(controller_index, port_index, mask)
+            });
+        }
+
+        let deadline = get_ticks().saturating_add(ms_to_ticks(timeout_ms));
+        // 启动期 EGFS init 可能在 IF=0 的内核上下文运行; 阻塞等待必须让
+        // 本地中断可达, 否则完成 MSI 与定时唤醒都无法投递. 保存原状态,
+        // 等待结束 (finish 之前) 恢复.
+        let irq_flags = disable_interrupts();
+        interrupt_enable();
+        let mut completed = false;
+        let mut waiter_pid = 0u32;
+        loop {
+            // `process_block_finish` 切回后可能带回 IF=0 的任务标志;
+            // 每轮重新开中断, 保证下一轮阻塞仍可被 IRQ/tick 唤醒.
+            interrupt_enable();
+            if Self::ncq_batch_done(controller_index, port_index, mask) {
+                completed = true;
+                break;
+            }
+            if get_ticks() >= deadline {
+                break;
+            }
+
+            // 软中断唤醒后会清槽, 每轮重新登记; 槽满则回退轮询.
+            let Some(registered) = crate::privileged::driver::storage::ahci_irq_register_waiter()
+            else {
+                completed = poll_until_ms(timeout_ms, AHCI_COMMAND_POLL_ITERS, || {
+                    Self::ncq_batch_done(controller_index, port_index, mask)
+                });
+                break;
+            };
+            waiter_pid = registered;
+
+            let epoch = crate::privileged::driver::storage::ahci_irq_epoch();
+            if !process_block_prepare(waiter_pid, BlockReason::Sleeping, deadline) {
+                // 已不在当前核 (迁移/退出窗口): 不再阻塞, 用轮询收尾.
+                completed = poll_until_ms(timeout_ms, AHCI_COMMAND_POLL_ITERS, || {
+                    Self::ncq_batch_done(controller_index, port_index, mask)
+                });
+                break;
+            }
+            if crate::privileged::driver::storage::ahci_irq_epoch() != epoch {
+                // 完成中断落在“检查完成 → 置 Blocked”之间: 唤醒可能已被
+                // Running 判据丢弃, 这里撤销阻塞并重新登记/检查.
+                ahci_irq_unregister_waiter(waiter_pid);
+                scheduler_unblock(waiter_pid);
+                continue;
+            }
+            process_block_finish(waiter_pid);
+        }
+
+        if waiter_pid != 0 {
+            ahci_irq_unregister_waiter(waiter_pid);
+            process_sleep_until_clear(waiter_pid);
+        }
+        restore_interrupts(irq_flags);
+        completed
+    }
 }
 
 /// 计算 AHCI NCQ 队列深度 (1 = 不可用).
@@ -1709,10 +1894,20 @@ impl AhciBlockDevice {
 /// 条件: HBA `CAP.SNCQ` 置位 + IDENTIFY word 76 bit 8 (NCQ supported).
 /// 深度取 word 75 低 5 位 + 1, 上限 32 (tag 宽度).
 fn ahci_ncq_depth(hba_caps: u32, id_word75: u16, id_word76: u16) -> u16 {
-    if hba_caps & GHC_CAP_SNCQ == 0 || id_word76 & 0x0100 == 0 {
+    // 诊断负控制: `ahci-ncq-off` 在能力探测处强制回退单命令, 使 QEMU 腿
+    // 能验证「无 NCQ 时整条批量链路仍走顺序回退且数据通路正确」.
+    #[cfg(feature = "ahci-ncq-off")]
+    {
+        let _ = (hba_caps, id_word75, id_word76);
         return 1;
     }
-    (id_word75 & 0x001F).saturating_add(1).min(32)
+    #[cfg(not(feature = "ahci-ncq-off"))]
+    {
+        if hba_caps & GHC_CAP_SNCQ == 0 || id_word76 & 0x0100 == 0 {
+            return 1;
+        }
+        (id_word75 & 0x001F).saturating_add(1).min(32)
+    }
 }
 
 /// 单扇区入口的缓冲区契约: 至少 512 字节且为 512 的整数倍.
@@ -1844,21 +2039,40 @@ impl BlockDevice for AhciBlockDevice {
         self.queue_depth
     }
 
+    fn blk_batch_begin(
+        &mut self,
+        requests: &mut [BlockBatchRequest],
+    ) -> Option<crate::privileged::egdf::BlockBatchWait> {
+        let state = {
+            let mut controllers = AHCI_CONTROLLERS.lock();
+            let Some(controller) = controllers.get_mut(self.controller_index) else {
+                for request in requests {
+                    request.result = KernelError::Io.as_i32();
+                }
+                return None;
+            };
+            let Some((port, hba)) = controller.split_port_hba(self.port_index) else {
+                for request in requests {
+                    request.result = KernelError::Io.as_i32();
+                }
+                return None;
+            };
+            port.start_batch(hba, requests)
+        };
+        state.map(|state| {
+            crate::privileged::egdf::BlockBatchWait::new(alloc::boxed::Box::new(AhciBatchWait {
+                controller_index: self.controller_index,
+                port_index: self.port_index,
+                state: Some(state),
+            }))
+        })
+    }
+
     fn blk_execute_batch(&mut self, requests: &mut [BlockBatchRequest]) {
-        let mut controllers = AHCI_CONTROLLERS.lock();
-        let Some(controller) = controllers.get_mut(self.controller_index) else {
-            for request in requests {
-                request.result = KernelError::Io.as_i32();
-            }
-            return;
-        };
-        let Some((port, hba)) = controller.split_port_hba(self.port_index) else {
-            for request in requests {
-                request.result = KernelError::Io.as_i32();
-            }
-            return;
-        };
-        port.execute_batch(hba, requests);
+        if let Some(mut wait) = self.blk_batch_begin(requests) {
+            let completed = wait.wait();
+            wait.finish(requests, completed);
+        }
     }
 }
 
@@ -1900,6 +2114,17 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "ahci-ncq-off")]
+    fn test_ahci_ncq_forced_off() {
+        assert_eq!(
+            ahci_ncq_depth(GHC_CAP_SNCQ, 31, 0x0100),
+            1,
+            "ahci-ncq-off 必须无视能力位强制回退"
+        );
+    }
+
+    #[test]
+    #[cfg(not(feature = "ahci-ncq-off"))]
     fn test_ahci_ncq_depth_gate() {
         assert_eq!(ahci_ncq_depth(0, 31, 0x0100), 1, "HBA 无 SNCQ 必须回退");
         assert_eq!(

@@ -140,10 +140,27 @@ static AHCI_IRQ_EPOCH: core::sync::atomic::AtomicU64 = core::sync::atomic::Atomi
 #[cfg(target_arch = "x86_64")]
 static AHCI_IRQ_COUNT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
-/// AHCI MSI ISR: 只推进纪元并计数, 不做设备 ack/锁/分配.
+/// AHCI 完成中断唤醒等待者的固定槽数 (无堆分配, 可从中断/softirq 访问).
+#[cfg(target_arch = "x86_64")]
+const AHCI_IRQ_WAITER_SLOTS: usize = 16;
+
+/// 等待 AHCI 完成中断的进程 pid 槽 (0 = 空).
 ///
-/// 完成队列的排空与 `PxIS` 应答由持有 `AHCI_CONTROLLERS` 的运行器在
-/// 进程上下文完成; ISR 不触碰 functions 注册表, 因而没有 IRQ 锁序风险.
+/// 只做原子 CAS/读, 不取锁; 中断侧只读并 `scheduler_unblock`, 不在此表内
+/// 做设备 ack 或内存分配.
+#[cfg(target_arch = "x86_64")]
+static AHCI_IRQ_WAITERS: [core::sync::atomic::AtomicU32; AHCI_IRQ_WAITER_SLOTS] =
+    [const { core::sync::atomic::AtomicU32::new(0) }; AHCI_IRQ_WAITER_SLOTS];
+
+/// 成功由 AHCI 完成中断唤醒的累计次数 (观测用).
+#[cfg(target_arch = "x86_64")]
+static AHCI_IRQ_WAKE_COUNT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// AHCI MSI ISR: 只推进纪元、计数并 raise Block softirq.
+///
+/// 设备 ack 与 `PxIS` 应答仍由持有 `AHCI_CONTROLLERS` 的进程上下文完成;
+/// 等待者唤醒下沉到 Block softirq (`ahci_irq_softirq`), 因而 ISR 不触碰
+/// functions 注册表, 也没有 IRQ 锁序风险.
 #[cfg(target_arch = "x86_64")]
 extern "C" fn ahci_msi_irq_handler(_frame: *mut crate::privileged::idt::InterruptFrame) {
     AHCI_IRQ_EPOCH.fetch_add(1, core::sync::atomic::Ordering::Release);
@@ -156,6 +173,7 @@ extern "C" fn ahci_msi_irq_handler(_frame: *mut crate::privileged::idt::Interrup
             count
         );
     }
+    crate::privileged::irq::raise_softirq(crate::privileged::irq::SoftirqVec::Block);
 }
 
 /// 注册 AHCI MSI ISR (functions 可调用的 0 unsafe 入口).
@@ -195,6 +213,159 @@ pub fn ahci_irq_epoch() -> u64 {
 pub fn ahci_irq_epoch() -> u64 {
     0
 }
+
+/// 登记当前进程为 AHCI 完成中断等待者 (仅 x86_64 有 MSI).
+///
+/// 返回登记的 pid; `None` 表示无进程上下文 (pid 0) 或 16 个槽已满,
+/// 调用方应回退到轮询等待. 本函数只做原子 CAS, 不取锁、不分配,
+/// 可在进程上下文调用.
+#[cfg(target_arch = "x86_64")]
+#[must_use]
+pub fn ahci_irq_register_waiter() -> Option<u32> {
+    register_waiter_pid(crate::privileged::proc::process_get_current_pid())
+}
+
+/// 按显式 pid 登记等待者 (生产入口固定取当前进程; 测试可注入).
+#[cfg(target_arch = "x86_64")]
+fn register_waiter_pid(pid: u32) -> Option<u32> {
+    if pid == 0 {
+        return None;
+    }
+    // 幂等: 软中断唤醒后会清槽, 等待循环每轮重新登记前先认领已有槽.
+    for slot in &AHCI_IRQ_WAITERS {
+        if slot.load(core::sync::atomic::Ordering::Acquire) == pid {
+            return Some(pid);
+        }
+    }
+    for slot in &AHCI_IRQ_WAITERS {
+        if slot
+            .compare_exchange(
+                0,
+                pid,
+                core::sync::atomic::Ordering::AcqRel,
+                core::sync::atomic::Ordering::Acquire,
+            )
+            .is_ok()
+        {
+            return Some(pid);
+        }
+    }
+    None
+}
+
+/// 注销 AHCI 完成中断等待者 (清对应 pid 槽).
+#[cfg(target_arch = "x86_64")]
+pub fn ahci_irq_unregister_waiter(pid: u32) {
+    if pid == 0 {
+        return;
+    }
+    for slot in &AHCI_IRQ_WAITERS {
+        if slot
+            .compare_exchange(
+                pid,
+                0,
+                core::sync::atomic::Ordering::AcqRel,
+                core::sync::atomic::Ordering::Acquire,
+            )
+            .is_ok()
+        {
+            return;
+        }
+    }
+}
+
+/// Block softirq 的 AHCI 完成处理: 唤醒所有登记等待者.
+///
+/// 由 `driver::block_softirq_handler` 在 softirq 上下文调用. 只读原子槽并
+/// 逐个 `scheduler_unblock`; 不取 `AHCI_CONTROLLERS`, 不碰 MMIO, 不分配.
+/// `scheduler_unblock` 明确支持中断上下文 (只置 pending-resched, 由 IRQ 退出
+/// 路径完成切换), 故这里不引入调度器锁序问题.
+#[cfg(target_arch = "x86_64")]
+pub fn ahci_irq_softirq() {
+    for slot in &AHCI_IRQ_WAITERS {
+        let pid = slot.load(core::sync::atomic::Ordering::Acquire);
+        if pid == 0 {
+            continue;
+        }
+        // 先清槽再唤醒: 等待循环醒来后按需重新登记; 若进程在等待中被杀死,
+        // 清槽保证不会永久占住 16 个固定槽之一.
+        if slot
+            .compare_exchange(
+                pid,
+                0,
+                core::sync::atomic::Ordering::AcqRel,
+                core::sync::atomic::Ordering::Acquire,
+            )
+            .is_err()
+        {
+            continue;
+        }
+        crate::privileged::proc::scheduler_unblock(pid);
+        let count = AHCI_IRQ_WAKE_COUNT.fetch_add(1, core::sync::atomic::Ordering::Relaxed) + 1;
+        if count <= 5 {
+            crate::klog_info!(Driver, "[AHCI] completion IRQ woke pid={}", pid);
+        }
+    }
+}
+
+/// 测试专用: 按指定 pid 登记等待者 (不依赖当前调度上下文).
+#[cfg(all(test, target_arch = "x86_64"))]
+pub(crate) fn ahci_irq_test_register(pid: u32) -> Option<u32> {
+    register_waiter_pid(pid)
+}
+
+/// 测试专用: 等待者表中是否仍持有指定 pid.
+#[cfg(all(test, target_arch = "x86_64"))]
+pub(crate) fn ahci_irq_test_contains(pid: u32) -> bool {
+    AHCI_IRQ_WAITERS
+        .iter()
+        .any(|slot| slot.load(core::sync::atomic::Ordering::Acquire) == pid)
+}
+
+#[cfg(all(test, target_arch = "x86_64"))]
+mod ahci_waiter_tests {
+    use super::*;
+
+    /// ISR 只 raise Block softirq; softirq 必须清掉等待槽并累计唤醒次数.
+    #[test]
+    fn test_softirq_clears_waiter_and_counts_wake() {
+        let pid = 0x00A0_A0A0;
+        assert!(ahci_irq_test_register(pid).is_some());
+        assert!(ahci_irq_test_contains(pid));
+        let before = AHCI_IRQ_WAKE_COUNT.load(core::sync::atomic::Ordering::Acquire);
+        ahci_irq_softirq();
+        assert!(!ahci_irq_test_contains(pid));
+        assert!(
+            AHCI_IRQ_WAKE_COUNT.load(core::sync::atomic::Ordering::Acquire) > before,
+            "softirq 唤醒路径必须累计 wake count"
+        );
+    }
+
+    /// 同一 pid 重复登记必须幂等, 不占第二个槽.
+    #[test]
+    fn test_register_waiter_is_idempotent() {
+        let pid = 0x00A0_A0A1;
+        assert_eq!(ahci_irq_test_register(pid), Some(pid));
+        assert_eq!(ahci_irq_test_register(pid), Some(pid));
+        ahci_irq_unregister_waiter(pid);
+        assert!(!ahci_irq_test_contains(pid));
+    }
+}
+
+/// 非 x86_64 无 MSI 完成中断: 不登记等待者.
+#[cfg(not(target_arch = "x86_64"))]
+#[must_use]
+pub fn ahci_irq_register_waiter() -> Option<u32> {
+    None
+}
+
+/// 非 x86_64 无 MSI 完成中断: 注销为空操作.
+#[cfg(not(target_arch = "x86_64"))]
+pub fn ahci_irq_unregister_waiter(_pid: u32) {}
+
+/// 非 x86_64 无 MSI 完成中断: softirq 唤醒为空操作.
+#[cfg(not(target_arch = "x86_64"))]
+pub fn ahci_irq_softirq() {}
 
 // ============================================================================
 // Safe queue wrapper API (functions 层可调用的 0 unsafe 入口)

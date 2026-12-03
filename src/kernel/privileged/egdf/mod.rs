@@ -153,6 +153,46 @@ impl BlockBatchRequest {
     }
 }
 
+/// 已下发但尚未收尾的批量执行等待句柄.
+///
+/// 驱动在 [`BlockDevice::blk_batch_begin`] 中返回本句柄时, 表示命令已
+/// 下发、结果尚未回填; 调用方必须在**释放驱动互斥槽**后调用
+/// [`BlockBatchWait::wait`], 再调用 [`BlockBatchWait::finish`]. 队列单 runner
+/// 保证同一设备不会并发收尾, 驱动实现负责自己的内部串行化.
+pub struct BlockBatchWait {
+    /// 驱动私有的等待/收尾实现.
+    state: Box<dyn BlockBatchWaitState>,
+}
+
+impl BlockBatchWait {
+    /// 用驱动私有的等待状态构造句柄.
+    #[must_use]
+    pub fn new(state: Box<dyn BlockBatchWaitState>) -> Self {
+        Self { state }
+    }
+
+    /// 在驱动锁外等待批完成; `true` 表示超时前完成.
+    pub fn wait(&mut self) -> bool {
+        self.state.wait()
+    }
+
+    /// 重新取得驱动锁后收尾: 校验错误、拷贝读数据并回填 `result`.
+    pub fn finish(mut self, requests: &mut [BlockBatchRequest], completed: bool) {
+        self.state.finish(requests, completed);
+    }
+}
+
+/// [`BlockBatchWait`] 的驱动私有状态.
+///
+/// 实现者只能持有驱动私有数据 (例如 AHCI 的 DMA bounce buffer 与 tag 位图),
+/// 不得在 `wait`/`finish` 中访问已释放的调用方缓冲区.
+pub trait BlockBatchWaitState: Send {
+    /// 在驱动锁外等待完成.
+    fn wait(&mut self) -> bool;
+    /// 收尾并回填请求结果.
+    fn finish(&mut self, requests: &mut [BlockBatchRequest], completed: bool);
+}
+
 /// 块设备统一接口, 由所有存储驱动实现.
 ///
 /// 定义在 egdf (设备框架) 而非 driver (具体驱动), 因为:
@@ -233,6 +273,21 @@ pub trait BlockDevice: Send + Sync {
     fn blk_queue_depth(&self) -> u16 {
         1
     }
+    /// 下发一批请求, 返回可跨驱动锁等待的句柄 (B-04.1).
+    ///
+    /// 默认实现直接调用 [`BlockDevice::blk_execute_batch`] 并返回 `None`
+    /// (同步完成/已回填). 支持完成中断的驱动可覆盖本方法: 在锁内下发命令
+    /// 后返回 [`BlockBatchWait`], 由块层在驱动锁外等待并收尾.
+    ///
+    /// # Safety
+    ///
+    /// 同 [`BlockDevice::blk_execute_batch`]: 每个 `buf_addr`/`buf_len`
+    /// 区间必须活到句柄 `finish` 返回.
+    fn blk_batch_begin(&mut self, requests: &mut [BlockBatchRequest]) -> Option<BlockBatchWait> {
+        self.blk_execute_batch(requests);
+        None
+    }
+
     /// 批量执行若干请求 (B-04).
     ///
     /// 驱动可在一次调用中把多个请求下发到硬件并等待完成; 返回时每个

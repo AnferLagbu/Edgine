@@ -22,6 +22,7 @@
 | D8 实施深度 | **乙（已裁定）** | 用户 2026-12-03 裁定：做到 `deadline` + AHCI NCQ；按“相对完整”定义收口，不追求 Linux 全量语义 |
 | D9 锁与所有权 | **`EGDF_DEVICES` 只做查找，不跨 I/O 持有** | 队列锁、驱动锁、完成路径的层级必须进 `ref-lock-order.md` 和锁序单源；硬件等待不持队列锁 |
 | D10 0.1 范围 | **进入 0.1；连 `deadline` 一期收** | 用户 2026-12-03 裁定：0.1 含 B-01～B-04 的批量/队列/`deadline`/AHCI 队列深度链路；BFQ 仍不做 |
+| D11 B-04.1 完成等待 | **内核线程轮询 + 进程睡眠** | 启动期内核线程在 IF=0 上下文，`Scheduler::block` 保存的 RFLAGS 不含 IF，完成 MSI 无法在阻塞窗口投递；内核线程走轮询，用户进程保留完成中断唤醒 |
 
 > D8/D10 已由用户 2026-12-03 裁定：**乙，进入 0.1，`deadline` 一期收口**。后续不再把“简易 vs 相对完整”作为开放项；B-00 直接按乙冻结口径。
 
@@ -230,7 +231,7 @@
   - AHCI 多 slot：命令表由单张 256 B 改为 32 张连续独立表（8 KiB），命令列表仍 32 个 Command Header；`AhciCmdListHandle` 提供按 slot 的 `cmd_table_virt_for/phys_for`。`AhciPort::execute_batch` 在 NCQ 可用时把每个请求填入独立命令表，`tag = slot`，置 `PxSACT` 后一次置 `PxCI`，等待 `PxCI | PxSACT` 对应位清零。
   - NCQ FIS：新增 `READ FPDMA QUEUED`（0x60）/`WRITE FPDMA QUEUED`（0x61）；tag 放 `Sector Count[7:3]`，16 位扇区数放 `Features` 低/高字节。`device` 字段修正到 H2D FIS 偏移 7、`lba3` 移到偏移 8，并补 `test_h2d_fis_layout` 锁布局；单 Flush 仍走既有 `0xE7`（PRDTL=0）单命令路径。
   - NCQ 门控：只有 HBA `GHC_CAP.SNCQ` 与 IDENTIFY word 76 bit 8 同时成立才启用；深度取 word 75 低 5 位 + 1，上限 32，否则 1。`AhciBlockDevice::blk_queue_depth` 返回注册期探测值；`!ncq` 时 `execute_batch` 逐请求走 `execute_one` 单命令回退。
-  - 完成中断：`probe_ahci` 尝试 MSI，成功则注册 `ahci_msi_irq_handler` 并给活动端口写 `PxIE = DHRE | TFEE`；ISR 只做 `AHCI_IRQ_EPOCH`/`AHCI_IRQ_COUNT` 原子更新与限频日志，不取锁、不分配、不 ack；`PxIS` 由进程上下文批量/单命令路径应答。I/O 完成仍由同步轮询 `PxCI|PxSACT` 收口，ISR 是中断投递观测而非完成唤醒。无 MSI 保持轮询，未实现 INTx 电平 ack。
+  - 完成中断：`probe_ahci` 尝试 MSI，成功则注册 `ahci_msi_irq_handler` 并给活动端口写 `PxIE`；ISR 只做 `AHCI_IRQ_EPOCH`/`AHCI_IRQ_COUNT` 原子更新与限频日志，不取锁、不分配、不 ack；`PxIS` 由进程上下文批量/单命令路径应答。B-04 当批 I/O 完成仍由同步轮询 `PxCI|PxSACT` 收口；B-04.1 把 ISR 改成 raise Block softirq，并由 softirq 唤醒等待者（见下）。无 MSI 保持轮询，未实现 INTx 电平 ack。
   - 错误收敛：NCQ 批的完成条件包含超时、`PX_IS_TFE`、`TFD.ERR`、`PxSERR != 0`；失败统一 `recover_port`（清 `PxSERR/PxIS`、停 `PxCMD.ST`、COMRESET、重新 `enable` 并恢复 `PxIE`），整批返回 `-EIO`；复位失败把端口标记为不可用，后续请求快速失败。驱动侧对超过 32 的批直接整批 `-EINVAL`，避免 `1u32 << slot` 越界。
   - 诊断腿：新增 `ahci-qd-probe` 诊断 feature、`BlockHandle::qd_probe(32)` 与 `scripts/x86_64_ahci_qd_boot_test.sh`；日常镜像不编译探针。
 - **验收**：
@@ -248,11 +249,40 @@
 - **锁序**：未新增锁类；`BLOCK_QUEUE.block_queue` / `BLOCK_DRIVER.block_driver` / `COMPOSITE_DRIVER.composite_dev` / `AHCI_CONTROLLERS` 仍为 level 14；批量派发在队列锁外取驱动锁，ISR 不取锁。`python3 scripts/audit_deadlock_matrix.py` 与 Lockbud 由 full 审计覆盖。
 - **门禁（2026-12-03）**：`./ci/build.sh all` 双架构 `Passed: 6 Failed: 0`；clippy pedantic 双架构 + host-tests/src/user/壳/edgine-abi 通过；`rustfmt` 零漂移；`make test-kernel-host` 1478/0；`bash ci/audit.sh full` 全绿；`make -f Makefile.ci ci-rustdoc` 双架构 exit 0。
 - **风险/边界**：
-  - 完成中断只接 MSI；无 MSI 回退轮询，INTx 电平中断未实现。ISR 只计数/推进纪元，不做完成唤醒；批等待仍是同步轮询，未实现“中断唤醒 waiter”的完成队列。
+  - 完成中断只接 MSI；无 MSI 回退轮询，INTx 电平中断未实现。B-04 当批 ISR 只计数/推进纪元；完成唤醒与 NCQ-off 负控制在 B-04.1 收口。
   - NCQ 批量只覆盖 AHCI 单端口单队列；未做多队列、请求合并、NCQ 错误日志（READ LOG EXT）解析。
   - EGFS `spa.read_bp` 仍在 vdev 锁内做同步块 I/O，用户态文件读无法把队列压到 QD32；QD32 证据是块队列/驱动级探针，不是文件系统 IOPS。B-05 再做系统级基准。
   - 真机 SATA HDD/SSD 未验；QEMU `ide-hd` 的 NCQ 时序与真实盘可能不同。
 - **依赖**：B-02/B-03；系统级 QD32 IOPS/p99 归 B-05。
+- **状态**：[X]
+
+### B-04.1 边界收口：NCQ 强制关闭负控制与完成中断唤醒
+
+- **描述**：把 B-04 遗留的两条边界收口：一是用诊断 feature 强制关闭 NCQ，在 QEMU 上跑通“单命令回退”负控制；二是把完成中断从“只观测”推进到“ISR → Block softirq → 唤醒等待者”，同时保持 `BLOCK_DRIVER` 睡眠锁外等待。
+- **方案**：
+  - **NCQ-off 负控制**：`src/kernel/Cargo.toml` 与 `functions/Cargo.toml` 增加 `ahci-ncq-off` feature；`ahci_ncq_depth` 在该 feature 下直接返回 1，忽略 `CAP.SNCQ`/IDENTIFY 能力位。默认构建不含此 feature，生产能力探测不变。单测分为默认 `test_ahci_ncq_depth_gate` 与 `#[cfg(feature = "ahci-ncq-off")] test_ahci_ncq_forced_off`。
+  - **QEMU 双模式**：`scripts/x86_64_ahci_qd_boot_test.sh` 支持 `ncq` / `ncq-off`；负控制用 `KERNEL_FEATURES="ahci-qd-probe ahci-ncq-off"`，日志名带模式，断言 `NCQ 回退单命令 depth=1`、`QD probe: submitted=1 completed=1`、`FORMAT: Complete`、复启 `Valid uberblock`/`EGFS mounted`/`[SWROOT] PASS`，并 forbid `NCQ 启用 depth=32` 与 `submitted=32 completed=32`；正控制保留 depth=32、QD32、MSI 与两启数据通路断言。
+  - **批等待句柄**：`BlockDevice::blk_batch_begin` 返回 `Option<BlockBatchWait>`；`BlockBatchWait` 包 `BlockBatchWaitState`（`wait`/`finish`）。`BlockHandle::drain` 只在 `BLOCK_DRIVER.block_driver` 锁内做 `begin`，`wait` 与 `finish` 都在锁外；队列单 runner 保证同一设备串行，AHCI 内部用 `AHCI_CONTROLLERS` 串行化。
+  - **AHCI 令牌**：`AhciBatchState{mask,dma_bufs}` + `AhciBatchWait{controller_index,port_index,state}`；`start_batch` 负责校验/分配 DMA/`clear_sata_error`/ack/`issue_ncq_commands`，`finish_ncq_batch` 负责 pending/TFE/ERR/SERR 判定、`recover_port`、ack、读请求回拷与结果回填。`blk_execute_batch` 保留为 begin+wait+finish 兼容包装。
+  - **完成中断唤醒**：`AHCI_IRQ_WAITERS[16]` 固定原子槽；`ahci_irq_register_waiter`/`unregister` 做 pid 幂等 CAS；ISR 只推进 `AHCI_IRQ_EPOCH`、计数并 `raise_softirq(Block)`；`block_softirq_handler → ahci_irq_softirq` 先清槽再 `scheduler_unblock(pid)`，前 5 次打印 `completion IRQ woke pid=`。ISR 不取锁、不分配、不 ack 设备，`PxIS` 仍由进程上下文 `finish_ncq_batch`/`recover_port` 应答。
+  - **中断使能修正**：AHCI `PxIE` 增加 `SDBE`（Set Device Bits，NCQ 完成 FIS 使用 bit 3；只开 `DHRE|TFEE` 会收不到 NCQ 完成）；每次 `start_batch`/`finish`/`recover_port` 同时应答端口 `PxIS` 与全局 `GHC_IS`，避免全局状态锁存后 MSI 只投递一次。
+  - **IF=0 等待边界**：`process_current_is_kernel()` + 启动期 pid 判据让内核线程走 `poll_until_ms`，不让 IF=0 上下文进入睡眠阻塞；用户进程保留 `process_block_prepare`/`process_block_finish` 睡眠等待，并在完成/超时后 `unregister` + `process_sleep_until_clear`，避免残留 `sleep_until` 误唤醒。
+- **验收**：
+  - QEMU `ncq`：PASS；`NCQ 启用 depth=32`、`AHCI: MSI completion IRQ enabled`、`AHCI QD probe: submitted=32 completed=32`、首启 `FORMAT: Complete`、复启 `Valid uberblock found (txg=2)` + `EGFS mounted at /disk` + `[SWROOT] PASS`。
+  - QEMU `ncq-off`：PASS；`NCQ 回退单命令 depth=1`、`QD probe: submitted=1 completed=1`、首启 `FORMAT: Complete`、复启 `Valid uberblock found` + `EGFS mounted` + `[SWROOT] PASS`；未出现 `depth=32` 或 `submitted=32 completed=32`。
+  - **唤醒证据口径**：本次 QEMU 正控制观测到 `completion IRQ N fired` 真实投递，但启动期 EGFS init 是内核线程（IF=0），等待走轮询，未出现 `woke pid=`；因此 QEMU 腿不断言该日志，改由 host 单测 `driver::storage::ahci_waiter_tests::test_softirq_clears_waiter_and_counts_wake` 与 `test_register_waiter_is_idempotent` 覆盖“ISR→softirq→清槽→wake count”的等待者记账。用户进程的睡眠唤醒路径保留，但本轮没有可复现的慢 I/O 使其在 QEMU 点亮，列为边界而非已验。
+- **测试**：
+  - `make test-kernel-host`：`12 + 772 + 696 = 1480 passed / 0 failed`；含 `test_softirq_clears_waiter_and_counts_wake`、`test_register_waiter_is_idempotent`。普通测试配方不点亮 `ahci-ncq-off`，`test_ahci_ncq_forced_off` 由独立 feature 腿执行：`cargo test --workspace --features host-test,ahci-ncq-off --lib test_ahci_ncq_forced_off` → `1 passed / 0 failed`。
+  - `./scripts/x86_64_ahci_qd_boot_test.sh ncq` 与 `... ncq-off`：两模式各 format/remount 两启 PASS；正控制日志 `completion IRQ 1..5 fired`。
+  - 其余六门槛见下。
+- **锁序**：未新增锁类；`BLOCK_QUEUE.block_queue` / `BLOCK_DRIVER.block_driver` / `COMPOSITE_DRIVER.composite_dev` / `AHCI_CONTROLLERS` 仍为 level 14。新增约束是 `BLOCK_DRIVER` 的 `begin` 后立即释放，`wait`/`finish` 不再取 `BLOCK_DRIVER`；AHCI 的 `AHCI_CONTROLLERS` 只在 `start/finish/ncq_batch_done` 短临界区持有。QEMU lockdep 未再出现 `releasing lock ... not held` 或 `acquiring sleep lock in IRQ context`。
+- **门禁（2026-12-04）**：七门槛全绿。`./ci/build.sh all` 双架构 `Passed: 6 Failed: 0`；`make test-host` 全部 suite `0 failed`；`make test-kernel-host` `12 + 772 + 696 = 1480 passed / 0 failed`；`bash ci/audit.sh full` 全绿（17/17 审计腿、P-49 11/11；clippy pedantic 双架构 + host-tests/src/user/壳/edgine-abi、rustfmt、Lockbud、QEMU 双架构 2/2、线程压力 3×2、载体/EGFS/UEFI/reboot 腿均通过）；`make -f Makefile.ci ci-rustdoc` x86_64/aarch64 均 exit 0；`./scripts/x86_64_ahci_qd_boot_test.sh ncq` 与 `... ncq-off` 均 PASS（各 format/remount 两启）。`ahci-ncq-off` feature 单测独立腿 `1 passed / 0 failed`。
+- **风险/边界**：
+  - 内核线程 IF=0 轮询意味着启动期即使完成中断已投递，也不会用睡眠等待；这是当前调度器 `process_switch_asm` 先 `cli` 再 `pushfq` 保存 RFLAGS 的直接结果，不是 AHCI 特例。要真正让内核线程睡眠等待，需要另立调度器/上下文切换项，不在 B-04.1 范围。
+  - QEMU `ide-hd` 的 NCQ 完成时序与真实 SATA 盘不同；真机 SATA 仍未验，保持“未验真盘”声明。
+  - 完成中断只接 MSI；无 MSI/INTx 仍回退轮询。`SDBE` 与 `GHC_IS` 应答是 AHCI 1.3.1 标准路径，但未在真机错误注入下验证。
+  - EGFS `spa.read_bp` 仍在 vdev 锁内同步块 I/O，QD32 证据仍是块队列/驱动级探针，不是文件系统 IOPS；系统级基准归 B-05。
+- **依赖**：B-04；系统级 QD32 IOPS/p99 与 EGFS 异步化归 B-05。
 - **状态**：[X]
 
 ### B-05 评测与收口

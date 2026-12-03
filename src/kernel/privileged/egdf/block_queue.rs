@@ -1341,10 +1341,22 @@ impl BlockHandle {
                 );
             }
 
-            let driver_ok = self
+            let begin = self
                 .driver
-                .with_mut(|dev| dev.blk_execute_batch(&mut requests[..count]))
-                .is_some();
+                .with_mut(|dev| dev.blk_batch_begin(&mut requests[..count]));
+            let driver_ok = match begin {
+                None => false,
+                Some(None) => true,
+                Some(Some(mut wait)) => {
+                    // 关键: 驱动锁已在 `with_mut` 返回时释放; 等待与收尾都
+                    // 不持 `BLOCK_DRIVER.block_driver`. 队列单 runner 已保证
+                    // 同一设备不会并发进入 `finish`; 驱动实现负责自己的
+                    // 内部串行化 (AHCI 用 `AHCI_CONTROLLERS`).
+                    let completed = wait.wait();
+                    wait.finish(&mut requests[..count], completed);
+                    true
+                }
+            };
 
             for (index, request) in requests.iter().take(count).enumerate() {
                 let queued = batch.take(index);

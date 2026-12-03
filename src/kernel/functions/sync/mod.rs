@@ -89,6 +89,14 @@ pub fn restore_interrupts(flags: IrqSaveFlags) {
     crate::privileged::sync::restore_interrupts(flags);
 }
 
+/// 无条件开启当前 CPU 中断 (`IF=1`)
+///
+/// 用于阻塞等待前强制让本地中断可达; 与 `disable_interrupts` 保存的
+/// flags 配对, 由调用方在等待结束后 `restore_interrupts` 还原.
+pub fn interrupt_enable() {
+    crate::privileged::sync::arch::interrupt_enable();
+}
+
 /// 中断禁用 RAII 守卫 (析构时自动恢复中断)
 pub struct IrqDisabled {
     flags: IrqSaveFlags,

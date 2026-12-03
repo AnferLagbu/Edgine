@@ -187,8 +187,10 @@ pub fn init_all() {
 
 /// Block softirq 处理程序 — 块设备 IO 完成延迟处理
 fn block_softirq_handler() {
-    // 当前块设备路径走同步 VFS → EGFS → egdf 直接完成.
-    // 此 handler 为异步 IO (io_uring) + DMA 完成中断模式预留.
+    // AHCI MSI 完成中断只 raise 本 softirq; 这里在 softirq 上下文唤醒
+    // 登记在 AHCI 完成等待表上的进程. 同步 VFS → EGFS 路径本身不消费
+    // 此 handler, 故无设备 ack/MMIO 访问.
+    crate::privileged::driver::storage::ahci_irq_softirq();
 }
 
 /// 关闭所有设备驱动
