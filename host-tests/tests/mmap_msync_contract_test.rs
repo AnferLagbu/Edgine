@@ -35,6 +35,10 @@ fn code_only(src: &str) -> String {
         .join("\n")
 }
 
+fn page_size_usize() -> usize {
+    usize::try_from(PAGE_SIZE).expect("PAGE_SIZE 必须可放入 usize")
+}
+
 #[test]
 fn anonymous_map_shared_binds_a_shared_object() {
     let mm = MmStruct::new();
@@ -51,10 +55,10 @@ fn anonymous_map_shared_binds_a_shared_object() {
     let vma = mm.find_vma(addr).expect("共享映射必须插入 VMA");
     assert!(vma.shared, "匿名 MAP_SHARED 的 VMA.shared 必须为 true");
     let object = vma.anon_shared.as_ref().expect("必须绑定 AnonShared 对象");
-    assert_eq!(object.len(), PAGE_SIZE as usize);
+    assert_eq!(object.len(), page_size_usize());
     assert!(!object.is_empty());
     assert!(
-        object.get_or_alloc(PAGE_SIZE as usize).is_none(),
+        object.get_or_alloc(page_size_usize()).is_none(),
         "对象范围外的偏移必须拒绝，不得分配错误页"
     );
     assert!(object.get_or_alloc(1).is_none(), "未页对齐的偏移必须拒绝");
@@ -64,7 +68,7 @@ fn anonymous_map_shared_binds_a_shared_object() {
         "匿名共享映射的 msync 必须是合法 no-op"
     );
     assert_eq!(
-        mm.mremap(addr, PAGE_SIZE as usize, (PAGE_SIZE * 2) as usize, 1, 0),
+        mm.mremap(addr, page_size_usize(), page_size_usize() * 2, 1, 0),
         Err(Errno::Enotsup),
         "匿名共享对象的扩容必须显式 ENOTSUP，不得静默扩 VMA"
     );

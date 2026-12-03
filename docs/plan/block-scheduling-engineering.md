@@ -1,0 +1,234 @@
+# 块层 I/O 调度工程册（机械盘优先）
+
+> **定位**：独立存储子工程，接在 [storage-stack-audit-remediation.md](./storage-stack-audit-remediation.md) 的 S4（`BlockDevice` 批量语义）之后。目标不是复刻 Linux blk-mq，而是给 Edgine 补上“每设备请求队列 + 可插拔策略 + 机械盘 deadline + AHCI 队列深度”这条最小可用链路。
+>
+> **目标**：先保证正确性、锁序和批量语义，再谈吞吐；机械盘只追求接近盘体上限，不把 HDD 当 SSD 用。第一阶段允许只做 `none` + 合并，不引入任何重排风险。
+>
+> **来源**：用户要求规划调度算法工程册；前序结论为 Windows / Linux / BSD 体系对比，以及 Edgine 选择 `none` + `deadline` 精简版、`C-LOOK` 只作内部扫描方向。用户 2026-12-03 裁定 D8=乙、D10=进入 0.1 且 `deadline` 一期收。
+>
+> **关联**：[storage-stack-audit-remediation.md](./storage-stack-audit-remediation.md)（S4 前置）、[ref-lock-order.md](../explain/ref-lock-order.md)（块设备锁层级）、[spec-engineering.md](../explain/spec-engineering.md)（编码规范）、[v0.1-release-closure.md](./v0.1-release-closure.md)（里程碑边界）。
+
+## 1. 决策记录
+
+| 决策 | 选择 | 说明 |
+|---|---|---|
+| D1 工程形态 | **独立存储子工程** | 不并入 S1-S5 审计整改册；S4 是前置依赖，不是本工程本身 |
+| D2 调度层位置 | **EGDF 块层，每设备一个队列；EGDF 只做注册/入口，策略独立** | 驱动只报能力（最大扇区数、队列深度），不在 ATA/AHCI/NVMe 里各写一套策略；也不把 `deadline` 写进 `egdf/mod.rs` |
+| D3 默认策略 | **`none`** | 所有设备先按提交顺序；SSD/NVMe 长期默认；不重排、不引入额外延迟 |
+| D4 机械盘策略 | **`deadline` 精简版** | 读/写分开，LBA 有序树 + 截止期 FIFO + 写饥饿守卫；`mq-deadline` 的最小内核版 |
+| D5 纯 C-LOOK | **只作 `deadline` 的批内扫描方向** | 不单独作为顶层策略；纯 C-LOOK 没有截止期，会饿死远端请求 |
+| D6 BFQ | **后置，默认不做** | 只有明确要做桌面交互公平/多用户 QoS 时再评估；per-process 预算和启发式复杂度高 |
+| D7 CFQ / kyber | **不实现** | CFQ 已不在现代 Linux blk-mq 集合；kyber 面向低延迟快设备，不是 HDD 寻道方案 |
+| D8 实施深度 | **乙（已裁定）** | 用户 2026-12-03 裁定：做到 `deadline` + AHCI NCQ；按“相对完整”定义收口，不追求 Linux 全量语义 |
+| D9 锁与所有权 | **`EGDF_DEVICES` 只做查找，不跨 I/O 持有** | 队列锁、驱动锁、完成路径的层级必须进 `ref-lock-order.md` 和锁序单源；硬件等待不持队列锁 |
+| D10 0.1 范围 | **进入 0.1；连 `deadline` 一期收** | 用户 2026-12-03 裁定：0.1 含 B-01～B-04 的批量/队列/`deadline`/AHCI 队列深度链路；BFQ 仍不做 |
+
+> D8/D10 已由用户 2026-12-03 裁定：**乙，进入 0.1，`deadline` 一期收口**。后续不再把“简易 vs 相对完整”作为开放项；B-00 直接按乙冻结口径。
+
+## 2. 现状（源码依据）
+
+- **块设备契约只有单扇区语义**：`BlockDevice` 仅有 `blk_read` / `blk_write`（[mod.rs](../../src/kernel/privileged/egdf/mod.rs)），没有 `buf.len()` 必须是 512 倍数的定义，也没有一次多扇区的入口。S4 尚未闭合。
+- **EGDF 入口在全局锁内做同步 I/O**：`egdf_blk_read` / `egdf_blk_write` 在 `EGDF_DEVICES` 锁内直接 trait dispatch；`egdf_blk_read_sectors` / `egdf_blk_write_sectors` 在单次锁持有期内逐扇区循环（[mod.rs](../../src/kernel/privileged/egdf/mod.rs)）。跨设备也被这把锁串行化。
+- **ATA PIO 是单扇区轮询**：`read_sector` / `write_sector` 每次发一条单扇区命令，`wait_bsy` / `wait_drq` 轮询，写后立即 `FLUSH CACHE`（[ata.rs](../../src/kernel/functions/driver/storage/ata.rs)）。
+- **AHCI 已有批量能力但 BlockDevice 固定 `count=1`**：`AhciBlockDevice::blk_read/blk_write` 固定传 1；`submit_dma_command` 只用 slot 0 并轮询 `PX_IS`；`MAX_SECTORS_PER_CMD = 128` 已存在，NCQ 的 `ReadFpdmaQueued` / `WriteFpdmaQueued` 常量未使用（[ahci.rs](../../src/kernel/functions/driver/storage/ahci.rs)）。
+- **NVMe 驱动支持 `count`，但 BlockDevice 适配仍是单扇区**：`NvmeController::read/write` 有 `count: u16`，而块设备适配没有把多扇区能力暴露出去（[nvme.rs](../../src/kernel/functions/driver/storage/nvme.rs)）。
+- **VirtIO 块设备是单扇区请求**：`read_sector` / `write_sector` 固定一个 `BLK_SECTOR_SIZE`，描述符链和 DMA 缓冲也按单扇区构造（[blk.rs](../../src/kernel/functions/driver/virtio/blk.rs)）。
+- **没有磁盘调度器**：全仓没有 FCFS/SSTF/SCAN/C-LOOK/LOOK/CFQ/BFQ/mq-deadline 的块层实现，也没有请求合并、LBA 排序、预读或队列深度管理。CPU 的 EEVDF 是进程调度，与本工程无关。
+- **当前能力上限是 QD1**：在任何时刻，一个块设备只有一个同步请求在飞；多盘也被 `EGDF_DEVICES` 全局锁串行。调度算法此时没有可排序的输入。
+
+## 3. 设计立场
+
+### 3.1 机制与策略分离
+
+`BlockDevice` 只负责“把一段 LBA 读写完”，属于机制；`BlockScheduler` 负责“下一个发谁”，属于策略；`EGDF` 负责设备注册、生命周期和句柄查找。策略不写进 ATA/AHCI/NVMe 驱动，否则同一套 `deadline` 会在三个驱动里各长一遍，且无法按设备类型统一选择。
+
+### 3.2 请求模型
+
+新增内核内部请求对象，至少包含：
+
+- `lba: u64`
+- `sectors: u16`
+- `op: Read | Write | Flush`
+- `buffer`：调用方缓冲区的拥有者/借用凭据
+- `deadline: Tick`（读/写分开）
+- `state: Queued | InFlight | Done | Failed`
+- `request_id: u64`（用于等待与完成）
+
+同步 API（`egdf_blk_read` / `egdf_blk_write`）可以“入队后等待”，缓冲区在调用返回前一直有效；异步 API 以后若要暴露，缓冲区必须 pin 住或由内核持有，不能把用户栈指针带进完成路径。
+
+### 3.3 顺序与屏障
+
+调度器可以重排不同 LBA 的请求，但必须守住三条：
+
+1. **同 LBA 顺序**：同一 LBA 的写后读、写后写不得重排；否则文件系统会读到旧数据。
+2. **Flush 屏障**：`Flush` 之前的所有写必须完成，`Flush` 不得被电梯扫描插到写前面；否则持久化语义被破坏。
+3. **合并边界**：只合并同 op、连续 LBA、总长度不超过设备上限的请求；不跨 Flush、不跨同 LBA 依赖。
+
+没有这三条，`deadline` 的吞吐收益不值得冒数据正确性的风险。
+
+### 3.4 队列、锁与完成路径
+
+- 每设备一个 `BlockQueue`，不设全局请求队列。
+- `EGDF_DEVICES` 锁只用于按 `drive` 查到设备句柄；查到后立即释放，再操作队列。禁止在 `EGDF_DEVICES` 锁内等待硬件。
+- `BlockQueue` 锁只保护队列状态和请求状态迁移；`pop` 请求后释放锁，再调用驱动；完成路径重新取锁标记 `Done`，在锁外唤醒等待者。
+- 队列锁作为新的锁类 `BLOCK_QUEUE` 登记到 `scripts/lock_class_order.json` 与 [ref-lock-order.md](../explain/ref-lock-order.md)。B-00 冻结层级：`BLOCK_QUEUE` 与 `EGDF_DEVICES`、`AHCI_CONTROLLERS` / `NVME_CONTROLLERS` / `ATA_CONTROLLERS` 同属 level 14，但**禁止 queue 锁与 registry/controller 锁嵌套**；B-02 登记独立类并跑锁序审计。
+- 中断上下文只做“完成标记 + 唤醒”，不在 IRQ 里分配 `BTreeMap` 节点、不调用可能睡眠的锁。
+
+### 3.5 设备能力
+
+`BlockDevice` 增加默认方法，驱动按能力覆盖：
+
+- `blk_max_sectors(&self) -> u16`：默认 1。
+- `blk_queue_depth(&self) -> u16`：默认 1。
+- `blk_read_multi(&mut self, lba, buf) -> i32`：默认按 512 字节循环调用 `blk_read`，保证旧驱动不改也能跑。
+- `blk_write_multi(&mut self, lba, buf) -> i32`：同上。
+- 可选 `blk_flush(&mut self) -> i32`：默认成功；ATA/AHCI 覆盖为真实 `FLUSH CACHE`。
+
+这样 B-01 可以先让 ATA/AHCI/NVMe 覆盖多扇区，其他驱动走默认循环，不需要一次性改完所有实现。
+
+### 3.6 算法矩阵
+
+| 算法 | 来源 | 在 Edgine 的角色 | 是否实现 | 阶段 |
+|---|---|---|---|---|
+| `none` | Linux blk-mq | 默认策略；SSD/NVMe；按提交顺序 | 是 | B-02 |
+| `deadline` | Linux `mq-deadline` | 机械盘默认；读/写树 + 截止期 + 饥饿守卫 | 是 | B-03 |
+| C-LOOK | 经典电梯 / BSD disksort | `deadline` 批内单向扫描方向，不单独成策略 | 作为细节 | B-03 |
+| BFQ | Linux | 桌面交互公平；per-process 预算 | 后置 | B-06 |
+| CFQ | Linux 旧单队列 | 不实现；已被 blk-mq 淘汰 | 否 | — |
+| kyber | Linux | 面向 NVMe/低延迟，不是 HDD 寻道方案 | 否 | — |
+| StorPort 队列 | Windows | 参考“每 LUN 队列 + 深度/流控”，不照搬 | 参考 | — |
+| `bufq` / `bioq` | BSD | 参考“轻量队列 + disksort/NSCAN”，不照搬 | 参考 | — |
+
+### 3.7 `deadline` 精简版口径
+
+- 读、写各一棵按 LBA 排序的 `BTreeMap<u64, VecDeque<Request>>`（或等价安全容器）。
+- 每个请求入队时记录 `deadline = now + timeout`；读默认 500 ms、写默认 5 s，常量集中定义，按 tick 换算，不在各处散落。
+- 正常路径按 LBA 从小到大扫描（C-LOOK 方向），形成批内电梯；有请求到期时立即插队。
+- 读优先，但设置 `read_batch` 上限和 `write_starved` 计数：连续放行 N 个读后强制放一个写，防止写饿死。
+- `Flush` 作为屏障请求：先排空所有更早的写，再发 flush；flush 完成前不放行后续写。
+- 队列深度不必追 32：机械盘 QD 4-16 更常见，QD32 只作为 AHCI 上限和吞吐测试点。
+
+### 3.8 EGDF 在这里的角色
+
+**EGDF 不是磁盘调度器，而是块设备的注册表、生命周期边界和请求前门。** 本工程必须把它的职责与 `BlockScheduler` 分开；否则 `egdf/mod.rs` 会同时承担设备管理、锁、策略和硬件等待，重新变成一个大杂烩。
+
+| 职责 | 归属 | 具体内容 |
+|---|---|---|
+| 设备枚举与注册 | EGDF | `egdf_register_block_dev` 建立 `drive` 索引；ATA/AHCI/NVMe/VirtIO/Composite 都经这里出现 |
+| 生命周期 | EGDF | `Ready` / `Busy` / `Removed`；设备墓碑化后拒绝新请求，并让队列失败所有未完成请求 |
+| 能力透传 | EGDF + `BlockDevice` | 把 `blk_max_sectors` / `blk_queue_depth` 交给调度器；EGDF 不解释 ATA/AHCI 细节 |
+| 请求前门 | EGDF | `egdf_blk_read_sectors` / `egdf_blk_write_sectors` 把上层 I/O 变成 `BlockRequest`；单扇区 API 变成一扇区请求 |
+| 调度策略 | `BlockScheduler` | `none` / `deadline` / 合并 / 排序 / 截止期；不写进 `egdf/mod.rs` |
+| 硬件执行 | `BlockDevice` 驱动 | ATA PIO、AHCI、NVMe、VirtIO 只负责“把这段 LBA 读写完” |
+| 复合设备 | `CompositeBlockDevice` | RAID0/RAID1 仍是 `BlockDevice`，但不建立自己的调度队列；`blk_read/blk_write` 直接向子设备拆分，子设备 I/O 再经 EGDF 进入各自队列（B-00 已选路线②） |
+
+具体边界：
+
+- **`drive` 索引是 EGDF 的稳定身份**。调度器按 `drive` 持有每设备队列；设备移除后索引保留为墓碑，队列不能再向已移除设备派发。
+- **`EGDF_DEVICES` 锁只做查找**。`egdf_blk_read_sectors` 查到设备/队列句柄后立即释放注册表锁，再入队、等待；禁止在锁内做硬件 I/O。这是 D9，也是 B-02 的第一条改造。
+- **EGDF 保留兼容入口**。`egdf_blk_read` / `egdf_blk_write` 仍接收单扇区，内部转成 `BlockRequest`；文件系统继续用 `egdf_blk_read_sectors`，不被迫改调用面。
+- **EGDF 不拥有策略**。`deadline` 的读/写树、截止期、写饥饿守卫、C-LOOK 方向都在 `BlockScheduler`；EGDF 只决定“这个设备用哪个策略”（按设备类型/能力）。
+- **复合设备路线已选②：复合设备不建立自己的调度队列，子盘各自入队**。`CompositeBlockDevice` 的 `blk_read/blk_write` 仍在 EGDF 入口被调用，但它没有 `BlockQueue`；它向下拆分后，子盘的 `egdf_blk_read/write` 进入子盘队列。反例：若给复合设备建队列，父请求在队列上下文里等待子盘 I/O，子盘又入自己的队列并等待，而父完成依赖子完成，形成“队列等待队列”甚至死锁。B-02 必须断言复合设备没有队列、`deadline` 不挂在复合设备上；B-00 只冻结路线，不改生产代码。
+
+一句话：**EGDF 负责“设备是谁、还活着吗、请求从哪进来”；调度器负责“下一个发谁”；驱动负责“怎么发”。** 三者混在一起，后面既测不了调度，也保不住锁序。
+
+## 4. 工程计划（分阶段）
+
+### B-00 设计与口径冻结
+
+- **描述**：冻结请求模型、`BlockDevice` 扩展、EGDF/`BlockScheduler`/驱动三者边界、队列锁层级、同 LBA/Flush 顺序规则、`deadline` 常量与验收指标；本阶段不改生产代码。
+- **方案**：已落地 host 侧纯模型 `host-tests/src/block_sched_model.rs` 与对拍 `host-tests/tests/block_sched_model_test.rs`（12 项，不碰硬件、不改生产代码）：确定性时钟、`none`/`deadline`、合并、同 LBA 依赖、Flush 全屏障、读批次/写饥饿、队列深度、设备移除。复合设备路线冻结为②：不建自己的队列，子盘 I/O 进子盘队列。队列锁层级冻结为 `BLOCK_QUEUE` 与 registry/controller 同属 level 14 且禁止嵌套；B-02 登记。
+- **验收**：模型已覆盖空队列、单请求、相邻合并、同 LBA 依赖、Flush 屏障、读写混合、写饥饿、超时、设备移除；随机 FIFO 序列不丢不重；`cargo test --manifest-path host-tests/Cargo.toml --test block_sched_model_test` 12/12 通过，模型与测试的 pedantic clippy 0 warning。EGDF 注册表移除、复合设备反例测试在 B-02 落地；本阶段不改生产代码。
+- **门禁备注**：B-00 首次 full 审计被既有 `AnonShared::pages` 两个未分类锁点阻断；定位为真实倒序（VMA 锁内析构带 `Arc<AnonShared>` 的 VMA → `AnonShared::drop` 取 `pages` 锁与 PMM）。已把 `remove_range` / `insert_vma` 的退休 VMA 移到 VMA 锁外释放，并将 `AnonShared.pages` 登记为 level 1（与 PMM 同层，只允许 `pages → PMM`）。修复后 `deadlock_matrix` 0 违规、Lockbud 0 发现，双架构构建、内核/host 测试与 rustdoc 均通过；`bash ci/audit.sh full` 仍红在既有 x86 initramfs `timerfd` 偶发 `EAGAIN`（回退本修复可复现，非本批引入），full 暂未全绿。
+- **依赖**：D8/D10 已裁定；S4 作为 B-01 的前置项，由 B-00 冻结契约后进入实现。
+- **状态**：[X]
+
+### B-01 批量契约与请求合并
+
+- **描述**：补齐 S4：定义 `buf.len() % 512 == 0`、最大请求扇区数、多扇区 `blk_read_multi` / `blk_write_multi`；EGDF 入口只负责形成请求，相邻合并由 `BlockScheduler` 做。
+- **方案**：ATA PIO 增加多扇区命令（sector count 寄存器，单次上限取保守值）；AHCI 用现有 `MAX_SECTORS_PER_CMD` 和 `count` 参数，先保持 slot 0 单命令；NVMe 用现有 `read/write(count)`；VirtIO 先走默认循环。合并只做同 op、连续 LBA、不跨屏障。
+- **验收**：顺序 1 MiB 读写的命令数显著下降；单扇区旧路径不回归；缓冲区长度/对齐错误返回 `InvalidArgument`；ATA/AHCI/NVMe 单测与 host 契约测试通过。
+- **依赖**：B-00。
+- **状态**：[]
+
+### B-02 请求队列 + `none` 基线
+
+- **描述**：引入每设备 `BlockQueue`，把 `egdf_blk_read/write` 改成“入队 + 等待完成”；先实现 `none`（FIFO，不重排），把队列基础设施跑通。
+- **方案**：`EGDF_DEVICES` 查找后释放锁；队列锁保护入队/出队；同步调用者在完成等待队列上睡眠；驱动调用在队列锁外；设备移除时失败所有排队请求。此阶段不追求性能，只验证生命周期、锁序、错误路径。
+- **验收**：多线程并发读写无丢失/重复/越界；设备移除时等待者全部返回 `Busy`/`Io`；lockdep 无新违规；`none` 与旧路径行为等价（除并发度）。
+- **依赖**：B-01。
+- **状态**：[]
+
+### B-03 `deadline` 机械盘策略
+
+- **描述**：在 B-02 的队列上实现 `deadline` 精简版，机械盘默认启用；SSD/NVMe 仍默认 `none`。
+- **方案**：读/写两棵 LBA 有序树 + 截止期 FIFO + 批内 C-LOOK 方向 + 写饥饿守卫 + Flush 屏障；按设备能力选择策略，策略可编译期固定，先不做运行时切换。
+- **验收**：随机 4K QD32 的 IOPS 不低于同盘 `none` 基线；p99 不出现秒级恶化；写请求在持续读压力下仍有服务；同 LBA 顺序与 Flush 语义有专门回归；负控制（去掉截止期/去掉饥饿守卫）能让对应测试变红。
+- **依赖**：B-02；建议与 B-04 同批验证，否则队列深度不足会掩盖收益。
+- **状态**：[]
+
+### B-04 AHCI 队列深度与 NCQ
+
+- **描述**：把 AHCI 从“slot 0 + 单命令 + 轮询”推进到“多 slot + 多命令 + 完成中断”，为机械盘提供 QD32 的在飞能力。
+- **方案**：命令表/命令列表按 slot 分配；`PxSACT`/`PxCI` 与完成中断配合；实现 `Read FPDMA Queued` / `Write FPDMA Queued`；错误路径做端口复位与请求失败收敛；先单队列，不做多队列。
+- **验收**：QD32 下多请求并发完成；热插拔/超时/错误不泄漏 slot；NCQ 关闭时可回退到单命令；QEMU AHCI 腿与可选真机腿通过。
+- **依赖**：B-02；B-03 可并行设计，但性能验收需 B-04。
+- **状态**：[]
+
+### B-05 评测与收口
+
+- **描述**：建立可重复的块层基准，作为 **0.1 的收口口**；不把 QEMU 数字冒充真机。
+- **方案**：host 侧调度模型基准 + QEMU AHCI 启动/读写腿 + 可选真机 SATA HDD/SSD；测顺序 1 MiB QD1、随机 4K QD1/QD32、70/30 混合、1-8 线程；记录 IOPS、MB/s、p50/p99、CPU%。
+- **验收**：报告写清硬件型号、队列深度、请求大小、文件系统/裸设备口径；结论只声明实测范围；没有真机就明确写“未验真盘”。
+- **依赖**：B-01/B-02/B-03/B-04 至少一条完整链路。
+- **状态**：[]
+
+### B-06 BFQ 评估（触发式，默认不启动）
+
+- **描述**：只有出现“桌面交互公平/多用户 QoS”明确需求时才评估 BFQ 类策略；不在 0.1 默认范围。
+- **方案**：先做 per-process/cgroup 队列和预算模型，再决定是否进内核；如果 CPU 开销或复杂度超过收益，明确否决。
+- **验收**：有对比数据证明交互延迟改善，且吞吐/CPU 不出现不可接受退化；否则不做。
+- **依赖**：B-03 稳定运行一段时间。
+- **状态**：[]
+
+## 5. 测试与验收口径
+
+- **模型测试**：host 侧纯模型，确定性时钟，随机请求序列 + 暴力重算；覆盖合并、排序、截止期、饥饿、屏障、设备移除。
+- **契约测试**：`buf.len()` 非 512 倍数、超过设备最大扇区、跨设备边界、LBA 溢出、零长度请求。
+- **负控制**：分别关闭合并、截止期、写饥饿守卫、Flush 屏障，确认对应测试会红；不能只测“全绿”。
+- **锁序**：新队列锁入 `scripts/lock_class_order.json`，跑 `scripts/audit_deadlock_matrix.py` 与 lockdep 腿；禁止在 `EGDF_DEVICES` 锁内等 I/O。
+- **QEMU**：AHCI 启动 + 裸设备读写 + 文件系统读写；至少跑一轮设备移除/超时注入。
+- **真机（可选）**：SATA HDD、SATA SSD、NVMe 各一块；没有真机就在报告里写“未验真盘”，不得用 QEMU 数字替代。
+- **指标**：顺序吞吐、4K 随机 IOPS（QD1/QD32）、70/30 混合 p99、CPU 占用、命令数/合并率。验收用相对基线，不硬编码与硬件无关的绝对 IOPS。
+
+## 6. 风险与回滚
+
+| 风险 | 处理 |
+|---|---|
+| 重排破坏同 LBA / Flush 语义 | 队列层强制依赖与屏障；B-03 专门回归；负控制必须红 |
+| `EGDF_DEVICES` 锁跨 I/O 导致死锁/串行 | D9 固定为“只查找、不跨 I/O”；B-02 先改这一处 |
+| 缓冲区生命周期越界 | 同步 API 栈上等待；异步 API 未设计前不暴露；完成路径不碰用户指针 |
+| AHCI NCQ 错误恢复复杂 | B-04 单独阶段；端口复位/超时/热插拔专项；保留单命令回退 |
+| 队列深度增加 p99 | HDD 默认 QD 4-16；QD32 只做吞吐测试；deadline 优先保截止期 |
+| `BTreeMap` 在 IRQ 分配 | IRQ 只标记完成；入队/分配在进程上下文 |
+| 复合设备递归调度 | B-00 已选路线②：复合设备不建自己的队列，子盘入子盘队列；B-02 断言复合设备无队列，0.1 不给复合设备挂 `deadline` |
+| BFQ 范围失控 | B-06 触发式；D6 默认不做；不进入 0.1 |
+| 用 QEMU 数字宣称真盘能力 | B-05 强制写硬件与口径；无真机写“未验真盘” |
+
+**回滚**：策略按设备类型编译期选择；`deadline` 出问题可切回 `none`，不保留死代码开关。B-04 的 NCQ 必须保留“单命令回退”路径；B-01 的多扇区入口必须保留默认单扇区循环，旧驱动不被强制改。
+
+## 7. 待裁定
+
+1. **`deadline` 默认值**：读 500 ms / 写 5 s 是否直接采用，还是按 Edgine tick 与负载另定。
+2. **策略切换面**：编译期固定，还是 devtree/启动参数按设备选择；0.1 建议不做运行时切换。
+3. **队列深度**：ATA PIO 固定 1；AHCI 先 8 还是直接 32；NVMe 何时接多队列。
+4. **复合设备路线（已裁定）**：选②——复合设备不建自己的调度队列，子盘 I/O 进子盘队列；B-02 落地“复合设备无队列”断言，0.1 不给复合设备挂 `deadline`。
+5. **BFQ 是否存在真实需求**：没有明确桌面交互/多用户 QoS 需求就不启动 B-06。
+
+## 8. 变更历史
+
+| 日期 | 变更 |
+|---|---|
+| 2026-12-03 | 初稿：三家族体系对比后的 Edgine 调度工程册；冻结 D1-D7/D9，D8/D10 待裁定；未改生产代码 |
+| 2026-12-03 | 用户裁定 D8=乙、D10=进入 0.1 且 `deadline` 一期收；新增 §3.8 EGDF 角色与复合设备递归风险，B-00 验收同步 |
+| 2026-12-03 | B-00 收口：host 参考模型 12 项通过；复合设备路线选②（不建自己的队列，子盘入队）；B-00 `[X]` |

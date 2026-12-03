@@ -8,6 +8,7 @@
 //! - `framekernel_bench` — 微基准测试库, 供 `bin/framekernel_bench` 调用
 //! - `fsx`              — 文件系统一致性测试工具
 //! - `eevdf_model`      — E-01 EEVDF 参考模型 (Q16.16 纯整数口径)
+//! - `block_sched_model` — B-00 块层 I/O 调度参考模型 (合并/屏障/截止期口径)
 //!
 //! ### 2. 单元测试 (内联在各源文件 `#[cfg(test)] mod tests`)
 //! - `dma_stream`  — DMA 状态机 (改引内核 `dma_buf`)
@@ -35,6 +36,7 @@
 mod dma_stream;
 
 // ── 公共库代码 (供 tests/ 与 bin/ 引用) ──
+pub mod block_sched_model;
 pub mod eevdf_model;
 pub mod framekernel_bench;
 pub mod fsx;
