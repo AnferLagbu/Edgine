@@ -422,9 +422,10 @@ impl VirtioBlkDriver {
     /// DMA 缓冲区通过 privileged `DmaBuffer` 分配.
     ///
     /// # Errors
-    /// 当 `buf` 长度小于扇区大小 (`BLK_SECTOR_SIZE`) 或底层 I/O 执行失败时返回 [`VirtioBlkError`].
+    /// 当 `buf` 长度小于扇区大小 (`BLK_SECTOR_SIZE`) 或不是其整数倍,
+    /// 或底层 I/O 执行失败时返回 [`VirtioBlkError`].
     pub fn read_sector(&mut self, lba: u64, buf: &mut [u8]) -> Result<(), VirtioBlkError> {
-        if buf.len() < BLK_SECTOR_SIZE {
+        if buf.len() < BLK_SECTOR_SIZE || !buf.len().is_multiple_of(BLK_SECTOR_SIZE) {
             return Err(VirtioBlkError);
         }
         self.do_sector_io(lba, VIRTIO_BLK_T_IN, buf)
@@ -433,9 +434,10 @@ impl VirtioBlkDriver {
     /// 从调用方缓冲区写入单个扇区 (512 字节).
     ///
     /// # Errors
-    /// 当 `buf` 长度小于扇区大小 (`BLK_SECTOR_SIZE`) 或底层 I/O 执行失败时返回 [`VirtioBlkError`].
+    /// 当 `buf` 长度小于扇区大小 (`BLK_SECTOR_SIZE`) 或不是其整数倍,
+    /// 或底层 I/O 执行失败时返回 [`VirtioBlkError`].
     pub fn write_sector(&mut self, lba: u64, buf: &[u8]) -> Result<(), VirtioBlkError> {
-        if buf.len() < BLK_SECTOR_SIZE {
+        if buf.len() < BLK_SECTOR_SIZE || !buf.len().is_multiple_of(BLK_SECTOR_SIZE) {
             return Err(VirtioBlkError);
         }
         // 写操作: 将数据拷贝到 DMA, 设备读取

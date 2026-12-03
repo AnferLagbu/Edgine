@@ -38,6 +38,7 @@
 
 use crate::privileged::driver::BlockDevice;
 use crate::privileged::driver::storage::H2dFis;
+use crate::privileged::error::KernelError;
 use crate::privileged::iomem::IoMem;
 use crate::privileged::mm::PhysAddr;
 
@@ -1357,8 +1358,16 @@ impl AhciBlockDevice {
     }
 }
 
+/// 单扇区入口的缓冲区契约: 至少 512 字节且为 512 的整数倍.
+fn valid_sector_buf(len: usize) -> bool {
+    len >= SECTOR_SIZE && len.is_multiple_of(SECTOR_SIZE)
+}
+
 impl BlockDevice for AhciBlockDevice {
     fn blk_read(&mut self, sector: u64, buf: &mut [u8]) -> i32 {
+        if !valid_sector_buf(buf.len()) {
+            return KernelError::InvalidArgument.as_i32();
+        }
         let mut controllers = AHCI_CONTROLLERS.lock();
         let Some(controller) = controllers.get_mut(self.controller_index) else {
             return -1;
@@ -1373,6 +1382,9 @@ impl BlockDevice for AhciBlockDevice {
     }
 
     fn blk_write(&mut self, sector: u64, buf: &[u8]) -> i32 {
+        if !valid_sector_buf(buf.len()) {
+            return KernelError::InvalidArgument.as_i32();
+        }
         let mut controllers = AHCI_CONTROLLERS.lock();
         let Some(controller) = controllers.get_mut(self.controller_index) else {
             return -1;
@@ -1383,6 +1395,58 @@ impl BlockDevice for AhciBlockDevice {
         match port.write(hba, sector, 1, buf.as_ptr()) {
             Ok(()) => 0,
             Err(_) => -1,
+        }
+    }
+
+    fn blk_max_sectors(&self) -> u16 {
+        MAX_SECTORS_PER_CMD
+    }
+
+    fn blk_read_multi(&mut self, sector: u64, buf: &mut [u8]) -> i32 {
+        let count = match ahci_batch_count(buf.len()) {
+            Ok(count) => count,
+            Err(err) => return err.as_i32(),
+        };
+        let Some(end) = sector.checked_add(u64::from(count)) else {
+            return KernelError::InvalidArgument.as_i32();
+        };
+        if end > self.total_sectors {
+            return KernelError::InvalidArgument.as_i32();
+        }
+        let mut controllers = AHCI_CONTROLLERS.lock();
+        let Some(controller) = controllers.get_mut(self.controller_index) else {
+            return KernelError::Io.as_i32();
+        };
+        let Some((port, hba)) = controller.split_port_hba(self.port_index) else {
+            return KernelError::Io.as_i32();
+        };
+        match port.read(hba, sector, count, buf.as_mut_ptr()) {
+            Ok(()) => 0,
+            Err(_) => KernelError::Io.as_i32(),
+        }
+    }
+
+    fn blk_write_multi(&mut self, sector: u64, buf: &[u8]) -> i32 {
+        let count = match ahci_batch_count(buf.len()) {
+            Ok(count) => count,
+            Err(err) => return err.as_i32(),
+        };
+        let Some(end) = sector.checked_add(u64::from(count)) else {
+            return KernelError::InvalidArgument.as_i32();
+        };
+        if end > self.total_sectors {
+            return KernelError::InvalidArgument.as_i32();
+        }
+        let mut controllers = AHCI_CONTROLLERS.lock();
+        let Some(controller) = controllers.get_mut(self.controller_index) else {
+            return KernelError::Io.as_i32();
+        };
+        let Some((port, hba)) = controller.split_port_hba(self.port_index) else {
+            return KernelError::Io.as_i32();
+        };
+        match port.write(hba, sector, count, buf.as_ptr()) {
+            Ok(()) => 0,
+            Err(_) => KernelError::Io.as_i32(),
         }
     }
 
@@ -1400,6 +1464,19 @@ impl BlockDevice for AhciBlockDevice {
     fn blk_total_sectors(&self) -> u64 {
         self.total_sectors
     }
+}
+
+/// 校验 AHCI 批量缓冲区长度并返回扇区数.
+fn ahci_batch_count(len: usize) -> Result<u16, KernelError> {
+    if len == 0 || !len.is_multiple_of(SECTOR_SIZE) {
+        return Err(KernelError::InvalidArgument);
+    }
+    let count = len / SECTOR_SIZE;
+    let max = usize::from(MAX_SECTORS_PER_CMD);
+    if count > max {
+        return Err(KernelError::InvalidArgument);
+    }
+    Ok(crate::functions::intcast::low_u16_from_usize(count))
 }
 
 // ============================================================================
@@ -1491,6 +1568,22 @@ mod tests {
     }
 
     #[test]
+    fn test_ahci_batch_count_contract() {
+        assert_eq!(ahci_batch_count(512), Ok(1));
+        assert_eq!(ahci_batch_count(512 * 2), Ok(2));
+        assert_eq!(
+            ahci_batch_count(usize::from(MAX_SECTORS_PER_CMD) * 512),
+            Ok(MAX_SECTORS_PER_CMD)
+        );
+        assert_eq!(ahci_batch_count(0), Err(KernelError::InvalidArgument));
+        assert_eq!(ahci_batch_count(513), Err(KernelError::InvalidArgument));
+        assert_eq!(
+            ahci_batch_count((usize::from(MAX_SECTORS_PER_CMD) + 1) * 512),
+            Err(KernelError::InvalidArgument)
+        );
+    }
+
+    #[test]
     fn test_ahci_port_drive_mapping() {
         // 端口 → EGDF 块设备下标的回写/读取/清除 (端口级热插拔墓碑化依赖)
         let mut port = AhciPort::new(3);
@@ -1510,5 +1603,14 @@ mod tests {
         let changes = PortChanges::default();
         assert!(changes.added.is_empty(), "默认无新增端口");
         assert!(changes.removed.is_empty(), "默认无移除端口");
+    }
+
+    #[test]
+    fn test_valid_sector_buf_contract() {
+        assert!(valid_sector_buf(512));
+        assert!(valid_sector_buf(1024));
+        assert!(!valid_sector_buf(0));
+        assert!(!valid_sector_buf(256));
+        assert!(!valid_sector_buf(513));
     }
 }

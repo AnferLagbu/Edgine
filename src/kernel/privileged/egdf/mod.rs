@@ -90,21 +90,97 @@ pub mod firmware;
 
 // ── BlockDevice Trait (设备框架层定义, driver::block re-export) ──
 
+/// EGDF 块设备固定扇区大小.
+const BLOCK_SECTOR_SIZE: usize = 512;
+
 /// 块设备统一接口, 由所有存储驱动实现.
 ///
 /// 定义在 egdf (设备框架) 而非 driver (具体驱动), 因为:
 /// - egdf 是设备框架, 负责定义设备协议
 /// - driver 是具体驱动实现, 实现 egdf 定义的 trait
 /// - 消除 egdf→driver 循环依赖
+///
+/// ## 批量契约
+///
+/// `blk_read` / `blk_write` 只处理一个 512 字节扇区; 多扇区必须走
+/// `blk_read_multi` / `blk_write_multi`. 批量缓冲区长度必须是 512 的整数倍,
+/// 扇区数不得超过 [`BlockDevice::blk_max_sectors`] 的返回值; 违反任一条返回
+/// `-EINVAL`. 默认实现按扇区循环调用单扇区接口; 调用方超过上限时应先按
+/// `blk_max_sectors` 分块 ([`egdf_blk_read_sectors`] / [`egdf_blk_write_sectors`]
+/// 已如此), 未覆盖批量方法的旧驱动仍可通过 EGDF 工作.
 pub trait BlockDevice: Send + Sync {
-    /// 从指定扇区读取数据到缓冲区; 返回 0 成功, 负 errno 失败.
+    /// 从指定扇区读取一个 512 字节扇区; 返回 0 成功, 负 errno 失败.
     fn blk_read(&mut self, sector: u64, buf: &mut [u8]) -> i32;
-    /// 将缓冲区数据写入指定扇区; 返回 0 成功, 负 errno 失败.
+    /// 将一个 512 字节扇区写入指定扇区; 返回 0 成功, 负 errno 失败.
     fn blk_write(&mut self, sector: u64, buf: &[u8]) -> i32;
+    /// 返回单次批量请求允许的最大扇区数.
+    ///
+    /// 默认 1 表示驱动尚未声明批量能力; 覆盖 `blk_read_multi` /
+    /// `blk_write_multi` 的驱动必须同时覆盖本方法.
+    fn blk_max_sectors(&self) -> u16 {
+        1
+    }
+    /// 从指定扇区读取多个连续扇区; 返回 0 成功, 负 errno 失败.
+    ///
+    /// 默认按 512 字节循环调用 [`BlockDevice::blk_read`]. `buf.len()` 必须是
+    /// 512 的整数倍, 且扇区数不得超过 `blk_max_sectors()`.
+    fn blk_read_multi(&mut self, sector: u64, buf: &mut [u8]) -> i32 {
+        let count = match checked_sector_count(buf.len(), self.blk_max_sectors()) {
+            Ok(count) => count,
+            Err(err) => return err.as_i32(),
+        };
+        if sector.checked_add(count as u64).is_none() {
+            return KernelError::InvalidArgument.as_i32();
+        }
+        for i in 0..count {
+            let offset = i * BLOCK_SECTOR_SIZE;
+            let rc = self.blk_read(
+                sector + i as u64,
+                &mut buf[offset..offset + BLOCK_SECTOR_SIZE],
+            );
+            if rc != 0 {
+                return rc;
+            }
+        }
+        0
+    }
+    /// 将多个连续扇区写入指定扇区; 返回 0 成功, 负 errno 失败.
+    ///
+    /// 默认按 512 字节循环调用 [`BlockDevice::blk_write`]. 校验规则同
+    /// [`BlockDevice::blk_read_multi`].
+    fn blk_write_multi(&mut self, sector: u64, buf: &[u8]) -> i32 {
+        let count = match checked_sector_count(buf.len(), self.blk_max_sectors()) {
+            Ok(count) => count,
+            Err(err) => return err.as_i32(),
+        };
+        if sector.checked_add(count as u64).is_none() {
+            return KernelError::InvalidArgument.as_i32();
+        }
+        for i in 0..count {
+            let offset = i * BLOCK_SECTOR_SIZE;
+            let rc = self.blk_write(sector + i as u64, &buf[offset..offset + BLOCK_SECTOR_SIZE]);
+            if rc != 0 {
+                return rc;
+            }
+        }
+        0
+    }
     /// 返回块设备当前是否存在 (就绪可访问).
     fn blk_is_present(&self) -> bool;
     /// 返回块设备的总扇区数.
     fn blk_total_sectors(&self) -> u64;
+}
+
+/// 校验批量缓冲区长度并返回扇区数.
+fn checked_sector_count(len: usize, max_sectors: u16) -> Result<usize, KernelError> {
+    if len == 0 || !len.is_multiple_of(BLOCK_SECTOR_SIZE) {
+        return Err(KernelError::InvalidArgument);
+    }
+    let count = len / BLOCK_SECTOR_SIZE;
+    if count > usize::from(max_sectors) {
+        return Err(KernelError::InvalidArgument);
+    }
+    Ok(count)
 }
 
 // ── 协议类型 ──
@@ -567,14 +643,16 @@ pub fn egdf_set_state(id: u32, state: DeviceState) {
 
 // ── 块设备 I/O (统一入口, 替代 block::hdd_*) ──
 
-/// 通过 EGDF 读取块设备扇区
+/// 通过 EGDF 读取块设备单个扇区
 ///
 /// `drive` 是设备在 `EGDF_DEVICES` 中的索引。
 /// 仅对 `EGDFProto::Block` 且携带 `block_dev` 的设备有效。
+/// `buf` 必须是 512 字节的整数倍且至少 512 字节; 本入口只读取首扇区,
+/// 多扇区读取使用 [`egdf_blk_read_sectors`]。
 ///
 /// 返回值遵循 POSIX 约定: `0` = 成功, `-errno` = 失败 (与 `privileged::error::KernelError` 对齐)。
 pub fn egdf_blk_read(drive: u8, sector: u64, buf: &mut [u8]) -> i32 {
-    if buf.len() < 512 {
+    if buf.len() < BLOCK_SECTOR_SIZE || !buf.len().is_multiple_of(BLOCK_SECTOR_SIZE) {
         return KernelError::InvalidArgument.as_i32();
     }
     let mut devices = EGDF_DEVICES.lock();
@@ -590,14 +668,17 @@ pub fn egdf_blk_read(drive: u8, sector: u64, buf: &mut [u8]) -> i32 {
         return KernelError::Busy.as_i32();
     }
     if let Some(bd) = dev.block_dev.as_mut() {
-        return bd.blk_read(sector, buf);
+        return bd.blk_read(sector, &mut buf[..BLOCK_SECTOR_SIZE]);
     }
     KernelError::NotSupported.as_i32()
 }
 
-/// 通过 EGDF 写入块设备扇区
+/// 通过 EGDF 写入块设备单个扇区
+///
+/// 缓冲区契约同 [`egdf_blk_read`]: 只写入首扇区, 多扇区写入使用
+/// [`egdf_blk_write_sectors`]。
 pub fn egdf_blk_write(drive: u8, sector: u64, buf: &[u8]) -> i32 {
-    if buf.len() < 512 {
+    if buf.len() < BLOCK_SECTOR_SIZE || !buf.len().is_multiple_of(BLOCK_SECTOR_SIZE) {
         return KernelError::InvalidArgument.as_i32();
     }
     let mut devices = EGDF_DEVICES.lock();
@@ -613,7 +694,7 @@ pub fn egdf_blk_write(drive: u8, sector: u64, buf: &[u8]) -> i32 {
         return KernelError::Busy.as_i32();
     }
     if let Some(bd) = dev.block_dev.as_mut() {
-        return bd.blk_write(sector, buf);
+        return bd.blk_write(sector, &buf[..BLOCK_SECTOR_SIZE]);
     }
     KernelError::NotSupported.as_i32()
 }
@@ -624,18 +705,22 @@ pub fn egdf_blk_write(drive: u8, sector: u64, buf: &[u8]) -> i32 {
 /// 锁持有期内完成整段读取: 既避免重复加锁, 也避免读取途中设备被墓碑化
 /// 而留下半段成功的数据。上层文件系统 (ext2/exFAT) 的元数据读取依赖该语义。
 ///
+/// 本函数按 `BlockDevice::blk_max_sectors()` 分块调用驱动的多扇区入口;
+/// 未声明批量能力的旧驱动每块一扇区, 行为与旧逐扇区循环一致。
+///
 /// # Errors
-/// `buf` 长度不足以容纳 `count` 个扇区时返回 `InvalidArgument`;
-/// `drive` 越界 / 非块设备 / 缺少块设备实现时返回 `Io`;
-/// 设备处于非 `Ready` 状态 (已墓碑化) 时返回 `Busy`;
-/// 底层设备任一扇区读取失败时返回 `Io`。
+/// `count` 为 0、`buf` 长度不是 512 的整数倍或不足以容纳 `count` 个扇区时
+/// 返回 `InvalidArgument`; `drive` 越界 / 非块设备 / 缺少块设备实现时返回
+/// `Io`; 设备处于非 `Ready` 状态 (已墓碑化) 时返回 `Busy`; 底层设备任一
+/// 扇区读取失败时返回 `Io`。
 pub fn egdf_blk_read_sectors(
     drive: u8,
     start: u64,
     count: u32,
     buf: &mut [u8],
 ) -> KernelResult<()> {
-    if (buf.len() as u64) < u64::from(count) * 512 {
+    let bytes = checked_block_bytes(count, buf.len())?;
+    if start.checked_add(u64::from(count)).is_none() {
         return Err(KernelError::InvalidArgument);
     }
     let mut devices = EGDF_DEVICES.lock();
@@ -653,26 +738,34 @@ pub fn egdf_blk_read_sectors(
     let Some(bd) = dev.block_dev.as_mut() else {
         return Err(KernelError::Io);
     };
-    for i in 0..count {
-        let offset = i as usize * 512;
-        if bd.blk_read(start + u64::from(i), &mut buf[offset..offset + 512]) < 0 {
+    let max_sectors = bd.blk_max_sectors().max(1);
+    let mut done = 0u32;
+    while done < count {
+        let chunk = (count - done).min(u32::from(max_sectors));
+        let offset = done as usize * BLOCK_SECTOR_SIZE;
+        let end = offset + chunk as usize * BLOCK_SECTOR_SIZE;
+        if bd.blk_read_multi(start + u64::from(done), &mut buf[offset..end]) < 0 {
             return Err(KernelError::Io);
         }
+        done += chunk;
     }
+    debug_assert_eq!(done as usize * BLOCK_SECTOR_SIZE, bytes);
     Ok(())
 }
 
 /// 通过 EGDF 连续写入多个扇区 (每扇区 512 字节)。
 ///
-/// 语义与 [`egdf_blk_read_sectors`] 对称: 单次持锁完成整段写入。
+/// 语义与 [`egdf_blk_read_sectors`] 对称: 单次持锁完成整段写入, 并按
+/// `BlockDevice::blk_max_sectors()` 分块调用驱动的多扇区入口。
 ///
 /// # Errors
-/// `buf` 长度不足以提供 `count` 个扇区时返回 `InvalidArgument`;
-/// `drive` 越界 / 非块设备 / 缺少块设备实现时返回 `Io`;
-/// 设备处于非 `Ready` 状态 (已墓碑化) 时返回 `Busy`;
-/// 底层设备任一扇区写入失败时返回 `Io`。
+/// `count` 为 0、`buf` 长度不是 512 的整数倍或不足以提供 `count` 个扇区时
+/// 返回 `InvalidArgument`; `drive` 越界 / 非块设备 / 缺少块设备实现时返回
+/// `Io`; 设备处于非 `Ready` 状态 (已墓碑化) 时返回 `Busy`; 底层设备任一
+/// 扇区写入失败时返回 `Io`。
 pub fn egdf_blk_write_sectors(drive: u8, start: u64, count: u32, buf: &[u8]) -> KernelResult<()> {
-    if (buf.len() as u64) < u64::from(count) * 512 {
+    let bytes = checked_block_bytes(count, buf.len())?;
+    if start.checked_add(u64::from(count)).is_none() {
         return Err(KernelError::InvalidArgument);
     }
     let mut devices = EGDF_DEVICES.lock();
@@ -690,13 +783,33 @@ pub fn egdf_blk_write_sectors(drive: u8, start: u64, count: u32, buf: &[u8]) -> 
     let Some(bd) = dev.block_dev.as_mut() else {
         return Err(KernelError::Io);
     };
-    for i in 0..count {
-        let offset = i as usize * 512;
-        if bd.blk_write(start + u64::from(i), &buf[offset..offset + 512]) < 0 {
+    let max_sectors = bd.blk_max_sectors().max(1);
+    let mut done = 0u32;
+    while done < count {
+        let chunk = (count - done).min(u32::from(max_sectors));
+        let offset = done as usize * BLOCK_SECTOR_SIZE;
+        let end = offset + chunk as usize * BLOCK_SECTOR_SIZE;
+        if bd.blk_write_multi(start + u64::from(done), &buf[offset..end]) < 0 {
             return Err(KernelError::Io);
         }
+        done += chunk;
     }
+    debug_assert_eq!(done as usize * BLOCK_SECTOR_SIZE, bytes);
     Ok(())
+}
+
+/// 校验块请求的 `count` 与缓冲区长度, 返回请求字节数.
+fn checked_block_bytes(count: u32, buf_len: usize) -> KernelResult<usize> {
+    if count == 0 || !buf_len.is_multiple_of(BLOCK_SECTOR_SIZE) {
+        return Err(KernelError::InvalidArgument);
+    }
+    let bytes = (count as usize)
+        .checked_mul(BLOCK_SECTOR_SIZE)
+        .ok_or(KernelError::InvalidArgument)?;
+    if buf_len < bytes {
+        return Err(KernelError::InvalidArgument);
+    }
+    Ok(bytes)
 }
 
 /// 通过 EGDF 检查块设备是否存在
@@ -1219,6 +1332,78 @@ mod tests {
         }
     }
 
+    /// 记录 EGDF 分块调用的批量块设备桩.
+    struct ChunkMockBlockDevice {
+        max_sectors: u16,
+        calls: usize,
+        starts: [u64; 32],
+        counts: [u16; 32],
+        single_calls: usize,
+        single_len: usize,
+        write_calls: usize,
+    }
+
+    impl ChunkMockBlockDevice {
+        const fn new(max_sectors: u16) -> Self {
+            Self {
+                max_sectors,
+                calls: 0,
+                starts: [0; 32],
+                counts: [0; 32],
+                single_calls: 0,
+                single_len: 0,
+                write_calls: 0,
+            }
+        }
+
+        fn record(&mut self, sector: u64, buf: &[u8]) -> i32 {
+            if buf.len() % 512 != 0 || self.calls >= self.starts.len() {
+                return -1;
+            }
+            self.starts[self.calls] = sector;
+            self.counts[self.calls] = crate::privileged::glue::low_u16_from_usize(buf.len() / 512);
+            self.calls += 1;
+            0
+        }
+    }
+
+    impl BlockDevice for ChunkMockBlockDevice {
+        fn blk_read(&mut self, _sector: u64, buf: &mut [u8]) -> i32 {
+            self.single_calls += 1;
+            self.single_len = buf.len();
+            0
+        }
+
+        fn blk_write(&mut self, _sector: u64, _buf: &[u8]) -> i32 {
+            self.write_calls += 1;
+            0
+        }
+
+        fn blk_max_sectors(&self) -> u16 {
+            self.max_sectors
+        }
+
+        fn blk_read_multi(&mut self, sector: u64, buf: &mut [u8]) -> i32 {
+            self.record(sector, buf)
+        }
+
+        fn blk_write_multi(&mut self, sector: u64, buf: &[u8]) -> i32 {
+            let rc = self.record(sector, buf);
+            if rc == 0 {
+                self.write_calls += 1;
+            }
+            rc
+        }
+
+        fn blk_is_present(&self) -> bool {
+            true
+        }
+
+        fn blk_total_sectors(&self) -> u64 {
+            4096
+        }
+    }
+
     /// 1. 注册路径: register_block_device + egdf_register_block_dev
     #[test]
     fn test_t4_1_register_via_trait() {
@@ -1327,6 +1512,97 @@ mod tests {
         // SAFETY: 同上述; 注册表只持有该对象的可变引用, 此处无并发访问.
         let counter = unsafe { (*mock_ptr).counter };
         assert_eq!(counter, 0, "Mock 不应被调用 (校验前置)");
+
+        EGDF_DEVICES.lock().clear();
+    }
+
+    /// 8. 批量入口按驱动上限分块, 旧单扇区入口只取首扇区.
+    #[test]
+    fn test_t4_1_multi_sector_chunks_by_driver_limit() {
+        let _lock = EGDF_TEST_LOCK.lock();
+        EGDF_DEVICES.lock().clear();
+        let mock_ptr: *mut ChunkMockBlockDevice = Box::leak(Box::new(ChunkMockBlockDevice::new(4)));
+        // SAFETY: mock_ptr 由 Box::leak 产生, 在测试进程生命周期内始终有效且独占.
+        let idx = egdf_register_block_dev("chunk_blk", None, None, unsafe { &mut *mock_ptr });
+
+        let mut buf = alloc::vec![0u8; 10 * 512];
+        assert_eq!(egdf_blk_read_sectors(idx as u8, 100, 10, &mut buf), Ok(()));
+        // SAFETY: 同上述; 注册表只持有该对象的可变引用, 此处无并发访问.
+        let mock = unsafe { &mut *mock_ptr };
+        assert_eq!(mock.calls, 3, "10 扇区 / 上限 4 应分成 3 块");
+        assert_eq!(mock.starts[..3], [100, 104, 108]);
+        assert_eq!(mock.counts[..3], [4, 4, 2]);
+        assert_eq!(mock.single_calls, 0, "批量路径不得退回单扇区入口");
+
+        assert_eq!(egdf_blk_write_sectors(idx as u8, 200, 10, &buf), Ok(()));
+        assert_eq!(mock.calls, 6);
+        assert_eq!(mock.starts[3..6], [200, 204, 208]);
+        assert_eq!(mock.counts[3..6], [4, 4, 2]);
+        assert_eq!(mock.write_calls, 3);
+
+        // 旧单扇区入口即使收到更大缓冲区也只取首扇区.
+        let mut large = alloc::vec![0u8; 1024];
+        assert_eq!(egdf_blk_read(idx as u8, 7, &mut large), 0);
+        assert_eq!(mock.single_calls, 1);
+        assert_eq!(mock.single_len, 512);
+
+        EGDF_DEVICES.lock().clear();
+    }
+
+    /// 9. 1 MiB 顺序读写按 128 扇区上限分块, 命令数从 2048 降到 16.
+    #[test]
+    fn test_t4_1_one_mib_uses_batch_chunks() {
+        let _lock = EGDF_TEST_LOCK.lock();
+        EGDF_DEVICES.lock().clear();
+        let mock_ptr: *mut ChunkMockBlockDevice =
+            Box::leak(Box::new(ChunkMockBlockDevice::new(128)));
+        // SAFETY: mock_ptr 由 Box::leak 产生, 在测试进程生命周期内始终有效且独占.
+        let idx = egdf_register_block_dev("mib_blk", None, None, unsafe { &mut *mock_ptr });
+
+        let mut buf = alloc::vec![0u8; 1024 * 1024];
+        assert_eq!(egdf_blk_read_sectors(idx as u8, 0, 2048, &mut buf), Ok(()));
+        // SAFETY: 同上述; 注册表只持有该对象的可变引用, 此处无并发访问.
+        let mock = unsafe { &mut *mock_ptr };
+        assert_eq!(mock.calls, 16, "1 MiB / 128 扇区 = 16 次批量命令");
+        assert!(mock.counts[..16].iter().all(|&count| count == 128));
+
+        assert_eq!(egdf_blk_write_sectors(idx as u8, 4096, 2048, &buf), Ok(()));
+        assert_eq!(mock.calls, 32);
+        assert!(mock.counts[16..32].iter().all(|&count| count == 128));
+
+        EGDF_DEVICES.lock().clear();
+    }
+
+    /// 10. 批量入口的零长度/非 512 倍数/零扇区错误.
+    #[test]
+    fn test_t4_1_multi_sector_rejects_invalid_length() {
+        let _lock = EGDF_TEST_LOCK.lock();
+        EGDF_DEVICES.lock().clear();
+        let mock_ptr: *mut ChunkMockBlockDevice = Box::leak(Box::new(ChunkMockBlockDevice::new(4)));
+        // SAFETY: mock_ptr 由 Box::leak 产生, 在测试进程生命周期内始终有效且独占.
+        let idx = egdf_register_block_dev("bad_len_blk", None, None, unsafe { &mut *mock_ptr });
+
+        let mut odd = alloc::vec![0u8; 513];
+        assert_eq!(
+            egdf_blk_read_sectors(idx as u8, 0, 1, &mut odd),
+            Err(KernelError::InvalidArgument)
+        );
+        assert_eq!(
+            egdf_blk_write_sectors(idx as u8, 0, 1, &odd),
+            Err(KernelError::InvalidArgument)
+        );
+        assert_eq!(
+            egdf_blk_read_sectors(idx as u8, 0, 0, &mut []),
+            Err(KernelError::InvalidArgument)
+        );
+        // 单扇区入口同样拒绝非 512 倍数.
+        assert_eq!(egdf_blk_read(idx as u8, 0, &mut odd), -22);
+        assert_eq!(egdf_blk_write(idx as u8, 0, &odd), -22);
+
+        // SAFETY: 同上述; 注册表只持有该对象的可变引用, 此处无并发访问.
+        let mock = unsafe { &mut *mock_ptr };
+        assert_eq!(mock.calls, 0, "校验失败不得进入驱动");
+        assert_eq!(mock.single_calls, 0, "校验失败不得进入单扇区入口");
 
         EGDF_DEVICES.lock().clear();
     }

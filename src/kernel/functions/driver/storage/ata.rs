@@ -29,6 +29,7 @@
 //! ```
 
 use crate::privileged::driver::BlockDevice;
+use crate::privileged::error::KernelError;
 use crate::privileged::ioport::IoPort;
 
 use super::ATA_CONTROLLERS;
@@ -107,6 +108,11 @@ pub const SECTOR_SIZE: usize = 512;
 pub const WORDS_PER_SECTOR: usize = 256;
 /// 最大支持设备数量 (2通道 × 2驱动器)
 pub const MAX_ATA_DEVICES: usize = 4;
+/// 单次 PIO 批量命令的最大扇区数.
+///
+/// LBA28 的扇区计数寄存器只有 8 位 (0 表示 256), 这里取保守值 128,
+/// 同时覆盖 LBA28/LBA48 路径并限制单次 PIO 占用时间.
+pub const ATA_MAX_SECTORS_PER_CMD: u16 = 128;
 
 /// 轮询超时的迭代上限 (时基不可用时的回退; 墙钟预算见 `ATA_TIMEOUT_MS`)
 const ATA_TIMEOUT: u32 = 100_000;
@@ -211,9 +217,9 @@ fn select_drive(io: &IoPort, ctrl: &IoPort, slave: bool) -> Result<(), AtaError>
     wait_bsy(io, ctrl)
 }
 
-/// 写入 LBA28 地址寄存器组 (1 个扇区)
-fn write_lba28(io: &IoPort, ctrl: &IoPort, slave: bool, lba: u32) {
-    io.write_u8(ATA_SECTOR_COUNT, 1);
+/// 写入 LBA28 地址寄存器组
+fn write_lba28(io: &IoPort, ctrl: &IoPort, slave: bool, lba: u32, count: u8) {
+    io.write_u8(ATA_SECTOR_COUNT, count);
     io.write_u8(ATA_SECTOR_NUM, (lba & 0xFF) as u8);
     io.write_u8(ATA_CYLINDER_LOW, ((lba >> 8) & 0xFF) as u8);
     io.write_u8(ATA_CYLINDER_HIGH, ((lba >> 16) & 0xFF) as u8);
@@ -233,17 +239,17 @@ fn lba48_high_bytes(lba: u64) -> [u8; 3] {
     ]
 }
 
-/// 写入 LBA48 地址寄存器组 (1 个扇区)
+/// 写入 LBA48 地址寄存器组
 ///
 /// LBA48 先写高 8 位地址寄存器 (扇区计数高字节 + LBA 24-47), 再写低 24 位;
-/// 驱动器/磁头寄存器固定使用 LBA 模式位 (0x40), 不携带地址位。
-fn write_lba48(io: &IoPort, ctrl: &IoPort, slave: bool, lba: u64) {
+/// 驱动器/磁头寄存器固定使用 LBA 模式位 (0x40), 不携带地址位.
+fn write_lba48(io: &IoPort, ctrl: &IoPort, slave: bool, lba: u64, count: u16) {
     let high = lba48_high_bytes(lba);
-    io.write_u8(ATA_SECTOR_COUNT, 0);
+    io.write_u8(ATA_SECTOR_COUNT, (count >> 8) as u8);
     io.write_u8(ATA_SECTOR_NUM, high[0]);
     io.write_u8(ATA_CYLINDER_LOW, high[1]);
     io.write_u8(ATA_CYLINDER_HIGH, high[2]);
-    io.write_u8(ATA_SECTOR_COUNT, 1);
+    io.write_u8(ATA_SECTOR_COUNT, (count & 0xFF) as u8);
     io.write_u8(ATA_SECTOR_NUM, (lba & 0xFF) as u8);
     io.write_u8(ATA_CYLINDER_LOW, ((lba >> 8) & 0xFF) as u8);
     io.write_u8(ATA_CYLINDER_HIGH, ((lba >> 16) & 0xFF) as u8);
@@ -251,22 +257,31 @@ fn write_lba48(io: &IoPort, ctrl: &IoPort, slave: bool, lba: u64) {
     ata_delay(ctrl);
 }
 
-/// 按 LBA 选择读命令: `>= 2^28` 必须使用 READ SECTORS EXT。
-fn read_command(lba: u64) -> u8 {
-    if lba >= LBA28_SECTOR_LIMIT {
+/// 按 LBA 与扇区数选择读命令: 结束地址越过 2^28 时必须使用 READ SECTORS EXT。
+fn read_command(lba: u64, count: u16) -> u8 {
+    if lba >= LBA28_SECTOR_LIMIT || lba + u64::from(count) > LBA28_SECTOR_LIMIT {
         ATA_CMD_READ_SECTORS_EXT
     } else {
         ATA_CMD_READ_SECTORS
     }
 }
 
-/// 按 LBA 选择写命令: `>= 2^28` 必须使用 WRITE SECTORS EXT。
-fn write_command(lba: u64) -> u8 {
-    if lba >= LBA28_SECTOR_LIMIT {
+/// 按 LBA 与扇区数选择写命令: 结束地址越过 2^28 时必须使用 WRITE SECTORS EXT。
+fn write_command(lba: u64, count: u16) -> u8 {
+    if lba >= LBA28_SECTOR_LIMIT || lba + u64::from(count) > LBA28_SECTOR_LIMIT {
         ATA_CMD_WRITE_SECTORS_EXT
     } else {
         ATA_CMD_WRITE_SECTORS
     }
+}
+
+/// 刷新 ATA 写缓存并等待命令完成.
+fn flush_cache(io: &IoPort, ctrl: &IoPort) -> Result<(), AtaError> {
+    // 命令寄存器在 BSY=1 时写入会被设备忽略, 必须先等上一批 PIO 写完.
+    wait_bsy(io, ctrl)?;
+    io.write_u8(ATA_COMMAND, ATA_CMD_FLUSH_CACHE);
+    ata_delay(ctrl);
+    wait_bsy(io, ctrl)
 }
 
 /// 从 IDENTIFY DEVICE 返回的 256 字数据解析容量 (512 字节扇区数)
@@ -489,105 +504,145 @@ impl AtaController {
         }
     }
 
-    /// 校验一次扇区访问的驱动器状态与 LBA 边界
+    /// 校验一次扇区访问的驱动器状态、批量上限与 LBA 边界
     ///
-    /// 拒绝不存在的驱动器、越过 `total_sectors` 的访问, 以及无 LBA48 能力却
-    /// 使用 `>= 2^28` 地址的访问。后者若放过, LBA28 寄存器会丢弃高位并静默
-    /// 回绕到盘头。
-    fn device_for_io(&self, drive: u8, lba: u64) -> Result<AtaDevice, AtaError> {
-        let device = *self.devices.get(drive as usize).ok_or(AtaError)?;
-        if !device.present || lba >= device.total_sectors {
+    /// 拒绝不存在的驱动器、越过 `total_sectors` 的访问、超过单次 PIO 上限的
+    /// 请求, 以及无 LBA48 能力却访问 `>= 2^28` 扇区的请求。后者若放过,
+    /// LBA28 寄存器会丢弃高位并静默回绕到盘头。
+    fn device_for_io(&self, drive: u8, lba: u64, count: u16) -> Result<AtaDevice, AtaError> {
+        if count == 0 || count > ATA_MAX_SECTORS_PER_CMD {
             return Err(AtaError);
         }
-        if lba >= LBA28_SECTOR_LIMIT && !device.lba48 {
+        let device = *self.devices.get(drive as usize).ok_or(AtaError)?;
+        let end = lba.checked_add(u64::from(count)).ok_or(AtaError)?;
+        if !device.present || end > device.total_sectors {
+            return Err(AtaError);
+        }
+        if end > LBA28_SECTOR_LIMIT && !device.lba48 {
             return Err(AtaError);
         }
         Ok(device)
     }
 
-    /// 读取单个扇区 (512 字节)
+    /// 读取多个连续扇区 (每扇区 512 字节)
     ///
-    /// LBA 小于 2^28 时走 LBA28 命令, 否则走 LBA48; 设备未声明 LBA48 时
-    /// 高位地址直接拒绝。
+    /// LBA 与结束地址都小于 2^28 时走 LBA28 命令, 否则走 LBA48; 设备未声明
+    /// LBA48 时跨越高位地址的请求直接拒绝。
     /// # Errors
-    /// 驱动器不存在、LBA 越界、缓冲区小于 512 字节、或设备忙/故障/超时时返回 `Err`。
-    pub fn read_sector(&self, drive: u8, lba: u64, buffer: &mut [u8]) -> Result<(), AtaError> {
-        self.device_for_io(drive, lba)?;
-        if buffer.len() < SECTOR_SIZE {
+    /// 驱动器不存在、LBA 越界、扇区数为 0/超过单次上限、缓冲区不足、或设备
+    /// 忙/故障/超时时返回 `Err`。
+    pub fn read_sectors(
+        &self,
+        drive: u8,
+        lba: u64,
+        count: u16,
+        buffer: &mut [u8],
+    ) -> Result<(), AtaError> {
+        self.device_for_io(drive, lba, count)?;
+        if buffer.len() < usize::from(count) * SECTOR_SIZE {
             return Err(AtaError);
         }
 
         let (io, ctrl) = self.ports_for_drive(drive);
         let slave = (drive & 0x01) != 0;
-        let lba48 = lba >= LBA28_SECTOR_LIMIT;
+        let lba48 = lba >= LBA28_SECTOR_LIMIT || lba + u64::from(count) > LBA28_SECTOR_LIMIT;
 
         select_drive(io, ctrl, slave)?;
         if lba48 {
-            write_lba48(io, ctrl, slave, lba);
+            write_lba48(io, ctrl, slave, lba, count);
         } else {
             write_lba28(
                 io,
                 ctrl,
                 slave,
                 crate::functions::intcast::low_u32_from_u64(lba),
+                crate::functions::intcast::low_u8_from_u16(count),
             );
         }
-        io.write_u8(ATA_COMMAND, read_command(lba));
+        io.write_u8(ATA_COMMAND, read_command(lba, count));
         ata_delay(ctrl);
-        wait_bsy(io, ctrl)?;
-        wait_drq(io, ctrl)?;
 
-        // 读取 512 字节 = 256 个 16-bit 字 (小端)
-        for i in 0..WORDS_PER_SECTOR {
-            let word = io.read_u16(ATA_DATA);
-            buffer[i * 2] = (word & 0xFF) as u8;
-            buffer[i * 2 + 1] = (word >> 8) as u8;
+        for sector in 0..count {
+            wait_drq(io, ctrl)?;
+            let base = usize::from(sector) * SECTOR_SIZE;
+            for i in 0..WORDS_PER_SECTOR {
+                let word = io.read_u16(ATA_DATA);
+                buffer[base + i * 2] = (word & 0xFF) as u8;
+                buffer[base + i * 2 + 1] = (word >> 8) as u8;
+            }
         }
 
         Ok(())
     }
 
-    /// 写入单个扇区 (512 字节)
+    /// 读取单个扇区 (512 字节)
     ///
-    /// LBA 小于 2^28 时走 LBA28 命令, 否则走 LBA48; 设备未声明 LBA48 时
-    /// 高位地址直接拒绝。
+    /// 保留旧单扇区入口的语义, 内部转调 [`AtaController::read_sectors`].
     /// # Errors
-    /// 驱动器不存在、LBA 越界、缓冲区小于 512 字节、或设备忙/故障/超时时返回 `Err`。
-    pub fn write_sector(&self, drive: u8, lba: u64, buffer: &[u8]) -> Result<(), AtaError> {
-        self.device_for_io(drive, lba)?;
-        if buffer.len() < SECTOR_SIZE {
+    /// 同 [`AtaController::read_sectors`].
+    pub fn read_sector(&self, drive: u8, lba: u64, buffer: &mut [u8]) -> Result<(), AtaError> {
+        self.read_sectors(drive, lba, 1, buffer)
+    }
+
+    /// 写入多个连续扇区 (每扇区 512 字节)
+    ///
+    /// LBA 与结束地址都小于 2^28 时走 LBA28 命令, 否则走 LBA48; 设备未声明
+    /// LBA48 时跨越高位地址的请求直接拒绝。整批写完后只发一次 `FLUSH CACHE`.
+    /// # Errors
+    /// 驱动器不存在、LBA 越界、扇区数为 0/超过单次上限、缓冲区不足、或设备
+    /// 忙/故障/超时时返回 `Err`。
+    pub fn write_sectors(
+        &self,
+        drive: u8,
+        lba: u64,
+        count: u16,
+        buffer: &[u8],
+    ) -> Result<(), AtaError> {
+        self.device_for_io(drive, lba, count)?;
+        if buffer.len() < usize::from(count) * SECTOR_SIZE {
             return Err(AtaError);
         }
 
         let (io, ctrl) = self.ports_for_drive(drive);
         let slave = (drive & 0x01) != 0;
-        let lba48 = lba >= LBA28_SECTOR_LIMIT;
+        let lba48 = lba >= LBA28_SECTOR_LIMIT || lba + u64::from(count) > LBA28_SECTOR_LIMIT;
 
         select_drive(io, ctrl, slave)?;
         if lba48 {
-            write_lba48(io, ctrl, slave, lba);
+            write_lba48(io, ctrl, slave, lba, count);
         } else {
             write_lba28(
                 io,
                 ctrl,
                 slave,
                 crate::functions::intcast::low_u32_from_u64(lba),
+                crate::functions::intcast::low_u8_from_u16(count),
             );
         }
-        io.write_u8(ATA_COMMAND, write_command(lba));
+        io.write_u8(ATA_COMMAND, write_command(lba, count));
         ata_delay(ctrl);
-        wait_bsy(io, ctrl)?;
-        wait_drq(io, ctrl)?;
 
-        for i in 0..WORDS_PER_SECTOR {
-            let word = (u16::from(buffer[i * 2 + 1]) << 8) | u16::from(buffer[i * 2]);
-            io.write_u16(ATA_DATA, word);
+        for sector in 0..count {
+            wait_drq(io, ctrl)?;
+            let base = usize::from(sector) * SECTOR_SIZE;
+            for i in 0..WORDS_PER_SECTOR {
+                let word =
+                    (u16::from(buffer[base + i * 2 + 1]) << 8) | u16::from(buffer[base + i * 2]);
+                io.write_u16(ATA_DATA, word);
+            }
         }
 
-        // 刷新写缓存
-        io.write_u8(ATA_COMMAND, ATA_CMD_FLUSH_CACHE);
-        ata_delay(ctrl);
-        wait_bsy(io, ctrl)
+        // 整批写完只刷新一次写缓存
+        flush_cache(io, ctrl)
+    }
+
+    /// 写入单个扇区 (512 字节)
+    ///
+    /// 保留旧单扇区入口的语义, 内部转调 [`AtaController::write_sectors`].
+    /// # Errors
+    /// 同 [`AtaController::write_sectors`].
+    pub fn write_sector(&self, drive: u8, lba: u64, buffer: &[u8]) -> Result<(), AtaError> {
+        self.write_sectors(drive, lba, 1, buffer)
     }
 }
 
@@ -631,8 +686,16 @@ impl AtaBlockDevice {
     }
 }
 
+/// 单扇区入口的缓冲区契约: 至少 512 字节且为 512 的整数倍.
+fn valid_sector_buf(len: usize) -> bool {
+    len >= SECTOR_SIZE && len.is_multiple_of(SECTOR_SIZE)
+}
+
 impl BlockDevice for AtaBlockDevice {
     fn blk_read(&mut self, sector: u64, buf: &mut [u8]) -> i32 {
+        if !valid_sector_buf(buf.len()) {
+            return KernelError::InvalidArgument.as_i32();
+        }
         if sector >= self.total_sectors {
             return -1;
         }
@@ -647,6 +710,9 @@ impl BlockDevice for AtaBlockDevice {
     }
 
     fn blk_write(&mut self, sector: u64, buf: &[u8]) -> i32 {
+        if !valid_sector_buf(buf.len()) {
+            return KernelError::InvalidArgument.as_i32();
+        }
         if sector >= self.total_sectors {
             return -1;
         }
@@ -660,6 +726,52 @@ impl BlockDevice for AtaBlockDevice {
         }
     }
 
+    fn blk_max_sectors(&self) -> u16 {
+        ATA_MAX_SECTORS_PER_CMD
+    }
+
+    fn blk_read_multi(&mut self, sector: u64, buf: &mut [u8]) -> i32 {
+        let count = match ata_batch_count(buf.len()) {
+            Ok(count) => count,
+            Err(err) => return err.as_i32(),
+        };
+        let Some(end) = sector.checked_add(u64::from(count)) else {
+            return KernelError::InvalidArgument.as_i32();
+        };
+        if end > self.total_sectors {
+            return KernelError::InvalidArgument.as_i32();
+        }
+        let controllers = ATA_CONTROLLERS.lock();
+        let Some(controller) = controllers.first() else {
+            return KernelError::Io.as_i32();
+        };
+        match controller.read_sectors(self.drive, sector, count, buf) {
+            Ok(()) => 0,
+            Err(_) => KernelError::Io.as_i32(),
+        }
+    }
+
+    fn blk_write_multi(&mut self, sector: u64, buf: &[u8]) -> i32 {
+        let count = match ata_batch_count(buf.len()) {
+            Ok(count) => count,
+            Err(err) => return err.as_i32(),
+        };
+        let Some(end) = sector.checked_add(u64::from(count)) else {
+            return KernelError::InvalidArgument.as_i32();
+        };
+        if end > self.total_sectors {
+            return KernelError::InvalidArgument.as_i32();
+        }
+        let controllers = ATA_CONTROLLERS.lock();
+        let Some(controller) = controllers.first() else {
+            return KernelError::Io.as_i32();
+        };
+        match controller.write_sectors(self.drive, sector, count, buf) {
+            Ok(()) => 0,
+            Err(_) => KernelError::Io.as_i32(),
+        }
+    }
+
     fn blk_is_present(&self) -> bool {
         let controllers = ATA_CONTROLLERS.lock();
         controllers
@@ -670,6 +782,19 @@ impl BlockDevice for AtaBlockDevice {
     fn blk_total_sectors(&self) -> u64 {
         self.total_sectors
     }
+}
+
+/// 校验 ATA 批量缓冲区长度并返回扇区数.
+fn ata_batch_count(len: usize) -> Result<u16, KernelError> {
+    if len == 0 || !len.is_multiple_of(SECTOR_SIZE) {
+        return Err(KernelError::InvalidArgument);
+    }
+    let count = len / SECTOR_SIZE;
+    let max = usize::from(ATA_MAX_SECTORS_PER_CMD);
+    if count > max {
+        return Err(KernelError::InvalidArgument);
+    }
+    Ok(crate::functions::intcast::low_u16_from_usize(count))
 }
 
 // ============================================================================
@@ -687,6 +812,7 @@ mod tests {
         assert_eq!(SECTOR_SIZE, 512);
         assert_eq!(WORDS_PER_SECTOR, 256);
         assert_eq!(MAX_ATA_DEVICES, 4);
+        assert_eq!(ATA_MAX_SECTORS_PER_CMD, 128);
     }
 
     #[test]
@@ -759,10 +885,32 @@ mod tests {
 
     #[test]
     fn test_lba_command_boundary() {
-        assert_eq!(read_command(LBA28_SECTOR_LIMIT - 1), ATA_CMD_READ_SECTORS);
-        assert_eq!(read_command(LBA28_SECTOR_LIMIT), ATA_CMD_READ_SECTORS_EXT);
-        assert_eq!(write_command(LBA28_SECTOR_LIMIT - 1), ATA_CMD_WRITE_SECTORS);
-        assert_eq!(write_command(LBA28_SECTOR_LIMIT), ATA_CMD_WRITE_SECTORS_EXT);
+        assert_eq!(
+            read_command(LBA28_SECTOR_LIMIT - 1, 1),
+            ATA_CMD_READ_SECTORS
+        );
+        assert_eq!(
+            read_command(LBA28_SECTOR_LIMIT, 1),
+            ATA_CMD_READ_SECTORS_EXT
+        );
+        assert_eq!(
+            read_command(LBA28_SECTOR_LIMIT - 1, 2),
+            ATA_CMD_READ_SECTORS_EXT,
+            "跨 2^28 边界的批量读必须切 LBA48"
+        );
+        assert_eq!(
+            write_command(LBA28_SECTOR_LIMIT - 1, 1),
+            ATA_CMD_WRITE_SECTORS
+        );
+        assert_eq!(
+            write_command(LBA28_SECTOR_LIMIT, 1),
+            ATA_CMD_WRITE_SECTORS_EXT
+        );
+        assert_eq!(
+            write_command(LBA28_SECTOR_LIMIT - 1, 2),
+            ATA_CMD_WRITE_SECTORS_EXT,
+            "跨 2^28 边界的批量写必须切 LBA48"
+        );
     }
 
     #[test]
@@ -778,19 +926,62 @@ mod tests {
 
         // 容量内但超过 LBA28 寻址范围: 无 LBA48 必须拒绝, 不能回绕
         assert!(
-            controller.device_for_io(0, LBA28_SECTOR_LIMIT).is_err(),
+            controller.device_for_io(0, LBA28_SECTOR_LIMIT, 1).is_err(),
             "无 LBA48 时 2^28 扇区必须拒绝"
         );
-        assert!(controller.device_for_io(0, LBA28_SECTOR_LIMIT - 1).is_ok());
+        assert!(
+            controller
+                .device_for_io(0, LBA28_SECTOR_LIMIT - 1, 1)
+                .is_ok()
+        );
+        assert!(
+            controller
+                .device_for_io(0, LBA28_SECTOR_LIMIT - 1, 2)
+                .is_err(),
+            "无 LBA48 时跨 2^28 边界的批量访问必须拒绝"
+        );
 
         // 有 LBA48 时同一地址合法
         controller.devices[0].lba48 = true;
-        assert!(controller.device_for_io(0, LBA28_SECTOR_LIMIT).is_ok());
+        assert!(
+            controller
+                .device_for_io(0, LBA28_SECTOR_LIMIT - 1, 2)
+                .is_ok()
+        );
+        assert!(controller.device_for_io(0, LBA28_SECTOR_LIMIT, 1).is_ok());
 
         // 越过总容量仍拒绝
         assert!(
-            controller.device_for_io(0, LBA28_SECTOR_LIMIT + 1).is_err(),
+            controller
+                .device_for_io(0, LBA28_SECTOR_LIMIT + 1, 1)
+                .is_err(),
             "越过 total_sectors 必须拒绝"
+        );
+        assert!(
+            controller.device_for_io(0, 0, 0).is_err(),
+            "零扇区请求必须拒绝"
+        );
+        assert!(
+            controller
+                .device_for_io(0, 0, ATA_MAX_SECTORS_PER_CMD + 1)
+                .is_err(),
+            "超过单次 PIO 上限必须拒绝"
+        );
+    }
+
+    #[test]
+    fn test_ata_batch_count_contract() {
+        assert_eq!(ata_batch_count(512), Ok(1));
+        assert_eq!(ata_batch_count(512 * 2), Ok(2));
+        assert_eq!(
+            ata_batch_count(usize::from(ATA_MAX_SECTORS_PER_CMD) * 512),
+            Ok(ATA_MAX_SECTORS_PER_CMD)
+        );
+        assert_eq!(ata_batch_count(0), Err(KernelError::InvalidArgument));
+        assert_eq!(ata_batch_count(513), Err(KernelError::InvalidArgument));
+        assert_eq!(
+            ata_batch_count((usize::from(ATA_MAX_SECTORS_PER_CMD) + 1) * 512),
+            Err(KernelError::InvalidArgument)
         );
     }
 
@@ -798,5 +989,14 @@ mod tests {
     fn test_block_device_absent_controller() {
         // 注册表为空时适配器构造应返回 None (不 panic)
         assert!(AtaBlockDevice::new(0).is_none());
+    }
+
+    #[test]
+    fn test_valid_sector_buf_contract() {
+        assert!(valid_sector_buf(512));
+        assert!(valid_sector_buf(1024));
+        assert!(!valid_sector_buf(0));
+        assert!(!valid_sector_buf(256));
+        assert!(!valid_sector_buf(513));
     }
 }

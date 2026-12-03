@@ -35,6 +35,7 @@
 
 use crate::privileged::driver::BlockDevice;
 use crate::privileged::driver::storage::nvme as fw_nvme;
+use crate::privileged::error::KernelError;
 use crate::privileged::iomem::IoMem;
 use crate::privileged::mm::PhysAddr;
 use crate::privileged::pci::PciDevice;
@@ -154,6 +155,13 @@ pub const IDENTIFY_CNS_NAMESPACE: u8 = 0x00;
 
 /// 扇区大小
 pub const SECTOR_SIZE: usize = 512;
+
+/// 单次 `NVMe` 读写的最大 512 字节扇区数.
+///
+/// SIMPLIFIED: 当前 I/O 命令只填 `PRP1`, 一条命令覆盖一页 (4 KiB = 8 扇区);
+/// 更大请求需要 `PRP2`/PRP list, 暂留到后续队列深度工程; 当前上限保证
+/// 多扇区路径不会越过单页 DMA 缓冲.
+pub const NVME_MAX_SECTORS_PER_CMD: u16 = 8;
 
 // ============================================================================
 // 控制器状态结构
@@ -1208,6 +1216,13 @@ impl NvmeBlockDevice {
         if namespace_id < 1 || namespace_id > ns_count {
             return None;
         }
+        // 块层固定 512 字节扇区; 4Kn 命名空间的 LBA 与扇区数口径不同,
+        // 当前 PRP1 单页路径也无法安全承载, 注册期直接拒绝而不是静默错位.
+        if controller.lba_format_size()
+            != crate::functions::intcast::low_u16_from_usize(SECTOR_SIZE)
+        {
+            return None;
+        }
 
         let total_sectors = controller.namespace_size();
         if total_sectors == 0 {
@@ -1222,8 +1237,16 @@ impl NvmeBlockDevice {
     }
 }
 
+/// 单扇区入口的缓冲区契约: 至少 512 字节且为 512 的整数倍.
+fn valid_sector_buf(len: usize) -> bool {
+    len >= SECTOR_SIZE && len.is_multiple_of(SECTOR_SIZE)
+}
+
 impl BlockDevice for NvmeBlockDevice {
     fn blk_read(&mut self, sector: u64, buf: &mut [u8]) -> i32 {
+        if !valid_sector_buf(buf.len()) {
+            return KernelError::InvalidArgument.as_i32();
+        }
         let mut controllers = NVME_CONTROLLERS.lock();
         controllers
             .get_mut(self.controller_index)
@@ -1236,6 +1259,9 @@ impl BlockDevice for NvmeBlockDevice {
     }
 
     fn blk_write(&mut self, sector: u64, buf: &[u8]) -> i32 {
+        if !valid_sector_buf(buf.len()) {
+            return KernelError::InvalidArgument.as_i32();
+        }
         let mut controllers = NVME_CONTROLLERS.lock();
         controllers
             .get_mut(self.controller_index)
@@ -1243,6 +1269,54 @@ impl BlockDevice for NvmeBlockDevice {
                 match controller.write(self.namespace_id, sector, 1, buf.as_ptr()) {
                     Ok(()) => 0,
                     Err(_) => -1,
+                }
+            })
+    }
+
+    fn blk_max_sectors(&self) -> u16 {
+        NVME_MAX_SECTORS_PER_CMD
+    }
+
+    fn blk_read_multi(&mut self, sector: u64, buf: &mut [u8]) -> i32 {
+        let count = match nvme_batch_count(buf.len()) {
+            Ok(count) => count,
+            Err(err) => return err.as_i32(),
+        };
+        let Some(end) = sector.checked_add(u64::from(count)) else {
+            return KernelError::InvalidArgument.as_i32();
+        };
+        if end > self.total_sectors {
+            return KernelError::InvalidArgument.as_i32();
+        }
+        let mut controllers = NVME_CONTROLLERS.lock();
+        controllers
+            .get_mut(self.controller_index)
+            .map_or(KernelError::Io.as_i32(), |controller| {
+                match controller.read(self.namespace_id, sector, count, buf.as_mut_ptr()) {
+                    Ok(()) => 0,
+                    Err(_) => KernelError::Io.as_i32(),
+                }
+            })
+    }
+
+    fn blk_write_multi(&mut self, sector: u64, buf: &[u8]) -> i32 {
+        let count = match nvme_batch_count(buf.len()) {
+            Ok(count) => count,
+            Err(err) => return err.as_i32(),
+        };
+        let Some(end) = sector.checked_add(u64::from(count)) else {
+            return KernelError::InvalidArgument.as_i32();
+        };
+        if end > self.total_sectors {
+            return KernelError::InvalidArgument.as_i32();
+        }
+        let mut controllers = NVME_CONTROLLERS.lock();
+        controllers
+            .get_mut(self.controller_index)
+            .map_or(KernelError::Io.as_i32(), |controller| {
+                match controller.write(self.namespace_id, sector, count, buf.as_ptr()) {
+                    Ok(()) => 0,
+                    Err(_) => KernelError::Io.as_i32(),
                 }
             })
     }
@@ -1259,6 +1333,19 @@ impl BlockDevice for NvmeBlockDevice {
     fn blk_total_sectors(&self) -> u64 {
         self.total_sectors
     }
+}
+
+/// 校验 `NVMe` 批量缓冲区长度并返回扇区数.
+fn nvme_batch_count(len: usize) -> Result<u16, KernelError> {
+    if len == 0 || !len.is_multiple_of(SECTOR_SIZE) {
+        return Err(KernelError::InvalidArgument);
+    }
+    let count = len / SECTOR_SIZE;
+    let max = usize::from(NVME_MAX_SECTORS_PER_CMD);
+    if count > max {
+        return Err(KernelError::InvalidArgument);
+    }
+    Ok(crate::functions::intcast::low_u16_from_usize(count))
 }
 
 // ============================================================================
@@ -1290,6 +1377,22 @@ mod tests {
         assert_eq!(qp.id(), 0);
         assert_eq!(qp.depth(), 64);
         assert!(!qp.is_created());
+    }
+
+    #[test]
+    fn test_nvme_batch_count_contract() {
+        assert_eq!(nvme_batch_count(512), Ok(1));
+        assert_eq!(nvme_batch_count(512 * 2), Ok(2));
+        assert_eq!(
+            nvme_batch_count(usize::from(NVME_MAX_SECTORS_PER_CMD) * 512),
+            Ok(NVME_MAX_SECTORS_PER_CMD)
+        );
+        assert_eq!(nvme_batch_count(0), Err(KernelError::InvalidArgument));
+        assert_eq!(nvme_batch_count(513), Err(KernelError::InvalidArgument));
+        assert_eq!(
+            nvme_batch_count((usize::from(NVME_MAX_SECTORS_PER_CMD) + 1) * 512),
+            Err(KernelError::InvalidArgument)
+        );
     }
 
     // §6.4 storage 专项 0 号子步: identify 解析 (从 privileged 迁业务) 纯函数测试
@@ -1350,5 +1453,14 @@ mod tests {
     fn test_parse_identify_namespace_short_buffer() {
         let data = [0u8; 100]; // 不足 192
         assert!(parse_identify_namespace(&data).is_none());
+    }
+
+    #[test]
+    fn test_valid_sector_buf_contract() {
+        assert!(valid_sector_buf(512));
+        assert!(valid_sector_buf(1024));
+        assert!(!valid_sector_buf(0));
+        assert!(!valid_sector_buf(256));
+        assert!(!valid_sector_buf(513));
     }
 }
