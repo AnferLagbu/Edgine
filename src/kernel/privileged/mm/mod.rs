@@ -223,10 +223,10 @@ pub use vmm::Aarch64Vmm as Vmm;
 
 /// 全局分配器尾随元数据布局算式 (对齐偏移 / 页数, host 可单测)
 pub mod alloc_meta;
-/// MM-01: 匿名 `MAP_SHARED` 共享页对象.
-pub mod anon_shared;
 /// T-02: 物理页帧分配决策 trait
 pub mod alloc_trait;
+/// MM-01: 匿名 `MAP_SHARED` 共享页对象.
+pub mod anon_shared;
 pub mod api;
 pub mod arch;
 pub mod copy_user;
