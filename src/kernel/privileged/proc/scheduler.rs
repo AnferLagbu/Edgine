@@ -1499,6 +1499,14 @@ impl Scheduler {
         };
 
         if next == current_pid {
+            // 本轮不换栈也必须恢复"在核即 Running"的状态: 当前任务可能在
+            // `block()` 之后、进入本函数之前被唤醒路径 `unblock` 成 Ready,
+            // 此时 `pick_next_task` 仍会选中它. 若快路径直接返回而不落 Running,
+            // 后续 `block()` 会因 Ready→Blocked 不在状态机白名单而静默失败,
+            // 表现为阻塞 syscall 立即返回 EAGAIN.
+            if current_pid != 0 {
+                PROCESS_TABLE.with_process(current_pid, Self::restore_current_running);
+            }
             if saved_flags & 0x200 != 0 {
                 crate::arch!(interrupt_enable());
             }
@@ -1611,6 +1619,17 @@ impl Scheduler {
             next,
             current_pid,
         ))
+    }
+
+    /// 把仍在核上的当前任务从 `Ready` 复位为 `Running`.
+    ///
+    /// `unblock` 可能在本任务执行 `block()` 之后、真正切栈之前把它标成
+    /// `Ready`; 此时快路径不换栈, 但必须在核身份保持不变. 只恢复 `Ready`,
+    /// 不把 `Blocked` / `Zombie` 等不可运行状态误抬回 `Running`.
+    fn restore_current_running(process: &Process) {
+        if process.get_state() == ProcessState::Ready {
+            let _ = process.set_state_safe(ProcessState::Running);
+        }
     }
 
     /// 按 DL → RT → EEVDF → 负载均衡 → idle 兜底 的顺序选出下一个任务.
@@ -3534,7 +3553,7 @@ pub(crate) fn redispatch_diag_iret() {
 
 #[cfg(test)]
 mod redispatch_tests {
-    use super::{AtomicU64, Ordering, ProcessState, REDISPATCH_PRINT_BUDGET, Scheduler};
+    use super::{AtomicU64, Ordering, Process, ProcessState, REDISPATCH_PRINT_BUDGET, Scheduler};
 
     #[test]
     fn emit_filters_runnable_state_and_bounds_budget() {
@@ -3554,6 +3573,24 @@ mod redispatch_tests {
             !Scheduler::redispatch_emit(&BUDGET, "test", 1, 1, ProcessState::Terminated, true),
             "预算耗尽后同一站点不再发射"
         );
+    }
+
+    #[test]
+    fn same_task_fast_path_restores_ready_to_running() {
+        let process = Process::new(9001, "fastpath-ready", None);
+        assert!(process.set_state_safe(ProcessState::Ready).is_ok());
+        Scheduler::restore_current_running(&process);
+        assert_eq!(process.get_state(), ProcessState::Running);
+    }
+
+    #[test]
+    fn same_task_fast_path_does_not_revive_blocked() {
+        let process = Process::new(9002, "fastpath-blocked", None);
+        assert!(process.set_state_safe(ProcessState::Ready).is_ok());
+        assert!(process.set_state_safe(ProcessState::Running).is_ok());
+        assert!(process.set_state_safe(ProcessState::Blocked).is_ok());
+        Scheduler::restore_current_running(&process);
+        assert_eq!(process.get_state(), ProcessState::Blocked);
     }
 
     #[test]
