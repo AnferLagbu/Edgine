@@ -524,6 +524,22 @@ impl EgfsSpa {
             );
             return rc;
         }
+        // 块层写完成只代表请求已交给驱动; uberblock 是本轮提交的根,
+        // 必须再下发一次持久化屏障, 才能把 sync 成功与设备缓存分离.
+        let flush_rc = self
+            .sector_io_target()
+            .map_or(KernelError::NotInitialized.as_i32(), |(drive, _)| {
+                block::hdd_flush(drive)
+            });
+        if flush_rc != 0 {
+            crate::slog_err!(
+                FS,
+                "[EGFS] uberblock 持久化屏障失败: sector={} rc={}",
+                sector,
+                flush_rc
+            );
+            return flush_rc;
+        }
         self.last_sync_time
             .store(crate::arch!(timestamp()), Ordering::Relaxed);
         0

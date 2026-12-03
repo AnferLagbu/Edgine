@@ -1,8 +1,8 @@
 use crate::klog_info;
 use crate::klog_warn;
 use crate::privileged::egdf::{
-    BlockDevice, EGDFProto, egdf_blk_is_present, egdf_blk_read, egdf_blk_total_sectors,
-    egdf_blk_write, egdf_find_by_id, egdf_find_by_name,
+    BlockDevice, EGDFProto, egdf_blk_flush, egdf_blk_is_present, egdf_blk_read,
+    egdf_blk_total_sectors, egdf_blk_write, egdf_find_by_id, egdf_find_by_name,
 };
 use crate::privileged::egdf::{
     devtree_children, devtree_get_node, devtree_walk, register_block_device,
@@ -241,6 +241,16 @@ impl BlockDevice for CompositeBlockDevice {
                 0
             }
         }
+    }
+
+    fn blk_flush(&mut self) -> i32 {
+        for &drive in &self.child_drives[..self.child_count as usize] {
+            let ret = egdf_blk_flush(drive);
+            if ret != 0 {
+                return ret;
+            }
+        }
+        0
     }
 
     fn blk_is_present(&self) -> bool {

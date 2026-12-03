@@ -34,6 +34,12 @@ pub fn hdd_write_sector(drive: u8, sector: u64, buf: &[u8]) -> i32 {
     crate::privileged::egdf::egdf_blk_write(drive, sector, buf)
 }
 
+/// 向指定块设备下发持久化屏障, 返回 0 表示成功
+#[must_use]
+pub fn hdd_flush(drive: u8) -> i32 {
+    crate::privileged::egdf::egdf_blk_flush(drive)
+}
+
 /// 查询指定块设备是否在位
 #[must_use]
 pub fn hdd_is_present(drive: u8) -> bool {

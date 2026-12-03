@@ -720,25 +720,38 @@ impl AhciPort {
         byte_count: u32,
         is_write: bool,
     ) -> Result<(), AhciError> {
+        self.submit_command(hba, fis, Some((buffer_phys, byte_count)), is_write)
+    }
+
+    /// 提交一条命令; `data` 为 `None` 时使用 PRDTL=0, 不下发数据阶段.
+    fn submit_command(
+        &mut self,
+        hba: &AhciHba,
+        fis: &H2dFis,
+        data: Option<(u64, u32)>,
+        is_write: bool,
+    ) -> Result<(), AhciError> {
         let Some(dma) = self.dma.as_ref() else {
             return Err(AhciError);
         };
 
         let slot = 0u32; // 使用 slot 0
 
-        // 1. 填充命令表: H2D FIS + PRDT
+        // 1. 填充命令表: H2D FIS + 可选 PRDT
         crate::privileged::driver::storage::ahci_fill_h2d_fis(
             dma.cmd_table_virt,
             core::ptr::from_ref(fis).cast::<u8>() as usize,
             core::mem::size_of::<H2dFis>(),
         );
-        crate::privileged::driver::storage::ahci_fill_prdt(
-            dma.cmd_table_virt,
-            0,
-            buffer_phys,
-            byte_count,
-            true, // IOC
-        );
+        if let Some((buffer_phys, byte_count)) = data {
+            crate::privileged::driver::storage::ahci_fill_prdt(
+                dma.cmd_table_virt,
+                0,
+                buffer_phys,
+                byte_count,
+                true, // IOC
+            );
+        }
 
         // 2. 填充命令头
         crate::privileged::driver::storage::ahci_fill_cmd_header(
@@ -746,7 +759,7 @@ impl AhciPort {
             slot,
             5, // FIS length = 5 DWORDs
             is_write,
-            1, // PRDTL = 1 entry
+            u16::from(data.is_some()), // PRDTL
             dma.cmd_table_phys,
         );
 
@@ -894,6 +907,20 @@ impl AhciPort {
         let fis = H2dFis::write_dma(lba, count);
 
         self.submit_dma_command(hba, &fis, buf_dma_addr, byte_count, true)
+    }
+
+    /// 下发 ATA FLUSH CACHE (0xE7), 无数据阶段.
+    ///
+    /// # Errors
+    ///
+    /// - 端口未初始化或设备未就绪时返回 [`AhciError`]
+    /// - 命令提交超时、传输错误 (TFE) 或端口出错时返回 [`AhciError`]
+    pub fn flush(&mut self, hba: &AhciHba) -> Result<(), AhciError> {
+        if !self.port_initialized || !self.device_present {
+            return Err(AhciError);
+        }
+        let fis = H2dFis::flush_cache();
+        self.submit_command(hba, &fis, None, false)
     }
 
     /// ATA IDENTIFY DEVICE (0xEC, PIO-in 经 PRDT 传输)
@@ -1302,6 +1329,8 @@ pub struct AhciBlockDevice {
     port_index: usize,
     /// 缓存的磁盘容量 (512 字节扇区数)
     total_sectors: u64,
+    /// IDENTIFY 判定的旋转介质
+    rotational: bool,
 }
 
 impl AhciBlockDevice {
@@ -1318,7 +1347,7 @@ impl AhciBlockDevice {
             }
         }
 
-        let total_sectors = Self::probe_disk_size(controller_index, port_index);
+        let (total_sectors, rotational) = Self::probe_disk_info(controller_index, port_index);
         if total_sectors == 0 {
             return None;
         }
@@ -1327,34 +1356,38 @@ impl AhciBlockDevice {
             controller_index,
             port_index,
             total_sectors,
+            rotational,
         })
     }
 
-    /// 探测 AHCI 磁盘容量 (ATA IDENTIFY DEVICE, word 100-103)
+    /// 探测 AHCI 磁盘容量与旋转介质 (ATA IDENTIFY DEVICE).
     ///
     /// 单命令直读容量, 取代二分探测 (二分需读越界 LBA 触发设备错误,
     /// TCG 下 24 次命令 × 5M 自旋超时 ≈ 50s, 首次带盘冒烟实证)。
     /// word 100-103 (字节偏移 200..208 LE, u48 有效) 按 de facto 语义
-    /// 取总扇区数 (Linux `ata_id_u64(id,100)` 直接作 `n_sectors`)。
-    fn probe_disk_size(ci: usize, pi: usize) -> u64 {
+    /// 取总扇区数 (Linux `ata_id_u64(id,100)` 直接作 `n_sectors`);
+    /// word 217 (字节偏移 434..436 LE) 为 1 表示非旋转介质。
+    fn probe_disk_info(ci: usize, pi: usize) -> (u64, bool) {
         let mut controllers = AHCI_CONTROLLERS.lock();
         let Some(controller) = controllers.get_mut(ci) else {
-            return 0;
+            return (0, false);
         };
         let Some((port, hba)) = controller.split_port_hba(pi) else {
-            return 0;
+            return (0, false);
         };
 
         let mut buf = [0u8; SECTOR_SIZE];
         if port.identify(hba, buf.as_mut_ptr()).is_err() {
-            return 0;
+            return (0, false);
         }
 
         let mut raw = [0u8; 8];
         raw.copy_from_slice(&buf[200..208]);
         // word100-103 按 de facto 语义 = 总扇区数 (Linux ata_id_u64(id,100)
         // 直接作 n_sectors, QEMU 写 nb_sectors); 不做 +1, 否则末扇区越界
-        u64::from_le_bytes(raw) & 0x0000_FFFF_FFFF_FFFF
+        let total_sectors = u64::from_le_bytes(raw) & 0x0000_FFFF_FFFF_FFFF;
+        let rotation = u16::from_le_bytes([buf[434], buf[435]]);
+        (total_sectors, rotation != 1)
     }
 }
 
@@ -1463,6 +1496,24 @@ impl BlockDevice for AhciBlockDevice {
 
     fn blk_total_sectors(&self) -> u64 {
         self.total_sectors
+    }
+
+    fn blk_flush(&mut self) -> i32 {
+        let mut controllers = AHCI_CONTROLLERS.lock();
+        let Some(controller) = controllers.get_mut(self.controller_index) else {
+            return KernelError::Io.as_i32();
+        };
+        let Some((port, hba)) = controller.split_port_hba(self.port_index) else {
+            return KernelError::Io.as_i32();
+        };
+        match port.flush(hba) {
+            Ok(()) => 0,
+            Err(_) => KernelError::Io.as_i32(),
+        }
+    }
+
+    fn blk_is_rotational(&self) -> bool {
+        self.rotational
     }
 }
 

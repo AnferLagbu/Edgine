@@ -124,6 +124,15 @@ const ATA_TIMEOUT_MS: u64 = 1_000;
 // 设备状态结构体
 // ============================================================================
 
+/// ATA 介质旋转类型 (IDENTIFY word 217).
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+pub enum AtaRotation {
+    /// 旋转介质 (机械盘或未报告).
+    Rotational,
+    /// 非旋转介质 (SSD).
+    NonRotational,
+}
+
 /// ATA 驱动器状态
 #[derive(Debug, Clone, Copy)]
 pub struct AtaDevice {
@@ -137,6 +146,8 @@ pub struct AtaDevice {
     pub total_sectors: u64,
     /// IDENTIFY 是否声明支持 LBA48 寻址
     pub lba48: bool,
+    /// 介质旋转类型 (IDENTIFY word 217 == 1 表示非旋转)
+    pub rotation: AtaRotation,
 }
 
 impl Default for AtaDevice {
@@ -147,6 +158,7 @@ impl Default for AtaDevice {
             channel: 0,
             total_sectors: 0,
             lba48: false,
+            rotation: AtaRotation::Rotational,
         }
     }
 }
@@ -307,6 +319,15 @@ fn identify_lba48_supported(words: &[u16; WORDS_PER_SECTOR]) -> bool {
     words[83] & (1 << 10) != 0
 }
 
+/// IDENTIFY word 217: `1` 表示非旋转介质 (SSD); 未报告 (0) 按旋转盘保守处理.
+fn identify_rotation(words: &[u16; WORDS_PER_SECTOR]) -> AtaRotation {
+    if words[216] == 1 {
+        AtaRotation::NonRotational
+    } else {
+        AtaRotation::Rotational
+    }
+}
+
 /// 探测单个驱动器 (IDENTIFY DEVICE), 返回其状态与容量
 fn probe_drive(io: &IoPort, ctrl: &IoPort, slave: bool, channel: u8) -> AtaDevice {
     let mut device = AtaDevice {
@@ -315,6 +336,7 @@ fn probe_drive(io: &IoPort, ctrl: &IoPort, slave: bool, channel: u8) -> AtaDevic
         channel,
         total_sectors: 0,
         lba48: false,
+        rotation: AtaRotation::Rotational,
     };
 
     if select_drive(io, ctrl, slave).is_err() {
@@ -356,6 +378,7 @@ fn probe_drive(io: &IoPort, ctrl: &IoPort, slave: bool, channel: u8) -> AtaDevic
 
     device.lba48 = identify_lba48_supported(&words);
     device.total_sectors = identify_capacity(&words, device.lba48);
+    device.rotation = identify_rotation(&words);
     device.present = true;
     device
 }
@@ -524,6 +547,21 @@ impl AtaController {
         Ok(device)
     }
 
+    /// 刷新指定驱动器的写缓存 (FLUSH CACHE).
+    ///
+    /// 只校验驱动器在位, 不涉及 LBA; 命令失败/超时返回 `Err`.
+    /// # Errors
+    /// 驱动器不存在或设备忙/故障/超时时返回 `Err`.
+    pub fn flush(&self, drive: u8) -> Result<(), AtaError> {
+        let device = self.devices.get(drive as usize).ok_or(AtaError)?;
+        if !device.present {
+            return Err(AtaError);
+        }
+        let (io, ctrl) = self.ports_for_drive(drive);
+        select_drive(io, ctrl, (drive & 0x01) != 0)?;
+        flush_cache(io, ctrl)
+    }
+
     /// 读取多个连续扇区 (每扇区 512 字节)
     ///
     /// LBA 与结束地址都小于 2^28 时走 LBA28 命令, 否则走 LBA48; 设备未声明
@@ -659,6 +697,8 @@ pub struct AtaBlockDevice {
     drive: u8,
     /// 缓存的磁盘容量 (512 字节扇区数)
     total_sectors: u64,
+    /// IDENTIFY 判定的旋转介质
+    rotational: bool,
 }
 
 impl AtaBlockDevice {
@@ -666,13 +706,17 @@ impl AtaBlockDevice {
     ///
     /// 驱动器不存在或容量探测为 0 时返回 `None`。
     pub fn new(drive: u8) -> Option<Self> {
-        let total_sectors = {
+        let (total_sectors, rotational) = {
             let controllers = ATA_CONTROLLERS.lock();
             let controller = controllers.first()?;
             if !controller.disk_present(drive) {
                 return None;
             }
-            controller.total_sectors(drive)
+            let rotational = controller
+                .devices
+                .get(drive as usize)
+                .is_some_and(|device| device.rotation == AtaRotation::Rotational);
+            (controller.total_sectors(drive), rotational)
         };
 
         if total_sectors == 0 {
@@ -682,6 +726,7 @@ impl AtaBlockDevice {
         Some(Self {
             drive,
             total_sectors,
+            rotational,
         })
     }
 }
@@ -779,8 +824,23 @@ impl BlockDevice for AtaBlockDevice {
             .is_some_and(|controller| controller.disk_present(self.drive))
     }
 
+    fn blk_flush(&mut self) -> i32 {
+        let controllers = ATA_CONTROLLERS.lock();
+        let Some(controller) = controllers.first() else {
+            return KernelError::Io.as_i32();
+        };
+        match controller.flush(self.drive) {
+            Ok(()) => 0,
+            Err(_) => KernelError::Io.as_i32(),
+        }
+    }
+
     fn blk_total_sectors(&self) -> u64 {
         self.total_sectors
+    }
+
+    fn blk_is_rotational(&self) -> bool {
+        self.rotational
     }
 }
 
@@ -878,6 +938,27 @@ mod tests {
     }
 
     #[test]
+    fn test_identify_rotational_word() {
+        let mut words = [0u16; WORDS_PER_SECTOR];
+        assert!(
+            identify_rotation(&words) == AtaRotation::Rotational,
+            "word 217 未报告时按机械盘保守处理"
+        );
+        words[216] = 1;
+        assert_eq!(
+            identify_rotation(&words),
+            AtaRotation::NonRotational,
+            "word 217 == 1 表示非旋转介质"
+        );
+        words[216] = 7200;
+        assert_eq!(
+            identify_rotation(&words),
+            AtaRotation::Rotational,
+            "转速值表示旋转介质"
+        );
+    }
+
+    #[test]
     fn test_lba48_high_bytes() {
         assert_eq!(lba48_high_bytes(0x0000_0123_4567_89AB), [0x45, 0x23, 0x01]);
         assert_eq!(lba48_high_bytes(0x0000_FFFF_FFFF_FFFF), [0xFF, 0xFF, 0xFF]);
@@ -922,6 +1003,7 @@ mod tests {
             channel: 0,
             total_sectors: LBA28_SECTOR_LIMIT + 1,
             lba48: false,
+            rotation: AtaRotation::Rotational,
         };
 
         // 容量内但超过 LBA28 寻址范围: 无 LBA48 必须拒绝, 不能回绕

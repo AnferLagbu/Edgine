@@ -235,6 +235,17 @@ impl H2dFis {
         fis
     }
 
+    /// 创建 FLUSH CACHE FIS (无数据阶段).
+    #[must_use]
+    pub fn flush_cache() -> Self {
+        let mut fis = Self::new();
+        fis.fis_type = 0x27;
+        fis.flags = 0x80;
+        fis.command = 0xE7;
+        fis.device = 0x40;
+        fis
+    }
+
     /// 创建Identify FIS
     #[must_use]
     pub fn identify() -> Self {
@@ -270,6 +281,14 @@ mod tests {
         assert_eq!(fis.fis_type, 0x27);
         assert_eq!(fis.command, 0x35);
         assert_eq!(fis.count0, 16);
+    }
+
+    #[test]
+    fn test_h2d_fis_flush() {
+        let fis = H2dFis::flush_cache();
+        assert_eq!(fis.fis_type, 0x27);
+        assert_eq!(fis.command, 0xE7);
+        assert_eq!(fis.count0, 0);
     }
 
     #[test]

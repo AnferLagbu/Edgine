@@ -186,6 +186,20 @@ pub trait BlockDevice: Send + Sync {
     fn blk_is_composite(&self) -> bool {
         false
     }
+    /// 是否为旋转介质 (机械盘).
+    ///
+    /// 默认 `false`; ATA/AHCI 按 IDENTIFY word 217 覆盖. 该能力在注册时
+    /// 只读一次, 用于固定 `deadline` / `none` 策略, 不在 I/O 路径查询.
+    fn blk_is_rotational(&self) -> bool {
+        false
+    }
+    /// 持久化屏障; 默认视为设备无易失缓存, 成功返回 0.
+    ///
+    /// 块层 `Flush` 请求负责队列屏障顺序; 驱动若存在易失写缓存, 必须
+    /// 覆盖本方法并在此真正下发 FLUSH CACHE.
+    fn blk_flush(&mut self) -> i32 {
+        0
+    }
 }
 
 /// 校验批量缓冲区长度并返回扇区数.
@@ -762,6 +776,19 @@ pub fn egdf_blk_write(drive: u8, sector: u64, buf: &[u8]) -> i32 {
         Err(error) => return error.as_i32(),
     };
     block.write(sector, buf)
+}
+
+/// 通过 EGDF 下发块设备持久化屏障.
+///
+/// 队列保证调用前已提交的写先完成, 且屏障完成前不放行其后提交的请求;
+/// 是否真正下发设备 FLUSH 由 `BlockDevice::blk_flush` 决定.
+#[must_use]
+pub fn egdf_blk_flush(drive: u8) -> i32 {
+    let block = match lookup_block_handle(drive) {
+        Ok(block) => block,
+        Err(error) => return error.as_i32(),
+    };
+    block.flush()
 }
 
 /// 通过 EGDF 连续读取多个扇区 (每扇区 512 字节)。

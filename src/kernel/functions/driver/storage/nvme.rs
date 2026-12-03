@@ -1056,6 +1056,18 @@ impl NvmeController {
         self.submit_io_cmd(cmd)
     }
 
+    /// 刷新指定命名空间的写缓存 (`NVMe` Flush, opcode 0x00).
+    ///
+    /// # Errors
+    ///
+    /// 控制器未初始化、队列满、超时或控制器报错时返回 [`NvmeError`]。
+    pub fn flush(&mut self, nsid: u32) -> Result<(), NvmeError> {
+        if !self.initialized {
+            return Err(NvmeError);
+        }
+        self.submit_io_cmd(fw_nvme::NvmeCommand::flush(nsid))
+    }
+
     // ── 查询 API ──
 
     /// 命名空间数量
@@ -1328,6 +1340,18 @@ impl BlockDevice for NvmeBlockDevice {
                 && self.namespace_id <= c.namespace_count()
                 && c.namespace_size() > 0
         })
+    }
+
+    fn blk_flush(&mut self) -> i32 {
+        let mut controllers = NVME_CONTROLLERS.lock();
+        controllers
+            .get_mut(self.controller_index)
+            .map_or(KernelError::Io.as_i32(), |controller| {
+                match controller.flush(self.namespace_id) {
+                    Ok(()) => 0,
+                    Err(_) => KernelError::Io.as_i32(),
+                }
+            })
     }
 
     fn blk_total_sectors(&self) -> u64 {

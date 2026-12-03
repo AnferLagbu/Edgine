@@ -187,6 +187,28 @@ impl NvmeCommand {
         }
     }
 
+    /// 创建 Flush 命令 (刷新指定命名空间的写缓存)
+    #[must_use]
+    pub fn flush(nsid: u32) -> Self {
+        Self {
+            opcode: NvmeNvmOpcode::Flush as u8,
+            flags: 0,
+            cid: 0,
+            nsid,
+            cdw2: 0,
+            cdw3: 0,
+            mptr: 0,
+            prp1: 0,
+            prp2: 0,
+            cdw10: 0,
+            cdw11: 0,
+            cdw12: 0,
+            cdw13: 0,
+            cdw14: 0,
+            cdw15: 0,
+        }
+    }
+
     /// 创建 Identify 命令
     #[must_use]
     pub fn identify(nsid: u32, cns: u8, prp1: u64) -> Self {
@@ -323,6 +345,14 @@ mod tests {
         assert_eq!({ cmd.opcode }, NvmeNvmOpcode::Write as u8);
         assert_eq!({ cmd.cdw10 }, 100);
         assert_eq!({ cmd.cdw12 }, 7); // 8 NLB -> 7
+    }
+
+    #[test]
+    fn test_nvme_command_flush() {
+        let cmd = NvmeCommand::flush(1);
+        assert_eq!({ cmd.opcode }, NvmeNvmOpcode::Flush as u8);
+        assert_eq!({ cmd.nsid }, 1);
+        assert_eq!({ cmd.prp1 }, 0);
     }
 
     #[test]

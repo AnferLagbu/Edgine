@@ -1,4 +1,4 @@
-//! EGDF 块设备请求队列与驱动句柄 (B-02).
+//! EGDF 块设备请求队列、调度策略与驱动句柄 (B-02/B-03).
 //!
 //! 本模块只做三件事:
 //! - 每设备一个 `BlockQueue`: 保存待执行请求, 选出一个 runner 串行执行;
@@ -6,10 +6,12 @@
 //! - [`BlockHandle`]: 把 "队列 + 驱动互斥 + 能力快照" 绑成一个稳定句柄,
 //!   供 EGDF 在释放 `EGDF_DEVICES` 锁后使用.
 //!
-//! 当前策略是 `none` (FIFO, 不重排). B-03 的 `deadline` 只需替换
-//! `BlockQueueInner::pick_next` 的选择逻辑, 不改 EGDF 入口.
+//! 调度策略在注册时按设备能力固定: SSD/NVMe/未知非旋转介质用 `none`
+//! (FIFO), 机械盘用 `deadline` (读/写 LBA 树 + 截止期 FIFO + C-LOOK
+//! 批内方向 + 写饥饿守卫 + Flush 屏障). 策略只重排等待队列, 不抢占
+//! 已下发给驱动的请求; 单 runner 仍是唯一的执行者.
 
-use alloc::collections::VecDeque;
+use alloc::collections::{BTreeMap, VecDeque};
 use alloc::sync::Arc;
 use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
 
@@ -19,9 +21,17 @@ use crate::privileged::proc::{
     BlockReason, process_get_current_pid, scheduler_block, scheduler_unblock, scheduler_yield_ex,
 };
 use crate::privileged::sync::{IrqSpinLock, Mutex, in_irq_context};
+use crate::privileged::timer::get_time_ms;
 
 /// 每设备队列的最大未完成请求数 (含在飞请求).
 pub(crate) const BLOCK_QUEUE_DEPTH: usize = 256;
+
+/// 读请求的默认截止期 (毫秒).
+const DEADLINE_READ_MS: u64 = 500;
+/// 写请求的默认截止期 (毫秒).
+const DEADLINE_WRITE_MS: u64 = 5_000;
+/// 连续放行多少个读后强制放行一个写 (写饥饿守卫).
+const DEADLINE_READ_BATCH: usize = 16;
 
 /// 块请求操作类型.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -30,6 +40,17 @@ pub(crate) enum BlockOp {
     Read,
     /// 写.
     Write,
+    /// 持久化屏障: 等待此前所有写完成后下发设备 flush.
+    Flush,
+}
+
+/// 块设备调度策略 (注册时固定, 不做运行时切换).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum BlockPolicy {
+    /// 提交顺序, 不重排.
+    None,
+    /// 机械盘 deadline 精简版.
+    Deadline,
 }
 
 /// 完成对象: runner 与同步调用者之间唯一的交接面.
@@ -124,13 +145,375 @@ pub(crate) struct BlockRequest {
     pub(crate) buf_addr: usize,
     /// 缓冲区字节数, 必须是 512 的整数倍.
     pub(crate) buf_len: usize,
+    /// 截止期 (毫秒); `Flush` 也记录, 但正常路径由屏障规则优先处理.
+    pub(crate) deadline_ms: u64,
     /// 完成对象.
     pub(crate) completion: Arc<BlockCompletion>,
 }
 
-/// 每设备请求队列 (FIFO, 单 runner).
+/// `deadline` 的到期候选; 只携带选择所需的只读字段.
+#[derive(Clone, Copy)]
+struct DeadlineCandidate {
+    op: BlockOp,
+    lba: u64,
+    id: u64,
+    deadline_ms: u64,
+}
+
+/// 机械盘 `deadline` 精简队列.
+///
+/// 读/写各一棵 `lba -> FIFO` 的 `BTreeMap`; 同一 LBA 的请求仍按提交
+/// 顺序留在 FIFO 内。`*_expiry` 只做 "最早到期" 索引, 不复制请求体。
+/// `read_cursor` / `write_cursor` 是 C-LOOK 的单向扫描指针:
+/// 从当前 LBA 向上找, 到顶后回卷到最小 LBA。
+struct DeadlineQueue {
+    reads: BTreeMap<u64, VecDeque<BlockRequest>>,
+    writes: BTreeMap<u64, VecDeque<BlockRequest>>,
+    flushes: VecDeque<BlockRequest>,
+    read_expiry: BTreeMap<(u64, u64), u64>,
+    write_expiry: BTreeMap<(u64, u64), u64>,
+    read_cursor: u64,
+    write_cursor: u64,
+    reads_since_write: usize,
+    len: usize,
+}
+
+impl DeadlineQueue {
+    fn new() -> Self {
+        Self {
+            reads: BTreeMap::new(),
+            writes: BTreeMap::new(),
+            flushes: VecDeque::new(),
+            read_expiry: BTreeMap::new(),
+            write_expiry: BTreeMap::new(),
+            read_cursor: 0,
+            write_cursor: 0,
+            reads_since_write: 0,
+            len: 0,
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    fn map(&self, op: BlockOp) -> &BTreeMap<u64, VecDeque<BlockRequest>> {
+        debug_assert!(matches!(op, BlockOp::Read | BlockOp::Write));
+        if op == BlockOp::Write {
+            &self.writes
+        } else {
+            &self.reads
+        }
+    }
+
+    fn map_mut(&mut self, op: BlockOp) -> &mut BTreeMap<u64, VecDeque<BlockRequest>> {
+        debug_assert!(matches!(op, BlockOp::Read | BlockOp::Write));
+        if op == BlockOp::Write {
+            &mut self.writes
+        } else {
+            &mut self.reads
+        }
+    }
+
+    fn expiry(&self, op: BlockOp) -> &BTreeMap<(u64, u64), u64> {
+        debug_assert!(matches!(op, BlockOp::Read | BlockOp::Write));
+        if op == BlockOp::Write {
+            &self.write_expiry
+        } else {
+            &self.read_expiry
+        }
+    }
+
+    fn expiry_mut(&mut self, op: BlockOp) -> &mut BTreeMap<(u64, u64), u64> {
+        debug_assert!(matches!(op, BlockOp::Read | BlockOp::Write));
+        if op == BlockOp::Write {
+            &mut self.write_expiry
+        } else {
+            &mut self.read_expiry
+        }
+    }
+
+    fn push(&mut self, request: BlockRequest) {
+        let id = request.id;
+        let deadline_ms = request.deadline_ms;
+        match request.op {
+            BlockOp::Read | BlockOp::Write => {
+                let op = request.op;
+                let lba = request.lba;
+                self.map_mut(op).entry(lba).or_default().push_back(request);
+                self.expiry_mut(op).insert((deadline_ms, id), lba);
+            }
+            BlockOp::Flush => self.flushes.push_back(request),
+        }
+        self.len = self.len.saturating_add(1);
+    }
+
+    /// 同一区间上是否还有更早提交的读/写; 有则当前请求不能越过它.
+    ///
+    /// 判定按半开区间 `[lba, lba + sectors)` 做重叠检查, 不只比较起始
+    /// LBA; 这是 B-00 模型冻结的依赖口径. 队列深度固定 256, 线性扫描
+    /// 有界, 且选择路径不持有驱动锁.
+    fn blocked_by_earlier(&self, request: &BlockRequest) -> bool {
+        let end = request
+            .lba
+            .saturating_add(u64::from(request.sectors.max(1)));
+        self.reads
+            .values()
+            .chain(self.writes.values())
+            .any(|queue| {
+                queue.iter().any(|other| {
+                    let other_end = other.lba.saturating_add(u64::from(other.sectors.max(1)));
+                    other.id < request.id && other.lba < end && request.lba < other_end
+                })
+            })
+    }
+
+    /// 取某 op 在 LBA 上的队首; 只应由 `peek_ready` 选中的请求调用.
+    fn take_front(&mut self, op: BlockOp, lba: u64) -> Option<BlockRequest> {
+        let request = {
+            let map = self.map_mut(op);
+            let queue = map.get_mut(&lba)?;
+            let request = queue.pop_front()?;
+            if queue.is_empty() {
+                map.remove(&lba);
+            }
+            request
+        };
+        self.expiry_mut(op)
+            .remove(&(request.deadline_ms, request.id));
+        self.len = self.len.saturating_sub(1);
+        let next = lba.saturating_add(u64::from(request.sectors.max(1)));
+        match op {
+            BlockOp::Read => self.read_cursor = next,
+            BlockOp::Write => self.write_cursor = next,
+            BlockOp::Flush => {}
+        }
+        Some(request)
+    }
+
+    /// 从 cursor 开始找同 op 的队首, 到顶后回卷. 只返回可直接执行的 LBA.
+    fn peek_ready(&self, op: BlockOp, cursor: u64, max_seq: u64) -> Option<u64> {
+        let map = self.map(op);
+        for &lba in map
+            .range(cursor..)
+            .map(|(lba, _)| lba)
+            .chain(map.range(..cursor).map(|(lba, _)| lba))
+        {
+            let Some(front) = map.get(&lba).and_then(VecDeque::front) else {
+                continue;
+            };
+            if front.id >= max_seq || self.blocked_by_earlier(front) {
+                continue;
+            }
+            return Some(lba);
+        }
+        None
+    }
+
+    /// 某个 op 中最早到期且可执行的请求.
+    fn expired_in(&self, op: BlockOp, now: u64, max_seq: u64) -> Option<DeadlineCandidate> {
+        for (&(deadline_ms, id), &lba) in self.expiry(op).range(..=(now, u64::MAX)) {
+            if id >= max_seq {
+                continue;
+            }
+            let Some(front) = self.map(op).get(&lba).and_then(VecDeque::front) else {
+                continue;
+            };
+            if front.id != id || self.blocked_by_earlier(front) {
+                continue;
+            }
+            return Some(DeadlineCandidate {
+                op,
+                lba,
+                id,
+                deadline_ms,
+            });
+        }
+        None
+    }
+
+    fn pick_expired(&self, now: u64, max_seq: u64) -> Option<DeadlineCandidate> {
+        match (
+            self.expired_in(BlockOp::Read, now, max_seq),
+            self.expired_in(BlockOp::Write, now, max_seq),
+        ) {
+            (Some(read), Some(write)) => {
+                if (read.deadline_ms, read.id) <= (write.deadline_ms, write.id) {
+                    Some(read)
+                } else {
+                    Some(write)
+                }
+            }
+            (Some(read), None) => Some(read),
+            (None, Some(write)) => Some(write),
+            (None, None) => None,
+        }
+    }
+
+    /// 最早入队的 Flush 之前是否还有未完成的读/写; 有则 Flush 暂不可下发.
+    /// B-00 模型把 Flush 冻结为全屏障, 因此读写都算.
+    fn has_pending_before(&self, flush_id: u64) -> bool {
+        self.reads
+            .values()
+            .chain(self.writes.values())
+            .any(|queue| queue.front().is_some_and(|request| request.id < flush_id))
+    }
+
+    fn take_flush(&mut self) -> Option<BlockRequest> {
+        let request = self.flushes.pop_front()?;
+        self.len = self.len.saturating_sub(1);
+        Some(request)
+    }
+
+    fn pick_next(&mut self, now: u64) -> Option<BlockRequest> {
+        let flush_id = self.flushes.front().map(|request| request.id);
+        if let Some(flush_id) = flush_id
+            && !self.has_pending_before(flush_id)
+        {
+            return self.take_flush();
+        }
+        let max_seq = flush_id.unwrap_or(u64::MAX);
+
+        if let Some(candidate) = self.pick_expired(now, max_seq) {
+            // 到期读可以插队, 但仍受写饥饿守卫约束: 连续读达到批次上限
+            // 且已有可执行写时, 先放写, 否则持续读压力会绕过正常路径守卫.
+            if candidate.op == BlockOp::Read
+                && self.reads_since_write >= DEADLINE_READ_BATCH
+                && let Some(lba) = self.peek_ready(BlockOp::Write, self.write_cursor, max_seq)
+            {
+                let request = self.take_front(BlockOp::Write, lba);
+                if request.is_some() {
+                    self.reads_since_write = 0;
+                }
+                return request;
+            }
+            let request = self.take_front(candidate.op, candidate.lba);
+            if request.is_some() {
+                match candidate.op {
+                    BlockOp::Read => {
+                        self.reads_since_write = self.reads_since_write.saturating_add(1);
+                    }
+                    BlockOp::Write => self.reads_since_write = 0,
+                    BlockOp::Flush => {}
+                }
+            }
+            return request;
+        }
+
+        let read = self.peek_ready(BlockOp::Read, self.read_cursor, max_seq);
+        let write = self.peek_ready(BlockOp::Write, self.write_cursor, max_seq);
+
+        if let Some(lba) = read
+            && (write.is_none() || self.reads_since_write < DEADLINE_READ_BATCH)
+        {
+            let request = self.take_front(BlockOp::Read, lba);
+            if request.is_some() {
+                self.reads_since_write = self.reads_since_write.saturating_add(1);
+            }
+            return request;
+        }
+        if let Some(lba) = write {
+            let request = self.take_front(BlockOp::Write, lba);
+            if request.is_some() {
+                self.reads_since_write = 0;
+            }
+            return request;
+        }
+        if let Some(lba) = read {
+            return self.take_front(BlockOp::Read, lba);
+        }
+        None
+    }
+
+    /// 移除路径: 任取一个待执行请求; 顺序无关, 但必须同步清掉到期索引.
+    fn pop_any(&mut self) -> Option<BlockRequest> {
+        if let Some(request) = self.flushes.pop_front() {
+            self.len = self.len.saturating_sub(1);
+            return Some(request);
+        }
+        let lba = self
+            .reads
+            .keys()
+            .next()
+            .copied()
+            .or_else(|| self.writes.keys().next().copied())?;
+        let op = if self.reads.contains_key(&lba) {
+            BlockOp::Read
+        } else {
+            BlockOp::Write
+        };
+        self.take_front(op, lba)
+    }
+}
+
+/// 策略容器: 只有创建时选择一次, 之后不切换.
+enum PendingQueue {
+    Fifo(VecDeque<BlockRequest>),
+    Deadline(DeadlineQueue),
+}
+
+impl PendingQueue {
+    fn new(policy: BlockPolicy) -> Self {
+        match policy {
+            BlockPolicy::None => Self::Fifo(VecDeque::new()),
+            BlockPolicy::Deadline => Self::Deadline(DeadlineQueue::new()),
+        }
+    }
+
+    fn len(&self) -> usize {
+        match self {
+            Self::Fifo(queue) => queue.len(),
+            Self::Deadline(queue) => queue.len(),
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    fn push(&mut self, request: BlockRequest) {
+        match self {
+            Self::Fifo(queue) => queue.push_back(request),
+            Self::Deadline(queue) => queue.push(request),
+        }
+    }
+
+    fn pick_next(&mut self, now: u64) -> Option<BlockRequest> {
+        match self {
+            Self::Fifo(queue) => queue.pop_front(),
+            Self::Deadline(queue) => queue.pick_next(now),
+        }
+    }
+
+    fn pop_any(&mut self) -> Option<BlockRequest> {
+        match self {
+            Self::Fifo(queue) => queue.pop_front(),
+            Self::Deadline(queue) => queue.pop_any(),
+        }
+    }
+}
+
+/// 按操作类型取默认截止期; Flush 使用写侧预算, 但实际优先由屏障规则处理.
+const fn deadline_timeout(op: BlockOp) -> u64 {
+    match op {
+        BlockOp::Read => DEADLINE_READ_MS,
+        BlockOp::Write | BlockOp::Flush => DEADLINE_WRITE_MS,
+    }
+}
+
+/// 一次待提交的块 I/O 参数; 只用于把参数打包穿过队列入口.
+#[derive(Clone, Copy)]
+struct BlockSubmission {
+    op: BlockOp,
+    lba: u64,
+    sectors: u32,
+    buf_addr: usize,
+    buf_len: usize,
+}
+
+/// 每设备请求队列 (单 runner; 策略在创建时固定).
 struct BlockQueueInner {
-    pending: VecDeque<BlockRequest>,
+    pending: PendingQueue,
     running: bool,
     removed: bool,
     next_id: u64,
@@ -138,9 +521,9 @@ struct BlockQueueInner {
 }
 
 impl BlockQueueInner {
-    const fn new() -> Self {
+    fn new(policy: BlockPolicy) -> Self {
         Self {
-            pending: VecDeque::new(),
+            pending: PendingQueue::new(policy),
             running: false,
             removed: false,
             next_id: 1,
@@ -148,15 +531,14 @@ impl BlockQueueInner {
         }
     }
 
-    /// `none` 策略: 取队首.
-    fn pick_next(&mut self) -> Option<BlockRequest> {
-        self.pending.pop_front()
+    fn pick_next(&mut self, now: u64) -> Option<BlockRequest> {
+        self.pending.pick_next(now)
     }
 
     /// 失败全部待执行请求, 把需要唤醒的 pid 写入定长数组 (锁内不分配).
     fn fail_pending(&mut self, pids: &mut [u32; BLOCK_QUEUE_DEPTH]) -> usize {
         let mut count = 0usize;
-        while let Some(request) = self.pending.pop_front() {
+        while let Some(request) = self.pending.pop_any() {
             if let Some(pid) = request.completion.complete(KernelError::Busy.as_i32())
                 && count < pids.len()
             {
@@ -174,10 +556,19 @@ pub(crate) struct BlockQueue {
 }
 
 impl BlockQueue {
-    /// 创建空队列; `BLOCK_QUEUE` 是锁序表登记的 level 14 类.
-    pub(crate) const fn new() -> Self {
+    /// 创建 `none` (FIFO) 队列; 仅测试走此入口, 生产按能力选择策略.
+    #[cfg(test)]
+    pub(crate) fn new() -> Self {
+        Self::new_with_policy(BlockPolicy::None)
+    }
+
+    /// 按注册期固定的策略创建队列; 不做运行时切换.
+    pub(crate) fn new_with_policy(policy: BlockPolicy) -> Self {
         Self {
-            block_queue: IrqSpinLock::named_lazy("BLOCK_QUEUE.block_queue", BlockQueueInner::new()),
+            block_queue: IrqSpinLock::named_lazy(
+                "BLOCK_QUEUE.block_queue",
+                BlockQueueInner::new(policy),
+            ),
         }
     }
 
@@ -217,7 +608,17 @@ impl BlockQueue {
         // 忙等完成 (仅测试构建, 生产二进制不启用 host-test feature).
         let can_block =
             !in_irq_context() && (process_get_current_pid() != 0 || cfg!(feature = "host-test"));
-        self.submit_inner(op, lba, sectors, buf_addr, buf_len, can_block)
+        self.submit_inner(
+            BlockSubmission {
+                op,
+                lba,
+                sectors,
+                buf_addr,
+                buf_len,
+            },
+            can_block,
+            get_time_ms().unwrap_or(0),
+        )
     }
 
     /// 单元测试入口: 显式指定调用方能否阻塞, 以便在 host 侧 pid 0 环境
@@ -232,10 +633,22 @@ impl BlockQueue {
         buf_len: usize,
         can_block: bool,
     ) -> KernelResult<(Arc<BlockCompletion>, bool)> {
-        self.submit_inner(op, lba, sectors, buf_addr, buf_len, can_block)
+        self.submit_inner(
+            BlockSubmission {
+                op,
+                lba,
+                sectors,
+                buf_addr,
+                buf_len,
+            },
+            can_block,
+            get_time_ms().unwrap_or(0),
+        )
     }
 
-    fn submit_inner(
+    /// 测试专用: 用显式时钟构造截止期, 使到期路径可确定性重放.
+    #[cfg(test)]
+    fn submit_test_at(
         &self,
         op: BlockOp,
         lba: u64,
@@ -243,7 +656,34 @@ impl BlockQueue {
         buf_addr: usize,
         buf_len: usize,
         can_block: bool,
+        now_ms: u64,
     ) -> KernelResult<(Arc<BlockCompletion>, bool)> {
+        self.submit_inner(
+            BlockSubmission {
+                op,
+                lba,
+                sectors,
+                buf_addr,
+                buf_len,
+            },
+            can_block,
+            now_ms,
+        )
+    }
+
+    fn submit_inner(
+        &self,
+        submission: BlockSubmission,
+        can_block: bool,
+        now_ms: u64,
+    ) -> KernelResult<(Arc<BlockCompletion>, bool)> {
+        let BlockSubmission {
+            op,
+            lba,
+            sectors,
+            buf_addr,
+            buf_len,
+        } = submission;
         let mut inner = self.block_queue.lock();
 
         if inner.removed {
@@ -268,13 +708,15 @@ impl BlockQueue {
         if runner {
             inner.running = true;
         }
-        inner.pending.push_back(BlockRequest {
+        let deadline_ms = now_ms.saturating_add(deadline_timeout(op));
+        inner.pending.push(BlockRequest {
             id,
             op,
             lba,
             sectors,
             buf_addr,
             buf_len,
+            deadline_ms,
             completion: Arc::clone(&completion),
         });
         Ok((completion, runner))
@@ -284,6 +726,11 @@ impl BlockQueue {
     ///
     /// 移除路径会把所有待执行请求标记为 `Busy` 并收集 pid, 锁外统一唤醒.
     pub(crate) fn next_request(&self) -> Option<BlockRequest> {
+        self.next_request_at(get_time_ms().unwrap_or(0))
+    }
+
+    /// 显式时钟入口; 生产 `next_request` 用墙钟, 单测可确定性重放到期路径.
+    fn next_request_at(&self, now_ms: u64) -> Option<BlockRequest> {
         {
             let mut inner = self.block_queue.lock();
             if inner.removed {
@@ -291,7 +738,7 @@ impl BlockQueue {
                 self.fail_removed();
                 return None;
             }
-            if let Some(request) = inner.pick_next() {
+            if let Some(request) = inner.pick_next(now_ms) {
                 inner.in_flight = 1;
                 return Some(request);
             }
@@ -435,9 +882,10 @@ impl BlockHandle {
     ///
     /// 复合设备 (`blk_is_composite() == true`) 不建立自己的请求队列:
     /// 其 `blk_read/blk_write` 仍在 EGDF 入口直接调用, 向下拆分后由
-    /// 子盘各自入队. 单盘建立 FIFO 队列.
+    /// 子盘各自入队. 单盘建立队列; 旋转介质默认 `deadline`, 其余 `none`.
     pub(crate) fn new(dev: &'static mut dyn BlockDevice) -> Self {
         let composite = dev.blk_is_composite();
+        let rotational = dev.blk_is_rotational();
         let max_sectors = dev.blk_max_sectors().max(1);
         let total_sectors = dev.blk_total_sectors();
         let driver = if composite {
@@ -448,7 +896,12 @@ impl BlockHandle {
         let queue = if composite {
             None
         } else {
-            Some(BlockQueue::new())
+            let policy = if rotational {
+                BlockPolicy::Deadline
+            } else {
+                BlockPolicy::None
+            };
+            Some(BlockQueue::new_with_policy(policy))
         };
         Self {
             driver,
@@ -456,6 +909,14 @@ impl BlockHandle {
             total_sectors,
             max_sectors,
             active: AtomicU32::new(0),
+        }
+    }
+
+    /// 设备持久化屏障; 队列语义保证此前写先完成、后续写不越过 Flush.
+    pub(crate) fn flush(&self) -> i32 {
+        match self.run(BlockOp::Flush, 0, 0, 0, 0) {
+            Ok(result) => result,
+            Err(error) => error.as_i32(),
         }
     }
 
@@ -566,6 +1027,17 @@ impl BlockHandle {
         self.queue.is_some()
     }
 
+    /// 测试用: 读取注册期固定的调度策略.
+    #[cfg(test)]
+    pub(crate) fn policy(&self) -> Option<BlockPolicy> {
+        self.queue
+            .as_ref()
+            .map(|queue| match &queue.block_queue.lock().pending {
+                PendingQueue::Fifo(_) => BlockPolicy::None,
+                PendingQueue::Deadline(_) => BlockPolicy::Deadline,
+            })
+    }
+
     /// 未完成请求数; 复合设备返回当前直接调用数.
     pub(crate) fn outstanding(&self) -> u32 {
         match &self.queue {
@@ -663,6 +1135,9 @@ fn execute_request(
     buf_addr: usize,
     buf_len: usize,
 ) -> i32 {
+    if op == BlockOp::Flush {
+        return driver.blk_flush();
+    }
     if sectors == 1 {
         return match op {
             BlockOp::Read => {
@@ -675,6 +1150,7 @@ fn execute_request(
                 let buf = unsafe { core::slice::from_raw_parts(buf_addr as *const u8, buf_len) };
                 driver.blk_write(lba, buf)
             }
+            BlockOp::Flush => driver.blk_flush(),
         };
     }
 
@@ -689,6 +1165,7 @@ fn execute_request(
             let buf = unsafe { core::slice::from_raw_parts(buf_addr as *const u8, buf_len) };
             driver.blk_write_multi(lba, buf)
         }
+        BlockOp::Flush => driver.blk_flush(),
     }
 }
 
@@ -699,6 +1176,7 @@ mod tests {
 
     struct MockBlock {
         composite: bool,
+        rotational: bool,
     }
 
     impl BlockDevice for MockBlock {
@@ -721,6 +1199,17 @@ mod tests {
         fn blk_is_composite(&self) -> bool {
             self.composite
         }
+
+        fn blk_is_rotational(&self) -> bool {
+            self.rotational
+        }
+    }
+
+    /// 测试辅助: 取一个请求并立即完成, 让下一次选择回到 `in_flight == 0`.
+    fn take(queue: &BlockQueue, now_ms: u64) -> BlockRequest {
+        let request = queue.next_request_at(now_ms).expect("队列应还有请求");
+        queue.complete(&request, 0);
+        request
     }
 
     /// `none` 基线: 请求按提交顺序出队, 完成后计数归零.
@@ -863,13 +1352,17 @@ mod tests {
     /// 复合设备不建立调度队列, 但单盘句柄建立 FIFO 队列.
     #[test]
     fn test_composite_handle_has_no_queue() {
-        let normal: &'static mut dyn BlockDevice =
-            Box::leak(Box::new(MockBlock { composite: false }));
+        let normal: &'static mut dyn BlockDevice = Box::leak(Box::new(MockBlock {
+            composite: false,
+            rotational: false,
+        }));
         let normal_handle = BlockHandle::new(normal);
         assert!(normal_handle.has_queue(), "单盘应建立 BlockQueue");
 
-        let composite: &'static mut dyn BlockDevice =
-            Box::leak(Box::new(MockBlock { composite: true }));
+        let composite: &'static mut dyn BlockDevice = Box::leak(Box::new(MockBlock {
+            composite: true,
+            rotational: false,
+        }));
         let composite_handle = BlockHandle::new(composite);
         assert!(
             !composite_handle.has_queue(),
@@ -907,5 +1400,262 @@ mod tests {
         assert!(queue.try_direct().expect("排空后应可再次直通"));
         assert!(queue.next_request().is_none(), "清空空闲直通状态");
         assert_eq!(queue.outstanding(), 0);
+    }
+
+    fn deadline_queue() -> BlockQueue {
+        BlockQueue::new_with_policy(BlockPolicy::Deadline)
+    }
+
+    fn submit_at(queue: &BlockQueue, op: BlockOp, lba: u64, now_ms: u64) -> Arc<BlockCompletion> {
+        submit_range_at(queue, op, lba, 1, now_ms)
+    }
+
+    fn submit_range_at(
+        queue: &BlockQueue,
+        op: BlockOp,
+        lba: u64,
+        sectors: u32,
+        now_ms: u64,
+    ) -> Arc<BlockCompletion> {
+        let (completion, _) = queue
+            .submit_test_at(op, lba, sectors, 0, BLOCK_SECTOR_SIZE, true, now_ms)
+            .expect("deadline 请求应入队");
+        completion
+    }
+
+    /// C-LOOK 批内方向: 从 cursor 向大 LBA 扫描, 到顶后回卷.
+    #[test]
+    fn test_deadline_clook_direction_and_wrap() {
+        let queue = deadline_queue();
+        for lba in [300, 100, 500] {
+            submit_at(&queue, BlockOp::Read, lba, 0);
+        }
+        assert_eq!(take(&queue, 0).lba, 100, "首次扫描从最小 LBA 开始");
+        assert_eq!(take(&queue, 0).lba, 300, "沿 C-LOOK 向大 LBA 推进");
+        assert_eq!(take(&queue, 0).lba, 500, "继续向大 LBA 推进");
+        submit_at(&queue, BlockOp::Read, 50, 0);
+        assert_eq!(take(&queue, 0).lba, 50, "到顶后必须回卷到最小 LBA");
+        assert!(queue.next_request_at(0).is_none(), "队列应已排空");
+    }
+
+    /// 到期请求优先于 C-LOOK 扫描位置; 同 deadline 按提交 id 稳定.
+    #[test]
+    fn test_deadline_expired_request_jumps_scan() {
+        let queue = deadline_queue();
+        submit_at(&queue, BlockOp::Read, 300, 0); // deadline = 500
+        submit_at(&queue, BlockOp::Read, 100, 400); // deadline = 900
+        assert_eq!(
+            take(&queue, 501).lba,
+            300,
+            "已到期的远端 LBA 必须先于扫描位置 100 执行"
+        );
+        assert_eq!(take(&queue, 502).lba, 100, "到期请求之后恢复正常扫描");
+    }
+
+    /// 连续 16 个读后必须放行一个写, 防止持续读压力饿死写.
+    #[test]
+    fn test_deadline_write_starvation_guard() {
+        let queue = deadline_queue();
+        for lba in 0..20 {
+            submit_at(&queue, BlockOp::Read, lba, 0);
+        }
+        submit_at(&queue, BlockOp::Write, 1_000, 0);
+        for expected in 0..DEADLINE_READ_BATCH {
+            assert_eq!(
+                take(&queue, 600).lba,
+                expected as u64,
+                "读批次内应按 C-LOOK 放行读"
+            );
+        }
+        assert_eq!(
+            take(&queue, 600).lba,
+            1_000,
+            "第 17 个选择必须放行写, 即使读已到期也不能继续饿死"
+        );
+        assert_eq!(take(&queue, 600).lba, 16, "写后续继续按 cursor 扫描读");
+    }
+
+    /// 同 LBA 的读写在两个 op 树之间仍保持提交顺序.
+    #[test]
+    fn test_deadline_same_lba_ordering_across_ops() {
+        let queue = deadline_queue();
+        let write = submit_at(&queue, BlockOp::Write, 42, 0);
+        let read = submit_at(&queue, BlockOp::Read, 42, 0);
+
+        assert_eq!(
+            take(&queue, 0).op,
+            BlockOp::Write,
+            "后提交的读不得越过同 LBA 的先提交写"
+        );
+        assert_eq!(take(&queue, 0).op, BlockOp::Read);
+        assert_eq!(write.try_result(), Some(0));
+        assert_eq!(read.try_result(), Some(0));
+    }
+
+    /// 不同起始 LBA 的重叠区间也必须保持提交顺序.
+    #[test]
+    fn test_deadline_overlapping_ranges_preserve_order() {
+        let queue = deadline_queue();
+        submit_range_at(&queue, BlockOp::Write, 10, 4, 0);
+        submit_range_at(&queue, BlockOp::Read, 12, 1, 0);
+        assert_eq!(take(&queue, 0).op, BlockOp::Write, "重叠后读必须等先写");
+        assert_eq!(take(&queue, 0).lba, 12);
+    }
+
+    /// Flush 是全屏障: 此前读写全部完成, 完成前不得放行其后写.
+    #[test]
+    fn test_deadline_flush_is_a_full_barrier() {
+        let queue = deadline_queue();
+        submit_at(&queue, BlockOp::Read, 30, 0);
+        submit_at(&queue, BlockOp::Write, 10, 0);
+        submit_at(&queue, BlockOp::Flush, 0, 0);
+        submit_at(&queue, BlockOp::Write, 20, 0);
+
+        assert_eq!(take(&queue, 0).op, BlockOp::Read, "先排空 Flush 前读");
+        assert_eq!(take(&queue, 0).op, BlockOp::Write, "再排空 Flush 前写");
+        assert_eq!(
+            take(&queue, 0).op,
+            BlockOp::Flush,
+            "此前读写完成后 Flush 才能下发"
+        );
+        let after = take(&queue, 0);
+        assert_eq!(after.op, BlockOp::Write, "Flush 完成前不得下发其后写");
+        assert_eq!(after.lba, 20);
+        assert!(queue.next_request_at(0).is_none());
+    }
+
+    /// Flush 之后的高优先级读也不能越过屏障.
+    #[test]
+    fn test_deadline_flush_blocks_later_high_priority_read() {
+        let queue = deadline_queue();
+        submit_at(&queue, BlockOp::Write, 100, 0);
+        submit_at(&queue, BlockOp::Flush, 0, 0);
+        submit_at(&queue, BlockOp::Read, 5, 0);
+
+        assert_eq!(take(&queue, 0).op, BlockOp::Write, "Flush 前写必须先完成");
+        assert_eq!(take(&queue, 0).op, BlockOp::Flush);
+        assert_eq!(
+            take(&queue, 0).op,
+            BlockOp::Read,
+            "Flush 后的读只能在 Flush 完成后执行"
+        );
+        assert!(queue.next_request_at(0).is_none());
+    }
+
+    /// deadline 队列的移除路径也要失败所有读写与 Flush 请求.
+    #[test]
+    fn test_deadline_remove_fails_all_pending() {
+        let queue = deadline_queue();
+        let read = submit_at(&queue, BlockOp::Read, 1, 0);
+        let write = submit_at(&queue, BlockOp::Write, 2, 0);
+        let flush = submit_at(&queue, BlockOp::Flush, 0, 0);
+        queue.remove();
+        for completion in [&read, &write, &flush] {
+            assert_eq!(completion.try_result(), Some(KernelError::Busy.as_i32()));
+        }
+        assert_eq!(queue.outstanding(), 0);
+    }
+
+    /// 随机混合读写序列: 同 LBA 顺序保持, 每个请求恰好完成一次.
+    #[test]
+    fn test_deadline_random_sequence_preserves_lba_order() {
+        let queue = deadline_queue();
+        let mut seed = 0x1234_5678_9ABC_DEF0u64;
+        let mut expected = Vec::new();
+        for index in 0..128 {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            let lba = (seed >> 32) % 16;
+            let op = if seed & 1 == 0 {
+                BlockOp::Read
+            } else {
+                BlockOp::Write
+            };
+            submit_at(&queue, op, lba, 0);
+            expected.push((index as u64 + 1, op, lba));
+        }
+
+        let mut actual = Vec::new();
+        while let Some(request) = queue.next_request_at(0) {
+            queue.complete(&request, 0);
+            actual.push((request.id, request.op, request.lba));
+        }
+        assert_eq!(actual.len(), expected.len(), "不得丢失或重复请求");
+        for request in &actual {
+            assert_eq!(
+                expected
+                    .iter()
+                    .filter(|candidate| candidate.0 == request.0)
+                    .count(),
+                1,
+                "请求 id 必须恰好出现一次"
+            );
+        }
+
+        // 实际顺序中同 LBA 的 id 必须递增.
+        for left in 0..actual.len() {
+            for right in left + 1..actual.len() {
+                if actual[left].2 == actual[right].2 {
+                    assert!(
+                        actual[left].0 < actual[right].0,
+                        "调度器不得重排同 LBA 请求"
+                    );
+                }
+            }
+        }
+    }
+
+    /// 机械盘注册时固定 deadline; 非旋转介质保持 none.
+    #[test]
+    fn test_handle_policy_follows_rotational_capability() {
+        let hdd: &'static mut dyn BlockDevice = Box::leak(Box::new(MockBlock {
+            composite: false,
+            rotational: true,
+        }));
+        assert_eq!(BlockHandle::new(hdd).policy(), Some(BlockPolicy::Deadline));
+
+        let ssd: &'static mut dyn BlockDevice = Box::leak(Box::new(MockBlock {
+            composite: false,
+            rotational: false,
+        }));
+        assert_eq!(BlockHandle::new(ssd).policy(), Some(BlockPolicy::None));
+    }
+
+    struct FlushMock {
+        calls: Arc<AtomicU32>,
+    }
+
+    impl BlockDevice for FlushMock {
+        fn blk_read(&mut self, _sector: u64, _buf: &mut [u8]) -> i32 {
+            0
+        }
+
+        fn blk_write(&mut self, _sector: u64, _buf: &[u8]) -> i32 {
+            0
+        }
+
+        fn blk_flush(&mut self) -> i32 {
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            0
+        }
+
+        fn blk_is_present(&self) -> bool {
+            true
+        }
+
+        fn blk_total_sectors(&self) -> u64 {
+            8
+        }
+    }
+
+    /// 句柄 flush 直达驱动默认/覆盖实现.
+    #[test]
+    fn test_handle_flush_reaches_driver() {
+        let calls = Arc::new(AtomicU32::new(0));
+        let dev: &'static mut dyn BlockDevice = Box::leak(Box::new(FlushMock {
+            calls: Arc::clone(&calls),
+        }));
+        let handle = BlockHandle::new(dev);
+        assert_eq!(handle.flush(), 0);
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
     }
 }

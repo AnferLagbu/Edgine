@@ -82,7 +82,8 @@
 - `blk_queue_depth(&self) -> u16`：默认 1。
 - `blk_read_multi(&mut self, lba, buf) -> i32`：默认按 512 字节循环调用 `blk_read`，最多处理 `blk_max_sectors()` 个扇区；超过上限由调用方（EGDF）按上限分块，旧驱动不改也能跑。
 - `blk_write_multi(&mut self, lba, buf) -> i32`：同上。
-- 可选 `blk_flush(&mut self) -> i32`：默认成功；ATA/AHCI 覆盖为真实 `FLUSH CACHE`。
+- 可选 `blk_flush(&mut self) -> i32`：默认成功；ATA/AHCI/NVMe/VirtIO 覆盖为真实 `FLUSH CACHE`/`Flush` 命令。
+- 可选 `blk_is_rotational(&self) -> bool`：默认 `false`；ATA/AHCI 用 IDENTIFY word 217 覆盖，供 B-03 选择 `deadline` 策略。
 
 这样 B-01 可以先让 ATA/AHCI/NVMe 覆盖多扇区，其他驱动走默认循环，不需要一次性改完所有实现。
 
@@ -159,7 +160,7 @@
   - 驱动新增 6 项：ATA/AHCI/NVMe 的批量长度契约与单扇区缓冲区契约；ATA 既有 LBA 边界测试扩展到“跨 2^28 的批量请求必须切 EXT”。
   - 命令数：EGDF mock 证据为 1 MiB 从 2048 次单扇区调用降到 16 次批量调用（ATA/AHCI 上限 128）；NVMe 受单 PRP 限制为 256 次 8 扇区命令，仍比旧路径少 8 倍。真实硬件/QEMU 未挂载可写数据盘，命令数未做硬件计数。
   - 负控制：临时把 EGDF 分块上限改为 64 后，`test_t4_1_one_mib_uses_batch_chunks` 实测 `left: 32, right: 16` 失败；恢复后通过。
-- **边界**：本阶段只做“单次请求内多扇区”，未实现生产 `BlockRequest` / `BlockQueue` / `BlockScheduler`，跨请求相邻合并在 B-02；未新增 `blk_flush` trait 方法，ATA/AHCI 的真实 Flush 统一入口留给 B-02 的屏障需求；`CompositeBlockDevice` 仍在 EGDF 锁内递归调用 `egdf_blk_read/write`，该预存锁风险随 B-02 D9 的锁边界改造处理。
+- **边界**：本阶段只做“单次请求内多扇区”，未实现生产 `BlockRequest` / `BlockQueue` / `BlockScheduler`，跨请求相邻合并在 B-02；B-01 未新增 `blk_flush` trait 方法，真实 Flush 入口与 ATA/AHCI/NVMe 实现在 B-03 补入；`CompositeBlockDevice` 仍在 EGDF 锁内递归调用 `egdf_blk_read/write`，该预存锁风险随 B-02 D9 的锁边界改造处理。
 - **依赖**：B-00。
 - **门禁备注**（2026-12-03）：
   - `./ci/build.sh all`：x86_64/aarch64 release 构建、链接与 host 测试全过（`Passed: 6  Failed: 0`）；仅有 core/sha2 的 future-incompat 提示，无 rustc warning。
@@ -198,14 +199,30 @@
 
 - **描述**：在 B-02 的队列上实现 `deadline` 精简版，机械盘默认启用；SSD/NVMe 仍默认 `none`。
 - **方案**：读/写两棵 LBA 有序树 + 截止期 FIFO + 批内 C-LOOK 方向 + 写饥饿守卫 + Flush 屏障；按设备能力选择策略，策略可编译期固定，先不做运行时切换。
-- **验收**：随机 4K QD32 的 IOPS 不低于同盘 `none` 基线；p99 不出现秒级恶化；写请求在持续读压力下仍有服务；同 LBA 顺序与 Flush 语义有专门回归；负控制（去掉截止期/去掉饥饿守卫）能让对应测试变红。
-- **依赖**：B-02；建议与 B-04 同批验证，否则队列深度不足会掩盖收益。
-- **状态**：[]
+- **实现**（2026-12-03）：
+  - `BlockQueue` 增加 `BlockPolicy::{None, Deadline}` 与 `BlockOp::Flush`；`BlockHandle::new` 在注册时只读一次 `blk_is_rotational()`：旋转介质固定 `deadline`，非旋转/未知默认固定 `none`，不做运行时切换。
+  - `DeadlineQueue`：读/写各一棵 `BTreeMap<lba, VecDeque<BlockRequest>>`；`read_expiry` / `write_expiry` 为 `(deadline_ms, id) -> lba` 的到期索引；`read_cursor` / `write_cursor` 做 C-LOOK 单向扫描；常量 `DEADLINE_READ_MS = 500`、`DEADLINE_WRITE_MS = 5_000`、`DEADLINE_READ_BATCH = 16`。
+  - 选择顺序：最早 Flush 先作为全屏障（B-00 冻结口径，需此前读写全部完成）；到期请求按 `(deadline, id)` 插队；正常路径 C-LOOK；连续 16 个读后强制可执行写；到期读同样受写饥饿守卫约束。依赖判定按半开区间 `[lba, lba + sectors)` 做跨 op 重叠检查，后提交请求不得越过先提交的重叠请求。
+  - 只重排等待队列；`try_direct()` 仍只在队列空闲时直通；单 runner 仍是唯一执行者；不抢占已下发给 ATA/AHCI/NVMe 的 I/O；生产队列仍未实现请求合并。
+  - 媒体识别：ATA `IDENTIFY words[216]`、AHCI `buf[434..436]` 解析 word 217；`1` 为非旋转，`0` 未报告按旋转盘保守处理，其他转速值按旋转盘。NVMe/virtio/未知驱动保持默认 `none`。
+  - Flush 接线：`BlockDevice::blk_flush` 及其 ATA `FLUSH CACHE`、AHCI `0xE7`（PRDTL=0）、NVMe `0x00`、VirtIO `VIRTIO_BLK_T_FLUSH` 实现；复合设备逐子盘下发；EGFS `write_uberblock_to_disk` 在 uberblock 写完成后调用 `hdd_flush`，flush 失败使本次 sync 返回错误。
+- **验收**：随机 4K QD32 的 IOPS 不低于同盘 `none` 基线；p99 不出现秒级恶化；写请求在持续读压力下仍有服务；同 LBA 顺序与 Flush 语义有专门回归；负控制（去掉截止期/去掉饥饿守卫/去掉 Flush 屏障）能让对应测试变红。
+- **验收口径说明**：当前队列为单 runner QD1，QD32/随机 4K IOPS/p99 的实测按本阶段原计划与 B-04 同批执行，不在 B-03 声称完成；B-03 只对调度顺序、写服务和 Flush 语义负责。请求合并同样未在 B-02/B-03 生产队列落地，B-00 host 模型中的合并语义留待后续阶段（B-05 前）决定是否移植。
+- **测试**：
+  - `cargo test --workspace --features host-test --lib egdf::`：41 passed / 0 failed；其中 `egdf::block_queue` 17 项，覆盖 `none` FIFO/直通/并发/复合无队列，以及 `deadline` 的 C-LOOK 回卷、到期插队、写饥饿、同 LBA 与重叠区间顺序、Flush 全屏障、Flush 后高优先级读、移除失败、随机顺序保持。
+  - `make test-kernel-host`：退出 0；`12 + 771 + 689 = 1472 passed / 0 failed`（kernel-functions 771、kernel-privileged 689、kernel 12）。
+  - `make test-host`：退出 0，全部 suite 通过。
+  - 负控制（临时改源码、跑对应单项、恢复）：让 `pick_expired` 返回 `None` → `test_deadline_expired_request_jumps_scan` 变红（left 100 / right 300）；把写饥饿阈值短路为 `false` → `test_deadline_write_starvation_guard` 变红（left 16 / right 1000）；让 Flush 不取屏障 id → `test_deadline_flush_blocks_later_high_priority_read` 变红（left Read / right Write）。三次均已恢复并复跑绿。
+- **锁序**：未新增锁类；仍为 level 14 的 `BLOCK_QUEUE.block_queue` / `BLOCK_DRIVER.block_driver` / `COMPOSITE_DRIVER.composite_dev`；`python3 scripts/audit_deadlock_matrix.py` 与 Lockbud 4/4 由 full 审计覆盖。
+- **门禁（2026-12-03）**：`./ci/build.sh all` 双架构 `Passed: 6 Failed: 0`；内核 clippy pedantic（x86_64/aarch64）与 host-tests / src/user / 壳 / edgine-abi 全通过；`rustfmt --edition 2024 --check` 本次修改文件 0 漂移；`make test-host` 退出 0；`make test-kernel-host` 1472 passed / 0 failed；`bash ci/audit.sh full` 全绿（双架构 check、clippy 四树、审计腿 17/17、性能 24 项在预算内、Lockbud 4/4、QEMU 2/2、D5 aarch64 EGFS 三相、thread-stress 6/6、initramfs/reboot 全过）；`make -f Makefile.ci ci-rustdoc` 双架构 exit 0 / 0 源码级 link 错误。
+- **风险/边界**：AHCI/VirtIO 的 Flush 命令已在 QEMU 磁盘启动腿覆盖；NVMe 的 Flush 仅完成 host 单测与双架构编译，未做真机掉电/缓存一致性实验；当前 `Flush` 的队列屏障语义有 host 回归，硬件落盘保证只到“驱动成功执行 FLUSH 命令”这一层。请求合并、QD32 性能与真机 p99 仍为后续项。
+- **依赖**：B-02；性能验收与 B-04 同批，否则 QD1 会掩盖收益。
+- **状态**：[X]
 
 ### B-04 AHCI 队列深度与 NCQ
 
 - **描述**：把 AHCI 从“slot 0 + 单命令 + 轮询”推进到“多 slot + 多命令 + 完成中断”，为机械盘提供 QD32 的在飞能力。
-- **方案**：命令表/命令列表按 slot 分配；`PxSACT`/`PxCI` 与完成中断配合；实现 `Read FPDMA Queued` / `Write FPDMA Queued`；错误路径做端口复位与请求失败收敛；先单队列，不做多队列。
+- **方案**：命令表/命令列表按 slot 分配；`PxSACT`/`PxCI` 与完成中断配合；实现 `Read FPDMA Queued` / `Write FPDMA Queued`；错误路径做端口复位与请求失败收敛；先单队列，不做多队列。B-03 已落地 AHCI `FLUSH CACHE`（0xE7，无数据阶段），本阶段只补 NCQ 多命令能力。
 - **验收**：QD32 下多请求并发完成；热插拔/超时/错误不泄漏 slot；NCQ 关闭时可回退到单命令；QEMU AHCI 腿与可选真机腿通过。
 - **依赖**：B-02；B-03 可并行设计，但性能验收需 B-04。
 - **状态**：[]

@@ -444,6 +444,78 @@ impl VirtioBlkDriver {
         self.do_sector_io_write(lba, buf)
     }
 
+    /// 下发 `VIRTIO_BLK_T_FLUSH`, 等待设备刷新写缓存.
+    ///
+    /// Flush 请求没有数据段, 描述符链只有请求头与状态字节两段.
+    ///
+    /// # Errors
+    /// DMA 分配失败、描述符耗尽、设备超时/报错或返回非 `OK` 状态时.
+    pub fn flush(&mut self) -> Result<(), VirtioBlkError> {
+        let req_size = BlkRequest::header_size();
+        let status_size = 1;
+        let total_dma = req_size + status_size;
+
+        let Some(mut dma) = DmaBuffer::new(total_dma) else {
+            slog_warn!(Driver, "virtio-blk: Flush DMA 缓冲区分配失败");
+            return Err(VirtioBlkError);
+        };
+        let dma_phys = dma.phys_addr();
+        let request = BlkRequest::flush();
+        dma.write_u32(0, request.req_type);
+        dma.write_u32(4, request.reserved);
+        dma.write_u64(8, request.sector);
+
+        let desc_req = self.vq.prepare_desc(
+            dma_phys,
+            crate::functions::intcast::low_u32_from_usize(req_size),
+            false,
+        );
+        let desc_status = self.vq.prepare_desc(
+            dma_phys + req_size as u64,
+            crate::functions::intcast::low_u32_from_usize(status_size),
+            true,
+        );
+        if desc_req == 0xFFFF || desc_status == 0xFFFF {
+            if desc_status != 0xFFFF {
+                self.vq.reclaim_desc(desc_status);
+            }
+            if desc_req != 0xFFFF {
+                self.vq.reclaim_desc(desc_req);
+            }
+            slog_warn!(Driver, "virtio-blk: Flush 描述符耗尽");
+            return Err(VirtioBlkError);
+        }
+
+        self.vq.link_desc(desc_req, desc_status);
+        self.vq.submit(desc_req);
+        self.vq.commit_and_kick();
+        self.device.notify_queue(0);
+
+        let completed = crate::privileged::timer::poll_until_ms(
+            VIRTIO_BLK_TIMEOUT_MS,
+            VIRTIO_BLK_TIMEOUT_ROUNDS,
+            || self.vq.pop_used().is_some(),
+        );
+        if !completed {
+            self.vq.reclaim_desc(desc_status);
+            self.vq.reclaim_desc(desc_req);
+            slog_warn!(Driver, "virtio-blk: Flush 请求超时");
+            return Err(VirtioBlkError);
+        }
+
+        let status = dma.read_byte(req_size);
+        self.vq.reclaim_desc(desc_status);
+        self.vq.reclaim_desc(desc_req);
+
+        if status != VIRTIO_BLK_S_OK {
+            if status == VIRTIO_BLK_S_IOERR {
+                slog_warn!(Driver, "virtio-blk: Flush I/O 错误");
+            }
+            return Err(VirtioBlkError);
+        }
+        Ok(())
+    }
+
     /// 执行读扇区 I/O (设备 → DMA → buf).
     fn do_sector_io(
         &mut self,
@@ -624,6 +696,13 @@ impl crate::privileged::egdf::BlockDevice for VirtioBlkDriver {
 
     fn blk_is_present(&self) -> bool {
         true
+    }
+
+    fn blk_flush(&mut self) -> i32 {
+        match self.flush() {
+            Ok(()) => 0,
+            Err(_) => -1,
+        }
     }
 
     fn blk_total_sectors(&self) -> u64 {
