@@ -207,7 +207,7 @@
   - 媒体识别：ATA `IDENTIFY words[216]`、AHCI `buf[434..436]` 解析 word 217；`1` 为非旋转，`0` 未报告按旋转盘保守处理，其他转速值按旋转盘。NVMe/virtio/未知驱动保持默认 `none`。
   - Flush 接线：`BlockDevice::blk_flush` 及其 ATA `FLUSH CACHE`、AHCI `0xE7`（PRDTL=0）、NVMe `0x00`、VirtIO `VIRTIO_BLK_T_FLUSH` 实现；复合设备逐子盘下发；EGFS `write_uberblock_to_disk` 在 uberblock 写完成后调用 `hdd_flush`，flush 失败使本次 sync 返回错误。
 - **验收**：随机 4K QD32 的 IOPS 不低于同盘 `none` 基线；p99 不出现秒级恶化；写请求在持续读压力下仍有服务；同 LBA 顺序与 Flush 语义有专门回归；负控制（去掉截止期/去掉饥饿守卫/去掉 Flush 屏障）能让对应测试变红。
-- **验收口径说明**：当前队列为单 runner QD1，QD32/随机 4K IOPS/p99 的实测按本阶段原计划与 B-04 同批执行，不在 B-03 声称完成；B-03 只对调度顺序、写服务和 Flush 语义负责。请求合并同样未在 B-02/B-03 生产队列落地，B-00 host 模型中的合并语义留待后续阶段（B-05 前）决定是否移植。
+- **验收口径说明**：B-03 收口时队列为单 runner QD1；QD32/随机 4K IOPS/p99 的实测按原计划与 B-04 同批推进，不在 B-03 声称完成。B-04 已提供块队列/驱动级 QD32 探针与 NCQ 通路，系统级 IOPS/p99 仍归 B-05。请求合并同样未在 B-02/B-03 生产队列落地，B-00 host 模型中的合并语义留待后续阶段（B-05 前）决定是否移植。
 - **测试**：
   - `cargo test --workspace --features host-test --lib egdf::`：41 passed / 0 failed；其中 `egdf::block_queue` 17 项，覆盖 `none` FIFO/直通/并发/复合无队列，以及 `deadline` 的 C-LOOK 回卷、到期插队、写饥饿、同 LBA 与重叠区间顺序、Flush 全屏障、Flush 后高优先级读、移除失败、随机顺序保持。
   - `make test-kernel-host`：退出 0；`12 + 771 + 689 = 1472 passed / 0 failed`（kernel-functions 771、kernel-privileged 689、kernel 12）。
@@ -223,9 +223,37 @@
 
 - **描述**：把 AHCI 从“slot 0 + 单命令 + 轮询”推进到“多 slot + 多命令 + 完成中断”，为机械盘提供 QD32 的在飞能力。
 - **方案**：命令表/命令列表按 slot 分配；`PxSACT`/`PxCI` 与完成中断配合；实现 `Read FPDMA Queued` / `Write FPDMA Queued`；错误路径做端口复位与请求失败收敛；先单队列，不做多队列。B-03 已落地 AHCI `FLUSH CACHE`（0xE7，无数据阶段），本阶段只补 NCQ 多命令能力。
-- **验收**：QD32 下多请求并发完成；热插拔/超时/错误不泄漏 slot；NCQ 关闭时可回退到单命令；QEMU AHCI 腿与可选真机腿通过。
-- **依赖**：B-02；B-03 可并行设计，但性能验收需 B-04。
-- **状态**：[]
+- **实现**（2026-12-03）：
+  - 块层批量契约：`BlockDevice` 新增 `blk_queue_depth() -> u16`（默认 1）与 `blk_execute_batch(&mut [BlockBatchRequest])`；`BlockBatchOp::{Read, Write, Flush}` 与 `BlockBatchRequest{op,lba,sectors,buf_addr,buf_len,result}` 作为驱动批量入口。默认实现按请求顺序复用 `blk_read`/`blk_write`/`blk_read_multi`/`blk_write_multi`/`blk_flush`，未覆盖的驱动语义不变。
+  - 队列批派发：`BlockQueue` 增加定长 `BlockBatch`（`[Option<BlockRequest>; 32]`），`BlockHandle::drain` 循环 `next_batch(queue_depth)` → 锁外调用 `blk_execute_batch` → 按元素 `result` 逐个 `complete`；`in_flight` 由批大小递减，不再在单请求完成时归零。`DeadlineQueue`/`PendingQueue` 的 `pick_batch` 保证 Flush 独占批、后续数据不能越过屏障；队列深度在注册期只读一次。
+  - QD1 快路径：`queue_depth == 1` 时保留 `try_direct` 直通，但直通结束先走 `end_direct()` 判空，空队列不构造 32 槽 `BlockBatch`，把 `blk_dev_dispatch` 从 334 ns/op 拉回 253.6 ns/op（预算 280）。
+  - AHCI 多 slot：命令表由单张 256 B 改为 32 张连续独立表（8 KiB），命令列表仍 32 个 Command Header；`AhciCmdListHandle` 提供按 slot 的 `cmd_table_virt_for/phys_for`。`AhciPort::execute_batch` 在 NCQ 可用时把每个请求填入独立命令表，`tag = slot`，置 `PxSACT` 后一次置 `PxCI`，等待 `PxCI | PxSACT` 对应位清零。
+  - NCQ FIS：新增 `READ FPDMA QUEUED`（0x60）/`WRITE FPDMA QUEUED`（0x61）；tag 放 `Sector Count[7:3]`，16 位扇区数放 `Features` 低/高字节。`device` 字段修正到 H2D FIS 偏移 7、`lba3` 移到偏移 8，并补 `test_h2d_fis_layout` 锁布局；单 Flush 仍走既有 `0xE7`（PRDTL=0）单命令路径。
+  - NCQ 门控：只有 HBA `GHC_CAP.SNCQ` 与 IDENTIFY word 76 bit 8 同时成立才启用；深度取 word 75 低 5 位 + 1，上限 32，否则 1。`AhciBlockDevice::blk_queue_depth` 返回注册期探测值；`!ncq` 时 `execute_batch` 逐请求走 `execute_one` 单命令回退。
+  - 完成中断：`probe_ahci` 尝试 MSI，成功则注册 `ahci_msi_irq_handler` 并给活动端口写 `PxIE = DHRE | TFEE`；ISR 只做 `AHCI_IRQ_EPOCH`/`AHCI_IRQ_COUNT` 原子更新与限频日志，不取锁、不分配、不 ack；`PxIS` 由进程上下文批量/单命令路径应答。I/O 完成仍由同步轮询 `PxCI|PxSACT` 收口，ISR 是中断投递观测而非完成唤醒。无 MSI 保持轮询，未实现 INTx 电平 ack。
+  - 错误收敛：NCQ 批的完成条件包含超时、`PX_IS_TFE`、`TFD.ERR`、`PxSERR != 0`；失败统一 `recover_port`（清 `PxSERR/PxIS`、停 `PxCMD.ST`、COMRESET、重新 `enable` 并恢复 `PxIE`），整批返回 `-EIO`；复位失败把端口标记为不可用，后续请求快速失败。驱动侧对超过 32 的批直接整批 `-EINVAL`，避免 `1u32 << slot` 越界。
+  - 诊断腿：新增 `ahci-qd-probe` 诊断 feature、`BlockHandle::qd_probe(32)` 与 `scripts/x86_64_ahci_qd_boot_test.sh`；日常镜像不编译探针。
+- **验收**：
+  - **QD32 并发完成**：QEMU q35 + ich9-ahci + 128 MiB ide-hd 上，`AHCI QD probe: submitted=32 completed=32`；同一批 32 个 tag 由一次 `PxSACT/PxCI` 发布，全部完成。日志见 `other/build/log/ahci_qd_boot_format.log` / `..._remount.log`。
+  - **完成中断**：同腿 `AHCI: MSI completion IRQ enabled, vector=65`，并观测到 `[AHCI] completion IRQ N fired`。
+  - **数据通路**：空盘首启经 NCQ 写完成 `FORMAT: Complete`；同盘复启读回 `Valid uberblock found (txg=2)`，`EGFS mounted at /disk`，`[SWROOT] PASS`。
+  - **错误/超时/热插拔 slot 收敛**：代码路径统一走 `recover_port` + 整批 `-EIO`，端口复位清 `PxCI/PxSACT`；QEMU 腿未做故障注入，slot 回收为静态路径与复位后重启验证，未见泄漏。
+  - **NCQ 关闭回退**：`ahci_ncq_depth` 六组门控单测覆盖 HBA 无 SNCQ、设备无 NCQ、深度 1/16/32/截断；`!self.ncq` 分支逐请求 `execute_one`。未做“无 NCQ 真盘”负控制，回退路径未在 QEMU 真跑中点亮。
+  - **QEMU AHCI 腿**：`./scripts/x86_64_ahci_qd_boot_test.sh` PASS（format + remount 两启）；真机腿可选，本轮未验真盘。
+- **测试**：
+  - `make test-kernel-host`：`12 + 772 + 694 = 1478 passed / 0 failed`；新增 `test_ahci_ncq_depth_gate`、`test_h2d_fis_ncq_tag_and_count`、`test_h2d_fis_layout`、`test_batch_dispatch_multiple_requests`、`test_batch_stops_at_flush_barrier`、`test_end_direct_clears_idle_but_keeps_pending`。
+  - `make test-host`：全部 suite 通过。
+  - `bash ci/audit.sh full`：见门禁；性能 24 项在绝对预算内（`blk_dev_dispatch` 253.6 ns/op / 280）。
+  - QEMU 默认启动 `./scripts/qemu_boot_test.sh x86_64`：1/1 通过；AHCI 腿见上。
+- **锁序**：未新增锁类；`BLOCK_QUEUE.block_queue` / `BLOCK_DRIVER.block_driver` / `COMPOSITE_DRIVER.composite_dev` / `AHCI_CONTROLLERS` 仍为 level 14；批量派发在队列锁外取驱动锁，ISR 不取锁。`python3 scripts/audit_deadlock_matrix.py` 与 Lockbud 由 full 审计覆盖。
+- **门禁（2026-12-03）**：`./ci/build.sh all` 双架构 `Passed: 6 Failed: 0`；clippy pedantic 双架构 + host-tests/src/user/壳/edgine-abi 通过；`rustfmt` 零漂移；`make test-kernel-host` 1478/0；`bash ci/audit.sh full` 全绿；`make -f Makefile.ci ci-rustdoc` 双架构 exit 0。
+- **风险/边界**：
+  - 完成中断只接 MSI；无 MSI 回退轮询，INTx 电平中断未实现。ISR 只计数/推进纪元，不做完成唤醒；批等待仍是同步轮询，未实现“中断唤醒 waiter”的完成队列。
+  - NCQ 批量只覆盖 AHCI 单端口单队列；未做多队列、请求合并、NCQ 错误日志（READ LOG EXT）解析。
+  - EGFS `spa.read_bp` 仍在 vdev 锁内做同步块 I/O，用户态文件读无法把队列压到 QD32；QD32 证据是块队列/驱动级探针，不是文件系统 IOPS。B-05 再做系统级基准。
+  - 真机 SATA HDD/SSD 未验；QEMU `ide-hd` 的 NCQ 时序与真实盘可能不同。
+- **依赖**：B-02/B-03；系统级 QD32 IOPS/p99 归 B-05。
+- **状态**：[X]
 
 ### B-05 评测与收口
 

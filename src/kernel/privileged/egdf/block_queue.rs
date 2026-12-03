@@ -13,9 +13,11 @@
 
 use alloc::collections::{BTreeMap, VecDeque};
 use alloc::sync::Arc;
+#[cfg(feature = "ahci-qd-probe")]
+use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
 
-use super::{BLOCK_SECTOR_SIZE, BlockDevice};
+use super::{BLOCK_SECTOR_SIZE, BlockBatchOp, BlockBatchRequest, BlockDevice};
 use crate::privileged::error::{KernelError, KernelResult};
 use crate::privileged::proc::{
     BlockReason, process_get_current_pid, scheduler_block, scheduler_unblock, scheduler_yield_ex,
@@ -25,6 +27,9 @@ use crate::privileged::timer::get_time_ms;
 
 /// 每设备队列的最大未完成请求数 (含在飞请求).
 pub(crate) const BLOCK_QUEUE_DEPTH: usize = 256;
+
+/// 一次批量派发的最大请求数 (B-04; AHCI NCQ 上限 32).
+const BLOCK_BATCH_MAX: usize = 32;
 
 /// 读请求的默认截止期 (毫秒).
 const DEADLINE_READ_MS: u64 = 500;
@@ -365,12 +370,23 @@ impl DeadlineQueue {
         Some(request)
     }
 
+    #[cfg(test)]
     fn pick_next(&mut self, now: u64) -> Option<BlockRequest> {
+        self.pick_next_impl(now, true)
+    }
+
+    /// 批量派发选择: `allow_flush == false` 时不允许把 Flush 与数据请求
+    /// 放进同一批, 保证屏障仍按"此前写全部完成"语义下发.
+    fn pick_next_batch(&mut self, now: u64, allow_flush: bool) -> Option<BlockRequest> {
+        self.pick_next_impl(now, allow_flush)
+    }
+
+    fn pick_next_impl(&mut self, now: u64, allow_flush: bool) -> Option<BlockRequest> {
         let flush_id = self.flushes.front().map(|request| request.id);
         if let Some(flush_id) = flush_id
             && !self.has_pending_before(flush_id)
         {
-            return self.take_flush();
+            return if allow_flush { self.take_flush() } else { None };
         }
         let max_seq = flush_id.unwrap_or(u64::MAX);
 
@@ -478,10 +494,29 @@ impl PendingQueue {
         }
     }
 
+    #[cfg(test)]
     fn pick_next(&mut self, now: u64) -> Option<BlockRequest> {
         match self {
             Self::Fifo(queue) => queue.pop_front(),
             Self::Deadline(queue) => queue.pick_next(now),
+        }
+    }
+
+    /// 批量派发选择; `allow_flush == false` 时遇到队首 Flush 即停批.
+    fn pick_next_batch(&mut self, now: u64, allow_flush: bool) -> Option<BlockRequest> {
+        match self {
+            Self::Fifo(queue) => {
+                if !allow_flush
+                    && queue
+                        .front()
+                        .is_some_and(|request| request.op == BlockOp::Flush)
+                {
+                    None
+                } else {
+                    queue.pop_front()
+                }
+            }
+            Self::Deadline(queue) => queue.pick_next_batch(now, allow_flush),
         }
     }
 
@@ -511,6 +546,40 @@ struct BlockSubmission {
     buf_len: usize,
 }
 
+/// 从队列取出的一批请求 (B-04).
+///
+/// 用定长数组承载, 保证在 `BLOCK_QUEUE.block_queue` 自旋锁内取出请求时
+/// 不触发堆分配.
+pub(crate) struct BlockBatch {
+    requests: [Option<BlockRequest>; BLOCK_BATCH_MAX],
+    len: usize,
+}
+
+impl BlockBatch {
+    fn new() -> Self {
+        Self {
+            requests: core::array::from_fn(|_| None),
+            len: 0,
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    fn push(&mut self, request: BlockRequest) {
+        debug_assert!(self.len < BLOCK_BATCH_MAX);
+        self.requests[self.len] = Some(request);
+        self.len = self.len.saturating_add(1);
+    }
+
+    fn take(&mut self, index: usize) -> BlockRequest {
+        self.requests[index]
+            .take()
+            .expect("批量槽位在取下前必然已填充")
+    }
+}
+
 /// 每设备请求队列 (单 runner; 策略在创建时固定).
 struct BlockQueueInner {
     pending: PendingQueue,
@@ -531,8 +600,30 @@ impl BlockQueueInner {
         }
     }
 
+    #[cfg(test)]
     fn pick_next(&mut self, now: u64) -> Option<BlockRequest> {
         self.pending.pick_next(now)
+    }
+
+    /// 取一批可连续下发的请求.
+    ///
+    /// Flush 必须独占一批: 一旦取到 Flush 立即结束本批, 且后续数据请求
+    /// 不得越过它. 该约束由 `pick_next_batch` 的 `allow_flush` 参数执行.
+    fn pick_batch(&mut self, now: u64, max: usize) -> BlockBatch {
+        let mut batch = BlockBatch::new();
+        let mut allow_flush = true;
+        while batch.len < max {
+            let Some(request) = self.pending.pick_next_batch(now, allow_flush) else {
+                break;
+            };
+            let is_flush = request.op == BlockOp::Flush;
+            batch.push(request);
+            if is_flush {
+                break;
+            }
+            allow_flush = false;
+        }
+        batch
     }
 
     /// 失败全部待执行请求, 把需要唤醒的 pid 写入定长数组 (锁内不分配).
@@ -591,6 +682,21 @@ impl BlockQueue {
         Ok(true)
     }
 
+    /// 结束一次 `try_direct` 直通; 返回是否还有并发提交者留下的待执行请求.
+    ///
+    /// 空队列时不构造 `BlockBatch` (32 槽定长数组的零初始化会抬高 QD1
+    /// 快路径延迟); 只有确有 pending 时才让调用方进入批量排空.
+    pub(crate) fn end_direct(&self) -> bool {
+        let mut inner = self.block_queue.lock();
+        if inner.pending.is_empty() {
+            inner.running = false;
+            inner.in_flight = 0;
+            false
+        } else {
+            true
+        }
+    }
+
     /// 入队一个请求, 返回 (完成对象, 是否由本调用者担任 runner).
     ///
     /// 无进程上下文 (pid 0 / 中断) 只能在队列完全空闲时成为 runner;
@@ -644,6 +750,34 @@ impl BlockQueue {
             can_block,
             get_time_ms().unwrap_or(0),
         )
+    }
+
+    /// QD32 启动探针专用入队: 跳过 pid 0 的 "只有一个 runner" 限制.
+    ///
+    /// 生产 I/O 不允许 pid 0 排队后忙等; 探针在启动上下文一次性放入整批
+    /// 请求, 由同一调用者立刻 `drain`, 不会进入 `BlockCompletion::wait`
+    /// 的睡眠路径.
+    #[cfg(feature = "ahci-qd-probe")]
+    fn submit_probe(
+        &self,
+        op: BlockOp,
+        lba: u64,
+        sectors: u32,
+        buf_addr: usize,
+        buf_len: usize,
+    ) -> KernelResult<Arc<BlockCompletion>> {
+        let (completion, _runner) = self.submit_inner(
+            BlockSubmission {
+                op,
+                lba,
+                sectors,
+                buf_addr,
+                buf_len,
+            },
+            true,
+            get_time_ms().unwrap_or(0),
+        )?;
+        Ok(completion)
     }
 
     /// 测试专用: 用显式时钟构造截止期, 使到期路径可确定性重放.
@@ -725,11 +859,13 @@ impl BlockQueue {
     /// 取下一个请求; 队列已移除或为空时结束本轮 runner.
     ///
     /// 移除路径会把所有待执行请求标记为 `Busy` 并收集 pid, 锁外统一唤醒.
+    #[cfg(test)]
     pub(crate) fn next_request(&self) -> Option<BlockRequest> {
         self.next_request_at(get_time_ms().unwrap_or(0))
     }
 
     /// 显式时钟入口; 生产 `next_request` 用墙钟, 单测可确定性重放到期路径.
+    #[cfg(test)]
     fn next_request_at(&self, now_ms: u64) -> Option<BlockRequest> {
         {
             let mut inner = self.block_queue.lock();
@@ -748,6 +884,34 @@ impl BlockQueue {
         None
     }
 
+    /// 取下一批请求; 队列已移除或为空时结束本轮 runner.
+    ///
+    /// 与 [`BlockQueue::next_request`] 的区别: 本入口一次可取出至多
+    /// `max` 个请求, 由驱动用 `blk_execute_batch` 一次下发 (B-04).
+    /// 队列锁只覆盖取出动作, 驱动调用在锁外.
+    pub(crate) fn next_batch(&self, max: usize) -> BlockBatch {
+        self.next_batch_at(get_time_ms().unwrap_or(0), max)
+    }
+
+    fn next_batch_at(&self, now_ms: u64, max: usize) -> BlockBatch {
+        {
+            let mut inner = self.block_queue.lock();
+            if inner.removed {
+                drop(inner);
+                self.fail_removed();
+                return BlockBatch::new();
+            }
+            let batch = inner.pick_batch(now_ms, max.min(BLOCK_BATCH_MAX));
+            if batch.is_empty() {
+                inner.running = false;
+                inner.in_flight = 0;
+                return batch;
+            }
+            inner.in_flight = u32::try_from(batch.len).unwrap_or(u32::MAX);
+            batch
+        }
+    }
+
     /// 移除路径专用: 失败全部待执行请求并唤醒; 仅此路径分配 pid 数组,
     /// 避免正常 `next_request` 每次为零长唤醒表付 1 KiB 清零成本.
     fn fail_removed(&self) {
@@ -764,13 +928,13 @@ impl BlockQueue {
         }
     }
 
-    /// 标记请求完成并发布结果; `in_flight` 在队列锁内归零.
+    /// 标记请求完成并发布结果; `in_flight` 在队列锁内递减.
     pub(crate) fn complete(&self, request: &BlockRequest, result: i32) {
         debug_assert_ne!(request.id, 0, "请求 id 由队列分配且永不为 0");
         let wake_pid = request.completion.complete(result);
         {
             let mut inner = self.block_queue.lock();
-            inner.in_flight = 0;
+            inner.in_flight = inner.in_flight.saturating_sub(1);
         }
         if let Some(pid) = wake_pid {
             scheduler_unblock(pid);
@@ -874,6 +1038,8 @@ pub struct BlockHandle {
     queue: Option<BlockQueue>,
     total_sectors: u64,
     max_sectors: u16,
+    /// 注册时固定的硬件在飞请求上限 (B-04; 非批量设备为 1).
+    queue_depth: u16,
     active: AtomicU32,
 }
 
@@ -888,6 +1054,9 @@ impl BlockHandle {
         let rotational = dev.blk_is_rotational();
         let max_sectors = dev.blk_max_sectors().max(1);
         let total_sectors = dev.blk_total_sectors();
+        let queue_depth = dev
+            .blk_queue_depth()
+            .clamp(1, u16::try_from(BLOCK_BATCH_MAX).unwrap_or(u16::MAX));
         let driver = if composite {
             DriverSlot::Composite(CompositeDriver::new(dev))
         } else {
@@ -908,6 +1077,7 @@ impl BlockHandle {
             queue,
             total_sectors,
             max_sectors,
+            queue_depth,
             active: AtomicU32::new(0),
         }
     }
@@ -1046,6 +1216,45 @@ impl BlockHandle {
         }
     }
 
+    /// 启动期 QD 探针: 一次性入队 `count` 个单扇区读, 由 runner 按
+    /// `queue_depth` 批量下发, 返回 `(提交数, 成功完成数)`.
+    ///
+    /// 仅 `ahci-qd-probe` 诊断 feature 编译; 用于在 QEMU 真盘上证明
+    /// "队列积压 → 批派发 → AHCI NCQ 多 tag 同时完成" 的整链.
+    #[cfg(feature = "ahci-qd-probe")]
+    pub fn qd_probe(&self, count: u16) -> (u32, u32) {
+        let Some(queue) = &self.queue else {
+            return (0, 0);
+        };
+        let depth = usize::from(self.queue_depth)
+            .min(usize::from(count))
+            .min(BLOCK_BATCH_MAX);
+        if depth == 0 {
+            return (0, 0);
+        }
+        let mut buffers = alloc::vec![alloc::vec![0u8; BLOCK_SECTOR_SIZE]; depth];
+        let start = self
+            .total_sectors
+            .saturating_sub(u64::try_from(depth).unwrap_or(u64::MAX) + 1);
+        let mut completions = Vec::with_capacity(depth);
+        for (index, buffer) in buffers.iter_mut().enumerate() {
+            let lba = start + u64::try_from(index).unwrap_or(u64::MAX);
+            if let Ok(completion) = queue.submit_probe(
+                BlockOp::Read,
+                lba,
+                1,
+                buffer.as_mut_ptr() as usize,
+                BLOCK_SECTOR_SIZE,
+            ) {
+                completions.push(completion);
+            }
+        }
+        self.drain(queue);
+        let submitted = u32::try_from(completions.len()).unwrap_or(u32::MAX);
+        let completed = completions.iter().filter(|c| c.wait() == 0).count();
+        (submitted, u32::try_from(completed).unwrap_or(u32::MAX))
+    }
+
     /// 设备移除时失败队列中的待执行请求; 在飞请求由 `Arc` 保活到返回.
     pub(crate) fn remove(&self) {
         if let Some(queue) = &self.queue {
@@ -1078,14 +1287,17 @@ impl BlockHandle {
             return result;
         };
 
-        // 无竞争快路径: 队列空闲时直接执行, 保留旧路径的延迟; 有竞争时
-        // 才分配完成对象并入队, 由 runner 串行排空.
-        if queue.try_direct()? {
+        // 无竞争快路径: 仅单命令设备保留旧路径的延迟; 批量设备 (B-04)
+        // 首个请求也走 runner, 否则会在旧路径里同步占住驱动锁, 把
+        // 后续请求堵在队列里, QD 永远到不了 1 以上.
+        if self.queue_depth == 1 && queue.try_direct()? {
             let result = self
                 .driver
                 .with_mut(|dev| execute_request(dev, op, lba, sectors, buf_addr, buf_len))
                 .unwrap_or(KernelError::Io.as_i32());
-            self.drain(queue);
+            if queue.end_direct() {
+                self.drain(queue);
+            }
             return Ok(result);
         }
 
@@ -1096,28 +1308,55 @@ impl BlockHandle {
         Ok(completion.wait())
     }
 
-    /// 单 runner 排空循环: 每个请求都在队列锁外调用驱动.
+    /// 批量排空循环: 每批请求都在队列锁外调用驱动 (B-04).
+    ///
+    /// 驱动一次可接纳至多 `queue_depth` 个请求; AHCI NCQ 用同一次调用
+    /// 把多个 FPDMA 命令下发到硬件. 队列的 deadline/Flush 选择仍由
+    /// `BlockQueue` 单点决定, 批内顺序就是派发顺序.
     fn drain(&self, queue: &BlockQueue) {
-        while let Some(request) = queue.next_request() {
-            let result = self
+        loop {
+            let mut batch = queue.next_batch(usize::from(self.queue_depth));
+            if batch.is_empty() {
+                return;
+            }
+
+            let count = batch.len;
+            let mut requests: [BlockBatchRequest; BLOCK_BATCH_MAX] =
+                core::array::from_fn(|_| BlockBatchRequest::new(BlockBatchOp::Flush, 0, 0, 0, 0));
+            for (index, request) in requests.iter_mut().take(count).enumerate() {
+                let queued = batch.requests[index]
+                    .as_ref()
+                    .expect("批量槽位在派发前必然已填充");
+                let op = match queued.op {
+                    BlockOp::Read => BlockBatchOp::Read,
+                    BlockOp::Write => BlockBatchOp::Write,
+                    BlockOp::Flush => BlockBatchOp::Flush,
+                };
+                *request = BlockBatchRequest::new(
+                    op,
+                    queued.lba,
+                    queued.sectors,
+                    queued.buf_addr,
+                    queued.buf_len,
+                );
+            }
+
+            let driver_ok = self
                 .driver
-                .with_mut(|dev| execute_request_from_request(dev, &request))
-                .unwrap_or(KernelError::Io.as_i32());
-            queue.complete(&request, result);
+                .with_mut(|dev| dev.blk_execute_batch(&mut requests[..count]))
+                .is_some();
+
+            for (index, request) in requests.iter().take(count).enumerate() {
+                let queued = batch.take(index);
+                let result = if driver_ok {
+                    request.result
+                } else {
+                    KernelError::Io.as_i32()
+                };
+                queue.complete(&queued, result);
+            }
         }
     }
-}
-
-/// 从请求字段执行一次驱动调用; 缓冲区生命周期由同步调用者保证.
-fn execute_request_from_request(driver: &mut dyn BlockDevice, request: &BlockRequest) -> i32 {
-    execute_request(
-        driver,
-        request.op,
-        request.lba,
-        request.sectors,
-        request.buf_addr,
-        request.buf_len,
-    )
 }
 
 /// 按操作类型重建缓冲区并调用驱动.
@@ -1210,6 +1449,71 @@ mod tests {
         let request = queue.next_request_at(now_ms).expect("队列应还有请求");
         queue.complete(&request, 0);
         request
+    }
+
+    /// B-04: 单次可取出多个请求, 完成计数按个递减.
+    #[test]
+    fn test_batch_dispatch_multiple_requests() {
+        let queue = BlockQueue::new();
+        let mut completions = Vec::new();
+        for lba in [10u64, 11, 12] {
+            let (completion, runner) = queue
+                .submit_test(BlockOp::Read, lba, 1, 0, BLOCK_SECTOR_SIZE, true)
+                .expect("请求应入队");
+            assert_eq!(runner, lba == 10, "仅首个提交者成为 runner");
+            completions.push(completion);
+        }
+
+        let mut batch = queue.next_batch(4);
+        assert_eq!(batch.len, 3, "一次取满三个可派发请求");
+        assert_eq!(queue.outstanding(), 3, "批量在飞计数应为 3");
+        for index in 0..3 {
+            let request = batch.take(index);
+            assert_eq!(request.lba, 10 + index as u64);
+            queue.complete(&request, 0);
+        }
+        assert_eq!(queue.outstanding(), 0);
+        assert!(queue.next_batch(4).is_empty());
+        for completion in completions {
+            assert_eq!(completion.try_result(), Some(0));
+        }
+    }
+
+    /// B-04: Flush 不与数据请求同批, 且后续数据不得越过屏障.
+    #[test]
+    fn test_batch_stops_at_flush_barrier() {
+        let queue = BlockQueue::new();
+        let (first, _) = queue
+            .submit_test(BlockOp::Read, 1, 1, 0, BLOCK_SECTOR_SIZE, true)
+            .expect("读应入队");
+        let (flush, _) = queue
+            .submit_test(BlockOp::Flush, 0, 0, 0, 0, true)
+            .expect("Flush 应入队");
+        let (last, _) = queue
+            .submit_test(BlockOp::Read, 2, 1, 0, BLOCK_SECTOR_SIZE, true)
+            .expect("屏障后读应入队");
+
+        let mut batch = queue.next_batch(4);
+        assert_eq!(batch.len, 1, "Flush 前只允许一个数据请求");
+        let request = batch.take(0);
+        assert_eq!(request.op, BlockOp::Read);
+        queue.complete(&request, 0);
+
+        let mut batch = queue.next_batch(4);
+        assert_eq!(batch.len, 1, "Flush 必须独占一批");
+        let request = batch.take(0);
+        assert_eq!(request.op, BlockOp::Flush);
+        queue.complete(&request, 0);
+
+        let mut batch = queue.next_batch(4);
+        assert_eq!(batch.len, 1, "屏障后读在下一批下发");
+        let request = batch.take(0);
+        assert_eq!(request.lba, 2);
+        queue.complete(&request, 0);
+
+        assert_eq!(first.try_result(), Some(0));
+        assert_eq!(flush.try_result(), Some(0));
+        assert_eq!(last.try_result(), Some(0));
     }
 
     /// `none` 基线: 请求按提交顺序出队, 完成后计数归零.
@@ -1399,6 +1703,29 @@ mod tests {
 
         assert!(queue.try_direct().expect("排空后应可再次直通"));
         assert!(queue.next_request().is_none(), "清空空闲直通状态");
+        assert_eq!(queue.outstanding(), 0);
+    }
+
+    /// `end_direct` 空队列直接收口, 有并发 pending 时交给批量排空.
+    #[test]
+    fn test_end_direct_clears_idle_but_keeps_pending() {
+        let queue = BlockQueue::new();
+        assert!(queue.try_direct().expect("空闲队列应允许直通"));
+        assert!(!queue.end_direct(), "无 pending 时应直接收口");
+        assert_eq!(queue.outstanding(), 0);
+
+        assert!(queue.try_direct().expect("收口后应可再次直通"));
+        let (_completion, runner) = queue
+            .submit_test(BlockOp::Read, 3, 1, 0, BLOCK_SECTOR_SIZE, true)
+            .expect("直通期间的竞争请求应入队");
+        assert!(!runner);
+        assert!(queue.end_direct(), "有 pending 时应转入批量排空");
+        assert_eq!(queue.outstanding(), 2, "直通与 pending 都仍在飞");
+
+        let mut batch = queue.next_batch(1);
+        assert_eq!(batch.len, 1);
+        let request = batch.take(0);
+        queue.complete(&request, 0);
         assert_eq!(queue.outstanding(), 0);
     }
 

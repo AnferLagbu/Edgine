@@ -144,10 +144,10 @@ pub struct H2dFis {
     pub lba1: u8,
     /// LBA 第 2 字节。
     pub lba2: u8,
-    /// LBA 第 3 字节。
-    pub lba3: u8,
-    /// 设备/头寄存器选择字节。
+    /// 设备/头寄存器选择字节 (SATA H2D FIS 偏移 7).
     pub device: u8,
+    /// LBA 第 3 字节 (SATA H2D FIS 偏移 8).
+    pub lba3: u8,
     /// LBA 第 4 字节 (LBA48 高段)。
     pub lba4: u8,
     /// LBA 第 5 字节 (LBA48 高段)。
@@ -162,8 +162,8 @@ pub struct H2dFis {
     pub icc: u8,
     /// 控制寄存器字节。
     pub control: u8,
-    /// 规范保留字段。
-    pub rsvd: [u32; 4],
+    /// 规范保留字段 (4 字节, 使整个 FIS 恰为 20 字节).
+    pub rsvd: [u8; 4],
 }
 
 impl Default for H2dFis {
@@ -235,6 +235,40 @@ impl H2dFis {
         fis
     }
 
+    /// 创建 NCQ 读 FIS (`READ FPDMA QUEUED`, 0x60).
+    ///
+    /// SATA NCQ 的 tag 放 `Sector Count[7:3]`, 扇区数放 `Features` 的
+    /// 低/高字节 (16 位); `Sector Count[2:0]` 保留. 本实现单次最多
+    /// 128 扇区, 仍按规范编码以便后续扩容.
+    #[must_use]
+    pub fn read_fpdma_queued(lba: u64, count: u16, tag: u8) -> Self {
+        Self::fpdma_queued(0x60, lba, count, tag)
+    }
+
+    /// 创建 NCQ 写 FIS (`WRITE FPDMA QUEUED`, 0x61).
+    #[must_use]
+    pub fn write_fpdma_queued(lba: u64, count: u16, tag: u8) -> Self {
+        Self::fpdma_queued(0x61, lba, count, tag)
+    }
+
+    fn fpdma_queued(command: u8, lba: u64, count: u16, tag: u8) -> Self {
+        let mut fis = Self::new();
+        fis.fis_type = 0x27;
+        fis.flags = 0x80;
+        fis.command = command;
+        fis.device = 0x40;
+        fis.lba0 = (lba & 0xFF) as u8;
+        fis.lba1 = ((lba >> 8) & 0xFF) as u8;
+        fis.lba2 = ((lba >> 16) & 0xFF) as u8;
+        fis.lba3 = ((lba >> 24) & 0xFF) as u8;
+        fis.lba4 = ((lba >> 32) & 0xFF) as u8;
+        fis.lba5 = ((lba >> 40) & 0xFF) as u8;
+        fis.feature0 = (count & 0xFF) as u8;
+        fis.feature1 = ((count >> 8) & 0xFF) as u8;
+        fis.count0 = (tag & 0x1F) << 3;
+        fis
+    }
+
     /// 创建 FLUSH CACHE FIS (无数据阶段).
     #[must_use]
     pub fn flush_cache() -> Self {
@@ -268,6 +302,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn test_h2d_fis_layout() {
+        // SATA 3.5a Register H2D FIS: device 在偏移 7, LBA3 在偏移 8.
+        assert_eq!(core::mem::offset_of!(H2dFis, device), 7);
+        assert_eq!(core::mem::offset_of!(H2dFis, lba3), 8);
+        assert_eq!(core::mem::offset_of!(H2dFis, lba4), 9);
+        assert_eq!(core::mem::offset_of!(H2dFis, feature1), 11);
+        assert_eq!(core::mem::offset_of!(H2dFis, count0), 12);
+        assert_eq!(core::mem::size_of::<H2dFis>(), 20);
+    }
+
+    #[test]
     fn test_h2d_fis_read() {
         let fis = H2dFis::read_dma(0x1000, 8);
         assert_eq!(fis.fis_type, 0x27);
@@ -289,6 +334,24 @@ mod tests {
         assert_eq!(fis.fis_type, 0x27);
         assert_eq!(fis.command, 0xE7);
         assert_eq!(fis.count0, 0);
+    }
+
+    #[test]
+    fn test_h2d_fis_ncq_tag_and_count() {
+        let fis = H2dFis::read_fpdma_queued(0x1234_5678_9ABC, 128, 17);
+        assert_eq!(fis.fis_type, 0x27);
+        assert_eq!(fis.command, 0x60);
+        assert_eq!(fis.feature0, 128);
+        assert_eq!(fis.feature1, 0);
+        assert_eq!(fis.count0, 17 << 3);
+        assert_eq!(fis.count1, 0);
+        assert_eq!(fis.lba0, 0xBC);
+        assert_eq!(fis.lba5, 0x12);
+
+        let fis = H2dFis::write_fpdma_queued(0, 8, 31);
+        assert_eq!(fis.command, 0x61);
+        assert_eq!(fis.feature0, 8);
+        assert_eq!(fis.count0, 31 << 3);
     }
 
     #[test]

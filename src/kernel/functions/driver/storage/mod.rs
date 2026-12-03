@@ -172,6 +172,23 @@ fn probe_ahci(dev: &crate::privileged::pci::PciDevice, slot_hint: Option<usize>)
         return ProbeResult::failed();
     }
 
+    // B-04: 完成中断优先走 MSI; 注册失败则关闭 MSI, 保持轮询语义.
+    if let Some(msi) = crate::privileged::pci::msi::msi_enable(dev) {
+        if crate::privileged::driver::storage::ahci_register_msi_isr(msi.vector).is_ok() {
+            controller.enable_completion_irqs();
+            slog_info!(
+                Driver,
+                "AHCI: MSI completion IRQ enabled, vector={}",
+                msi.vector
+            );
+        } else {
+            crate::privileged::pci::msi::msi_disable(dev, msi);
+            slog_warn!(Driver, "AHCI: MSI ISR 注册失败, 回退轮询");
+        }
+    } else {
+        slog_warn!(Driver, "AHCI: 无 MSI 能力, 完成路径保持轮询");
+    }
+
     // 枚举有盘端口 (端口索引即 functions 控制器 ports 向量下标)
     let active: Vec<usize> = (0..controller.port_count())
         .filter(|&pi| {
@@ -206,6 +223,17 @@ fn probe_ahci(dev: &crate::privileged::pci::PciDevice, slot_hint: Option<usize>)
                 sectors
             );
         }
+    }
+
+    #[cfg(feature = "ahci-qd-probe")]
+    if let Some(&drive) = drives.first() {
+        let (submitted, completed) = crate::privileged::egdf::egdf_blk_qd_probe(drive, 32);
+        slog_info!(
+            Driver,
+            "AHCI QD probe: submitted={} completed={}",
+            submitted,
+            completed
+        );
     }
 
     ProbeResult {

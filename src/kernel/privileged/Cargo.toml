@@ -42,6 +42,7 @@ smoltcp = { path = "../functions/net/smoltcp", default-features = false, feature
 [features]
 default = []
 # 与 glue 的同名 feature 一一对应, 由 glue 逐项转发 (见 src/kernel/Cargo.toml).
+ahci-qd-probe = []
 alloc = []
 debug_mutex = []
 debug_syscall = []

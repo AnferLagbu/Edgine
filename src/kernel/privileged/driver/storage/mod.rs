@@ -129,6 +129,74 @@ pub fn nvme_register_msix_isr(msi_vector: u8) -> Result<(), &'static str> {
 }
 
 // ============================================================================
+// AHCI 完成中断 (B-04)
+// ============================================================================
+
+/// AHCI 完成中断纪元 (ISR 每次投递自增).
+#[cfg(target_arch = "x86_64")]
+static AHCI_IRQ_EPOCH: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// AHCI 完成中断计数 (首次 + 每 1000 次打印).
+#[cfg(target_arch = "x86_64")]
+static AHCI_IRQ_COUNT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// AHCI MSI ISR: 只推进纪元并计数, 不做设备 ack/锁/分配.
+///
+/// 完成队列的排空与 `PxIS` 应答由持有 `AHCI_CONTROLLERS` 的运行器在
+/// 进程上下文完成; ISR 不触碰 functions 注册表, 因而没有 IRQ 锁序风险.
+#[cfg(target_arch = "x86_64")]
+extern "C" fn ahci_msi_irq_handler(_frame: *mut crate::privileged::idt::InterruptFrame) {
+    AHCI_IRQ_EPOCH.fetch_add(1, core::sync::atomic::Ordering::Release);
+    let count = AHCI_IRQ_COUNT.fetch_add(1, core::sync::atomic::Ordering::Relaxed) + 1;
+    if count <= 5 || count.is_multiple_of(1000) {
+        crate::klog_info!(
+            Driver,
+            "[AHCI] completion IRQ {} fired (total {})",
+            count,
+            count
+        );
+    }
+}
+
+/// 注册 AHCI MSI ISR (functions 可调用的 0 unsafe 入口).
+///
+/// # Errors
+///
+/// `msi_vector` 小于 IDT 基向量或 `register_msi_irq` 拒绝时返回错误.
+#[cfg(target_arch = "x86_64")]
+pub fn ahci_register_msi_isr(msi_vector: u8) -> Result<(), &'static str> {
+    use crate::privileged::idt::{IRQ_BASE, IdtManager};
+    if msi_vector < IRQ_BASE {
+        return Err("AHCI MSI vector below IDT IRQ base");
+    }
+    let irq = msi_vector - IRQ_BASE;
+    let manager = IdtManager::instance();
+    manager.register_msi_irq(irq, ahci_msi_irq_handler, "ahci-msi")?;
+    IdtManager::enable_irq(irq);
+    crate::klog_info!(
+        Driver,
+        "AHCI MSI ISR registered: vector={}, irq={}",
+        msi_vector,
+        irq
+    );
+    Ok(())
+}
+
+/// 当前 AHCI 完成中断纪元 (供 functions 等待路径观测).
+#[cfg(target_arch = "x86_64")]
+#[must_use]
+pub fn ahci_irq_epoch() -> u64 {
+    AHCI_IRQ_EPOCH.load(core::sync::atomic::Ordering::Acquire)
+}
+
+/// 非 x86_64 上 AHCI 不接 MSI, 保留同签名供调用方按 cfg 选择.
+#[cfg(not(target_arch = "x86_64"))]
+#[must_use]
+pub fn ahci_irq_epoch() -> u64 {
+    0
+}
+
+// ============================================================================
 // Safe queue wrapper API (functions 层可调用的 0 unsafe 入口)
 //
 // 将 privileged 中 unsafe 的队列操作封装为 safe 函数,
@@ -514,10 +582,12 @@ pub struct AhciCmdListHandle {
     pub fis_virt: u64,
     /// FIS 接收缓冲区 DMA 物理地址
     pub fis_phys: u64,
-    /// 命令表 DMA 虚拟地址
+    /// 命令表 DMA 虚拟地址 (slot 0 基址)
     pub cmd_table_virt: u64,
-    /// 命令表 DMA 物理地址
+    /// 命令表 DMA 物理地址 (slot 0 基址)
     pub cmd_table_phys: u64,
+    /// 相邻命令表槽位的字节步长
+    pub cmd_table_stride: u64,
 }
 
 impl AhciCmdListHandle {
@@ -531,6 +601,18 @@ impl AhciCmdListHandle {
     #[must_use]
     pub fn fis_phys(&self) -> u64 {
         self.fis_phys
+    }
+
+    /// 指定命令槽的命令表虚拟地址
+    #[must_use]
+    pub fn cmd_table_virt_for(&self, slot: usize) -> u64 {
+        self.cmd_table_virt + self.cmd_table_stride * slot as u64
+    }
+
+    /// 指定命令槽的命令表物理地址
+    #[must_use]
+    pub fn cmd_table_phys_for(&self, slot: usize) -> u64 {
+        self.cmd_table_phys + self.cmd_table_stride * slot as u64
     }
 }
 
@@ -548,10 +630,13 @@ pub fn ahci_alloc_port_dma() -> Option<AhciCmdListHandle> {
     let cmd_list_size = AHCI_CMD_SLOTS * AHCI_CMD_HDR_SIZE;
     let fis_size = crate::privileged::glue::usize_from_u64(PAGE_SIZE);
     let cmd_table_size = AHCI_CMD_TBL_SIZE;
+    // B-04: 每个命令槽一张独立命令表, 32 槽共 8 KiB; 一次连续分配保证
+    // 槽位地址可由 base + slot * stride 算出.
+    let all_tables_bytes = cmd_table_size * AHCI_CMD_SLOTS;
 
     let (cmd_list_v, cmd_list_phys) = dma.alloc_coherent(cmd_list_size)?;
     let (fis_v, fis_phys) = dma.alloc_coherent(fis_size)?;
-    let (cmd_table_v, cmd_table_phys) = dma.alloc_coherent(cmd_table_size)?;
+    let (cmd_table_v, cmd_table_phys) = dma.alloc_coherent(all_tables_bytes)?;
 
     Some(AhciCmdListHandle {
         // 虚拟地址必须真实保留: functions 经 cmd_list_virt 填充命令头,
@@ -563,6 +648,7 @@ pub fn ahci_alloc_port_dma() -> Option<AhciCmdListHandle> {
         fis_phys: fis_phys.0,
         cmd_table_virt: cmd_table_v.0,
         cmd_table_phys: cmd_table_phys.0,
+        cmd_table_stride: cmd_table_size as u64,
     })
 }
 

@@ -103,6 +103,56 @@ pub mod firmware;
 /// EGDF 块设备固定扇区大小.
 const BLOCK_SECTOR_SIZE: usize = 512;
 
+/// 批量块请求的操作类型 (B-04).
+///
+/// 与队列内部 `BlockOp` 分列, 避免把队列策略细节暴露给驱动; 驱动只需要
+/// 知道读/写/屏障三种动作.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum BlockBatchOp {
+    /// 读.
+    Read,
+    /// 写.
+    Write,
+    /// 持久化屏障.
+    Flush,
+}
+
+/// 一次批量下发中的单个请求 (B-04).
+///
+/// `buf_addr`/`buf_len` 由同步调用者的栈帧或堆对象保活到
+/// [`BlockDevice::blk_execute_batch`] 返回; 驱动不得在批量返回后继续引用.
+/// `result` 由驱动回填 (0 或负 errno).
+#[derive(Clone, Copy, Debug)]
+pub struct BlockBatchRequest {
+    /// 操作类型.
+    pub op: BlockBatchOp,
+    /// 起始 LBA.
+    pub lba: u64,
+    /// 扇区数.
+    pub sectors: u32,
+    /// 缓冲区地址.
+    pub buf_addr: usize,
+    /// 缓冲区字节数.
+    pub buf_len: usize,
+    /// 驱动回填的结果.
+    pub result: i32,
+}
+
+impl BlockBatchRequest {
+    /// 构造一个结果未定的批量请求.
+    #[must_use]
+    pub fn new(op: BlockBatchOp, lba: u64, sectors: u32, buf_addr: usize, buf_len: usize) -> Self {
+        Self {
+            op,
+            lba,
+            sectors,
+            buf_addr,
+            buf_len,
+            result: 0,
+        }
+    }
+}
+
 /// 块设备统一接口, 由所有存储驱动实现.
 ///
 /// 定义在 egdf (设备框架) 而非 driver (具体驱动), 因为:
@@ -174,6 +224,69 @@ pub trait BlockDevice: Send + Sync {
             }
         }
         0
+    }
+    /// 返回设备可同时接纳的未完成请求数 (队列深度).
+    ///
+    /// 默认 1 表示驱动只支持单命令在飞; B-04 的 AHCI NCQ 在能力探测通过
+    /// 后返回实际队列深度 (≤ 32). 该值在注册时只读一次, 用于固定块层
+    /// 批量派发上限, 不在 I/O 路径查询.
+    fn blk_queue_depth(&self) -> u16 {
+        1
+    }
+    /// 批量执行若干请求 (B-04).
+    ///
+    /// 驱动可在一次调用中把多个请求下发到硬件并等待完成; 返回时每个
+    /// 元素的 `result` 必须已回填. 默认实现按请求顺序复用单请求入口,
+    /// 未覆盖本方法的驱动仍保持原有语义.
+    ///
+    /// # Safety
+    ///
+    /// 调用方保证每个 `buf_addr`/`buf_len` 指向的区间在本方法返回前
+    /// 有效; 读请求区间可写, 写请求区间只读.
+    fn blk_execute_batch(&mut self, requests: &mut [BlockBatchRequest]) {
+        for request in requests {
+            request.result = match request.op {
+                BlockBatchOp::Flush => self.blk_flush(),
+                BlockBatchOp::Read if request.sectors == 1 => {
+                    // SAFETY: 读路径: BlockHandle::submit 已校验 buf_len 覆盖
+                    // sectors*512, 且该可写区间在完成前由本请求独占.
+                    let buf = unsafe {
+                        core::slice::from_raw_parts_mut(
+                            request.buf_addr as *mut u8,
+                            request.buf_len,
+                        )
+                    };
+                    self.blk_read(request.lba, buf)
+                }
+                BlockBatchOp::Write if request.sectors == 1 => {
+                    // SAFETY: 写路径: BlockHandle::submit 已校验 buf_len 覆盖
+                    // sectors*512, 且该只读区间在完成前由本请求独占.
+                    let buf = unsafe {
+                        core::slice::from_raw_parts(request.buf_addr as *const u8, request.buf_len)
+                    };
+                    self.blk_write(request.lba, buf)
+                }
+                BlockBatchOp::Read => {
+                    // SAFETY: 多扇区读: BlockHandle::submit 已校验 buf_len 覆盖
+                    // sectors*512, 且该可写区间在完成前由本请求独占.
+                    let buf = unsafe {
+                        core::slice::from_raw_parts_mut(
+                            request.buf_addr as *mut u8,
+                            request.buf_len,
+                        )
+                    };
+                    self.blk_read_multi(request.lba, buf)
+                }
+                BlockBatchOp::Write => {
+                    // SAFETY: 多扇区写: BlockHandle::submit 已校验 buf_len 覆盖
+                    // sectors*512, 且该只读区间在完成前由本请求独占.
+                    let buf = unsafe {
+                        core::slice::from_raw_parts(request.buf_addr as *const u8, request.buf_len)
+                    };
+                    self.blk_write_multi(request.lba, buf)
+                }
+            };
+        }
     }
     /// 返回块设备当前是否存在 (就绪可访问).
     fn blk_is_present(&self) -> bool;
@@ -848,6 +961,20 @@ fn checked_block_bytes(count: u32, buf_len: usize) -> KernelResult<usize> {
         return Err(KernelError::InvalidArgument);
     }
     Ok(bytes)
+}
+
+/// 启动期块队列 QD 探针 (仅 `ahci-qd-probe` 诊断 feature).
+///
+/// 一次性向设备队列提交 `count` 个单扇区读, 由 runner 按硬件队列深度
+/// 批量下发, 返回 `(提交数, 成功完成数)`. 仅用于 QEMU AHCI 腿取证;
+/// 日常构建不编译.
+#[cfg(feature = "ahci-qd-probe")]
+#[must_use]
+pub fn egdf_blk_qd_probe(drive: u8, count: u16) -> (u32, u32) {
+    match lookup_block_handle_for_batch(drive) {
+        Ok(block) => block.qd_probe(count),
+        Err(_) => (0, 0),
+    }
 }
 
 /// 通过 EGDF 检查块设备是否存在.
