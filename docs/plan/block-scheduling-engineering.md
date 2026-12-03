@@ -147,14 +147,15 @@
 
 - **描述**：补齐 S4：定义 `buf.len() % 512 == 0`、最大请求扇区数、多扇区 `blk_read_multi` / `blk_write_multi`；EGDF 入口只负责形成请求，相邻合并由 `BlockScheduler` 做。
 - **方案**：已落地对 S4 的最小闭环。
-  - `BlockDevice` 新增 `blk_max_sectors`（默认 1）、`blk_read_multi` / `blk_write_multi` 默认实现；批量缓冲区必须非空且为 512 的整数倍，超过 `blk_max_sectors` 的请求返回 `InvalidArgument`（`-22`），由 EGDF 按驱动上限分块。单扇区入口只处理首 512 字节。
+  - `BlockDevice` 新增 `blk_max_sectors`（默认 1）、`blk_read_multi` / `blk_write_multi` 默认实现；批量缓冲区必须非空且为 512 的整数倍，超过 `blk_max_sectors` 的请求返回 `InvalidArgument`（`-22`），由 EGDF 按驱动上限分块。单扇区入口要求缓冲区恰好 512 字节；超过 512 字节不再静默忽略，多扇区一律走批量入口。
   - EGDF `egdf_blk_read_sectors` / `egdf_blk_write_sectors` 增加 `count != 0`、`buf.len() % 512 == 0`、`buf.len() >= count * 512` 与起始扇区溢出校验；按 `blk_max_sectors()` 切块调用 `blk_read_multi` / `blk_write_multi`，替代原逐扇区循环。
   - ATA 新增 `read_sectors` / `write_sectors`：8 位/16 位 sector count 寄存器、LBA28/LBA48 按“结束地址”切换、单次上限 128 扇区、整批写完只发一次 `FLUSH CACHE`；`read_sector` / `write_sector` 保留为 `count = 1` 包装。
   - AHCI 复用既有 `MAX_SECTORS_PER_CMD = 128` 与 `port.read/write(count)`，仍为 slot 0 单命令；NVMe 复用 `read/write(count)`，单命令上限取 8 扇区（当前只填 `PRP1`，一页 4 KiB），4Kn 命名空间在注册期 fail-closed；VirtIO 未覆盖批量入口，走默认逐扇区循环。
-  - 单扇区入口在 ATA/AHCI/NVMe/VirtIO 驱动侧补 `>= 512` 且 512 倍数的长度校验；AHCI/NVMe 避免短缓冲区 DMA 越界。
+  - 单扇区入口在 ATA/AHCI/NVMe/VirtIO 驱动侧补 `>= 512` 且 512 倍数的长度校验，防御直接 trait 调用与 AHCI/NVMe 短缓冲区 DMA 越界；EGDF 入口已收紧为恰好 512 字节，只向驱动传单扇区缓冲区。
+  - EGFS `EgfsVdev::read_sectors` / `write_sectors` 的逐扇区循环改为每次传恰好 512 字节切片，不再依赖“宽缓冲区只取首扇区”的旧语义。
 - **验收**：
   - 新增 `host-tests/tests/block_device_contract_test.rs` 4 项：旧驱动默认 1 扇区、声明上限后默认循环、非 512 倍数/空缓冲区拒绝、超上限拒绝。
-  - EGDF 新增 3 项：10 扇区按上限 4 分块为 `[4,4,2]`、1 MiB（2048 扇区）按 128 分块为 16 次、非法长度拒绝且不进入驱动。
+  - EGDF 新增 3 项：10 扇区按上限 4 分块为 `[4,4,2]`、1 MiB（2048 扇区）按 128 分块为 16 次、非法长度（513 / 1024 / 空缓冲区）拒绝且不进入驱动。
   - 驱动新增 6 项：ATA/AHCI/NVMe 的批量长度契约与单扇区缓冲区契约；ATA 既有 LBA 边界测试扩展到“跨 2^28 的批量请求必须切 EXT”。
   - 命令数：EGDF mock 证据为 1 MiB 从 2048 次单扇区调用降到 16 次批量调用（ATA/AHCI 上限 128）；NVMe 受单 PRP 限制为 256 次 8 扇区命令，仍比旧路径少 8 倍。真实硬件/QEMU 未挂载可写数据盘，命令数未做硬件计数。
   - 负控制：临时把 EGDF 分块上限改为 64 后，`test_t4_1_one_mib_uses_batch_chunks` 实测 `left: 32, right: 16` 失败；恢复后通过。
@@ -169,6 +170,7 @@
   - `cargo clippy --workspace --features host-test --lib -- -D warnings -D clippy::pedantic`（内核）与 host-tests `--all-targets` pedantic 均 0 warning；`rustfmt --edition 2024 --check` 本次 6 个文件 0 漂移。
   - 新增 3 个 EGDF 测试带 9 个 test-only 取锁点（`EGDF_DEVICES` 6、`EGDF_TEST_LOCK` 3），已按 `--update-lock-order-baseline` 显式登记，仅改 `scripts/lock_order_static.baseline.json` 两行。
   - `cargo fmt --all` 在 `src/kernel` 仍会因 vendored `smoltcp/utils/packet2pcap.rs` 缺失而失败，改用 `rustfmt --edition 2024` 对本次文件做 `--check`，未改 vendored 源码。
+  - 单扇区入口收紧后复跑：`egfs_disk_persist_test` 首轮 8/9 失败（`EgfsVdev` 仍向单扇区入口传宽缓冲区），改为每次传 512 字节切片后 9/9 通过；随后上述构建、host/kernel 测试、full 审计与 rustdoc 门槛全部重跑通过。
 - **状态**：[X]
 
 ### B-02 请求队列 + `none` 基线

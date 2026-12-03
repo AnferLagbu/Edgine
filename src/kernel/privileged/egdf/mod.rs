@@ -647,12 +647,11 @@ pub fn egdf_set_state(id: u32, state: DeviceState) {
 ///
 /// `drive` 是设备在 `EGDF_DEVICES` 中的索引。
 /// 仅对 `EGDFProto::Block` 且携带 `block_dev` 的设备有效。
-/// `buf` 必须是 512 字节的整数倍且至少 512 字节; 本入口只读取首扇区,
-/// 多扇区读取使用 [`egdf_blk_read_sectors`]。
+/// `buf` 长度必须恰好为 512 字节; 多扇区读取使用 [`egdf_blk_read_sectors`]。
 ///
 /// 返回值遵循 POSIX 约定: `0` = 成功, `-errno` = 失败 (与 `privileged::error::KernelError` 对齐)。
 pub fn egdf_blk_read(drive: u8, sector: u64, buf: &mut [u8]) -> i32 {
-    if buf.len() < BLOCK_SECTOR_SIZE || !buf.len().is_multiple_of(BLOCK_SECTOR_SIZE) {
+    if buf.len() != BLOCK_SECTOR_SIZE {
         return KernelError::InvalidArgument.as_i32();
     }
     let mut devices = EGDF_DEVICES.lock();
@@ -668,17 +667,17 @@ pub fn egdf_blk_read(drive: u8, sector: u64, buf: &mut [u8]) -> i32 {
         return KernelError::Busy.as_i32();
     }
     if let Some(bd) = dev.block_dev.as_mut() {
-        return bd.blk_read(sector, &mut buf[..BLOCK_SECTOR_SIZE]);
+        return bd.blk_read(sector, buf);
     }
     KernelError::NotSupported.as_i32()
 }
 
 /// 通过 EGDF 写入块设备单个扇区
 ///
-/// 缓冲区契约同 [`egdf_blk_read`]: 只写入首扇区, 多扇区写入使用
+/// 缓冲区契约同 [`egdf_blk_read`]: 长度必须恰好为 512 字节, 多扇区写入使用
 /// [`egdf_blk_write_sectors`]。
 pub fn egdf_blk_write(drive: u8, sector: u64, buf: &[u8]) -> i32 {
-    if buf.len() < BLOCK_SECTOR_SIZE || !buf.len().is_multiple_of(BLOCK_SECTOR_SIZE) {
+    if buf.len() != BLOCK_SECTOR_SIZE {
         return KernelError::InvalidArgument.as_i32();
     }
     let mut devices = EGDF_DEVICES.lock();
@@ -694,7 +693,7 @@ pub fn egdf_blk_write(drive: u8, sector: u64, buf: &[u8]) -> i32 {
         return KernelError::Busy.as_i32();
     }
     if let Some(bd) = dev.block_dev.as_mut() {
-        return bd.blk_write(sector, &buf[..BLOCK_SECTOR_SIZE]);
+        return bd.blk_write(sector, buf);
     }
     KernelError::NotSupported.as_i32()
 }
@@ -1338,8 +1337,6 @@ mod tests {
         calls: usize,
         starts: [u64; 32],
         counts: [u16; 32],
-        single_calls: usize,
-        single_len: usize,
         write_calls: usize,
     }
 
@@ -1350,8 +1347,6 @@ mod tests {
                 calls: 0,
                 starts: [0; 32],
                 counts: [0; 32],
-                single_calls: 0,
-                single_len: 0,
                 write_calls: 0,
             }
         }
@@ -1368,9 +1363,7 @@ mod tests {
     }
 
     impl BlockDevice for ChunkMockBlockDevice {
-        fn blk_read(&mut self, _sector: u64, buf: &mut [u8]) -> i32 {
-            self.single_calls += 1;
-            self.single_len = buf.len();
+        fn blk_read(&mut self, _sector: u64, _buf: &mut [u8]) -> i32 {
             0
         }
 
@@ -1516,7 +1509,7 @@ mod tests {
         EGDF_DEVICES.lock().clear();
     }
 
-    /// 8. 批量入口按驱动上限分块, 旧单扇区入口只取首扇区.
+    /// 8. 批量入口按驱动上限分块.
     #[test]
     fn test_t4_1_multi_sector_chunks_by_driver_limit() {
         let _lock = EGDF_TEST_LOCK.lock();
@@ -1532,19 +1525,12 @@ mod tests {
         assert_eq!(mock.calls, 3, "10 扇区 / 上限 4 应分成 3 块");
         assert_eq!(mock.starts[..3], [100, 104, 108]);
         assert_eq!(mock.counts[..3], [4, 4, 2]);
-        assert_eq!(mock.single_calls, 0, "批量路径不得退回单扇区入口");
 
         assert_eq!(egdf_blk_write_sectors(idx as u8, 200, 10, &buf), Ok(()));
         assert_eq!(mock.calls, 6);
         assert_eq!(mock.starts[3..6], [200, 204, 208]);
         assert_eq!(mock.counts[3..6], [4, 4, 2]);
         assert_eq!(mock.write_calls, 3);
-
-        // 旧单扇区入口即使收到更大缓冲区也只取首扇区.
-        let mut large = alloc::vec![0u8; 1024];
-        assert_eq!(egdf_blk_read(idx as u8, 7, &mut large), 0);
-        assert_eq!(mock.single_calls, 1);
-        assert_eq!(mock.single_len, 512);
 
         EGDF_DEVICES.lock().clear();
     }
@@ -1573,7 +1559,7 @@ mod tests {
         EGDF_DEVICES.lock().clear();
     }
 
-    /// 10. 批量入口的零长度/非 512 倍数/零扇区错误.
+    /// 10. 批量入口的零长度/非 512 倍数/零扇区错误, 单扇区入口只接受恰好 512 字节.
     #[test]
     fn test_t4_1_multi_sector_rejects_invalid_length() {
         let _lock = EGDF_TEST_LOCK.lock();
@@ -1583,6 +1569,7 @@ mod tests {
         let idx = egdf_register_block_dev("bad_len_blk", None, None, unsafe { &mut *mock_ptr });
 
         let mut odd = alloc::vec![0u8; 513];
+        let mut wide = alloc::vec![0u8; 1024];
         assert_eq!(
             egdf_blk_read_sectors(idx as u8, 0, 1, &mut odd),
             Err(KernelError::InvalidArgument)
@@ -1595,14 +1582,15 @@ mod tests {
             egdf_blk_read_sectors(idx as u8, 0, 0, &mut []),
             Err(KernelError::InvalidArgument)
         );
-        // 单扇区入口同样拒绝非 512 倍数.
+        // 单扇区入口拒绝非 512 与超过 512 的缓冲区.
         assert_eq!(egdf_blk_read(idx as u8, 0, &mut odd), -22);
         assert_eq!(egdf_blk_write(idx as u8, 0, &odd), -22);
+        assert_eq!(egdf_blk_read(idx as u8, 0, &mut wide), -22);
+        assert_eq!(egdf_blk_write(idx as u8, 0, &wide), -22);
 
         // SAFETY: 同上述; 注册表只持有该对象的可变引用, 此处无并发访问.
         let mock = unsafe { &mut *mock_ptr };
         assert_eq!(mock.calls, 0, "校验失败不得进入驱动");
-        assert_eq!(mock.single_calls, 0, "校验失败不得进入单扇区入口");
 
         EGDF_DEVICES.lock().clear();
     }

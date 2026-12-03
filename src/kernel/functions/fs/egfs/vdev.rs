@@ -246,7 +246,7 @@ impl EgfsVdev {
             let result = block::hdd_read_sector(
                 crate::functions::intcast::low_u8_from_u16(self.config.vdev_id),
                 part_start + sector + u64::from(i),
-                &mut buf[offset..],
+                &mut buf[offset..offset + 512],
             );
             if result < 0 {
                 return result;
@@ -271,7 +271,7 @@ impl EgfsVdev {
             let result = block::hdd_write_sector(
                 crate::functions::intcast::low_u8_from_u16(self.config.vdev_id),
                 part_start + sector + u64::from(i),
-                &buf[offset..],
+                &buf[offset..offset + 512],
             );
             if result < 0 {
                 return result;
