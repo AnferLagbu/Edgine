@@ -44,6 +44,12 @@
       "anchor": "symbol",
       "note": "buddy 分配器面: AtomicBool 自旋标志, 非 privileged sync 类型 ⇒ lockdep 不可见"
     },
+    {
+      "level": 1,
+      "name": "AnonShared.pages",
+      "anchor": "symbol",
+      "note": "匿名共享对象页表锁; 与 PMM 同层; 只允许 pages→PMM, VMA/合并路径必须在锁外 drop 该对象"
+    },
     { "level": 2, "name": "GENERAL_CACHES", "anchor": "symbol", "note": "slab free-list 面" },
     { "level": 2, "name": "GLOBAL_KMALLOC", "anchor": "symbol", "note": "kmalloc 内核堆面" },
     { "level": 3, "name": "VMM_LOCK", "anchor": "symbol", "note": "页表手递锁 (AtomicBool + 关中断), 非 privileged sync 类型 ⇒ lockdep 不可见" },

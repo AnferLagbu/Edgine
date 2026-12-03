@@ -8,8 +8,9 @@
 //! - 对象由 VMA 的 `Arc` 持有，VMA 销毁时对象析构并归还自身持有的帧；
 //! - 不实现 swap、文件后端与 `mremap` 扩缩；边界在调用侧显式拒绝。
 //!
-//! 锁序：对象锁 → PMM 锁。`get_or_alloc` 与 `Drop` 都遵守该方向；不得在持有
-//! PMM 锁时回调本对象。
+//! 锁序：`pages` 与 PMM 同层（level 1），只允许 `pages → PMM`。`get_or_alloc`
+//! 与 `Drop` 都遵守该方向；VMA 合并/拆除路径必须先把 VMA 移出 VMA 锁再析构本
+//! 对象，否则会形成 VMA(level 3) → `pages`(level 1) 的降序。
 
 use alloc::collections::BTreeMap;
 use core::fmt;

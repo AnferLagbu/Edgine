@@ -21,7 +21,9 @@
 
 层级 1: PMM（物理内存）
   PMM_SNAPSHOT, PhysicalMemoryManager::lock（buddy 分配器面；帧持有计数与 COW 待破标
-  FRAME_COW 簿记区同在 PhysicalMemoryManager::lock 这一面内，不另开锁类）
+  FRAME_COW 簿记区同在 PhysicalMemoryManager::lock 这一面内，不另开锁类）,
+  AnonShared.pages（匿名共享对象页表锁；与 PMM 同层，只允许 pages→PMM；VMA 合并/
+  拆除路径必须先把 VMA 移出 VMA_LOCK 再析构，禁止在 VMA 锁内释放该对象）
 
 层级 2: Slab / Kmalloc（内核堆）
   GENERAL_CACHES, GLOBAL_KMALLOC

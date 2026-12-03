@@ -696,22 +696,31 @@ impl MmStruct {
     /// 文件映射另要求不重叠: 每个 VMA 承载自己的 `inode_id/offset`, 合并会把
     /// 不同文件页的页缓存键抹掉, 因此相邻文件映射也不合并.
     pub fn insert_vma(&self, vma: Vma) -> Result<(), &'static str> {
+        // 常见合并只涉及左右两个邻居; 预分配在锁外, 避免常见路径在 VMA 锁内分配.
+        let mut retired: Vec<Vma> = Vec::with_capacity(2);
+        let mut merged = vma;
         let mut vmas = self.vmas.lock();
 
-        for existing in vmas.iter() {
-            if vma.start < existing.end && vma.end > existing.start {
-                if existing.kind != vma.kind || existing.flags != vma.flags {
-                    return Err("VMA overlap with incompatible mapping");
+        let incompatible = vmas.iter().find_map(|existing| {
+            if merged.start < existing.end && merged.end > existing.start {
+                if existing.kind != merged.kind || existing.flags != merged.flags {
+                    return Some("VMA overlap with incompatible mapping");
                 }
                 // 文件映射的页缓存身份不是 flags 能表达的: 即使类型/权限相同,
                 // 不同 inode/offset 的两段也不能合并成一个 VMA.
-                if vma.kind == VmaType::FileBacked || existing.kind == VmaType::FileBacked {
-                    return Err("VMA overlap with incompatible file backing");
+                if merged.kind == VmaType::FileBacked || existing.kind == VmaType::FileBacked {
+                    return Some("VMA overlap with incompatible file backing");
                 }
             }
+            None
+        });
+        if let Some(reason) = incompatible {
+            // `merged` 在锁外声明: 先释放 VMA 锁, 返回时再析构它; 避免
+            // 带 `Arc<AnonShared>` 的新 VMA 在 VMA 锁内触发 pages→PMM.
+            drop(vmas);
+            return Err(reason);
         }
 
-        let mut merged = vma;
         let mut i = 0;
         while i < vmas.len() {
             let existing = &vmas[i];
@@ -731,7 +740,7 @@ impl MmStruct {
                 let new_end = merged.end.max(existing.end);
                 merged.start = new_start;
                 merged.end = new_end;
-                vmas.remove(i);
+                retired.push(vmas.remove(i));
                 continue;
             }
             i += 1;
@@ -742,6 +751,8 @@ impl MmStruct {
             .position(|v| v.start > merged.start)
             .unwrap_or(vmas.len());
         vmas.insert(pos, merged);
+        drop(vmas);
+        drop(retired);
 
         Ok(())
     }
@@ -754,58 +765,74 @@ impl MmStruct {
     /// (`KERNEL_PML4`), 两者低半区不同源 ⇒ 必须走显式变体.
     /// `cr3 == 0` 时显式变体内部直接返回 (fail-closed, 不触碰任何表).
     pub fn remove_range(&self, start: usize, end: usize, cr3: u64) {
-        let mut vmas = self.vmas.lock();
+        loop {
+            // `retired` 在 `vmas` 之前声明: 即使 `unmap_vma_pages` 走 panic
+            // 路径, 也是 VMA 锁先释放、退休 VMA 后析构.
+            let mut retired: Option<Vma> = None;
+            let mut vmas = self.vmas.lock();
 
-        let mut i = 0;
-        while i < vmas.len() {
-            let vma_start = vmas[i].start;
-            let vma_end = vmas[i].end;
-            let vma_flags = vmas[i].flags;
-            let vma_type = vmas[i].kind;
+            let mut i = 0;
+            while i < vmas.len() {
+                let vma_start = vmas[i].start;
+                let vma_end = vmas[i].end;
+                let vma_flags = vmas[i].flags;
+                let vma_type = vmas[i].kind;
 
-            if vma_end <= start {
-                i += 1;
-                continue;
-            }
-
-            if vma_start >= end {
-                break;
-            }
-
-            if start <= vma_start && end >= vma_end {
-                let removed = vmas.remove(i);
-                Self::unmap_vma_pages(&removed, cr3);
-            } else if start <= vma_start {
-                let mut truncated = vmas.remove(i);
-                let delta = end - vma_start;
-                truncated.start = end;
-                if truncated.inode_id.is_some() || truncated.anon_shared.is_some() {
-                    // 文件映射舍弃头部片段后, 剩余片段的文件偏移必须前移.
-                    truncated.offset += delta as u64;
+                if vma_end <= start {
+                    i += 1;
+                    continue;
                 }
-                vmas.insert(i, truncated);
-                Self::unmap_vma_pages(&Vma::new(start, end, vma_flags, vma_type), cr3);
-                i += 1;
-            } else if end >= vma_end {
-                let mut truncated = vmas.remove(i);
-                truncated.end = start;
-                vmas.insert(i, truncated);
-                Self::unmap_vma_pages(&Vma::new(start, vma_end, vma_flags, vma_type), cr3);
-                i += 1;
+
+                if vma_start >= end {
+                    break;
+                }
+
+                if start <= vma_start && end >= vma_end {
+                    let removed = vmas.remove(i);
+                    retired = Some(removed);
+                    if let Some(vma) = retired.as_ref() {
+                        Self::unmap_vma_pages(vma, cr3);
+                    }
+                    break;
+                } else if start <= vma_start {
+                    let mut truncated = vmas.remove(i);
+                    let delta = end - vma_start;
+                    truncated.start = end;
+                    if truncated.inode_id.is_some() || truncated.anon_shared.is_some() {
+                        // 文件映射舍弃头部片段后, 剩余片段的文件偏移必须前移.
+                        truncated.offset += delta as u64;
+                    }
+                    vmas.insert(i, truncated);
+                    Self::unmap_vma_pages(&Vma::new(start, end, vma_flags, vma_type), cr3);
+                    i += 1;
+                } else if end >= vma_end {
+                    let mut truncated = vmas.remove(i);
+                    truncated.end = start;
+                    vmas.insert(i, truncated);
+                    Self::unmap_vma_pages(&Vma::new(start, vma_end, vma_flags, vma_type), cr3);
+                    i += 1;
+                } else {
+                    let original = vmas.remove(i);
+                    let mut left = original.clone();
+                    let mut right = original;
+                    left.end = start;
+                    right.start = end;
+                    if right.inode_id.is_some() || right.anon_shared.is_some() {
+                        // 尾部片段起点后移, 文件偏移同步后移, 保留 inode/pwm/mount.
+                        right.offset += (end - vma_start) as u64;
+                    }
+                    vmas.insert(i, right);
+                    vmas.insert(i, left);
+                    Self::unmap_vma_pages(&Vma::new(start, end, vma_flags, vma_type), cr3);
+                    i += 2;
+                }
+            }
+
+            drop(vmas);
+            if let Some(removed) = retired {
+                drop(removed);
             } else {
-                let original = vmas.remove(i);
-                let mut left = original.clone();
-                let mut right = original;
-                left.end = start;
-                right.start = end;
-                if right.inode_id.is_some() || right.anon_shared.is_some() {
-                    // 尾部片段起点后移, 文件偏移同步后移, 保留 inode/pwm/mount.
-                    right.offset += (end - vma_start) as u64;
-                }
-                vmas.insert(i, right);
-                vmas.insert(i, left);
-                Self::unmap_vma_pages(&Vma::new(start, end, vma_flags, vma_type), cr3);
-                i += 2;
+                break;
             }
         }
     }
