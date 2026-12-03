@@ -42,6 +42,8 @@ smoltcp = { path = "net/smoltcp", default-features = false, features = [
 default = []
 # 与 glue 同名 feature 一一对应, 由 glue 逐项转发.
 ahci-qd-probe = []
+ahci-wake = []
+ahci-wake-fault = ["ahci-wake"]
 ahci-ncq-off = []
 async = []
 e1000-real-hw = []

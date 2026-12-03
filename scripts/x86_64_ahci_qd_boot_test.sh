@@ -8,6 +8,8 @@
 # 用法:
 #   scripts/x86_64_ahci_qd_boot_test.sh          # 默认 NCQ depth=32 正控制
 #   scripts/x86_64_ahci_qd_boot_test.sh ncq-off  # NCQ 强制关闭负控制
+#   scripts/x86_64_ahci_qd_boot_test.sh wake       # 第二盘启动期节流 + 用户进程唤醒
+#   scripts/x86_64_ahci_qd_boot_test.sh wake-fault # 唤醒 + 完成后超时/竞态负控制
 #
 # 仅诊断用: 构建时点亮 ahci-qd-probe (+ ahci-ncq-off), 日常镜像不含.
 set -euo pipefail
@@ -23,19 +25,42 @@ case "$MODE" in
     ncq-off)
         FEATURES="ahci-qd-probe ahci-ncq-off"
         ;;
+    wake)
+        FEATURES="ahci-wake"
+        ;;
+    wake-fault)
+        FEATURES="ahci-wake-fault"
+        ;;
     *)
-        echo "usage: $0 [ncq|ncq-off]" >&2
+        echo "usage: $0 [ncq|ncq-off|wake|wake-fault]" >&2
         exit 2
         ;;
 esac
 
 LOG_DIR="$ROOT/other/build/log"
 IMG="$ROOT/other/build/ahci_qd.img"
+SLOW_IMG="$ROOT/other/build/ahci_qd_slow.img"
 BUILD_LOG="/tmp/ahci_qd_build_${MODE}.log"
+WAKE_MARKER="$ROOT/other/build/x86_64/user/ahci-wake.flag"
 mkdir -p "$LOG_DIR"
+
+restore_normal_cpio() {
+    rm -f "$WAKE_MARKER"
+    python3 scripts/make_initramfs_cpio.py --arch x86_64 \
+        --out other/build/x86_64/user/initramfs.cpio >/dev/null 2>&1 || true
+}
 
 echo "[ahci-qd:${MODE}] build x86_64 with KERNEL_FEATURES=${FEATURES}"
 make ARCH=x86_64 KERNEL_FEATURES="$FEATURES" all >"$BUILD_LOG" 2>&1
+
+# wake 腿只注入零字节标记并重打 cpio；不移入新载荷，避免把 cpio 安装面的
+# 既有尾段问题混进 B-04.2 判据。退出时恢复普通 cpio，防止标记泄漏到其他腿。
+if [ "$MODE" = "wake" ] || [ "$MODE" = "wake-fault" ]; then
+    : >"$WAKE_MARKER"
+    trap restore_normal_cpio EXIT
+    python3 scripts/make_initramfs_cpio.py --arch x86_64 \
+        --out other/build/x86_64/user/initramfs.cpio >>"$BUILD_LOG" 2>&1
+fi
 
 # shellcheck source=/dev/null
 source scripts/boot_module.sh
@@ -49,11 +74,63 @@ run_once() {
     local log="$LOG_DIR/ahci_qd_boot_${MODE}_${tag}.log"
     rm -f "$log"
     timeout 60 qemu-system-x86_64 \
-        -M q35 -display none -no-reboot -m 512 -smp 2 \
+        -M q35 -display none -no-reboot -m 512 -smp 2 -boot order=d \
         -serial "file:$log" \
         -cdrom other/build/x86_64/boot_module.iso \
         -drive "file=$IMG,if=none,id=sd0,format=raw" \
         -device ide-hd,drive=sd0,bus=ide.0 >/dev/null 2>&1 || true
+    echo "$log"
+}
+
+# 轮询日志出现正则；超时返回 1，由调用方打印现场。
+wait_log() {
+    local log="$1"
+    local pattern="$2"
+    local limit="${3:-600}"
+    local i
+    for i in $(seq 1 "$limit"); do
+        if grep -aqE "$pattern" "$log" 2>/dev/null; then
+            return 0
+        fi
+        sleep 0.05
+    done
+    return 1
+}
+
+# wake 二启：sd1 在启动期已限 20 IOPS，sd0 不节流；等用户探针 READY 后
+# 用 QMP 只读块统计，等 PASS/FAIL 再统计一次，最后结束 QEMU。
+run_wake_once() {
+    local tag="$1"
+    local log="$LOG_DIR/ahci_qd_boot_${MODE}_${tag}.log"
+    local qlog="/tmp/ahci_qd_wake_qemu_${tag}.log"
+    local sock="/tmp/ahci_qd_wake_qmp_${tag}.sock"
+    rm -f "$log" "$qlog" "$sock"
+    timeout 90 qemu-system-x86_64 \
+        -M q35 -display none -no-reboot -m 512 -smp 1 -boot order=d \
+        -serial "file:$log" \
+        -cdrom other/build/x86_64/boot_module.iso \
+        -drive "file=$IMG,if=none,id=sd0,format=raw" \
+        -device ide-hd,drive=sd0,id=disk0,bus=ide.0 \
+        -drive "file=$SLOW_IMG,if=none,id=sd1,format=raw,throttling.iops-total=20,throttling.iops-total-max=20,throttling.iops-total-max-length=1" \
+        -device ide-hd,drive=sd1,id=disk1,bus=ide.1 \
+        -qmp "unix:$sock,server=on,wait=off" >"$qlog" 2>&1 &
+    local qpid=$!
+    if ! wait_log "$log" '\[AHCI-WAKE\] READY' 1200; then
+        echo "[ahci-qd:${MODE}] FAIL: wake probe READY timeout" >&2
+        tail -40 "$log" >&2 || true
+        kill "$qpid" 2>/dev/null || true
+        wait "$qpid" 2>/dev/null || true
+        exit 1
+    fi
+    python3 scripts/qmp_block_io_throttle.py --socket "$sock" --device sd1 --iops 0 --stats || true
+    if ! wait_log "$log" '\[AHCI-WAKE\] (PASS|FAIL)' 600; then
+        echo "[ahci-qd:${MODE}] FAIL: wake probe completion timeout" >&2
+        tail -40 "$log" >&2 || true
+    fi
+    python3 scripts/qmp_block_io_throttle.py --socket "$sock" --device sd1 --iops 0 --stats || true
+    kill "$qpid" 2>/dev/null || true
+    wait "$qpid" 2>/dev/null || true
+    rm -f "$sock"
     echo "$log"
 }
 
@@ -81,10 +158,21 @@ forbid() {
     done
 }
 
-# 第一启: 空盘格式化, 同时跑 QD 探针.
+# 第一启: 空盘格式化, 同时跑 QD 探针；wake 腿首启不节流（安装/格式化阶段
+# 节流会拖死 pid 4 的首次 EGFS 读），只让唤醒探针在无节流下先跑一遍。
 LOG1="$(run_once format)"
-# 第二启: 同一盘读回 uberblock, 证明读写数据通路可持久化.
-LOG2="$(run_once remount)"
+# wake 腿第二启把同一格式化盘克隆为节流盘, 挂到 ide.1; 探针读最后一块
+# AHCI 盘 (sd1), 启动盘 sd0 保持不限速, 避免启动期被节流拖死.
+if [ "$MODE" = "wake" ] || [ "$MODE" = "wake-fault" ]; then
+    cp "$IMG" "$SLOW_IMG"
+fi
+# 第二启: 同一盘读回 uberblock, 证明读写数据通路可持久化；wake 腿把克隆盘
+# 挂到 ide.1 并由启动期节流把探针读拉到跨调度窗口。
+if [ "$MODE" = "wake" ] || [ "$MODE" = "wake-fault" ]; then
+    LOG2="$(run_wake_once remount)"
+else
+    LOG2="$(run_once remount)"
+fi
 
 if [ "$MODE" = "ncq" ]; then
     need "$LOG1" \
@@ -107,19 +195,50 @@ if [ "$MODE" = "ncq" ]; then
         exit 1
     fi
 else
+    # wake 腿走 NCQ 正控制；下面的 if 仅对 ncq-off 做负控制判据.
+    if [ "$MODE" = "ncq-off" ]; then
+        need "$LOG1" \
+            'NCQ 回退单命令 depth=1' \
+            'AHCI QD probe: submitted=1 completed=1' \
+            'FORMAT: Complete' \
+            '\[SWROOT\] PASS'
+        need "$LOG2" \
+            'AHCI QD probe: submitted=1 completed=1' \
+            'Valid uberblock found' \
+            'EGFS mounted at /disk' \
+            '\[SWROOT\] PASS'
+        # 强制关闭后不得出现 depth=32 / 32 并发完成读数.
+        forbid "$LOG1" 'NCQ 启用 depth=32' 'submitted=32 completed=32'
+        forbid "$LOG2" 'NCQ 启用 depth=32' 'submitted=32 completed=32'
+    fi
+fi
+
+if [ "$MODE" = "wake" ] || [ "$MODE" = "wake-fault" ]; then
     need "$LOG1" \
-        'NCQ 回退单命令 depth=1' \
-        'AHCI QD probe: submitted=1 completed=1' \
+        'AHCI: MSI completion IRQ enabled' \
+        'NCQ 启用 depth=32' \
         'FORMAT: Complete' \
-        '\[SWROOT\] PASS'
+        '\[SWROOT\] PASS' \
+        '\[AHCI-WAKE\] PASS'
     need "$LOG2" \
-        'AHCI QD probe: submitted=1 completed=1' \
         'Valid uberblock found' \
         'EGFS mounted at /disk' \
-        '\[SWROOT\] PASS'
-    # 强制关闭后不得出现 depth=32 / 32 并发完成读数.
-    forbid "$LOG1" 'NCQ 启用 depth=32' 'submitted=32 completed=32'
-    forbid "$LOG2" 'NCQ 启用 depth=32' 'submitted=32 completed=32'
+        '\[SWROOT\] PASS' \
+        '\[AHCI-WAKE\] PASS' \
+        '\[AHCI\] completion IRQ woke pid=[0-9]+'
+    forbid "$LOG1" '\[AHCI-WAKE\] FAIL'
+    forbid "$LOG2" '\[AHCI-WAKE\] FAIL'
+fi
+
+if [ "$MODE" = "wake-fault" ]; then
+    need "$LOG2" \
+        '\[AHCI-QD\] injected post-completion timeout' \
+        'NCQ 批失败: completed=false' \
+        '\[AHCI-WAKE\] FAULT PASS' \
+        '\[AHCI-QD\] injected completion race' \
+        '\[AHCI-WAKE\] RACE PASS' \
+        '\[AHCI-WAKE\] PASS completed=128'
+    forbid "$LOG2" '\[AHCI-WAKE\] (FAULT|RACE) FAIL'
 fi
 
 echo "[ahci-qd:${MODE}] PASS"

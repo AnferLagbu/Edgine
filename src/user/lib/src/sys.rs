@@ -89,6 +89,9 @@ pub const SYS_SGEG_CREATE_IDENTITY: u64 = edgine_abi::linux_syscall::PRIVATE_BAS
 pub const SYS_SGEG_CHANGE_PASSWORD: u64 = edgine_abi::linux_syscall::PRIVATE_BASE + 405;
 pub const SYS_SGEG_CREATE_FIRST: u64 = edgine_abi::linux_syscall::PRIVATE_BASE + 407;
 pub const SYS_SGEG_GET_PWM: u64 = edgine_abi::linux_syscall::PRIVATE_BASE + 412;
+pub const SYS_AHCI_QD_WAKE: u64 = edgine_abi::linux_syscall::PRIVATE_BASE + 750;
+pub const SYS_AHCI_QD_FAULT: u64 = edgine_abi::linux_syscall::PRIVATE_BASE + 751;
+pub const SYS_AHCI_QD_RACE: u64 = edgine_abi::linux_syscall::PRIVATE_BASE + 752;
 pub const SYS_SGEG_DISK_LIST: u64 = edgine_abi::linux_syscall::PRIVATE_BASE + 420;
 pub const SYS_SGEG_DISK_INFO: u64 = edgine_abi::linux_syscall::PRIVATE_BASE + 421;
 pub const SYS_SGEG_DISK_FORMAT: u64 = edgine_abi::linux_syscall::PRIVATE_BASE + 422;
@@ -1109,6 +1112,31 @@ pub fn umask(mask: u32) -> u32 {
     // umask 字段, 无用户指针解引用.
     unsafe { ret_u32(sys1(SYS_UMASK, u64::from(mask))) }
 }
+/// B-04.2 诊断: 以当前进程上下文发起 `count` 个原始块读.
+#[must_use]
+pub fn ahci_qd_wake(count: u32) -> i32 {
+    // SAFETY: S 类 — 唯一参数是数值; 内核只做块 I/O, 不解引用用户指针.
+    unsafe { ret_i32(sys1(SYS_AHCI_QD_WAKE, u64::from(count))) }
+}
+
+/// B-04.2 负控制: 触发一次完成后的超时注入, 期望返回 `-EIO`.
+///
+/// 未编译 `ahci-wake-fault` 或 AHCI 盘不足两个时返回 `-ENOSYS`, 调用方跳过.
+#[must_use]
+pub fn ahci_qd_fault() -> i32 {
+    // SAFETY: S 类 — 无参数, 内核不做用户指针解引用.
+    unsafe { ret_i32(sys1(SYS_AHCI_QD_FAULT, 0)) }
+}
+
+/// B-04.2 负控制: 强制一次“完成落在检查与置 Blocked 之间”的竞态.
+///
+/// 未编译 `ahci-wake-fault` 或 AHCI 盘不足两个时返回 `-ENOSYS`, 调用方跳过.
+#[must_use]
+pub fn ahci_qd_race() -> i32 {
+    // SAFETY: S 类 — 无参数, 内核不做用户指针解引用.
+    unsafe { ret_i32(sys1(SYS_AHCI_QD_RACE, 0)) }
+}
+
 #[must_use]
 pub fn nanosleep(req: &Timespec) -> i32 {
     // SAFETY: T 类 — Timespec 是 repr(C) 的两个 i64 (16 字节), 指针由 from_ref

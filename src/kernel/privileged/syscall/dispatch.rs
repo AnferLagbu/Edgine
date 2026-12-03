@@ -95,6 +95,13 @@ pub unsafe extern "C" fn syscall_dispatch_from_frame(frame: *mut InterruptFrame)
         }
         let f = &mut *frame;
 
+        // CPL3 入口不可能在中断上下文: 归零可能因 IRQ 内切换任务而泄漏的
+        // 深度, 否则用户块 I/O 会被块层误判为 IRQ 上下文而拒绝睡眠等待.
+        #[cfg(target_arch = "x86_64")]
+        if f.cs & 3 == 3 {
+            crate::privileged::sync::lockdep::irq_reset_process_context();
+        }
+
         // P13: 停摆取样的出站落位 (见 forensic.rs §二十一). 只读原子, 不改语义.
         {
             let pid = crate::privileged::proc::scheduler::Scheduler::current().unwrap_or(0);

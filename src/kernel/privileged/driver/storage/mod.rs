@@ -163,6 +163,8 @@ static AHCI_IRQ_WAKE_COUNT: core::sync::atomic::AtomicU64 = core::sync::atomic::
 /// functions 注册表, 也没有 IRQ 锁序风险.
 #[cfg(target_arch = "x86_64")]
 extern "C" fn ahci_msi_irq_handler(_frame: *mut crate::privileged::idt::InterruptFrame) {
+    // 先应答完成位, 阻止电平 MSI 在慢 I/O 窗口持续重入.
+    ahci_irq_ack_completion();
     AHCI_IRQ_EPOCH.fetch_add(1, core::sync::atomic::Ordering::Release);
     let count = AHCI_IRQ_COUNT.fetch_add(1, core::sync::atomic::Ordering::Relaxed) + 1;
     if count <= 5 || count.is_multiple_of(1000) {
@@ -200,11 +202,80 @@ pub fn ahci_register_msi_isr(msi_vector: u8) -> Result<(), &'static str> {
     Ok(())
 }
 
+/// AHCI HBA MMIO 基址登记 (仅完成中断应答使用).
+///
+/// MSI 在 QEMU/部分控制器上是电平语义: `PxIS.DHRS/SDBS` 未应答会持续拉高
+/// 中断线, 在慢 I/O 窗口形成 IRQ 风暴, 使等待者的纪元每轮都变化而无法入睡.
+/// ISR 需要在不取 `AHCI_CONTROLLERS` 睡眠锁的前提下应答完成位, 因此初始化时
+/// 把 HBA 的虚拟基址与端口数登记到无锁表.
+#[cfg(target_arch = "x86_64")]
+const AHCI_IRQ_HBA_MAX: usize = 8;
+#[cfg(target_arch = "x86_64")]
+static AHCI_IRQ_HBA_BASE: [core::sync::atomic::AtomicUsize; AHCI_IRQ_HBA_MAX] =
+    [const { core::sync::atomic::AtomicUsize::new(0) }; AHCI_IRQ_HBA_MAX];
+#[cfg(target_arch = "x86_64")]
+static AHCI_IRQ_HBA_PORTS: [core::sync::atomic::AtomicU32; AHCI_IRQ_HBA_MAX] =
+    [const { core::sync::atomic::AtomicU32::new(0) }; AHCI_IRQ_HBA_MAX];
+#[cfg(target_arch = "x86_64")]
+static AHCI_IRQ_HBA_COUNT: core::sync::atomic::AtomicUsize =
+    core::sync::atomic::AtomicUsize::new(0);
+
+/// 登记一个 AHCI HBA 的 MMIO 虚拟基址与已实现端口数.
+#[cfg(target_arch = "x86_64")]
+pub fn ahci_irq_register_hba(mmio_virt: usize, ports: u32) {
+    let index = AHCI_IRQ_HBA_COUNT.fetch_add(1, core::sync::atomic::Ordering::Release);
+    if index < AHCI_IRQ_HBA_MAX {
+        AHCI_IRQ_HBA_PORTS[index].store(ports, core::sync::atomic::Ordering::Relaxed);
+        AHCI_IRQ_HBA_BASE[index].store(mmio_virt, core::sync::atomic::Ordering::Release);
+    }
+}
+
+/// ISR 级完成位应答: 只清 `PxIS.DHRS | PxIS.SDBS`, 保留错误位供进程上下文诊断.
+///
+/// 不取任何锁, 不做内存分配; 未登记的控制器直接跳过.
+#[cfg(target_arch = "x86_64")]
+pub fn ahci_irq_ack_completion() {
+    const PX_IS_DHRS: u32 = 1 << 0;
+    const PX_IS_SDBS: u32 = 1 << 3;
+    const PORT_BASE: usize = 0x100;
+    const PORT_STRIDE: usize = 0x80;
+    const PX_IS: usize = 0x10;
+    let count = AHCI_IRQ_HBA_COUNT
+        .load(core::sync::atomic::Ordering::Acquire)
+        .min(AHCI_IRQ_HBA_MAX);
+    for index in 0..count {
+        let base = AHCI_IRQ_HBA_BASE[index].load(core::sync::atomic::Ordering::Acquire);
+        if base == 0 {
+            continue;
+        }
+        let ports = AHCI_IRQ_HBA_PORTS[index].load(core::sync::atomic::Ordering::Relaxed);
+        for port in 0..32usize {
+            if ports & (1u32 << port) == 0 {
+                continue;
+            }
+            let addr = base + PORT_BASE + port * PORT_STRIDE + PX_IS;
+            // SAFETY: addr 由 AHCI 初始化时登记的 HBA MMIO 虚拟基址与固定
+            // 端口布局计算, 映射在整个 HBA 生命周期内有效; PxIS 是写1清零
+            // 的 32 位寄存器, ISR 与进程上下文的重复应答是幂等的.
+            unsafe {
+                (addr as *mut u32).write_volatile(PX_IS_DHRS | PX_IS_SDBS);
+            }
+        }
+    }
+}
+
 /// 当前 AHCI 完成中断纪元 (供 functions 等待路径观测).
 #[cfg(target_arch = "x86_64")]
 #[must_use]
 pub fn ahci_irq_epoch() -> u64 {
     AHCI_IRQ_EPOCH.load(core::sync::atomic::Ordering::Acquire)
+}
+
+/// 诊断: 人为推进完成 epoch, 模拟完成中断落在“检查完成 → 置 Blocked”之间.
+#[cfg(target_arch = "x86_64")]
+#[doc(hidden)]
+pub fn ahci_irq_test_bump_epoch() {
+    AHCI_IRQ_EPOCH.fetch_add(1, core::sync::atomic::Ordering::SeqCst);
 }
 
 /// 非 x86_64 上 AHCI 不接 MSI, 保留同签名供调用方按 cfg 选择.
@@ -302,7 +373,9 @@ pub fn ahci_irq_softirq() {
         }
         crate::privileged::proc::scheduler_unblock(pid);
         let count = AHCI_IRQ_WAKE_COUNT.fetch_add(1, core::sync::atomic::Ordering::Relaxed) + 1;
-        if count <= 5 {
+        // B-04.2: 前 64 次全部记录, 覆盖启动期 pid 5 占满前 5 条后的
+        // 用户进程唤醒证据; 之后每 1000 次记录一次防刷屏.
+        if count <= 64 || count.is_multiple_of(1000) {
             crate::klog_info!(Driver, "[AHCI] completion IRQ woke pid={}", pid);
         }
     }

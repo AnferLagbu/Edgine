@@ -707,6 +707,22 @@ pub const SYS_FB_MMAP: u64 = edgine_abi::linux_syscall::PRIVATE_BASE + 721;
 /// `SYS_FB_RELEASE` — 释放帧缓冲设备
 pub const SYS_FB_RELEASE: u64 = edgine_abi::linux_syscall::PRIVATE_BASE + 722;
 
+/// `SYS_AHCI_QD_WAKE` — B-04.2 诊断: 用户进程发起一次原始块读批量探针.
+///
+/// 仅 `ahci-wake` feature 分发; 用于验证用户态块 I/O 等待者由完成中断唤醒.
+pub const SYS_AHCI_QD_WAKE: u64 = edgine_abi::linux_syscall::PRIVATE_BASE + 750;
+
+/// `SYS_AHCI_QD_FAULT` — B-04.2 诊断: 触发一次完成后的超时注入.
+///
+/// 仅 `ahci-wake-fault` feature 分发; 需要至少两个 AHCI 盘, 否则返回
+/// `-ENOSYS` 让用户探针在单盘首启时静默跳过.
+pub const SYS_AHCI_QD_FAULT: u64 = edgine_abi::linux_syscall::PRIVATE_BASE + 751;
+
+/// `SYS_AHCI_QD_RACE` — B-04.2 诊断: 强制一次完成竞态, 验证 epoch 复核撤销阻塞.
+///
+/// 仅 `ahci-wake-fault` feature 分发; 需要至少两个 AHCI 盘.
+pub const SYS_AHCI_QD_RACE: u64 = edgine_abi::linux_syscall::PRIVATE_BASE + 752;
+
 // ============================================================================
 // Edgine 原生 syscall 编号 (旧号 500-899, 已平移到高位段)
 //

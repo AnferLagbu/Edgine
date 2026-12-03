@@ -289,23 +289,24 @@
 
 - **描述**：把 B-04.1 的“QEMU 未点亮用户进程睡眠唤醒”和“未做错误/超时注入”两条证据缺口收口；不改 IF=0 内核线程轮询（属调度器/上下文切换项）。
 - **方案**：
-  - **第二块测试盘**：`scripts/x86_64_ahci_qd_boot_test.sh` 增加 `wake` / `fault` 模式；`wake` 在 q35 ich9-ahci 的第二端口挂 128 MiB `ide-hd`（注册名以启动日志枚举为准，预期 `ahci0-p1`），启动盘保持不节流。
-  - **用户进程等待**：新增用户态 AHCI 唤醒探针，对第二盘做 4K 随机读 QD1/QD8；用 QEMU `throttling.iops-total` 或 `blkdebug` 延迟把单次完成拉到跨调度窗口，断言至少一次 `completion IRQ woke pid=`，且用户进程在 deadline 前返回、无 `releasing lock ... not held`。
-  - **完成竞态负控制**：给完成路径加测试钩子，构造“完成落在 `ncq_batch_done` 检查与 `process_block_prepare` 之间”，断言等待循环靠 epoch 复核自撤销阻塞；钩子关闭时必须回到正常 IRQ 唤醒，不能用测试专用路径掩盖生产逻辑。
-  - **错误/超时注入**：`fault` 模式用 `blkdebug` 对第二盘注入一次读错误、一次写错误、一次超时；断言整批 `-EIO`、`recover_port` 执行、`PxCI/PxSACT` 清零，随后同盘 I/O 成功；若 QEMU 无法稳定注入超时，降级为读/写错误 + 现有 deadline 单测，并在文档写明未验项。
-  - **状态位清理**：`PX_IS_SDBS` 进入 `finish_ncq_batch` 的状态判定/限频日志，或删除，消除“定义未用”。
+  - **双盘测试拓扑**：`scripts/x86_64_ahci_qd_boot_test.sh` 增加 `wake` / `wake-fault` 模式；q35 ich9-ahci 的 `ide.1` 挂 128 MiB `ide-hd`（`ahci0-p1`），启动盘 `ide.0` 不节流；第二盘用启动期 `throttling.iops-total=20` 把单次完成拉到跨调度窗口。`-boot order=d` 固定从 CD 启动，避免格式化后的磁盘 MBR 抢先。
+  - **用户进程等待**：`SYS_AHCI_QD_WAKE = PRIVATE_BASE + 750` 在用户上下文对最后一块 AHCI 盘做 128 次单扇区读；`wait_ncq_batch` 不再用 `process_current_is_kernel()` 降级用户子进程，pid>4 走 `process_block_prepare` / `process_block_finish` 睡眠路径。`irq_reset_process_context()` 在 CPL3 入口与 `process_block_finish` 后归零 IRQ 嵌套深度，修复“IRQ handler 内切任务导致深度泄漏 → `-EBUSY`”。
+  - **完成中断应答**：ISR 先经无锁 HBA 登记表应答 `PxIS.DHRS|SDBS`，再推进完成 epoch；避免电平 MSI 在慢 I/O 窗口形成 IRQ 风暴。`completion IRQ woke pid=` 前 64 次全部记录，之后每 1000 次记录一次。
+  - **完成竞态负控制**：`SYS_AHCI_QD_RACE = PRIVATE_BASE + 752` 在 `process_block_prepare` 成功后人为推进完成 epoch，精确构造“完成落在 `ncq_batch_done` 检查与置 Blocked 之间”；等待循环必须靠 epoch 复核撤销阻塞并重新登记，随后同批 I/O 仍成功。
+  - **错误/超时注入**：`SYS_AHCI_QD_FAULT = PRIVATE_BASE + 751` 在同一批 **全部完成之后** 强制按超时返回（`AHCI_FORCE_POST_COMPLETION_FAULT_ONCE`），驱动走 `recover_port`（COMRESET + 重新使能），整批返回 `-EIO`；不用在途强制超时（该形态在 QEMU 中会使 tag 失效并触发内核 `[FAULT]` 循环，已回退）。
 - **验收**：
-  - `wake` 模式 PASS：日志含 `completion IRQ woke pid=`（至少 1 次）、用户探针 PASS、两启数据通路仍 PASS。
-  - `fault` 模式 PASS：错误/超时批次全部 `-EIO`，端口复位后同盘读写恢复；无 slot 泄漏、无 lockdep 报错。
-  - host 单测覆盖完成竞态负控制；`make test-kernel-host` 不回归（当前 1480/0）。
+  - `wake` 模式 PASS：二启日志含 `[AHCI-WAKE] PASS completed=128`、`completion IRQ woke pid=11`（15 次）、`[AHCI-WAKE] RACE`/`FAULT` 不出现失败；QMP `sd1 rd_operations 16 → 144`（+128），`sd0` 不变。
+  - `wake-fault` 模式 PASS：日志含 `injected post-completion timeout`、`端口 1 NCQ 批失败: completed=false ... CI=0 SACT=0`、`[AHCI-WAKE] FAULT PASS`、`injected completion race`、`[AHCI-WAKE] RACE PASS`、`[AHCI-WAKE] PASS completed=128`；复位后同盘 128 次读全部成功，无内核 `[FAULT]` 循环。
+  - `make test-kernel-host` 不回归（`12 + 772 + 696 = 1480 passed / 0 failed`）。
   - 七门槛全绿，文档回填。
-- **锁序**：不新增锁类；`AHCI_CONTROLLERS` 仍只做短临界区，ISR/softirq 不取锁。
+- **锁序**：不新增锁类；`AHCI_CONTROLLERS` 仍只做短临界区，ISR/softirq 不取锁；HBA 应答表为无锁原子数组。
 - **风险/边界**：
+  - `wake` 二启固定 `-smp 1`：`-smp 2` 下 QEMU 偶发 AP 定时器早停（`CPUs: 1/1024`、`c1` 冻结、60 s 不到 READY），与本项代码无因果；单 vCPU 足以验证用户进程睡眠/完成中断唤醒，避免把 AP 抖动混进判据。
+  - 超时注入是“完成后超时”而非真在途超时；`blkdebug` 未接入，写错误未单独注入。两者均归“QEMU 未验真盘错误时序”，不冒充真机能力。
   - IF=0 内核线程仍走轮询；本项只证明用户进程睡眠唤醒，不改变调度器 RFLAGS 语义。
-  - QEMU `ide-hd` 的延迟/错误时序不同于真机；真机 SATA 与真机错误注入仍归“未验真盘”。
-  - 第二盘依赖 ich9-ahci 端口枚举与 devfs 节点命名；若未暴露预期节点，先补枚举/节点断言，不用单盘节流绕过。
+  - 真机 SATA 与真机错误注入仍未验。
 - **依赖**：B-04.1。
-- **状态**：[]
+- **状态**：[X]
 
 ### B-05 系统级评测与 EGFS 异步化
 

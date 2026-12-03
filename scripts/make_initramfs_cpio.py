@@ -75,6 +75,10 @@ ARCHIVE_LAYOUT: tuple[tuple[str, str, str], ...] = (
     (".", "dir", ""),
     ("init", "file", "init.bin"),
     ("bin", "dir", ""),
+    # B-04.2: 完成中断唤醒探针标记。只有 `x86_64_ahci_qd_boot_test.sh wake`
+    # 在重打 cpio 前创建该零字节文件；普通构建缺失即跳过，init 的 file_present
+    # 守卫保证不执行。放在归档前部，避开大文件落盘回归对尾段的干扰。
+    ("bin/ahci-wake", "file", "ahci-wake.flag"),
     ("bin/eash", "file", "eash.bin"),
     ("bin/proctest", "file", "proctest.bin"),
     ("bin/exectest", "file", "exectest.bin"),

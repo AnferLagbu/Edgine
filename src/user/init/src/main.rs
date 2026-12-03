@@ -2,7 +2,6 @@
 
 #![no_std]
 #![no_main]
-
 use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicI32, AtomicI64, AtomicU32, AtomicU64, Ordering};
 use userlib::sys::{
@@ -10,13 +9,14 @@ use userlib::sys::{
     CLONE_FILES, CLONE_FS, CLONE_PARENT_SETTID, CLONE_SETTLS, CLONE_SIGHAND, CLONE_THREAD,
     CLONE_VM, EAGAIN, IPPROTO_TCP, InAddr, Itimerspec, MAP_SHARED, MS_SYNC, O_CREAT, O_RDONLY,
     O_RDWR, O_TRUNC, POLLIN, PROT_READ, PROT_WRITE, PollFd, SHUT_WR, SO_REUSEADDR, SOCK_STREAM,
-    SOL_SOCKET, SockaddrIn, TCP_NODELAY, TFD_NONBLOCK, Timespec, accept, arch_prctl, bind,
-    clock_gettime, clone_thread, close_socket, env_chdir, env_chroot, env_pivot_root, exit_group,
-    fork, fs_close, fs_mkdir, fs_open, fs_read, fs_unlink, fs_write, ftruncate, futex_wait,
-    futex_wait_bitset, futex_wake, getpid, getsockopt, gettid, kill, listen, mmap, msync, munmap,
-    nanosleep, pipe_create, poll, proc_exec, proc_exit, recv, rt_sigaction, sched_snapshot,
-    sched_yield, send, set_tid_address, setsockopt, shutdown, socket, tgkill, timerfd_create,
-    timerfd_settime, wait_pid, wait_pid_status, wait_pid_status_nohang,
+    SOL_SOCKET, SockaddrIn, TCP_NODELAY, TFD_NONBLOCK, Timespec, accept, ahci_qd_fault,
+    ahci_qd_race, ahci_qd_wake, arch_prctl, bind, clock_gettime, clone_thread, close_socket,
+    env_chdir, env_chroot, env_pivot_root, exit_group, fork, fs_close, fs_mkdir, fs_open, fs_read,
+    fs_unlink, fs_write, ftruncate, futex_wait, futex_wait_bitset, futex_wake, getpid, getsockopt,
+    gettid, kill, listen, mmap, msync, munmap, nanosleep, pipe_create, poll, proc_exec, proc_exit,
+    recv, rt_sigaction, sched_snapshot, sched_yield, send, set_tid_address, setsockopt, shutdown,
+    socket, tgkill, timerfd_create, timerfd_settime, wait_pid, wait_pid_status,
+    wait_pid_status_nohang,
 };
 // 仅 x86_64 探针用到的匿名映射标志; aarch64 无 MM-01 e2e 腿, 分列以免未用导入告警.
 #[cfg(target_arch = "x86_64")]
@@ -126,6 +126,12 @@ pub extern "C" fn _start() -> ! {
         print_dec(i64::from(probe_pid));
         println(")");
     }
+
+    // ── B-04.2: 用户进程块完成唤醒探针 ────────────────────────────────
+    // 载荷只在 `x86_64_ahci_qd_boot_test.sh wake` 的 cpio 中出现；普通启动腿
+    // 直接跳过。放在 KPTI 探针之后，保证子进程 pid > AHCI_BOOT_POLL_PID_MAX，
+    // 走 `process_block_prepare` 睡眠等待而非启动期轮询。
+    ahci_wake_probe();
 
     // ── K-00: 用户态 TLS 基址随切换恢复 ─────────────────────────────────
     // 必须在 busy 忙等子进程 fork 之前同步完成: 本探针依赖父子进程交替让出
@@ -310,6 +316,91 @@ fn switch_root_probe() {
     }
     print("[SWROOT] PASS: pivot to /disk, read /init bytes=");
     print_dec(i64::from(n));
+    print_char(b'\n');
+}
+
+/// B-04.2: 若引导载荷带 `/bin/ahci-wake` 标记，fork 一个用户进程做块 I/O。
+///
+/// 标记文件只由 `x86_64_ahci_qd_boot_test.sh wake` 在重打 cpio 时注入；普通启动腿
+/// `file_present` 即返回。fork 出的子进程 pid 已越过 `AHCI_BOOT_POLL_PID_MAX`，
+/// 块 I/O 走 `process_block_prepare` 睡眠等待，而不是启动期轮询。
+///
+/// 二启由启动期 `throttling.iops-total=20` 把 sd1 的单次完成拉长；等待 8 s
+/// 后对最后一块 AHCI 盘做 128 次单扇区原始读，验证睡眠等待与完成中断唤醒。
+fn ahci_wake_probe() {
+    if !file_present(b"/bin/ahci-wake\0") {
+        return;
+    }
+    let pid = fork();
+    if pid == 0 {
+        println("[AHCI-WAKE] READY");
+        // QMP 统计 helper 是独立 Python 进程，启动+握手通常 0.3–1 s；8 s 留足
+        // 窗口。nanosleep 可能被信号打断立即返回，故用单调时钟兜底到绝对 8 s。
+        let mut start = Timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        let _ = clock_gettime(CLOCK_MONOTONIC, &mut start);
+        loop {
+            let mut now = Timespec {
+                tv_sec: 0,
+                tv_nsec: 0,
+            };
+            let _ = clock_gettime(CLOCK_MONOTONIC, &mut now);
+            let elapsed = (now.tv_sec - start.tv_sec)
+                .saturating_mul(1_000_000_000)
+                .saturating_add(now.tv_nsec - start.tv_nsec);
+            if elapsed >= 8_000_000_000 {
+                break;
+            }
+            let remain = 8_000_000_000i64.saturating_sub(elapsed).min(50_000_000);
+            let delay = Timespec {
+                tv_sec: 0,
+                tv_nsec: remain,
+            };
+            let _ = nanosleep(&delay);
+        }
+        let fault = ahci_qd_fault();
+        if fault != -38 {
+            if fault < 0 {
+                println("[AHCI-WAKE] FAULT PASS");
+            } else {
+                print("[AHCI-WAKE] FAULT FAIL rc=");
+                print_dec(i64::from(fault));
+                print_char(b'\n');
+                proc_exit(23);
+            }
+        }
+        let race = ahci_qd_race();
+        if race != -38 {
+            if race == 0 {
+                println("[AHCI-WAKE] RACE PASS");
+            } else {
+                print("[AHCI-WAKE] RACE FAIL rc=");
+                print_dec(i64::from(race));
+                print_char(b'\n');
+                proc_exit(24);
+            }
+        }
+        let rc = ahci_qd_wake(128);
+        if rc <= 0 {
+            print("[AHCI-WAKE] FAIL: qd wake rc=");
+            print_dec(i64::from(rc));
+            print_char(b'\n');
+            proc_exit(22);
+        }
+        print("[AHCI-WAKE] PASS completed=");
+        print_dec(i64::from(rc));
+        print_char(b'\n');
+        proc_exit(0);
+    }
+    let Ok(pid) = i32::try_from(pid) else {
+        println("[AHCI-WAKE] FAIL: fork pid overflow");
+        return;
+    };
+    let status = wait_pid(pid);
+    print("[AHCI-WAKE] child rc=");
+    print_dec(status);
     print_char(b'\n');
 }
 

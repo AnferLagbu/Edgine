@@ -572,6 +572,19 @@ pub fn irq_exit() {
     }
 }
 
+/// 进程上下文入口重置当前 CPU 的中断嵌套深度.
+///
+/// 用户态 (CPL3) 或刚被唤醒的阻塞任务都不可能处于中断上下文; 但 IRQ handler
+/// 内直接切换任务时, 原任务的 `irq_exit` 可能永远不会在新任务栈上执行, 使该
+/// CPU 的深度泄漏. 若不归零, 后续块 I/O 会被 `BlockHandle::run` 误判为 IRQ
+/// 上下文而返回 `Busy`. 该归零只发生在已确定的进程上下文, 不影响真实 IRQ 嵌套.
+pub fn irq_reset_process_context() {
+    let cpu = crate::privileged::smp::get_current_cpu() as usize;
+    if cpu < crate::privileged::config::MAX_CPUS {
+        IRQ_DEPTH[cpu].store(0, Ordering::Relaxed);
+    }
+}
+
 /// 当前 CPU 是否在中断上下文
 pub fn in_irq_context() -> bool {
     let cpu = crate::privileged::smp::get_current_cpu() as usize;

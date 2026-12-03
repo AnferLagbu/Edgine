@@ -135,6 +135,11 @@ fn dispatch_fs_io(num: u64, args: [u64; 6]) -> Option<i64> {
     };
     let [a0, a1, a2, a3, _a4, _a5] = args;
 
+    #[cfg(feature = "ahci-wake")]
+    if let Some(rc) = ahci_diag_dispatch(num, a0) {
+        return Some(rc);
+    }
+
     Some(match num {
         // 文件 I/O
         // read/write: fd 严格校验 (用户态可传任意 u64, try_from 失败返回 -EINVAL)
@@ -1703,6 +1708,122 @@ fn dispatch_sgeg_storage(num: u64, args: [u64; 6]) -> Option<i64> {
             Err(e) => e.as_ret(),
         },
 
+        _ => return None,
+    })
+}
+
+/// B-04.2 诊断: 取最后一块 AHCI 盘及其注册名.
+#[cfg(feature = "ahci-wake")]
+fn ahci_diag_last() -> Option<(u8, &'static str)> {
+    let mut target = None;
+    for drive in 0..8u8 {
+        if let Some(name) = crate::privileged::egdf::egdf_blk_name(drive) {
+            if name.starts_with("ahci") {
+                target = Some((drive, name));
+            }
+        }
+    }
+    target
+}
+
+/// B-04.2 诊断: 取最后两块 AHCI 盘; 不足两块返回 `None`.
+#[cfg(feature = "ahci-wake-fault")]
+fn ahci_diag_last_two() -> Option<(u8, u8)> {
+    let mut disks = [0u8; 8];
+    let mut count = 0usize;
+    for drive in 0..8u8 {
+        if let Some(name) = crate::privileged::egdf::egdf_blk_name(drive) {
+            if name.starts_with("ahci") && count < disks.len() {
+                disks[count] = drive;
+                count += 1;
+            }
+        }
+    }
+    (count >= 2).then(|| (disks[count - 2], disks[count - 1]))
+}
+
+/// B-04.2 诊断: 用户上下文对最后一块 AHCI 盘做 `count` 次单扇区读.
+#[cfg(feature = "ahci-wake")]
+fn ahci_diag_wake(count: u32) -> i64 {
+    crate::slog_info!(Driver, "[AHCI-QD] wake syscall count={}", count);
+    let Some((drive, name)) = ahci_diag_last() else {
+        return 0;
+    };
+    crate::slog_info!(
+        Driver,
+        "[AHCI-QD] wake drive={} name={} removed={} outstanding={} pid={} irq={}",
+        drive,
+        name,
+        crate::privileged::egdf::egdf_blk_is_removed(drive),
+        crate::privileged::egdf::egdf_blk_outstanding(drive),
+        crate::privileged::proc::process_get_current_pid(),
+        crate::privileged::sync::in_irq_context()
+    );
+    crate::slog_info!(
+        Driver,
+        "[AHCI-QD] wake cpu={}",
+        crate::privileged::smp::get_current_cpu()
+    );
+    let total = crate::privileged::egdf::egdf_blk_total_sectors(drive);
+    let mut buf = [0u8; 512];
+    let mut done = 0i64;
+    for index in 0..u64::from(count) {
+        // 一次 syscall 内多次阻塞 I/O: 定时 IRQ 可能再次泄漏嵌套深度.
+        crate::privileged::sync::lockdep::irq_reset_process_context();
+        let sector = total.saturating_sub(u64::from(count) + 1) + index;
+        let rc = crate::privileged::egdf::egdf_blk_read(drive, sector, &mut buf);
+        crate::slog_info!(Driver, "[AHCI-QD] read lba={} rc={}", sector, rc);
+        if rc != 0 {
+            break;
+        }
+        done += 1;
+    }
+    crate::slog_info!(Driver, "[AHCI-QD] wake done={}", done);
+    done
+}
+
+/// B-04.2 负控制: 完成后超时注入, 返回该次读的 `-EIO`.
+#[cfg(feature = "ahci-wake-fault")]
+fn ahci_diag_fault() -> i64 {
+    let Some((_, drive)) = ahci_diag_last_two() else {
+        return -38;
+    };
+    crate::privileged::sync::lockdep::irq_reset_process_context();
+    let total = crate::privileged::egdf::egdf_blk_total_sectors(drive);
+    let mut buf = [0u8; 512];
+    crate::functions::driver::storage::ahci::ahci_force_post_completion_fault_once();
+    let rc = crate::privileged::egdf::egdf_blk_read(drive, total.saturating_sub(1), &mut buf);
+    crate::slog_info!(Driver, "[AHCI-QD] fault drive={} rc={}", drive, rc);
+    i64::from(rc)
+}
+
+/// B-04.2 负控制: 完成竞态注入, 返回该次读的结果.
+#[cfg(feature = "ahci-wake-fault")]
+fn ahci_diag_race() -> i64 {
+    let Some((_, drive)) = ahci_diag_last_two() else {
+        return -38;
+    };
+    crate::privileged::sync::lockdep::irq_reset_process_context();
+    let total = crate::privileged::egdf::egdf_blk_total_sectors(drive);
+    let mut buf = [0u8; 512];
+    crate::functions::driver::storage::ahci::ahci_force_completion_race_once();
+    let rc = crate::privileged::egdf::egdf_blk_read(drive, total.saturating_sub(2), &mut buf);
+    crate::slog_info!(Driver, "[AHCI-QD] race drive={} rc={}", drive, rc);
+    i64::from(rc)
+}
+
+/// B-04.2 诊断 syscall 入口; 仅诊断 feature 编译.
+#[cfg(feature = "ahci-wake")]
+fn ahci_diag_dispatch(num: u64, a0: u64) -> Option<i64> {
+    use crate::functions::syscall::types::{SYS_AHCI_QD_FAULT, SYS_AHCI_QD_RACE, SYS_AHCI_QD_WAKE};
+    Some(match num {
+        SYS_AHCI_QD_WAKE => {
+            ahci_diag_wake(u32::from(crate::functions::intcast::low_u16_from_u64(a0)).max(1))
+        }
+        #[cfg(feature = "ahci-wake-fault")]
+        SYS_AHCI_QD_FAULT => ahci_diag_fault(),
+        #[cfg(feature = "ahci-wake-fault")]
+        SYS_AHCI_QD_RACE => ahci_diag_race(),
         _ => return None,
     })
 }

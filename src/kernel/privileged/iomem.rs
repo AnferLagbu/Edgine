@@ -260,6 +260,15 @@ impl IoMem {
         }
     }
 
+    /// MMIO 区域虚拟基址 (仅数值, 不解引用).
+    ///
+    /// 供上层把 HBA 基址登记给 ISR 级无锁应答; 调用方不得据此绕过
+    /// [`IoMem`] 的 volatile/边界访问契约直接读写寄存器.
+    #[must_use]
+    pub fn virt_addr(&self) -> usize {
+        self.virt.as_ptr() as usize
+    }
+
     /// 返回 MMIO 区域物理基地址
     #[inline]
     #[must_use]

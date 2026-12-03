@@ -43,8 +43,8 @@ use crate::privileged::error::KernelError;
 use crate::privileged::iomem::IoMem;
 use crate::privileged::mm::PhysAddr;
 use crate::privileged::proc::{
-    BlockReason, process_block_finish, process_block_prepare, process_current_is_kernel,
-    process_get_current_pid, process_sleep_until_clear, scheduler_unblock,
+    BlockReason, process_block_finish, process_block_prepare, process_get_current_pid,
+    process_sleep_until_clear, scheduler_unblock,
 };
 use crate::privileged::timer::{get_ticks, ms_to_ticks, poll_until_ms};
 use crate::sync::interrupt_enable;
@@ -83,10 +83,48 @@ const AHCI_ENGINE_TIMEOUT_MS: u64 = 1_000;
 /// 命令完成的墙钟预算 (毫秒; 与 Linux `ATA_TMOUT_INTERNAL_QUICK` 同量级)
 const AHCI_COMMAND_TIMEOUT_MS: u64 = 5_000;
 
+/// B-04.2 负控制: 下一次 NCQ 批在“全部完成”后强制按超时返回.
+///
+/// 与早期“在途强制超时”不同, 此时所有 tag 已完成、`PxCI/PxSACT` 清零,
+/// `finish_ncq_batch` 走 `recover_port` 不会使在途命令的 tag 失效, 因而
+/// 可稳定覆盖错误恢复路径而不触发内核异常循环.
+#[cfg(feature = "ahci-wake-fault")]
+static AHCI_FORCE_POST_COMPLETION_FAULT_ONCE: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+
+/// 武装一次“完成后超时”注入.
+#[cfg(feature = "ahci-wake-fault")]
+pub fn ahci_force_post_completion_fault_once() {
+    AHCI_FORCE_POST_COMPLETION_FAULT_ONCE.store(true, core::sync::atomic::Ordering::SeqCst);
+}
+
+/// 消费一次已武装的注入; 返回 true 表示本次等待按失败收尾.
+#[cfg(feature = "ahci-wake-fault")]
+fn take_post_completion_fault() -> bool {
+    AHCI_FORCE_POST_COMPLETION_FAULT_ONCE.swap(false, core::sync::atomic::Ordering::SeqCst)
+}
+
+/// B-04.2 负控制: 强制一次完成竞态 (完成落在 check 与 prepare 之间).
+#[cfg(feature = "ahci-wake-fault")]
+static AHCI_FORCE_COMPLETION_RACE_ONCE: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+
+/// 武装一次完成竞态注入.
+#[cfg(feature = "ahci-wake-fault")]
+pub fn ahci_force_completion_race_once() {
+    AHCI_FORCE_COMPLETION_RACE_ONCE.store(true, core::sync::atomic::Ordering::SeqCst);
+}
+
+/// 消费一次竞态注入.
+#[cfg(feature = "ahci-wake-fault")]
+fn take_completion_race() -> bool {
+    AHCI_FORCE_COMPLETION_RACE_ONCE.swap(false, core::sync::atomic::Ordering::SeqCst)
+}
+
 /// 启动期引导进程的 PID 上限 (pid 4 = EGFS init 所在内核引导进程).
 ///
 /// 该进程在 `IS_KERNEL` 标记落位前就可能发起块 I/O, 且运行于 IF=0;
-/// 等待必须走轮询 (见 `process_current_is_kernel`).
+/// 等待必须按 PID 窗口走轮询, 不能依赖可能被用户子进程继承的 `IS_KERNEL`.
 const AHCI_BOOT_POLL_PID_MAX: u32 = 4;
 
 /// HBA 全局复位 (`GHC.HR` 自清) 的墙钟预算 (毫秒)
@@ -1351,6 +1389,12 @@ impl AhciHba {
         Some(Self { mmio })
     }
 
+    /// MMIO 虚拟基址; 供 ISR 无锁应答登记使用.
+    #[must_use]
+    pub fn mmio_virt(&self) -> usize {
+        self.mmio.virt_addr()
+    }
+
     // ── HBA 全局寄存器 ──
 
     /// 读 HBA 能力寄存器 (`GHC_CAP`)
@@ -1491,6 +1535,11 @@ impl AhciController {
     #[must_use]
     pub fn new(abar_phys: u64, len: usize) -> Option<Self> {
         let hba = AhciHba::new(abar_phys, len)?;
+        #[cfg(target_arch = "x86_64")]
+        crate::privileged::driver::storage::ahci_irq_register_hba(
+            hba.mmio_virt(),
+            hba.ports_implemented(),
+        );
         Some(Self {
             hba,
             ports: alloc::vec::Vec::new(),
@@ -1820,18 +1869,28 @@ impl AhciBlockDevice {
         timeout_ms: u64,
     ) -> bool {
         if Self::ncq_batch_done(controller_index, port_index, mask) {
+            #[cfg(feature = "ahci-wake-fault")]
+            if take_post_completion_fault() {
+                crate::slog_warn!(Driver, "[AHCI-QD] injected post-completion timeout");
+                return false;
+            }
             return true;
         }
 
         let pid = process_get_current_pid();
-        // 内核线程在 IF=0 上下文运行: 睡眠阻塞保存的 RFLAGS 不含 IF,
-        // 完成 MSI 无法在阻塞窗口投递, 只能轮询收尾 (见 process_current_is_kernel).
-        if pid == 0 || pid <= AHCI_BOOT_POLL_PID_MAX || process_current_is_kernel() {
+        // pid 0 与启动早期内核线程在 IF=0 上下文运行: 睡眠阻塞保存的 RFLAGS
+        // 不含 IF, 完成 MSI 无法在阻塞窗口投递, 只能轮询收尾. pid 超过启动
+        // 窗口后一律走阻塞等待; 不用 PCB 的 IS_KERNEL 标志判定, 因为用户
+        // 子进程可能从内核态 init 继承该标志, 会把真实用户 I/O 误降级为轮询
+        // (B-04.2: 用户进程完成中断唤醒证据要求走 process_block_* 路径).
+        if pid == 0 || pid <= AHCI_BOOT_POLL_PID_MAX {
             return poll_until_ms(timeout_ms, AHCI_COMMAND_POLL_ITERS, || {
                 Self::ncq_batch_done(controller_index, port_index, mask)
             });
         }
 
+        #[cfg(feature = "ahci-wake")]
+        crate::slog_info!(Driver, "[AHCI-QD] wait pid={} slow", pid);
         let deadline = get_ticks().saturating_add(ms_to_ticks(timeout_ms));
         // 启动期 EGFS init 可能在 IF=0 的内核上下文运行; 阻塞等待必须让
         // 本地中断可达, 否则完成 MSI 与定时唤醒都无法投递. 保存原状态,
@@ -1863,7 +1922,21 @@ impl AhciBlockDevice {
             waiter_pid = registered;
 
             let epoch = crate::privileged::driver::storage::ahci_irq_epoch();
-            if !process_block_prepare(waiter_pid, BlockReason::Sleeping, deadline) {
+            let prepared = process_block_prepare(waiter_pid, BlockReason::Sleeping, deadline);
+            #[cfg(feature = "ahci-wake")]
+            crate::slog_info!(
+                Driver,
+                "[AHCI-QD] wait prepare pid={} ok={} epoch={}",
+                waiter_pid,
+                prepared,
+                epoch
+            );
+            #[cfg(feature = "ahci-wake-fault")]
+            if prepared && take_completion_race() {
+                crate::slog_warn!(Driver, "[AHCI-QD] injected completion race");
+                crate::privileged::driver::storage::ahci_irq_test_bump_epoch();
+            }
+            if !prepared {
                 // 已不在当前核 (迁移/退出窗口): 不再阻塞, 用轮询收尾.
                 completed = poll_until_ms(timeout_ms, AHCI_COMMAND_POLL_ITERS, || {
                     Self::ncq_batch_done(controller_index, port_index, mask)
@@ -1878,6 +1951,8 @@ impl AhciBlockDevice {
                 continue;
             }
             process_block_finish(waiter_pid);
+            #[cfg(feature = "ahci-wake")]
+            crate::slog_info!(Driver, "[AHCI-QD] wait woke pid={}", waiter_pid);
         }
 
         if waiter_pid != 0 {
@@ -1885,6 +1960,11 @@ impl AhciBlockDevice {
             process_sleep_until_clear(waiter_pid);
         }
         restore_interrupts(irq_flags);
+        #[cfg(feature = "ahci-wake-fault")]
+        if completed && take_post_completion_fault() {
+            crate::slog_warn!(Driver, "[AHCI-QD] injected post-completion timeout");
+            return false;
+        }
         completed
     }
 }
