@@ -177,9 +177,22 @@
 
 - **描述**：引入每设备 `BlockQueue`，把 `egdf_blk_read/write` 改成“入队 + 等待完成”；先实现 `none`（FIFO，不重排），把队列基础设施跑通。
 - **方案**：`EGDF_DEVICES` 查找后释放锁；队列锁保护入队/出队；同步调用者在完成等待队列上睡眠；驱动调用在队列锁外；设备移除时失败所有排队请求。此阶段不追求性能，只验证生命周期、锁序、错误路径。
+- **实现**（2026-12-03）：
+  - 前置修正 `sync::lockdep::IRQ_DEPTH` 为 **per-CPU**：原全局计数在 SMP 上会把其他核的 IRQ 误判为当前 CPU 的中断上下文，使 `egdf_blk_*` 在无关核中断时错误返回 `Busy`，并让进程上下文的 sleep-lock 获取被报成 IRQ 违规。D5 aarch64 EGFS 首启写盘（`write_bp` 一次 208 扇区）暴露为 `rc=-16`；改为逐核深度后通过。
+  - 新增 `privileged/egdf/block_queue.rs`：`BlockRequest`（`id/op/lba/sectors/buf_addr/buf_len/completion`）、`BlockCompletion`（`done/result/pid` 三原子 + 丢弃唤醒闭窗等待）、`BlockQueue`（`BLOCK_QUEUE_DEPTH = 256`，FIFO `pick_next`，单 runner）、`BlockHandle`（驱动互斥 + 队列 + 容量/批量上限快照）。
+  - `egdf_blk_read/write` 与 `egdf_blk_read_sectors/write_sectors` 只在校内克隆 `Arc<BlockHandle>`，释放 `EGDF_DEVICES` 后入队/直通；单扇区与批量都走同一 `BlockHandle::run`。批量按 `blk_max_sectors` 分块，块间失败保留已完成后缀的可见前缀语义。
+  - 等待路径与 `wait4` 同构：登记 pid → `scheduler_block(WaitingForIo)` → 复核完成标记 → 需要时 `scheduler_unblock(self)` 撤销阻塞；`scheduler_unblock` 在队列锁外调用。无进程上下文（pid 0）只允许在空队列上成为 runner，否则立即 `Busy`；IRQ 上下文由 `BlockHandle::run` 直接返回 `Busy`。
+  - 单盘驱动锁为 `BLOCK_DRIVER.block_driver`，复合设备直通门为 `COMPOSITE_DRIVER.composite_dev`；两者与 `BLOCK_QUEUE.block_queue` 同属 level 14，驱动调用/完成唤醒都不持队列锁。复合设备 `blk_is_composite() == true`，`BlockHandle` 不建队列，向下拆分后由子盘各自入队（B-00 路线②）。
+  - 设备移除：`egdf_unregister_block` 在注册表锁内置 `Removed` 并摘除句柄，锁外 `BlockQueue::remove` 把待执行请求以 `Busy` 完成并唤醒；在飞请求由 `Arc<BlockHandle>` 保活到驱动返回。`egdf_unregister` / `egdf_set_state(Removed)` 同样在锁外清队列，避免通用生命周期入口漏掉等待者。
+  - 块设备代理 `block_device_list` 在注册表锁内只克隆句柄与名称，锁外查询容量；`block_device_state.io_count` 改为待执行 + 在飞计数。
+  - host-test 构建没有真实调度器且测试线程会并发共享设备，`BlockQueue::submit` 在该 feature 下允许 pid 0 排队后忙等完成；生产二进制不启用 `host-test`，仍保持“pid 0 只允许空队列直通”。
+  - 无竞争快路径 `BlockQueue::try_direct`：队列完全空闲时由当前调用者直接执行一次驱动，不分配 `Arc<BlockCompletion>`、不写 `VecDeque`；有竞争时才走 `submit` + runner。直通期间 `running/in_flight` 仍置位，其他请求入队并等待，直通结束后排空。该路径把 `blk_dev_dispatch` 从 436.7 ns/op 降到 258.0 ns/op（预算 280 ns/op，full 审计读数 92.1%）。
 - **验收**：多线程并发读写无丢失/重复/越界；设备移除时等待者全部返回 `Busy`/`Io`；lockdep 无新违规；`none` 与旧路径行为等价（除并发度）。
+- **测试**：`cargo test --workspace --features host-test --lib egdf::` 30 passed / 0 failed。其中队列 6 项覆盖 FIFO + 完成、容量 256 + 移除失败、非阻塞拒绝、无竞争直通、4 线程 × 32 请求无丢失/重复、复合设备无队列；原 EGDF 17 项回归全部通过。
+- **锁序**：`BLOCK_QUEUE.block_queue` / `BLOCK_DRIVER.block_driver` / `COMPOSITE_DRIVER.composite_dev` 已登记 `scripts/lock_class_order.json` 与 `docs/explain/ref-lock-order.md` 层级 14；`python3 scripts/audit_deadlock_matrix.py` 0 违规（锁类 22/64，静态未分类 859 vs 基线 880，新增 0）。
+- **门禁（2026-12-03）**：`./ci/build.sh all` 双架构通过；内核 clippy pedantic（x86_64 + aarch64）与 host-tests / src/user / 壳 / edgine-abi clippy 通过；`rustfmt --check` 0 差异；`make test-host` 退出 0；`make test-kernel-host` 12 + 770 + 676 = 1458 passed / 0 failed；`bash ci/audit.sh full` 通过（QEMU 2/2、D5 aarch64 EGFS 三相、Lockbud 4/4 零发现、性能全表在预算内）；`make -f Makefile.ci ci-rustdoc` 双架构 0 源码级 link 错误 / 0 私有项链接；`audit_deadlock_matrix.py` 0 违规。
 - **依赖**：B-01。
-- **状态**：[]
+- **状态**：[X]
 
 ### B-03 `deadline` 机械盘策略
 

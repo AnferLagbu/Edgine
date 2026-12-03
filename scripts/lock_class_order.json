@@ -90,6 +90,24 @@
     { "level": 14, "name": "NVME_CONTROLLERS", "anchor": "symbol" },
     { "level": 14, "name": "AHCI_CONTROLLERS", "anchor": "symbol" },
     { "level": 14, "name": "ATA_CONTROLLERS", "anchor": "symbol" },
+    {
+      "level": 14,
+      "name": "BLOCK_QUEUE.block_queue",
+      "anchor": "lockdep",
+      "note": "每设备块请求队列; 只保护入队/出队与完成计数, 驱动调用和完成唤醒都在锁外"
+    },
+    {
+      "level": 14,
+      "name": "BLOCK_DRIVER.block_driver",
+      "anchor": "lockdep",
+      "note": "单盘驱动互斥; 队列选中请求后由 runner 在队列锁外取得, 硬件等待不持队列锁"
+    },
+    {
+      "level": 14,
+      "name": "COMPOSITE_DRIVER.composite_dev",
+      "anchor": "lockdep",
+      "note": "复合设备串行门; 复合设备不建队列, 子盘 I/O 在子盘队列中等待"
+    },
     { "level": 14, "name": "HOTPLUG_MANAGER", "anchor": "symbol", "note": "可移动/热插拔设备注册面" },
     { "level": 14, "name": "TIMER_INIT_LOCK", "anchor": "symbol", "note": "hrtimer 初始化/首次绑定锁; 只在 try_init 与 Inactive→Pending 首次入队时取, 嵌套 TIMER_BASE (14→14)" },
     { "level": 14, "name": "TIMER_BASE.base_lock", "anchor": "symbol", "note": "per-CPU 定时器 base 锁 (每 CPU 一把); run_queues 释放后才执行回调, 回调用 TIMER_INIT_LOCK→base 不会反向嵌套" },

@@ -547,23 +547,35 @@ fn with_current_stack<R>(f: impl FnOnce(&mut HeldLockStack) -> R) -> Option<R> {
 // 中断上下文跟踪
 // ============================================================================
 
-/// 中断上下文嵌套深度 (0 = 进程上下文, >0 = 中断上下文)
-static IRQ_DEPTH: AtomicUsize = AtomicUsize::new(0);
+/// 每 CPU 中断上下文嵌套深度 (0 = 进程上下文, >0 = 中断上下文).
+///
+/// 必须是 per-CPU: 全局计数会把另一个 CPU 的 IRQ 误判为当前 CPU 的 IRQ,
+/// 导致 SMP 上进程上下文的 sleep-lock 获取被报成 IRQ 违规, 也会让块层
+/// `egdf_blk_*` 在无关 CPU 中断时错误返回 `Busy`.
+static IRQ_DEPTH: [AtomicUsize; crate::privileged::config::MAX_CPUS] =
+    [const { AtomicUsize::new(0) }; crate::privileged::config::MAX_CPUS];
 
-/// 标记进入中断上下文
+/// 标记进入当前 CPU 的中断上下文
 pub fn irq_enter() {
-    IRQ_DEPTH.fetch_add(1, Ordering::Relaxed);
+    let cpu = crate::privileged::smp::get_current_cpu() as usize;
+    if cpu < crate::privileged::config::MAX_CPUS {
+        IRQ_DEPTH[cpu].fetch_add(1, Ordering::Relaxed);
+    }
 }
 
-/// 标记退出中断上下文
+/// 标记退出当前 CPU 的中断上下文
 pub fn irq_exit() {
-    let prev = IRQ_DEPTH.fetch_sub(1, Ordering::Relaxed);
-    debug_assert!(prev > 0, "lockdep: irq_exit underflow");
+    let cpu = crate::privileged::smp::get_current_cpu() as usize;
+    if cpu < crate::privileged::config::MAX_CPUS {
+        let prev = IRQ_DEPTH[cpu].fetch_sub(1, Ordering::Relaxed);
+        debug_assert!(prev > 0, "lockdep: irq_exit underflow");
+    }
 }
 
-/// 当前是否在中断上下文
+/// 当前 CPU 是否在中断上下文
 pub fn in_irq_context() -> bool {
-    IRQ_DEPTH.load(Ordering::Relaxed) > 0
+    let cpu = crate::privileged::smp::get_current_cpu() as usize;
+    cpu < crate::privileged::config::MAX_CPUS && IRQ_DEPTH[cpu].load(Ordering::Relaxed) > 0
 }
 
 // ============================================================================

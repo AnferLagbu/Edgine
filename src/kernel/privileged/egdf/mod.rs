@@ -18,12 +18,15 @@
 //!
 //! ## 安全约束
 //! - `egdf_register_*` 必须在启动早期单线程上下文调用
-//! - `egdf_blk_read/write` 等 IO 路径可在中断上下文调用,但调用方负责
-//!   buffer 生命周期
+//! - B-02 起 `egdf_blk_read/write` 与批量入口可能睡眠等待请求队列,
+//!   **只能在进程上下文调用**; 中断上下文直接返回 `Busy`. 调用方负责
+//!   buffer 生命周期, 同步返回前不得释放或改写缓冲区
+//! - 注册表锁只用于查找并克隆 `Arc<BlockHandle>`, 释放后才入队/调用驱动
 //!
 //! ## 性能特征
 //! - 注册表: `Vec<EGDFDevice>` + spinlock,O(N) 查找(N ≤ 64)
 //! - 协议调用: 静态分发,无 vtable 开销
+//! - 块 I/O: 每设备 FIFO 队列 + 单 runner; `none` 策略不重排
 //!
 //! - **`EGDFProto`**: 设备协议分类 (Block/Char/Net/Input/Bus/Other)
 //! - **`EGDFOps`**: 协议级 I/O 操作表 (函数指针, 零开销)
@@ -41,22 +44,29 @@
 //!   └── 返回 device id
 //!
 //! egdf_register_block_dev("ata0", None, None, &mut block_dev)
-//!   ├── 创建 EGDFDevice + block_dev trait 引用
-//!   ├── EGFS 通过 egdf_blk_read/write → BlockDevice::blk_read/write
+//!   ├── 创建 EGDFDevice + Arc<BlockHandle> (驱动互斥 + 能力快照)
+//!   ├── 单盘建立 BlockQueue; 复合设备不建队列, 走父驱动串行门
 //!   └── 0 unsafe
 //!
 //! egdf_blk_read(drive_idx, sector, buf)
-//!   └── EGDF_DEVICES[drive].block_dev.blk_read(...)
+//!   ├── EGDF_DEVICES 锁内查找并克隆 Arc, 释放锁
+//!   ├── BlockHandle 入队 → 首个提交者 runner 在队列锁外调用驱动
+//!   └── 其他提交者在 BlockCompletion 上睡眠等待完成
 //! ```
 
 use super::driver::Driver;
 use crate::privileged::error::{KernelError, KernelResult};
 use crate::privileged::sync::IrqSpinLock as Mutex;
 use alloc::boxed::Box;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, Ordering};
 
+use block_queue::BlockHandle;
+
 // ── 协议模块 ──
+/// 块设备请求队列、完成等待与驱动句柄 (B-02).
+pub mod block_queue;
 /// 复合块设备 (RAID0 条带 / RAID1 镜像) 的探测与注册.
 pub mod composite;
 pub mod devtree;
@@ -169,6 +179,13 @@ pub trait BlockDevice: Send + Sync {
     fn blk_is_present(&self) -> bool;
     /// 返回块设备的总扇区数.
     fn blk_total_sectors(&self) -> u64;
+    /// 是否为 EGDF 复合设备 (RAID0/RAID1).
+    ///
+    /// 复合设备不建立自己的调度队列: 其 `blk_read/blk_write` 在 EGDF
+    /// 入口直接执行, 向下拆分后由子盘各自入队 (B-00 路线②).
+    fn blk_is_composite(&self) -> bool {
+        false
+    }
 }
 
 /// 校验批量缓冲区长度并返回扇区数.
@@ -288,24 +305,21 @@ pub struct EGDFDevice {
     pub driver_owned: bool,
     /// 协议级 I/O 操作表 (未注册时为空).
     pub ops: Option<EGDFOps>,
-    /// 块设备 trait 引用
-    /// 当 `proto == EGDFProto::Block` 且驱动通过 `register_block_device` 注册时,
-    /// `egdf_blk_read/write` 走此字段 (0 unsafe)
+    /// 块设备句柄.
     ///
-    /// # Mutability
-    ///
-    /// `&'static mut` 是因为 `BlockDevice::blk_read/blk_write` 需要 `&mut self`.
-    /// 通过 `&mut EGDFDevice` 借用得到 (`EGDF_DEVICES` 锁保护),
-    /// 不存在数据竞争 (持有锁时此引用唯一).
-    pub block_dev: Option<&'static mut dyn BlockDevice>,
+    /// 当 `proto == EGDFProto::Block` 且驱动通过 `register_block_device`
+    /// 注册时由本字段承载. 句柄内含驱动互斥、请求队列与能力快照;
+    /// `egdf_blk_read/write` 只在 `EGDF_DEVICES` 锁内克隆 `Arc`, 释放
+    /// 注册表锁后才入队或调用驱动. 复合设备句柄不建立队列.
+    pub block: Option<Arc<BlockHandle>>,
 }
 
-// SAFETY: EGDFDevice 含裸指针 `driver_data: *mut u8` (故 auto Send/Sync 不成立) 与
-// `block_dev: Option<&'static mut dyn BlockDevice>`. `driver_data` 不拥有内存, 所有权
-// 按 `driver_owned` 区分: true 时指向 EGDF 自有的 `DriverObject`, false 时由注册方自持.
-// 该指针只在 `EGDF_DEVICES` (IrqSpinLock) 锁内经 `driver_as_mut` / `driver_as_ref` /
-// `driver_from_obj` 解引用, 锁外不复制别名; `block_dev` 的 `&'static mut` 也只经该锁的
-// 独占借用访问 (见字段 doc). 故跨核移动 EGDFDevice 不会并发解引用同一底层对象.
+// SAFETY: EGDFDevice 含裸指针 `driver_data: *mut u8` (故 auto Send/Sync 不成立).
+// `driver_data` 不拥有内存, 所有权按 `driver_owned` 区分: true 时指向 EGDF 自有的
+// `DriverObject`, false 时由注册方自持. 该指针只在 `EGDF_DEVICES`
+// (IrqSpinLock) 锁内经 `driver_as_mut` / `driver_as_ref` / `driver_from_obj`
+// 解引用, 锁外不复制别名. `block` 是 `Arc<BlockHandle>`, 内部用驱动互斥与
+// 队列状态保证互斥, 锁外克隆/使用安全.
 unsafe impl Send for EGDFDevice {}
 // SAFETY: 同 Send 依据: 设备条目只存在于 `EGDF_DEVICES` (IrqSpinLock<Vec<EGDFDevice>>),
 // 读改均需 `lock()` 独占借出 (持锁期间本核中断屏蔽); 全仓没有返回 `&EGDFDevice` 的入口,
@@ -427,7 +441,7 @@ pub fn egdf_register(
         driver_data,
         driver_owned: false,
         ops: None,
-        block_dev: None,
+        block: None,
     };
     {
         let mut devices = EGDF_DEVICES.lock();
@@ -460,7 +474,7 @@ pub fn egdf_register_with_ops(
         driver_data,
         driver_owned: false,
         ops: Some(ops),
-        block_dev: None,
+        block: None,
     };
     {
         let mut devices = EGDF_DEVICES.lock();
@@ -473,18 +487,19 @@ pub fn egdf_register_with_ops(
 /// 注册块设备 (直接传 `&'static mut dyn BlockDevice`)
 ///
 /// 优势:
-/// - 0 unsafe (`egdf_blk_read/write` 直接 trait dispatch)
+/// - 0 unsafe (`egdf_blk_read/write` 经 [`BlockHandle`] trait dispatch)
 /// - 类型安全 (驱动方必须实现 `BlockDevice` trait, 编译期检查)
 ///
 /// # 生命周期
 ///
-/// `dev` 必须是 `'static` (即 `Box::leak` 或静态分配), `EGDFDevice` 持有
-/// `&'static mut dyn BlockDevice` 引用. 设备移除时 EGDF 负责清理.
+/// `dev` 必须是 `'static` (即 `Box::leak` 或静态分配). 注册时由
+/// [`BlockHandle`] 接管引用; 设备移除时 `egdf_unregister_block` 先摘除
+/// 注册表句柄并失败队列中的待执行请求, 在飞请求由 `Arc` 保活到驱动返回.
 ///
 /// # Mutability 原因
 ///
 /// `BlockDevice::blk_read/blk_write` 需要 `&mut self`, 故用 `&'static mut` 而非 `&'static`.
-/// 通过 `EGDF_DEVICES` 锁保护, 不存在数据竞争.
+/// 句柄内用驱动互斥 (`BLOCK_DRIVER.block_driver`) 串行化访问, 不存在数据竞争.
 pub fn egdf_register_block_dev(
     name: &'static str,
     io_base: Option<u64>,
@@ -492,6 +507,7 @@ pub fn egdf_register_block_dev(
     dev: &'static mut dyn BlockDevice,
 ) -> u32 {
     let id = NEXT_DEVICE_ID.fetch_add(1, Ordering::Relaxed);
+    let block = Arc::new(BlockHandle::new(dev));
     let egdf_dev = EGDFDevice {
         id,
         name,
@@ -499,10 +515,10 @@ pub fn egdf_register_block_dev(
         state: DeviceState::Ready,
         io_base,
         irq,
-        driver_data: core::ptr::null_mut(), // 不再使用, 改用 block_dev
+        driver_data: core::ptr::null_mut(), // 块设备走 block 句柄
         driver_owned: false,
-        ops: None, // 不再使用, 改用 block_dev
-        block_dev: Some(dev),
+        ops: None, // 块设备走 block 句柄
+        block: Some(block),
     };
     let idx;
     {
@@ -601,200 +617,196 @@ where
 }
 
 /// 从注册表移除指定 id 的设备, 返回其 `driver_data` 裸指针 (不存在时返回 `None`).
+///
+/// 若条目携带块设备句柄, 在释放注册表锁后移除其请求队列: 待执行请求以
+/// `Busy` 完成并唤醒等待者; 在飞请求由调用方持有的 `Arc` 保活到返回.
 pub fn egdf_unregister(id: u32) -> Option<*mut u8> {
-    let mut devices = EGDF_DEVICES.lock();
-    let pos = devices.iter().position(|d| d.id == id)?;
-    let dev = devices.remove(pos);
-    Some(dev.driver_data)
+    let (driver_data, block) = {
+        let mut devices = EGDF_DEVICES.lock();
+        let pos = devices.iter().position(|d| d.id == id)?;
+        let dev = devices.remove(pos);
+        (dev.driver_data, dev.block)
+    };
+    if let Some(block) = block {
+        block.remove();
+    }
+    Some(driver_data)
 }
 
 /// 注销块设备 (墓碑语义, 热插拔移除路径专用)。
 ///
 /// `drive` 是设备在 `EGDF_DEVICES` 中的索引。热插拔移除时**不物理删除**
-/// 条目, 而是将其标记为 `DeviceState::Removed` 并释放 `block_dev` 引用:
+/// 条目, 而是将其标记为 `DeviceState::Removed` 并摘除块设备句柄:
 /// 物理删除会使后续设备的索引整体前移, 导致已下发到上层 (如 EGFS vdev
 /// 映射) 的 `drive` 句柄指向错误设备。墓碑保持索引稳定, 后续 I/O 因状态
 /// 非 `Ready` 而安全失败 (`egdf_blk_read/write` 返回 `Busy`)。
 ///
+/// 队列移除在注册表锁外执行: 所有待执行请求以 `Busy` 完成并唤醒等待者;
+/// 已进入驱动的在飞请求由 `Arc<BlockHandle>` 保活, 返回实际驱动结果。
+/// 移除后 `egdf_blk_outstanding` 不再能看到已摘除句柄的在飞计数。
+///
 /// 返回 `true` 表示该索引处存在块设备且已成功标记移除; 索引越界 / 非块
 /// 设备 / 已移除时返回 `false`。
 pub fn egdf_unregister_block(drive: u8) -> bool {
-    let mut devices = EGDF_DEVICES.lock();
-    let idx = drive as usize;
-    if idx >= devices.len() {
-        return false;
+    let block = {
+        let mut devices = EGDF_DEVICES.lock();
+        let idx = drive as usize;
+        if idx >= devices.len() {
+            return false;
+        }
+        let dev = &mut devices[idx];
+        if dev.proto != EGDFProto::Block || dev.state == DeviceState::Removed {
+            return false;
+        }
+        dev.state = DeviceState::Removed;
+        dev.block.take()
+    };
+    // 队列移除在注册表锁外完成: 标记 removed、失败所有待执行请求并唤醒等待者.
+    // 在飞请求由 Arc 句柄保活, 驱动返回后按实际结果完成.
+    if let Some(block) = block {
+        block.remove();
     }
-    let dev = &mut devices[idx];
-    if dev.proto != EGDFProto::Block || dev.state == DeviceState::Removed {
-        return false;
-    }
-    dev.state = DeviceState::Removed;
-    dev.block_dev = None;
     true
 }
 
 /// 设置指定 id 设备的生命周期状态.
+///
+/// 将块设备置为 `Removed` 时, 在释放注册表锁后失败其请求队列中的待执行
+/// 请求; 这与 [`egdf_unregister_block`] 的墓碑语义一致, 但保留条目.
 pub fn egdf_set_state(id: u32, state: DeviceState) {
-    let mut devices = EGDF_DEVICES.lock();
-    if let Some(dev) = devices.iter_mut().find(|d| d.id == id) {
+    let block = {
+        let mut devices = EGDF_DEVICES.lock();
+        let Some(dev) = devices.iter_mut().find(|d| d.id == id) else {
+            return;
+        };
         dev.state = state;
+        if state == DeviceState::Removed {
+            dev.block.clone()
+        } else {
+            None
+        }
+    };
+    if let Some(block) = block {
+        block.remove();
     }
 }
 
 // ── 块设备 I/O (统一入口, 替代 block::hdd_*) ──
 
-/// 通过 EGDF 读取块设备单个扇区
+/// 在 `EGDF_DEVICES` 锁内查找块设备句柄; 返回后注册表锁已释放.
 ///
-/// `drive` 是设备在 `EGDF_DEVICES` 中的索引。
-/// 仅对 `EGDFProto::Block` 且携带 `block_dev` 的设备有效。
-/// `buf` 长度必须恰好为 512 字节; 多扇区读取使用 [`egdf_blk_read_sectors`]。
+/// 错误口径与旧入口对齐:
+/// - drive 越界 / 非块设备: `Io`;
+/// - 设备已墓碑化: `Busy`;
+/// - Block 条目缺少句柄: `NotSupported`.
+fn lookup_block_handle(drive: u8) -> KernelResult<Arc<BlockHandle>> {
+    let devices = EGDF_DEVICES.lock();
+    let idx = drive as usize;
+    if idx >= devices.len() {
+        return Err(KernelError::Io);
+    }
+    let dev = &devices[idx];
+    if dev.proto != EGDFProto::Block {
+        return Err(KernelError::Io);
+    }
+    if dev.state != DeviceState::Ready {
+        return Err(KernelError::Busy);
+    }
+    dev.block.clone().ok_or(KernelError::NotSupported)
+}
+
+/// 把批量入口的 "缺少句柄" 映射为旧语义的 `Io` (其余错误原样保留).
+fn lookup_block_handle_for_batch(drive: u8) -> KernelResult<Arc<BlockHandle>> {
+    lookup_block_handle(drive).map_err(|error| {
+        if error == KernelError::NotSupported {
+            KernelError::Io
+        } else {
+            error
+        }
+    })
+}
+
+/// 通过 EGDF 读取块设备单个扇区.
 ///
-/// 返回值遵循 POSIX 约定: `0` = 成功, `-errno` = 失败 (与 `privileged::error::KernelError` 对齐)。
+/// `drive` 是设备在 `EGDF_DEVICES` 中的索引。仅对 `EGDFProto::Block`
+/// 且携带块设备句柄的条目有效。`buf` 长度必须恰好为 512 字节; 多扇区
+/// 读取使用 [`egdf_blk_read_sectors`]。
+///
+/// B-02 起同步块 I/O 可能睡眠等待队列轮次, 只能在进程上下文调用;
+/// 中断上下文返回 `Busy` (不再在 `EGDF_DEVICES` 锁内直接做 I/O)。
+///
+/// 返回值遵循 POSIX 约定: `0` = 成功, `-errno` = 失败 (与
+/// `privileged::error::KernelError` 对齐)。
 pub fn egdf_blk_read(drive: u8, sector: u64, buf: &mut [u8]) -> i32 {
     if buf.len() != BLOCK_SECTOR_SIZE {
         return KernelError::InvalidArgument.as_i32();
     }
-    let mut devices = EGDF_DEVICES.lock();
-    let idx = drive as usize;
-    if idx >= devices.len() {
-        return KernelError::Io.as_i32();
-    }
-    let dev = &mut devices[idx];
-    if dev.proto != EGDFProto::Block {
-        return KernelError::Io.as_i32();
-    }
-    if dev.state != DeviceState::Ready {
-        return KernelError::Busy.as_i32();
-    }
-    if let Some(bd) = dev.block_dev.as_mut() {
-        return bd.blk_read(sector, buf);
-    }
-    KernelError::NotSupported.as_i32()
+    let block = match lookup_block_handle(drive) {
+        Ok(block) => block,
+        Err(error) => return error.as_i32(),
+    };
+    block.read(sector, buf)
 }
 
-/// 通过 EGDF 写入块设备单个扇区
+/// 通过 EGDF 写入块设备单个扇区.
 ///
-/// 缓冲区契约同 [`egdf_blk_read`]: 长度必须恰好为 512 字节, 多扇区写入使用
-/// [`egdf_blk_write_sectors`]。
+/// 缓冲区契约同 [`egdf_blk_read`]: 长度必须恰好为 512 字节, 多扇区写入
+/// 使用 [`egdf_blk_write_sectors`]。
+#[must_use]
 pub fn egdf_blk_write(drive: u8, sector: u64, buf: &[u8]) -> i32 {
     if buf.len() != BLOCK_SECTOR_SIZE {
         return KernelError::InvalidArgument.as_i32();
     }
-    let mut devices = EGDF_DEVICES.lock();
-    let idx = drive as usize;
-    if idx >= devices.len() {
-        return KernelError::Io.as_i32();
-    }
-    let dev = &mut devices[idx];
-    if dev.proto != EGDFProto::Block {
-        return KernelError::Io.as_i32();
-    }
-    if dev.state != DeviceState::Ready {
-        return KernelError::Busy.as_i32();
-    }
-    if let Some(bd) = dev.block_dev.as_mut() {
-        return bd.blk_write(sector, buf);
-    }
-    KernelError::NotSupported.as_i32()
+    let block = match lookup_block_handle(drive) {
+        Ok(block) => block,
+        Err(error) => return error.as_i32(),
+    };
+    block.write(sector, buf)
 }
 
 /// 通过 EGDF 连续读取多个扇区 (每扇区 512 字节)。
 ///
-/// 与逐扇区调用 [`egdf_blk_read`] 不同, 本函数在**单次** `EGDF_DEVICES`
-/// 锁持有期内完成整段读取: 既避免重复加锁, 也避免读取途中设备被墓碑化
-/// 而留下半段成功的数据。上层文件系统 (ext2/exFAT) 的元数据读取依赖该语义。
-///
-/// 本函数按 `BlockDevice::blk_max_sectors()` 分块调用驱动的多扇区入口;
-/// 未声明批量能力的旧驱动每块一扇区, 行为与旧逐扇区循环一致。
+/// 查找句柄后立即释放 `EGDF_DEVICES` 锁, 再按 `BlockHandle::max_sectors()`
+/// 分块提交请求并等待完成。设备在分块之间被墓碑化时, 后续块返回 `Busy`;
+/// 已完成的块不会回滚, 与旧路径 "失败即停" 的可见前缀语义一致, 但不再
+/// 保证整段读取在同一临界区内原子完成。
 ///
 /// # Errors
 /// `count` 为 0、`buf` 长度不是 512 的整数倍或不足以容纳 `count` 个扇区时
 /// 返回 `InvalidArgument`; `drive` 越界 / 非块设备 / 缺少块设备实现时返回
-/// `Io`; 设备处于非 `Ready` 状态 (已墓碑化) 时返回 `Busy`; 底层设备任一
-/// 扇区读取失败时返回 `Io`。
+/// `Io`; 设备处于非 `Ready` 状态 (已墓碑化) 或队列满时返回 `Busy`; 底层
+/// 设备任一扇区读取失败时返回 `Io`。
 pub fn egdf_blk_read_sectors(
     drive: u8,
     start: u64,
     count: u32,
     buf: &mut [u8],
 ) -> KernelResult<()> {
-    let bytes = checked_block_bytes(count, buf.len())?;
+    let _ = checked_block_bytes(count, buf.len())?;
     if start.checked_add(u64::from(count)).is_none() {
         return Err(KernelError::InvalidArgument);
     }
-    let mut devices = EGDF_DEVICES.lock();
-    let idx = drive as usize;
-    if idx >= devices.len() {
-        return Err(KernelError::Io);
-    }
-    let dev = &mut devices[idx];
-    if dev.proto != EGDFProto::Block {
-        return Err(KernelError::Io);
-    }
-    if dev.state != DeviceState::Ready {
-        return Err(KernelError::Busy);
-    }
-    let Some(bd) = dev.block_dev.as_mut() else {
-        return Err(KernelError::Io);
-    };
-    let max_sectors = bd.blk_max_sectors().max(1);
-    let mut done = 0u32;
-    while done < count {
-        let chunk = (count - done).min(u32::from(max_sectors));
-        let offset = done as usize * BLOCK_SECTOR_SIZE;
-        let end = offset + chunk as usize * BLOCK_SECTOR_SIZE;
-        if bd.blk_read_multi(start + u64::from(done), &mut buf[offset..end]) < 0 {
-            return Err(KernelError::Io);
-        }
-        done += chunk;
-    }
-    debug_assert_eq!(done as usize * BLOCK_SECTOR_SIZE, bytes);
-    Ok(())
+    let block = lookup_block_handle_for_batch(drive)?;
+    block.read_sectors(start, count, buf)
 }
 
 /// 通过 EGDF 连续写入多个扇区 (每扇区 512 字节)。
 ///
-/// 语义与 [`egdf_blk_read_sectors`] 对称: 单次持锁完成整段写入, 并按
-/// `BlockDevice::blk_max_sectors()` 分块调用驱动的多扇区入口。
+/// 语义与 [`egdf_blk_read_sectors`] 对称: 查找句柄后释放注册表锁, 再按
+/// `BlockHandle::max_sectors()` 分块提交并等待。
 ///
 /// # Errors
 /// `count` 为 0、`buf` 长度不是 512 的整数倍或不足以提供 `count` 个扇区时
 /// 返回 `InvalidArgument`; `drive` 越界 / 非块设备 / 缺少块设备实现时返回
-/// `Io`; 设备处于非 `Ready` 状态 (已墓碑化) 时返回 `Busy`; 底层设备任一
-/// 扇区写入失败时返回 `Io`。
+/// `Io`; 设备处于非 `Ready` 状态 (已墓碑化) 或队列满时返回 `Busy`; 底层
+/// 设备任一扇区写入失败时返回 `Io`。
 pub fn egdf_blk_write_sectors(drive: u8, start: u64, count: u32, buf: &[u8]) -> KernelResult<()> {
-    let bytes = checked_block_bytes(count, buf.len())?;
+    let _ = checked_block_bytes(count, buf.len())?;
     if start.checked_add(u64::from(count)).is_none() {
         return Err(KernelError::InvalidArgument);
     }
-    let mut devices = EGDF_DEVICES.lock();
-    let idx = drive as usize;
-    if idx >= devices.len() {
-        return Err(KernelError::Io);
-    }
-    let dev = &mut devices[idx];
-    if dev.proto != EGDFProto::Block {
-        return Err(KernelError::Io);
-    }
-    if dev.state != DeviceState::Ready {
-        return Err(KernelError::Busy);
-    }
-    let Some(bd) = dev.block_dev.as_mut() else {
-        return Err(KernelError::Io);
-    };
-    let max_sectors = bd.blk_max_sectors().max(1);
-    let mut done = 0u32;
-    while done < count {
-        let chunk = (count - done).min(u32::from(max_sectors));
-        let offset = done as usize * BLOCK_SECTOR_SIZE;
-        let end = offset + chunk as usize * BLOCK_SECTOR_SIZE;
-        if bd.blk_write_multi(start + u64::from(done), &buf[offset..end]) < 0 {
-            return Err(KernelError::Io);
-        }
-        done += chunk;
-    }
-    debug_assert_eq!(done as usize * BLOCK_SECTOR_SIZE, bytes);
-    Ok(())
+    let block = lookup_block_handle_for_batch(drive)?;
+    block.write_sectors(start, count, buf)
 }
 
 /// 校验块请求的 `count` 与缓冲区长度, 返回请求字节数.
@@ -811,41 +823,39 @@ fn checked_block_bytes(count: u32, buf_len: usize) -> KernelResult<usize> {
     Ok(bytes)
 }
 
-/// 通过 EGDF 检查块设备是否存在
+/// 通过 EGDF 检查块设备是否存在.
+#[must_use]
 pub fn egdf_blk_is_present(drive: u8) -> bool {
-    let devices = EGDF_DEVICES.lock();
-    let idx = drive as usize;
-    if idx >= devices.len() {
+    let Ok(block) = lookup_block_handle(drive) else {
         return false;
-    }
-    let dev = &devices[idx];
-    if dev.proto != EGDFProto::Block {
-        return false;
-    }
-    if dev.state != DeviceState::Ready {
-        return false;
-    }
-    if let Some(bd) = dev.block_dev.as_ref() {
-        return bd.blk_is_present();
-    }
-    false
+    };
+    block.is_present()
 }
 
-/// 通过 EGDF 获取块设备总扇区数
+/// 通过 EGDF 获取块设备总扇区数.
+#[must_use]
 pub fn egdf_blk_total_sectors(drive: u8) -> u64 {
-    let devices = EGDF_DEVICES.lock();
-    let idx = drive as usize;
-    if idx >= devices.len() {
-        return 0;
+    match lookup_block_handle(drive) {
+        Ok(block) => block.total_sectors(),
+        Err(_) => 0,
     }
-    let dev = &devices[idx];
-    if dev.proto != EGDFProto::Block {
-        return 0;
-    }
-    if let Some(bd) = dev.block_dev.as_ref() {
-        return bd.blk_total_sectors();
-    }
-    0
+}
+
+/// 获取指定块设备当前未完成请求数 (待执行 + 在飞).
+///
+/// 用于热插拔状态 ABI 的 `io_count`; 设备墓碑化后仍可读取在飞计数,
+/// 直到 `Arc` 句柄最后一个调用方返回.
+#[must_use]
+pub fn egdf_blk_outstanding(drive: u8) -> u32 {
+    let block = {
+        let devices = EGDF_DEVICES.lock();
+        let idx = drive as usize;
+        if idx >= devices.len() || devices[idx].proto != EGDFProto::Block {
+            return 0;
+        }
+        devices[idx].block.clone()
+    };
+    block.map_or(0, |block| block.outstanding())
 }
 
 /// 获取块设备名称
@@ -1023,7 +1033,7 @@ pub fn egdf_register_driver(
         driver_data: obj_ptr,
         driver_owned: true,
         ops: None,
-        block_dev: None,
+        block: None,
     };
     {
         let mut devices = EGDF_DEVICES.lock();
@@ -1057,7 +1067,7 @@ pub fn egdf_register_driver_with_ops(
         driver_data: obj_ptr,
         driver_owned: true,
         ops: Some(ops),
-        block_dev: None,
+        block: None,
     };
     {
         let mut devices = EGDF_DEVICES.lock();
@@ -1408,8 +1418,8 @@ mod tests {
         let mut devices = EGDF_DEVICES.lock();
         {
             let dev = &devices[idx as usize];
-            assert!(dev.block_dev.is_some(), "block_dev 字段应被设置");
-            assert!(dev.ops.is_none(), "Block 字段应为空 (block_dev 已替代)");
+            assert!(dev.block.is_some(), "block 句柄应被设置");
+            assert!(dev.ops.is_none(), "Block 字段应为空 (block 句柄已替代)");
         }
         // 复用同一 guard 内 clear: EGDF_DEVICES 为非重入 Mutex,
         // 原写法「guard 存活期间再次 lock()」为自死锁.

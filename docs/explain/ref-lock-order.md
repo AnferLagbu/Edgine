@@ -72,6 +72,9 @@
 
 层级 14: Block Device Registry（块设备注册表）
   NVME_CONTROLLERS, AHCI_CONTROLLERS, ATA_CONTROLLERS, HOTPLUG_MANAGER,
+  BLOCK_QUEUE.block_queue（每设备块请求队列；只保护入队/出队与完成计数，驱动调用和完成唤醒都在锁外）,
+  BLOCK_DRIVER.block_driver（单盘驱动互斥；队列选中请求后由 runner 在队列锁外取得，硬件等待不持队列锁）,
+  COMPOSITE_DRIVER.composite_dev（复合设备串行门；复合设备不建队列，子盘 I/O 在子盘队列中等待）,
   TIMER_INIT_LOCK（hrtimer 初始化/首次绑定锁；只串行 `try_init` 与 Inactive→Pending 首次入队）,
   TIMER_BASE.base_lock（per-CPU 定时器 base 锁；`run_queues` 释放后才执行回调，不反向嵌套）
 ```

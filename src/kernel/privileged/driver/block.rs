@@ -12,6 +12,8 @@
 
 use alloc::vec::Vec;
 
+use crate::privileged::egdf::block_queue::BlockHandle;
+
 // ── BlockDevice Trait (定义在 egdf, 此处 re-export) ──
 
 pub use crate::privileged::egdf::BlockDevice;
@@ -64,15 +66,19 @@ pub fn block_device_count() -> usize {
 
 /// 列出所有块设备, 每项为 (设备索引, 名称, 总扇区数)
 pub fn block_device_list() -> Vec<(usize, &'static str, u64)> {
-    let devices = crate::privileged::egdf::EGDF_DEVICES.lock();
+    // 注册表锁内只克隆句柄/名称, 容量查询在锁外完成 (D9: 注册表锁不跨 I/O).
+    let devices: Vec<(usize, &'static str, alloc::sync::Arc<BlockHandle>)> = {
+        let devices = crate::privileged::egdf::EGDF_DEVICES.lock();
+        devices
+            .iter()
+            .enumerate()
+            .filter(|(_, d)| d.proto == crate::privileged::egdf::EGDFProto::Block)
+            .filter_map(|(i, d)| d.block.clone().map(|block| (i, d.name, block)))
+            .collect()
+    };
     devices
-        .iter()
-        .enumerate()
-        .filter(|(_, d)| d.proto == crate::privileged::egdf::EGDFProto::Block)
-        .map(|(i, d)| {
-            let sectors = d.block_dev.as_ref().map_or(0, |bd| bd.blk_total_sectors());
-            (i, d.name, sectors)
-        })
+        .into_iter()
+        .map(|(i, name, block)| (i, name, block.total_sectors()))
         .collect()
 }
 
@@ -81,11 +87,11 @@ pub fn block_device_list() -> Vec<(usize, &'static str, u64)> {
 /// 返回 `(present, removing, io_count)`:
 /// - `present`: 该索引处存在 `Ready` 的块设备且硬件在位
 /// - `removing`: 该索引处的块设备已被墓碑化移除
-/// - `io_count`: 恒为 0 — EGDF 块设备 I/O 在 `EGDF_DEVICES` 锁内同步
-///   完成, 不存在"静默在途 I/O", 故无需引用计数; 保留字段以维持 ABI 稳定。
+/// - `io_count`: 当前未完成请求数 (待执行 + 在飞); 队列空闲时为 0
 #[must_use]
 pub fn block_device_state(drive: u8) -> (bool, bool, u32) {
     let present = hdd_is_present(drive);
     let removing = crate::privileged::egdf::egdf_blk_is_removed(drive);
-    (present, removing, 0)
+    let io_count = crate::privileged::egdf::egdf_blk_outstanding(drive);
+    (present, removing, io_count)
 }

@@ -267,6 +267,11 @@ impl BlockDevice for CompositeBlockDevice {
     fn blk_total_sectors(&self) -> u64 {
         self.total_sectors
     }
+
+    /// 复合设备不建立自己的调度队列 (B-00 路线②).
+    fn blk_is_composite(&self) -> bool {
+        true
+    }
 }
 
 /// 遍历设备树, 为匹配 `eg,raid0`/`eg,raid1` 的节点创建并注册复合块设备, 返回创建数量.
