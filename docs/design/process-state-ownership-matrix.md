@@ -107,3 +107,5 @@ Seccomp 的关键约束是调用方向：`seccomp_check` 在 `privileged::syscal
 - Seccomp：`KEEP-MECH` 1 组（`SeccompState`）、`DEFER` 3 组（Filter/Rule/Comparator）。
 - 本轮不改代码。任何后续迁移的前置条件：共享 ABI 类型或 opaque handle、锁序登记、host 契约测试、syscall ABI 回归；四项缺一不进入实现。
 - 用户已确认第 1 项“D 类不做整包搬迁”；第 2-4 项（`DEFER` 排期、迁移顺序、共享 ABI 设计授权）待定。整体评审通过前，P-07 只算“矩阵完成”，不算“D 类设计定稿”。
+
+> 2026-12-04 用户裁定：上述 11 组 `DEFER` 不再作为“暂不排期”的终态；按治理工程转 P-09，在现有归属内先把消费路径接通（rlimit 检查、cgroup syscall 分层、seccomp 过滤 ABI、NUMA 分配器消费）。P-09 收口时再回填最终判决，届时若仍需跨层搬迁，另按共享 ABI 专项处理。

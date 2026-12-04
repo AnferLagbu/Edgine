@@ -148,13 +148,24 @@
   - 描述：完成 Process / Namespace / Seccomp 字段级所有权矩阵。
   - 方案：先评审矩阵，不先改代码；矩阵通过后再拆批次。
   - 状态：[X]
-  - 详情：矩阵落 `docs/design/process-state-ownership-matrix.md`。Process 71 字段按 30 组覆盖：`KEEP-MECH` 25 组、`SPLIT` 2 组（`seccomp`、`namespaces`）、`DEFER` 3 组（`rlimit_table`、`cgroup_id`、`numa_policy`）；ThreadGroup 13 字段全 `KEEP-MECH`；Namespace 8 组为 `SPLIT` 1 / `KEEP-MECH` 2 / `DEFER` 5；Seccomp 4 组为 `KEEP-MECH` 1 / `DEFER` 3。结论：D 类不做整包搬迁；Namespace/Seccomp 已在“机制状态 / syscall 策略”层面切开，Seccomp 过滤器求值若要下沉需 functions 启动期注册回调，收益低于间接层成本，本轮 `DEFER`。本轮不改代码；用户已确认第 1 项“D 类不做整包搬迁”，第 2-4 项（`DEFER` 排期、迁移顺序、共享 ABI 设计授权）待定，评审通过前不进入实现。
+  - 详情：矩阵落 `docs/design/process-state-ownership-matrix.md`。Process 71 字段按 30 组覆盖：`KEEP-MECH` 25 组、`SPLIT` 2 组（`seccomp`、`namespaces`）、`DEFER` 3 组（`rlimit_table`、`cgroup_id`、`numa_policy`）；ThreadGroup 13 字段全 `KEEP-MECH`；Namespace 8 组为 `SPLIT` 1 / `KEEP-MECH` 2 / `DEFER` 5；Seccomp 4 组为 `KEEP-MECH` 1 / `DEFER` 3。结论：D 类不做整包搬迁；Namespace/Seccomp 已在“机制状态 / syscall 策略”层面切开，Seccomp 过滤器求值若要下沉需 functions 启动期注册回调，收益低于间接层成本，本轮 `DEFER`。本轮不改代码；用户已确认第 1 项“D 类不做整包搬迁”。用户进一步裁定：按治理工程，`DEFER` 不作为功能缺口的终态，11 组中的未接线能力转入 P-09 接线，不再等待“共享 ABI 排期”；第 3 项迁移顺序只对确需迁移的项成立，第 4 项共享 ABI 不因这 11 组启动。
 
 - **P-08 全量判决与报告**
   - 描述：完成 320 个生产文件判决，输出审查报告。
   - 方案：按模块汇总 + 逐文件表；报告落 `docs/report/privileged-boundary-audit.md`。
   - 状态：[X]
-  - 详情：报告落 `docs/report/privileged-boundary-audit.md`，机器台账 `docs/report/privileged-boundary-audit.csv`（320 行）。判决：`KEEP-MECH` 266、`KEEP-ANCHOR` 43、`DEFER` 8、`SPLIT` 3。8 项 DEFER 为 `mm/numa`、`proc/cgroup`、`proc/rlimit`、`net/mcast`、`driver/hotplug`、`dtb`、`io/iouring`、`crypto/sha256`；共同前置是共享 ABI / 句柄 / 启动期注册。当前树 `loc_raw` 143,477、`unsafe_lines` 2,609、TCB 57.9%。P-04 改判未获用户确认、P-07 矩阵待评审，均作为未决项写入报告。
+  - 详情：报告落 `docs/report/privileged-boundary-audit.md`，机器台账 `docs/report/privileged-boundary-audit.csv`（320 行）。判决：`KEEP-MECH` 266、`KEEP-ANCHOR` 43、`DEFER` 8、`SPLIT` 3。8 项 DEFER 为 `mm/numa`、`proc/cgroup`、`proc/rlimit`、`net/mcast`、`driver/hotplug`、`dtb`、`io/iouring`、`crypto/sha256`；共同前置是共享 ABI / 句柄 / 启动期注册。当前树 `loc_raw` 143,477、`unsafe_lines` 2,609、TCB 57.9%。报告正文为提交时快照；P-04 已由 `DECISION-AH` 追认，P-07 第 1 项已由 `DECISION-AI` 通过，`DEFER` 项转 P-09 接线，均以本计划为准。
+
+- **P-09 治理缺口接线**
+  - 描述：把 P-07 / P-08 已识别但未接线的 privileged 能力接回真实消费路径，不以 `DEFER` 作为终态。
+  - 方案：四项独立批次，逐项验收；先接消费路径，不先做跨层类型搬迁；每批保持双架构构建、host、kernel-host、`ci/audit.sh full` 门槛。
+  - 状态：[ ]
+  - 详情：
+    - P-09.1 rlimit 检查接线：NOFILE 接 fd 分配（`FdTable` 上限与 `RLIMIT_NOFILE` 取小）；AS 接 mmap / VMA 总量（含 `MAP_FIXED` 替换差值）；NPROC 接 clone/fork 的进程数检查；STACK 接缺页栈扩展策略，因 `#PF` 上下文不能持 `PROCESS_TABLE` 锁，需 per-process 原子缓存，单列设计。验收：超限分别返回 `EMFILE` / `ENOMEM` / `EAGAIN`，并有正/负控制测试。
+    - P-09.2 cgroup syscall 分层：5 个 `sys_cgroup_*` 从 `privileged::syscall::dispatch` 迁入 `functions::proc::cgroup`，cgroup 层级/成员状态仍留 privileged；`functions/proc/cgroup.rs` 从 re-export 壳改为策略入口。验收：syscall 编号与返回码不变，privileged dispatch 不再直调 `sys_cgroup_*`。
+    - P-09.3 seccomp 过滤器 ABI：`SECCOMP_SET_MODE_FILTER` 解析用户过滤器并构造 `SeccompFilter` / `SeccompRule` / `ArgComparator`；`seccomp_check` 继续在 privileged 求值。验收：空过滤器、非法比较器、超长规则、`no_new_privs` 门槛均有负控制；每 syscall 路径无新增堆分配。
+    - P-09.4 NUMA 分配器接线：`select_numa_node` 接入 PMM 分配决策；当前单节点返回 `None`，per-node PMM 是后续前置；`best_alloc_node` 从“无生产调用者”改为被分配路径消费。验收：单节点行为不变，策略查询路径有 host 契约测试，`select_numa_node` 有真实调用点。
+    - 用户 2026-12-04 裁定“按照治理工程，这些应该接线”。P-07 的 11 组 `DEFER` 与 P-08 文件级 `proc/cgroup.rs`、`proc/rlimit.rs`、`mm/numa.rs` 纳入本项；其余 5 个文件级 `DEFER`（`dtb`、`sha256`、`hotplug`、`iouring`、`mcast`）另行复核，不在本项范围。
 
 ### 决策记录
 
@@ -196,6 +207,11 @@
 - **DECISION-AI：P-07 第 1 项通过**
   - 描述：用户确认 D 类不做整包搬迁；Process / ThreadGroup / Namespace / Seccomp 的领域状态留在 privileged，策略入口按矩阵已切分的边界处理。
   - 方案：第 2-4 项（`DEFER` 排期、迁移顺序、共享 ABI 设计授权）继续待定；评审全部通过前不进入 D 类代码阶段。
+  - 状态：[X]
+
+- **DECISION-AJ：未接线能力按治理工程接线**
+  - 描述：用户裁定，P-07 / P-08 中已识别但未接线的 privileged 能力（rlimit 检查、cgroup syscall 分层、seccomp 过滤器 ABI、NUMA 分配器消费）应按治理工程接回真实消费路径；`DEFER` 只保留给有明确外部前置且本轮不施工的项，不作为功能缺口的终态。
+  - 方案：新开 P-09，四项独立批次、逐项验收；P-07 的 11 组 `DEFER` 与 P-08 的 `proc/cgroup.rs`、`proc/rlimit.rs`、`mm/numa.rs` 不再按“暂不排期”收口，转入 P-09；P-08 报告正文保持只读快照，不追改。
   - 状态：[X]
 
 ### 验收标准
