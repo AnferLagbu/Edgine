@@ -1,6 +1,6 @@
 # privileged 边界重审与归属台账
 
-> 在不修改 AGENTS 的前提下，按 Q1-Q3 对 privileged 的 315 个 `.rs`（302 个生产文件 + 13 个 tests）做逐文件归属重审；产出 A/B/C/D 台账，先做 C 类试点，D 类先设计，不设 TCB 比例硬目标。
+> 在不修改 AGENTS 的前提下，按 Q1-Q3 对 privileged 的 334 个 `.rs`（321 个生产文件 + 13 个 tests）做逐文件归属重审；产出 A/B/C/D 台账，先做 C 类试点，D 类先设计，不设 TCB 比例硬目标。
 
 ## 工程计划 A: privileged 边界重审与归属台账
 
@@ -24,7 +24,7 @@
 ### 目标
 
 - **逐文件判决**
-  - 描述：302 个生产文件每个都有明确判决和理由；13 个 tests 只核对归属，不做策略重审。
+  - 描述：321 个生产文件每个都有明确判决和理由；13 个 tests 只核对归属，不做策略重审。
   - 方案：用统一台账字段记录 Q1 / Q1' 服务对象 / Q2-Q3 / 当前归属 / 建议归属 / 需要的接口 / 风险 / 证据。
   - 状态：[]
 
@@ -51,7 +51,7 @@
 ### 现状
 
 - **规模与分布**
-  - 描述：按当前快照，privileged 约 315 个 `.rs`（302 生产 + 13 tests），144,254 LoC raw / 88,664 effective，2,609 行 unsafe，3,037 个 `pub fn`。Top 模块：`mm` 22,766、`proc` 21,730、`arch` 12,483、`net` 12,399、`driver` 10,140、`timer` 8,536、`sync` 7,183、`idt` 5,688、`egdf` 5,643、`syscall` 5,092、`freg` 4,138、`sgeg` 4,033。
+  - 描述：按当前快照，privileged 334 个 `.rs`（321 生产 + 13 tests），144,254 LoC raw / 88,664 effective，2,609 行 unsafe，3,037 个 `pub fn`。Top 模块：`mm` 22,766、`proc` 21,730、`arch` 12,483、`net` 12,399、`driver` 10,140、`timer` 8,536、`sync` 7,183、`idt` 5,688、`egdf` 5,643、`syscall` 5,092、`freg` 4,138、`sgeg` 4,033。
   - 方案：启动时重新取一次 `find` / `wc` / `audit_tcb_ratio.py` 快照，台账以启动快照为准，避免文件数漂移。
   - 状态：[X]
 
@@ -70,12 +70,12 @@
 **阶段 0：冻结基线与台账格式**
 
 - 描述：取一次 privileged 文件清单、LoC、unsafe、模块分布、当前 TCB 读数；确定台账字段和判决码。
-- 方案：台账字段固定为 `path / module / LoC / unsafe / Q1 / Q1' 服务对象 / Q2-Q3 / 当前归属 / 建议归属 / 判决 / 需要的接口 / 风险 / 证据`。判决码固定为 `KEEP-MECH`、`KEEP-ANCHOR`、`INTERFACE-MOVE`、`SPLIT`、`DEFER`、`DELETE`。
-- 状态：[]
+- 方案：台账字段固定为 `path / module / kind / loc_raw / loc_effective / unsafe_lines / pub_fn / Q1 / Q1' 服务对象 / Q2-Q3 / 当前归属 / 建议归属 / 判决 / 需要的接口 / 风险 / 证据`。判决码固定为 `KEEP-MECH`、`KEEP-ANCHOR`、`INTERFACE-MOVE`、`SPLIT`、`DEFER`、`DELETE`。
+- 状态：[X]
 
 **阶段 1：模块级盘点**
 
-- 描述：先按模块聚类，不平行阅读 302 个文件；用 LoC、unsafe、消费者、是否被 privileged 直接调用做初筛。
+- 描述：先按模块聚类，不平行阅读 321 个文件；用 LoC、unsafe、消费者、是否被 privileged 直接调用做初筛。
 - 方案：A 类（arch / 页表 / sync / timer / IDT / DMA / IRQ 代理）抽查；B 类（FREG / SGEG / EGDF）只审核心机制与策略边界；C 类（scheduler / netfilter / route / 通用驱动逻辑）全审；D 类（Process / Namespace / Seccomp）先列字段矩阵。
 - 状态：[]
 
@@ -96,7 +96,7 @@
 
 **阶段 4：全量判决**
 
-- 描述：对 302 个生产文件逐文件落判决；13 个 tests 只核对归属与测试对象。
+- 描述：对 321 个生产文件逐文件落判决；13 个 tests 只核对归属与测试对象。
 - 方案：每个 `INTERFACE-MOVE` 必须有接口设计和前置条件；每个 `KEEP-MECH` / `KEEP-ANCHOR` 必须写“为什么不能接口化”或“为什么是功能锚点”；每个 `DEFER` 必须写阻塞项和复核条件。
 - 状态：[]
 
@@ -111,17 +111,20 @@
 - **P-01 基线快照**
   - 描述：取 privileged 文件清单、LoC、unsafe、模块分布、TCB 读数。
   - 方案：`find` + `wc` + `python3 scripts/audit_tcb_ratio.py`，输出冻结快照。
-  - 状态：[]
+  - 状态：[X]
+  - 详情：启动快照为 334 个 `.rs`（321 生产 + 13 tests）；144,254 raw / 88,664 effective；2,609 行 unsafe；3,037 个 `pub fn`；TCB 58.3%。逐文件台账工作产物落 `other/target/audit/privileged-boundary-baseline.{csv,json}`（git 忽略）。计划立项时引用的 315 / 302 与当前快照不一致，后续一律以 334 / 321 为准。
 
 - **P-02 台账模板**
   - 描述：确定字段、判决码、证据格式。
-  - 方案：在审查报告开头固定模板；每行一个文件，模块汇总另表。
-  - 状态：[]
+  - 方案：先在计划中固定模板；P-08 审查报告开头沿用；每行一个文件，模块汇总另表。
+  - 状态：[X]
+  - 详情：字段固定为 `path / module / kind / loc_raw / loc_effective / unsafe_lines / pub_fn / Q1 / Q1' 服务对象 / Q2-Q3 / 当前归属 / 建议归属 / 判决 / 需要的接口 / 风险 / 证据`；判决码固定为 `KEEP-MECH`、`KEEP-ANCHOR`、`INTERFACE-MOVE`、`SPLIT`、`DEFER`、`DELETE`。C 类必须填写“能否接口化”；`KEEP-*` 必须填写“为什么不能接口化”或“为什么是功能锚点”；tests 只核对归属与测试对象。
 
 - **P-03 模块级初筛**
-  - 描述：完成 A/B/C/D 初分类。
-  - 方案：先看 Top 10 模块，再补长尾；A/B 抽查，C/D 全量。
-  - 状态：[]
+  - 描述：完成模块级 A/B/C/D 初分类。
+  - 方案：先看 Top 10 模块，再补长尾；A/B 抽查，C/D 按模块全量覆盖，文件级判决留 P-08。
+  - 状态：[X]
+  - 详情：31 个模块桶均有主类候选，完整表落 `docs/report/privileged-boundary-baseline.md`；C/D 文件级判决并入 P-08 逐文件台账，不在模块级重复展开。
 
 - **P-04 scheduler/EEVDF 试点**
   - 描述：验证 `SchedulerPolicy` 接口化与策略下沉。
@@ -144,7 +147,7 @@
   - 状态：[]
 
 - **P-08 全量判决与报告**
-  - 描述：完成 302 个生产文件判决，输出审查报告。
+  - 描述：完成 321 个生产文件判决，输出审查报告。
   - 方案：按模块汇总 + 逐文件表；报告落 `docs/report/privileged-boundary-audit.md`。
   - 状态：[]
 
@@ -173,7 +176,7 @@
 ### 验收标准
 
 - **台账完整**
-  - 描述：302 个生产文件全部有判决、理由、证据；13 个 tests 有归属核对。
+  - 描述：321 个生产文件全部有判决、理由、证据；13 个 tests 有归属核对。
   - 方案：用脚本检查台账行数与文件清单一一对应；缺行即不通过。
   - 状态：[]
 
