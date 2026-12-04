@@ -35,7 +35,7 @@
     "src/kernel/functions/fs/egfs/spa.rs::config": 3,
     "src/kernel/functions/fs/egfs/spa.rs::metaslabs": 3,
     "src/kernel/functions/fs/egfs/spa.rs::uberblock": 2,
-    "src/kernel/functions/fs/egfs/spa.rs::vdevs": 4,
+    "src/kernel/functions/fs/egfs/spa.rs::vdevs": 5,
     "src/kernel/functions/fs/egfs/txg.rs::dirty_bps": 2,
     "src/kernel/functions/fs/egfs/txg.rs::free_bps": 2,
     "src/kernel/functions/fs/egfs/txg.rs::io_list": 2,

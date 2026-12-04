@@ -232,52 +232,61 @@ impl EgfsVdev {
     }
 
     /// 按扇区读取数据 (扣除分区偏移), 缓冲区不足返回 `InvalidArgument`.
-    pub fn read_sectors(&mut self, sector: u64, count: u32, buf: &mut [u8]) -> i32 {
+    ///
+    /// 多扇区走 EGDF 批量入口, 由块队列按驱动能力分块提交; 调用方必须在
+    /// vdev 锁外调用本函数 (B-05), 否则一次 I/O 会阻塞同池所有 vdev 的读.
+    pub fn read_sectors_with_config(
+        config: &EgfsVdevConfig,
+        sector: u64,
+        count: u32,
+        buf: &mut [u8],
+    ) -> i32 {
         let need_bytes = u64::from(count) * 512;
-        if buf.len() < crate::functions::intcast::usize_from_u64(need_bytes) {
+        let need = crate::functions::intcast::usize_from_u64(need_bytes);
+        if count == 0 || buf.len() < need || need_bytes > u64::from(u32::MAX) {
             return KernelError::InvalidArgument.as_i32();
         }
-        let part_start = u64::from(self.config.partition_start);
-        for i in 0..count {
-            let offset = crate::functions::intcast::usize_from_u64(u64::from(i) * 512);
-            if offset + 512 > buf.len() {
-                break;
-            }
-            let result = block::hdd_read_sector(
-                crate::functions::intcast::low_u8_from_u16(self.config.vdev_id),
-                part_start + sector + u64::from(i),
-                &mut buf[offset..offset + 512],
-            );
-            if result < 0 {
-                return result;
-            }
+        let part_start = u64::from(config.partition_start);
+        let drive = crate::functions::intcast::low_u8_from_u16(config.vdev_id);
+        match crate::privileged::egdf::egdf_blk_read_sectors(
+            drive,
+            part_start + sector,
+            count,
+            &mut buf[..need],
+        ) {
+            Ok(()) => 0,
+            Err(error) => error.as_i32(),
         }
-        self.total_reads += 1;
-        0
+    }
+
+    /// 记录一次成功读; 由调用方在锁外 I/O 成功后重新取锁调用.
+    pub fn note_read(&mut self) {
+        self.total_reads = self.total_reads.saturating_add(1);
     }
 
     /// 按扇区写入数据 (扣除分区偏移), 缓冲区不足返回 `InvalidArgument`.
+    ///
+    /// 多扇区走 EGDF 批量入口; B-05 只做批量提交, 写路径仍由
+    /// `spa.write_bp` 在 vdev 锁内等待, 未异步化.
     pub fn write_sectors(&mut self, sector: u64, count: u32, buf: &[u8]) -> i32 {
         let need_bytes = u64::from(count) * 512;
-        if buf.len() < crate::functions::intcast::usize_from_u64(need_bytes) {
+        let need = crate::functions::intcast::usize_from_u64(need_bytes);
+        if count == 0 || buf.len() < need || need_bytes > u64::from(u32::MAX) {
             return KernelError::InvalidArgument.as_i32();
         }
         let part_start = u64::from(self.config.partition_start);
-        for i in 0..count {
-            let offset = crate::functions::intcast::usize_from_u64(u64::from(i) * 512);
-            if offset + 512 > buf.len() {
-                break;
+        let drive = crate::functions::intcast::low_u8_from_u16(self.config.vdev_id);
+        match crate::privileged::egdf::egdf_blk_write_sectors(
+            drive,
+            part_start + sector,
+            count,
+            &buf[..need],
+        ) {
+            Ok(()) => {
+                self.total_writes = self.total_writes.saturating_add(1);
+                0
             }
-            let result = block::hdd_write_sector(
-                crate::functions::intcast::low_u8_from_u16(self.config.vdev_id),
-                part_start + sector + u64::from(i),
-                &buf[offset..offset + 512],
-            );
-            if result < 0 {
-                return result;
-            }
+            Err(error) => error.as_i32(),
         }
-        self.total_writes += 1;
-        0
     }
 }

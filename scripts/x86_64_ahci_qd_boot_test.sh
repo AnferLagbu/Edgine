@@ -10,6 +10,7 @@
 #   scripts/x86_64_ahci_qd_boot_test.sh ncq-off  # NCQ 强制关闭负控制
 #   scripts/x86_64_ahci_qd_boot_test.sh wake       # 第二盘启动期节流 + 用户进程唤醒
 #   scripts/x86_64_ahci_qd_boot_test.sh wake-fault # 唤醒 + 完成后超时/竞态负控制
+#   scripts/x86_64_ahci_qd_boot_test.sh bench      # B-05 系统级块/EGFS 基准
 #
 # 仅诊断用: 构建时点亮 ahci-qd-probe (+ ahci-ncq-off), 日常镜像不含.
 set -euo pipefail
@@ -31,8 +32,11 @@ case "$MODE" in
     wake-fault)
         FEATURES="ahci-wake-fault"
         ;;
+    bench)
+        FEATURES="ahci-wake"
+        ;;
     *)
-        echo "usage: $0 [ncq|ncq-off|wake|wake-fault]" >&2
+        echo "usage: $0 [ncq|ncq-off|wake|wake-fault|bench]" >&2
         exit 2
         ;;
 esac
@@ -42,10 +46,12 @@ IMG="$ROOT/other/build/ahci_qd.img"
 SLOW_IMG="$ROOT/other/build/ahci_qd_slow.img"
 BUILD_LOG="/tmp/ahci_qd_build_${MODE}.log"
 WAKE_MARKER="$ROOT/other/build/x86_64/user/ahci-wake.flag"
+BENCH_MARKER="$ROOT/other/build/x86_64/user/blk-bench.flag"
+BENCH_DATA="$ROOT/other/build/x86_64/user/bench.dat"
 mkdir -p "$LOG_DIR"
 
 restore_normal_cpio() {
-    rm -f "$WAKE_MARKER"
+    rm -f "$WAKE_MARKER" "$BENCH_MARKER" "$BENCH_DATA"
     python3 scripts/make_initramfs_cpio.py --arch x86_64 \
         --out other/build/x86_64/user/initramfs.cpio >/dev/null 2>&1 || true
 }
@@ -62,6 +68,16 @@ if [ "$MODE" = "wake" ] || [ "$MODE" = "wake-fault" ]; then
         --out other/build/x86_64/user/initramfs.cpio >>"$BUILD_LOG" 2>&1
 fi
 
+# B-05 基准腿: 标记 + 4 MiB 预置数据文件一起进 cpio. 数据文件由引导安装面
+# 写入 EGFS, 基准只读, 不把写路径建立成本算进读延迟.
+if [ "$MODE" = "bench" ]; then
+    : >"$BENCH_MARKER"
+    dd if=/dev/zero of="$BENCH_DATA" bs=1M count=4 status=none
+    trap restore_normal_cpio EXIT
+    python3 scripts/make_initramfs_cpio.py --arch x86_64 \
+        --out other/build/x86_64/user/initramfs.cpio >>"$BUILD_LOG" 2>&1
+fi
+
 # shellcheck source=/dev/null
 source scripts/boot_module.sh
 boot_module_iso_x86 >>"$BUILD_LOG" 2>&1
@@ -73,7 +89,7 @@ run_once() {
     local tag="$1"
     local log="$LOG_DIR/ahci_qd_boot_${MODE}_${tag}.log"
     rm -f "$log"
-    timeout 60 qemu-system-x86_64 \
+    timeout 120 qemu-system-x86_64 \
         -M q35 -display none -no-reboot -m 512 -smp 2 -boot order=d \
         -serial "file:$log" \
         -cdrom other/build/x86_64/boot_module.iso \
@@ -161,6 +177,25 @@ forbid() {
 # 第一启: 空盘格式化, 同时跑 QD 探针；wake 腿首启不节流（安装/格式化阶段
 # 节流会拖死 pid 4 的首次 EGFS 读），只让唤醒探针在无节流下先跑一遍。
 LOG1="$(run_once format)"
+
+# bench 只跑第一启: EGFS 当前单 BP 对象无法持久化 4 MiB 读文件, 第二启
+# 读回的是最后一次 256 B 写留下的块; 不把该已知限制伪装成 remount 读数.
+if [ "$MODE" = "bench" ]; then
+    need "$LOG1" \
+        '\[BLK-BENCH\] START' \
+        'phase=raw-512b-qd1' \
+        'phase=egfs-seq1m-qd1' \
+        'phase=egfs-rand4k-qd1' \
+        'phase=egfs-rand4k-qd8' \
+        'phase=egfs-rand4k-qd32' \
+        'phase=egfs-mix70-30-qd1' \
+        '\[BLK-BENCH\] PASS' \
+        '\[SWROOT\] PASS'
+    forbid "$LOG1" '\[BLK-BENCH\] FAIL' '\[BLK-BENCH\] SKIP'
+    echo "[ahci-qd:${MODE}] PASS"
+    echo "  format:  $LOG1"
+    exit 0
+fi
 # wake 腿第二启把同一格式化盘克隆为节流盘, 挂到 ide.1; 探针读最后一块
 # AHCI 盘 (sd1), 启动盘 sd0 保持不限速, 避免启动期被节流拖死.
 if [ "$MODE" = "wake" ] || [ "$MODE" = "wake-fault" ]; then

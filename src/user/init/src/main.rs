@@ -34,6 +34,9 @@ use userlib::{print, print_char, print_dec, println};
 // DHCPv6 运行时策略配置面 (#298): 纯配置 syscall, 不依赖网络/NIC, 双架构通用.
 use userlib::sys::{EgDhcpv6Policy, dhcpv6_get_policy, dhcpv6_set_policy};
 
+#[cfg(target_arch = "x86_64")]
+mod bench;
+
 /// KPTI-09 探针目标: 内核镜像基址的**高半区(高别名)映射**。
 ///
 /// 该地址在任何用户视图下都不得可读 —— 读到值即 KPTI 隔离失效。
@@ -132,6 +135,8 @@ pub extern "C" fn _start() -> ! {
     // 直接跳过。放在 KPTI 探针之后，保证子进程 pid > AHCI_BOOT_POLL_PID_MAX，
     // 走 `process_block_prepare` 睡眠等待而非启动期轮询。
     ahci_wake_probe();
+    #[cfg(target_arch = "x86_64")]
+    bench::run();
 
     // ── K-00: 用户态 TLS 基址随切换恢复 ─────────────────────────────────
     // 必须在 busy 忙等子进程 fork 之前同步完成: 本探针依赖父子进程交替让出
@@ -1811,9 +1816,15 @@ fn wasmi_probe() {
     let mut status = 0i32;
     let reaped = wait_pid_status(pid, &mut status);
     if reaped == i64::from(pid) {
-        print("[WASMI] exit=");
-        print_dec(i64::from(status));
-        print_char(b'\n');
+        // 成功行必须单次写出: `exit=` 与数字分两次 write 会被内核日志插进中间,
+        // 使 QEMU 腿的 `\[WASMI\] exit=0` 判据偶发失配.
+        if status == 0 {
+            println("[WASMI] exit=0");
+        } else {
+            print("[WASMI] exit=");
+            print_dec(i64::from(status));
+            print_char(b'\n');
+        }
     } else {
         println("[WASMI] exit=reap");
     }
@@ -1846,9 +1857,14 @@ fn wasi_p3_probe() {
     let mut status = 0i32;
     let reaped = wait_pid_status(pid, &mut status);
     if reaped == i64::from(pid) {
-        print("[WASMI-P3] exit=");
-        print_dec(i64::from(status));
-        print_char(b'\n');
+        // 成功行同样必须单次写出, 避免 `exit=` 与 `0` 被内核日志拆开.
+        if status == 0 {
+            println("[WASMI-P3] exit=0");
+        } else {
+            print("[WASMI-P3] exit=");
+            print_dec(i64::from(status));
+            print_char(b'\n');
+        }
     } else {
         println("[WASMI-P3] exit=reap");
     }

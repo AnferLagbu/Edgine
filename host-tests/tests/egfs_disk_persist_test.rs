@@ -34,12 +34,15 @@
 //! 内核侧 `EGFS_DATA` 为不可重置 `OnceCell`, 只有 VFS 用例触它, 且冷读断言另建
 //! 独立 SPA, 不依赖用例间的先后次序.
 
-use std::sync::atomic::Ordering;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Barrier, Mutex, OnceLock};
+use std::time::Duration;
 
 use edgine::kernel::functions::fs::FileSystem;
 use edgine::kernel::functions::fs::SubjectId;
-use edgine::kernel::functions::fs::egfs::bp::{EgfsCksumType, EgfsCompType};
+use edgine::kernel::functions::fs::egfs::bp::{
+    EgfsBlockPointer, EgfsCksumType, EgfsCompType, EgfsDva,
+};
 use edgine::kernel::functions::fs::egfs::egfs_data::{EgfsData, get_egfs};
 use edgine::kernel::functions::fs::egfs::spa::{EgfsSpa, EgfsUberblock};
 use edgine::kernel::functions::fs::egfs::vdev::EgfsVdevConfig;
@@ -155,6 +158,115 @@ impl BlockDevice for RamDisk {
         u64::try_from(self.sectors.lock().expect("RAM 盘锁中毒").len())
             .expect("测试值必须能无损收窄")
     }
+}
+
+/// 可观测并发度的慢盘: `blk_read_multi` 只调用一次并睡眠, 用于证明
+/// `spa.read_bp` 在 vdev 锁外等待, 且多扇区读不再退化为逐扇区调用.
+#[derive(Clone)]
+struct SlowDisk {
+    sectors: Arc<Mutex<Vec<[u8; 512]>>>,
+    active: Arc<AtomicUsize>,
+    max_active: Arc<AtomicUsize>,
+    multi_calls: Arc<AtomicUsize>,
+    delay: Duration,
+}
+
+impl SlowDisk {
+    /// 构造零填充慢盘; `active`/`max_active` 由同池两块盘共享, 用于观测跨盘并发.
+    fn new(delay: Duration, active: Arc<AtomicUsize>, max_active: Arc<AtomicUsize>) -> Self {
+        Self {
+            sectors: Arc::new(Mutex::new(vec![[0u8; 512]; DISK_SECTORS])),
+            active,
+            max_active,
+            multi_calls: Arc::new(AtomicUsize::new(0)),
+            delay,
+        }
+    }
+
+    /// 记录进入/离开一次多扇区 I/O 的并发峰值.
+    fn enter(&self) {
+        self.multi_calls.fetch_add(1, Ordering::Relaxed);
+        let active = self.active.fetch_add(1, Ordering::Relaxed) + 1;
+        self.max_active.fetch_max(active, Ordering::Relaxed);
+    }
+
+    fn leave(&self) {
+        self.active.fetch_sub(1, Ordering::Relaxed);
+    }
+
+    fn copy_out(&self, sector: u64, buf: &mut [u8]) -> i32 {
+        let idx = usize::try_from(sector).expect("测试值必须能无损收窄");
+        let sectors = self.sectors.lock().expect("慢盘锁中毒");
+        let count = buf.len() / 512;
+        if idx + count > sectors.len() {
+            return FwError::Io.as_i32();
+        }
+        for (i, chunk) in buf.as_chunks_mut::<512>().0.iter_mut().enumerate() {
+            chunk.copy_from_slice(&sectors[idx + i]);
+        }
+        0
+    }
+}
+
+impl BlockDevice for SlowDisk {
+    fn blk_read(&mut self, sector: u64, buf: &mut [u8]) -> i32 {
+        std::thread::sleep(self.delay);
+        self.copy_out(sector, buf)
+    }
+
+    fn blk_read_multi(&mut self, sector: u64, buf: &mut [u8]) -> i32 {
+        self.enter();
+        std::thread::sleep(self.delay);
+        let rc = self.copy_out(sector, buf);
+        self.leave();
+        rc
+    }
+
+    fn blk_write(&mut self, sector: u64, buf: &[u8]) -> i32 {
+        let idx = usize::try_from(sector).expect("测试值必须能无损收窄");
+        let mut sectors = self.sectors.lock().expect("慢盘锁中毒");
+        let count = buf.len() / 512;
+        if idx + count > sectors.len() {
+            return FwError::Io.as_i32();
+        }
+        for (i, chunk) in buf.as_chunks::<512>().0.iter().enumerate() {
+            sectors[idx + i].copy_from_slice(chunk);
+        }
+        0
+    }
+
+    fn blk_max_sectors(&self) -> u16 {
+        128
+    }
+
+    fn blk_is_present(&self) -> bool {
+        true
+    }
+
+    fn blk_total_sectors(&self) -> u64 {
+        u64::try_from(self.sectors.lock().expect("慢盘锁中毒").len()).expect("测试值必须能无损收窄")
+    }
+}
+
+/// 把慢盘注册进全局 EGDF 注册表, 返回其全局下标.
+fn register_slow_disk(
+    name: &'static str,
+    delay: Duration,
+    active: Arc<AtomicUsize>,
+    max_active: Arc<AtomicUsize>,
+) -> (SlowDisk, u32) {
+    let disk = SlowDisk::new(delay, active, max_active);
+    let index = egdf_register_block_dev(name, Some(0), None, Box::leak(Box::new(disk.clone())));
+    (disk, index)
+}
+
+/// 构造指向指定 vdev 的 4 KiB 数据块指针.
+fn slow_bp(vdev_id: u16, offset: u64) -> EgfsBlockPointer {
+    let mut bp = EgfsBlockPointer::null();
+    bp.set_dva(0, EgfsDva::new(vdev_id, offset, 4096));
+    bp.prop.physical_size = 4096;
+    bp.prop.logical_size = 4096;
+    bp
 }
 
 /// 把 RAM 盘注册进全局 EGDF 注册表, 返回其**全局下标** (即 EGFS 的 drive)。
@@ -621,4 +733,117 @@ fn second_boot_restored_disk_root_stays_writeable() {
     assert_eq!(new_back, data, "二启新写入必须逐字节读回");
 
     cold_start(egfs);
+}
+
+/// B-05: `spa.read_bp` 的块 I/O 必须在 vdev 锁外执行, 且 4 KiB 读只下发
+/// 一次多扇区请求 (不得退化为 8 次单扇区同步读).
+///
+/// 两块盘共享同一个并发计数器: 若 `read_bp` 仍持有 `vdevs` 锁等待 I/O,
+/// 第二块盘的读会被锁在驱动入口之外, `max_active` 只能为 1. 旧逐扇区路径
+/// 则会让每盘 `blk_read_multi` 调用次数为 0 (走 8 次 `blk_read`).
+#[test]
+fn read_bp_runs_io_outside_vdev_lock_and_uses_multi_sector() {
+    let _guard = REGISTRY_LOCK.lock().expect("REGISTRY_LOCK 中毒");
+    clear_registry();
+    let active = Arc::new(AtomicUsize::new(0));
+    let max_active = Arc::new(AtomicUsize::new(0));
+    let (disk0, id0) = register_slow_disk(
+        "egfs_slow_read_0",
+        Duration::from_millis(150),
+        Arc::clone(&active),
+        Arc::clone(&max_active),
+    );
+    let (disk1, id1) = register_slow_disk(
+        "egfs_slow_read_1",
+        Duration::from_millis(150),
+        Arc::clone(&active),
+        Arc::clone(&max_active),
+    );
+    assert_eq!((id0, id1), (0, 1), "慢盘应占据连续的全局下标");
+
+    let spa = EgfsSpa::new();
+    spa.init("async-read");
+    let mut cfg0 = disk_vdev(0);
+    cfg0.partition_start = 0;
+    cfg0.asize = VDEV_ASIZE;
+    let mut cfg1 = disk_vdev(1);
+    cfg1.partition_start = 0;
+    cfg1.asize = VDEV_ASIZE;
+    assert!(spa.add_vdev(cfg0));
+    assert!(spa.add_vdev(cfg1));
+
+    let bp0 = slow_bp(0, 0);
+    let bp1 = slow_bp(1, 0);
+    let barrier = Barrier::new(2);
+    let (rc0, rc1) = std::thread::scope(|scope| {
+        let a = scope.spawn(|| {
+            barrier.wait();
+            let mut buf = [0u8; 4096];
+            spa.read_bp(&bp0, &mut buf)
+        });
+        let b = scope.spawn(|| {
+            barrier.wait();
+            let mut buf = [0u8; 4096];
+            spa.read_bp(&bp1, &mut buf)
+        });
+        (
+            a.join().expect("读线程 0 不应 panic"),
+            b.join().expect("读线程 1 不应 panic"),
+        )
+    });
+    assert_eq!((rc0, rc1), (0, 0), "两块盘的 4 KiB 读都应成功");
+    assert_eq!(
+        max_active.load(Ordering::Relaxed),
+        2,
+        "两个 read_bp 必须同时进入驱动; 峰值 1 说明 vdev 锁跨 I/O"
+    );
+    assert_eq!(
+        disk0.multi_calls.load(Ordering::Relaxed),
+        1,
+        "4 KiB 读应只下发一次多扇区请求, 不得退化为逐扇区"
+    );
+    assert_eq!(
+        disk1.multi_calls.load(Ordering::Relaxed),
+        1,
+        "4 KiB 读应只下发一次多扇区请求, 不得退化为逐扇区"
+    );
+}
+
+/// B-05: 区间读只下发覆盖请求的扇区, 不读整块; 非对齐区间按扇区展开后切片.
+#[test]
+fn read_bp_range_reads_only_covered_sectors() {
+    let _guard = REGISTRY_LOCK.lock().expect("REGISTRY_LOCK 中毒");
+    clear_registry();
+    let disk = RamDisk::working();
+    {
+        let mut sectors = disk.sectors.lock().expect("RAM 盘锁中毒");
+        for (i, sector) in sectors.iter_mut().take(8).enumerate() {
+            sector.fill(u8::try_from(i).expect("扇区号在 u8 范围"));
+        }
+    }
+    let drive = register_disk(&disk);
+    let spa = EgfsSpa::new();
+    spa.init("range-read");
+    let mut cfg = disk_vdev(u16::try_from(drive).expect("drive 在 u16 范围"));
+    cfg.partition_start = 0;
+    assert!(spa.add_vdev(cfg));
+
+    let bp = slow_bp(u16::try_from(drive).expect("drive 在 u16 范围"), 0);
+    let mut aligned = [0u8; 1024];
+    assert_eq!(
+        spa.read_bp_range(&bp, 1024, aligned.len(), &mut aligned),
+        0,
+        "4 KiB 块内的 1 KiB 对齐区间应可读"
+    );
+    assert_eq!(&aligned[..512], &[2u8; 512], "首扇区应来自扇区 2");
+    assert_eq!(&aligned[512..], &[3u8; 512], "次扇区应来自扇区 3");
+
+    let mut unaligned = [0u8; 600];
+    assert_eq!(
+        spa.read_bp_range(&bp, 700, unaligned.len(), &mut unaligned),
+        0,
+        "跨扇区非对齐区间应可读"
+    );
+    assert_eq!(&unaligned[..324], &[1u8; 324], "首段来自扇区 1 尾部");
+    assert_eq!(&unaligned[324..], &[2u8; 276], "余下来自扇区 2");
 }

@@ -74,11 +74,17 @@ PERM_EXEC = 0o0755
 ARCHIVE_LAYOUT: tuple[tuple[str, str, str], ...] = (
     (".", "dir", ""),
     ("init", "file", "init.bin"),
+    # B-05: 系统级基准数据文件。仅 bench 腿在重打 cpio 前创建 4 MiB
+    # `bench.dat`；普通构建缺失即跳过。放在大目录之前，避免尾段安装回归
+    # 把基准载体误判成安装失败。
+    ("bench.dat", "file", "bench.dat"),
     ("bin", "dir", ""),
     # B-04.2: 完成中断唤醒探针标记。只有 `x86_64_ahci_qd_boot_test.sh wake`
     # 在重打 cpio 前创建该零字节文件；普通构建缺失即跳过，init 的 file_present
     # 守卫保证不执行。放在归档前部，避开大文件落盘回归对尾段的干扰。
     ("bin/ahci-wake", "file", "ahci-wake.flag"),
+    # B-05: 基准探针标记；只有 bench 腿创建，普通启动缺失即跳过。
+    ("bin/blk-bench", "file", "blk-bench.flag"),
     ("bin/eash", "file", "eash.bin"),
     ("bin/proctest", "file", "proctest.bin"),
     ("bin/exectest", "file", "exectest.bin"),

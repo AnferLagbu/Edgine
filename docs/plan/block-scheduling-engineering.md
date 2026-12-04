@@ -317,7 +317,8 @@
   - **口径**：分别报告裸设备与 EGFS 文件读；QD32 若因 vdev 锁/单队列无法达成，明确写上限与瓶颈，不用块队列探针代替文件系统读数。
 - **验收**：报告写清硬件型号、队列深度、请求大小、裸设备/文件系统口径；至少一组 EGFS 文件读的 QD1/QD32 读数（若异步化未达成则明确写“未达 QD32”及原因）；没有真机明确写“未验真盘”；结论只声明实测范围。
 - **依赖**：B-04.2 完成路径硬化；B-01/B-02/B-03/B-04/B-04.1。
-- **状态**：[]
+- **状态**：[X]
+- **详情**：`spa.read_bp` 在锁内取 vdev config、锁外 `read_dva`；新增 `read_bp_range` 支持对象内区间读；`vdev.read_sectors_with_config` 一次多扇区，不再逐 512 B；`egfs_data.read` 按 4 KiB 块循环。host `egfs_disk_persist_test` 11 用例全过，含锁外并发 `max_active == 2` 与区间读。QEMU `bench` 腿首启六相 PASS，报告见 [block-system-bench.md](../report/block-system-bench.md)。已知限制：EGFS 单 BP 对象不能持久化 4 MiB 文件，基准只跑首启；QD8 3,200 IOPS 为 QD1 的 1.33×，QD32 反降 2,169 IOPS，深队列未扩展；70/30 为只读混合，写路径短写单列；CPU% 未采集（目标内核 `getrusage` 不支持子进程统计）；无真机。
 
 ### B-06 BFQ 评估（触发式，默认不启动）
 
@@ -370,3 +371,4 @@
 | 2026-12-03 | B-00 收口：host 参考模型 12 项通过；复合设备路线选②（不建自己的队列，子盘入队）；B-00 `[X]` |
 | 2026-12-03 | B-01 收口：`BlockDevice` 批量契约、EGDF 分块、ATA/AHCI/NVMe 多扇区路径与 host/内核测试落地；B-01 `[X]` |
 | 2026-12-04 | 按用户裁定拆两条：新增 B-04.2 完成路径硬化（用户进程唤醒 + 错误/超时注入）；B-05 改为系统级评测与 EGFS 异步化，依赖 B-04.2 |
+| 2026-12-04 | B-05 收口：`read_bp` 锁外化、`read_bp_range` 与多扇区读落地；QEMU 首启六相基准 PASS；报告 `docs/report/block-system-bench.md`；QD32 未线性、单 BP 不可持久化 4 MiB 文件等限制已写明 |

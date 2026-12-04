@@ -445,22 +445,120 @@ impl EgfsSpa {
     }
 
     /// 按块指针把数据块读入 `buf`; 成功返回 0, 全部 DVA 失败返回 -1.
+    ///
+    /// B-05: vdev 锁只保护查找与配置快照, 实际块 I/O 在锁外执行. 这样多个
+    /// 用户读可同时进入块队列, 由队列/驱动形成多请求在途; 不得在 vdev 锁内
+    /// 等待 I/O (锁序硬规则).
     pub fn read_bp(&self, bp: &EgfsBlockPointer, buf: &mut [u8]) -> i32 {
         for i in 0..HV_DVA_MAX {
             if let Some(dva) = bp.get_dva(i) {
-                let mut vdevs = self.vdevs.lock();
-                if let Some(vdev) = vdevs.iter_mut().find(|v| v.config.vdev_id == dva.vdev_id) {
-                    let sector = dva.offset / 512;
-                    let count = dva.asize.div_ceil(512);
-                    let result = vdev.read_sectors(sector, count, buf);
-                    if result == 0 {
-                        self.read_count.fetch_add(1, Ordering::Relaxed);
-                        return 0;
-                    }
+                let len = crate::functions::intcast::usize_from_u64(u64::from(dva.asize));
+                if buf.len() < len {
+                    continue;
+                }
+                if self.read_dva(*dva, 0, len, buf) == 0 {
+                    self.note_read(dva.vdev_id);
+                    return 0;
                 }
             }
         }
         -1
+    }
+
+    /// 按块指针读取逻辑区间 `[offset, offset+len)`, 不要求整块读入.
+    ///
+    /// 数据块通常是未压缩、未加密的连续 DVA; 文件系统按 4 KiB 块读取时只
+    /// 下发所需扇区, 避免每次读 4 KiB 都把整文件块指针读一遍. 非对齐区间
+    /// 先读覆盖扇区到临时缓冲区再切片. 压缩/加密块返回 `NotSupported`, 由
+    /// 调用方回退整块读.
+    pub fn read_bp_range(
+        &self,
+        bp: &EgfsBlockPointer,
+        offset: u64,
+        len: usize,
+        buf: &mut [u8],
+    ) -> i32 {
+        if buf.len() < len {
+            return KernelError::InvalidArgument.as_i32();
+        }
+        if bp.prop.comp_type != EgfsCompType::Off as u8 || bp.prop.encrypted != 0 {
+            return KernelError::NotSupported.as_i32();
+        }
+        for i in 0..HV_DVA_MAX {
+            if let Some(dva) = bp.get_dva(i) {
+                let Some(end) = offset.checked_add(u64::try_from(len).unwrap_or(u64::MAX)) else {
+                    continue;
+                };
+                if end <= u64::from(dva.asize) && self.read_dva(*dva, offset, len, buf) == 0 {
+                    self.note_read(dva.vdev_id);
+                    return 0;
+                }
+            }
+        }
+        -1
+    }
+
+    /// 在 vdev 锁外读一个 DVA 的逻辑区间; 返回 0 或负 errno.
+    fn read_dva(&self, dva: EgfsDva, offset: u64, len: usize, buf: &mut [u8]) -> i32 {
+        let config = {
+            let vdevs = self.vdevs.lock();
+            vdevs
+                .iter()
+                .find(|v| v.config.vdev_id == dva.vdev_id)
+                .map(|v| v.config.clone())
+        };
+        let Some(config) = config else {
+            return KernelError::NoDevice.as_i32();
+        };
+        let Some(abs) = dva.offset.checked_add(offset) else {
+            return KernelError::InvalidArgument.as_i32();
+        };
+        let delta = crate::functions::intcast::usize_from_u64(abs % 512);
+        let start_sector = abs / 512;
+        let Some(end_sector) = abs
+            .checked_add(u64::try_from(len).unwrap_or(u64::MAX))
+            .map(|end| end.div_ceil(512))
+        else {
+            return KernelError::InvalidArgument.as_i32();
+        };
+        let count = match u32::try_from(end_sector.saturating_sub(start_sector)) {
+            Ok(count) if count > 0 => count,
+            _ => return KernelError::InvalidArgument.as_i32(),
+        };
+        if delta == 0 && len.is_multiple_of(512) {
+            return EgfsVdev::read_sectors_with_config(
+                &config,
+                start_sector,
+                count,
+                &mut buf[..len],
+            );
+        }
+        let Ok(need) = usize::try_from(u64::from(count) * 512) else {
+            return KernelError::InvalidArgument.as_i32();
+        };
+        let mut tmp = alloc::vec![0u8; need];
+        let rc = EgfsVdev::read_sectors_with_config(&config, start_sector, count, &mut tmp);
+        if rc != 0 {
+            return rc;
+        }
+        if delta + len > tmp.len() {
+            return KernelError::InvalidArgument.as_i32();
+        }
+        buf[..len].copy_from_slice(&tmp[delta..delta + len]);
+        0
+    }
+
+    /// 记录一次成功读并推进 vdev 统计; 短锁, 不跨 I/O.
+    fn note_read(&self, vdev_id: u16) {
+        self.read_count.fetch_add(1, Ordering::Relaxed);
+        if let Some(vdev) = self
+            .vdevs
+            .lock()
+            .iter_mut()
+            .find(|v| v.config.vdev_id == vdev_id)
+        {
+            vdev.note_read();
+        }
     }
 
     /// 按块指针写入数据块; 成功返回 0, 否则返回底层错误码.

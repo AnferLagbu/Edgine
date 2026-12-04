@@ -638,6 +638,10 @@ impl EgfsData {
     }
 
     /// 从描述符当前偏移读取数据并推进偏移, 返回实际读取字节数.
+    ///
+    /// B-05: 按 4 KiB 文件块循环, 每块只向 SPA 读所需区间; 大 `count` 不再
+    /// 触发“整文件块指针重读”. 每个块读在 vdev 锁外等待, 多线程可形成
+    /// 多请求在途.
     pub fn read(&self, fd: u32, buf: &mut [u8], count: u32) -> i32 {
         let (obj_id, offset) = {
             let fds = self.fds.lock();
@@ -663,33 +667,47 @@ impl EgfsData {
         if to_read == 0 {
             return 0;
         }
-        let block_offset = (offset / HV_POOL_BLOCK_SIZE) * HV_POOL_BLOCK_SIZE;
-        let block_key = EgfsArcKey::new(0, (obj_id << 40) | block_offset, obj.birth_txg);
-        if let Some(data) = self.spa.arc.lookup_slice(&block_key) {
-            let start = crate::functions::intcast::usize_from_u64(offset - block_offset);
-            let end = (start + to_read).min(crate::functions::intcast::usize_from_u64(
-                HV_POOL_BLOCK_SIZE,
-            ));
-            // 缓存条目可能只覆盖已写入的前缀, 超出部分按稀疏块补零.
-            let src_end = end.min(data.len());
-            let copied = if start < src_end {
-                buf[..src_end - start].copy_from_slice(&data[start..src_end]);
-                src_end - start
-            } else {
-                0
-            };
-            buf[copied..to_read].fill(0);
-        } else if self.is_disk_mode() && !obj.bp.is_null() {
-            let mut disk_buf = vec![0u8; obj.bp.prop.physical_size as usize];
-            if self.spa.read_bp(&obj.bp, &mut disk_buf) == 0 {
-                let start = crate::functions::intcast::usize_from_u64(offset);
-                let end = (start + to_read).min(disk_buf.len());
-                buf[..end - start].copy_from_slice(&disk_buf[start..end]);
-                let arc_key = EgfsArcKey::new(0, (obj_id << 40) | block_offset, obj.birth_txg);
-                self.spa
-                    .arc
-                    .insert(arc_key, &disk_buf, EgfsArcBufType::Data);
+        let block_size = crate::functions::intcast::usize_from_u64(HV_POOL_BLOCK_SIZE);
+        let mut done = 0usize;
+        while done < to_read {
+            let cur = offset + done as u64;
+            let block_offset = (cur / HV_POOL_BLOCK_SIZE) * HV_POOL_BLOCK_SIZE;
+            let intra = crate::functions::intcast::usize_from_u64(cur - block_offset);
+            let chunk = (to_read - done).min(block_size.saturating_sub(intra));
+            let block_key = EgfsArcKey::new(0, (obj_id << 40) | block_offset, obj.birth_txg);
+            buf[done..done + chunk].fill(0);
+            if let Some(data) = self.spa.arc.lookup_slice(&block_key) {
+                let src_end = intra.saturating_add(chunk).min(data.len());
+                let copied = src_end.saturating_sub(intra);
+                if copied > 0 {
+                    buf[done..done + copied].copy_from_slice(&data[intra..src_end]);
+                }
+            } else if self.is_disk_mode() && !obj.bp.is_null() {
+                let block_len = block_size
+                    .min(crate::functions::intcast::usize_from_u64(
+                        obj.size.saturating_sub(block_offset),
+                    ))
+                    .min(crate::functions::intcast::usize_from_u64(u64::from(
+                        obj.bp.prop.physical_size,
+                    )));
+                let mut disk_buf = vec![0u8; block_len];
+                if block_len > 0
+                    && self
+                        .spa
+                        .read_bp_range(&obj.bp, block_offset, block_len, &mut disk_buf)
+                        == 0
+                {
+                    let src_end = intra.saturating_add(chunk).min(disk_buf.len());
+                    let copied = src_end.saturating_sub(intra);
+                    if copied > 0 {
+                        buf[done..done + copied].copy_from_slice(&disk_buf[intra..src_end]);
+                    }
+                    self.spa
+                        .arc
+                        .insert(block_key, &disk_buf, EgfsArcBufType::Data);
+                }
             }
+            done += chunk;
         }
         {
             let mut fds = self.fds.lock();
