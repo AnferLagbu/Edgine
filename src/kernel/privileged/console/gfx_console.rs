@@ -15,6 +15,8 @@ pub static PANIC_MODE: AtomicBool = AtomicBool::new(false);
 ///
 /// 替代 VGA 文本模式，使用 PSF 字体在帧缓冲上绘制字符。
 /// 支持自动换行、屏幕滚动、以及 panic 紧急模式。
+/// 换行采用 VT 风格的延迟换行：光标停在右边界等待下一个可打印字符，避免
+/// 一行刚好填满列宽时因随后的 `\n` 多出一个空行。
 ///
 /// ## 双模式设计
 ///
@@ -41,6 +43,8 @@ pub struct GfxConsole {
     bg_color: Color,
     top_margin: u32,
     panic_banner_height: u32,
+    /// 光标停在右边界, 等待下一个可打印字符再折行 (VT 延迟换行).
+    need_wrap: bool,
 }
 
 impl GfxConsole {
@@ -59,6 +63,7 @@ impl GfxConsole {
             bg_color: colors::BLACK,
             top_margin: 0,
             panic_banner_height: 0,
+            need_wrap: false,
         }
     }
 
@@ -82,6 +87,7 @@ impl GfxConsole {
         }
         self.cursor_x = 0;
         self.cursor_y = self.top_margin;
+        self.need_wrap = false;
     }
 
     /// 进入 panic 紧急显示模式
@@ -138,6 +144,7 @@ impl GfxConsole {
         self.fg_color = colors::WHITE;
         self.bg_color = colors::BLACK;
         self.top_margin = banner_rows + 1;
+        self.need_wrap = false;
 
         // 5. 输出消息
         self.write_str(fb, msg);
@@ -159,15 +166,31 @@ impl GfxConsole {
     }
 
     fn putchar_no_scroll(&mut self, fb: &mut Framebuffer, ch: char) {
+        self.putchar_impl(fb, ch, false);
+    }
+
+    /// 输出单个字符 — 处理换行/回车/制表/退格, 采用 VT 延迟换行.
+    pub fn putchar(&mut self, fb: &mut Framebuffer, ch: char) {
+        let allow_scroll = !PANIC_MODE.load(Ordering::Acquire);
+        self.putchar_impl(fb, ch, allow_scroll);
+    }
+
+    /// 字符输出实现; `allow_scroll=false` 用于 panic 模式与 `panic_write`.
+    fn putchar_impl(&mut self, fb: &mut Framebuffer, ch: char, allow_scroll: bool) {
         match ch {
-            '\n' => {
+            '\n' => self.advance_line(fb, allow_scroll),
+            '\r' => {
                 self.cursor_x = 0;
-                self.cursor_y += 1;
+                self.need_wrap = false;
             }
-            '\r' => self.cursor_x = 0,
-            '\t' => self.cursor_x = (self.cursor_x + 4) & !3,
+            '\t' => {
+                self.need_wrap = false;
+                // Linux VT 的 tab 会推进到下一个制表位, 超出右边界时钳到最后列.
+                self.cursor_x = ((self.cursor_x + 4) & !3).min(self.cols.saturating_sub(1));
+            }
             '\x08' => {
-                if self.cursor_x > 0 {
+                // Linux VT: 若光标停在右边界等待折行, 退格只取消等待, 不回退一格.
+                if !self.need_wrap && self.cursor_x > 0 {
                     self.cursor_x -= 1;
                     let px = self.cursor_x * self.font.glyph_width;
                     let py = self.cursor_y * self.font.glyph_height;
@@ -175,63 +198,36 @@ impl GfxConsole {
                     let bg = self.bg_color;
                     self.font.render_char(fb, ' ', px, py, fg, bg);
                 }
+                self.need_wrap = false;
             }
             _ => {
                 if (ch.is_ascii_graphic() || ch == ' ') && self.cursor_y < self.rows {
-                    let px = self.cursor_x * self.font.glyph_width;
-                    let py = self.cursor_y * self.font.glyph_height;
-                    let fg = self.fg_color;
-                    let bg = self.bg_color;
-                    self.font.render_char(fb, ch, px, py, fg, bg);
-                    self.cursor_x += 1;
-                    if self.cursor_x >= self.cols {
-                        self.cursor_x = 0;
-                        self.cursor_y += 1;
+                    if self.need_wrap {
+                        self.advance_line(fb, allow_scroll);
+                    }
+                    if self.cursor_y < self.rows {
+                        let px = self.cursor_x * self.font.glyph_width;
+                        let py = self.cursor_y * self.font.glyph_height;
+                        let fg = self.fg_color;
+                        let bg = self.bg_color;
+                        self.font.render_char(fb, ch, px, py, fg, bg);
+                        if self.cursor_x + 1 >= self.cols {
+                            self.need_wrap = true;
+                        } else {
+                            self.cursor_x += 1;
+                        }
                     }
                 }
             }
         }
     }
 
-    /// 输出单个字符 — 处理换行/回车/制表/退格, 自动换行并在越界时滚动.
-    pub fn putchar(&mut self, fb: &mut Framebuffer, ch: char) {
-        if PANIC_MODE.load(Ordering::Acquire) {
-            return self.putchar_no_scroll(fb, ch);
-        }
-        match ch {
-            '\n' => {
-                self.cursor_x = 0;
-                self.cursor_y += 1;
-            }
-            '\r' => self.cursor_x = 0,
-            '\t' => self.cursor_x = (self.cursor_x + 4) & !3,
-            '\x08' => {
-                if self.cursor_x > 0 {
-                    self.cursor_x -= 1;
-                    let px = self.cursor_x * self.font.glyph_width;
-                    let py = self.cursor_y * self.font.glyph_height;
-                    let fg = self.fg_color;
-                    let bg = self.bg_color;
-                    self.font.render_char(fb, ' ', px, py, fg, bg);
-                }
-            }
-            _ => {
-                if ch.is_ascii_graphic() || ch == ' ' {
-                    let px = self.cursor_x * self.font.glyph_width;
-                    let py = self.cursor_y * self.font.glyph_height;
-                    let fg = self.fg_color;
-                    let bg = self.bg_color;
-                    self.font.render_char(fb, ch, px, py, fg, bg);
-                    self.cursor_x += 1;
-                }
-            }
-        }
-
-        if self.cursor_x >= self.cols {
-            self.cursor_x = 0;
-            self.cursor_y += 1;
-        }
-        if self.cursor_y >= self.rows {
+    /// 下移一行; 正常模式下越过底部时滚屏, panic 模式只把光标移出屏幕.
+    fn advance_line(&mut self, fb: &mut Framebuffer, allow_scroll: bool) {
+        self.cursor_x = 0;
+        self.need_wrap = false;
+        self.cursor_y += 1;
+        if allow_scroll && self.cursor_y >= self.rows {
             self.scroll_up(fb, 1);
         }
     }
