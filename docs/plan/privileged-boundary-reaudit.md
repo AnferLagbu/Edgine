@@ -1,0 +1,232 @@
+# privileged 边界重审与归属台账
+
+> 在不修改 AGENTS 的前提下，按 Q1-Q3 对 privileged 的 315 个 `.rs`（302 个生产文件 + 13 个 tests）做逐文件归属重审；产出 A/B/C/D 台账，先做 C 类试点，D 类先设计，不设 TCB 比例硬目标。
+
+## 工程计划 A: privileged 边界重审与归属台账
+
+### 背景
+
+- **触发**
+  - 描述：`docs/report/framekernel-conformance-assessment.md` 的结论是“宽定义内、严格 Asterinas 意义不成立”。当前 privileged 144,254 LoC raw / 88,664 effective，TCB 占比 58.3%，2,609 行 unsafe；`mm` / `proc` / `arch` / `net` / `driver` 五个模块占 TCB 的绝大多数。外部容易只看到 58.3%，看不到哪些厚是功能锚点、哪些厚是未下沉策略。
+  - 方案：不把 58.3% 当失败，也不把“厚 TCB”默认合理化。按 AGENTS §4.1 的 Q1-Q3，加上 `framekernel-paradigm-enforcement.md` §2 的 Q1' 服务对象准则，对 privileged 做一次逐文件归属重审；产出可复核的台账，而不是直接改代码。
+  - 状态：[X]
+
+- **已有治理基础**
+  - 描述：`framekernel-paradigm-enforcement.md` 已完成一轮 F/S 分层整治：VFS 整体下沉、USB / 多数驱动下沉、反向依赖归零；`DECISION-AA` 已把“TCB <30% 硬目标”退役为趋势指标，验收口径改为“privileged 只保留机制 / 契约 / 安全代理”的逐文件判定。
+  - 方案：本次重审不推翻 `DECISION-AA`，也不重启比例战争；只重审“逐文件判定”本身，特别是 `DECISION-J` 中以“机制状态”为由留下的策略逻辑。
+  - 状态：[X]
+
+- **约束**
+  - 描述：AGENTS 本身不需要改。Q1-Q3 已经足够；问题在执行的例外过宽，不在规则缺失。
+  - 方案：本轮只产出审查台账、试点结果和设计矩阵；不改 AGENTS，不做全量重写，不把 FREG / SGEG / EGDF 的功能锚点一起拆掉。
+  - 状态：[X]
+
+### 目标
+
+- **逐文件判决**
+  - 描述：302 个生产文件每个都有明确判决和理由；13 个 tests 只核对归属，不做策略重审。
+  - 方案：用统一台账字段记录 Q1 / Q1' 服务对象 / Q2-Q3 / 当前归属 / 建议归属 / 需要的接口 / 风险 / 证据。
+  - 状态：[]
+
+- **A/B/C/D 分类**
+  - 描述：把 privileged 文件分成通用机制（A）、功能锚点（B）、可接口化策略（C）、领域状态（D），避免“一刀切下沉”和“一刀切保留”。
+  - 方案：A 类抽查，B 类只切策略/编排，C 类逐文件重审，D 类先做状态所有权矩阵。
+  - 状态：[]
+
+- **C 类试点**
+  - 描述：先做三个有代表性的切口：scheduler/EEVDF、netfilter/route、一个驱动（e1000 或 NVMe）。
+  - 方案：为每项设计 trait / safe API，验证“接口化后能否下沉、TCB 是否下降、性能是否回归、功能是否保持”。
+  - 状态：[]
+
+- **D 类设计**
+  - 描述：Process / Namespace / Seccomp 不能被整体搬走；先切“TCB 必须持有的句柄/不变量”与“functions 可持有的策略字段”。
+  - 方案：产出状态所有权矩阵，明确每个字段的消费者、锁、生命周期、失败路径；设计通过后再动代码。
+  - 状态：[]
+
+- **门槛与度量**
+  - 描述：不以 14% 或 30% 作为本轮验收；以“每个文件有判决、C 类无无理由 KEEP、D 类有矩阵、试点有数据”为验收。
+  - 方案：保留 `audit_tcb_ratio.py` 作为趋势读数；新增“策略型 TCB / 功能锚点 TCB / 通用机制 TCB”分类统计，比例只作参考。
+  - 状态：[]
+
+### 现状
+
+- **规模与分布**
+  - 描述：按当前快照，privileged 约 315 个 `.rs`（302 生产 + 13 tests），144,254 LoC raw / 88,664 effective，2,609 行 unsafe，3,037 个 `pub fn`。Top 模块：`mm` 22,766、`proc` 21,730、`arch` 12,483、`net` 12,399、`driver` 10,140、`timer` 8,536、`sync` 7,183、`idt` 5,688、`egdf` 5,643、`syscall` 5,092、`freg` 4,138、`sgeg` 4,033。
+  - 方案：启动时重新取一次 `find` / `wc` / `audit_tcb_ratio.py` 快照，台账以启动快照为准，避免文件数漂移。
+  - 状态：[X]
+
+- **已下沉与仍保留**
+  - 描述：VFS、USB、ATA、e1000 业务、多数驱动已经下沉 functions；仍保留的大项集中在 `mm` / `proc` / `arch` / `net` / `driver` 的机制、契约、领域状态，以及 `DECISION-J` 反转的机制常量/类型。
+  - 方案：不重复审查已下沉项；只审仍在 privileged 的文件，重点看“安全导出面”“功能锚点”“机制内策略”“领域状态”四类。
+  - 状态：[X]
+
+- **当前判据的盲点**
+  - 描述：`DECISION-J` 的“机制持有的数据结构/常量归 privileged”在类型/常量层面成立，但容易被扩展成“操作这些状态的策略也留下”。`scheduler.rs` / `eevdf.rs`、`netfilter.rs` / `route.rs`、部分驱动逻辑都属这一类。
+  - 方案：重审时把“状态定义”和“状态上的策略”分开：状态定义可 `KEEP-MECH`；策略逻辑必须回答“能否通过 trait / 回调 / safe API 接口化”，能则 `INTERFACE-MOVE`。
+  - 状态：[X]
+
+### 方案
+
+**阶段 0：冻结基线与台账格式**
+
+- 描述：取一次 privileged 文件清单、LoC、unsafe、模块分布、当前 TCB 读数；确定台账字段和判决码。
+- 方案：台账字段固定为 `path / module / LoC / unsafe / Q1 / Q1' 服务对象 / Q2-Q3 / 当前归属 / 建议归属 / 判决 / 需要的接口 / 风险 / 证据`。判决码固定为 `KEEP-MECH`、`KEEP-ANCHOR`、`INTERFACE-MOVE`、`SPLIT`、`DEFER`、`DELETE`。
+- 状态：[]
+
+**阶段 1：模块级盘点**
+
+- 描述：先按模块聚类，不平行阅读 302 个文件；用 LoC、unsafe、消费者、是否被 privileged 直接调用做初筛。
+- 方案：A 类（arch / 页表 / sync / timer / IDT / DMA / IRQ 代理）抽查；B 类（FREG / SGEG / EGDF）只审核心机制与策略边界；C 类（scheduler / netfilter / route / 通用驱动逻辑）全审；D 类（Process / Namespace / Seccomp）先列字段矩阵。
+- 状态：[]
+
+**阶段 2：C 类试点**
+
+- 描述：选三个切口，验证“接口化 + 下沉”是否真的成立。
+- 方案：
+  - scheduler/EEVDF：定义 `SchedulerPolicy` / `RunQueueOps` 契约，TCB 只留上下文切换、`is_running`、运行队列不变量；策略由 functions 实现并注册。
+  - netfilter/route：定义 `NetfilterOps` / `RouteOps` 注册面，TCB 只留 hook 点与包路径；规则匹配、NAT、路由选择在 functions。
+  - 驱动：选 e1000 或 NVMe，把设备逻辑经 `IoMem` / `IoPort` / `DmaStream` 下沉 functions；TCB 只留 DMA 环、IRQ、FFI 薄层。
+- 状态：[]
+
+**阶段 3：D 类状态所有权矩阵**
+
+- 描述：Process / Namespace / Seccomp 的字段按“谁消费、谁加锁、谁负责生命周期、失败是否可恢复”逐项判定。
+- 方案：TCB 保留任务/线程句柄、地址空间、CPU 上下文、必要的原子不变量；策略字段（seccomp 过滤链、cgroup 归属、部分 namespace 策略）经 safe API 逐步下沉。矩阵先评审，再决定是否动代码。
+- 状态：[]
+
+**阶段 4：全量判决**
+
+- 描述：对 302 个生产文件逐文件落判决；13 个 tests 只核对归属与测试对象。
+- 方案：每个 `INTERFACE-MOVE` 必须有接口设计和前置条件；每个 `KEEP-MECH` / `KEEP-ANCHOR` 必须写“为什么不能接口化”或“为什么是功能锚点”；每个 `DEFER` 必须写阻塞项和复核条件。
+- 状态：[]
+
+**阶段 5：收口**
+
+- 描述：产出审查报告，更新相关 plan 状态；不修改 AGENTS，不做全量重构。
+- 方案：报告落 `docs/report/privileged-boundary-audit.md`（新报告，正文只读）；如发现判据歧义，另开文档记录，不擅自改 AGENTS。
+- 状态：[]
+
+### 待办
+
+- **P-01 基线快照**
+  - 描述：取 privileged 文件清单、LoC、unsafe、模块分布、TCB 读数。
+  - 方案：`find` + `wc` + `python3 scripts/audit_tcb_ratio.py`，输出冻结快照。
+  - 状态：[]
+
+- **P-02 台账模板**
+  - 描述：确定字段、判决码、证据格式。
+  - 方案：在审查报告开头固定模板；每行一个文件，模块汇总另表。
+  - 状态：[]
+
+- **P-03 模块级初筛**
+  - 描述：完成 A/B/C/D 初分类。
+  - 方案：先看 Top 10 模块，再补长尾；A/B 抽查，C/D 全量。
+  - 状态：[]
+
+- **P-04 scheduler/EEVDF 试点**
+  - 描述：验证 `SchedulerPolicy` 接口化与策略下沉。
+  - 方案：先设计契约，再迁移策略，最后跑双架构、host、QEMU、audit 门槛。
+  - 状态：[]
+
+- **P-05 netfilter/route 试点**
+  - 描述：验证 `NetfilterOps` / `RouteOps` 注册面。
+  - 方案：把 `sys_nf_*` 直接调用改为接口调用，再下沉规则匹配与路由选择。
+  - 状态：[]
+
+- **P-06 驱动试点**
+  - 描述：选 e1000 或 NVMe，验证设备逻辑经 safe API 下沉。
+  - 方案：TCB 留 DMA/IRQ/FFI 薄层，functions 实现设备逻辑；记录性能与回归。
+  - 状态：[]
+
+- **P-07 Process 状态矩阵**
+  - 描述：完成 Process / Namespace / Seccomp 字段级所有权矩阵。
+  - 方案：先评审矩阵，不先改代码；矩阵通过后再拆批次。
+  - 状态：[]
+
+- **P-08 全量判决与报告**
+  - 描述：完成 302 个生产文件判决，输出审查报告。
+  - 方案：按模块汇总 + 逐文件表；报告落 `docs/report/privileged-boundary-audit.md`。
+  - 状态：[]
+
+### 决策记录
+
+- **DECISION-AB：AGENTS 不变，Q1-Q3 + Q1' 是唯一判据**
+  - 描述：本轮不修改 AGENTS；如遇歧义，记录为待裁定，不擅自改规则。
+  - 方案：以 AGENTS §4.1 和 `framekernel-paradigm-enforcement.md` §2 的服务对象准则为准；`DECISION-J` 的“机制状态”只用于类型/常量，不自动覆盖策略逻辑。
+  - 状态：[X]
+
+- **DECISION-AC：不设 TCB 比例硬目标**
+  - 描述：不以 14% / 30% 作为验收；以逐文件判决、C 类试点、D 类矩阵为验收。
+  - 方案：保留 TCB 比例作为趋势读数；新增“策略型 / 功能锚点 / 通用机制”分类统计。
+  - 状态：[X]
+
+- **DECISION-AD：C 类试点范围**
+  - 描述：先做 scheduler/EEVDF、netfilter/route、一个驱动；不同时铺开 Process。
+  - 方案：三个切口各自独立验证，任一失败不阻塞其余；全部通过后再评估扩大。
+  - 状态：[X]
+
+- **DECISION-AE：A/B 类不重新审判**
+  - 描述：通用机制（arch / 页表 / sync / timer / IDT / DMA / IRQ 代理）和功能锚点（FREG / SGEG / EGDF）只做抽查与策略边界审查，不重新论证其存在。
+  - 方案：A 类 `KEEP-MECH`；B 类 `KEEP-ANCHOR` 或 `SPLIT`；避免把重审变成全量重构。
+  - 状态：[X]
+
+### 验收标准
+
+- **台账完整**
+  - 描述：302 个生产文件全部有判决、理由、证据；13 个 tests 有归属核对。
+  - 方案：用脚本检查台账行数与文件清单一一对应；缺行即不通过。
+  - 状态：[]
+
+- **C 类无无理由 KEEP**
+  - 描述：所有 C 类文件要么 `INTERFACE-MOVE`，要么有明确的 `DEFER` 理由；不允许“因为 privileged 直接调用”就 `KEEP`。
+  - 方案：审查报告逐条列出 C 类判决；用户抽查。
+  - 状态：[]
+
+- **试点有数据**
+  - 描述：scheduler、netfilter/route、驱动试点至少各有一份“TCB 变化 + 性能 + 回归”记录。
+  - 方案：每项试点跑双架构构建、host、kernel-host、`ci/audit.sh full`、QEMU；记录基线对比。
+  - 状态：[]
+
+- **D 类有矩阵**
+  - 描述：Process / Namespace / Seccomp 的字段级所有权矩阵完成并通过评审。
+  - 方案：矩阵列清消费者、锁、生命周期、失败路径、建议归属；未通过不进入代码阶段。
+  - 状态：[]
+
+- **不改 AGENTS**
+  - 描述：本轮结束时 `AGENTS.md` 无 diff。
+  - 方案：用 `git diff -- AGENTS.md` 核对；如发现规则歧义，另开文档记录。
+  - 状态：[]
+
+### 风险与非目标
+
+- **风险 1：服务对象例外被滥用**
+  - 描述：把“被 privileged 直接调用”当成永久 KEEP 理由，重审退化为形式。
+  - 方案：C 类判决必须回答“能否接口化”；能接口化就 `INTERFACE-MOVE`，不能才 `DEFER` / `KEEP`。
+
+- **风险 2：重审变成比例战争**
+  - 描述：审着审着回到“必须 <30% / 14%”，导致范围失控。
+  - 方案：本轮不设比例验收；只认逐文件判决和试点数据。
+
+- **风险 3：D 类动到 FREG / SGEG 的锚点**
+  - 描述：Process / Namespace / Seccomp 与恢复域、安全判定耦合，整体搬移可能破坏不变量。
+  - 方案：D 类先矩阵、后设计、再分批；FREG / SGEG / EGDF 核心机制不动。
+
+- **风险 4：C 类试点性能回归**
+  - 描述：trait 化 / safe API 可能带来间接层开销。
+  - 方案：每项试点先记基线；回归需在报告中说明原因与是否接受，不静默通过。
+
+- **非目标：不改 AGENTS**
+  - 描述：AGENTS 是判据，不是本轮修改对象。
+
+- **非目标：不做全量 OSTD 化**
+  - 描述：不把 privileged 重写成 Asterinas OSTD；只做逐文件归属重审和有限试点。
+
+- **非目标：不追求 14% / 30%**
+  - 描述：比例只作趋势；不以数字验收。
+
+- **非目标：不拆 FREG / SGEG / EGDF 核心锚点**
+  - 描述：功能锚点保留；只切策略/编排。
+
+### 变更历史
+
+> 由 git 提交历史承载；本册不写日期段。
