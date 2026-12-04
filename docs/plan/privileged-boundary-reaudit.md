@@ -130,7 +130,7 @@
   - 描述：验证 `SchedulerPolicy` 接口化与策略下沉。
   - 方案：先设计契约，再迁移策略，最后跑双架构、host、QEMU、audit 门槛。
   - 状态：[X]
-  - 详情：结论 `KEEP-MECH`。`EevdfRunQueue::pick_eevdf` 不是可独立搬走的纯选择函数：它把胜者从 `tree_ledger` 搬进 `running_ledger`（`activate_tree_task` 私有），并与 `eevdf_rq` 锁、`current`、`need_reschedule`、负载均衡偷取窗口共享状态；host-tests 有 20+ 处直接调用 `pick_eevdf`，且多处源码形状锁要求 `eevdf.rs` 保留 `pub fn pick_eevdf(`、`pick_eevdf_task` 含 `pick_eevdf`。B 全量迁移需要重写这些契约并推翻 DECISION-J，风险超出 P-04 试点；本轮不改调度器代码。C 类判据不是“必须下沉”，而是“能否接口化”；EEVDF 选择器是队列机制入口，判 `KEEP-MECH`，接口化留待运行队列所有权重设计（DEFER 到 D 类/后续专项）。
+  - 详情：结论 `KEEP-MECH`。`EevdfRunQueue::pick_eevdf` 不是可独立搬走的纯选择函数：它把胜者从 `tree_ledger` 搬进 `running_ledger`（`activate_tree_task` 私有），并与 `eevdf_rq` 锁、`current`、`need_reschedule`、负载均衡偷取窗口共享状态；host-tests 有 20+ 处直接调用 `pick_eevdf`，且多处源码形状锁要求 `eevdf.rs` 保留 `pub fn pick_eevdf(`、`pick_eevdf_task` 含 `pick_eevdf`。B 全量迁移需要重写这些契约并推翻 DECISION-J，风险超出 P-04 试点；本轮不改调度器代码。C 类判据不是“必须下沉”，而是“能否接口化”；EEVDF 选择器是队列机制入口，判 `KEEP-MECH`，接口化留待运行队列所有权重设计（DEFER 到 D 类/后续专项）。用户已明确选择选项 1，追认该判决；P-04 收口。
 
 - **P-05 netfilter/route 试点**
   - 描述：验证 `NetfilterOps` / `RouteOps` 注册面。
@@ -148,7 +148,7 @@
   - 描述：完成 Process / Namespace / Seccomp 字段级所有权矩阵。
   - 方案：先评审矩阵，不先改代码；矩阵通过后再拆批次。
   - 状态：[X]
-  - 详情：矩阵落 `docs/design/process-state-ownership-matrix.md`。Process 71 字段按 30 组覆盖：`KEEP-MECH` 25 组、`SPLIT` 2 组（`seccomp`、`namespaces`）、`DEFER` 3 组（`rlimit_table`、`cgroup_id`、`numa_policy`）；ThreadGroup 13 字段全 `KEEP-MECH`；Namespace 8 组为 `SPLIT` 1 / `KEEP-MECH` 2 / `DEFER` 5；Seccomp 4 组为 `KEEP-MECH` 1 / `DEFER` 3。结论：D 类不做整包搬迁；Namespace/Seccomp 已在“机制状态 / syscall 策略”层面切开，Seccomp 过滤器求值若要下沉需 functions 启动期注册回调，收益低于间接层成本，本轮 `DEFER`。本轮不改代码；矩阵待用户评审，评审通过前不进入实现。
+  - 详情：矩阵落 `docs/design/process-state-ownership-matrix.md`。Process 71 字段按 30 组覆盖：`KEEP-MECH` 25 组、`SPLIT` 2 组（`seccomp`、`namespaces`）、`DEFER` 3 组（`rlimit_table`、`cgroup_id`、`numa_policy`）；ThreadGroup 13 字段全 `KEEP-MECH`；Namespace 8 组为 `SPLIT` 1 / `KEEP-MECH` 2 / `DEFER` 5；Seccomp 4 组为 `KEEP-MECH` 1 / `DEFER` 3。结论：D 类不做整包搬迁；Namespace/Seccomp 已在“机制状态 / syscall 策略”层面切开，Seccomp 过滤器求值若要下沉需 functions 启动期注册回调，收益低于间接层成本，本轮 `DEFER`。本轮不改代码；用户已确认第 1 项“D 类不做整包搬迁”，第 2-4 项（`DEFER` 排期、迁移顺序、共享 ABI 设计授权）待定，评审通过前不进入实现。
 
 - **P-08 全量判决与报告**
   - 描述：完成 320 个生产文件判决，输出审查报告。
@@ -186,6 +186,16 @@
 - **DECISION-AG：netfilter/route 推翻 DECISION-J 反转**
   - 描述：netfilter 规则/钩子与 route 表 CRUD/CIDR/syscall 均为 0 unsafe 纯策略；“被 privileged syscall dispatch 调用”是调用位置，不是归属判据，不能替代 Q1。
   - 方案：netfilter 整体迁 `functions::net::netfilter`；route 拆为 functions 策略层 + privileged smoltcp 同步薄层；syscall 分支由 functions dispatch 承接。本决定只覆盖 netfilter/route，不外推到其他 DECISION-J 项。
+  - 状态：[X]
+
+- **DECISION-AH：P-04 用户追认 KEEP-MECH**
+  - 描述：用户明确选择 P-04 选项 1，追认 EEVDF 选择器保留在 privileged；不按原 B 方案迁移选择算法。
+  - 方案：P-04 收口，不改调度器代码；接口化仅在未来“运行队列所有权重设计”专项中重新评估。
+  - 状态：[X]
+
+- **DECISION-AI：P-07 第 1 项通过**
+  - 描述：用户确认 D 类不做整包搬迁；Process / ThreadGroup / Namespace / Seccomp 的领域状态留在 privileged，策略入口按矩阵已切分的边界处理。
+  - 方案：第 2-4 项（`DEFER` 排期、迁移顺序、共享 ABI 设计授权）继续待定；评审全部通过前不进入 D 类代码阶段。
   - 状态：[X]
 
 ### 验收标准

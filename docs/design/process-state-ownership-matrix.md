@@ -106,4 +106,4 @@ Seccomp 的关键约束是调用方向：`seccomp_check` 在 `privileged::syscal
 - Namespace：`SPLIT` 1 组（`NamespaceSet` 状态/策略分工）、`KEEP-MECH` 2 组（PID 身份、User 映射）、`DEFER` 5 组（UTS/IPC/Mount/Net/Cgroup）。
 - Seccomp：`KEEP-MECH` 1 组（`SeccompState`）、`DEFER` 3 组（Filter/Rule/Comparator）。
 - 本轮不改代码。任何后续迁移的前置条件：共享 ABI 类型或 opaque handle、锁序登记、host 契约测试、syscall ABI 回归；四项缺一不进入实现。
-- 本矩阵待用户评审；评审通过前，P-07 只算“矩阵完成”，不算“D 类设计定稿”。
+- 用户已确认第 1 项“D 类不做整包搬迁”；第 2-4 项（`DEFER` 排期、迁移顺序、共享 ABI 设计授权）待定。整体评审通过前，P-07 只算“矩阵完成”，不算“D 类设计定稿”。
