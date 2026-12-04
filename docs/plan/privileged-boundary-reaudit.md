@@ -41,7 +41,7 @@
 - **D 类设计**
   - 描述：Process / Namespace / Seccomp 不能被整体搬走；先切“TCB 必须持有的句柄/不变量”与“functions 可持有的策略字段”。
   - 方案：产出状态所有权矩阵，明确每个字段的消费者、锁、生命周期、失败路径；设计通过后再动代码。
-  - 状态：[]
+  - 状态：[X]
 
 - **门槛与度量**
   - 描述：不以 14% 或 30% 作为本轮验收；以“每个文件有判决、C 类无无理由 KEEP、D 类有矩阵、试点有数据”为验收。
@@ -92,7 +92,7 @@
 
 - 描述：Process / Namespace / Seccomp 的字段按“谁消费、谁加锁、谁负责生命周期、失败是否可恢复”逐项判定。
 - 方案：TCB 保留任务/线程句柄、地址空间、CPU 上下文、必要的原子不变量；策略字段（seccomp 过滤链、cgroup 归属、部分 namespace 策略）经 safe API 逐步下沉。矩阵先评审，再决定是否动代码。
-- 状态：[]
+- 状态：[X]
 
 **阶段 4：全量判决**
 
@@ -147,7 +147,8 @@
 - **P-07 Process 状态矩阵**
   - 描述：完成 Process / Namespace / Seccomp 字段级所有权矩阵。
   - 方案：先评审矩阵，不先改代码；矩阵通过后再拆批次。
-  - 状态：[]
+  - 状态：[X]
+  - 详情：矩阵落 `docs/design/process-state-ownership-matrix.md`。Process 71 字段按 30 组覆盖：`KEEP-MECH` 25 组、`SPLIT` 2 组（`seccomp`、`namespaces`）、`DEFER` 3 组（`rlimit_table`、`cgroup_id`、`numa_policy`）；ThreadGroup 13 字段全 `KEEP-MECH`；Namespace 8 组为 `SPLIT` 1 / `KEEP-MECH` 2 / `DEFER` 5；Seccomp 4 组为 `KEEP-MECH` 1 / `DEFER` 3。结论：D 类不做整包搬迁；Namespace/Seccomp 已在“机制状态 / syscall 策略”层面切开，Seccomp 过滤器求值若要下沉需 functions 启动期注册回调，收益低于间接层成本，本轮 `DEFER`。本轮不改代码；矩阵待用户评审，评审通过前不进入实现。
 
 - **P-08 全量判决与报告**
   - 描述：完成 321 个生产文件判决，输出审查报告。
