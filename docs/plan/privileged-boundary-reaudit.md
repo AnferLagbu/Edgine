@@ -36,7 +36,7 @@
 - **C 类试点**
   - 描述：先做三个有代表性的切口：scheduler/EEVDF、netfilter/route、一个驱动（e1000 或 NVMe）。
   - 方案：为每项设计 trait / safe API，验证“接口化后能否下沉、TCB 是否下降、性能是否回归、功能是否保持”。
-  - 状态：[]
+  - 状态：[X]
 
 - **D 类设计**
   - 描述：Process / Namespace / Seccomp 不能被整体搬走；先切“TCB 必须持有的句柄/不变量”与“functions 可持有的策略字段”。
@@ -77,7 +77,7 @@
 
 - 描述：先按模块聚类，不平行阅读 321 个文件；用 LoC、unsafe、消费者、是否被 privileged 直接调用做初筛。
 - 方案：A 类（arch / 页表 / sync / timer / IDT / DMA / IRQ 代理）抽查；B 类（FREG / SGEG / EGDF）只审核心机制与策略边界；C 类（scheduler / netfilter / route / 通用驱动逻辑）全审；D 类（Process / Namespace / Seccomp）先列字段矩阵。
-- 状态：[]
+- 状态：[X]
 
 **阶段 2：C 类试点**
 
@@ -86,7 +86,7 @@
   - scheduler/EEVDF：定义 `SchedulerPolicy` / `RunQueueOps` 契约，TCB 只留上下文切换、`is_running`、运行队列不变量；策略由 functions 实现并注册。
   - netfilter/route：定义 `NetfilterOps` / `RouteOps` 注册面，TCB 只留 hook 点与包路径；规则匹配、NAT、路由选择在 functions。
   - 驱动：选 e1000 或 NVMe，把设备逻辑经 `IoMem` / `IoPort` / `DmaStream` 下沉 functions；TCB 只留 DMA 环、IRQ、FFI 薄层。
-- 状态：[]
+- 状态：[X]
 
 **阶段 3：D 类状态所有权矩阵**
 
@@ -141,7 +141,8 @@
 - **P-06 驱动试点**
   - 描述：选 e1000 或 NVMe，验证设备逻辑经 safe API 下沉。
   - 方案：TCB 留 DMA/IRQ/FFI 薄层，functions 实现设备逻辑；记录性能与回归。
-  - 状态：[]
+  - 状态：[X]
+  - 详情：判 `SPLIT`，且现状已成立，不改代码。`privileged/driver/net/e1000.rs`（296 行，11 个 `unsafe {}` + 2 个 `unsafe impl Send`）保留 DMA 描述符环安全包装；`e1000_io.rs`（378 行，0 unsafe）保留 MMIO 安全代理；`dma_ring.rs`（88 行）保留硬件 `repr(C)` 描述符。`functions/driver/net/e1000.rs`（458 行，0 unsafe）承载初始化、链路、环配置、收发与 PCI 探测。TCB 读数与 P-05 收口一致（143,477 raw / 88,157 effective / 57.9%），本项无代码改动、无可归因性能变化。回归：`./ci/build.sh all`、`make test-host`（含 e1000 位域/EEPROM/INTx 契约测试）、`bash ci/audit.sh full` `exit=0`，x86_64 QEMU 记录 `e1000: 初始化完成` 与 INTx 接通。试点记录见 `docs/report/privileged-boundary-pilot-p06.md`。
 
 - **P-07 Process 状态矩阵**
   - 描述：完成 Process / Namespace / Seccomp 字段级所有权矩阵。
