@@ -829,7 +829,9 @@ fn klog_output_baremetal(level: LogLevel, cat: LogCategory, msg: &[u8]) {
     drop(emit);
 
     // 3. 图形控制台在锁外 (console 有自己的互斥, 不与日志锁嵌套)
-    crate::privileged::console::gfx_console_write(msg);
+    //    必须喂整行 (含时间戳/级别/分类/换行), 与串口 sink 同口径; 只喂 `msg`
+    //    会丢掉记录边界, 图形控制台会把相邻日志首尾粘连, 只能按列宽硬折行.
+    crate::privileged::console::gfx_console_write(line);
 }
 
 // ============================================================================
