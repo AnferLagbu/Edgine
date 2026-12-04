@@ -113,3 +113,5 @@ Seccomp 的关键约束是调用方向：`seccomp_check` 在 `privileged::syscal
 > P-09.1 收口：`rlimit_table` 的 `RLIMIT_NOFILE` / `RLIMIT_AS` / `RLIMIT_NPROC` 检查已分别接回 fd 分配、`mmap`/`set_brk`/`mremap` 与 `clone`；矩阵判决暂不变，`RLIMIT_STACK` 因 `#PF` 上下文约束单列后续设计。
 
 > P-09.2 收口：五个 `sys_cgroup_*` 策略入口已从 privileged dispatch 迁入 `functions::proc::cgroup`，cgroup 层级/成员/控制器状态仍留 privileged；`cgroup_id` 的 `DEFER` 判决暂不变，状态所有权待 P-09 收口时统一回填。
+
+> P-09.3 收口：`SECCOMP_SET_MODE_FILTER` 的 cBPF 解析与编译已落在 `functions::proc::seccomp`（`SockFprog`/`SockFilter` 解码、符号执行编译成 `SeccompFilter`），`SeccompState`/`SeccompFilter` 求值仍留 privileged（`seccomp_check` 前置检查）；`SeccompAction::from_linux` 改为未知动作返回 `None`，加载侧 fail-closed。Seccomp 三组 `DEFER` 判决暂不变：过滤器求值的调用方向仍要求 functions 启动期回调，本批只补加载 ABI。

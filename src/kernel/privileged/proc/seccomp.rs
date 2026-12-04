@@ -88,16 +88,20 @@ pub enum SeccompAction {
 
 impl SeccompAction {
     /// 由 Linux `SECCOMP_RET_*` 编码解析动作。
+    ///
+    /// 未知 action 返回 `None` 而不是回落 `Allow`: seccomp 过滤器加载是
+    /// 安全边界, 未识别的动作必须由调用方 fail-closed 拒绝 (P-09.3)。
     #[must_use]
-    pub fn from_linux(ret: u32) -> Self {
-        match ret & 0xFFFF_0000 {
+    pub fn from_linux(ret: u32) -> Option<Self> {
+        Some(match ret & 0xFFFF_0000 {
             0x0000_0000 => Self::KillThread,
             0x8000_0000 => Self::KillProcess,
             0x0003_0000 => Self::Trap,
             0x0005_0000 => Self::Errno(ret & 0xFFFF),
             0x7FFC_0000 => Self::Log,
-            _ => Self::Allow,
-        }
+            0x7FFF_0000 => Self::Allow,
+            _ => return None,
+        })
     }
 
     /// 编码为 Linux `SECCOMP_RET_*` 32 位返回值。
@@ -142,6 +146,8 @@ pub enum CmpOp {
     LessEqual = 5,
     /// 掩码后等于比较值。
     MaskedEqual = 6,
+    /// 掩码后不等于比较值 (P-09.3: 承载 cBPF `JSET` 与掩码比较的取反分支)。
+    MaskedNotEqual = 7,
 }
 
 /// 单条 syscall 参数比较器 — 指定参数下标、比较操作符、比较值与掩码。
@@ -169,6 +175,7 @@ impl ArgComparator {
             CmpOp::LessThan => arg < self.value,
             CmpOp::LessEqual => arg <= self.value,
             CmpOp::MaskedEqual => (arg & self.mask) == self.value,
+            CmpOp::MaskedNotEqual => (arg & self.mask) != self.value,
         }
     }
 }
@@ -289,11 +296,42 @@ impl SeccompState {
     pub fn is_no_new_privs(&self) -> bool {
         self.no_new_privs.load(Ordering::Acquire) != 0
     }
+
+    /// 追加一个过滤器并切到 Filter 模式。
+    ///
+    /// 机制侧负责三件事：模式兼容性 (`Strict` 下不可追加)、`MAX_FILTERS` 上限、
+    /// 以及模式切换原子性。过滤器本身的解析与合法性校验属 functions 策略。
+    ///
+    /// # Errors
+    ///
+    /// `Strict` 模式下返回 `EINVAL`；过滤器数达到 [`MAX_FILTERS`] 返回 `ENOMEM`。
+    pub fn install_filter(&self, filter: SeccompFilter) -> Result<(), Errno> {
+        if self.get_mode() == SeccompMode::Strict {
+            return Err(Errno::Einval);
+        }
+        let mut filters = self.filters.lock();
+        if filters.len() >= MAX_FILTERS {
+            return Err(Errno::Enomem);
+        }
+        filters.push(filter);
+        self.mode
+            .store(SeccompMode::Filter as u8, Ordering::Release);
+        Ok(())
+    }
 }
 
 // ============================================================================
 // Seccomp 检查入口
 // ============================================================================
+
+/// `SECCOMP_RET_*` 动作严格度排序键。
+///
+/// Linux `seccomp_run_filters` 用 `ACTION_ONLY(ret)` 按**有符号 32 位**取最小:
+/// `KILL_PROCESS` (`0x8000_0000`) 是有符号最小值, 因此比 `KILL_THREAD`
+/// (`0x0000_0000`) 更严格。这里沿用同一口径, 使多过滤器叠加与顺序无关。
+fn action_rank(action: SeccompAction) -> i32 {
+    (action.to_linux() & 0xFFFF_0000).cast_signed()
+}
 
 #[inline(never)]
 /// seccomp 检查入口 — 按当前进程模式判定 `syscall_nr`, 返回拦截时的负错误码, 放行返回 `None`。
@@ -314,14 +352,17 @@ pub fn seccomp_check(syscall_nr: u64, args: &[u64; 6]) -> Option<i64> {
             }
         }
         SeccompMode::Filter => {
+            // 多过滤器叠加: Linux 取所有过滤器的 `SECCOMP_RET_ACTION` 最小者
+            // (有符号 32 位口径, KILL_PROCESS 0x8000_0000 最严格). 顺序无关,
+            // 且不新增堆分配 —— 只在栈上保留当前最严动作.
             let action = PROCESS_TABLE
                 .with_process(pid, |p| {
                     let filters = p.seccomp.filters.lock();
                     let mut result = DEFAULT_ACTION;
                     for filter in filters.iter() {
-                        result = filter.check(syscall_nr, args);
-                        if result != SeccompAction::Allow {
-                            break;
+                        let candidate = filter.check(syscall_nr, args);
+                        if action_rank(candidate) < action_rank(result) {
+                            result = candidate;
                         }
                     }
                     result

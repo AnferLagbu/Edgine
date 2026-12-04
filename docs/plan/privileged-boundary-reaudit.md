@@ -166,7 +166,7 @@
     - P-09.3 seccomp 过滤器 ABI：`SECCOMP_SET_MODE_FILTER` 解析用户过滤器并构造 `SeccompFilter` / `SeccompRule` / `ArgComparator`；`seccomp_check` 继续在 privileged 求值。验收：空过滤器、非法比较器、超长规则、`no_new_privs` 门槛均有负控制；每 syscall 路径无新增堆分配。
     - P-09.4 NUMA 分配器接线：`select_numa_node` 接入 PMM 分配决策；当前单节点返回 `None`，per-node PMM 是后续前置；`best_alloc_node` 从“无生产调用者”改为被分配路径消费。验收：单节点行为不变，策略查询路径有 host 契约测试，`select_numa_node` 有真实调用点。
     - 用户 2026-12-04 裁定“按照治理工程，这些应该接线”。P-07 的 11 组 `DEFER` 与 P-08 文件级 `proc/cgroup.rs`、`proc/rlimit.rs`、`mm/numa.rs` 纳入本项；其余 5 个文件级 `DEFER`（`dtb`、`sha256`、`hotplug`、`iouring`、`mcast`）另行复核，不在本项范围。
-    - 进度：P-09.1、P-09.2 已收口（见下条）；P-09.3 seccomp 过滤器 ABI、P-09.4 NUMA 分配器接线未开始。
+    - 进度：P-09.1、P-09.2、P-09.3 已收口（见下条）；P-09.4 NUMA 分配器接线未开始。
 
 - **P-09.1 rlimit 检查接线（NOFILE / AS / NPROC）**
   - 描述：把 `RLIMIT_NOFILE` / `RLIMIT_AS` / `RLIMIT_NPROC` 接回 fd 分配、地址空间增长与 fork/clone 三条真实消费路径；`RLIMIT_STACK` 因 `#PF` 上下文不能持 `PROCESS_TABLE` 锁，单列设计，不在本批。
@@ -181,6 +181,13 @@
   - 状态：[X]
   - 详情：改动 5 个生产文件：`functions/proc/cgroup.rs`（策略入口 + 2 个内核单测）、`functions/syscall/dispatch.rs`（`dispatch_proc_cgroup` 接线与迁移清单）、`privileged/syscall/dispatch.rs`（删除五臂与 `EG_CGROUP_*` 导入）、`privileged/proc/cgroup.rs`（删除五个 syscall 包装，保留机制状态）、`privileged/proc/mod.rs`（re-export 收敛为机制查询入口）。新增 `host-tests/tests/cgroup_syscall_layer_test.rs` 三臂结构锁：privileged dispatch 不得再有 `EG_CGROUP_* =>`、functions dispatch 必须持有五臂并调用 functions 侧策略入口、五个 `pub fn sys_cgroup_*` 只在 functions 定义。行为读数：`make test-kernel-host` 1503 passed / 0 failed（含 `proc::cgroup::tests` 2 例）；`make test-host` 1760 passed / 0 failed；`./ci/build.sh all` Passed 6 / Failed 0；`make -f Makefile.ci ci-rustdoc` 双架构 exit 0；`bash ci/audit.sh full` 全绿（本轮因环境缺失未执行腿数 0，含 QEMU 双架构、UEFI、Lockbud）。
   - 已知口径：`sys_cgroup_create` 仍沿用迁移前的行为，忽略 `name_ptr` / `name_len`，以 `cg_<parent_id>` 生成名称；本批只做分层，不改变用户可见语义。cgroup 状态所有权仍在 privileged，P-09 收口时再回填最终判决。
+
+- **P-09.3 seccomp 过滤器 ABI**
+  - 描述：`SECCOMP_SET_MODE_FILTER`（含 `prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, ...)`）从用户空间读取 `struct sock_fprog` 与 `struct sock_filter` 数组，编译成机制侧 `SeccompFilter` / `SeccompRule` / `ArgComparator` 后安装；`seccomp_check` 继续由 privileged 分发前置求值，过滤器求值不搬到 functions。
+  - 方案：functions 侧定义 `SockFprog`（16 字节）/ `SockFilter`（8 字节）两个 `repr(C)` ABI 结构，`read_filter_from_user` 逐条 `read_struct_from_user` 解码用户程序，`compile_filter` 用显式栈做符号执行把 cBPF 路径归并成规则与默认动作；privileged 侧只补两处机制能力——`CmpOp::MaskedNotEqual`（承载 `JSET` 与掩码取反）与 `SeccompState::install_filter`（模式兼容 + `MAX_FILTERS` 上限 + 原子切模式），并把 `SeccompAction::from_linux` 由未知回落 `Allow` 改为返回 `Option`，加载侧 fail-closed。`prctl(PR_SET_SECCOMP, 2, fprog)` 把 arg3 透传给 `seccomp_syscall`。
+  - 状态：[X]
+  - 详情：接受的是 seccomp 常用的 syscall 分派子集（其余形状 `EINVAL`）：`LD W ABS` 只认 `nr`@0 / `arch`@4 / `args[i]`@`16+8i`；`JMP` 只认 `JA/JEQ/JGT/JGE/JSET` 且源必须是 `K`，跳转只许前向且必须落在程序内；`nr` 上只许 `JEQ`（真分支钉 `nr == k`，假分支累积 `nr != k` 并裁掉矛盾路径）；`arch` 按编译期 `AUDIT_ARCH` 常量折叠、不匹配侧整条不可达；`ALU AND K` 只允许把 `args[i]` 变掩码载入，`JEQ` 编译成 `MaskedEqual` / `MaskedNotEqual`、`JGT/JGE` 编译成严格/非严格比较、`JSET` 编译成 `(arg & k) != 0` / `(arg & k) == 0`；`RET K` 严格匹配 `KILL_THREAD/KILL_PROCESS/TRAP/ERRNO/LOG/ALLOW`，未知动作拒绝。上限：`BPF_MAXINSNS` 4096、`MAX_RULES` 256、同时存活路径 1024、单路径参数比较器 16、路径展开预算 65536 步，全部 fail-closed。改动文件：`functions/proc/seccomp.rs`（ABI 结构 + 解码 + 编译 + `prctl` arg3 透传 + 17 例单测）、`privileged/proc/seccomp.rs`（`MaskedNotEqual`、`install_filter`、`from_linux -> Option`、`seccomp_check` 多过滤器取最严动作）。负控制覆盖：空程序、落空到末尾、未载入就比较、未知 action、非法载入偏移、非法 ALU、`nr` 上非 `JEQ`、跳转越界、`BPF_X`、规则超限、指令超限、路径爆炸、`nr` 约束冲突分支、未置 `no_new_privs` 的 `EACCES`、非法 flags、空指针 `EFAULT`、`STRICT` 下拒绝叠加、`MAX_FILTERS` 后 `ENOMEM`。求值路径仍是零堆分配（`seccomp_check` 只做线性扫描与比较，本批未引入分配）。`scripts/lock_order_static.baseline.json` 按工具许可路径刷新：登记 `functions/proc/seccomp.rs::FS_GLOBAL_TEST_LOCK` 6 处，并收缩 wasm/netfilter/route 等已迁走文件的陈旧键。读数：`make test-kernel-host` 1520 passed / 0 failed（kernel-functions 800，含 seccomp 17 例）；双架构 clippy pedantic 0 诊断；`./ci/build.sh all` Passed 6 / Failed 0；`make test-host` 1760 passed / 0 failed；`make -f Makefile.ci ci-rustdoc` 双架构 exit 0；`bash ci/audit.sh full` 全绿（未执行腿 0，含 QEMU 双架构、UEFI、Lockbud、reboot 真重启）。
+  - 已知口径：只支持 `flags = 0`（`TSYNC` / `LOG` / `NEW_LISTENER` 未实装，显式 `EINVAL`）；不支持 `BPF_X`、非 `ABS` 载入、`nr` 上的范围比较与 BPF 的 `MISC` 指令；`arch` 折叠按编译目标而非运行期 `seccomp_data.arch` 值（当前内核只跑单架构用户态，与 Linux 单 arch 过滤器同口径）；多过滤器叠加按 `SECCOMP_RET_ACTION` 有符号 32 位取最严，与 Linux `seccomp_run_filters` 一致，但规则级 `ERRNO` 与 `TRAP` 的优先仍按各自 action 值；`install_filter` 的 `ENOMEM` 沿用迁移前的 `MAX_FILTERS` 语义。
 
 ### 决策记录
 
