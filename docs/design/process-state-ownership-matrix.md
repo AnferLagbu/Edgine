@@ -111,3 +111,5 @@ Seccomp 的关键约束是调用方向：`seccomp_check` 在 `privileged::syscal
 > 2026-12-04 用户裁定：上述 11 组 `DEFER` 不再作为“暂不排期”的终态；按治理工程转 P-09，在现有归属内先把消费路径接通（rlimit 检查、cgroup syscall 分层、seccomp 过滤 ABI、NUMA 分配器消费）。P-09 收口时再回填最终判决，届时若仍需跨层搬迁，另按共享 ABI 专项处理。
 
 > P-09.1 收口：`rlimit_table` 的 `RLIMIT_NOFILE` / `RLIMIT_AS` / `RLIMIT_NPROC` 检查已分别接回 fd 分配、`mmap`/`set_brk`/`mremap` 与 `clone`；矩阵判决暂不变，`RLIMIT_STACK` 因 `#PF` 上下文约束单列后续设计。
+
+> P-09.2 收口：五个 `sys_cgroup_*` 策略入口已从 privileged dispatch 迁入 `functions::proc::cgroup`，cgroup 层级/成员/控制器状态仍留 privileged；`cgroup_id` 的 `DEFER` 判决暂不变，状态所有权待 P-09 收口时统一回填。

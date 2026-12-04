@@ -8,7 +8,6 @@ use core::sync::atomic::Ordering;
 
 use super::raw;
 use super::types::{
-    EG_CGROUP_ATTACH, EG_CGROUP_CREATE, EG_CGROUP_DESTROY, EG_CGROUP_GET_STAT, EG_CGROUP_SET_LIMIT,
     EG_IO_URING_SUBMIT, EG_PM, EG_SECURE_BOOT, EG_TPM, Errno, SYS_ACCEPT, SYS_BIND, SYS_CONNECT,
     SYS_GETPEERNAME, SYS_GETSOCKNAME, SYS_GETSOCKOPT, SYS_LISTEN, SYS_RECVFROM, SYS_RECVMSG,
     SYS_SENDMSG, SYS_SENDTO, SYS_SETSOCKOPT, SYS_SHUTDOWN, SYS_SOCKET,
@@ -255,26 +254,9 @@ fn syscall_dispatch_impl(num: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, 
         // functions (functions::proc::namespace::unshare_syscall / setns_syscall).
 
         // ==================== D2: cgroup ====================
-        EG_CGROUP_CREATE => dispatch!(
-            crate::privileged::proc::sys_cgroup_create(a0, a1, a2),
-            b"cgroup_create\0"
-        ),
-        EG_CGROUP_DESTROY => dispatch!(
-            crate::privileged::proc::sys_cgroup_destroy(a0),
-            b"cgroup_destroy\0"
-        ),
-        EG_CGROUP_ATTACH => dispatch!(
-            crate::privileged::proc::sys_cgroup_attach(a0, a1),
-            b"cgroup_attach\0"
-        ),
-        EG_CGROUP_SET_LIMIT => dispatch!(
-            crate::privileged::proc::sys_cgroup_set_limit(a0, a1, a2),
-            b"cgroup_set_limit\0"
-        ),
-        EG_CGROUP_GET_STAT => dispatch!(
-            crate::privileged::proc::sys_cgroup_get_stat(a0, a1),
-            b"cgroup_get_stat\0"
-        ),
+        // P-09.2: EG_CGROUP_* 五臂已迁至 functions
+        // (functions::proc::cgroup::sys_cgroup_*, 由 functions dispatch 的
+        // dispatch_proc_cgroup 统一分发)。privileged 只保留 cgroup 机制状态。
 
         // ==================== D4: eBPF ====================
         // T2 批 4 (syscall-followup): SYS_BPF 分支已迁至 functions

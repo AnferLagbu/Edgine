@@ -24,8 +24,9 @@
 //!   帧缓冲 (`fb_open/fb_mmap/fb_release`), 存储设备, inotify,
 //!   内存建议与锁定, 进程创建/等待, 系统信息, CPU 亲和性, 进程优先级,
 //!   设备固件 (`fw_load/fw_get/fw_get_info/fw_detach`),
-//!   内核调试跟踪 (`ftrace_enable/disable/read/stat`, `kgdb_enter`)
-//! - 待迁移: cgroup, NUMA, PM, TPM,
+//!   内核调试跟踪 (`ftrace_enable/disable/read/stat`, `kgdb_enter`),
+//!   cgroup (`cgroup_create/destroy/attach/set_limit/get_stat`, P-09.2)
+//! - 待迁移: NUMA, PM, TPM,
 //!   CET, tickless, timesync, UEFI 等
 //!
 //! 评估日期: 2026-06-19
@@ -642,6 +643,9 @@ fn dispatch_proc(num: u64, args: [u64; 6]) -> Option<i64> {
     if let Some(ret) = dispatch_proc_create(num, args) {
         return Some(ret);
     }
+    if let Some(ret) = dispatch_proc_cgroup(num, args) {
+        return Some(ret);
+    }
     if let Some(ret) = dispatch_proc_misc(num, args) {
         return Some(ret);
     }
@@ -1055,7 +1059,28 @@ fn dispatch_proc_create(num: u64, args: [u64; 6]) -> Option<i64> {
     })
 }
 
-/// `系统信息/memfd/process_vm/pidfd` 类系统调用
+/// cgroup 资源控制与统计系统调用
+///
+/// P-09.2: 五个 `EG_CGROUP_*` 的参数解释与返回码策略在
+/// `functions::proc::cgroup`；privileged 只保留层级/成员/控制器状态。
+fn dispatch_proc_cgroup(num: u64, args: [u64; 6]) -> Option<i64> {
+    use crate::functions::syscall::types::{
+        EG_CGROUP_ATTACH, EG_CGROUP_CREATE, EG_CGROUP_DESTROY, EG_CGROUP_GET_STAT,
+        EG_CGROUP_SET_LIMIT,
+    };
+    let [a0, a1, a2, _a3, _a4, _a5] = args;
+
+    Some(match num {
+        EG_CGROUP_CREATE => crate::functions::proc::cgroup::sys_cgroup_create(a0, a1, a2),
+        EG_CGROUP_DESTROY => crate::functions::proc::cgroup::sys_cgroup_destroy(a0),
+        EG_CGROUP_ATTACH => crate::functions::proc::cgroup::sys_cgroup_attach(a0, a1),
+        EG_CGROUP_SET_LIMIT => crate::functions::proc::cgroup::sys_cgroup_set_limit(a0, a1, a2),
+        EG_CGROUP_GET_STAT => crate::functions::proc::cgroup::sys_cgroup_get_stat(a0, a1),
+        _ => return None,
+    })
+}
+
+/// 进程杂项系统调用 (`reboot/hostname/memfd/process_vm/pidfd`)
 fn dispatch_proc_misc(num: u64, args: [u64; 6]) -> Option<i64> {
     use crate::functions::syscall::types::{
         SYS_MEMFD_CREATE, SYS_PIDFD_GETFD, SYS_PIDFD_OPEN, SYS_PIDFD_SEND_SIGNAL,

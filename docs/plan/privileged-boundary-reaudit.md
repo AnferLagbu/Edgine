@@ -166,7 +166,7 @@
     - P-09.3 seccomp 过滤器 ABI：`SECCOMP_SET_MODE_FILTER` 解析用户过滤器并构造 `SeccompFilter` / `SeccompRule` / `ArgComparator`；`seccomp_check` 继续在 privileged 求值。验收：空过滤器、非法比较器、超长规则、`no_new_privs` 门槛均有负控制；每 syscall 路径无新增堆分配。
     - P-09.4 NUMA 分配器接线：`select_numa_node` 接入 PMM 分配决策；当前单节点返回 `None`，per-node PMM 是后续前置；`best_alloc_node` 从“无生产调用者”改为被分配路径消费。验收：单节点行为不变，策略查询路径有 host 契约测试，`select_numa_node` 有真实调用点。
     - 用户 2026-12-04 裁定“按照治理工程，这些应该接线”。P-07 的 11 组 `DEFER` 与 P-08 文件级 `proc/cgroup.rs`、`proc/rlimit.rs`、`mm/numa.rs` 纳入本项；其余 5 个文件级 `DEFER`（`dtb`、`sha256`、`hotplug`、`iouring`、`mcast`）另行复核，不在本项范围。
-    - 进度：P-09.1 已收口（见下条）；P-09.2 cgroup syscall 分层、P-09.3 seccomp 过滤器 ABI、P-09.4 NUMA 分配器接线未开始。
+    - 进度：P-09.1、P-09.2 已收口（见下条）；P-09.3 seccomp 过滤器 ABI、P-09.4 NUMA 分配器接线未开始。
 
 - **P-09.1 rlimit 检查接线（NOFILE / AS / NPROC）**
   - 描述：把 `RLIMIT_NOFILE` / `RLIMIT_AS` / `RLIMIT_NPROC` 接回 fd 分配、地址空间增长与 fork/clone 三条真实消费路径；`RLIMIT_STACK` 因 `#PF` 上下文不能持 `PROCESS_TABLE` 锁，单列设计，不在本批。
@@ -174,6 +174,13 @@
   - 状态：[X]
   - 详情：改动 9 个文件：`privileged/proc/fd_table.rs`（NOFILE 上界、`used_count`、`alloc_fd_bounded`、单测）、`privileged/mm/vma.rs`（`total_vma_bytes`、`range_overlap_bytes`、`set_brk` / `mremap` AS 检查、单测）、`functions/mm/mmap.rs`（`check_mmap_as_limit`、mmap 入口调用、AS 负控制）、`privileged/proc/process.rs`（`ProcessTable::used_count`、单测）、`privileged/proc/api.rs`（`proc_used_count` 门面）、`functions/proc/clone.rs`（非线程 clone 的 NPROC 检查）、`functions/fs/timerfd.rs`（NOFILE 负/正控制；容量用例 32→28 适配默认 `RLIMIT_NOFILE=32`）、`functions/proc/sysinfo.rs`（NPROC 的 EAGAIN 负控制）、`scripts/lock_order_static.baseline.json`（登记测试锁点增量和 `pid_bitmap` 只读点）。测试：`test_fd_table_alloc_respects_limit`、`syscall_create_respects_nofile_limit`、`total_vma_bytes_and_overlap_count_vma_ranges`、`test_mmap_respects_as_limit`、`process_table_used_count_tracks_pid_bitmap`、`test_clone_nproc_limit_returns_eagain`。验证：`./ci/build.sh all` Passed 6 / Failed 0；`make test-host` 0 failed；`make test-kernel-host` 1492 passed / 0 failed；`make -f Makefile.ci ci-rustdoc` 双架构 exit 0；`bash ci/audit.sh full` 全绿。
   - 已知口径：NPROC 按全部已占用 PID 槽位计数（含线程，非按用户/线程组），并发 clone 仍有 check-then-allocate 窗口，进程表满由 `clone_impl` 的 `ENOMEM` 兜底；STACK 未接线，仍需 per-process 原子缓存，单列后续设计。
+
+- **P-09.2 cgroup syscall 分层**
+  - 描述：把五个 `sys_cgroup_*` 的 syscall 策略从 `privileged::syscall::dispatch` 迁入 `functions::proc::cgroup`；cgroup 层级、成员迁移、四个资源控制器与全局管理器仍留 privileged，不在本批搬状态。
+  - 方案：`functions::proc::cgroup` 从纯 re-export 壳改为策略入口，定义 `sys_cgroup_create` / `destroy` / `attach` / `set_limit` / `get_stat`，参数解释、控制器/统计项编号映射与负 errno 返回码在 functions 完成；privileged 只保留机制类型与 `cgroup_is_initialized` / `cgroup_subsystem` 查询入口。functions dispatch 新增 `dispatch_proc_cgroup` 五臂，privileged dispatch 删除同名五臂。
+  - 状态：[X]
+  - 详情：改动 5 个生产文件：`functions/proc/cgroup.rs`（策略入口 + 2 个内核单测）、`functions/syscall/dispatch.rs`（`dispatch_proc_cgroup` 接线与迁移清单）、`privileged/syscall/dispatch.rs`（删除五臂与 `EG_CGROUP_*` 导入）、`privileged/proc/cgroup.rs`（删除五个 syscall 包装，保留机制状态）、`privileged/proc/mod.rs`（re-export 收敛为机制查询入口）。新增 `host-tests/tests/cgroup_syscall_layer_test.rs` 三臂结构锁：privileged dispatch 不得再有 `EG_CGROUP_* =>`、functions dispatch 必须持有五臂并调用 functions 侧策略入口、五个 `pub fn sys_cgroup_*` 只在 functions 定义。行为读数：`make test-kernel-host` 1503 passed / 0 failed（含 `proc::cgroup::tests` 2 例）；`make test-host` 1760 passed / 0 failed；`./ci/build.sh all` Passed 6 / Failed 0；`make -f Makefile.ci ci-rustdoc` 双架构 exit 0；`bash ci/audit.sh full` 全绿（本轮因环境缺失未执行腿数 0，含 QEMU 双架构、UEFI、Lockbud）。
+  - 已知口径：`sys_cgroup_create` 仍沿用迁移前的行为，忽略 `name_ptr` / `name_len`，以 `cg_<parent_id>` 生成名称；本批只做分层，不改变用户可见语义。cgroup 状态所有权仍在 privileged，P-09 收口时再回填最终判决。
 
 ### 决策记录
 

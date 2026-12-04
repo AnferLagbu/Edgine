@@ -147,10 +147,9 @@ pub use domain::{domain_flags_get, domain_flags_set, domain_gate_check};
 pub use namespace::NamespaceSet;
 
 // cgroup 公共接口 re-export — 避免跨子系统直接访问 proc::cgroup 内部
-pub use cgroup::{
-    cgroup_is_initialized, cgroup_subsystem, sys_cgroup_attach, sys_cgroup_create,
-    sys_cgroup_destroy, sys_cgroup_get_stat, sys_cgroup_set_limit,
-};
+// P-09.2: 五个 sys_cgroup_* 入口已迁至 functions::proc::cgroup；
+// 此处只保留机制状态查询入口。
+pub use cgroup::{cgroup_is_initialized, cgroup_subsystem};
 
 // mechanism 模块供 functions 层通过 privileged::proc::mechanism::* 访问机制 API
 // 不使用 glob re-export 因与现有 api re-export 产生歧义

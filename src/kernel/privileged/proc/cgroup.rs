@@ -10,8 +10,9 @@
 //! 判据反转：cgroup 层级管理器是进程资源控制机制状态, 被 privileged proc
 //! 顶层导出消费 — 属机制项, 迁回。依赖闭包仅 privileged。
 //!
-//! functions 侧改 `pub use crate::privileged::proc::cgroup::*`
-//! 保持 API 兼容 (functions→privileged 合法方向)。
+//! functions 侧保留 `pub use crate::privileged::proc::cgroup::*` 以复用机制
+//! 类型；五个 syscall 入口自 P-09.2 起由 `functions::proc::cgroup` 承载，
+//! 本文件不再定义 `sys_cgroup_*`。
 //! 日志使用 `privileged::klog::serial_write_bytes` (safe API).
 
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -646,113 +647,9 @@ pub fn cgroup_is_initialized() -> bool {
 }
 
 // ============================================================================
-// 系统调用
+// 系统调用策略
 // ============================================================================
 
-/// 在指定父 cgroup 下创建子 cgroup。
-///
-/// 成功返回新 cgroup id, 初始化未完成或父组非法时返回负错误码。
-#[must_use]
-pub fn sys_cgroup_create(parent_id: u64, _name_ptr: u64, _name_len: u64) -> i64 {
-    if !cgroup_is_initialized() {
-        return -(Errno::Einval as i64);
-    }
-
-    let name = alloc::format!("cg_{parent_id}");
-    let id = cgroup_subsystem().create_cgroup(parent_id, &name);
-    if id == 0 {
-        return -(Errno::Einval as i64);
-    }
-    id.cast_signed()
-}
-
-/// 销毁指定 cgroup。
-///
-/// 成功返回 0, 初始化未完成或销毁失败时返回负错误码。
-#[must_use]
-pub fn sys_cgroup_destroy(cg_id: u64) -> i64 {
-    if !cgroup_is_initialized() {
-        return -(Errno::Einval as i64);
-    }
-    match cgroup_subsystem().remove_cgroup(cg_id) {
-        Ok(()) => 0,
-        Err(e) => -(e as i64),
-    }
-}
-
-/// 将进程 `pid` 迁移到指定 cgroup。
-///
-/// 成功返回 0, 初始化未完成或迁移失败时返回负错误码。
-#[must_use]
-pub fn sys_cgroup_attach(cg_id: u64, pid: u64) -> i64 {
-    if !cgroup_is_initialized() {
-        return -(Errno::Einval as i64);
-    }
-    match cgroup_subsystem().migrate(crate::privileged::glue::low_u32_from_u64(pid), cg_id) {
-        Ok(()) => 0,
-        Err(e) => -(e as i64),
-    }
-}
-
-/// 设置指定 cgroup 的资源上限。
-///
-/// `controller`: 0=CPU 配额, 1=CPU 周期, 2=内存, 3=PID 上限。
-/// 成功返回 0, 初始化未完成或控制器非法时返回负错误码。
-#[must_use]
-pub fn sys_cgroup_set_limit(cg_id: u64, controller: u64, value: u64) -> i64 {
-    if !cgroup_is_initialized() {
-        return -(Errno::Einval as i64);
-    }
-
-    let Some(cg) = cgroup_subsystem().find(cg_id) else {
-        return -(Errno::Enoent as i64);
-    };
-
-    match controller {
-        0 => cg.cpu.set_quota(value),
-        1 => cg.cpu.set_period(value),
-        2 => cg.memory.set_limit(value),
-        3 => cg.pids.set_max(value),
-        _ => return -(Errno::Einval as i64),
-    }
-
-    0
-}
-
-/// 读取指定 cgroup 的统计值。
-///
-/// `stat_type` 选择统计项, 成功返回非负值, 初始化未完成或项非法时返回负错误码。
-#[must_use]
-pub fn sys_cgroup_get_stat(cg_id: u64, stat_type: u64) -> i64 {
-    if !cgroup_is_initialized() {
-        return -(Errno::Einval as i64);
-    }
-
-    let Some(cg) = cgroup_subsystem().find(cg_id) else {
-        return -(Errno::Enoent as i64);
-    };
-
-    match stat_type {
-        0 => cg.cpu.runtime_used.load(Ordering::Acquire).cast_signed(),
-        1 => cg
-            .memory
-            .usage_in_bytes
-            .load(Ordering::Acquire)
-            .cast_signed(),
-        2 => cg.pids.current.load(Ordering::Acquire).cast_signed(),
-        3 => cg.io.stat_read_bytes.load(Ordering::Acquire).cast_signed(),
-        4 => cg.io.stat_write_bytes.load(Ordering::Acquire).cast_signed(),
-        5 => cg.cpu.nr_throttled.load(Ordering::Acquire).cast_signed(),
-        6 => cg
-            .memory
-            .max_usage_in_bytes
-            .load(Ordering::Acquire)
-            .cast_signed(),
-        7 => cg
-            .pids
-            .events_fork_fail
-            .load(Ordering::Acquire)
-            .cast_signed(),
-        _ => -(Errno::Einval as i64),
-    }
-}
+// P-09.2: 五个 `sys_cgroup_*` 入口已迁至 `functions::proc::cgroup`。
+// 本文件只保留层级 / 成员 / 控制器等机制状态与安全 API，不再承载
+// syscall 参数解释、控制器编号映射与返回码策略。
