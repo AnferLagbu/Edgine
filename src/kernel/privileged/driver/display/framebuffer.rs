@@ -31,6 +31,10 @@ pub enum PixelFormat {
     Bgr888,
     /// BGRA8888: 32位色 (B-G-R-A)
     Bgra8888,
+    /// RGBX8888: 32位色, 内存字节序 R-G-B-X
+    Rgbx8888,
+    /// XBGR8888: 32位色, 内存字节序 X-B-G-R
+    Xbgr8888,
 }
 
 impl PixelFormat {
@@ -40,7 +44,7 @@ impl PixelFormat {
         match self {
             Self::Rgb565 => 2,
             Self::Rgb888 | Self::Bgr888 => 3,
-            Self::Argb8888 | Self::Bgra8888 => 4,
+            Self::Argb8888 | Self::Bgra8888 | Self::Rgbx8888 | Self::Xbgr8888 => 4,
         }
     }
 
@@ -384,6 +388,22 @@ impl Framebuffer {
                     | u32::from(color.a);
                 self.iomem.write_u32(offset, pixel);
             }
+            PixelFormat::Rgbx8888 => {
+                // X 字节写 0xFF: 对 XRGB 无影响; 对 RGBA (simple-framebuffer
+                // `a8b8g8r8`) 则是必要的不透明 alpha.
+                let pixel = u32::from(color.r)
+                    | (u32::from(color.g) << 8)
+                    | (u32::from(color.b) << 16)
+                    | 0xFF00_0000;
+                self.iomem.write_u32(offset, pixel);
+            }
+            PixelFormat::Xbgr8888 => {
+                let pixel = (u32::from(color.b) << 8)
+                    | (u32::from(color.r) << 24)
+                    | (u32::from(color.g) << 16)
+                    | 0xFF;
+                self.iomem.write_u32(offset, pixel);
+            }
         }
     }
 
@@ -421,6 +441,22 @@ impl Framebuffer {
                     ((pixel >> 8) & 0xFF) as u8,
                     ((pixel >> 16) & 0xFF) as u8,
                     ((pixel >> 24) & 0xFF) as u8,
+                ))
+            }
+            PixelFormat::Rgbx8888 => {
+                let pixel = self.iomem.read_u32(offset);
+                Some(Color::new(
+                    (pixel & 0xFF) as u8,
+                    ((pixel >> 8) & 0xFF) as u8,
+                    ((pixel >> 16) & 0xFF) as u8,
+                ))
+            }
+            PixelFormat::Xbgr8888 => {
+                let pixel = self.iomem.read_u32(offset);
+                Some(Color::new(
+                    ((pixel >> 24) & 0xFF) as u8,
+                    ((pixel >> 16) & 0xFF) as u8,
+                    ((pixel >> 8) & 0xFF) as u8,
                 ))
             }
         }

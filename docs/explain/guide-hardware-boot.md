@@ -37,13 +37,21 @@
 脚本执行 `make ARCH=x86_64 iso`，该目标把内核 ELF 与用户态 initramfs cpio 装入 `other/isodir/boot/`，生成 GRUB 配置并以 `grub2-mkrescue` 打包为 `other/build/x86_64/edgine.iso`，脚本再拷贝为 `edgine-x86_64.iso`。**严格零嵌入**：内核镜像不含任何用户态字节，PID 1 只来自引导器交付的 boot-module，故 GRUB 配置必须同时给出 `multiboot2` 与 `module2` 两行（由 [Makefile](../../Makefile) `iso` 目标生成）：
 
 ```
+insmod all_video
+insmod gfxterm
+set gfxmode=auto
+terminal_output gfxterm
+
 menuentry "Edgine" {
+    set gfxpayload=keep
     multiboot2 /boot/kernel.bin
     module2 /boot/initramfs.cpio initramfs
 }
 ```
 
 `module2` 即 multiboot2 的模块标签（tag 3），内核在 [boot/mod.rs](../../src/kernel/privileged/boot/mod.rs) 中解析其 `mod_start` / `mod_end` 得到 cpio 物理区间，与 CI 载体 [boot_module.sh](../../scripts/boot_module.sh) 走的是同一条路径。内核不读 ISO9660，因此介质里放裸二进制（`/bin/*.bin`）不会被看到——用户态内容只能经 cpio 进入 VFS。
+
+`all_video` / `gfxterm` / `gfxmode` 让 GRUB 在引导阶段把 VGA 或 UEFI GOP 设成图形模式；`gfxpayload=keep` 要求切换内核时保留该模式。内核不初始化显示控制器，只消费 GRUB 经 Multiboot2 tag 8 交出的线性帧缓冲。GRUB 只有在 [boot.asm](../../src/kernel/privileged/boot/boot.asm) 的 Multiboot2 头带 **framebuffer request tag（type 5）** 时才保证回传 tag 8——两者缺一，日志会落到 `no usable framebuffer from MB2/DTB/PCI; display disabled`。需要固定分辨率时把 `gfxmode=auto` 换成如 `1024x768x32`。
 
 写入 USB 后，在目标机 BIOS/UEFI 启动菜单选择该 USB 设备即可。若要直接写入块设备：
 
@@ -159,6 +167,7 @@ x86_64 侧关键里程碑为 `VFS ready` → `e1000: 初始化完成` → `Enter
 |---|---|---|---|
 | initramfs cpio（boot-module） | 双架构 | `initrd` | **搬移**到互斥新址并逐字节复制载荷 |
 | DTB blob 自身 | aarch64 | `dtb` | 只预留（PMM 存在前已解析完并持久化拓扑 / PSCI / initrd） |
+| 引导器交接的线性帧缓冲（`simple-framebuffer` / MB2 tag 8） | 双架构 | `framebuffer` | 只预留（扫描区可能落在 DRAM 内；地址在 `mem_size` 外时为空操作，由启动页表直射） |
 | 内存图 `type != 1` 项（ACPI 表 / EFI runtime / MMIO 洞） | x86_64 | `firmware` | 只预留（位置由 firmware 钉死，搬移即失效） |
 | MB2 信息块本体 | x86_64 | `mb2-info` | 只预留（ACPI 发现面在 PMM 之后才读它的 tag 14/15） |
 
@@ -198,13 +207,20 @@ BIOS 与 UEFI 是两条不同的固件交付路径，故 [uefi_boot_test.sh](../
 
 ### 设备树探测
 
-[dtb.rs](../../src/kernel/privileged/dtb.rs) 是**最小** FDT 解析器（遵循 Devicetree Spec v0.4，FDT 版本 17），启动期只提取三类硬件资源：
+[dtb.rs](../../src/kernel/privileged/dtb.rs) 是**最小** FDT 解析器（遵循 Devicetree Spec v0.4，FDT 版本 17），启动期只提取四类硬件资源：
 
 | 资源 | 设备树匹配 | 用途 |
 |---|---|---|
 | 物理内存 | `/memory` 的 `reg` | 记录 `memory_base` / `memory_size`（**仅记录**，不改动页表） |
 | 串口 | `arm,pl011` | 覆盖 PL011 基址（`uart::set_base`） |
 | 中断控制器 | `arm,gic-v3` | 覆盖 GICD / GICR 基址（`gic::set_bases`） |
+| 线性帧缓冲 | `/chosen` 直接子节点且 `compatible` 含 `simple-framebuffer` | 发布给 `display_init`，由内核只读消费 |
+
+`simple-framebuffer` 节点必需 `reg` / `width` / `height` / `stride` / `format`；解析器要求 `stride >= width * bytes_per_pixel` 且 `reg` 覆盖 `stride * height`，任一不满足即丢弃该节点（fail-closed）。支持 `r5g6b5`、`a8b8g8r8`、`x8b8g8r8`、`x8r8g8b8`、`a8r8g8b8`、`r8g8b8`、`b8g8r8`；U-Boot 的 `video` / `simple-framebuffer` 交接与 Linux `simpledrm` 是同一模型。注意：只有 `/chosen` 的**直接**子节点才算候选，`/soc/framebuffer@...` 不会被误采。
+
+注意：只有 `/chosen` 的**直接**子节点才算候选，`/soc/framebuffer@...` 不会被误采。
+
+帧缓冲若落在 DRAM 窗口内，TTBR1 的 1 GiB Normal block 已经覆盖它；[mm/mod.rs](../../src/kernel/privileged/mm/mod.rs) 的 `map_framebuffer()` 在 aarch64 上只返回既有别名，**不**再调用 `map_huge_page()`。后者会把 1 GiB block 当成"非表"覆盖成空 L2 表，令整段直射区瞬时失效——这是运行期验证抓到的挂死点，不能回退成二次映射。
 
 应用条件（在 [entry.rs](../../src/kernel/privileged/boot/aarch64/entry.rs) 的 `apply_fdt_overrides()` 中）：
 

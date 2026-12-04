@@ -38,6 +38,16 @@ multiboot2_header_start:
     dd HEADER_LENGTH
     dd -(MULTIBOOT2_MAGIC + MULTIBOOT2_ARCH_I386 + HEADER_LENGTH)
 
+    ; 帧缓冲请求 tag (type 5): 请引导器设置线性帧缓冲并回传 type 8.
+    ; width/height/depth 全 0 = 不指定偏好, 由 GRUB gfxmode / UEFI GOP 决定.
+    dw 5
+    dw 0
+    dd 20
+    dd 0
+    dd 0
+    dd 0
+    dd 0
+
     dw 0
     dw 0
     dd 8

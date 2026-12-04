@@ -953,33 +953,47 @@ impl Default for PageTableEntry {
 /// 这不会阻止像素正常显示；WC 优化将在 G3 阶段添加。
 #[must_use]
 pub fn map_framebuffer(phys_addr: u64, size: u64) -> *mut u8 {
-    use crate::privileged::mm::get_vmm;
-
-    let vmm = get_vmm();
-
-    let page_2m: u64 = 0x20_0000;
-    let start_page = phys_addr & !(page_2m - 1);
-    let end = phys_addr + size;
-    let end_page = (end + page_2m - 1) & !(page_2m - 1);
-
-    let flags = PageFlags::PRESENT | PageFlags::WRITABLE | PageFlags::GLOBAL;
-
-    let mut pa = start_page;
-    while pa < end_page {
-        let va = phys_to_virt(pa);
-        match vmm.map_huge_page(VirtAddr(va), PhysAddr(pa), flags, PageSize::Size2M) {
-            Ok(()) => {}
-            Err(e) => {
-                crate::klog_boot_info!(
-                    "[MM] map_framebuffer: FAILED pa={:#X} va={:#X} err={}",
-                    pa,
-                    va,
-                    e
-                );
-            }
-        }
-        pa += page_2m;
+    // aarch64 的 TTBR1 直射区由 `mmu::init` 建立的 1GiB Normal block 覆盖
+    // `[0x4000_0000, 0x8000_0000)` (以及低 1GiB Device 区). 帧缓冲已在其中,
+    // 不能再调用 `map_huge_page` 拆分 1GiB block: `ensure_next_level` 会把
+    // block 描述符当"非表"处理并覆盖成空 L2 表, 导致整段直射区瞬时失效.
+    // 因此这里只返回既有别名, 不做二次映射.
+    #[cfg(target_arch = "aarch64")]
+    {
+        let _ = size;
+        phys_to_virt(phys_addr) as *mut u8
     }
 
-    phys_to_virt(phys_addr) as *mut u8
+    #[cfg(target_arch = "x86_64")]
+    {
+        use crate::privileged::mm::get_vmm;
+
+        let vmm = get_vmm();
+
+        let page_2m: u64 = 0x20_0000;
+        let start_page = phys_addr & !(page_2m - 1);
+        let end = phys_addr + size;
+        let end_page = (end + page_2m - 1) & !(page_2m - 1);
+
+        let flags = PageFlags::PRESENT | PageFlags::WRITABLE | PageFlags::GLOBAL;
+
+        let mut pa = start_page;
+        while pa < end_page {
+            let va = phys_to_virt(pa);
+            match vmm.map_huge_page(VirtAddr(va), PhysAddr(pa), flags, PageSize::Size2M) {
+                Ok(()) => {}
+                Err(e) => {
+                    crate::klog_boot_info!(
+                        "[MM] map_framebuffer: FAILED pa={:#X} va={:#X} err={}",
+                        pa,
+                        va,
+                        e
+                    );
+                }
+            }
+            pa += page_2m;
+        }
+
+        phys_to_virt(phys_addr) as *mut u8
+    }
 }

@@ -71,6 +71,15 @@ impl FramebufferInfo {
     pub fn is_valid(&self) -> bool {
         self.addr != 0 && self.width > 0 && self.height > 0 && self.bpp > 0
     }
+
+    /// 实际扫描区字节数 (`pitch * height`); 溢出或无效时返回 `None`
+    #[must_use]
+    pub fn size(&self) -> Option<u64> {
+        if !self.is_valid() {
+            return None;
+        }
+        u64::from(self.pitch).checked_mul(u64::from(self.height))
+    }
 }
 
 static FB_INFO: OnceLock<FramebufferInfo> = OnceLock::new();

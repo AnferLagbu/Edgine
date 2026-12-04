@@ -99,24 +99,121 @@ pub fn try_get_framebuffer()
 // ============================================================================
 
 /// 根据 Multiboot2 `FramebufferInfo` 中的 bpp 和 RGB 字段位置推断像素格式
-fn infer_pixel_format(bpp: u8, red_pos: u8, green_pos: u8, blue_pos: u8) -> PixelFormat {
+///
+/// 只接受字节对齐的常见布局 (32 位四种通道排列、24 位两种、16 位 5-6-5);
+/// 其余布局返回 `None`, 由调用方 fail-closed, 避免按错误通道写入显存.
+fn infer_pixel_format(
+    bpp: u8,
+    red_pos: u8,
+    green_pos: u8,
+    blue_pos: u8,
+    red_size: u8,
+    green_size: u8,
+    blue_size: u8,
+) -> Option<PixelFormat> {
     match bpp {
-        32 => {
-            if red_pos == 16 && green_pos == 8 && blue_pos == 0 {
-                PixelFormat::Argb8888
-            } else {
-                PixelFormat::Bgra8888
+        32 if red_size == 8 && green_size == 8 && blue_size == 8 => {
+            match (red_pos, green_pos, blue_pos) {
+                (16, 8, 0) => Some(PixelFormat::Argb8888),
+                (8, 16, 24) => Some(PixelFormat::Bgra8888),
+                (0, 8, 16) => Some(PixelFormat::Rgbx8888),
+                (24, 16, 8) => Some(PixelFormat::Xbgr8888),
+                _ => None,
             }
         }
-        24 => {
-            if blue_pos == 0 {
-                PixelFormat::Bgr888
-            } else {
-                PixelFormat::Rgb888
+        24 if red_size == 8 && green_size == 8 && blue_size == 8 => {
+            match (red_pos, green_pos, blue_pos) {
+                (0, 8, 16) => Some(PixelFormat::Rgb888),
+                (16, 8, 0) => Some(PixelFormat::Bgr888),
+                _ => None,
             }
         }
-        16 => PixelFormat::Rgb565,
-        _ => PixelFormat::Bgra8888,
+        16 if red_pos == 11
+            && green_pos == 5
+            && blue_pos == 0
+            && red_size == 5
+            && green_size == 6
+            && blue_size == 5 =>
+        {
+            Some(PixelFormat::Rgb565)
+        }
+        _ => None,
+    }
+}
+
+/// 已校验的引导器帧缓冲描述 (统一 MB2 / DTB simple-framebuffer / PCI DISPI)
+#[derive(Debug, Clone, Copy)]
+struct BootFb {
+    /// 物理起始地址
+    addr: u64,
+    /// 水平像素数
+    width: u32,
+    /// 垂直像素数
+    height: u32,
+    /// 每像素位深
+    bpp: u8,
+    /// 每行字节数
+    pitch: u32,
+    /// 已推断的像素格式
+    format: PixelFormat,
+}
+
+impl BootFb {
+    /// 从 Multiboot2 tag 8 构造; 非 RGB 或布局/行距不合法时返回 `None`
+    fn from_mb2(info: &crate::privileged::boot::multiboot2_fb::FramebufferInfo) -> Option<Self> {
+        if info.fb_type != 1 {
+            return None;
+        }
+        let format = infer_pixel_format(
+            info.bpp,
+            info.red_field_position,
+            info.green_field_position,
+            info.blue_field_position,
+            info.red_mask_size,
+            info.green_mask_size,
+            info.blue_mask_size,
+        )?;
+        let min_pitch = info
+            .width
+            .checked_mul(u32::from(info.bpp) / 8)
+            .filter(|pitch| *pitch > 0)?;
+        if info.pitch < min_pitch || info.size().is_none() {
+            return None;
+        }
+        Some(Self {
+            addr: info.addr,
+            width: info.width,
+            height: info.height,
+            bpp: info.bpp,
+            pitch: info.pitch,
+            format,
+        })
+    }
+
+    /// 从设备树 `/chosen/simple-framebuffer` 构造; 格式在解析阶段已校验
+    fn from_dtb(fb: &crate::privileged::dtb::SimpleFramebuffer) -> Option<Self> {
+        use crate::privileged::dtb::SimpleFbFormat;
+
+        let format = match fb.format {
+            SimpleFbFormat::R5G6B5 => PixelFormat::Rgb565,
+            SimpleFbFormat::A8B8G8R8 => PixelFormat::Rgbx8888,
+            SimpleFbFormat::X8R8G8B8 | SimpleFbFormat::A8R8G8B8 => PixelFormat::Argb8888,
+            SimpleFbFormat::R8G8B8 => PixelFormat::Rgb888,
+            SimpleFbFormat::B8G8R8 => PixelFormat::Bgr888,
+        };
+        Some(Self {
+            addr: fb.addr,
+            width: fb.width,
+            height: fb.height,
+            bpp: u8::try_from(fb.format.bytes_per_pixel() * 8).ok()?,
+            pitch: fb.stride,
+            format,
+        })
+    }
+
+    /// 实际扫描区字节数
+    fn size(&self) -> Option<u64> {
+        u64::from(self.pitch).checked_mul(u64::from(self.height))
     }
 }
 
@@ -152,15 +249,28 @@ const VBE_DISPI_INDEX_ENABLE: u16 = 4;
 /// Bochs VBE DISPI ID 值
 #[cfg(target_arch = "x86_64")]
 const VBE_DISPI_ID5: u16 = 0xB0C5;
-
+/// Bochs DISPI `ENABLE` 位: 启用图形模式
 #[cfg(target_arch = "x86_64")]
-#[derive(Debug, Clone, Copy)]
-struct VgaFbInfo {
-    addr: u64,
-    pitch: u32,
-    width: u32,
-    height: u32,
-    bpp: u8,
+const VBE_DISPI_ENABLED: u16 = 0x01;
+/// Bochs DISPI `ENABLE` 位: 启用线性帧缓冲
+#[cfg(target_arch = "x86_64")]
+const VBE_DISPI_LFB_ENABLED: u16 = 0x40;
+/// 无引导器模式信息时，Bochs/QEMU 回退模式
+#[cfg(target_arch = "x86_64")]
+const BOCHS_FALLBACK_WIDTH: u32 = 1024;
+#[cfg(target_arch = "x86_64")]
+const BOCHS_FALLBACK_HEIGHT: u32 = 768;
+#[cfg(target_arch = "x86_64")]
+const BOCHS_FALLBACK_BPP: u8 = 32;
+
+/// Bochs VBE DISPI MMIO 寄存器区最小长度 (ID..ENABLE 共 5 个 16 位寄存器)
+#[cfg(target_arch = "x86_64")]
+const VBE_DISPI_MMIO_SIZE: u64 = VBE_DISPI_MMIO_BASE + 5 * 2;
+
+/// 判断是否为已知的 Bochs/QEMU 兼容 VGA (避免在真实 GPU 上探 DISPI 端口)
+#[cfg(target_arch = "x86_64")]
+fn is_bochs_compatible(vendor_id: u16, device_id: u16) -> bool {
+    matches!((vendor_id, device_id), (0x1234, 0x1111) | (0x80EE, 0xBEEF))
 }
 
 /// 通过 Bochs DISPI 端口读取 VGA 帧缓冲分辨率
@@ -228,140 +338,377 @@ unsafe fn read_bochs_disp_mode_mmio(mmio_base: u64) -> Option<(u32, u32, u8)> {
     }
 }
 
-/// 通过 PCI 探测 VGA 设备 BAR0 获取帧缓冲信息
+/// 通过 MMIO 编程 Bochs DISPI 为指定图形模式 (仅在引导器未设模式时使用)
+///
+/// # Safety
+///
+/// - `mmio_base` 必须是已知 Bochs/QEMU VGA 的 BAR0 映射地址
+/// - 调用方必须保证 BAR0 覆盖 `VBE_DISPI_MMIO_SIZE`
 #[cfg(target_arch = "x86_64")]
-fn probe_vga_fb_via_pci() -> Option<VgaFbInfo> {
-    let devices = crate::privileged::pci::find_by_class(crate::privileged::pci::CLASS_DISPLAY);
-    for dev in &devices {
-        if dev.subclass_code != 0x00 {
-            crate::klog_info!(
-                Driver,
-                "[DISPLAY] skipping non-VGA display dev {:04X}:{:04X} subclass {:02X}",
-                dev.vendor_id,
-                dev.device_id,
-                dev.subclass_code
-            );
-            continue;
-        }
-        if dev.bar_count == 0 {
-            continue;
-        }
-        let bar0 = &dev.bars[0];
-        if bar0.base_addr == 0 {
-            continue;
-        }
-
-        // 优先 MMIO 路径 (避免 port I/O 开销)
-        let mode = if bar0.base_addr != 0 {
-            // SAFETY: bar0.base_addr 是 PCI BAR0 物理地址, 已通过 PCI 枚举验证.
-            // MMIO 偏移 VBE_DISPI_MMIO_BASE 在 BAR0 范围内.
-            unsafe { read_bochs_disp_mode_mmio(bar0.base_addr) }
-        } else {
-            None
+unsafe fn program_bochs_disp_mode_mmio(
+    mmio_base: u64,
+    width: u32,
+    height: u32,
+    bpp: u8,
+) -> Option<()> {
+    // SAFETY: mmio_base 来自 read_or_program_disp_mode, 已限定为已知
+    // Bochs/QEMU VGA 的 BAR0 基址且尺寸覆盖 VBE_DISPI_MMIO_SIZE; 下面只读写
+    // XRES/YRES/BPP/ENABLE, 最高偏移 0x508 + 2 字节, 不越过 BAR0.
+    unsafe {
+        let base = crate::privileged::mm::phys_to_virt(mmio_base) + VBE_DISPI_MMIO_BASE;
+        let read_reg = |reg: u16| -> u16 {
+            core::ptr::read_volatile((base + u64::from(reg) * 2) as *const u16)
         };
-        // 回退到 port I/O 路径
-        let (width, height, bpp) = mode
-            .or_else(read_bochs_disp_mode)
-            .unwrap_or((1024, 768, 32));
+        let write_reg = |reg: u16, value: u16| {
+            core::ptr::write_volatile((base + u64::from(reg) * 2) as *mut u16, value);
+        };
+        if read_reg(VBE_DISPI_INDEX_ID) < VBE_DISPI_ID5 {
+            return None;
+        }
+        write_reg(
+            VBE_DISPI_INDEX_XRES,
+            crate::privileged::glue::low_u16_from_u32(width),
+        );
+        write_reg(
+            VBE_DISPI_INDEX_YRES,
+            crate::privileged::glue::low_u16_from_u32(height),
+        );
+        write_reg(VBE_DISPI_INDEX_BPP, u16::from(bpp));
+        write_reg(
+            VBE_DISPI_INDEX_ENABLE,
+            VBE_DISPI_ENABLED | VBE_DISPI_LFB_ENABLED,
+        );
+        Some(())
+    }
+}
 
-        let pitch = width * (u32::from(bpp) / 8);
+/// 通过 port I/O 编程 Bochs DISPI 为指定图形模式
+#[cfg(target_arch = "x86_64")]
+fn program_bochs_disp_mode(width: u32, height: u32, bpp: u8) -> Option<()> {
+    // SAFETY: 端口区间与 `read_bochs_disp_mode` 同源; 独占性与配对依据见文件末
+    // 「unsafe 依据单源」段.
+    let port = unsafe { IoPort::new(VBE_DISPI_PORT_INDEX, 3, "vbe-dispi") }.ok()?;
+    port.write_u16(0, VBE_DISPI_INDEX_ID);
+    if port.read_u16(VBE_DISPI_DATA_OFFSET) < VBE_DISPI_ID5 {
+        return None;
+    }
+    port.write_u16(0, VBE_DISPI_INDEX_XRES);
+    port.write_u16(
+        VBE_DISPI_DATA_OFFSET,
+        crate::privileged::glue::low_u16_from_u32(width),
+    );
+    port.write_u16(0, VBE_DISPI_INDEX_YRES);
+    port.write_u16(
+        VBE_DISPI_DATA_OFFSET,
+        crate::privileged::glue::low_u16_from_u32(height),
+    );
+    port.write_u16(0, VBE_DISPI_INDEX_BPP);
+    port.write_u16(VBE_DISPI_DATA_OFFSET, u16::from(bpp));
+    port.write_u16(0, VBE_DISPI_INDEX_ENABLE);
+    port.write_u16(
+        VBE_DISPI_DATA_OFFSET,
+        VBE_DISPI_ENABLED | VBE_DISPI_LFB_ENABLED,
+    );
+    Some(())
+}
 
+/// 通过 PCI 探测 VGA 设备 BAR0 获取帧缓冲信息
+///
+/// 只接受已知 Bochs/QEMU 兼容 VGA; DISPI 未命中时返回 `None` (不再假定
+/// 1024x768x32), 并校验 BAR0 为内存 BAR 且容量覆盖实际扫描区, 避免把真实
+/// GPU 的 MMIO/VRAM 当线性帧缓冲写入.
+#[cfg(target_arch = "x86_64")]
+fn probe_vga_fb_via_pci() -> Option<BootFb> {
+    let devices = crate::privileged::pci::find_by_class(crate::privileged::pci::CLASS_DISPLAY);
+    devices.iter().find_map(probe_bochs_vga_device)
+}
+
+/// 探测单个显示设备: 只接受已知 Bochs/QEMU VGA, 其余记录原因后跳过.
+#[cfg(target_arch = "x86_64")]
+fn probe_bochs_vga_device(dev: &crate::privileged::pci::PciDevice) -> Option<BootFb> {
+    if dev.subclass_code != 0x00 {
         crate::klog_info!(
             Driver,
-            "VGA via PCI {:02X}:{:02X}.{} BAR0=0x{:X} size=0x{:X} {}x{}x{}",
-            dev.bus,
-            dev.device,
-            dev.function,
-            bar0.base_addr,
-            bar0.size,
+            "[DISPLAY] skipping non-VGA display dev {:04X}:{:04X} subclass {:02X}",
+            dev.vendor_id,
+            dev.device_id,
+            dev.subclass_code
+        );
+        return None;
+    }
+    if !is_bochs_compatible(dev.vendor_id, dev.device_id) {
+        crate::klog_info!(
+            Driver,
+            "[DISPLAY] skipping non-Bochs display dev {:04X}:{:04X}",
+            dev.vendor_id,
+            dev.device_id
+        );
+        return None;
+    }
+    if dev.bar_count == 0 {
+        return None;
+    }
+    let bar0 = &dev.bars[0];
+    if bar0.base_addr == 0
+        || !matches!(
+            bar0.bar_type,
+            crate::privileged::pci::BarType::Memory32 | crate::privileged::pci::BarType::Memory64
+        )
+    {
+        return None;
+    }
+
+    // 优先 MMIO 路径; BAR 太小时不读, 避免越过映射区. 标准 QEMU VGA 的
+    // DISPI 寄存器只在 port I/O 暴露, MMIO 窗口不一定实现, 故两条路径互为回退.
+    let mmio_ok = bar0.size >= VBE_DISPI_MMIO_SIZE;
+    let (width, height, bpp, programmed) = read_or_program_disp_mode(dev, bar0.base_addr, mmio_ok)?;
+    if programmed {
+        crate::klog_info!(
+            Driver,
+            "VGA via PCI DISPI programmed to {}x{}x{}",
             width,
             height,
             bpp
         );
+    }
+    let (pitch, format) = validate_vga_mode(bar0, width, height, bpp)?;
 
-        return Some(VgaFbInfo {
-            addr: bar0.base_addr,
-            pitch,
+    crate::klog_info!(
+        Driver,
+        "VGA via PCI {:02X}:{:02X}.{} BAR0=0x{:X} size=0x{:X} {}x{}x{}",
+        dev.bus,
+        dev.device,
+        dev.function,
+        bar0.base_addr,
+        bar0.size,
+        width,
+        height,
+        bpp
+    );
+
+    Some(BootFb {
+        addr: bar0.base_addr,
+        width,
+        height,
+        bpp,
+        pitch,
+        format,
+    })
+}
+
+/// 读取当前 DISPI 模式; 引导器未设模式时按 Bochs 约定编程一个安全模式.
+///
+/// 返回 `(width, height, bpp, programmed)`; 未编程或回读失败返回 `None`.
+/// 这不是 GPU 驱动: 只对已知 Bochs/QEMU 兼容设备生效.
+#[cfg(target_arch = "x86_64")]
+fn read_or_program_disp_mode(
+    dev: &crate::privileged::pci::PciDevice,
+    bar0_base: u64,
+    mmio_ok: bool,
+) -> Option<(u32, u32, u8, bool)> {
+    let mode = if mmio_ok {
+        // SAFETY: bar0_base 是已知 Bochs/QEMU VGA 的内存 BAR0 物理地址,
+        // 且 BAR0 尺寸已覆盖 DISPI 寄存器区 (最高偏移 0x508 + 2 字节).
+        unsafe { read_bochs_disp_mode_mmio(bar0_base) }
+    } else {
+        None
+    };
+    if let Some(mode) = mode.or_else(read_bochs_disp_mode) {
+        return Some((mode.0, mode.1, mode.2, false));
+    }
+
+    let programmed = if mmio_ok {
+        // SAFETY: bar0_base 是已知 Bochs/QEMU VGA 的 BAR0 物理基址, 且
+        // mmio_ok 已保证 BAR0 尺寸覆盖 DISPI 寄存器区; 写入不越过 0x50A.
+        unsafe {
+            program_bochs_disp_mode_mmio(
+                bar0_base,
+                BOCHS_FALLBACK_WIDTH,
+                BOCHS_FALLBACK_HEIGHT,
+                BOCHS_FALLBACK_BPP,
+            )
+        }
+    } else {
+        None
+    };
+    let programmed = programmed.or_else(|| {
+        program_bochs_disp_mode(
+            BOCHS_FALLBACK_WIDTH,
+            BOCHS_FALLBACK_HEIGHT,
+            BOCHS_FALLBACK_BPP,
+        )
+    });
+    if programmed.is_none() {
+        crate::klog_drv_warn!(
+            "[DISPLAY] Bochs DISPI not programmable on {:04X}:{:04X}; skipping",
+            dev.vendor_id,
+            dev.device_id
+        );
+        return None;
+    }
+
+    let readback = if mmio_ok {
+        // SAFETY: bar0_base 是已知 Bochs/QEMU VGA 的 BAR0 物理基址, 且
+        // mmio_ok 已保证 BAR0 尺寸覆盖 DISPI 寄存器区; 只读取 0x50A 以内.
+        unsafe { read_bochs_disp_mode_mmio(bar0_base) }
+    } else {
+        None
+    };
+    if let Some((width, height, bpp)) = readback.or_else(read_bochs_disp_mode) {
+        Some((width, height, bpp, true))
+    } else {
+        crate::klog_drv_warn!(
+            "[DISPLAY] Bochs DISPI mode readback failed on {:04X}:{:04X}; skipping",
+            dev.vendor_id,
+            dev.device_id
+        );
+        None
+    }
+}
+
+/// 校验 DISPI 模式的 BAR 容量与像素布局, 返回 `(pitch, format)`.
+#[cfg(target_arch = "x86_64")]
+fn validate_vga_mode(
+    bar0: &crate::privileged::pci::PciBar,
+    width: u32,
+    height: u32,
+    bpp: u8,
+) -> Option<(u32, PixelFormat)> {
+    if !bpp.is_multiple_of(8) {
+        return None;
+    }
+    let pitch = width.checked_mul(u32::from(bpp) / 8)?;
+    let fb_size = u64::from(pitch).checked_mul(u64::from(height))?;
+    if bar0.size < fb_size || bar0.base_addr.checked_add(fb_size).is_none() {
+        crate::klog_drv_warn!(
+            "[DISPLAY] BAR0 too small for {}x{}x{}: size=0x{:X} need=0x{:X}",
             width,
             height,
             bpp,
-        });
+            bar0.size,
+            fb_size
+        );
+        return None;
     }
-    None
+    infer_pixel_format(bpp, 16, 8, 0, 8, 8, 8).map(|format| (pitch, format))
 }
 
 // ============================================================================
 // 初始化函数
 // ============================================================================
 
+/// 来源 1: Multiboot2 tag 8 (x86_64 GRUB boot).
+fn probe_mb2_framebuffer() -> Option<BootFb> {
+    let info = crate::privileged::boot::multiboot2_fb::get_framebuffer_info()?;
+    if !info.is_valid() {
+        return None;
+    }
+    if let Some(fb) = BootFb::from_mb2(info) {
+        crate::klog_boot_info!(
+            "[DISPLAY] got framebuffer from Multiboot2: {}x{}x{} @ 0x{:X}",
+            fb.width,
+            fb.height,
+            fb.bpp,
+            fb.addr
+        );
+        Some(fb)
+    } else {
+        crate::klog_drv_warn!(
+            "[DISPLAY] Multiboot2 framebuffer layout unsupported ({}x{}x{}, RGB {}/{}/{}); skipping",
+            info.width,
+            info.height,
+            info.bpp,
+            info.red_field_position,
+            info.green_field_position,
+            info.blue_field_position
+        );
+        None
+    }
+}
+
+/// 来源 2: DTB `/chosen/simple-framebuffer` (aarch64 U-Boot boot).
+fn probe_dtb_framebuffer() -> Option<BootFb> {
+    let info = crate::privileged::dtb::framebuffer()?;
+    if let Some(fb) = BootFb::from_dtb(&info) {
+        crate::klog_boot_info!(
+            "[DISPLAY] got framebuffer from DTB simple-framebuffer: {}x{}x{} @ 0x{:X} stride={}",
+            fb.width,
+            fb.height,
+            fb.bpp,
+            fb.addr,
+            fb.pitch
+        );
+        Some(fb)
+    } else {
+        crate::klog_drv_warn!(
+            "[DISPLAY] DTB simple-framebuffer unsupported format {:?}; skipping",
+            info.format
+        );
+        None
+    }
+}
+
+/// 来源 3: PCI Bochs/QEMU DISPI (x86_64 `-kernel` boot).
+#[cfg(target_arch = "x86_64")]
+fn probe_pci_framebuffer() -> Option<BootFb> {
+    let fb = probe_vga_fb_via_pci()?;
+    crate::klog_boot_info!(
+        "[DISPLAY] got framebuffer from PCI DISPI: {}x{}x{} @ 0x{:X}",
+        fb.width,
+        fb.height,
+        fb.bpp,
+        fb.addr
+    );
+    Some(fb)
+}
+
+/// 按优先级选择引导器交接的帧缓冲.
+fn probe_boot_framebuffer() -> Option<BootFb> {
+    #[cfg(target_arch = "x86_64")]
+    let fb = probe_mb2_framebuffer()
+        .or_else(probe_dtb_framebuffer)
+        .or_else(probe_pci_framebuffer);
+    #[cfg(not(target_arch = "x86_64"))]
+    let fb = probe_mb2_framebuffer().or_else(probe_dtb_framebuffer);
+    fb
+}
+
 /// 初始化显示子系统
 ///
-/// Phase G1: 连接真实 LFB，在 QEMU GTK 窗口显示蓝色像素。
+/// 按以下优先级消费引导器已经设置好的线性帧缓冲:
+/// 1. Multiboot2 tag 8 (x86_64 GRUB/UEFI GOP 或 VBE 交接)
+/// 2. 设备树 `/chosen/simple-framebuffer` (aarch64 U-Boot/UEFI GOP 交接)
+/// 3. PCI Bochs/QEMU DISPI 探测 (x86_64 `-kernel` 启动回退)
 ///
-/// 流程:
-/// 1. 首先尝试从 Multiboot2 获取帧缓冲信息（GRUB 启动时可用）
-/// 2. 若不可用，回退到 PCI + Bochs DISPI 探测（QEMU -kernel 启动）
-/// 3. 将物理地址映射到内核虚拟地址空间
-/// 4. 推断像素格式
-/// 5. 创建 Framebuffer 实例并自检
+/// 内核不初始化显示控制器, 只校验描述、映射显存并创建 `Framebuffer`/`GfxConsole`.
+///
 /// # Errors
-/// 未找到可用帧缓冲或创建 Framebuffer 失败时返回 Err。
+/// 未找到可用帧缓冲或创建 `Framebuffer` 失败时返回 `Err`.
 pub fn display_init() -> infra::Result<()> {
     crate::klog_boot_info!("[DISPLAY] display_init: probing framebuffer");
 
-    // ── 方案 A: Multiboot2 tag 8 (GRUB boot) ──
-    let fb_info = match crate::privileged::boot::multiboot2_fb::get_framebuffer_info() {
-        Some(info) if info.is_valid() => {
-            crate::klog_boot_info!(
-                "[DISPLAY] got framebuffer from Multiboot2: {}x{}x{} @ 0x{:X}",
-                info.width,
-                info.height,
-                info.bpp,
-                info.addr
-            );
-            Some((info.addr, info.width, info.height, info.bpp, info.pitch))
-        }
-        _ => {
-            crate::klog_drv_warn!(
-                "[DISPLAY] no Multiboot2 framebuffer tag, falling back to PCI probe"
-            );
-            None
-        }
-    };
-
-    // ── 方案 B: PCI VGA BAR0 probing (QEMU -kernel boot, x86 only) ──
-    // Multiboot2 tag 缺失时 x86_64 回落到 PCI 探测; aarch64 无该来源.
-    #[cfg(target_arch = "x86_64")]
-    let fb_info = match fb_info {
-        Some(info) => Some(info),
-        None => probe_vga_fb_via_pci()
-            .map(|info| (info.addr, info.width, info.height, info.bpp, info.pitch)),
-    };
-
-    #[cfg(target_arch = "x86_64")]
-    let Some((fb_addr, width, height, bpp, pitch)) = fb_info else {
-        crate::klog_drv_warn!("[DISPLAY] no VGA device found via PCI");
+    let Some(fb) = probe_boot_framebuffer() else {
+        crate::klog_drv_warn!("[DISPLAY] no usable framebuffer from MB2/DTB/PCI; display disabled");
         return Ok(());
     };
-    #[cfg(not(target_arch = "x86_64"))]
-    let Some((fb_addr, width, height, bpp, pitch)) = fb_info else {
-        crate::klog_drv_warn!("[DISPLAY] no framebuffer info on non-x86 platform");
+    let Some(fb_size) = fb.size() else {
+        crate::klog_drv_warn!("[DISPLAY] framebuffer size overflow; display disabled");
         return Ok(());
     };
+    if fb.addr.checked_add(fb_size).is_none() {
+        crate::klog_drv_warn!("[DISPLAY] framebuffer address overflow; display disabled");
+        return Ok(());
+    }
 
-    let fb_size = u64::from(pitch) * u64::from(height);
-
-    FB_PHYS_ADDR.store(fb_addr, core::sync::atomic::Ordering::Release);
+    FB_PHYS_ADDR.store(fb.addr, core::sync::atomic::Ordering::Release);
     FB_PHYS_SIZE.store(fb_size, core::sync::atomic::Ordering::Release);
 
-    let _virt_addr = crate::privileged::mm::map_framebuffer(fb_addr, fb_size);
-
-    let format = infer_pixel_format(bpp, 16, 8, 0);
+    let _virt_addr = crate::privileged::mm::map_framebuffer(fb.addr, fb_size);
 
     // SAFETY: 帧缓冲物理地址来自 bootloader, 已由 map_framebuffer 建高半区直射区别名
     let fb_iomem = unsafe {
         IoMem::new(
-            PhysAddr(fb_addr),
+            PhysAddr(fb.addr),
             crate::privileged::glue::usize_from_u64(fb_size),
             "fb",
         )
@@ -370,20 +717,20 @@ pub fn display_init() -> infra::Result<()> {
 
     let font = font::default_font();
     let self_test_failures = GLOBAL_FRAMEBUFFER.with_mut(|opt| {
-        let mut fb = Framebuffer::new(fb_iomem, width, height, pitch, format);
-        let _ = fb.init();
-        let failures = self_test::framebuffer_self_test(&mut fb, font);
-        *opt = Some(fb);
+        let mut framebuffer = Framebuffer::new(fb_iomem, fb.width, fb.height, fb.pitch, fb.format);
+        let _ = framebuffer.init();
+        let failures = self_test::framebuffer_self_test(&mut framebuffer, font);
+        *opt = Some(framebuffer);
         failures
     });
 
     crate::klog_info!(
         Driver,
         "[DISPLAY] OK: {}x{}x{} @ 0x{:X}",
-        width,
-        height,
-        bpp,
-        fb_addr
+        fb.width,
+        fb.height,
+        fb.bpp,
+        fb.addr
     );
     if self_test_failures == 0 {
         crate::klog_info!(Driver, "[DISPLAY] self-test: ALL PASSED");
@@ -394,7 +741,7 @@ pub fn display_init() -> infra::Result<()> {
     // 控制台必须在帧缓冲锁外初始化: klog 的图形输出会获取该锁, 若仍在
     // `GLOBAL_FRAMEBUFFER.with_mut` 内初始化并打日志, 会形成同核自旋死锁.
     let console = alloc::boxed::Box::new(crate::privileged::console::gfx_console::GfxConsole::new(
-        width, height, font,
+        fb.width, fb.height, font,
     ));
     crate::privileged::console::gfx_console_init(alloc::boxed::Box::leak(console));
     crate::klog_info!(Driver, "[DISPLAY] GfxConsole initialized");
@@ -402,7 +749,7 @@ pub fn display_init() -> infra::Result<()> {
     crate::privileged::egdf::egdf_register_driver(
         "vga-display",
         crate::privileged::egdf::EGDFProto::Other,
-        Some(fb_addr),
+        Some(fb.addr),
         None,
         alloc::boxed::Box::new(DisplayDriver),
     );
@@ -462,3 +809,56 @@ pub fn display_probe_controllers() {
 //   boot_interrupt_timer_init 阶段完成 secondary_cpu_bringup(), 互斥依据是
 //   「唯一消费者 + 仅 BSP 启动期探测」而非「单核」.
 // (R11) 本地 port_outw/port_inw 原语已删除, 端口访问统一经 IoPort 代理.
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn infer_32bpp_channel_layouts() {
+        assert_eq!(
+            infer_pixel_format(32, 16, 8, 0, 8, 8, 8),
+            Some(PixelFormat::Argb8888)
+        );
+        assert_eq!(
+            infer_pixel_format(32, 8, 16, 24, 8, 8, 8),
+            Some(PixelFormat::Bgra8888)
+        );
+        assert_eq!(
+            infer_pixel_format(32, 0, 8, 16, 8, 8, 8),
+            Some(PixelFormat::Rgbx8888)
+        );
+        assert_eq!(
+            infer_pixel_format(32, 24, 16, 8, 8, 8, 8),
+            Some(PixelFormat::Xbgr8888)
+        );
+    }
+
+    #[test]
+    fn infer_24bpp_and_16bpp_layouts() {
+        assert_eq!(
+            infer_pixel_format(24, 0, 8, 16, 8, 8, 8),
+            Some(PixelFormat::Rgb888)
+        );
+        assert_eq!(
+            infer_pixel_format(24, 16, 8, 0, 8, 8, 8),
+            Some(PixelFormat::Bgr888)
+        );
+        assert_eq!(
+            infer_pixel_format(16, 11, 5, 0, 5, 6, 5),
+            Some(PixelFormat::Rgb565)
+        );
+    }
+
+    #[test]
+    fn infer_rejects_unaligned_or_unknown_layouts() {
+        // 32bpp 但通道位置不是字节对齐的常见排列
+        assert_eq!(infer_pixel_format(32, 8, 16, 24, 10, 10, 10), None);
+        // 24bpp 红蓝互换之外的非常见排列
+        assert_eq!(infer_pixel_format(24, 8, 16, 0, 8, 8, 8), None);
+        // 16bpp 非 5-6-5
+        assert_eq!(infer_pixel_format(16, 10, 5, 0, 5, 5, 5), None);
+        // 未支持的位深
+        assert_eq!(infer_pixel_format(8, 0, 0, 0, 8, 8, 8), None);
+    }
+}

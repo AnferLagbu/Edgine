@@ -630,8 +630,13 @@ iso: all user
 	cp $(USER_CPIO) $(ISODIR)/boot/initramfs.cpio
 	echo 'set timeout=0' > $(ISODIR)/boot/grub/grub.cfg
 	echo 'set default=0' >> $(ISODIR)/boot/grub/grub.cfg
+	echo 'insmod all_video' >> $(ISODIR)/boot/grub/grub.cfg
+	echo 'insmod gfxterm' >> $(ISODIR)/boot/grub/grub.cfg
+	echo 'set gfxmode=auto' >> $(ISODIR)/boot/grub/grub.cfg
+	echo 'terminal_output gfxterm' >> $(ISODIR)/boot/grub/grub.cfg
 	echo '' >> $(ISODIR)/boot/grub/grub.cfg
 	echo 'menuentry "Edgine" {' >> $(ISODIR)/boot/grub/grub.cfg
+	echo '    set gfxpayload=keep' >> $(ISODIR)/boot/grub/grub.cfg
 	echo '    multiboot2 /boot/kernel.bin' >> $(ISODIR)/boot/grub/grub.cfg
 	echo '    module2 /boot/initramfs.cpio initramfs' >> $(ISODIR)/boot/grub/grub.cfg
 	echo '}' >> $(ISODIR)/boot/grub/grub.cfg
@@ -831,8 +836,13 @@ test-unit: $(ARCH_BUILD_DIR)/kernel_test.bin user
 	@cp $(USER_BUILD_DIR)/httpsrv.bin $(ISODIR)/bin/httpsrv
 	@echo 'set timeout=0' > $(ISODIR)/boot/grub/grub.cfg
 	@echo 'set default=0' >> $(ISODIR)/boot/grub/grub.cfg
+	@echo 'insmod all_video' >> $(ISODIR)/boot/grub/grub.cfg
+	@echo 'insmod gfxterm' >> $(ISODIR)/boot/grub/grub.cfg
+	@echo 'set gfxmode=auto' >> $(ISODIR)/boot/grub/grub.cfg
+	@echo 'terminal_output gfxterm' >> $(ISODIR)/boot/grub/grub.cfg
 	@echo '' >> $(ISODIR)/boot/grub/grub.cfg
 	@echo 'menuentry "Edgine Test" {' >> $(ISODIR)/boot/grub/grub.cfg
+	@echo '    set gfxpayload=keep' >> $(ISODIR)/boot/grub/grub.cfg
 	@echo '    multiboot2 /boot/kernel.bin' >> $(ISODIR)/boot/grub/grub.cfg
 	@echo '}' >> $(ISODIR)/boot/grub/grub.cfg
 	@grub2-mkrescue -o $(ARCH_BUILD_DIR)/edgine_test.iso $(ISODIR) 2>/dev/null
@@ -909,8 +919,13 @@ test-chaos: $(ARCH_BUILD_DIR)/kernel_chaos.bin user
 	@cp $(USER_BUILD_DIR)/httpsrv.bin $(ISODIR)/bin/httpsrv
 	@echo 'set timeout=0' > $(ISODIR)/boot/grub/grub.cfg
 	@echo 'set default=0' >> $(ISODIR)/boot/grub/grub.cfg
+	@echo 'insmod all_video' >> $(ISODIR)/boot/grub/grub.cfg
+	@echo 'insmod gfxterm' >> $(ISODIR)/boot/grub/grub.cfg
+	@echo 'set gfxmode=auto' >> $(ISODIR)/boot/grub/grub.cfg
+	@echo 'terminal_output gfxterm' >> $(ISODIR)/boot/grub/grub.cfg
 	@echo '' >> $(ISODIR)/boot/grub/grub.cfg
 	@echo 'menuentry "Edgine Chaos Test" {' >> $(ISODIR)/boot/grub/grub.cfg
+	@echo '    set gfxpayload=keep' >> $(ISODIR)/boot/grub/grub.cfg
 	@echo '    multiboot2 /boot/kernel.bin' >> $(ISODIR)/boot/grub/grub.cfg
 	@echo '}' >> $(ISODIR)/boot/grub/grub.cfg
 	@grub2-mkrescue -o $(ARCH_BUILD_DIR)/edgine_chaos.iso $(ISODIR) 2>/dev/null

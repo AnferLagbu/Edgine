@@ -257,6 +257,11 @@ unsafe fn apply_fdt_overrides() -> Option<dtb::DtbInfo> {
             dtb::set_initrd_region(start, end - start);
         }
 
+        // 持久化引导器交接的线性帧缓冲; display_init 在 PMM 就绪后消费.
+        if let Some(fb) = info.framebuffer {
+            dtb::set_framebuffer(fb);
+        }
+
         // Device 窗口仅覆盖 [0, 0x4000_0000); 越界基址一律忽略, 沿用默认值.
         if let Some(pa) = info.uart_base.filter(|pa| *pa < DEVICE_WINDOW_END) {
             uart::set_base(pa);

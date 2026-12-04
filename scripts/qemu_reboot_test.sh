@@ -73,7 +73,12 @@ prepare_x86_grub_iso() {
     cat > "$idir/boot/grub/grub.cfg" <<'GEOF'
 set timeout=0
 set default=0
+insmod all_video
+insmod gfxterm
+set gfxmode=auto
+terminal_output gfxterm
 menuentry "Edgine" {
+    set gfxpayload=keep
     multiboot2 /boot/kernel.bin
     module2 /boot/reboottest.cpio initramfs
 }

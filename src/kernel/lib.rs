@@ -744,6 +744,19 @@ fn boot_memory_init() {
     if let Some((base, size)) = crate::privileged::boot::multiboot2_info_region() {
         let _ = crate::privileged::mm::pmm::pmm_early_reserve(base, size, "mb2-info");
     }
+    // 引导器交接的帧缓冲区: GRUB/UEFI GOP 与 U-Boot simple-framebuffer 都可能把它
+    // 放在平坦 RAM 内; 不预留就会被 buddy 分配出去并覆写. 若地址在 `mem_size` 外
+    // (如 QEMU 常见的 0x8000_0000), 预留为空操作, 由启动页表直接映射.
+    #[cfg(target_arch = "x86_64")]
+    if let Some(fb) = crate::privileged::boot::multiboot2_fb::get_framebuffer_info()
+        && let Some(size) = fb.size()
+    {
+        let _ = crate::privileged::mm::pmm::pmm_early_reserve(fb.addr, size, "framebuffer");
+    }
+    #[cfg(target_arch = "aarch64")]
+    if let Some(fb) = crate::privileged::dtb::framebuffer() {
+        let _ = crate::privileged::mm::pmm::pmm_early_reserve(fb.addr, fb.reg_size, "framebuffer");
+    }
 
     // 3. VMM — 虚拟内存管理器初始化 (必须在PMM之后)
     crate::privileged::mm::vmm::vmm_init();
