@@ -118,8 +118,10 @@ impl Default for NumaMempolicy {
 
 impl NumaMempolicy {
     /// 构造默认内存策略 (Default 模式 / 空节点掩码 / 交织索引归零)
+    ///
+    /// 常量上下文可用, 供内核默认策略静态实例 (`DEFAULT_ALLOC_POLICY`) 初始化.
     #[must_use]
-    pub fn new() -> Self {
+    pub const fn new() -> Self {
         Self {
             mode: IrqSpinLock::new(NumaPolicy::Default),
             nodemask: IrqSpinLock::new(0),
@@ -358,7 +360,13 @@ impl NumaTopology {
         self.nodes.lock().clone()
     }
 
-    /// 选择最佳分配节点
+    /// 选择最佳分配节点 — 按策略把当前 CPU 映射到目标节点
+    ///
+    /// P-09.4 起有生产调用方: `functions::mm::memory_pressure::PressureAwareAllocPolicy`
+    /// 的 `select_numa_node` 在 PMM `alloc_pages` 的分配决策前调用本函数; 单节点/未初始化
+    /// 拓扑由调用方直接返回 `None`, 不进入本函数. 节点内的按节点空闲链表分配 (per-node
+    /// PMM 分区) 尚未实装, 故本函数当前只决定 `AllocContext::preferred_node`, 不改变页框
+    /// 实际取自哪一分区.
     pub fn best_alloc_node(&self, policy: &NumaMempolicy, current_cpu: u32) -> u32 {
         let current_node = self.cpu_to_node(current_cpu);
 
@@ -408,6 +416,23 @@ pub fn numa_init(total_memory: u64, num_cpus: u32) {
 #[must_use]
 pub fn numa_topology() -> &'static NumaTopology {
     &NUMA_TOPOLOGY
+}
+
+/// 内核默认 NUMA 分配策略 — 无任务级 `set_mempolicy` 时的节点选择依据
+///
+/// 语义等价 Linux 系统默认 `MPOL_DEFAULT`: 从当前 CPU 所在节点分配. 本实例只读,
+/// 不承载运行期写入 (任务级策略仍由 `Process::numa_policy` 持有); 分配路径经
+/// `best_alloc_node` 消费, 单节点拓扑下由调用方短路, 不会进入本策略.
+static DEFAULT_ALLOC_POLICY: NumaMempolicy = NumaMempolicy::new();
+
+/// 获取内核默认分配策略 (只读)
+///
+/// 供 `functions::mm::memory_pressure` 的 `select_numa_node` 在 PMM 分配决策前
+/// 调用 `NumaTopology::best_alloc_node`; 节点选择的策略来源与状态归属留在
+/// privileged (DECISION-J), functions 只读消费.
+#[must_use]
+pub fn default_alloc_policy() -> &'static NumaMempolicy {
+    &DEFAULT_ALLOC_POLICY
 }
 
 /// NUMA 是否已初始化
@@ -492,10 +517,13 @@ pub fn sys_getcpu(cpu_ptr: u64, node_ptr: u64, tcache_ptr: u64) -> i64 {
 
 /// 两级 NUMA 策略查询: `addr` 所在 VMA 的 VMA 级策略优先, 回退进程级策略
 ///
-/// SIMPLIFIED: 当前无分配侧消费方 — PMM 为单一全局 buddy (无 per-node 分区),
-/// `pmm.rs` 分配路径未消费 NUMA 策略; 本函数仅作为 `mbind` 策略落地的查询入口.
-/// 影响面: 查询结果暂不影响实际页分配节点. 何时需扩展: PMM 引入 per-node 分区后,
-/// 由分配决策路径 (`alloc_trait`) 消费本函数.
+/// SIMPLIFIED: 分配路径目前只消费**内核默认策略** (`best_alloc_node` +
+/// `default_alloc_policy`, P-09.4), 本函数代表的任务级 (`set_mempolicy`) / VMA 级
+/// (`mbind`) 策略尚未被分配决策消费. 阻塞项: PMM 为单一全局 buddy (无 per-node 分区),
+/// 且分配上下文不能安全取 `PROCESS_TABLE`/mm 锁 (分配可在任意持锁点发生).
+/// 影响面: 任务级与 VMA 级策略当前只可查询 (`sys_get_mempolicy` / 本函数), 不改变取页节点.
+/// 何时需扩展: PMM 引入 per-node 分区, 且进程级节点提示改为无锁缓存 (`Process` 内原子字段)
+/// 后, 由 `alloc_trait` 的 `select_numa_node` 消费本函数.
 pub fn effective_policy_for(addr: usize) -> Option<NumaRangePolicy> {
     if let Some(mm) = crate::privileged::mm::vma_get_current_mm()
         && let Some(p) = mm.numa_policy_at(addr)

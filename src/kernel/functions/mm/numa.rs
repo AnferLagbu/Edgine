@@ -37,8 +37,10 @@ use crate::privileged::syscall::Errno;
 /// SIMPLIFIED: `flags` 仅校验保留位 (`MPOL_MF_VALID` = 0xF), `MPOL_MF_MOVE` /
 /// `MPOL_MF_MOVE_ALL` 的"迁移已触达页"能力不实现 (无页迁移机制) — 不报错也不迁移;
 /// `maxnode > 64` 仅取低 64 位 (节点空间上限 `MAX_NUMA_NODES` = 8).
-/// 影响面: 策略仅写入 VMA 供查询, 已触达页不发生节点迁移. 何时需扩展: PMM 引入
-/// per-node 分区 + 页迁移后, 由分配路径消费策略并实现 MOVE 语义.
+/// 影响面: 策略写入 VMA 供查询; 分配路径目前只消费内核默认策略 (P-09.4
+/// `select_numa_node` → `best_alloc_node`), 不消费本处 VMA 级策略, 已触达页不发生
+/// 节点迁移. 何时需扩展: PMM 引入 per-node 分区 + 页迁移, 并让分配上下文拿到
+/// 可无锁读取的进程/VMA 节点提示后, 由分配路径消费策略并实现 MOVE 语义.
 #[must_use]
 pub fn mbind_syscall(
     addr: u64,

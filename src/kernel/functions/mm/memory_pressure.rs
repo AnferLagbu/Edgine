@@ -104,7 +104,19 @@ pub fn is_pressure_emergency() -> bool {
 // T-02: 压力感知分配策略 — functions 层策略主体
 // ============================================================================
 
+use super::numa::{NumaTopology, default_alloc_policy, numa_topology};
 use crate::privileged::mm::alloc_trait::{AllocContext, AllocDecision, FrameAllocDecision};
+
+/// 多节点拓扑下的分配节点提示 — 用内核默认策略 (`MPOL_DEFAULT`) 把当前 CPU 映射到节点
+///
+/// 调用方须先用 `NumaTopology::num_nodes` 短路单节点/未初始化拓扑; 单节点下返回
+/// `None`, 与接线前的分配行为一致. 真正的按节点取页 (per-node PMM 分区) 是后续前置,
+/// 本函数只提供 `preferred_node` 决策输入.
+fn numa_node_hint(topology: &NumaTopology, current_cpu: u32) -> Option<u8> {
+    let node = topology.best_alloc_node(default_alloc_policy(), current_cpu);
+    // `MAX_NUMA_NODES` = 8, 节点号恒在 u8 范围内
+    u8::try_from(node).ok()
+}
 
 /// 压力感知分配策略 — functions 层安全实现
 ///
@@ -149,8 +161,13 @@ impl FrameAllocDecision for PressureAwareAllocPolicy {
     }
 
     fn select_numa_node(&self, _ctx: AllocContext) -> Option<u8> {
-        // 当前单节点系统, 不做 NUMA 选择
-        None
+        let topology = numa_topology();
+        // P-09.4: 单节点/未初始化拓扑不产生节点偏好 —— 不读 CPU 索引、不取拓扑锁,
+        // 分配行为与接线前逐位一致.
+        if topology.num_nodes() <= 1 {
+            return None;
+        }
+        numa_node_hint(topology, crate::privileged::smp::current_cpu_index())
     }
 }
 
@@ -164,4 +181,49 @@ impl FrameAllocDecision for PressureAwareAllocPolicy {
 pub fn register_pressure_aware_policy() -> Result<(), AlreadyRegistered> {
     static POLICY: PressureAwareAllocPolicy = PressureAwareAllocPolicy;
     crate::privileged::mm::register_alloc_decision(&POLICY).map_err(|_| AlreadyRegistered)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{AllocContext, FrameAllocDecision, PressureAwareAllocPolicy, numa_node_hint};
+    use crate::functions::mm::numa::{NumaNode, NumaTopology, numa_topology};
+    use crate::privileged::mm::PAGE_SIZE;
+    use core::sync::atomic::Ordering;
+
+    fn alloc_ctx() -> AllocContext {
+        AllocContext {
+            requested_pages: 1,
+            free_pages: 64,
+            total_pages: 256,
+            pressure_level: 0,
+            preferred_node: None,
+        }
+    }
+
+    /// 单节点/未初始化拓扑: `select_numa_node` 必须返回 `None`, 分配行为不变.
+    #[test]
+    fn select_numa_node_returns_none_on_single_node_topology() {
+        let topology = numa_topology();
+        assert!(
+            topology.num_nodes() <= 1,
+            "内核单测进程内全局拓扑应为单节点或未初始化"
+        );
+        assert_eq!(PressureAwareAllocPolicy.select_numa_node(alloc_ctx()), None);
+    }
+
+    /// 多节点拓扑: 默认策略把 CPU 映射到其所在节点.
+    #[test]
+    fn numa_node_hint_follows_cpu_node_on_multi_node_topology() {
+        let topology = NumaTopology::new();
+        topology.init_uma(PAGE_SIZE * 8, 2);
+        let mut node = NumaNode::new(1);
+        node.cpus.push(2);
+        node.memory_size = PAGE_SIZE * 8;
+        node.free_pages.store(8, Ordering::Release);
+        topology.add_node(node);
+
+        assert_eq!(topology.num_nodes(), 2);
+        assert_eq!(numa_node_hint(&topology, 0), Some(0));
+        assert_eq!(numa_node_hint(&topology, 2), Some(1));
+    }
 }

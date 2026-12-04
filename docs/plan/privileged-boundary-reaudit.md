@@ -159,14 +159,14 @@
 - **P-09 治理缺口接线**
   - 描述：把 P-07 / P-08 已识别但未接线的 privileged 能力接回真实消费路径，不以 `DEFER` 作为终态。
   - 方案：四项独立批次，逐项验收；先接消费路径，不先做跨层类型搬迁；每批保持双架构构建、host、kernel-host、`ci/audit.sh full` 门槛。
-  - 状态：[ ]
+  - 状态：[X]
   - 详情：
     - P-09.1 rlimit 检查接线：NOFILE 接 fd 分配（`FdTable` 上限与 `RLIMIT_NOFILE` 取小）；AS 接 mmap / VMA 总量（含 `MAP_FIXED` 替换差值）；NPROC 接 clone/fork 的进程数检查；STACK 接缺页栈扩展策略，因 `#PF` 上下文不能持 `PROCESS_TABLE` 锁，需 per-process 原子缓存，单列设计。验收：超限分别返回 `EMFILE` / `ENOMEM` / `EAGAIN`，并有正/负控制测试。
     - P-09.2 cgroup syscall 分层：5 个 `sys_cgroup_*` 从 `privileged::syscall::dispatch` 迁入 `functions::proc::cgroup`，cgroup 层级/成员状态仍留 privileged；`functions/proc/cgroup.rs` 从 re-export 壳改为策略入口。验收：syscall 编号与返回码不变，privileged dispatch 不再直调 `sys_cgroup_*`。
     - P-09.3 seccomp 过滤器 ABI：`SECCOMP_SET_MODE_FILTER` 解析用户过滤器并构造 `SeccompFilter` / `SeccompRule` / `ArgComparator`；`seccomp_check` 继续在 privileged 求值。验收：空过滤器、非法比较器、超长规则、`no_new_privs` 门槛均有负控制；每 syscall 路径无新增堆分配。
     - P-09.4 NUMA 分配器接线：`select_numa_node` 接入 PMM 分配决策；当前单节点返回 `None`，per-node PMM 是后续前置；`best_alloc_node` 从“无生产调用者”改为被分配路径消费。验收：单节点行为不变，策略查询路径有 host 契约测试，`select_numa_node` 有真实调用点。
     - 用户 2026-12-04 裁定“按照治理工程，这些应该接线”。P-07 的 11 组 `DEFER` 与 P-08 文件级 `proc/cgroup.rs`、`proc/rlimit.rs`、`mm/numa.rs` 纳入本项；其余 5 个文件级 `DEFER`（`dtb`、`sha256`、`hotplug`、`iouring`、`mcast`）另行复核，不在本项范围。
-    - 进度：P-09.1、P-09.2、P-09.3 已收口（见下条）；P-09.4 NUMA 分配器接线未开始。
+    - 进度：P-09.1、P-09.2、P-09.3、P-09.4 已全部收口（见下条）；本项四项批次完成，其余 5 个文件级 `DEFER` 按上条另行复核，不在本项范围。
 
 - **P-09.1 rlimit 检查接线（NOFILE / AS / NPROC）**
   - 描述：把 `RLIMIT_NOFILE` / `RLIMIT_AS` / `RLIMIT_NPROC` 接回 fd 分配、地址空间增长与 fork/clone 三条真实消费路径；`RLIMIT_STACK` 因 `#PF` 上下文不能持 `PROCESS_TABLE` 锁，单列设计，不在本批。
@@ -188,6 +188,13 @@
   - 状态：[X]
   - 详情：接受的是 seccomp 常用的 syscall 分派子集（其余形状 `EINVAL`）：`LD W ABS` 只认 `nr`@0 / `arch`@4 / `args[i]`@`16+8i`；`JMP` 只认 `JA/JEQ/JGT/JGE/JSET` 且源必须是 `K`，跳转只许前向且必须落在程序内；`nr` 上只许 `JEQ`（真分支钉 `nr == k`，假分支累积 `nr != k` 并裁掉矛盾路径）；`arch` 按编译期 `AUDIT_ARCH` 常量折叠、不匹配侧整条不可达；`ALU AND K` 只允许把 `args[i]` 变掩码载入，`JEQ` 编译成 `MaskedEqual` / `MaskedNotEqual`、`JGT/JGE` 编译成严格/非严格比较、`JSET` 编译成 `(arg & k) != 0` / `(arg & k) == 0`；`RET K` 严格匹配 `KILL_THREAD/KILL_PROCESS/TRAP/ERRNO/LOG/ALLOW`，未知动作拒绝。上限：`BPF_MAXINSNS` 4096、`MAX_RULES` 256、同时存活路径 1024、单路径参数比较器 16、路径展开预算 65536 步，全部 fail-closed。改动文件：`functions/proc/seccomp.rs`（ABI 结构 + 解码 + 编译 + `prctl` arg3 透传 + 17 例单测）、`privileged/proc/seccomp.rs`（`MaskedNotEqual`、`install_filter`、`from_linux -> Option`、`seccomp_check` 多过滤器取最严动作）。负控制覆盖：空程序、落空到末尾、未载入就比较、未知 action、非法载入偏移、非法 ALU、`nr` 上非 `JEQ`、跳转越界、`BPF_X`、规则超限、指令超限、路径爆炸、`nr` 约束冲突分支、未置 `no_new_privs` 的 `EACCES`、非法 flags、空指针 `EFAULT`、`STRICT` 下拒绝叠加、`MAX_FILTERS` 后 `ENOMEM`。求值路径仍是零堆分配（`seccomp_check` 只做线性扫描与比较，本批未引入分配）。`scripts/lock_order_static.baseline.json` 按工具许可路径刷新：登记 `functions/proc/seccomp.rs::FS_GLOBAL_TEST_LOCK` 6 处，并收缩 wasm/netfilter/route 等已迁走文件的陈旧键。读数：`make test-kernel-host` 1520 passed / 0 failed（kernel-functions 800，含 seccomp 17 例）；双架构 clippy pedantic 0 诊断；`./ci/build.sh all` Passed 6 / Failed 0；`make test-host` 1760 passed / 0 failed；`make -f Makefile.ci ci-rustdoc` 双架构 exit 0；`bash ci/audit.sh full` 全绿（未执行腿 0，含 QEMU 双架构、UEFI、Lockbud、reboot 真重启）。
   - 已知口径：只支持 `flags = 0`（`TSYNC` / `LOG` / `NEW_LISTENER` 未实装，显式 `EINVAL`）；不支持 `BPF_X`、非 `ABS` 载入、`nr` 上的范围比较与 BPF 的 `MISC` 指令；`arch` 折叠按编译目标而非运行期 `seccomp_data.arch` 值（当前内核只跑单架构用户态，与 Linux 单 arch 过滤器同口径）；多过滤器叠加按 `SECCOMP_RET_ACTION` 有符号 32 位取最严，与 Linux `seccomp_run_filters` 一致，但规则级 `ERRNO` 与 `TRAP` 的优先仍按各自 action 值；`install_filter` 的 `ENOMEM` 沿用迁移前的 `MAX_FILTERS` 语义。
+
+- **P-09.4 NUMA 分配器接线**
+  - 描述：把 PMM 批量分配入口接回 NUMA 节点选择：`alloc_pages` 在压力决策前调用 `select_numa_node`，把结果回填 `AllocContext::preferred_node`；`best_alloc_node` 从零生产调用者改为被分配路径消费。当前单一全局 buddy 无 per-node 分区，单节点拓扑返回 `None`，分配行为不变。
+  - 方案：`privileged::mm::alloc_trait` 保持策略接口形态不变（`select_numa_node` 的返回值由 PMM 回填进决策上下文再交给 `decide_alloc`）；`functions::mm::memory_pressure::PressureAwareAllocPolicy::select_numa_node` 在 `num_nodes() <= 1` 时先短路 `None`（不读 CPU 索引、不取拓扑锁），多节点时用 privileged 只读默认策略 `default_alloc_policy()` 经 `NumaTopology::best_alloc_node` 把当前 CPU 映射为节点号；`NumaMempolicy::new` 改 `const fn` 以支持 privileged 内静态默认策略实例；节点选择结果只作为决策上下文传递，按节点取页仍待 per-node PMM 分区。
+  - 状态：[X]
+  - 详情：改动 5 个生产文件：`privileged/mm/alloc_trait.rs`（`preferred_node` 契约说明）、`privileged/mm/pmm.rs`（`alloc_pages` 先 `select_numa_node(base_ctx)` 再 `decide_alloc(ctx)`）、`privileged/mm/numa.rs`（`NumaMempolicy::new` → `const fn`；`DEFAULT_ALLOC_POLICY` 静态实例 + `default_alloc_policy()` 只读出口；`best_alloc_node` 与 `effective_policy_for` 注释口径）、`functions/mm/memory_pressure.rs`（`select_numa_node` 实现 + `numa_node_hint` 私有助手 + 2 例内核 host 单测）、`functions/mm/numa.rs`（`mbind` 的 SIMPLIFIED 注释更新）。新增 `host-tests/tests/numa_alloc_wiring_test.rs` 三臂结构锁：PMM 必须调用 `select_numa_node(base_ctx)` 并回填 `preferred_node`，且不得绕过策略直调 `best_alloc_node`；functions 策略必须经 `best_alloc_node(default_alloc_policy(), current_cpu)` 消费并保留单节点短路；默认策略静态实例只在 privileged。新增 `host-tests/tests/numa_alloc_policy_host_test.rs` 3 例策略契约测试：默认策略的 CPU→节点映射、`Bind` 掩码覆盖 CPU 本地节点、单节点回落节点 0。内核 host 单测覆盖：全局单节点/未初始化拓扑下 `select_numa_node == None`、多节点拓扑（本地 `NumaTopology`）CPU→节点映射。验证：`./ci/build.sh all` Passed 6 / Failed 0；`make test-host` 1766 passed / 0 failed；`make test-kernel-host` 1522 passed / 0 failed（kernel-functions 802）；`make -f Makefile.ci ci-rustdoc` 双架构 exit 0；`bash ci/audit.sh full` 全绿（未执行腿 0，含 QEMU 双架构、UEFI、Lockbud、reboot 真重启）；`python3 tools/check_doc_paths.py` OK；四树 fmt 0 漂移；双架构 clippy pedantic 0 诊断。
+  - 已知口径：当前生产形态只有 `numa_init` 的 UMA 单节点（ACPI SRAT 解析未实装，`NumaTopology::add_node` 除单测外无调用者），因此 `select_numa_node` 在生产恒为 `None`，多节点行为以契约测试为准；`alloc_page` 单页快路径沿用 T-02 既有口径，不进入 `decide_alloc` / `select_numa_node`；任务级（`set_mempolicy`）与 VMA 级（`mbind`）策略仍未进分配器——分配上下文可在任意持锁点发生，不能安全取 `PROCESS_TABLE` / mm 锁，需先把进程节点提示改为无锁原子缓存，并与 per-node PMM 分区一并落地；`nearest_free_node` 的 SLIT 距离回退未接入本路径。
 
 ### 决策记录
 

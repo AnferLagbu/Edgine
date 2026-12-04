@@ -2302,14 +2302,23 @@ impl PhysicalMemoryManager {
         } else {
             self.count_free_pages()
         };
-        let ctx = super::alloc_trait::AllocContext {
+        let base_ctx = super::alloc_trait::AllocContext {
             requested_pages: npages,
             free_pages: free,
             total_pages: self.info.get().total_pages,
             pressure_level: 0,
             preferred_node: None,
         };
-        match super::alloc_trait::current_alloc_decision().decide_alloc(ctx) {
+        let decision_policy = super::alloc_trait::current_alloc_decision();
+        // P-09.4: NUMA 节点选择进入分配决策 —— 策略结果回填 `preferred_node` 后再做
+        // 压力决策. 单节点/未初始化拓扑时 `select_numa_node` 返回 `None`, 分配行为与
+        // 接线前一致; per-node PMM 分区是后续前置, 当前 `Some(node)` 仅作为决策上下文透传.
+        let preferred_node = decision_policy.select_numa_node(base_ctx);
+        let ctx = super::alloc_trait::AllocContext {
+            preferred_node,
+            ..base_ctx
+        };
+        match decision_policy.decide_alloc(ctx) {
             super::alloc_trait::AllocDecision::Allow => {}
             super::alloc_trait::AllocDecision::Deny => {
                 klog_pmm!("[PMM] alloc denied (policy)");

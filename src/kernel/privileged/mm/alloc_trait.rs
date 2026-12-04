@@ -29,7 +29,11 @@ pub struct AllocContext {
     pub total_pages: u64,
     /// 当前内存压力级别 (0=Normal, 1=Warning, 2=Critical, 3=Emergency)
     pub pressure_level: u8,
-    /// 请求的 NUMA 节点 (None 表示无偏好)
+    /// 分配目标 NUMA 节点 (None 表示无偏好)
+    ///
+    /// P-09.4: PMM `alloc_pages` 先调用 `select_numa_node` 并把结果回填到本字段,
+    /// 再调用 `decide_alloc`; 单节点拓扑回填 `None`. 按节点取页 (per-node PMM
+    /// 分区) 尚未实装, 本字段当前只作为决策上下文传递.
     pub preferred_node: Option<u8>,
 }
 

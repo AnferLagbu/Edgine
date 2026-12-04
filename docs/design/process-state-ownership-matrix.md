@@ -115,3 +115,7 @@ Seccomp 的关键约束是调用方向：`seccomp_check` 在 `privileged::syscal
 > P-09.2 收口：五个 `sys_cgroup_*` 策略入口已从 privileged dispatch 迁入 `functions::proc::cgroup`，cgroup 层级/成员/控制器状态仍留 privileged；`cgroup_id` 的 `DEFER` 判决暂不变，状态所有权待 P-09 收口时统一回填。
 
 > P-09.3 收口：`SECCOMP_SET_MODE_FILTER` 的 cBPF 解析与编译已落在 `functions::proc::seccomp`（`SockFprog`/`SockFilter` 解码、符号执行编译成 `SeccompFilter`），`SeccompState`/`SeccompFilter` 求值仍留 privileged（`seccomp_check` 前置检查）；`SeccompAction::from_linux` 改为未知动作返回 `None`，加载侧 fail-closed。Seccomp 三组 `DEFER` 判决暂不变：过滤器求值的调用方向仍要求 functions 启动期回调，本批只补加载 ABI。
+
+> P-09.4 收口：PMM `alloc_pages` 的分配决策已接 `select_numa_node`，结果回填 `AllocContext::preferred_node`；`best_alloc_node` 改由 `functions::mm::memory_pressure` 在分配路径上消费。`numa_policy` 状态仍留 privileged（`NumaMempolicy` 由 `Process` 持有），内核默认策略静态实例也在 privileged；单节点/未初始化拓扑在 functions 侧短路 `None`，分配行为不变。任务级与 VMA 级 mempolicy 尚未进分配器（需无锁 per-process 节点提示缓存 + per-node PMM 分区），`numa_policy` 的 `DEFER` 判决暂不变。
+
+> P-09 收口：四项批次的既定接线范围已全部落地（`RLIMIT_STACK` 按 P-09.1 单列、不计入本项）。P-07 的 `DEFER` 判决按“迁移”维度维持不变（跨层类型搬迁仍待共享 ABI / opaque handle）；P-09 只解决“能力无消费方”，不改变归属。`RLIMIT_STACK` 与任务级 NUMA mempolicy 仍受“分配/缺页上下文不能持 `PROCESS_TABLE` 锁”约束，保留各自单列设计。
