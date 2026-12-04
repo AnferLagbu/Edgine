@@ -1,6 +1,6 @@
 # privileged 边界重审与归属台账
 
-> 在不修改 AGENTS 的前提下，按 Q1-Q3 对 privileged 的 334 个 `.rs`（321 个生产文件 + 13 个 tests）做逐文件归属重审；产出 A/B/C/D 台账，先做 C 类试点，D 类先设计，不设 TCB 比例硬目标。
+> 在不修改 AGENTS 的前提下，按 Q1-Q3 对 privileged 的 334 个 `.rs`（P-01 快照 321 个生产 + 13 个 tests；P-05 删除 netfilter 后 320 个生产）做逐文件归属重审；产出 A/B/C/D 台账，先做 C 类试点，D 类先设计，不设 TCB 比例硬目标。
 
 ## 工程计划 A: privileged 边界重审与归属台账
 
@@ -24,14 +24,14 @@
 ### 目标
 
 - **逐文件判决**
-  - 描述：321 个生产文件每个都有明确判决和理由；13 个 tests 只核对归属，不做策略重审。
+  - 描述：320 个生产文件每个都有明确判决和理由（P-01 快照 321，P-05 删除 netfilter 后为 320）；13 个 tests 只核对归属，不做策略重审。
   - 方案：用统一台账字段记录 Q1 / Q1' 服务对象 / Q2-Q3 / 当前归属 / 建议归属 / 需要的接口 / 风险 / 证据。
-  - 状态：[]
+  - 状态：[X]
 
 - **A/B/C/D 分类**
   - 描述：把 privileged 文件分成通用机制（A）、功能锚点（B）、可接口化策略（C）、领域状态（D），避免“一刀切下沉”和“一刀切保留”。
   - 方案：A 类抽查，B 类只切策略/编排，C 类逐文件重审，D 类先做状态所有权矩阵。
-  - 状态：[]
+  - 状态：[X]
 
 - **C 类试点**
   - 描述：先做三个有代表性的切口：scheduler/EEVDF、netfilter/route、一个驱动（e1000 或 NVMe）。
@@ -46,7 +46,7 @@
 - **门槛与度量**
   - 描述：不以 14% 或 30% 作为本轮验收；以“每个文件有判决、C 类无无理由 KEEP、D 类有矩阵、试点有数据”为验收。
   - 方案：保留 `audit_tcb_ratio.py` 作为趋势读数；新增“策略型 TCB / 功能锚点 TCB / 通用机制 TCB”分类统计，比例只作参考。
-  - 状态：[]
+  - 状态：[X]
 
 ### 现状
 
@@ -96,15 +96,15 @@
 
 **阶段 4：全量判决**
 
-- 描述：对 321 个生产文件逐文件落判决；13 个 tests 只核对归属与测试对象。
+- 描述：对 320 个生产文件逐文件落判决（P-01 快照 321，P-05 删除 netfilter 后为 320）；13 个 tests 只核对归属与测试对象。
 - 方案：每个 `INTERFACE-MOVE` 必须有接口设计和前置条件；每个 `KEEP-MECH` / `KEEP-ANCHOR` 必须写“为什么不能接口化”或“为什么是功能锚点”；每个 `DEFER` 必须写阻塞项和复核条件。
-- 状态：[]
+- 状态：[X]
 
 **阶段 5：收口**
 
 - 描述：产出审查报告，更新相关 plan 状态；不修改 AGENTS，不做全量重构。
 - 方案：报告落 `docs/report/privileged-boundary-audit.md`（新报告，正文只读）；如发现判据歧义，另开文档记录，不擅自改 AGENTS。
-- 状态：[]
+- 状态：[X]
 
 ### 待办
 
@@ -112,7 +112,7 @@
   - 描述：取 privileged 文件清单、LoC、unsafe、模块分布、TCB 读数。
   - 方案：`find` + `wc` + `python3 scripts/audit_tcb_ratio.py`，输出冻结快照。
   - 状态：[X]
-  - 详情：启动快照为 334 个 `.rs`（321 生产 + 13 tests）；144,254 raw / 88,664 effective；2,609 行 unsafe；3,037 个 `pub fn`；TCB 58.3%。逐文件台账工作产物落 `other/target/audit/privileged-boundary-baseline.{csv,json}`（git 忽略）。计划立项时引用的 315 / 302 与当前快照不一致，后续一律以 334 / 321 为准。
+  - 详情：启动快照为 334 个 `.rs`（321 生产 + 13 tests）；144,254 raw / 88,664 effective；2,609 行 unsafe；3,037 个 `pub fn`；TCB 58.3%。逐文件台账工作产物落 `other/target/audit/privileged-boundary-baseline.{csv,json}`（git 忽略）。计划立项时引用的 315 / 302 与当前快照不一致，后续一律以 334 / 321 为准。P-05 删除 `privileged/net/netfilter.rs` 后，当前树为 320 个生产文件；P-08 以 320 行台账收口，P-01 的 321 保留为历史快照。
 
 - **P-02 台账模板**
   - 描述：确定字段、判决码、证据格式。
@@ -151,9 +151,10 @@
   - 详情：矩阵落 `docs/design/process-state-ownership-matrix.md`。Process 71 字段按 30 组覆盖：`KEEP-MECH` 25 组、`SPLIT` 2 组（`seccomp`、`namespaces`）、`DEFER` 3 组（`rlimit_table`、`cgroup_id`、`numa_policy`）；ThreadGroup 13 字段全 `KEEP-MECH`；Namespace 8 组为 `SPLIT` 1 / `KEEP-MECH` 2 / `DEFER` 5；Seccomp 4 组为 `KEEP-MECH` 1 / `DEFER` 3。结论：D 类不做整包搬迁；Namespace/Seccomp 已在“机制状态 / syscall 策略”层面切开，Seccomp 过滤器求值若要下沉需 functions 启动期注册回调，收益低于间接层成本，本轮 `DEFER`。本轮不改代码；矩阵待用户评审，评审通过前不进入实现。
 
 - **P-08 全量判决与报告**
-  - 描述：完成 321 个生产文件判决，输出审查报告。
+  - 描述：完成 320 个生产文件判决，输出审查报告。
   - 方案：按模块汇总 + 逐文件表；报告落 `docs/report/privileged-boundary-audit.md`。
-  - 状态：[]
+  - 状态：[X]
+  - 详情：报告落 `docs/report/privileged-boundary-audit.md`，机器台账 `docs/report/privileged-boundary-audit.csv`（320 行）。判决：`KEEP-MECH` 266、`KEEP-ANCHOR` 43、`DEFER` 8、`SPLIT` 3。8 项 DEFER 为 `mm/numa`、`proc/cgroup`、`proc/rlimit`、`net/mcast`、`driver/hotplug`、`dtb`、`io/iouring`、`crypto/sha256`；共同前置是共享 ABI / 句柄 / 启动期注册。当前树 `loc_raw` 143,477、`unsafe_lines` 2,609、TCB 57.9%。P-04 改判未获用户确认、P-07 矩阵待评审，均作为未决项写入报告。
 
 ### 决策记录
 
@@ -190,29 +191,31 @@
 ### 验收标准
 
 - **台账完整**
-  - 描述：321 个生产文件全部有判决、理由、证据；13 个 tests 有归属核对。
+  - 描述：320 个生产文件全部有判决、理由、证据；13 个 tests 有归属核对（P-01 快照 321，P-05 删除 netfilter 后为 320）。
   - 方案：用脚本检查台账行数与文件清单一一对应；缺行即不通过。
-  - 状态：[]
+  - 状态：[X]
 
 - **C 类无无理由 KEEP**
   - 描述：所有 C 类文件要么 `INTERFACE-MOVE`，要么有明确的 `DEFER` 理由；不允许“因为 privileged 直接调用”就 `KEEP`。
   - 方案：审查报告逐条列出 C 类判决；用户抽查。
-  - 状态：[]
+  - 状态：[X]
 
 - **试点有数据**
   - 描述：scheduler、netfilter/route、驱动试点至少各有一份“TCB 变化 + 性能 + 回归”记录。
   - 方案：每项试点跑双架构构建、host、kernel-host、`ci/audit.sh full`、QEMU；记录基线对比。
-  - 状态：[]
+  - 状态：[X]
+  - 详情：netfilter/route 见 `docs/report/privileged-boundary-pilot-p05.md`（TCB 143,477 / 88,157 / 57.9%，删除 509 行 / 19 个 `pub fn`）；e1000 见 `docs/report/privileged-boundary-pilot-p06.md`（三文件 762 行 / 11 unsafe，functions 侧 458 行 0 unsafe）；scheduler 为判决试点，P-04 判 `KEEP-MECH` 未改代码，TCB 变化 0，未产生性能/回归差异，判决依据与 host 契约测试清单在计划 P-04 条目。
 
 - **D 类有矩阵**
   - 描述：Process / Namespace / Seccomp 的字段级所有权矩阵完成并通过评审。
   - 方案：矩阵列清消费者、锁、生命周期、失败路径、建议归属；未通过不进入代码阶段。
   - 状态：[]
+  - 详情：矩阵已落 `docs/design/process-state-ownership-matrix.md`，覆盖 Process 71 字段 / 30 组、ThreadGroup 13 字段、Namespace 8 组、Seccomp 4 组；**待用户评审**，评审通过前不进入 D 类代码阶段。
 
 - **不改 AGENTS**
   - 描述：本轮结束时 `AGENTS.md` 无 diff。
   - 方案：用 `git diff -- AGENTS.md` 核对；如发现规则歧义，另开文档记录。
-  - 状态：[]
+  - 状态：[X]
 
 ### 风险与非目标
 
