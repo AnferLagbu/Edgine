@@ -81,6 +81,18 @@
     { "level": 12, "name": "NET_SNAPSHOT_LOCK", "anchor": "symbol" },
     { "level": 12, "name": "NET_STACK_INSTANCE", "anchor": "symbol", "note": "smoltcp 栈锁" },
     { "level": 12, "name": "UDS_STATE", "anchor": "symbol", "note": "unix socket 表" },
+    {
+      "level": 12,
+      "name": "KERNEL_ROUTE_TABLE",
+      "anchor": "symbol",
+      "note": "路由表策略锁; P-05 迁 functions 后自持, 与 NET_STATE 同层; 持锁期间不取 NET_STATE, smoltcp 同步在锁外"
+    },
+    {
+      "level": 12,
+      "name": "NF_STATE",
+      "anchor": "symbol",
+      "note": "Netfilter 规则/链状态锁; P-05 迁 functions 后自持; 只保护纯规则数据, 不嵌套网络栈锁"
+    },
     { "level": 12, "name": "DHCPV6_CLIENT", "anchor": "lockdep", "note": "DHCPv6 客户端状态机锁 (functions 自持, IrqSpinLock::named_lazy); poll_network 持 NET_STATE 锁内回调驱动, 与 NET_STATE 同层 (12→12)" },
     { "level": 13, "name": "UEFI.gop_mode", "anchor": "lockdep" },
     { "level": 13, "name": "UEFI.memory_map", "anchor": "lockdep" },

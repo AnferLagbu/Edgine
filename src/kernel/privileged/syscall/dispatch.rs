@@ -9,8 +9,7 @@ use core::sync::atomic::Ordering;
 use super::raw;
 use super::types::{
     EG_CGROUP_ATTACH, EG_CGROUP_CREATE, EG_CGROUP_DESTROY, EG_CGROUP_GET_STAT, EG_CGROUP_SET_LIMIT,
-    EG_IO_URING_SUBMIT, EG_NF_ADD_RULE, EG_NF_DEL_RULE, EG_PM, EG_ROUTE_ADD, EG_ROUTE_DEL,
-    EG_ROUTE_QUERY, EG_SECURE_BOOT, EG_TPM, Errno, SYS_ACCEPT, SYS_BIND, SYS_CONNECT,
+    EG_IO_URING_SUBMIT, EG_PM, EG_SECURE_BOOT, EG_TPM, Errno, SYS_ACCEPT, SYS_BIND, SYS_CONNECT,
     SYS_GETPEERNAME, SYS_GETSOCKNAME, SYS_GETSOCKOPT, SYS_LISTEN, SYS_RECVFROM, SYS_RECVMSG,
     SYS_SENDMSG, SYS_SENDTO, SYS_SETSOCKOPT, SYS_SHUTDOWN, SYS_SOCKET,
 };
@@ -234,29 +233,10 @@ fn syscall_dispatch_impl(num: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, 
         // T2 批 2 (syscall-followup): SYS_SECCOMP / SYS_PRCTL 分支已迁至
         // functions (functions::proc::seccomp::seccomp_syscall / prctl_syscall).
 
-        // ==================== C5: 路由表 ====================
-        EG_ROUTE_ADD => dispatch!(
-            crate::privileged::net::route::sys_route_add(a0, a1, a2),
-            b"route_add\0"
-        ),
-        EG_ROUTE_DEL => dispatch!(
-            crate::privileged::net::route::sys_route_del(a0, a1, a2),
-            b"route_del\0"
-        ),
-        EG_ROUTE_QUERY => dispatch!(
-            crate::privileged::net::route::sys_route_query(a0),
-            b"route_query\0"
-        ),
-
-        // ==================== C5: Netfilter ====================
-        EG_NF_ADD_RULE => dispatch!(
-            crate::privileged::net::netfilter::sys_nf_add_rule(a0, a1, a2, a3, a4, a5),
-            b"nf_add_rule\0"
-        ),
-        EG_NF_DEL_RULE => dispatch!(
-            crate::privileged::net::netfilter::sys_nf_del_rule(a0, a1),
-            b"nf_del_rule\0"
-        ),
+        // ==================== C5: 路由 / Netfilter ====================
+        // P-05: 路由表 CRUD/CIDR/syscall 与 Netfilter 规则/钩子均为 functions
+        // 策略 (0 unsafe); 分支已迁 `functions::syscall::dispatch`, 此处不再保留
+        // privileged 副本。smoltcp 路由同步仍由 privileged 机制薄层承担。
 
         // ==================== C4: io_uring ====================
         // T2 批 3 (syscall-followup): SYS_IO_URING_SETUP / SYS_IO_URING_ENTER

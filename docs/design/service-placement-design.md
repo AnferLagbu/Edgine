@@ -56,7 +56,7 @@ DHCPv4 与 DHCPv6 的迁移成本不对称：v4 是 smoltcp vendored 内置 sock
 
 **WASM（改判监管疏忽偏离）**：[wasm-runtime-design.md](./wasm-runtime-design.md) 原把内核内 safe 解释器论证为「刻意立场」，经归属审查**改判为监管疏忽偏离**（§三 第 7 个真偏离，路由仍为补全）。改判依据有二：其一，Linux 模型下通用 WASM 一律用户态（Wasmtime / Wasmer / WasmEdge / wasmi），内核内沙箱字节码是 eBPF（验证器、限定 hook）而非通用 WASM——内核内通用 WASM 与「通用内核」判据相悖；其二，册的承重论证「F1 排除 JIT → 解释器」是**条件论证**，只在「WASM 已落内核」时成立，给既定位置补了形态理由却不论证位置本身，属事后合理化。这是**双重疏忽**：位置错（内核 vs 用户态）+ 重复造轮子（生态已有成熟用户态运行时）。方向已裁：**退用户态、对接 Linux 生态运行时**（JIT 系 Wasmtime 或解释器系 wasmi），自研解释器为过渡形态，**已于 2026-11-27（P4）退役真删**，迁移结果见 [explain-wasm-runtime.md](../explain/explain-wasm-runtime.md)。与 SGEG 恰相反：SGEG 被误述为偏离、实则对齐（本体留内核）；WASM 被误述为对齐例外、实则偏离。§六 原开放张力据此闭合。
 
-**对齐项（留内核，非偏离）**：netfilter（[netfilter.rs](src/kernel/privileged/net/netfilter.rs)，Linux nftables 也在内核）、SGEG 判定机制（四原语，Linux SELinux 安全服务器也在内核）、SLAAC / RA、核心协议栈、文件系统数据路径（15 个文件系统，Linux 也在内核）、驱动。这些在 Linux 模型下本就属内核，不迁移。文件系统缺的是用户态**选项**（FUSE 通道，见§五），不是把内核文件系统搬走。
+**对齐项（留内核，非偏离）**：netfilter（[netfilter.rs](src/kernel/functions/net/netfilter.rs)，Linux nftables 也在内核；内核内策略层在 functions，privileged 只留包路径与系统调用入口）、SGEG 判定机制（四原语，Linux SELinux 安全服务器也在内核）、SLAAC / RA、核心协议栈、文件系统数据路径（15 个文件系统，Linux 也在内核）、驱动。这些在 Linux 模型下本就属内核，不迁移。文件系统缺的是用户态**选项**（FUSE 通道，见§五），不是把内核文件系统搬走。
 
 ## 五、迁移前提与次序
 

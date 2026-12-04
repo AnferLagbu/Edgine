@@ -1062,8 +1062,7 @@ src/kernel/privileged/mm/vmm_aarch64.rs::is_desc_page
 src/kernel/privileged/mm/vmm_aarch64.rs::is_desc_table
 src/kernel/privileged/net/api.rs::init_network_now
 src/kernel/privileged/net/api.rs::status_snapshot
-src/kernel/privileged/net/route.rs::default_route
-src/kernel/privileged/net/route.rs::route_list
+src/kernel/functions/net/route.rs::route_list
 src/kernel/privileged/page_table.rs::verify_kernel_code_protection
 src/kernel/privileged/pci/api.rs::register_scanner
 src/kernel/privileged/pci/mod.rs::find_by_vendor
@@ -1918,8 +1917,8 @@ src/kernel/privileged/arch/x86_64/apic.rs::selftest_nmi_self
 | `privileged/idt/idt.rs` | 1 | `set_exception_handler` |
 | `privileged/io/iouring.rs` | 2 | `io_uring_destroy` `io_uring_reap` |
 | `privileged/irqline.rs` | 1 | `is_registered` |
-| `privileged/net/netfilter.rs` | 2 | `hook_count` `list_rules` |
-| `privileged/net/route.rs` | 2 | `route_list` `default_route` |
+| `functions/net/netfilter.rs` | 2 | `hook_count` `list_rules` |
+| `functions/net/route.rs` | 1 | `route_list` |
 | `privileged/page_table.rs` | 1 | `verify_kernel_code_protection` |
 | `privileged/pci/msi.rs` | 5 | `msi_enable` `msi_disable` `msix_disable` `msix_mask_vector` `msix_unmask_vector` |
 | `privileged/proc/canary.rs` | 1 | `set_per_proc_seed` |

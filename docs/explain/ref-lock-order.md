@@ -63,6 +63,8 @@
 层级 12: Network（网络）
   NET_STATE（原 NET_LOCK 与 12 个 static mut 的替代单源）, NET_SNAPSHOT_LOCK,
   NET_STACK_INSTANCE（smoltcp 栈锁）, UDS_STATE（unix socket 表）,
+  KERNEL_ROUTE_TABLE（路由表策略锁; functions 自持, 持锁期间不取 NET_STATE, smoltcp 同步在锁外）,
+  NF_STATE（Netfilter 规则/链状态锁; functions 自持, 不嵌套网络栈锁）,
   DHCPV6_CLIENT（DHCPv6 客户端状态机; functions 自持, poll_network 持 NET_STATE 锁内回调驱动, 同层 12→12）
 
 层级 13: Driver（驱动）

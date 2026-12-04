@@ -1,293 +1,44 @@
-//! 路由表管理 — privileged 机制实现
+//! 路由表 smoltcp 同步机制
 //!
-//! ## DECISION-J 归属反转记录 (2026-09-12)
+//! ## 归属重审 (P-05, 2026-12-04)
 //!
-//! 原路由表 CRUD/CIDR 匹配/syscall 于 T3-3 (2026-06-16) 迁至 `functions::net::route`,
-//! 本文件保留 smoltcp 同步逻辑 + re-export。按"机制持有的数据结构/常量归
-//! privileged"统一判据反转：`RouteEntry` 被 privileged smoltcp 同步机制直接消费、
-//! `sys_route_*` 被 privileged syscall dispatch 直接调用 — 属机制项, 迁回。
-//! 依赖闭包全在 privileged 内 (net::iface_trait + sync::IrqSpinLock + syscall::Errno)。
+//! 路由表 CRUD、CIDR 最长前缀匹配与 `sys_route_*` 已迁
+//! `functions::net::route`。本文件只保留真正依赖 privileged `raw::stack_mut`
+//! 的机制薄层: 把 functions 策略层决定的单条路由 / 全量路由表同步进 smoltcp
+//! `Routes`。本层不做路由选择, 不持有路由表。
 //!
-//! functions 侧改 `pub use crate::privileged::net::route::*` 保持 API 兼容。
-//! 本文件 0 unsafe (策略逻辑) + privileged smoltcp 同步 (依赖 raw::stack_mut)。
+//! 本文件 0 unsafe (smoltcp 同步经 privileged 内部 safe 包装)。
 
 #![deny(missing_docs)]
 
-use alloc::string::String;
-use alloc::vec::Vec;
 use core::sync::atomic::Ordering;
 
-use crate::privileged::errno::Errno;
 use crate::privileged::net::NET_CONFIGURED;
-use crate::privileged::net::iface_trait::{IpAddr, Ipv4Addr, Ipv6Addr};
-use crate::privileged::sync::IrqSpinLock;
-
-// ============================================================================
-// 常量
-// ============================================================================
-
-/// 最大路由条目数
-pub const MAX_ROUTES: usize = 16;
-
-// ============================================================================
-// 路由条目
-// ============================================================================
-
-/// 路由条目 — 内核级路由表示 (双栈, DECISION-032)
-#[derive(Debug, Clone)]
-pub struct RouteEntry {
-    /// 目标地址 (V4 或 V6)
-    pub dest: IpAddr,
-    /// 前缀长度 (V4: 0-32, V6: 0-128)
-    pub prefix_len: u8,
-    /// 下一跳网关 (V4 或 V6)
-    pub gateway: IpAddr,
-    /// 接口名 (可选)
-    pub iface: Option<String>,
-}
-
-impl RouteEntry {
-    /// 构造默认路由 (`::/0` via gateway)
-    #[must_use]
-    pub fn default_route(gateway: IpAddr) -> Self {
-        let dest = match gateway {
-            IpAddr::V4(_) => IpAddr::V4(Ipv4Addr::UNSPECIFIED),
-            IpAddr::V6(_) => IpAddr::V6(Ipv6Addr::UNSPECIFIED),
-        };
-        Self {
-            dest,
-            prefix_len: 0,
-            gateway,
-            iface: None,
-        }
-    }
-
-    /// 是否为默认路由
-    #[must_use]
-    pub fn is_default(&self) -> bool {
-        self.prefix_len == 0
-            && match self.dest {
-                IpAddr::V4(a) => a.is_unspecified(),
-                IpAddr::V6(a) => a.is_unspecified(),
-            }
-    }
-}
-
-/// 路由查询结果
-#[derive(Debug, Clone)]
-pub struct RouteQueryResult {
-    /// 下一跳网关地址
-    pub gateway: IpAddr,
-    /// 目标前缀长度 (单位: 位)
-    pub prefix_len: u8,
-}
-
-// ============================================================================
-// 内核路由表
-// ============================================================================
-
-static KERNEL_ROUTE_TABLE: IrqSpinLock<Vec<RouteEntry>> = IrqSpinLock::new(Vec::new());
-
-// ============================================================================
-// 路由操作
-// ============================================================================
-
-/// 添加路由条目
-///
-/// # Errors
-///
-/// 当路由表已满时返回 `Err(Errno::Enomem)`; 当存在完全相同的 (dest, `prefix_len`, gateway)
-/// 重复条目时返回 `Err(Errno::Eexist)`; 同步到 smoltcp 路由表失败时返回对应的内核错误。
-pub fn route_add(entry: RouteEntry) -> Result<(), Errno> {
-    let mut table = KERNEL_ROUTE_TABLE.lock();
-
-    if table.len() >= MAX_ROUTES {
-        return Err(Errno::Enomem);
-    }
-
-    if table.iter().any(|r| {
-        r.dest == entry.dest && r.prefix_len == entry.prefix_len && r.gateway == entry.gateway
-    }) {
-        return Err(Errno::Eexist);
-    }
-
-    // 同步到 smoltcp 路由表
-    sync_route_to_smoltcp(&entry);
-
-    table.push(entry);
-    Ok(())
-}
-
-/// 删除路由条目
-///
-/// # Errors
-///
-/// 当路由表中不存在与 (dest, `prefix_len`, gateway) 完全匹配的条目时返回 `Err(Errno::Enoent)`。
-pub fn route_del(dest: IpAddr, prefix_len: u8, gateway: IpAddr) -> Result<(), Errno> {
-    let mut table = KERNEL_ROUTE_TABLE.lock();
-
-    let idx = table
-        .iter()
-        .position(|r| r.dest == dest && r.prefix_len == prefix_len && r.gateway == gateway);
-
-    idx.map_or(Err(Errno::Enoent), |i| {
-        table.remove(i);
-        rebuild_smoltcp_routes(&table);
-        Ok(())
-    })
-}
-
-/// 查询路由 (最长前缀匹配, 按 family 分发)
-pub fn route_query(dest: IpAddr) -> Option<RouteQueryResult> {
-    let table = KERNEL_ROUTE_TABLE.lock();
-
-    table
-        .iter()
-        .filter(|r| cidr_contains(r, &dest))
-        .max_by_key(|r| r.prefix_len)
-        .map(|r| RouteQueryResult {
-            gateway: r.gateway,
-            prefix_len: r.prefix_len,
-        })
-}
-
-/// 列出所有路由条目
-pub fn route_list() -> Vec<RouteEntry> {
-    KERNEL_ROUTE_TABLE.lock().clone()
-}
-
-// ============================================================================
-// CIDR 匹配 (V4: 32 位掩码 / V6: 128 位逐字节掩码)
-// ============================================================================
-
-fn cidr_contains(entry: &RouteEntry, dest: &IpAddr) -> bool {
-    if entry.prefix_len == 0 {
-        return true;
-    }
-    match (entry.dest, *dest) {
-        (IpAddr::V4(net), IpAddr::V4(d)) => {
-            let mask = if entry.prefix_len >= 32 {
-                0xFF_FF_FF_FFu32
-            } else {
-                !((1u32 << (32 - entry.prefix_len)) - 1)
-            };
-            let net_dest = u32::from_be_bytes(d.octets()) & mask;
-            let net_entry = u32::from_be_bytes(net.octets()) & mask;
-            net_dest == net_entry
-        }
-        (IpAddr::V6(net), IpAddr::V6(d)) => ipv6_cidr_contains(net, d, entry.prefix_len),
-        _ => false, // family 不匹配
-    }
-}
-
-/// IPv6 CIDR 匹配: 按 `prefix_len` (0-128) 逐字节掩码比较.
-fn ipv6_cidr_contains(net: Ipv6Addr, dest: Ipv6Addr, prefix_len: u8) -> bool {
-    let n = prefix_len as usize;
-    if n >= 128 {
-        return net == dest;
-    }
-    let full_bytes = n / 8;
-    let rem_bits = n % 8;
-    let n_octets = net.octets();
-    let d_octets = dest.octets();
-    if n_octets[..full_bytes] != d_octets[..full_bytes] {
-        return false;
-    }
-    if rem_bits == 0 {
-        return true;
-    }
-    // 剩余 1-7 位: 掩码 = 高 rem_bits 位为 1
-    let mask = 0xFFu8 << (8 - rem_bits);
-    (n_octets[full_bytes] & mask) == (d_octets[full_bytes] & mask)
-}
-
-// ============================================================================
-// Syscall 接口 (保持 u32 ABI 兼容, 仅 IPv4; V6 路由走 route_add/route_query)
-// ============================================================================
-
-/// `sys_route_add` — 从 u32 ABI 参数添加 IPv4 路由 (前缀长度 > 32 返回 `-EINVAL`)
-#[must_use]
-pub fn sys_route_add(dest_u32: u64, prefix_len: u64, gateway_u32: u64) -> i64 {
-    let entry = RouteEntry {
-        dest: IpAddr::V4(Ipv4Addr::from_octets(
-            crate::privileged::glue::low_u32_from_u64(dest_u32).to_be_bytes(),
-        )),
-        prefix_len: if prefix_len > 32 {
-            return -(Errno::Einval as i64);
-        } else {
-            crate::privileged::glue::low_u8_from_u64(prefix_len)
-        },
-        gateway: IpAddr::V4(Ipv4Addr::from_octets(
-            crate::privileged::glue::low_u32_from_u64(gateway_u32).to_be_bytes(),
-        )),
-        iface: None,
-    };
-
-    match route_add(entry) {
-        Ok(()) => 0,
-        Err(e) => -(e as i64),
-    }
-}
-
-/// `sys_route_del` — 从 u32 ABI 参数删除 IPv4 路由 (前缀长度 > 32 返回 `-EINVAL`)
-#[must_use]
-pub fn sys_route_del(dest_u32: u64, prefix_len: u64, gateway_u32: u64) -> i64 {
-    match route_del(
-        IpAddr::V4(Ipv4Addr::from_octets(
-            crate::privileged::glue::low_u32_from_u64(dest_u32).to_be_bytes(),
-        )),
-        if prefix_len > 32 {
-            return -(Errno::Einval as i64);
-        } else {
-            crate::privileged::glue::low_u8_from_u64(prefix_len)
-        },
-        IpAddr::V4(Ipv4Addr::from_octets(
-            crate::privileged::glue::low_u32_from_u64(gateway_u32).to_be_bytes(),
-        )),
-    ) {
-        Ok(()) => 0,
-        Err(e) => -(e as i64),
-    }
-}
-
-/// `sys_route_query` — 查询 IPv4 目标的最长前缀匹配网关 (不可达返回 `-ENETUNREACH`)
-#[must_use]
-pub fn sys_route_query(dest_u32: u64) -> i64 {
-    route_query(IpAddr::V4(Ipv4Addr::from_octets(
-        crate::privileged::glue::low_u32_from_u64(dest_u32).to_be_bytes(),
-    )))
-    .map_or(-(Errno::Enetunreach as i64), |result| {
-        match result.gateway {
-            IpAddr::V4(v4) => i64::from(u32::from_be_bytes(v4.octets())),
-            // V6 路由在 u32 syscall ABI 下不可表达, 视为不可达
-            IpAddr::V6(_) => -(Errno::Enetunreach as i64),
-        }
-    })
-}
-
-// ============================================================================
-// smoltcp 同步 (privileged 机制, 依赖 raw::stack_mut)
-// ============================================================================
+use crate::privileged::net::iface_trait::IpAddr;
 
 /// 将单条路由同步到 smoltcp Routes (双栈: V4/V6 按 family 分发)
 ///
 /// 网络未配置、smoltcp 栈不可用或路由 family 不匹配时直接忽略该条目.
-pub fn sync_route_to_smoltcp(entry: &RouteEntry) {
+/// 策略层 (functions) 已决定"加哪条", 本函数只做机制同步。
+pub fn sync_route_to_smoltcp(dest: IpAddr, prefix_len: u8, gateway: IpAddr) {
     if !NET_CONFIGURED.load(Ordering::Acquire) {
         return;
     }
 
     #[cfg(not(feature = "kernel_test"))]
     {
-        use crate::privileged::net::iface_trait::IpAddr;
+        use crate::privileged::net::init::NET_STATE;
         use crate::privileged::net::raw;
         use smoltcp::wire::{IpAddress, IpCidr, Ipv4Address, Ipv4Cidr, Ipv6Address, Ipv6Cidr};
 
+        // raw::stack_mut 的契约要求调用方持 NET_STATE; 本层是唯一同步入口,
+        // 由机制层自己取锁, 策略层不把路由表锁带进来.
+        let _guard = NET_STATE.lock();
         let Some(stack) = raw::stack_mut() else {
             return;
         };
 
-        let (via_router, cidr) = match (entry.gateway, entry.dest) {
+        let (via_router, cidr) = match (gateway, dest) {
             (IpAddr::V4(gw), IpAddr::V4(dest)) => {
                 let gw = Ipv4Address::new(
                     gw.octets()[0],
@@ -302,13 +53,13 @@ pub fn sync_route_to_smoltcp(entry: &RouteEntry) {
                         dest.octets()[2],
                         dest.octets()[3],
                     ),
-                    entry.prefix_len,
+                    prefix_len,
                 );
                 (IpAddress::Ipv4(gw), IpCidr::Ipv4(cidr))
             }
             (IpAddr::V6(gw), IpAddr::V6(dest)) => {
                 let gw = Ipv6Address::from_octets(gw.octets());
-                let cidr = Ipv6Cidr::new(Ipv6Address::from_octets(dest.octets()), entry.prefix_len);
+                let cidr = Ipv6Cidr::new(Ipv6Address::from_octets(dest.octets()), prefix_len);
                 (IpAddress::Ipv6(gw), IpCidr::Ipv6(cidr))
             }
             // family 不匹配 (如 V4 目标 + V6 网关) — 忽略该条目
@@ -328,15 +79,18 @@ pub fn sync_route_to_smoltcp(entry: &RouteEntry) {
 
     #[cfg(feature = "kernel_test")]
     {
-        let _ = entry;
+        let _ = (dest, prefix_len, gateway);
     }
 }
 
-/// 从内核路由表全量重建 smoltcp Routes (双栈)
-pub fn rebuild_smoltcp_routes(table: &[RouteEntry]) {
+/// 从 functions 路由表全量重建 smoltcp Routes (双栈)
+///
+/// 入参为 `(dest, prefix_len, gateway)` 三元组; 策略层持有路由表, 本函数只做
+/// smoltcp `Routes` 的机制替换。
+pub fn rebuild_smoltcp_routes(routes: &[(IpAddr, u8, IpAddr)]) {
     #[cfg(not(feature = "kernel_test"))]
     {
-        use crate::privileged::net::iface_trait::IpAddr;
+        use crate::privileged::net::init::NET_STATE;
         use crate::privileged::net::raw;
         use smoltcp::wire::{IpAddress, IpCidr, Ipv4Address, Ipv4Cidr, Ipv6Address, Ipv6Cidr};
 
@@ -344,14 +98,16 @@ pub fn rebuild_smoltcp_routes(table: &[RouteEntry]) {
             return;
         }
 
+        // 同 sync_route_to_smoltcp: 机制层自取 NET_STATE, 满足 raw 锁契约.
+        let _guard = NET_STATE.lock();
         let Some(stack) = raw::stack_mut() else {
             return;
         };
 
-        stack.iface.routes_mut().update(|routes| {
-            routes.clear();
-            for entry in table {
-                let (via_router, cidr) = match (entry.gateway, entry.dest) {
+        stack.iface.routes_mut().update(|smoltcp_routes| {
+            smoltcp_routes.clear();
+            for &(dest, prefix_len, gateway) in routes {
+                let (via_router, cidr) = match (gateway, dest) {
                     (IpAddr::V4(gw), IpAddr::V4(dest)) => {
                         let gw = Ipv4Address::new(
                             gw.octets()[0],
@@ -366,16 +122,14 @@ pub fn rebuild_smoltcp_routes(table: &[RouteEntry]) {
                                 dest.octets()[2],
                                 dest.octets()[3],
                             ),
-                            entry.prefix_len,
+                            prefix_len,
                         );
                         (IpAddress::Ipv4(gw), IpCidr::Ipv4(cidr))
                     }
                     (IpAddr::V6(gw), IpAddr::V6(dest)) => {
                         let gw = Ipv6Address::from_octets(gw.octets());
-                        let cidr = Ipv6Cidr::new(
-                            Ipv6Address::from_octets(dest.octets()),
-                            entry.prefix_len,
-                        );
+                        let cidr =
+                            Ipv6Cidr::new(Ipv6Address::from_octets(dest.octets()), prefix_len);
                         (IpAddress::Ipv6(gw), IpCidr::Ipv6(cidr))
                     }
                     _ => continue, // family 不匹配, 跳过
@@ -386,13 +140,13 @@ pub fn rebuild_smoltcp_routes(table: &[RouteEntry]) {
                     preferred_until: None,
                     expires_at: None,
                 };
-                let _ = routes.push(route);
+                let _ = smoltcp_routes.push(route);
             }
         });
     }
 
     #[cfg(feature = "kernel_test")]
     {
-        let _ = table;
+        let _ = routes;
     }
 }

@@ -129,12 +129,14 @@
 - **P-04 scheduler/EEVDF 试点**
   - 描述：验证 `SchedulerPolicy` 接口化与策略下沉。
   - 方案：先设计契约，再迁移策略，最后跑双架构、host、QEMU、audit 门槛。
-  - 状态：[]
+  - 状态：[X]
+  - 详情：结论 `KEEP-MECH`。`EevdfRunQueue::pick_eevdf` 不是可独立搬走的纯选择函数：它把胜者从 `tree_ledger` 搬进 `running_ledger`（`activate_tree_task` 私有），并与 `eevdf_rq` 锁、`current`、`need_reschedule`、负载均衡偷取窗口共享状态；host-tests 有 20+ 处直接调用 `pick_eevdf`，且多处源码形状锁要求 `eevdf.rs` 保留 `pub fn pick_eevdf(`、`pick_eevdf_task` 含 `pick_eevdf`。B 全量迁移需要重写这些契约并推翻 DECISION-J，风险超出 P-04 试点；本轮不改调度器代码。C 类判据不是“必须下沉”，而是“能否接口化”；EEVDF 选择器是队列机制入口，判 `KEEP-MECH`，接口化留待运行队列所有权重设计（DEFER 到 D 类/后续专项）。
 
 - **P-05 netfilter/route 试点**
   - 描述：验证 `NetfilterOps` / `RouteOps` 注册面。
   - 方案：把 `sys_nf_*` 直接调用改为接口调用，再下沉规则匹配与路由选择。
-  - 状态：[]
+  - 状态：[X]
+  - 详情：netfilter 509 行整体迁 `functions::net::netfilter`（0 unsafe；规则链、钩子、`sys_nf_*`），`privileged/net/netfilter.rs` 删除；route 拆为 `functions::net::route`（`RouteEntry`/CRUD/CIDR/`sys_route_*`，0 unsafe）与 `privileged::net::route`（仅 smoltcp 同步两函数，机制层自取 `NET_STATE`）。`privileged::syscall::dispatch` 的 5 个分支迁 `functions::syscall::dispatch::dispatch_net_policy`。TCB 读数：raw 144,254 → 143,477（-777），effective 88,664 → 88,157（-507），占比 58.3% → 57.9%；unsafe 2,609 不变（netfilter/route 本来 0 unsafe）。验证：`./ci/build.sh all` 双架构 0w0e + 11 个 host 单测通过；`make test-kernel-host` 696 passed。锁序修正：`route_add`/`route_del` 先释放 `KERNEL_ROUTE_TABLE`，同步层自取 `NET_STATE`，消除 `raw::stack_mut` 契约违反。试点数据与边界见 `docs/report/privileged-boundary-pilot-p05.md`。
 
 - **P-06 驱动试点**
   - 描述：选 e1000 或 NVMe，验证设备逻辑经 safe API 下沉。
@@ -171,6 +173,16 @@
 - **DECISION-AE：A/B 类不重新审判**
   - 描述：通用机制（arch / 页表 / sync / timer / IDT / DMA / IRQ 代理）和功能锚点（FREG / SGEG / EGDF）只做抽查与策略边界审查，不重新论证其存在。
   - 方案：A 类 `KEEP-MECH`；B 类 `KEEP-ANCHOR` 或 `SPLIT`；避免把重审变成全量重构。
+  - 状态：[X]
+
+- **DECISION-AF：EEVDF 选择器判 KEEP-MECH**
+  - 描述：`pick_eevdf` / `plan_placement` 与 `EevdfRunQueue` 的树账、运行账、运行队列锁、唤醒重调度状态不可分；不是可独立下沉的纯策略。
+  - 方案：P-04 不迁选择器，不新增空转 `SchedulerPolicy` 契约；若未来要迁整棵运行队列，先重设计锁/账目所有权与 host 契约测试，另开专项。
+  - 状态：[X]
+
+- **DECISION-AG：netfilter/route 推翻 DECISION-J 反转**
+  - 描述：netfilter 规则/钩子与 route 表 CRUD/CIDR/syscall 均为 0 unsafe 纯策略；“被 privileged syscall dispatch 调用”是调用位置，不是归属判据，不能替代 Q1。
+  - 方案：netfilter 整体迁 `functions::net::netfilter`；route 拆为 functions 策略层 + privileged smoltcp 同步薄层；syscall 分支由 functions dispatch 承接。本决定只覆盖 netfilter/route，不外推到其他 DECISION-J 项。
   - 状态：[X]
 
 ### 验收标准

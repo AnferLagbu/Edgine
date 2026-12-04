@@ -25,7 +25,7 @@
 //!   内存建议与锁定, 进程创建/等待, 系统信息, CPU 亲和性, 进程优先级,
 //!   设备固件 (`fw_load/fw_get/fw_get_info/fw_detach`),
 //!   内核调试跟踪 (`ftrace_enable/disable/read/stat`, `kgdb_enter`)
-//! - 待迁移: 路由/Netfilter, cgroup, NUMA, PM, TPM,
+//! - 待迁移: cgroup, NUMA, PM, TPM,
 //!   CET, tickless, timesync, UEFI 等
 //!
 //! 评估日期: 2026-06-19
@@ -1133,6 +1133,9 @@ fn dispatch_net(num: u64, args: [u64; 6]) -> Option<i64> {
     if let Some(ret) = dispatch_net_msg(num, args) {
         return Some(ret);
     }
+    if let Some(ret) = dispatch_net_policy(num, args) {
+        return Some(ret);
+    }
     #[cfg(not(feature = "kernel_test"))]
     if let Some(ret) = dispatch_net_dns(num, args) {
         return Some(ret);
@@ -1142,6 +1145,26 @@ fn dispatch_net(num: u64, args: [u64; 6]) -> Option<i64> {
         return Some(ret);
     }
     None
+}
+
+/// 路由表 / Netfilter 策略系统调用 — P-05 从 privileged dispatch 迁入.
+///
+/// 这些分支只做参数解码与纯安全策略 (路由表 CRUD/CIDR、规则链管理),
+/// smoltcp 路由同步仍经 `privileged::net::route` 的机制薄层。
+fn dispatch_net_policy(num: u64, args: [u64; 6]) -> Option<i64> {
+    use crate::functions::syscall::types::{
+        EG_NF_ADD_RULE, EG_NF_DEL_RULE, EG_ROUTE_ADD, EG_ROUTE_DEL, EG_ROUTE_QUERY,
+    };
+    let [a0, a1, a2, a3, a4, a5] = args;
+
+    Some(match num {
+        EG_ROUTE_ADD => crate::functions::net::route::sys_route_add(a0, a1, a2),
+        EG_ROUTE_DEL => crate::functions::net::route::sys_route_del(a0, a1, a2),
+        EG_ROUTE_QUERY => crate::functions::net::route::sys_route_query(a0),
+        EG_NF_ADD_RULE => crate::functions::net::netfilter::sys_nf_add_rule(a0, a1, a2, a3, a4, a5),
+        EG_NF_DEL_RULE => crate::functions::net::netfilter::sys_nf_del_rule(a0, a1),
+        _ => return None,
+    })
 }
 
 /// 网络地址解析 (DNS) 系统调用 — `EG_GETADDRINFO` (DNS 双栈 E1)
