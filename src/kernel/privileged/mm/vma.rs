@@ -629,6 +629,39 @@ impl MmStruct {
         covered == end - start
     }
 
+    /// 当前 VMA 覆盖的虚拟地址空间总字节数.
+    ///
+    /// P-09.1: `RLIMIT_AS` 检查的当前用量口径。VMA 是用户虚拟地址空间的
+    /// 权威描述，页表只反映已触达页；地址空间限制必须按 VMA 总量而非 RSS 计。
+    #[must_use]
+    pub fn total_vma_bytes(&self) -> u64 {
+        let vmas = self.vmas.lock();
+        vmas.iter().fold(0u64, |total, vma| {
+            total.saturating_add(u64::try_from(vma.size()).unwrap_or(u64::MAX))
+        })
+    }
+
+    /// `[start, end)` 与现有 VMA 的重叠字节数.
+    ///
+    /// P-09.1: `MAP_FIXED` / `MAP_FIXED_NOREPLACE` 会先拆除落点范围，计算
+    /// `RLIMIT_AS` 增量时必须扣掉这部分旧映射，否则替换大区间会被误拒。
+    #[must_use]
+    pub fn range_overlap_bytes(&self, start: usize, end: usize) -> u64 {
+        if end <= start {
+            return 0;
+        }
+        let vmas = self.vmas.lock();
+        vmas.iter().fold(0u64, |total, vma| {
+            let overlap_start = vma.start.max(start);
+            let overlap_end = vma.end.min(end);
+            if overlap_end <= overlap_start {
+                total
+            } else {
+                total.saturating_add(u64::try_from(overlap_end - overlap_start).unwrap_or(u64::MAX))
+            }
+        })
+    }
+
     /// 查询 `addr` 所在 VMA 的 VMA 级 NUMA 策略 (两级查询的 VMA 层)
     ///
     /// 返回 `None` 表示该 VMA 未设置 `mbind` 策略, 调用方应回退进程级策略
@@ -1076,6 +1109,18 @@ impl MmStruct {
         let new_size_aligned = (new_size + crate::privileged::glue::usize_from_u64(PAGE_SIZE) - 1)
             & !(crate::privileged::glue::usize_from_u64(PAGE_SIZE) - 1);
 
+        // P-09.1: 扩容按净增量检查 `RLIMIT_AS`；缩小/等长不增加地址空间.
+        let growth = new_size_aligned.saturating_sub(old_size_aligned);
+        if growth != 0 {
+            let additional = u64::try_from(growth).unwrap_or(u64::MAX);
+            if crate::privileged::proc::rlimit::check_as_exceeded(
+                self.total_vma_bytes(),
+                additional,
+            ) {
+                return Err(Errno::Enomem);
+            }
+        }
+
         // 缩小: 截断尾部
         if new_size_aligned <= old_size_aligned {
             self.remove_range(
@@ -1168,6 +1213,13 @@ impl MmStruct {
         let page_size = crate::privileged::glue::usize_from_u64(PAGE_SIZE);
         let current_page_end = (current_brk + page_size - 1) & !(page_size - 1);
         if page_aligned > current_page_end {
+            let additional = u64::try_from(page_aligned - current_page_end).unwrap_or(u64::MAX);
+            if crate::privileged::proc::rlimit::check_as_exceeded(
+                self.total_vma_bytes(),
+                additional,
+            ) {
+                return Err("RLIMIT_AS exceeded");
+            }
             let flags = PageFlags::PRESENT | PageFlags::WRITABLE | PageFlags::USER;
             let vma = Vma::new(current_page_end, page_aligned, flags, VmaType::Heap);
             self.insert_vma(vma)?;
@@ -1635,6 +1687,45 @@ mod tests {
         assert!(
             got >= mm.mmap_base,
             "hint-less mmap 必须从 mmap_base 之上分配, 实际 {got:#x}"
+        );
+    }
+
+    /// P-09.1: `RLIMIT_AS` 用量按 VMA 总量计，`MAP_FIXED` 增量要扣重叠区.
+    #[test]
+    fn total_vma_bytes_and_overlap_count_vma_ranges() {
+        let mm = MmStruct::new();
+        let page = page_size();
+        let first_start = 0x40_0000usize;
+        let second_start = first_start + (2 * page);
+        mm.insert_vma(Vma::new(
+            first_start,
+            first_start + (2 * page),
+            PageFlags::PRESENT | PageFlags::USER,
+            VmaType::Anonymous,
+        ))
+        .unwrap();
+        mm.insert_vma(Vma::new(
+            second_start,
+            second_start + (2 * page),
+            PageFlags::PRESENT | PageFlags::USER | PageFlags::WRITABLE,
+            VmaType::Heap,
+        ))
+        .unwrap();
+
+        assert_eq!(
+            mm.total_vma_bytes(),
+            u64::try_from(4 * page).unwrap(),
+            "两个 VMA 共 4 页，总量必须按 VMA 长度计"
+        );
+        assert_eq!(
+            mm.range_overlap_bytes(first_start + page, second_start + page),
+            u64::try_from(2 * page).unwrap(),
+            "跨两个 VMA 的查询只计实际重叠部分"
+        );
+        assert_eq!(
+            mm.range_overlap_bytes(0, 1),
+            0,
+            "未覆盖区间重叠字节必须为 0"
         );
     }
 

@@ -363,7 +363,9 @@ mod tests {
     use super::*;
     use crate::privileged::config::MAX_OPEN_FILES;
     use crate::privileged::constants::limits::USER_ADDR_MAX;
-    use crate::privileged::proc::rlimit::{RLIM_INFINITY, RLIMIT_NLIMITS, RLIMIT_NOFILE};
+    use crate::privileged::proc::rlimit::{
+        RLIM_INFINITY, RLIMIT_NLIMITS, RLIMIT_NOFILE, RLIMIT_NPROC,
+    };
     use crate::privileged::proc::scheduler::Scheduler;
     use crate::privileged::proc::{PROCESS_TABLE, Process};
     use alloc::boxed::Box;
@@ -448,6 +450,29 @@ mod tests {
         assert!(
             matches!(rlimit_for_process(0, RLIMIT_NOFILE), Err(Errno::Esrch)),
             "pid == 0 必须 ESRCH"
+        );
+    }
+
+    /// P-09.1: `RLIMIT_NPROC` 满额时 fork 必须在进入 clone 机制前返回 `EAGAIN`.
+    #[test]
+    fn test_clone_nproc_limit_returns_eagain() {
+        let _lock = crate::functions::fs::FS_GLOBAL_TEST_LOCK.lock();
+        let current = TestProc::new("rlimit-nproc-current");
+        let _guard = CurrentGuard::set(current.0);
+
+        PROCESS_TABLE
+            .with_process_mut(current.0, |p| {
+                p.rlimit_table
+                    .lock()
+                    .set(RLIMIT_NPROC, 0, RLIM_INFINITY, true)
+            })
+            .expect("测试进程应在表中")
+            .expect("设置 RLIMIT_NPROC 必须成功");
+
+        assert_eq!(
+            crate::functions::proc::clone::clone_syscall(0, 0, 0, 0, 0, 0),
+            Err(Errno::Eagain),
+            "RLIMIT_NPROC=0 时 fork 必须 EAGAIN"
         );
     }
 

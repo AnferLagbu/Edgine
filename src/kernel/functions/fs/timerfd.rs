@@ -603,8 +603,9 @@ mod tests {
     fn syscall_create_beyond_static_slot_limit() {
         let _lock = crate::functions::fs::FS_GLOBAL_TEST_LOCK.lock();
         with_temp_process("timerfd-capacity", || {
-            // 终态不再有 16 槽硬上限: 一次创建 32 个对象 (受限 fd 表/内存, 不是槽位表).
-            let mut fds = [0usize; 32];
+            // 终态不再有 16 槽硬上限: 一次创建 28 个对象, 仍远高于旧 16 槽,
+            // 且不触碰默认 `RLIMIT_NOFILE=32`（含 0/1/2 与复用一个空闲槽）.
+            let mut fds = [0usize; 28];
             for fd in &mut fds {
                 *fd = timerfd_create_syscall(CLOCK_MONOTONIC, 0).expect("创建 timerfd");
             }
@@ -615,6 +616,45 @@ mod tests {
                 close_fd(fd);
             }
             close_fd(again);
+        });
+    }
+
+    /// P-09.1: fd 分配必须消费 `RLIMIT_NOFILE`，满额返回 `EMFILE`.
+    #[test]
+    fn syscall_create_respects_nofile_limit() {
+        use crate::privileged::proc::rlimit::{RLIM_INFINITY, RLIMIT_NOFILE};
+
+        let _lock = crate::functions::fs::FS_GLOBAL_TEST_LOCK.lock();
+        with_temp_process("timerfd-nofile", || {
+            let pid = crate::privileged::proc::process_get_current_pid();
+            let set_limit = |cur: u64| {
+                crate::privileged::proc::PROCESS_TABLE
+                    .with_process(pid, |proc| {
+                        proc.rlimit_table
+                            .lock()
+                            .set(RLIMIT_NOFILE, cur, RLIM_INFINITY, true)
+                    })
+                    .expect("当前进程必须存在")
+                    .expect("设置 RLIMIT_NOFILE 必须成功");
+            };
+
+            // 负控制: 上限 3 恰好覆盖 0/1/2 保留槽, 不得再分配用户 fd.
+            set_limit(3);
+            assert_eq!(
+                timerfd_create_syscall(CLOCK_MONOTONIC, 0),
+                Err(Errno::Emfile),
+                "RLIMIT_NOFILE=3 时创建 timerfd 必须 EMFILE"
+            );
+
+            // 正控制: 放宽到 4 后只能再拿到一个 fd.
+            set_limit(4);
+            let fd = timerfd_create_syscall(CLOCK_MONOTONIC, 0).expect("上限 4 应允许一个 fd");
+            assert_eq!(
+                timerfd_create_syscall(CLOCK_MONOTONIC, 0),
+                Err(Errno::Emfile),
+                "第二个用户 fd 必须 EMFILE"
+            );
+            close_fd(fd);
         });
     }
 

@@ -109,3 +109,5 @@ Seccomp 的关键约束是调用方向：`seccomp_check` 在 `privileged::syscal
 - 用户已确认第 1 项“D 类不做整包搬迁”；第 2-4 项（`DEFER` 排期、迁移顺序、共享 ABI 设计授权）待定。整体评审通过前，P-07 只算“矩阵完成”，不算“D 类设计定稿”。
 
 > 2026-12-04 用户裁定：上述 11 组 `DEFER` 不再作为“暂不排期”的终态；按治理工程转 P-09，在现有归属内先把消费路径接通（rlimit 检查、cgroup syscall 分层、seccomp 过滤 ABI、NUMA 分配器消费）。P-09 收口时再回填最终判决，届时若仍需跨层搬迁，另按共享 ABI 专项处理。
+
+> P-09.1 收口：`rlimit_table` 的 `RLIMIT_NOFILE` / `RLIMIT_AS` / `RLIMIT_NPROC` 检查已分别接回 fd 分配、`mmap`/`set_brk`/`mremap` 与 `clone`；矩阵判决暂不变，`RLIMIT_STACK` 因 `#PF` 上下文约束单列后续设计。

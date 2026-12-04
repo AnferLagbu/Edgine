@@ -119,6 +119,15 @@ pub fn clone_syscall(
         exit_signal
     };
 
+    // P-09.1: 新进程（非线程）创建前检查 `RLIMIT_NPROC`。线程不重复计入
+    // 进程数，沿用本案简化口径；进程表满仍由 clone_impl 的 ENOMEM 兜底。
+    if flags & CLONE_THREAD == 0 {
+        let process_count = api::proc_used_count();
+        if crate::privileged::proc::rlimit::check_nproc_exceeded(process_count) {
+            return Err(Errno::Eagain);
+        }
+    }
+
     let ret = clone_impl(
         flags,
         child_stack,

@@ -29,6 +29,14 @@ pub const MAX_FDS_PER_PROCESS: usize = 64;
 /// 首个可分配的本地 fd 编号 (0/1/2 保留给 stdin/stdout/stderr)
 pub const FIRST_USER_FD: usize = 3;
 
+/// 当前进程的 `RLIMIT_NOFILE` 上限，失败时退化为 `usize::MAX`（再由表上限截断）.
+fn current_nofile_limit() -> usize {
+    match usize::try_from(crate::privileged::proc::rlimit::get_nofile_limit()) {
+        Ok(limit) => limit,
+        Err(_) => usize::MAX,
+    }
+}
+
 /// Per-process FD 表
 ///
 /// `entries[local_fd] = handle_id` (指向全局 `OpenFile` 表)
@@ -88,10 +96,36 @@ impl FdTable {
     /// 分配 per-process FD slot, 返回本地 fd 编号.
     ///
     /// 策略: first-fit, 从 [`FIRST_USER_FD`] 起扫描 (0/1/2 保留给标准流).
+    ///
+    /// P-09.1: 分配前按 `RLIMIT_NOFILE` 截断 — 先用计数闸拒绝已满表，
+    /// 再以 rlimit 与 [`MAX_FDS_PER_PROCESS`] 的较小值作为 fd 编号上界；
+    /// 上界在分配锁内逐槽判定，即使计数闸与分配之间存在并发，硬上界仍
+    /// 保证不会分配出超限 fd。超出时返回 `None`，由调用方映射
+    /// `EMFILE` / `ProcessFileLimit`。
     pub fn alloc_fd(&self, handle_id: u32, cloexec: bool) -> Option<usize> {
+        let limit = current_nofile_limit();
+        if crate::privileged::proc::rlimit::check_nofile_exceeded(self.used_count()) {
+            return None;
+        }
+        self.alloc_fd_bounded(handle_id, cloexec, limit)
+    }
+
+    /// 已占用的 fd 槽位数量（含 0/1/2 标准流槽位）.
+    #[must_use]
+    pub fn used_count(&self) -> usize {
+        let entries = self.entries.lock();
+        entries.iter().filter(|handle| **handle != u32::MAX).count()
+    }
+
+    /// 带显式上限的 first-fit 分配；上限同时受 [`MAX_FDS_PER_PROCESS`] 约束.
+    fn alloc_fd_bounded(&self, handle_id: u32, cloexec: bool, limit: usize) -> Option<usize> {
+        let limit = limit.min(MAX_FDS_PER_PROCESS);
         let mut entries = self.entries.lock();
         let mut cloexec_lock = self.cloexec.lock();
         for i in FIRST_USER_FD..MAX_FDS_PER_PROCESS {
+            if i >= limit {
+                break;
+            }
             if entries[i] == u32::MAX {
                 entries[i] = handle_id;
                 cloexec_lock[i] = cloexec;
@@ -313,5 +347,19 @@ mod tests {
             child.release_user(),
             "复制不改写目标表用户计数 (仍只有一个持有者)"
         );
+    }
+
+    /// P-09.1: `RLIMIT_NOFILE` 上限必须截断 first-fit，且 `used_count` 与槽位一致.
+    #[test]
+    fn test_fd_table_alloc_respects_limit() {
+        let table = FdTable::new();
+        assert_eq!(table.alloc_fd_bounded(11, false, 5), Some(3));
+        assert_eq!(table.alloc_fd_bounded(12, true, 5), Some(4));
+        assert_eq!(
+            table.alloc_fd_bounded(13, false, 5),
+            None,
+            "上限 5 时 0..=4 之外不得分配"
+        );
+        assert_eq!(table.used_count(), 2, "used_count 只计占用槽位");
     }
 }

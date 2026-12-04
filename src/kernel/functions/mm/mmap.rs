@@ -105,6 +105,33 @@ pub fn mmap_syscall(mm: &MmStruct, req: MmapRequest) -> Result<usize, Errno> {
     mmap_syscall_inner(mm, req, None)
 }
 
+/// P-09.1: mmap 入口的 `RLIMIT_AS` 检查.
+///
+/// `MAP_FIXED` 的净增量按“新长度 − 落点与现有 VMA 的重叠”计算；
+/// `MAP_FIXED_NOREPLACE` 命中已有映射时先返回 `EEXIST`，保持 Linux 错误优先级。
+fn check_mmap_as_limit(
+    mm: &MmStruct,
+    fixed_addr: Option<usize>,
+    len_aligned: usize,
+    map_fixed_noreplace: bool,
+) -> Result<(), Errno> {
+    let overlap = fixed_addr.map_or(0, |addr| {
+        mm.range_overlap_bytes(addr, addr.saturating_add(len_aligned))
+    });
+    if map_fixed_noreplace && overlap != 0 {
+        return Err(Errno::Eexist);
+    }
+    let current_vm = mm.total_vma_bytes();
+    let additional_vm = u64::try_from(len_aligned).unwrap_or(u64::MAX);
+    if crate::privileged::proc::rlimit::check_as_exceeded(
+        current_vm.saturating_sub(overlap),
+        additional_vm,
+    ) {
+        return Err(Errno::Enomem);
+    }
+    Ok(())
+}
+
 /// `mmap_syscall` 的地址空间变体: `cr3` 显式给出，供固定落点拆除旧映射时使用.
 fn mmap_syscall_inner(mm: &MmStruct, req: MmapRequest, cr3: Option<u64>) -> Result<usize, Errno> {
     if req.length == 0 {
@@ -144,6 +171,10 @@ fn mmap_syscall_inner(mm: &MmStruct, req: MmapRequest, cr3: Option<u64>) -> Resu
     } else {
         None
     };
+
+    // P-09.1: `RLIMIT_AS` 在 VMA 插入前检查；`MAP_FIXED` 先拆旧映射，
+    // 增量按“新长度 − 落点重叠”计算，避免替换大区间被误拒。
+    check_mmap_as_limit(mm, fixed_addr, len_aligned, map_fixed_noreplace)?;
 
     // ── 匿名映射 ──
     if map_anonymous {
@@ -628,6 +659,75 @@ pub fn msync_syscall_entry(addr: u64, size: u64, flags: u64) -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::privileged::proc::rlimit::{RLIM_INFINITY, RLIMIT_AS};
+
+    /// 临时安装当前进程, 执行闭包后拆除现场 (与 fs/proc 测试同模式).
+    fn with_temp_process<F: FnOnce()>(name: &str, f: F) {
+        use crate::privileged::proc::PROCESS_TABLE;
+        use crate::privileged::proc::raw;
+        use crate::privileged::proc::scheduler::Scheduler;
+
+        let Some(pid) = PROCESS_TABLE.allocate_pid() else {
+            panic!("临时进程: 无空闲 pid");
+        };
+        let proc_ptr = raw::alloc_process(pid, name, None);
+        if !PROCESS_TABLE.insert(proc_ptr) {
+            raw::drop_boxed_process(proc_ptr);
+            PROCESS_TABLE.free_pid(pid);
+            panic!("临时进程: 插入进程表失败");
+        }
+        let prev_current = Scheduler::current();
+        Scheduler::set_current(pid);
+
+        f();
+
+        Scheduler::set_current(prev_current.unwrap_or(0));
+        let _ = PROCESS_TABLE.remove(pid);
+        raw::drop_boxed_process(proc_ptr);
+        PROCESS_TABLE.free_pid(pid);
+    }
+
+    /// P-09.1: `RLIMIT_AS` 已满时, 下一次匿名 mmap 必须返回 ENOMEM.
+    #[test]
+    fn test_mmap_respects_as_limit() {
+        let _lock = crate::functions::fs::FS_GLOBAL_TEST_LOCK.lock();
+        let _ = crate::privileged::boot::init();
+        with_temp_process("mmap-as-limit", || {
+            let page = crate::privileged::glue::usize_from_u64(PAGE_SIZE);
+            let pid = crate::privileged::proc::process_get_current_pid();
+            crate::privileged::proc::PROCESS_TABLE
+                .with_process(pid, |proc| {
+                    proc.rlimit_table.lock().set(
+                        RLIMIT_AS,
+                        u64::try_from(page).unwrap(),
+                        RLIM_INFINITY,
+                        true,
+                    )
+                })
+                .expect("当前进程必须存在")
+                .expect("设置 RLIMIT_AS 必须成功");
+
+            let mm = MmStruct::new();
+            let req = MmapRequest {
+                addr_hint: 0,
+                length: u64::try_from(page).unwrap(),
+                prot: 0x03,
+                flags: MAP_PRIVATE | MAP_ANONYMOUS,
+                fd: -1,
+                offset: 0,
+                pwm: 0,
+            };
+            assert!(
+                mmap_syscall(&mm, req).is_ok(),
+                "恰好用满 RLIMIT_AS 的第一次映射必须成功"
+            );
+            assert_eq!(
+                mmap_syscall(&mm, req),
+                Err(Errno::Enomem),
+                "超过 RLIMIT_AS 的第二次映射必须 ENOMEM"
+            );
+        });
+    }
 
     #[test]
     fn test_prot_to_flags() {

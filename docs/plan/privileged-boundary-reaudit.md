@@ -166,6 +166,14 @@
     - P-09.3 seccomp 过滤器 ABI：`SECCOMP_SET_MODE_FILTER` 解析用户过滤器并构造 `SeccompFilter` / `SeccompRule` / `ArgComparator`；`seccomp_check` 继续在 privileged 求值。验收：空过滤器、非法比较器、超长规则、`no_new_privs` 门槛均有负控制；每 syscall 路径无新增堆分配。
     - P-09.4 NUMA 分配器接线：`select_numa_node` 接入 PMM 分配决策；当前单节点返回 `None`，per-node PMM 是后续前置；`best_alloc_node` 从“无生产调用者”改为被分配路径消费。验收：单节点行为不变，策略查询路径有 host 契约测试，`select_numa_node` 有真实调用点。
     - 用户 2026-12-04 裁定“按照治理工程，这些应该接线”。P-07 的 11 组 `DEFER` 与 P-08 文件级 `proc/cgroup.rs`、`proc/rlimit.rs`、`mm/numa.rs` 纳入本项；其余 5 个文件级 `DEFER`（`dtb`、`sha256`、`hotplug`、`iouring`、`mcast`）另行复核，不在本项范围。
+    - 进度：P-09.1 已收口（见下条）；P-09.2 cgroup syscall 分层、P-09.3 seccomp 过滤器 ABI、P-09.4 NUMA 分配器接线未开始。
+
+- **P-09.1 rlimit 检查接线（NOFILE / AS / NPROC）**
+  - 描述：把 `RLIMIT_NOFILE` / `RLIMIT_AS` / `RLIMIT_NPROC` 接回 fd 分配、地址空间增长与 fork/clone 三条真实消费路径；`RLIMIT_STACK` 因 `#PF` 上下文不能持 `PROCESS_TABLE` 锁，单列设计，不在本批。
+  - 方案：`FdTable::alloc_fd` 以 `RLIMIT_NOFILE` 与 `MAX_FDS_PER_PROCESS` 取小作为 fd 编号硬上界（分配锁内逐槽判定），并保留计数闸；`MmStruct` 新增 VMA 总量与区间重叠查询，`mmap`（含 `MAP_FIXED` 重叠扣减）、`set_brk`、`mremap` 在插入/扩展前检查 AS；`ProcessTable::used_count` 经 `api::proc_used_count` 门面供 `clone_syscall` 在非线程 clone 前检查 NPROC。超限分别返回 `EMFILE` / `ENOMEM` / `EAGAIN`。
+  - 状态：[X]
+  - 详情：改动 9 个文件：`privileged/proc/fd_table.rs`（NOFILE 上界、`used_count`、`alloc_fd_bounded`、单测）、`privileged/mm/vma.rs`（`total_vma_bytes`、`range_overlap_bytes`、`set_brk` / `mremap` AS 检查、单测）、`functions/mm/mmap.rs`（`check_mmap_as_limit`、mmap 入口调用、AS 负控制）、`privileged/proc/process.rs`（`ProcessTable::used_count`、单测）、`privileged/proc/api.rs`（`proc_used_count` 门面）、`functions/proc/clone.rs`（非线程 clone 的 NPROC 检查）、`functions/fs/timerfd.rs`（NOFILE 负/正控制；容量用例 32→28 适配默认 `RLIMIT_NOFILE=32`）、`functions/proc/sysinfo.rs`（NPROC 的 EAGAIN 负控制）、`scripts/lock_order_static.baseline.json`（登记测试锁点增量和 `pid_bitmap` 只读点）。测试：`test_fd_table_alloc_respects_limit`、`syscall_create_respects_nofile_limit`、`total_vma_bytes_and_overlap_count_vma_ranges`、`test_mmap_respects_as_limit`、`process_table_used_count_tracks_pid_bitmap`、`test_clone_nproc_limit_returns_eagain`。验证：`./ci/build.sh all` Passed 6 / Failed 0；`make test-host` 0 failed；`make test-kernel-host` 1492 passed / 0 failed；`make -f Makefile.ci ci-rustdoc` 双架构 exit 0；`bash ci/audit.sh full` 全绿。
+  - 已知口径：NPROC 按全部已占用 PID 槽位计数（含线程，非按用户/线程组），并发 clone 仍有 check-then-allocate 窗口，进程表满由 `clone_impl` 的 `ENOMEM` 兜底；STACK 未接线，仍需 per-process 原子缓存，单列后续设计。
 
 ### 决策记录
 

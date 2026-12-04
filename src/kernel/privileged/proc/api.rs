@@ -93,6 +93,13 @@ pub fn proc_free_pid(pid: u32) {
     super::PROCESS_TABLE.free_pid(pid);
 }
 
+/// 当前进程表占用的 PID 槽位数 (供 functions 层做 `RLIMIT_NPROC` 检查).
+///
+/// 只读快照；不返回进程对象，也不暴露进程表全局。
+pub fn proc_used_count() -> usize {
+    super::PROCESS_TABLE.used_count()
+}
+
 // ============================================================================
 // 用户进程加载与进入
 // ============================================================================

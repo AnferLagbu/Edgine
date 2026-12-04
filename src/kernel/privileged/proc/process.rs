@@ -1073,6 +1073,16 @@ impl ProcessTable {
         }
     }
 
+    /// 当前已占用的 PID 槽位数.
+    ///
+    /// P-09.1: `RLIMIT_NPROC` 的进程数口径。位图与进程槽位在同一临界区更新，
+    /// 读取只取位图，不嵌套进程表锁。
+    #[must_use]
+    pub fn used_count(&self) -> usize {
+        let bitmap = self.pid_bitmap.lock();
+        bitmap.iter().filter(|used| **used).count()
+    }
+
     /// 按 `process.pid` 把裸指针放入对应槽位; 指针为空或 PID 越界返回 false.
     pub fn insert(&self, process: *mut Process) -> bool {
         // SAFETY: caller guarantees process is a valid non-null pointer.
@@ -1478,5 +1488,24 @@ pub fn proc_register_freg_domain() {
         }
         // 当前常态: 恢复域 id 归属未补全, find(4) 恒 None, 不挂载, 静默.
         None => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ProcessTable;
+
+    /// P-09.1: `RLIMIT_NPROC` 的进程数口径必须与 PID 位图同步.
+    #[test]
+    fn process_table_used_count_tracks_pid_bitmap() {
+        let table = ProcessTable::new();
+        assert_eq!(table.used_count(), 0, "空表计数必须为 0");
+        let first = table.allocate_pid().expect("first pid");
+        let second = table.allocate_pid().expect("second pid");
+        assert_eq!(table.used_count(), 2, "分配两个 PID 后计数为 2");
+        table.free_pid(first);
+        assert_eq!(table.used_count(), 1, "回收一个 PID 后计数为 1");
+        table.free_pid(second);
+        assert_eq!(table.used_count(), 0, "全部回收后计数归零");
     }
 }
