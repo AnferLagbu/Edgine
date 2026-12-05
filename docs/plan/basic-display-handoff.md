@@ -78,13 +78,19 @@
   - 描述：`GfxConsole` 原先只有「BSP 单线程调用」的口头契约，AP 上线前靠 `disable_gfx_console_for_smp` 切断输出——图形介质在多核机器上屏上停在 AP 上线那一刻，之后只能靠串口。Linux 的对应层是 `console_lock`（所有 console 驱动输出在锁下串行，任意 CPU 可写）。
   - 方案：[console/mod.rs](../../src/kernel/privileged/console/mod.rs) 把实例收进 `static GFX_CONSOLE: IrqSpinLock<Option<&'static mut GfxConsole>>`：持锁才拿得到 `&mut GfxConsole`，因此任意 CPU 都能安全输出；`GFX_CONSOLE_PTR` 与 unsafe 解引用一并删除。锁序固定为 `GFX_CONSOLE` → `GLOBAL_FRAMEBUFFER`（同层 13，先令牌后帧缓冲），登记进 [lock_class_order.json](../../scripts/lock_class_order.json) 与 [ref-lock-order.md](../explain/ref-lock-order.md)。panic 路径两把锁都 try，拿不到就退文本控制台/串口。`disable_gfx_console_for_smp` 与其调用点删除。
   - 状态：[X]
-  - 详情：`console_smp_lock_wiring_test` 五例钉住「锁托管形态 / 访问器先令牌后帧缓冲 / panic 用 try / 初始化交锁 / 门控与裸指针零残留」；QEMU `-smp 2` 图形腿 `-vga std` 抓屏可见 AP 上线后的 `[SMP] TLB shootdown` 行（改前同一位置只有自检图案），`Entering Ring 3` 墙钟 4.2 s → 6.4 s。配套收口：TLB shootdown 逐条日志改采样（前 32 次 Info，其后 2 的幂次与每 256 次，其余降 Debug），否则整屏逐行滚动把 QEMU 端到端就绪拖到 44 s（窗口 40 s）；采样后实测 37 s、`qemu_boot_test.sh x86_64` 全绿。**边界**：锁内重入的中断（NMI）会丢该次输出，per-console ownership 属后续。
+  - 详情：`console_smp_lock_wiring_test` 五例钉住「锁托管形态 / 访问器先令牌后帧缓冲 / panic 用 try / 初始化交锁 / 门控与裸指针零残留」；QEMU `-smp 2` 图形腿 `-vga std` 抓屏可见 AP 上线后的 `[SMP] TLB shootdown` 行（改前同一位置只有自检图案），`Entering Ring 3` 墙钟 4.2 s → 6.4 s。配套收口（**已回退**）：TLB shootdown 曾改采样（前 32 次 Info，其后 2 的幂次与每 256 次）以压慢速控制台；控制台整页上翻后恢复全量逐条——759 条 shootdown 下端到端 21.3 s（采样版 20.1 s，窗口 40 s），见下一条。**边界**：锁内重入的中断（NMI）会丢该次输出，per-console ownership 属后续。
 
 - **图形控制台整页上翻（真机慢屏）**
   - 描述：真机（R5-3500U，HDMI 接小屏）上同一张 `edgine.iso` 内核启动正常，但屏幕自上而下缓慢刷新、像一条扫描条在爬，约 3 分钟仍未出完。根因是每来一行日志就整屏 `memmove`：帧缓冲在真机上是不可缓存区间，一次整屏「读 + 写」要数十毫秒，1000+ 行启动日志把可见面拖成分钟级；QEMU 里同一机制把端到端就绪拖到 34.9 s（`-smp 2`，800x600x24）。
   - 方案：[gfx_console.rs](../../src/kernel/privileged/console/gfx_console.rs) 的换行到屏底后不再逐行滚动，改为整页上翻：保留可用区域底部约 3/4 行，只把最旧的 1/4 顶出屏幕（`page_shift`），显存搬移从「每行一次整屏」降到「每 1/4 屏一次」。`Framebuffer::scroll_rows_up` 保持原样。
   - 状态：[X]
   - 详情：`page_shift` 四例单测（3/4 保留 / 顶部边距 / 单行退化 / 1..200 行边界扫描）；QEMU 实测 `[DISPLAY] OK` → `GfxConsole initialized` 2.8 s → 1.6 s，端到端 `[tcp] Listening` 34.9 s → 20.1 s。真机判据：扫描条消失、启动日志秒级出完；若仍慢，则需给帧缓冲建立 WC/UC 属性（见下一条待办）。
+
+- **日志限频不做（开发期日志优先）**
+  - 描述：慢屏曾用「TLB shootdown 采样」压启动时间。用户裁定：Edgine 现阶段日志信息对开发更重要，日志限频/降噪不作为方向，慢屏只从显存映射与绘制路径解决。
+  - 方案：[smp/mod.rs](../../src/kernel/privileged/smp/mod.rs) 撤销 `shootdown_logged` 采样判据，`log_shootdown` 逐条按 Info 输出；删除对应单测。后续不再以 quiet / 降 loglevel / 采样作为控制台性能手段。
+  - 状态：[X]
+  - 详情：QEMU `-smp 2` 全量 759 条 `TLB shootdown` 下端到端 21.3 s（采样版 20.1 s，窗口 40 s）；`qemu_boot_test.sh x86_64` 全绿；`make test-kernel-host` 738（原 739，删 1 例采样判据单测）。
 
 ### 待办
 - **真机黑屏二分（已定位到 ACPI 表项越读）**

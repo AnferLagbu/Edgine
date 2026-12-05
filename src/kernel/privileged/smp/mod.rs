@@ -321,33 +321,22 @@ pub fn tlb_gen_publish_and_shoot() -> u64 {
     g
 }
 
-/// shootdown 逐条日志的采样判据.
+/// 输出一行 shootdown 日志; `range` 为 `Some` 时走范围失效形态.
 ///
-/// 前 32 次全打印 (首启取证与门禁 grep 需要), 之后只打印 2 的幂次与每 256 次,
-/// 其余降级 Debug (默认 `MIN_LEVEL=Info` 过滤). 依据: 高频 unmap 下每核每秒数十次
-/// shootdown, 全量逐条打印会让慢速控制台 (帧缓冲每行整屏滚动约 2 MB) 成为启动
-/// 瓶颈 —— QEMU 端到端实测被拖到 44 s (就绪窗口 40 s).
-fn shootdown_logged(count: u64) -> bool {
-    count <= 32 || count.is_power_of_two() || count.is_multiple_of(256)
-}
-
-/// 按采样判据输出一行 shootdown 日志; `range` 为 `Some` 时走范围失效形态.
+/// 逐条全打, 不做采样: 开发期 shootdown 的代序与目标核集合是排障主证据.
+/// 曾因慢速控制台 (每行整屏滚动) 把 QEMU 端到端拖到 44 s 而临时采样; 控制台
+/// 改为整页上翻后逐条输出不再构成瓶颈 (见 docs/plan/basic-display-handoff.md).
 fn log_shootdown(count: u64, g: u64, targets: u64, range: Option<(u64, u64)>) {
-    let level = if shootdown_logged(count) {
-        LogLevel::Info
-    } else {
-        LogLevel::Debug
-    };
     match range {
         Some((start, end)) => crate::privileged::klog::log_filtered(
-            level,
+            LogLevel::Info,
             LogCategory::Kernel,
             format_args!(
                 "[SMP] TLB shootdown #{count} gen={g} targets={targets} mode=range {start:#x}-{end:#x}"
             ),
         ),
         None => crate::privileged::klog::log_filtered(
-            level,
+            LogLevel::Info,
             LogCategory::Kernel,
             format_args!("[SMP] TLB shootdown #{count} gen={g} targets={targets} mode=full"),
         ),
@@ -540,19 +529,7 @@ pub extern "C" fn smp_send_reschedule_ipi(cpu_index: u32) {
 
 #[cfg(all(test, target_arch = "x86_64"))]
 mod tests {
-    use super::{range_payload_matches, shootdown_logged};
-
-    #[test]
-    fn shootdown_logging_keeps_first_burst_then_samples() {
-        // 前 32 次逐条打印: 首启取证与 Makefile 的 `targets=N` grep 依赖这一段.
-        assert!((1..=32).all(shootdown_logged));
-        // 之后只保留 2 的幂次与每 256 次: 高频 unmap 下不再逐条刷屏.
-        assert!(!shootdown_logged(33));
-        assert!(!shootdown_logged(100));
-        assert!(shootdown_logged(64));
-        assert!(shootdown_logged(256));
-        assert!(shootdown_logged(1024));
-    }
+    use super::range_payload_matches;
 
     #[test]
     fn range_payload_accepts_exactly_next_generation() {
