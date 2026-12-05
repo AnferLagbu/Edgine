@@ -904,6 +904,8 @@ T7 (Linux ABI 兼容, P1)
 >
 > **口径说明（2026-10-10 订正）**：本区块与 `audit_unwired_pub_fn.py` 的「零引用」判定均为**按名计数**——ripgrep 路径 `rg -o -w`（每次匹配单独成行）与无 rg 的降级路径（`re.findall(r"\w+")` 词元索引）**语义已统一为词元出现次数**（原 rg 路径写 `rg -c -w` 数的是匹配**行**，与降级路径不同 ⇒ CI 与本地可报不同名单，本轮已收敛），因而仍存在两类已知偏差，本区块**不承诺**与脚本输出逐项等同：① **同名遮蔽**（文档注释 / 局部变量出现同名字符串即计入引用 ⇒ 真零引用项可能**漏报**，实例见 **B-10.3** 的 `slab_init` / `functions/driver/acpi.rs::lapic_base`）；② **已失效条目**（被接线或删除后不再零引用，需人工同步移除；本轮另检出第三类偏差＝脚本自身的文件集过滤错误，见上方维护段，已修）。
 
+> **本轮同步＝真机慢屏写-only 重绘（2026-12-06）**：`privileged/driver/display/framebuffer.rs::scroll_rows_up` 因图形控制台改走 RAM 文本网格 + 写-only 重绘而转为零引用；该函数是帧缓冲「读 + 写」搬移的机制原语，保留不删（控制台热路径不再调用），只登记入块。同批复核出 `functions/driver/char/vga.rs::scroll_up`（VGA 文本硬件原语）亦为零引用预存项，一并登记。两项均只登记不删，不改变「零引用」事实判定。
+
 <!-- audit-classified-begin -->
 src/kernel/privileged/arch/aarch64/gic.rs::configure_spi_edge
 src/kernel/privileged/arch/aarch64/gic.rs::disable_spi
@@ -1000,6 +1002,7 @@ src/kernel/privileged/dma/engine.rs::sync_both
 src/kernel/privileged/dma/engine.rs::unmap_single
 src/kernel/privileged/driver/bus/pci.rs::pci_scan
 src/kernel/privileged/driver/display/framebuffer.rs::intersection
+src/kernel/privileged/driver/display/framebuffer.rs::scroll_rows_up
 src/kernel/privileged/driver/infra.rs::inw
 src/kernel/privileged/driver/infra.rs::outw
 src/kernel/privileged/driver/input/keyboard.rs::get_modifiers
@@ -1167,6 +1170,7 @@ src/kernel/functions/driver/char/serial.rs::send_str
 src/kernel/functions/driver/char/serial.rs::tx_available
 src/kernel/functions/driver/char/vga.rs::clear_row
 src/kernel/functions/driver/char/vga.rs::read_cell
+src/kernel/functions/driver/char/vga.rs::scroll_up
 src/kernel/functions/driver/char/vga.rs::with_blink
 src/kernel/functions/driver/char/vga.rs::write_string_at
 src/kernel/functions/driver/display/controller.rs::connected_count
