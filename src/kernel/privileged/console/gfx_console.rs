@@ -1,6 +1,6 @@
 //! 图形控制台 — 在帧缓冲上模拟文本终端.
 //!
-//! 通过 PSF 字体在帧缓冲上绘制字符, 支持自动换行/屏幕滚动与 panic 紧急模式.
+//! 通过 PSF 字体在帧缓冲上绘制字符, 支持自动换行/整页上翻与 panic 紧急模式.
 //! 控制台本身不持有帧缓冲引用, 每次绘制由调用方传入 `&mut Framebuffer`.
 
 #![deny(missing_docs)]
@@ -14,7 +14,7 @@ pub static PANIC_MODE: AtomicBool = AtomicBool::new(false);
 /// 图形控制台 — 在帧缓冲上模拟文本终端
 ///
 /// 替代 VGA 文本模式，使用 PSF 字体在帧缓冲上绘制字符。
-/// 支持自动换行、屏幕滚动、以及 panic 紧急模式。
+/// 支持自动换行、整页上翻、以及 panic 紧急模式。
 /// 换行采用 VT 风格的延迟换行：光标停在右边界等待下一个可打印字符，避免
 /// 一行刚好填满列宽时因随后的 `\n` 多出一个空行。
 ///
@@ -228,8 +228,17 @@ impl GfxConsole {
         self.need_wrap = false;
         self.cursor_y += 1;
         if allow_scroll && self.cursor_y >= self.rows {
-            self.scroll_up(fb, 1);
+            self.page_up(fb);
         }
+    }
+
+    /// 满屏后整页上翻: 保留底部约 3/4 行, 用一次搬移替代逐行搬移.
+    ///
+    /// 真机帧缓冲通常是不可缓存区间, 一次整屏「读 + 写」以数十毫秒计;
+    /// 每来一行就滚动会让启动日志在屏上表现为一条自上而下的扫描条.
+    /// 把滚动攒到整页一次, 显存搬移量降到约 1/9.
+    fn page_up(&mut self, fb: &mut Framebuffer) {
+        self.scroll_up(fb, page_shift(self.rows, self.top_margin));
     }
 
     fn scroll_up(&mut self, fb: &mut Framebuffer, lines: u32) {
@@ -248,6 +257,47 @@ impl GfxConsole {
     pub fn write_str(&mut self, fb: &mut Framebuffer, s: &str) {
         for ch in s.chars() {
             self.putchar(fb, ch);
+        }
+    }
+}
+
+/// 整页上翻的位移行数: 保留可用区域约 3/4 的行, 只把最旧的 1/4 顶出屏幕.
+fn page_shift(rows: u32, top_margin: u32) -> u32 {
+    let usable = rows.saturating_sub(top_margin);
+    if usable <= 1 {
+        return 1;
+    }
+    let keep = (usable - usable / 4).max(1).min(usable - 1);
+    usable - keep
+}
+
+#[cfg(test)]
+mod tests {
+    use super::page_shift;
+
+    #[test]
+    fn page_shift_keeps_three_quarters() {
+        assert_eq!(page_shift(37, 0), 9);
+        assert_eq!(page_shift(40, 0), 10);
+    }
+
+    #[test]
+    fn page_shift_leaves_top_margin_untouched() {
+        assert_eq!(page_shift(37, 2), 8);
+    }
+
+    #[test]
+    fn page_shift_degrades_to_single_line() {
+        assert_eq!(page_shift(1, 0), 1);
+        assert_eq!(page_shift(0, 0), 1);
+        assert_eq!(page_shift(2, 1), 1);
+    }
+
+    #[test]
+    fn page_shift_never_exceeds_usable_rows() {
+        for rows in 1..=200u32 {
+            assert!(page_shift(rows, 0) >= 1);
+            assert!(page_shift(rows, 0) < rows.max(2));
         }
     }
 }
