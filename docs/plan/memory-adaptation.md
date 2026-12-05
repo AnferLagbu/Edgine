@@ -101,5 +101,5 @@
 
 - **未决（不阻塞 M 系列验收）**
   - 描述：aarch64 的 `pmm::RAM_BASE` 仍是 `0x4000_0000` 的 QEMU virt 假设；DTB 只用于 `mem_size` 与第一条 `/memory` 区间，未把任意 RAM 基址与多 `/memory` 节点运行时化。真实 aarch64 板卡若 RAM 基址不是 1 GiB，PMM 的页帧编号与直射区线性窗都会错位。
-  - 方案：后续单独立项，把 RAM 基址与全部 `/memory` 节点纳入 `BootInfo`，再让 PMM 按区间而非单基址编号；本系列不静默假装已支持。
-  - 状态：[]
+  - 方案：已单独立项 [aarch64-platform-memory.md](./aarch64-platform-memory.md)（M-4）：把 RAM 基址与全部 `/memory` 节点纳入 `BootInfo`，再让 PMM 按运行时 `phys_base` 编号；本系列不静默假装已支持。
+  - 状态：[]（M-4 已立项，未实施）
