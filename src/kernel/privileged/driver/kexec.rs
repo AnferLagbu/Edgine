@@ -109,7 +109,7 @@ fn kernel_slice_phys(ptr: u64, len: usize) -> Option<(u64, usize)> {
     let len_u64 = u64::try_from(len).ok()?;
     let end = ptr.checked_add(len_u64)?;
     let kernel_base = crate::privileged::mm::KERNEL_BASE;
-    let direct_end = kernel_base.checked_add(crate::privileged::mm::DIRECT_MAP_LIMIT)?;
+    let direct_end = kernel_base.checked_add(crate::privileged::mm::direct_map_limit())?;
     if ptr >= kernel_base && end <= direct_end {
         return Some((ptr - kernel_base, len));
     }
@@ -138,7 +138,7 @@ fn validate_segment_destination(
     let dst_end = dst_addr
         .checked_add(size_u64)
         .ok_or("kexec: 目标区间加法回绕")?;
-    if dst_end > crate::privileged::mm::DIRECT_MAP_LIMIT {
+    if dst_end > crate::privileged::mm::direct_map_limit() {
         return Err("kexec: 目标区间超出直射区");
     }
     if dst_end > managed_bytes {

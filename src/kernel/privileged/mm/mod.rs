@@ -409,23 +409,81 @@ pub const KERNEL_BASE: u64 = 0xFFFF_0000_0000_0000_u64;
 /// 物理地址空间基址 (`0`, 恒等映射起点)
 pub const PHYSICAL_BASE: u64 = 0x0000_0000_0000_0000_u64;
 
-/// 内核直射区 (`phys_to_virt(PA) = PA + KERNEL_BASE`) 覆盖的物理地址上界 (不含).
+/// 内核直射区 (`phys_to_virt(PA) = PA + KERNEL_BASE`) 的**引导页表基线**上界 (不含).
+///
+/// 本常量只描述 boot 页表在进入 Rust 前已建好的固定窗口, 不是运行期可访问上界:
+/// 引导阶段会按固件内存图调用 [`set_direct_map_limit`] 扩展页表, 之后所有
+/// "该物理地址能否直射" 的判断必须走 [`direct_map_limit`].
 ///
 /// `x86_64`: boot 页表在 `PML4[0]` (`pd_low{,2,3,4}`) 与 `PML4[256]` (`pd_high{,2,3,4}`)
-/// 各建 4 GiB 恒等映射, 故直射区覆盖 `[0, 4 GiB)`; 超出部分未映射, 不能用
-/// `phys_to_virt` 访问. 【2026-11-29 决策 D 批次 0】补足前 `PML4[256]` 实际只建
-/// 1 GiB (单 `pd_high`), 本注释宣称的 4 GiB 属文档漂移 —— LAPIC/IOAPIC 帧
-/// (`0xFEE0_0000` / `0xFEC0_0000`) 的直射别名曾 #PF, 由 boot.asm 补 `pd_high2/3/4` 修正.
-/// aarch64: TTBR0 在 boot 后为空根（仅 AP 启动前短暂使用 2 MiB trampoline 根）；
-/// TTBR1 的 `L0_TABLE` 经 `L1_IDMAP` 提供 `KERNEL_BASE + PA` 高别名，低 1 GiB
-/// 为 Device、次 1 GiB 为 DRAM (Normal)，直射区覆盖 `[0, 2 GiB)`.
-///
-/// 本常量只描述**地址可经直射区访问**的上界, 不代表该区间全是可用 RAM (其中仍有
-/// MMIO 洞与固件保留区, 见 PMM 早期预留表).
+/// 各建 4 GiB 恒等映射.
+/// aarch64: TTBR1 的 `L0_TABLE` 经 `L1_IDMAP` 提供 `KERNEL_BASE + PA` 高别名，低 1 GiB
+/// 为 Device、次 1 GiB 为 DRAM (Normal).
 #[cfg(target_arch = "x86_64")]
 pub const DIRECT_MAP_LIMIT: u64 = 4 * 1024 * 1024 * 1024;
 #[cfg(target_arch = "aarch64")]
 pub const DIRECT_MAP_LIMIT: u64 = 2 * 1024 * 1024 * 1024;
+
+/// x86_64 高段直射窗的虚拟基址 (`KERNEL_BASE + 64 GiB`).
+///
+/// 4 GiB 以上物理内存不能继续放在 `KERNEL_BASE + PA`: `KERNEL_BASE + 4 GiB`
+/// 起是 per-CPU entry area / KPTI 入口依赖面的固定槽位. 高段直射窗从 64 GiB
+/// 偏移开始, 与固定对象区 (4 GiB..64 GiB) 完全隔离:
+/// `phys_to_virt(PA) = DIRECT_MAP_HIGH_BASE + (PA - 4 GiB)` (PA ≥ 4 GiB).
+#[cfg(target_arch = "x86_64")]
+pub const DIRECT_MAP_HIGH_BASE: u64 = KERNEL_BASE + 64 * 1024 * 1024 * 1024;
+
+/// 直射区可扩展的绝对上界 (64 GiB).
+///
+/// 该值只受页表元数据体量约束, 与具体机器无关: 2 MiB 页每个 1 GiB 需一张 PD 页,
+/// 64 GiB 共 64 张 PD 页 (aarch64 为 64 个 1 GiB block 项). 超过本上界的 RAM 不纳入
+/// PMM 管理, 由启动日志显式告警, 不静默截断成"可用内存变少".
+pub const DIRECT_MAP_MAX: u64 = 64 * 1024 * 1024 * 1024;
+
+/// 运行期直射区上界; 0 表示尚未扩展, 取 [`DIRECT_MAP_LIMIT`] 基线.
+static MAPPED_DIRECT_LIMIT: AtomicU64 = AtomicU64::new(0);
+
+/// 把请求上界规范化为 1 GiB 对齐、`[DIRECT_MAP_LIMIT, DIRECT_MAP_MAX]` 内的值.
+fn normalize_direct_limit(limit: u64) -> u64 {
+    // 引导页表至少覆盖 `DIRECT_MAP_LIMIT`, 故运行期上界不得低于该基线;
+    // 否则 PMM 会按更小的 `direct_map_limit()` 钳制, 白丢已映射的可用内存.
+    limit
+        .clamp(DIRECT_MAP_LIMIT, DIRECT_MAP_MAX)
+        .div_ceil(1024 * 1024 * 1024)
+        .saturating_mul(1024 * 1024 * 1024)
+}
+
+/// 设置运行期直射区上界, 返回实际生效值.
+///
+/// 入参按 1 GiB 向上取整并钳制到 [`DIRECT_MAP_MAX`]; 只允许单调扩大, 重复调用
+/// 不会缩小既有窗口 (缩小需要拆页表, 本工程不提供该路径).
+pub fn set_direct_map_limit(limit: u64) -> u64 {
+    let aligned = normalize_direct_limit(limit);
+    let mut current = MAPPED_DIRECT_LIMIT.load(Ordering::Acquire);
+    loop {
+        let next = current.max(aligned);
+        match MAPPED_DIRECT_LIMIT.compare_exchange(
+            current,
+            next,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => return next,
+            Err(observed) => current = observed,
+        }
+    }
+}
+
+/// 运行期直射区上界 (字节, 不含).
+#[must_use]
+pub fn direct_map_limit() -> u64 {
+    let mapped = MAPPED_DIRECT_LIMIT.load(Ordering::Acquire);
+    if mapped == 0 {
+        DIRECT_MAP_LIMIT
+    } else {
+        mapped
+    }
+}
 
 /// x86_64 AP SIPI trampoline 的低半区物理/虚拟页 (`0x08 << 12`).
 ///
@@ -621,16 +679,31 @@ pub const fn pt_index(addr: u64) -> usize {
 }
 
 /// 物理地址转虚拟地址 (内核空间)
+///
+/// x86_64 分两段: `[0, 4 GiB)` 走 `KERNEL_BASE + PA` (内核映像与低端 MMIO 的既有
+/// 别名), `[4 GiB, DIRECT_MAP_MAX)` 走 `DIRECT_MAP_HIGH_BASE + (PA - 4 GiB)`,
+/// 避开 `KERNEL_BASE + 4 GiB` 起的 per-CPU entry area 固定槽位.
 #[inline]
 #[must_use]
-pub const fn phys_to_virt(phys: u64) -> u64 {
+pub fn phys_to_virt(phys: u64) -> u64 {
+    #[cfg(target_arch = "x86_64")]
+    if phys >= DIRECT_MAP_LIMIT {
+        return DIRECT_MAP_HIGH_BASE + (phys - DIRECT_MAP_LIMIT);
+    }
     phys + KERNEL_BASE
 }
 
 /// 虚拟地址转物理地址 (内核空间)
+///
+/// [`phys_to_virt`] 的逆映射; 非直射区别名 (内核 text/rodata、entry area 等)
+/// 仍按 `VA - KERNEL_BASE` 归一为链接期物理偏移口径.
 #[inline]
 #[must_use]
-pub const fn virt_to_phys(virt: u64) -> u64 {
+pub fn virt_to_phys(virt: u64) -> u64 {
+    #[cfg(target_arch = "x86_64")]
+    if virt >= DIRECT_MAP_HIGH_BASE {
+        return (virt - DIRECT_MAP_HIGH_BASE) + DIRECT_MAP_LIMIT;
+    }
     virt - KERNEL_BASE
 }
 
@@ -995,5 +1068,23 @@ pub fn map_framebuffer(phys_addr: u64, size: u64) -> *mut u8 {
         }
 
         phys_to_virt(phys_addr) as *mut u8
+    }
+}
+
+#[cfg(test)]
+mod direct_limit_tests {
+    use super::{DIRECT_MAP_LIMIT, DIRECT_MAP_MAX, normalize_direct_limit};
+
+    #[test]
+    fn request_below_boot_baseline_clamps_up() {
+        assert_eq!(normalize_direct_limit(512 * 1024 * 1024), DIRECT_MAP_LIMIT);
+        assert_eq!(normalize_direct_limit(0), DIRECT_MAP_LIMIT);
+    }
+
+    #[test]
+    fn request_rounds_up_to_gib_and_caps_at_max() {
+        let five_gib = 5 * 1024 * 1024 * 1024;
+        assert_eq!(normalize_direct_limit(five_gib + 1), 6 * 1024 * 1024 * 1024);
+        assert_eq!(normalize_direct_limit(DIRECT_MAP_MAX + 1), DIRECT_MAP_MAX);
     }
 }

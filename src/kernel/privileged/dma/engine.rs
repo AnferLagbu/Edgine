@@ -6,8 +6,7 @@
 
 use super::{
     CACHE_LINE_SIZE, DMA_MAX_SCATTER_ENTRIES, DmaCachePolicy, DmaDirection, DmaMapping,
-    DmaPoolStats, DmaScatterEntry, DmaScatterList, DmaStats, KERNEL_BASE, PAGE_SIZE,
-    alloc_mmio_virt, ptr,
+    DmaPoolStats, DmaScatterEntry, DmaScatterList, DmaStats, PAGE_SIZE, alloc_mmio_virt, ptr,
 };
 use crate::privileged::mm::get_vmm;
 use crate::privileged::mm::{PageFlags, PhysAddr, VirtAddr};
@@ -116,7 +115,7 @@ impl DmaEngine {
         };
 
         // 将物理地址转换为内核虚拟地址 (direct-map 区)
-        let virt = VirtAddr(phys.0 + KERNEL_BASE);
+        let virt = VirtAddr(crate::privileged::mm::phys_to_virt(phys.0));
 
         // 清零内存
         // SAFETY: `pmm_alloc_pages_phys(pages)` 返回 `pages*PAGE_SIZE` 字节的连续帧,

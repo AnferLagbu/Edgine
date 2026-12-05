@@ -305,9 +305,25 @@ impl Aarch64Vmm {
 
     /// 初始化内核高半区页表 (`TTBR1_EL1`).
     /// 不重建 mmu.rs 已建立的内核高半区根与直射别名.
+    ///
+    /// # Panics
+    /// 固件报告的 RAM 上界超过 2 GiB 且直射区扩展失败 (超出架构上限、页表
+    /// 容量不足或 32-bit PA) 时停机: 继续运行会在高页首访时 translation fault.
     pub fn init(&self) {
         // A-2b 后 BSP 的 TTBR0 已是空根；内核代码/数据/MMIO 一律经 TTBR1
         // 高别名访问，不能再把 TTBR0 当内核锚点.
+
+        // 直射区运行时扩展: 引导页表只覆盖 [0, 2 GiB), 固件报告更多 RAM 时
+        // 必须先补 L1 block, 否则 PMM 分配到 2 GiB 以上页会立即 #PF.
+        let limit = super::direct_map_limit();
+        if limit > super::DIRECT_MAP_LIMIT {
+            let extended = crate::privileged::arch::mmu::extend_direct_map(limit)
+                .expect("[MM] aarch64 direct map extension failed (fail-closed)");
+            crate::klog_boot_info!(
+                "[MM] aarch64 direct map extended: {} MB",
+                extended / (1024 * 1024)
+            );
+        }
 
         // 读取当前 TTBR1_EL1 (mmu.rs 建立的独立内核高半区根 `L0_TABLE`).
         // TTBR0 现在是空根 `L0_IDMAP`，不能再把它当 `kernel_l0` —— 内核

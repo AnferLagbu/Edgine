@@ -948,7 +948,7 @@ fn decode_reset_register(gas: [u8; 12], value: u8) -> ResetTarget {
             if addr == 0 {
                 return ResetTarget::Unsupported("复位寄存器地址为 0");
             }
-            if addr >= crate::privileged::mm::DIRECT_MAP_LIMIT {
+            if addr >= crate::privileged::mm::direct_map_limit() {
                 return ResetTarget::Unsupported("复位寄存器地址在直射区外");
             }
             if bit_offset != 0 {

@@ -530,6 +530,8 @@ fn kernel_init_test_memory() {
     );
 
     let boot_info = crate::privileged::boot::init();
+    // 直射区上界必须先于 `pmm_init` 确定: PMM 以它为总页数钳制, vmm_init 再据此扩页表.
+    let _direct_limit = crate::privileged::mm::set_direct_map_limit(boot_info.memory_top());
     crate::privileged::mm::pmm::pmm_init(boot_info.mem_size, boot_info.kernel_end);
     crate::privileged::mm::vmm::vmm_init();
     let heap_start = crate::privileged::mm::VirtAddr(
@@ -707,6 +709,13 @@ fn boot_memory_init() {
     }
 
     // 2. PMM — 物理内存管理器初始化
+    // 直射区上界必须先于 `pmm_init` 确定: PMM 以它为总页数钳制, vmm_init 再据此扩页表.
+    let direct_limit = crate::privileged::mm::set_direct_map_limit(boot_info.memory_top());
+    crate::klog_boot_info!(
+        "[MM] direct map limit: {} MB (firmware top {} MB)",
+        direct_limit / (1024 * 1024),
+        boot_info.memory_top() / (1024 * 1024)
+    );
     crate::privileged::mm::pmm::pmm_init(boot_info.mem_size, boot_info.kernel_end);
     crate::klog_boot_info!("PMM initialized");
 

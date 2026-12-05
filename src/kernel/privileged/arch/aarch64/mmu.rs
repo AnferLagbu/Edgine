@@ -13,7 +13,9 @@
 
 use core::ptr;
 
-use crate::privileged::mm::{DIRECT_MAP_LIMIT, PAGE_SIZE, phys_to_virt, virt_to_phys};
+use crate::privileged::mm::{
+    DIRECT_MAP_LIMIT, DIRECT_MAP_MAX, PAGE_SIZE, phys_to_virt, virt_to_phys,
+};
 
 // ============================================================================
 // 页表常量 (ARMv8-A 4KB granule)
@@ -215,7 +217,18 @@ pub unsafe fn init() {
         // 设置 TCR_EL1 (Translation Control Register)
         // T0SZ=16 (TTBR0 用 48-bit IPA), T1SZ=16 (TTBR1 用 48-bit IPA)
         // 4KB 颗粒 (TG0=00, TG1=10, TG0 为零值故不出现在或运算中), 内部共享, Normal 可缓存
-        let tcr: u64 = 16u64 // T0SZ: 64 - 48 = 16
+        //
+        // IPS 必须按 ID_AA64MMFR0_EL1.PARange 显式抬高: 复位值为 0b000 (32-bit PA),
+        // 不写则所有 ≥4 GiB 的物理地址在页表遍历时直接 translation fault (直射区
+        // 扩展后高内存首访即崩). IPS 编码与 PARange 相同, 上限取 48-bit (0b101);
+        // 64 GiB 直射上界只需 36-bit PA, PARange ≥ 0b001 即可覆盖.
+        let mmfr0: u64;
+        // SAFETY: mrs 只读 ID 寄存器, 无副作用; 当前函数本身即 unsafe fn.
+        core::arch::asm!("mrs {}, id_aa64mmfr0_el1", out(reg) mmfr0);
+        let parange = mmfr0 & 0xF;
+        let ips = core::cmp::min(parange, 0b101);
+        let tcr: u64 = (ips << 32) // IPS: 物理地址位宽
+                  | 16u64 // T0SZ: 64 - 48 = 16
                   | (16u64 << 16)   // T1SZ: 64 - 48 = 16
                   | (0b10 << 30)    // TG1: 4KB
                   | (0b11 << 12)    // SH0: Inner Shareable
@@ -640,6 +653,66 @@ pub fn tlbi_vaae1(vaddr: u64) {
         core::arch::asm!("dsb ish", options(nomem, nostack));
         core::arch::asm!("isb", options(nomem, nostack));
     }
+}
+
+/// 按运行期直射上限扩展 TTBR1 高半区 1 GiB block.
+///
+/// 引导页表只覆盖 `[0, 2 GiB)` (低 1 GiB Device + 次 1 GiB DRAM). 固件 `/memory`
+/// 报告更多 RAM 时, 在 `[2 GiB, limit)` 逐 GiB 写入 Normal block 描述符.
+/// 扩展后的 VA 仍为 `KERNEL_BASE + PA`, 与 [`crate::privileged::mm::phys_to_virt`]
+/// 的 aarch64 线性口径一致.
+///
+/// # Errors
+/// `limit` 超过 [`DIRECT_MAP_MAX`] 或超过 L1 表容量 (512 GiB) 时返回错误.
+/// 调用方 (VMM init) 必须 fail-closed.
+pub fn extend_direct_map(limit: u64) -> Result<u64, &'static str> {
+    if limit > DIRECT_MAP_MAX {
+        return Err("direct map limit exceeds architecture maximum");
+    }
+    // IPS=0 表示 TCR 仍按复位值 32-bit PA, [4 GiB, limit) 无法被 walker 翻译;
+    // 这种情况下必须拒绝扩展, 而不是让高页在首访时 translation fault.
+    let tcr: u64;
+    // SAFETY: mrs 只读系统寄存器, 无副作用.
+    unsafe {
+        core::arch::asm!("mrs {}, tcr_el1", out(reg) tcr);
+    }
+    // IPS 是 TCR_EL1[34:32]; 0 表示 32-bit PA, 低 3 位全零. 直射上界 64 GiB
+    // 至少需要 36-bit (IPS >= 1), 故这里只拒绝 IPS == 0 且目标跨 4 GiB 的调用.
+    if limit > 4 * 1024 * 1024 * 1024 && (tcr >> 32).trailing_zeros() >= 3 {
+        return Err("direct map above 4 GiB requires TCR.IPS > 32-bit PA");
+    }
+
+    let gib = 1024 * 1024 * 1024;
+    let start = crate::privileged::glue::usize_from_u64(DIRECT_MAP_LIMIT / gib);
+    let end = crate::privileged::glue::usize_from_u64(limit.div_ceil(gib));
+    if end > 512 {
+        return Err("direct map limit exceeds L1 table capacity");
+    }
+    if end <= start {
+        return Ok(DIRECT_MAP_LIMIT);
+    }
+
+    // SAFETY: `L1_IDMAP` 是 `.bss` 中 4 KiB 对齐的 `static mut AlignedPageTable`,
+    // `.0` 位于偏移 0 ⇒ `[u64; 512]` 恰一页; `start..end` 由上方 `end <= 512`
+    // 约束在表内. 启动期单核执行, 无并发写者; 每个条目是 1 GiB 对齐的物理块,
+    // 属性与 `init()` 写入的 DRAM block 同源 (Normal WBWA, EL1 RW).
+    unsafe {
+        let entries = (&raw mut L1_IDMAP.0).cast::<u64>();
+        for index in start..end {
+            let pa = (index as u64) * gib;
+            entries
+                .add(index)
+                .write_volatile(pa | PT_TYPE_BLOCK | PT_AF | PT_ATTR_NORMAL | PT_AP_EL1_RW);
+        }
+    }
+
+    // 页表项写入对 walker 可见后才能返回: DSB 保证表项先于 TLBI 全局可见,
+    // TLBI 后补 DSB+ISB, 防后续取指/取数命中旧翻译. 全量失效覆盖本次新增块.
+    // SAFETY: 仅内存屏障与 TLB 维护指令, 不访存、不改架构状态; 启动期单核.
+    unsafe {
+        core::arch::asm!("dsb ishst", "tlbi vmalle1", "dsb ish", "isb");
+    }
+    Ok(limit)
 }
 
 /// 刷新 EL1 的整个 TLB (tlbi vmalle1)。

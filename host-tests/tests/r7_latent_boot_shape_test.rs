@@ -129,7 +129,8 @@ fn acpi_reset_register_consumes_full_gas() {
 #[test]
 fn multiboot2_tags_have_complete_bounds_checks() {
     let src = code_only(&read_src("src/kernel/privileged/boot/mod.rs"));
-    let body = function_body(&src, "fn parse_multiboot2(ptr: *const u8)");
+    let body = function_body(&src, "fn parse_multiboot2(");
+    let mmap = function_body(&src, "unsafe fn parse_mb2_mmap_tag(");
     assert!(
         body.contains("tag_size < 8"),
         "㉕: 标签头最小长度须显式校验"
@@ -139,11 +140,11 @@ fn multiboot2_tags_have_complete_bounds_checks() {
         "㉕: 整条标签必须落在信息块内"
     );
     assert!(
-        body.contains("tag_size >= 16"),
+        body.contains("tag_size >= 16") || mmap.contains("tag_len < 16"),
         "㉕: tag 3/4/6 载荷最小长度须校验"
     );
     assert!(
-        body.contains("entry_size >= 24"),
+        mmap.contains("entry_size < 24"),
         "㉕: 内存图条目最小长度须校验 (防 entry_size=0 挂死)"
     );
     assert!(

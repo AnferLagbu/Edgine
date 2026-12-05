@@ -250,6 +250,12 @@ unsafe fn apply_fdt_overrides() -> Option<dtb::DtbInfo> {
             dtb::set_psci_method(method);
         }
 
+        // 持久化 /memory 报告的物理 RAM 区: boot::init 用它替代构建期默认的
+        // `AARCH64_MEM_MB`, PMM 用它建立可用区间正面清单.
+        if info.memory_size > 0 {
+            dtb::set_memory_region(info.memory_base, info.memory_size);
+        }
+
         // 持久化 initrd 物理区 (经 /chosen) 供 boot::init 填入 BootInfo 并 PMM 预留.
         if let (Some(start), Some(end)) = (info.initrd_start, info.initrd_end)
             && end > start

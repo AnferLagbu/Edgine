@@ -36,10 +36,7 @@
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use crate::privileged::mm::pmm_alloc_page;
-// host-test 下 KERNEL_BASE 仅在 map_text_page (整函数门控排除) 中使用,
-// 该符号改由真机分支单独导入 (避免 host-test 维 unused_imports).
-#[cfg(not(feature = "host-test"))]
-use crate::privileged::mm::KERNEL_BASE;
+// M-1 起物理页别名统一走 `phys_to_virt`, 不再直接使用 `KERNEL_BASE`.
 use crate::privileged::mm::{PAGE_SIZE, PhysAddr};
 
 // ── PCID 常量 ─────────────────────────────────────────────────────
@@ -709,7 +706,7 @@ pub(super) unsafe fn map_text_region_in_user_pml4(
             // 用户根低半区只放用户页；低恒等/旧 linker VMA 别名已由 K-1e 退役。
             map_text_page(
                 user_pml4,
-                KERNEL_BASE + phys,
+                crate::privileged::mm::phys_to_virt(phys),
                 phys,
                 FLAGS,
                 "KERNEL_BASE alias (entry/syscall/IDT)",
@@ -757,7 +754,7 @@ unsafe fn map_text_page(user_pml4: *mut u64, vma: u64, phys: u64, flags: u64, _d
             core::ptr::write_volatile(user_pml4.add(pml4_idx as usize), new_page | 0x7);
             new_page
         };
-        let pdpt = (pdpt_phys + KERNEL_BASE) as *mut u64;
+        let pdpt = crate::privileged::mm::phys_to_virt(pdpt_phys) as *mut u64;
 
         // 确保 PDPT[pdpt_idx] 存在 (分配 PD 页)
         let pdpte = core::ptr::read_volatile(pdpt.add(pdpt_idx as usize));
@@ -776,7 +773,7 @@ unsafe fn map_text_page(user_pml4: *mut u64, vma: u64, phys: u64, flags: u64, _d
             core::ptr::write_volatile(pdpt.add(pdpt_idx as usize), new_page | 0x7);
             new_page
         };
-        let pd = (pd_phys + KERNEL_BASE) as *mut u64;
+        let pd = crate::privileged::mm::phys_to_virt(pd_phys) as *mut u64;
 
         // 确保 PD[pd_idx] 存在 (分配 PT 页)
         // 历史 (TRACK-INIT-RING3-SYSCALL): 当时 `USER_PML4[256..511]` 是从
@@ -839,7 +836,7 @@ unsafe fn map_text_page(user_pml4: *mut u64, vma: u64, phys: u64, flags: u64, _d
             core::ptr::write_volatile(pd.add(pd_idx as usize), new_page | 0x7);
             new_page
         };
-        let pt = (pt_frame_phys + KERNEL_BASE) as *mut u64;
+        let pt = crate::privileged::mm::phys_to_virt(pt_frame_phys) as *mut u64;
 
         // 设置 PT 槽位 = phys | flags
         core::ptr::write_volatile(pt.add(pt_slot_idx as usize), phys | flags);
@@ -918,7 +915,7 @@ pub(super) unsafe fn map_kpti_data_pages(user_pml4: *mut u64) {
     unsafe {
         map_text_page(
             user_pml4,
-            KERNEL_BASE + entry_data_page,
+            crate::privileged::mm::phys_to_virt(entry_data_page),
             entry_data_page,
             FLAGS,
             "KERNEL_ROOT_SAVE KERNEL_BASE",
@@ -944,7 +941,7 @@ pub(super) unsafe fn map_kpti_data_pages(user_pml4: *mut u64) {
         while p < idt_page_end {
             map_text_page(
                 user_pml4,
-                KERNEL_BASE + p,
+                crate::privileged::mm::phys_to_virt(p),
                 p,
                 FLAGS,
                 "IDT entries KERNEL_BASE",

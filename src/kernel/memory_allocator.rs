@@ -14,12 +14,6 @@ unsafe extern "C" {
     fn kfree(ptr: *mut u8);
 }
 
-#[cfg(target_arch = "aarch64")]
-const KERNEL_BASE: u64 = 0xFFFF_0000_0000_0000_u64;
-
-#[cfg(not(target_arch = "aarch64"))]
-const KERNEL_BASE: u64 = 0xFFFF_8000_0000_0000_u64;
-
 pub struct KernelAllocator;
 
 const PAGE_THRESHOLD: usize = 2048;
@@ -115,7 +109,7 @@ unsafe impl GlobalAlloc for KernelAllocator {
             let Some(phys) = alloc else {
                 return core::ptr::null_mut();
             };
-            let raw = (phys.as_u64() + KERNEL_BASE) as *mut u8;
+            let raw = crate::privileged::mm::phys_to_virt(phys.as_u64()) as *mut u8;
             if tagged {
                 write_meta(raw, size, align, TAG_PMM)
             } else {
@@ -141,7 +135,7 @@ unsafe impl GlobalAlloc for KernelAllocator {
 
             if size > PAGE_THRESHOLD && layout.align() <= PAGE_BYTES {
                 let pages = size.div_ceil(PAGE_BYTES);
-                let phys_addr = (ptr as u64) - KERNEL_BASE;
+                let phys_addr = crate::privileged::mm::virt_to_phys(ptr as u64);
                 if pages <= 1 {
                     pmm_free_page_phys(PhysAddr(phys_addr));
                 } else {
@@ -163,7 +157,7 @@ unsafe impl GlobalAlloc for KernelAllocator {
                     let Some(pages) = pages_for(size, layout.align()) else {
                         return;
                     };
-                    let phys_addr = (raw as u64) - KERNEL_BASE;
+                    let phys_addr = crate::privileged::mm::virt_to_phys(raw as u64);
                     if pages <= 1 {
                         pmm_free_page_phys(PhysAddr(phys_addr));
                     } else {

@@ -41,7 +41,7 @@
 #![deny(missing_docs)]
 
 use super::{
-    HUGE_PAGE_1G_SIZE, HUGE_PAGE_2M_SIZE, KERNEL_BASE, PAGE_NX, PAGE_PRESENT, PAGE_SIZE, PAGE_USER,
+    HUGE_PAGE_1G_SIZE, HUGE_PAGE_2M_SIZE, PAGE_NX, PAGE_PRESENT, PAGE_SIZE, PAGE_USER,
     PAGE_WRITABLE, PageFlags, PageSize, PageTableEntry, PageTranslation, PhysAddr, VirtAddr,
     get_pmm,
 };
@@ -138,6 +138,89 @@ impl VirtualMemoryManager {
         }
     }
 
+    /// 把内核直射区 `[0, 4 GiB)` 扩展到 `limit` (按 1 GiB 向上取整).
+    ///
+    /// 只补 `PML4[256]` 的 PDPT 项 4..N: 每项分配一页 PD, 填 512 个
+    /// `Present | Writable | PS` 的 2 MiB 叶, 覆盖对应的 1 GiB 物理窗口.
+    /// 页表页来自 PMM 早期线性分配器 (调用时机在位图建立前), 因此必然落在
+    /// 已映射的低地址, 不会出现"写页表页自身触发 #PF"的自举悖论.
+    ///
+    /// # Errors
+    /// `KERNEL_PML4` 未初始化、`PML4[256]` 不是表项、页表页分配失败, 或目标
+    /// 超过 [`super::DIRECT_MAP_MAX`] 时返回错误; 调用方必须 fail-closed.
+    #[cfg(not(feature = "host-test"))]
+    fn extend_direct_map(limit: u64) -> Result<u64, &'static str> {
+        if limit > super::DIRECT_MAP_MAX {
+            return Err("direct map limit exceeds architecture maximum");
+        }
+        let pml4_base = KERNEL_PML4.load(Ordering::Acquire);
+        if pml4_base == 0 {
+            return Err("VMM not initialized");
+        }
+
+        let pml4_va = PhysAddr(pml4_base).to_virt().0;
+        // SAFETY: `pml4_va` 指向当前 CR3 的内核根表, 经直射区别名可写; 启动期单核,
+        // 且本函数只在 `init()` 内调用一次, 无并发写者.
+        unsafe {
+            let pml4 = pml4_va as *mut PageTableEntry;
+            let pml4e = &*pml4.add(256);
+            if !pml4e.is_present() {
+                return Err("PML4[256] not present");
+            }
+            let pdpt_pa = pml4e.frame().0;
+            if pdpt_pa == 0 {
+                return Err("PML4[256] has no PDPT frame");
+            }
+            let pdpt = PhysAddr(pdpt_pa).to_virt().0 as *mut PageTableEntry;
+
+            let low_gib = super::DIRECT_MAP_LIMIT / (1024 * 1024 * 1024);
+            let high_gib =
+                (super::DIRECT_MAP_HIGH_BASE - super::KERNEL_BASE) / (1024 * 1024 * 1024);
+            let end_gib = limit.div_ceil(1024 * 1024 * 1024);
+            for gib in low_gib..end_gib {
+                // 高段直射窗从 `DIRECT_MAP_HIGH_BASE` 开始, 按 (PA - 4 GiB) 线性排布;
+                // 低段 0..4 GiB 仍由 boot 页表覆盖, 此处只补 [4 GiB, limit).
+                let pdpt_idx = high_gib + gib - low_gib;
+                let pdpte = &*pdpt.add(crate::privileged::glue::usize_from_u64(pdpt_idx));
+                if pdpte.is_present() {
+                    // 前一次扩展已填; 不覆盖既有翻译.
+                    continue;
+                }
+
+                let pd_pa = get_pmm()
+                    .alloc_page()
+                    .ok_or("failed to allocate direct map PD")?
+                    .0;
+                let pd_virt = PhysAddr(pd_pa).to_virt().0;
+                // 新页表页必须先清零, 否则残留字节会被 walker 当成 present 项.
+                core::ptr::write_bytes(
+                    pd_virt as *mut u8,
+                    0,
+                    crate::privileged::glue::usize_from_u64(PAGE_SIZE),
+                );
+
+                let pd = pd_virt as *mut PageTableEntry;
+                let base = gib * 1024 * 1024 * 1024;
+                for idx in 0..512u64 {
+                    let pde = &mut *pd.add(crate::privileged::glue::usize_from_u64(idx));
+                    pde.set_frame(PhysAddr(base + idx * HUGE_PAGE_2M_SIZE));
+                    pde.set_flags(PageFlags::PRESENT | PageFlags::WRITABLE | PageFlags::HUGE_PAGE);
+                }
+
+                // 先填叶项, 再发布 PDPTE, 避免 walker 读到未初始化的 PD.
+                let target = &mut *pdpt.add(crate::privileged::glue::usize_from_u64(pdpt_idx));
+                target.set_frame(PhysAddr(pd_pa));
+                target.set_flags(PageFlags::PRESENT | PageFlags::WRITABLE);
+            }
+
+            // 新映射没有旧 TLB 项, 但重载 CR3 保证 walker 立即看到新表 (也覆盖
+            // 固件/引导器可能留下的非全局陈旧项).
+            Self::write_cr3(pml4_base);
+        }
+
+        Ok(limit)
+    }
+
     /// 初始化 VMM: 读取 CR3 记录内核 PML4, 并按 KPTI 配置装配用户页表入口依赖面.
     ///
     /// # Panics
@@ -150,6 +233,23 @@ impl VirtualMemoryManager {
         KERNEL_PML4.store(cr3, Ordering::Release);
 
         super::api::kernel_pml4.store(cr3, Ordering::Release);
+
+        // 直射区运行时扩展: 引导页表只覆盖 [0, 4 GiB), 固件内存图报告更多 RAM 时
+        // 必须在任何 buddy 分配发生之前补齐. 页表页经 PMM 早期线性分配器取得,
+        // 此时位图尚未建立, 分配地址必在 kernel_end 之后的已映射低地址.
+        #[cfg(not(feature = "host-test"))]
+        {
+            let limit = super::direct_map_limit();
+            if limit > super::DIRECT_MAP_LIMIT {
+                let extended = Self::extend_direct_map(limit)
+                    .expect("[MM] direct map extension failed (fail-closed)");
+                crate::klog_boot_info!(
+                    "[MM] direct map extended: {} MB (requested {} MB)",
+                    extended / (1024 * 1024),
+                    limit / (1024 * 1024)
+                );
+            }
+        }
 
         // K-1d: BSP 入口区必须在 kpti_init 之前建立 —— KPTI 用户根需要按固定
         // 高半区 VA 映射 GDT/TSS/entry stack/trampoline stack 与 SyscallPerCpu。
@@ -570,7 +670,7 @@ impl VirtualMemoryManager {
             }
 
             // SAFETY: pml4e present → frame bits point to valid PDPT
-            let pdpt_virt = (pml4e & 0x000F_FFFF_FFFF_F000) + KERNEL_BASE;
+            let pdpt_virt = super::phys_to_virt(pml4e & 0x000F_FFFF_FFFF_F000);
             let pdpt_raw = pdpt_virt as *const u64;
             let pdpte = pdpt_raw.add(virt.pdpt_idx()).read_volatile();
             if (pdpte & 1) == 0 {
@@ -587,7 +687,7 @@ impl VirtualMemoryManager {
             }
 
             // SAFETY: pdpte present && !huge → valid PD pointer
-            let pd_virt = (pdpte & 0x000F_FFFF_FFFF_F000) + KERNEL_BASE;
+            let pd_virt = super::phys_to_virt(pdpte & 0x000F_FFFF_FFFF_F000);
             let pd_raw = pd_virt as *const u64;
             let pde = pd_raw.add(virt.pd_idx()).read_volatile();
             if (pde & 1) == 0 {
@@ -604,7 +704,7 @@ impl VirtualMemoryManager {
             }
 
             // SAFETY: pde present && !huge → valid PT pointer
-            let pt_page_virt = (pde & 0x000F_FFFF_FFFF_F000) + KERNEL_BASE;
+            let pt_page_virt = super::phys_to_virt(pde & 0x000F_FFFF_FFFF_F000);
             let pt_page_raw = pt_page_virt as *const u64;
             let pte = pt_page_raw.add(virt.pt_idx()).read_volatile();
             if (pte & 1) == 0 {
@@ -639,21 +739,21 @@ impl VirtualMemoryManager {
                 return None;
             }
 
-            let pdpt_virt = (pml4e & 0x000F_FFFF_FFFF_F000) + KERNEL_BASE;
+            let pdpt_virt = super::phys_to_virt(pml4e & 0x000F_FFFF_FFFF_F000);
             let pdpt_raw = pdpt_virt as *const u64;
             let pdpte = pdpt_raw.add(virt.pdpt_idx()).read_volatile();
             if (pdpte & 1) == 0 || (pdpte & 0x80) != 0 {
                 return None;
             }
 
-            let pd_virt = (pdpte & 0x000F_FFFF_FFFF_F000) + KERNEL_BASE;
+            let pd_virt = super::phys_to_virt(pdpte & 0x000F_FFFF_FFFF_F000);
             let pd_raw = pd_virt as *const u64;
             let pde = pd_raw.add(virt.pd_idx()).read_volatile();
             if (pde & 1) == 0 || (pde & 0x80) != 0 {
                 return None;
             }
 
-            let pt_page_virt = (pde & 0x000F_FFFF_FFFF_F000) + KERNEL_BASE;
+            let pt_page_virt = super::phys_to_virt(pde & 0x000F_FFFF_FFFF_F000);
             let pt_page_raw = pt_page_virt as *const u64;
             let pte = pt_page_raw.add(virt.pt_idx()).read_volatile();
 
@@ -683,7 +783,7 @@ impl VirtualMemoryManager {
                 return;
             }
 
-            let pdpt_virt = (pml4e & 0x000F_FFFF_FFFF_F000) + KERNEL_BASE;
+            let pdpt_virt = super::phys_to_virt(pml4e & 0x000F_FFFF_FFFF_F000);
             let pdpt_raw = pdpt_virt as *const u64;
             let pdpte = pdpt_raw.add(virt.pdpt_idx()).read_volatile();
             if (pdpte & 1) == 0 || (pdpte & 0x80) != 0 {
@@ -691,7 +791,7 @@ impl VirtualMemoryManager {
                 return;
             }
 
-            let pd_virt = (pdpte & 0x000F_FFFF_FFFF_F000) + KERNEL_BASE;
+            let pd_virt = super::phys_to_virt(pdpte & 0x000F_FFFF_FFFF_F000);
             let pd_raw = pd_virt as *const u64;
             let pde = pd_raw.add(virt.pd_idx()).read_volatile();
             if (pde & 1) == 0 || (pde & 0x80) != 0 {
@@ -699,7 +799,7 @@ impl VirtualMemoryManager {
                 return;
             }
 
-            let pt_page_virt = (pde & 0x000F_FFFF_FFFF_F000) + KERNEL_BASE;
+            let pt_page_virt = super::phys_to_virt(pde & 0x000F_FFFF_FFFF_F000);
             let pt_page_ptr = (pt_page_virt as *mut u64).add(virt.pt_idx());
             pt_page_ptr.write_volatile(raw_pte);
 
@@ -1886,7 +1986,7 @@ impl VirtualMemoryManager {
             }
 
             // SAFETY: parent_pml4e present → frame bits point to valid PDPT
-            let parent_pdpt_virt = (parent_pml4e & 0x000F_FFFF_FFFF_F000) + KERNEL_BASE;
+            let parent_pdpt_virt = super::phys_to_virt(parent_pml4e & 0x000F_FFFF_FFFF_F000);
             let parent_pdpt = parent_pdpt_virt as *const u64;
 
             Self::clone_pdpt_level(parent_pdpt, child_pdpt)?;
@@ -1927,7 +2027,7 @@ impl VirtualMemoryManager {
             }
 
             // SAFETY: parent_pdpte present → valid PD pointer
-            let parent_pd_virt = (parent_pdpte & 0x000F_FFFF_FFFF_F000) + KERNEL_BASE;
+            let parent_pd_virt = super::phys_to_virt(parent_pdpte & 0x000F_FFFF_FFFF_F000);
             let parent_pd = parent_pd_virt as *const u64;
 
             Self::clone_pd_level(parent_pd, child_pd)?;
@@ -1949,7 +2049,7 @@ impl VirtualMemoryManager {
                 // 深拷贝 2MB 巨页
                 let huge_phys = pmm.alloc_pages(512)?;
                 let huge_virt = PhysAddr(huge_phys.as_u64()).to_virt().0;
-                let parent_huge = (parent_pde & 0x000F_FFFF_FFFF_F000) + KERNEL_BASE;
+                let parent_huge = super::phys_to_virt(parent_pde & 0x000F_FFFF_FFFF_F000);
                 // SAFETY: 上方已判 present(bit0) 且 PS(bit7) 置位 ⇒ parent_pde 是 2MB
                 // 巨页描述符, 掩码取出的帧地址按硬件要求 2MB 对齐, 加 KERNEL_BASE 后
                 // 落在直射映射内, 2MB 可读. 目的 huge_phys 刚由 alloc_pages(512) 分配
@@ -1991,7 +2091,7 @@ impl VirtualMemoryManager {
             }
 
             // SAFETY: parent_pde present && !huge → valid PT pointer
-            let parent_table_virt = (parent_pde & 0x000F_FFFF_FFFF_F000) + KERNEL_BASE;
+            let parent_table_virt = super::phys_to_virt(parent_pde & 0x000F_FFFF_FFFF_F000);
             let parent_table = parent_table_virt as *const u64;
 
             Self::clone_pt_level(parent_table, child_table)?;
@@ -2012,7 +2112,7 @@ impl VirtualMemoryManager {
             let child_page_phys = pmm.alloc_page()?;
             let child_page_virt = PhysAddr(child_page_phys.as_u64()).to_virt().0;
             // SAFETY: parent_page_virt is valid kernel VA from PTE
-            let parent_page_virt = (parent_leaf & 0x000F_FFFF_FFFF_F000) + KERNEL_BASE;
+            let parent_page_virt = super::phys_to_virt(parent_leaf & 0x000F_FFFF_FFFF_F000);
 
             // SAFETY: Both addresses are valid 4KB kernel VAs
             unsafe {

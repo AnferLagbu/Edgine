@@ -162,9 +162,9 @@ const ALLOC_FAIL_DISARMED: u32 = u32::MAX;
 /// `x86_64`: 0 (multiboot 给出的物理内存从 0 开始)
 /// aarch64: 0x40000000 (QEMU virt 机器 RAM 基址)
 #[cfg(target_arch = "x86_64")]
-const RAM_BASE: u64 = 0;
+pub(crate) const RAM_BASE: u64 = 0;
 #[cfg(target_arch = "aarch64")]
-const RAM_BASE: u64 = 0x4000_0000;
+pub(crate) const RAM_BASE: u64 = 0x4000_0000;
 
 #[inline]
 fn phys_to_page(phys: u64) -> u64 {
@@ -1217,6 +1217,11 @@ impl PhysicalMemoryManager {
     ///
     /// 启动期单线程调用; 已初始化时直接返回.
     pub fn init(&self, mem_size: u64, kernel_end: u64) {
+        // 超出直射区的 RAM 不归 PMM 管: 分配出去也无法经 `phys_to_virt` 访问.
+        // 调用方 (boot/glue) 应已按固件内存图设置运行期上限; 此处再钳制一次,
+        // 保证任何调用顺序下都不会把不可映射页交给 buddy.
+        let direct_limit = super::direct_map_limit();
+        let mem_size = mem_size.min(direct_limit);
         self.write_mem_size(mem_size);
 
         let total_pages = mem_size / PAGE_SIZE;
@@ -1698,7 +1703,62 @@ impl PhysicalMemoryManager {
             }
         }
 
-        total_reserved
+        // 非 RAM 空洞: 固件内存图的补集一律 reserved. 不做这一步, PCI MMIO 洞、
+        // ACPI/EFI 保留区会被 buddy 当空闲页分配出去 (改造前 PMM 把 [0, mem_size)
+        // 当平坦 RAM 的历史缺陷).
+        let gap_pages = self.reserve_non_ram_gaps(layout.total_pages);
+
+        total_reserved + gap_pages
+    }
+
+    /// 把 `[0, total_pages)` 中不被任何固件可用区间覆盖的页标记为 reserved.
+    ///
+    /// 无 `BootInfo` (host 单测直接构造 PMM) 或可用区间表为空时返回 0, 保持旧行为.
+    fn reserve_non_ram_gaps(&self, total_pages: usize) -> usize {
+        let Some(info) = crate::privileged::boot::try_boot_info() else {
+            return 0;
+        };
+        let ranges = info.usable_ranges();
+        if ranges.is_empty() || total_pages == 0 {
+            return 0;
+        }
+
+        let ram_start = RAM_BASE;
+        let ram_end = RAM_BASE.saturating_add((total_pages as u64).saturating_mul(PAGE_SIZE));
+        let mut cursor = ram_start;
+        let mut marked = 0usize;
+
+        for range in ranges {
+            let start = range.base.max(ram_start);
+            let end = range.end().min(ram_end);
+            if end <= start {
+                continue;
+            }
+            if start > cursor {
+                marked += self.reserve_phys_gap(cursor, start, total_pages);
+            }
+            cursor = cursor.max(end);
+        }
+        if cursor < ram_end {
+            marked += self.reserve_phys_gap(cursor, ram_end, total_pages);
+        }
+        marked
+    }
+
+    /// 将物理区间 `[start, end)` 覆盖的页全部置 reserved; 返回置位页数.
+    fn reserve_phys_gap(&self, start: u64, end: u64, total_pages: usize) -> usize {
+        let first =
+            crate::privileged::glue::usize_from_u64(start.saturating_sub(RAM_BASE) / PAGE_SIZE);
+        let last = crate::privileged::glue::usize_from_u64(
+            end.saturating_sub(RAM_BASE).div_ceil(PAGE_SIZE),
+        )
+        .min(total_pages);
+        let mut marked = 0usize;
+        for i in first..last {
+            self.set_bit(i);
+            marked += 1;
+        }
+        marked
     }
 
     /// 武装"分配失败注入": 接下来的 `skip` 次 `alloc_page` 照常成功, 其后一律返回 `None`.

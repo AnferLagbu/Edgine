@@ -230,10 +230,18 @@ fn test_no_kernel_half_bulk_copy_in_per_process_paths() {
         !create_body.contains("add(256)"),
         "create_user_page_table 不得整段复制内核高半区 (统一走 assemble_kernel_half)"
     );
+    // M-1 起 `PML4[256]` 允许被**读指针**访问一次 (direct map 扩展 PDPT 槽);
+    // 但仍不得出现对内核高半区的整段复制. 创建路径的约束由上一断言覆盖.
+    let pml4_refs: Vec<&str> = vmm.lines().filter(|l| l.contains("add(256)")).collect();
     assert_eq!(
-        vmm.lines().filter(|l| l.contains("add(256)")).count(),
-        0,
-        "K-1c 后 vmm_x86_64.rs 不得再有 per-process 高半区整段复制"
+        pml4_refs.len(),
+        1,
+        "PML4[256] 只允许 direct map 扩展一处引用"
+    );
+    assert!(
+        pml4_refs[0].contains("&*pml4.add(256)") && !pml4_refs[0].contains("copy"),
+        "PML4[256] 引用必须是表项读取, 不得是整段复制: {}",
+        pml4_refs[0]
     );
     assert!(
         !vmm.contains("build_kernel_view_for_user_root_locked"),
@@ -389,15 +397,16 @@ fn test_map_kpti_data_pages_covers_entry_dependency_face() {
 #[test]
 fn test_map_text_region_uses_high_alias_only() {
     // K-1e: 用户根低半区只放用户页. 入口代码只映射 `KERNEL_BASE + phys`
-    // 高半区直映别名; 低半区恒等与旧 linker 镜像别名必须零残留.
+    // 高半区直映别名 (M-1 起统一经 `phys_to_virt` 表达); 低半区恒等与旧 linker
+    // 镜像别名必须零残留.
     let kpti = code_only(&read(KPTI));
     let def = kpti
         .find("pub(super) unsafe fn map_text_region_in_user_pml4(")
         .expect("kpti.rs 必须定义 map_text_region_in_user_pml4");
     let body = window(&kpti, def, 2600);
     assert!(
-        body.contains("KERNEL_BASE + phys,"),
-        "map_text_region_in_user_pml4 必须映射 KERNEL_BASE 高半区别名"
+        body.contains("phys_to_virt(phys)"),
+        "map_text_region_in_user_pml4 必须经 phys_to_virt 映射高半区别名"
     );
     for forbidden in ["map_text_page(user_pml4, phys, phys,", "LINKER_VMA_OFFSET"] {
         assert!(

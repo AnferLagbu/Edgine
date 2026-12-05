@@ -7,7 +7,7 @@
 //! `PhysAddr`/`VirtAddr` 与无锁统计.
 #![deny(missing_docs)]
 
-use crate::privileged::mm::{CACHE_LINE_SIZE, KERNEL_BASE, PAGE_SIZE, PhysAddr, VirtAddr};
+use crate::privileged::mm::{CACHE_LINE_SIZE, PAGE_SIZE, PhysAddr, VirtAddr};
 use crate::privileged::sync::IrqSpinLock as Mutex;
 use alloc::collections::BTreeMap;
 use core::ptr::{self};

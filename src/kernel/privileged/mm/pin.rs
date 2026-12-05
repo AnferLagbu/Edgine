@@ -39,7 +39,7 @@
 //!   判据 (PTE/描述符 USER 位)。低半区存在 supervisor 显式映射 (boot 栈窗口页 /
 //!   GDT 头区, 见 `kpti::map_kpti_data_pages`) —— 用户指针若命中这些页, 直射访问
 //!   将打穿用户/内核边界 (KPTI-09 隔离破坏), 故一律拒绝;
-//! - **直射区上限**: `PA >= DIRECT_MAP_LIMIT` 的帧不可 `phys_to_virt` 直射, 拒绝;
+//! - **直射区上限**: `PA >= direct_map_limit()` 的帧不可 `phys_to_virt` 直射, 拒绝;
 //! - **未计数帧拒绝**: `frame_inc` 对 pfn 越界 (MMIO) / 计数为 0 (已退役) /
 //!   计数饱和 (u8::MAX) 一律 `false` → 重试后按未映射语义失败, 不静默放行.
 
@@ -123,7 +123,7 @@ pub fn pin_user_page_in(root_paddr: u64, va: u64, write: bool) -> Option<PinnedU
             return None;
         }
         let frame = leaf.phys.as_u64() & !(super::PAGE_SIZE - 1);
-        if frame >= super::DIRECT_MAP_LIMIT {
+        if frame >= super::direct_map_limit() {
             return None;
         }
         if !super::pmm::get_pmm().frame_inc(PhysAddr(frame)) {

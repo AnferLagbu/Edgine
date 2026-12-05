@@ -143,6 +143,111 @@ struct Mb1Module {
     reserved: u32,
 }
 
+/// 固件内存图中的一条**可用 RAM** 区间.
+///
+/// 与 firmware 保留区表互补：本类型只承载 `type == 1` 的条目, 供 PMM 建立
+/// "哪些页真的可分配" 的正面清单; 非可用项仍走 firmware 保留区表.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MemRange {
+    /// 起始物理地址.
+    pub base: u64,
+    /// 字节长度.
+    pub size: u64,
+}
+
+impl MemRange {
+    /// 区间上界 (开区间), 溢出时饱和到 `u64::MAX`.
+    #[must_use]
+    pub const fn end(self) -> u64 {
+        self.base.saturating_add(self.size)
+    }
+}
+
+/// 可用 RAM 区间定长表 (引导期无分配器, 故定长).
+///
+/// [`Self::push`] 只负责追加; [`Self::normalize`] 在解析结束后按基址排序并合并
+/// 重叠/相邻区间, 使 PMM 的补集扫描不受条目顺序与碎片影响.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UsableRegions {
+    ranges: [MemRange; MAX_USABLE_RANGES],
+    count: usize,
+}
+
+/// 可用区间表容量.
+///
+/// QEMU/常见 UEFI 机器的 E820 可用项不超过 16 条; 32 条留足热插拔与固件怪癖余量.
+pub const MAX_USABLE_RANGES: usize = 32;
+
+impl UsableRegions {
+    /// 空表.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            ranges: [MemRange { base: 0, size: 0 }; MAX_USABLE_RANGES],
+            count: 0,
+        }
+    }
+
+    /// 追加一条可用区间; 零长度忽略.
+    ///
+    /// # Panics
+    /// 表满时停机 (fail-closed): 丢一条可用区间会让 PMM 把真实 RAM 当空洞预留,
+    /// 表现为可用内存凭空减少, 属静默降级, 故不允许截断.
+    pub fn push(&mut self, base: u64, size: u64) {
+        if size == 0 {
+            return;
+        }
+        assert!(
+            self.count < MAX_USABLE_RANGES,
+            "[BOOT] usable region table full ({MAX_USABLE_RANGES}), cannot record 0x{base:X}+{size}"
+        );
+        self.ranges[self.count] = MemRange { base, size };
+        self.count += 1;
+    }
+
+    /// 按基址排序并合并重叠/相邻区间 (原地, 无分配).
+    pub fn normalize(&mut self) {
+        // 插入排序: 条目数 ≤ 32, 且启动期只看可读性, 不引入堆分配.
+        for i in 1..self.count {
+            let key = self.ranges[i];
+            let mut j = i;
+            while j > 0 && self.ranges[j - 1].base > key.base {
+                self.ranges[j] = self.ranges[j - 1];
+                j -= 1;
+            }
+            self.ranges[j] = key;
+        }
+
+        let mut write = 0usize;
+        for read in 0..self.count {
+            let cur = self.ranges[read];
+            if write > 0 {
+                let prev_end = self.ranges[write - 1].end();
+                if cur.base <= prev_end {
+                    let merged_end = prev_end.max(cur.end());
+                    self.ranges[write - 1].size = merged_end - self.ranges[write - 1].base;
+                    continue;
+                }
+            }
+            self.ranges[write] = cur;
+            write += 1;
+        }
+        self.count = write;
+    }
+
+    /// 已登记区间的只读视图.
+    #[must_use]
+    pub fn as_slice(&self) -> &[MemRange] {
+        &self.ranges[..self.count]
+    }
+}
+
+impl Default for UsableRegions {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// 引导阶段汇总的启动信息 (可用内存大小 / 内核结束地址 / 内存映射条目数)
 #[derive(Debug, Clone, Copy)]
 pub struct BootInfo {
@@ -156,6 +261,8 @@ pub struct BootInfo {
     pub initrd_base: u64,
     /// initrd 字节长度; 0 表示无
     pub initrd_size: u64,
+    /// 固件报告的可用 RAM 区间 (已排序合并); 空表表示固件未提供内存图
+    pub usable: UsableRegions,
 }
 
 impl Default for BootInfo {
@@ -174,7 +281,22 @@ impl BootInfo {
             mmap_entries: 0,
             initrd_base: 0,
             initrd_size: 0,
+            usable: UsableRegions::new(),
         }
+    }
+
+    /// 固件报告的可用 RAM 区间视图 (已排序合并).
+    #[must_use]
+    pub fn usable_ranges(&self) -> &[MemRange] {
+        self.usable.as_slice()
+    }
+
+    /// 需要直射映射的物理上界 (不含): `mem_size` 与最高可用区间上界的较大者.
+    #[must_use]
+    pub fn memory_top(&self) -> u64 {
+        self.usable_ranges()
+            .last()
+            .map_or(self.mem_size, |range| self.mem_size.max(range.end()))
     }
 }
 
@@ -295,6 +417,15 @@ pub fn get_boot_info() -> &'static BootInfo {
         .expect("[BOOT] accessed before initialization")
 }
 
+/// 尝试获取全局启动信息; 尚未初始化时返回 `None`.
+///
+/// 供可在 host 单测中独立构造的子系统 (如 PMM) 使用: 真机启动一定先完成
+/// [`init`], 单测路径没有 `BootInfo` 时退化为"无可用区间表"的旧行为.
+#[must_use]
+pub fn try_boot_info() -> Option<&'static BootInfo> {
+    BOOT_INFO.get()
+}
+
 /// 登记搬移后的 initrd 载体区 (写一次; 重复调用保留首值).
 ///
 /// 由 `boot_memory_init` 在 PMM 位图建立后调用 —— 此时早期预留表里的 base 已是
@@ -402,7 +533,7 @@ pub extern "C" fn boot_set_multiboot_info(magic: u32, ptr: *const u8) {
 }
 
 #[cfg(target_arch = "x86_64")]
-fn parse_multiboot1(ptr: *const u8) -> (u64, usize, (u64, u64), FirmwareRegions) {
+fn parse_multiboot1(ptr: *const u8) -> (u64, usize, (u64, u64), FirmwareRegions, UsableRegions) {
     let ptr = boot_phys_ptr(ptr as u64);
     // SAFETY: `ptr` 是 `boot_set_multiboot_info` 保存的引导器 multiboot info 指针
     // (GRUB 置于 4 GiB 以下). K-1e 起统一经 `phys_to_virt` 高半区直射区别名读取;
@@ -411,6 +542,7 @@ fn parse_multiboot1(ptr: *const u8) -> (u64, usize, (u64, u64), FirmwareRegions)
     let mut mem_size: u64 = 128 * 1024 * 1024;
     let mut mmap_entries: usize = 0;
     let mut firmware = FirmwareRegions::new();
+    let mut usable = UsableRegions::new();
 
     // 引导模块 (initrd): flags bit3 且 mods_count>0 时取首模块的物理区间.
     let initrd = if mbi.flags & MBOOT1_FLAG_MODS != 0 && mbi.mods_count > 0 && mbi.mods_addr != 0 {
@@ -447,7 +579,10 @@ fn parse_multiboot1(ptr: *const u8) -> (u64, usize, (u64, u64), FirmwareRegions)
             if end > max_addr && entry.is_available() {
                 max_addr = end;
             }
-            if !entry.is_available() {
+            if entry.is_available() {
+                // 可用区间是 PMM 的正面清单: 只有这些页允许进 buddy.
+                usable.push(entry.base_addr(), entry.length());
+            } else {
                 firmware.push(entry.base_addr(), entry.length());
             }
             mmap_entries += 1;
@@ -464,11 +599,88 @@ fn parse_multiboot1(ptr: *const u8) -> (u64, usize, (u64, u64), FirmwareRegions)
         }
     }
 
-    (mem_size, mmap_entries, initrd, firmware)
+    usable.normalize();
+    (mem_size, mmap_entries, initrd, firmware, usable)
 }
 
 #[cfg(target_arch = "x86_64")]
-fn parse_multiboot2(ptr: *const u8) -> (u64, usize, (u64, u64), FirmwareRegions) {
+/// 解析 MB2 tag 6 (内存图), 把 type=1 写入可用区间表、其余写入 firmware 保留区.
+///
+/// 返回所有可用项的最高地址 (无可用项时为 `None`).
+///
+/// # Safety
+/// `tag_ptr` 必须指向一块至少 `tag_size` 字节、启动期只读且在本信息块内的
+/// MB2 标签; 调用方须已校验标签尾不越过 `total_size`.
+unsafe fn parse_mb2_mmap_tag(
+    tag_ptr: *const u8,
+    tag_size: u32,
+    firmware: &mut FirmwareRegions,
+    usable: &mut UsableRegions,
+    mmap_entries: &mut usize,
+) -> Option<u64> {
+    // 内存图载荷 = entry_size@+8 / entry_version@+12; 条目自 +16 起.
+    // 需要 tag_size >= 16 且 entry_size >= 24 (base 8 + len 8 + type 4 +
+    // reserved 4); entry_size < 24 无法容纳一条完整条目, 且 entry_size == 0
+    // 会让条目循环永不前进 (挂死), 故整体跳过该标签.
+    let tag_len = tag_size as usize;
+    if tag_len < 16 {
+        return None;
+    }
+    // SAFETY: tag_size >= 16 且标签尾在信息块内, 故 +8/+12 在本标签内.
+    let entry_size = unsafe { tag_ptr.add(8).cast::<u32>().read_unaligned() };
+    // SAFETY: 同上, +12 处为 entry_version.
+    let _entry_version = unsafe { tag_ptr.add(12).cast::<u32>().read_unaligned() };
+    let entry_size = entry_size as usize;
+    if entry_size < 24 {
+        return None;
+    }
+
+    let mut max_addr: u64 = 0;
+    // 以标签内偏移推进, 不用裸指针比较: 条目边界只依赖 tag_len,
+    // 每次读取前都有 `off + entry_size <= tag_len` 作界.
+    let mut off = 16usize;
+    while off + entry_size <= tag_len {
+        // SAFETY: off + entry_size <= tag_len, 故 pos 至 pos+23 全在本标签内;
+        // 只读且不构造引用.
+        let pos = unsafe { tag_ptr.add(off) };
+        // SAFETY: 条目布局 base@+0..8 / len@+8..16 / type@+16..20,
+        // 均由 entry_size >= 24 覆盖.
+        let (base, len, mtype) = unsafe {
+            let b_lo = pos.cast::<u32>().read_unaligned();
+            let b_hi = pos.add(4).cast::<u32>().read_unaligned();
+            let l_lo = pos.add(8).cast::<u32>().read_unaligned();
+            let l_hi = pos.add(12).cast::<u32>().read_unaligned();
+            let ty = pos.add(16).cast::<u32>().read_unaligned();
+            (
+                (u64::from(b_hi) << 32) | u64::from(b_lo),
+                (u64::from(l_hi) << 32) | u64::from(l_lo),
+                ty,
+            )
+        };
+
+        if mtype == 1 {
+            let end_addr = base + len;
+            if end_addr > max_addr {
+                max_addr = end_addr;
+            }
+            // 可用区间是 PMM 的正面清单: 只有这些页允许进 buddy.
+            usable.push(base, len);
+        } else {
+            // D4-i 乙: 非可用项一律登记为 firmware 保留区. PMM 把
+            // [0, mem_size) 当平坦 RAM, 不登记就会把 ACPI 表 / EFI
+            // runtime / MMIO 洞当空闲页分配出去 (与 Linux 按 e820/EFI
+            // 图逐项 reserve 同构). 区位置由 firmware 钉死, 故只预留不搬移.
+            firmware.push(base, len);
+        }
+        *mmap_entries += 1;
+        off += entry_size;
+    }
+
+    (max_addr > 0).then_some(max_addr)
+}
+
+#[cfg(target_arch = "x86_64")]
+fn parse_multiboot2(ptr: *const u8) -> (u64, usize, (u64, u64), FirmwareRegions, UsableRegions) {
     let ptr = boot_phys_ptr(ptr as u64);
     // SAFETY: `ptr` 指向 MB2 信息块起始 (引导器置于 4 GiB 以下). K-1e 起统一
     // 经 `phys_to_virt` 高半区直射区别名读取; 此处只读首个 u32 (total_size),
@@ -485,6 +697,7 @@ fn parse_multiboot2(ptr: *const u8) -> (u64, usize, (u64, u64), FirmwareRegions)
     let mut mmap_entries: usize = 0;
     let mut initrd: Option<(u64, u64)> = None;
     let mut firmware = FirmwareRegions::new();
+    let mut usable = UsableRegions::new();
 
     let mut offset: usize = 8;
     let end = total_size as usize;
@@ -555,61 +768,18 @@ fn parse_multiboot2(ptr: *const u8) -> (u64, usize, (u64, u64), FirmwareRegions)
                 }
             }
             6 => {
-                // 内存图载荷 = entry_size@+8 / entry_version@+12; 条目自 +16 起.
-                // 需要 tag_size >= 16 且 entry_size >= 24 (base 8 + len 8 + type 4 +
-                // reserved 4); entry_size < 24 无法容纳一条完整条目, 且 entry_size == 0
-                // 会让条目循环永不前进 (挂死), 故整体跳过该标签.
-                let tag_len = tag_size as usize;
-                if tag_len >= 16 {
-                    // SAFETY: tag_size >= 16 且 tag_end <= end, 故 +8/+12 在本标签内.
-                    let entry_size = unsafe { tag_ptr.add(8).cast::<u32>().read_unaligned() };
-                    // SAFETY: 同上, +12 处为 entry_version.
-                    let _entry_version = unsafe { tag_ptr.add(12).cast::<u32>().read_unaligned() };
-                    let entry_size = entry_size as usize;
-                    if entry_size >= 24 {
-                        let mut max_addr: u64 = 0;
-                        // 以标签内偏移推进, 不用裸指针比较: 条目边界只依赖 tag_len,
-                        // 每次读取前都有 `off + entry_size <= tag_len` 作界.
-                        let mut off = 16usize;
-                        while off + entry_size <= tag_len {
-                            // SAFETY: off + entry_size <= tag_len <= tag_end - offset,
-                            // 故 pos 至 pos+23 全在本标签内; 只读且不构造引用.
-                            let pos = unsafe { tag_ptr.add(off) };
-                            // SAFETY: 条目布局 base@+0..8 / len@+8..16 / type@+16..20,
-                            // 均由 entry_size >= 24 覆盖.
-                            let (base, len, mtype) = unsafe {
-                                let b_lo = pos.cast::<u32>().read_unaligned();
-                                let b_hi = pos.add(4).cast::<u32>().read_unaligned();
-                                let l_lo = pos.add(8).cast::<u32>().read_unaligned();
-                                let l_hi = pos.add(12).cast::<u32>().read_unaligned();
-                                let ty = pos.add(16).cast::<u32>().read_unaligned();
-                                (
-                                    (u64::from(b_hi) << 32) | u64::from(b_lo),
-                                    (u64::from(l_hi) << 32) | u64::from(l_lo),
-                                    ty,
-                                )
-                            };
-
-                            if mtype == 1 {
-                                let end_addr = base + len;
-                                if end_addr > max_addr {
-                                    max_addr = end_addr;
-                                }
-                            } else {
-                                // D4-i 乙: 非可用项一律登记为 firmware 保留区. PMM 把
-                                // [0, mem_size) 当平坦 RAM, 不登记就会把 ACPI 表 / EFI
-                                // runtime / MMIO 洞当空闲页分配出去 (与 Linux 按 e820/EFI
-                                // 图逐项 reserve 同构). 区位置由 firmware 钉死, 故只预留不搬移.
-                                firmware.push(base, len);
-                            }
-                            mmap_entries += 1;
-                            off += entry_size;
-                        }
-
-                        if max_addr > 0 {
-                            map_mem_size = Some(max_addr);
-                        }
-                    }
+                // SAFETY: 上方循环已校验 `tag_end <= end`, 故 `tag_ptr` 指向的
+                // `tag_size` 字节全在信息块内; 标签表在启动期只读, 无并发释放.
+                if let Some(max_addr) = unsafe {
+                    parse_mb2_mmap_tag(
+                        tag_ptr,
+                        tag_size,
+                        &mut firmware,
+                        &mut usable,
+                        &mut mmap_entries,
+                    )
+                } {
+                    map_mem_size = Some(max_addr);
                 }
             }
             8 => {
@@ -630,7 +800,14 @@ fn parse_multiboot2(ptr: *const u8) -> (u64, usize, (u64, u64), FirmwareRegions)
     }
 
     let mem_size = map_mem_size.or(basic_mem_size).unwrap_or(128 * 1024 * 1024);
-    (mem_size, mmap_entries, initrd.unwrap_or((0, 0)), firmware)
+    usable.normalize();
+    (
+        mem_size,
+        mmap_entries,
+        initrd.unwrap_or((0, 0)),
+        firmware,
+        usable,
+    )
 }
 
 // 符号桩化 (host-test): kernel_end 取值已分叉, 触发 borrow_as_ptr 的
@@ -657,7 +834,7 @@ pub fn init() -> BootInfo {
     // 历史判据见 docs/plan/decision-d-kview-retirement.md.
 
     #[cfg(target_arch = "x86_64")]
-    let (mem_size, mmap_entries, initrd) = {
+    let (mem_size, mmap_entries, initrd, usable) = {
         let magic = *MULTIBOOT_MAGIC.lock();
         let ptr = MULTIBOOT_INFO_PTR.lock().0;
         crate::klog_boot_info!("Multiboot: magic=0x{:X} info=0x{:X}", magic, ptr as usize);
@@ -666,25 +843,34 @@ pub fn init() -> BootInfo {
         let mut me: usize = 0;
         let mut initrd: (u64, u64) = (0, 0);
         let mut firmware = FirmwareRegions::new();
+        let mut usable = UsableRegions::new();
 
         if !ptr.is_null() {
             match magic {
                 MULTIBOOT1_MAGIC => {
-                    let (m, e, i, f) = parse_multiboot1(ptr);
-                    ms = m;
-                    me = e;
-                    initrd = i;
-                    firmware = f;
+                    let (mem_top, mmap_count, initrd_range, firmware_regions, usable_regions) =
+                        parse_multiboot1(ptr);
+                    ms = mem_top;
+                    me = mmap_count;
+                    initrd = initrd_range;
+                    firmware = firmware_regions;
+                    usable = usable_regions;
                 }
                 MULTIBOOT2_MAGIC => {
-                    let (m, e, i, f) = parse_multiboot2(ptr);
-                    ms = m;
-                    me = e;
-                    initrd = i;
-                    firmware = f;
+                    let (mem_top, mmap_count, initrd_range, firmware_regions, usable_regions) =
+                        parse_multiboot2(ptr);
+                    ms = mem_top;
+                    me = mmap_count;
+                    initrd = initrd_range;
+                    firmware = firmware_regions;
+                    usable = usable_regions;
                 }
                 _ => {}
             }
+        }
+        // 无内存图时退化为 "整段 [0, mem_size) 可用", 与改造前的平坦模型一致.
+        if usable.as_slice().is_empty() {
+            usable.push(0, ms);
         }
         crate::klog_boot_info!(
             "Boot firmware reserved regions: {}",
@@ -693,21 +879,34 @@ pub fn init() -> BootInfo {
         FIRMWARE_REGIONS.get_or_init(|slot| {
             slot.write(firmware);
         });
-        (ms, me, initrd)
+        (ms, me, initrd, usable)
     };
 
     #[cfg(target_arch = "aarch64")]
-    let (mem_size, mmap_entries, initrd) = {
+    let (mem_size, mmap_entries, initrd, usable) = {
         // aarch64 不使用 Multiboot 协议, 但需读取字段以消除 dead_code 警告
         let _ = MULTIBOOT_INFO_PTR.lock().0;
         // QEMU virt 平台默认 512MB.
         // 可通过 `AARCH64_MEM_SIZE` 环境/构建变量覆盖.
-        let ms: u64 = option_env!("AARCH64_MEM_MB")
+        let default_ms: u64 = option_env!("AARCH64_MEM_MB")
             .and_then(|s| s.parse::<u64>().ok())
             .map_or(512 * 1024 * 1024, |mb| mb * 1024 * 1024);
+        // DTB `/memory` 是权威来源: base/size 均按物理地址记录, 与 PMM 的 RAM_BASE
+        // (0x4000_0000) 解耦. mem_size 以 RAM_BASE 为起点折算, 不假设 base 恰好等于它.
+        let mut usable = UsableRegions::new();
+        let ms = if let Some((base, size)) = crate::privileged::dtb::memory_region() {
+            usable.push(base, size);
+            base.saturating_add(size)
+                .saturating_sub(crate::privileged::mm::pmm::RAM_BASE)
+        } else {
+            let ms = default_ms;
+            usable.push(crate::privileged::mm::pmm::RAM_BASE, ms);
+            ms
+        };
         // initrd 位置由 aarch64 entry 的 DTB /chosen 解析后经 dtb::initrd_region 交出.
         let initrd = crate::privileged::dtb::initrd_region().unwrap_or((0, 0));
-        (ms, 0, initrd)
+        usable.normalize();
+        (ms, 0, initrd, usable)
     };
 
     let info = BootInfo {
@@ -716,6 +915,7 @@ pub fn init() -> BootInfo {
         mmap_entries,
         initrd_base: initrd.0,
         initrd_size: initrd.1,
+        usable,
     };
 
     if info.initrd_size > 0 {
@@ -815,7 +1015,7 @@ mod tests {
     fn mb2_tag4_before_tag6_map_is_authoritative() {
         // GRUB 在 SeaBIOS 与 OVMF 下都把 tag 4 排在 tag 6 之后 —— 这是真机次序.
         let blob = build_mb2(&[tag6(&MAP_512MB), tag4(UEFI_BASIC.0, UEFI_BASIC.1)]);
-        let (mem, entries, _, _) = parse_multiboot2(blob.as_ptr());
+        let (mem, entries, _, _, _) = parse_multiboot2(blob.as_ptr());
         assert_eq!(mem, 0x2000_0000, "内存图权威: 不得被 tag 4 的 8 MB 覆盖");
         assert_eq!(entries, 2);
     }
@@ -823,7 +1023,7 @@ mod tests {
     #[test]
     fn mb2_tag6_before_tag4_map_is_authoritative() {
         let blob = build_mb2(&[tag4(UEFI_BASIC.0, UEFI_BASIC.1), tag6(&MAP_512MB)]);
-        let (mem, entries, _, _) = parse_multiboot2(blob.as_ptr());
+        let (mem, entries, _, _, _) = parse_multiboot2(blob.as_ptr());
         assert_eq!(mem, 0x2000_0000);
         assert_eq!(entries, 2);
     }
@@ -844,7 +1044,7 @@ mod tests {
     #[test]
     fn mb2_tag4_only_falls_back_to_basic() {
         let blob = build_mb2(&[tag4(640, 7168)]);
-        let (mem, entries, _, _) = parse_multiboot2(blob.as_ptr());
+        let (mem, entries, _, _, _) = parse_multiboot2(blob.as_ptr());
         assert_eq!(
             mem,
             (7168 + 1024) * 1024,
@@ -857,7 +1057,7 @@ mod tests {
     fn mb2_map_without_available_entry_falls_back() {
         // 图里只有 reserved 项 → max_addr=0, 不构成权威读数, 仍退回 tag 4.
         let blob = build_mb2(&[tag6(&[(0x0, 0x1000, 2)]), tag4(640, 7168)]);
-        let (mem, entries, _, _) = parse_multiboot2(blob.as_ptr());
+        let (mem, entries, _, _, _) = parse_multiboot2(blob.as_ptr());
         assert_eq!(mem, (7168 + 1024) * 1024);
         assert_eq!(entries, 1, "reserved 项也计入图条目数");
     }
@@ -865,7 +1065,7 @@ mod tests {
     #[test]
     fn mb2_no_mem_tags_uses_default() {
         let blob = build_mb2(&[]);
-        let (mem, entries, initrd, _) = parse_multiboot2(blob.as_ptr());
+        let (mem, entries, initrd, _, _) = parse_multiboot2(blob.as_ptr());
         assert_eq!(mem, 128 * 1024 * 1024);
         assert_eq!(entries, 0);
         assert_eq!(initrd, (0, 0));
@@ -878,7 +1078,7 @@ mod tests {
             tag6(&MAP_512MB),
             tag4(UEFI_BASIC.0, UEFI_BASIC.1),
         ]);
-        let (mem, _, initrd, _) = parse_multiboot2(blob.as_ptr());
+        let (mem, _, initrd, _, _) = parse_multiboot2(blob.as_ptr());
         assert_eq!(mem, 0x2000_0000);
         assert_eq!(initrd, (0x6B_2000, 0x1234));
     }
@@ -889,7 +1089,7 @@ mod tests {
             tag3(0x6B_2000, 0x6B_3000, "initramfs"),
             tag3(0x70_0000, 0x70_1000, "second"),
         ]);
-        let (_, _, initrd, _) = parse_multiboot2(blob.as_ptr());
+        let (_, _, initrd, _, _) = parse_multiboot2(blob.as_ptr());
         assert_eq!(initrd, (0x6B_2000, 0x1000), "取首模块为 initrd 载体");
     }
 
@@ -907,7 +1107,7 @@ mod tests {
     #[test]
     fn mb2_non_available_entries_become_firmware_regions() {
         let blob = build_mb2(&[tag6(&MAP_MIXED), tag4(UEFI_BASIC.0, UEFI_BASIC.1)]);
-        let (mem, entries, _, firmware) = parse_multiboot2(blob.as_ptr());
+        let (mem, entries, _, firmware, _) = parse_multiboot2(blob.as_ptr());
         assert_eq!(mem, 0x1F10_0000, "上界只由 type 1 项决定");
         assert_eq!(entries, 6);
         let regions = firmware.as_slice();
@@ -935,7 +1135,7 @@ mod tests {
     fn mb2_zero_length_reserved_entry_is_ignored() {
         // 零长度区是空集: 登记它只会白占表槽, 且 PMM 早期预留对 size=0 直接断言.
         let blob = build_mb2(&[tag6(&[(0x1000, 0, 2), (0x2000, 0x1000, 1)])]);
-        let (_, entries, _, firmware) = parse_multiboot2(blob.as_ptr());
+        let (_, entries, _, firmware, _) = parse_multiboot2(blob.as_ptr());
         assert_eq!(entries, 2, "图条目数仍按原样计 (零长度项也是一条)");
         assert!(firmware.as_slice().is_empty());
     }
@@ -943,7 +1143,7 @@ mod tests {
     #[test]
     fn mb2_all_available_map_has_no_firmware_regions() {
         let blob = build_mb2(&[tag6(&MAP_512MB)]);
-        let (_, _, _, firmware) = parse_multiboot2(blob.as_ptr());
+        let (_, _, _, firmware, _) = parse_multiboot2(blob.as_ptr());
         assert!(firmware.as_slice().is_empty());
     }
 
@@ -960,7 +1160,7 @@ mod tests {
         // 声明 size=8 的 tag 3 没有 mod_start/mod_end 载荷; 修复前会读到下一标签
         // 的字节当作 mod_end (把 tag 4 的 mem_lower/mem_upper 误当 initrd 区间).
         let blob = build_mb2(&[raw_tag(3, 8, &[]), tag4(UEFI_BASIC.0, UEFI_BASIC.1)]);
-        let (mem, _, initrd, _) = parse_multiboot2(blob.as_ptr());
+        let (mem, _, initrd, _, _) = parse_multiboot2(blob.as_ptr());
         assert_eq!(initrd, (0, 0), "截断的 tag 3 不得被解析为 initrd");
         assert_eq!(mem, (7168 + 1024) * 1024, "后续 tag 4 仍应正常解析");
     }
@@ -969,7 +1169,7 @@ mod tests {
     fn mb2_tag_size_beyond_info_block_stops_parsing() {
         // 声明长度越过 total_size: 不得按该长度去推算载荷边界, 直接停止.
         let blob = build_mb2(&[raw_tag(3, 0x1000, &[])]);
-        let (mem, entries, initrd, firmware) = parse_multiboot2(blob.as_ptr());
+        let (mem, entries, initrd, firmware, _) = parse_multiboot2(blob.as_ptr());
         assert_eq!(mem, 128 * 1024 * 1024, "越界标签后按默认内存回退");
         assert_eq!(entries, 0);
         assert_eq!(initrd, (0, 0));
@@ -983,7 +1183,7 @@ mod tests {
         // 后续标签被 desync 读取干扰本用例的判据.
         let malformed = raw_tag(6, 24, &0u32.to_le_bytes());
         let blob = build_mb2(&[tag4(UEFI_BASIC.0, UEFI_BASIC.1), malformed]);
-        let (mem, entries, _, _) = parse_multiboot2(blob.as_ptr());
+        let (mem, entries, _, _, _) = parse_multiboot2(blob.as_ptr());
         assert_eq!(
             mem,
             (7168 + 1024) * 1024,
@@ -997,7 +1197,7 @@ mod tests {
         // tag_size=20 容不下一条 24 字节条目: 不得读越标签的半个条目.
         let malformed = raw_tag(6, 20, &[24u32.to_le_bytes(), 0u32.to_le_bytes()].concat());
         let blob = build_mb2(&[tag4(UEFI_BASIC.0, UEFI_BASIC.1), malformed]);
-        let (mem, entries, _, _) = parse_multiboot2(blob.as_ptr());
+        let (mem, entries, _, _, _) = parse_multiboot2(blob.as_ptr());
         assert_eq!(mem, (7168 + 1024) * 1024);
         assert_eq!(entries, 0);
     }
@@ -1009,6 +1209,57 @@ mod tests {
         // 腐败, 故满表必须停机而不是截断.
         let mut table = super::FirmwareRegions::new();
         for i in 0..=crate::privileged::constants::limits::MAX_FIRMWARE_REGIONS {
+            table.push(0x1000 * (i as u64 + 1), 0x1000);
+        }
+    }
+
+    #[test]
+    fn usable_regions_normalize_sorts_merges_overlap_and_adjacent() {
+        let mut regions = super::UsableRegions::new();
+        // 乱序 + 重叠 + 相邻: [0x3000,0x5000) 与 [0x5000,0x6000) 必须并成一段.
+        regions.push(0x5000, 0x1000);
+        regions.push(0x3000, 0x1000);
+        regions.push(0x1000, 0x1000);
+        regions.push(0x4000, 0x1000);
+        regions.push(0x1000, 0x800);
+        regions.normalize();
+        let merged = regions.as_slice();
+        assert_eq!(merged.len(), 2, "相邻与重叠区间必须合并");
+        assert_eq!((merged[0].base, merged[0].size), (0x1000, 0x1000));
+        assert_eq!((merged[1].base, merged[1].size), (0x3000, 0x3000));
+    }
+
+    #[test]
+    fn usable_regions_empty_normalize_is_noop() {
+        let mut regions = super::UsableRegions::new();
+        regions.push(0x2000, 0); // 零长度不入表
+        regions.normalize();
+        assert!(regions.as_slice().is_empty());
+    }
+
+    #[test]
+    fn mb2_usable_ranges_exclude_reserved_hole() {
+        // type 1 之外的项即便夹在可用区内, 也不得进入正面清单.
+        let blob = build_mb2(&[tag6(&MAP_MIXED)]);
+        let (_, _, _, _, usable) = parse_multiboot2(blob.as_ptr());
+        let ranges = usable.as_slice();
+        assert_eq!(ranges.len(), 2, "只剩两段 type 1");
+        assert_eq!((ranges[0].base, ranges[0].size), (0x0, 0x9FC00));
+        assert_eq!((ranges[1].base, ranges[1].size), (0x10_0000, 0x1F00_0000));
+        assert!(
+            ranges
+                .iter()
+                .all(|r| r.end() <= 0x9FC00 || r.base >= 0x10_0000),
+            "0x9FC00..0x100000 的保留洞不得被任何可用区间覆盖"
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "usable region table full")]
+    fn usable_region_table_overflow_is_fail_closed() {
+        // 丢一条可用区间会让 PMM 把真实 RAM 当空洞预留 (可用内存静默变少), 故满表停机.
+        let mut table = super::UsableRegions::new();
+        for i in 0..=super::MAX_USABLE_RANGES {
             table.push(0x1000 * (i as u64 + 1), 0x1000);
         }
     }

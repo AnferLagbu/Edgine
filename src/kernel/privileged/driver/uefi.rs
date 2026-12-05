@@ -458,11 +458,11 @@ impl UefiSubsystem {
         if !addr.is_multiple_of(8) {
             return Err("UEFI: 系统表地址未按 8 字节对齐");
         }
-        if addr >= crate::privileged::mm::DIRECT_MAP_LIMIT {
+        if addr >= crate::privileged::mm::direct_map_limit() {
             return Err("UEFI: 系统表地址在直射区外");
         }
         match addr.checked_add(SYSTEM_TABLE_MIN_LEN) {
-            Some(end) if end <= crate::privileged::mm::DIRECT_MAP_LIMIT => Ok(()),
+            Some(end) if end <= crate::privileged::mm::direct_map_limit() => Ok(()),
             _ => Err("UEFI: 系统表区间超出直射区"),
         }
     }

@@ -308,6 +308,23 @@ pub fn initrd_region() -> Option<(u64, u64)> {
     INITRD_REGION.get().copied()
 }
 
+/// 设备树 `/memory` 节点报告的主 DRAM 物理区 (base, size); 供 BootInfo/PMM 消费.
+static MEMORY_REGION: OnceLock<(u64, u64)> = OnceLock::new();
+
+/// 保存 `/memory` 报告的物理 RAM 区 (仅引导阶段写入一次, 重复写入被忽略).
+///
+/// `/memory` 可能有多条, 本内核只管理**第一条** `device_type = "memory"` 的节点;
+/// 多节点内存热插拔属后续工程, 此处不静默合并成一段.
+pub fn set_memory_region(base: u64, size: u64) {
+    let _ = MEMORY_REGION.set((base, size));
+}
+
+/// 读取 `/memory` 报告的物理 RAM 区; 无 DTB 或节点缺失时返回 `None`.
+#[must_use]
+pub fn memory_region() -> Option<(u64, u64)> {
+    MEMORY_REGION.get().copied()
+}
+
 /// 设备树 blob 自身占用的物理区 (base, size); 供 PMM 早期预留登记
 static DTB_REGION: OnceLock<(u64, u64)> = OnceLock::new();
 

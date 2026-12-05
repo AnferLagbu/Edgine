@@ -7,7 +7,7 @@ use super::types::{
     BlockReason, KERNEL_STACK_SIZE, MAX_PROCESSES, Pid, ProcessContext, ProcessFlags, ProcessId,
     ProcessPriority, ProcessState, USER_KSTACK_SIZE,
 };
-use crate::privileged::mm::{KERNEL_BASE, MmStruct, PAGE_SIZE, USER_ADDR_FLOOR};
+use crate::privileged::mm::{MmStruct, PAGE_SIZE, USER_ADDR_FLOOR};
 use crate::privileged::sync::IrqSpinLock as Mutex;
 use alloc::boxed::Box;
 use alloc::string::String;
@@ -87,7 +87,7 @@ pub fn check_boot_stack_canary() -> bool {
             let canary_addr = &raw const stack_bottom as u64;
             // x86_64: 符号为低 VMA, 加 `KERNEL_BASE` 得高半区别名.
             #[cfg(not(target_arch = "aarch64"))]
-            let canary_addr = KERNEL_BASE + (&raw const stack_bottom as u64);
+            let canary_addr = crate::privileged::mm::KERNEL_BASE + (&raw const stack_bottom as u64);
             let value = core::ptr::read_volatile(canary_addr as *const u64);
             value == KERNEL_STACK_CANARY
         }
@@ -115,7 +115,7 @@ pub fn write_boot_stack_canary() {
             let canary_addr = &raw const stack_bottom as u64;
             // x86_64: 符号为低 VMA, 加 `KERNEL_BASE` 得高半区别名.
             #[cfg(not(target_arch = "aarch64"))]
-            let canary_addr = KERNEL_BASE + (&raw const stack_bottom as u64);
+            let canary_addr = crate::privileged::mm::KERNEL_BASE + (&raw const stack_bottom as u64);
             core::ptr::write_volatile(canary_addr as *mut u64, KERNEL_STACK_CANARY);
         }
     }
@@ -612,7 +612,7 @@ impl Process {
             }
             // 将物理地址转换为高半段虚拟地址, 以便在用户页表加载时
             // 仍能访问 TSS RSP0.
-            let stack_top = stack as u64 + KERNEL_BASE + size as u64;
+            let stack_top = crate::privileged::mm::phys_to_virt(stack as u64) + size as u64;
             self.kernel_stack.store(stack_top, Ordering::SeqCst);
             self.kstack_pages.store(
                 crate::privileged::glue::low_u32_from_usize(pages),
@@ -983,7 +983,8 @@ impl Drop for Process {
         let kstack = self.kernel_stack.load(Ordering::SeqCst);
         let pages = self.kstack_pages.load(Ordering::Acquire);
         if kstack != 0 && pages != 0 {
-            let base_phys = kstack - u64::from(pages) * PAGE_SIZE - KERNEL_BASE;
+            let base_phys =
+                crate::privileged::mm::virt_to_phys(kstack) - u64::from(pages) * PAGE_SIZE;
             crate::privileged::mm::pmm_free_pages_phys(
                 crate::privileged::mm::PhysAddr(base_phys),
                 crate::privileged::glue::usize_from_u64(u64::from(pages)),

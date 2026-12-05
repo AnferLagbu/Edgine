@@ -133,16 +133,16 @@ fn test_copy_user_has_no_direct_user_deref() {
     );
 }
 
-/// 直射区上限判据 (`DIRECT_MAP_LIMIT`) 必须先于 pin.
+/// 直射区上限判据 (`direct_map_limit()`) 必须先于 pin.
 #[test]
 fn test_direct_map_limit_precedes_pin() {
     let src = pin_src();
     let body = real_pin_fn_body(&src);
     let limit = body
-        .find("DIRECT_MAP_LIMIT")
-        .unwrap_or_else(|| panic!("{PIN_RS} 实现体缺 DIRECT_MAP_LIMIT 上界判据"));
+        .find("direct_map_limit()")
+        .unwrap_or_else(|| panic!("{PIN_RS} 实现体缺 direct_map_limit() 上界判据"));
     let inc = body
         .find("frame_inc")
         .unwrap_or_else(|| panic!("{PIN_RS} 实现体缺 frame_inc"));
-    assert!(limit < inc, "DIRECT_MAP_LIMIT 判据必须先于 frame_inc");
+    assert!(limit < inc, "direct_map_limit() 判据必须先于 frame_inc");
 }

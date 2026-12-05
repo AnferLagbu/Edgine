@@ -105,8 +105,8 @@ pub struct UserProcInfo {
 // 才能被 `static USER_PROC_MANAGER` 使用。
 pub(crate) mod raw {
     use super::{
-        AtomicU32, AtomicU64, KERNEL_BASE, MmStruct, NonNull, Ordering, PAGE_SIZE, PageFlags,
-        Process, ProcessId, ProcessState, USER_KSTACK_SIZE, UserProcess, kmalloc, memcpy, memset,
+        AtomicU32, AtomicU64, MmStruct, NonNull, Ordering, PAGE_SIZE, PageFlags, Process,
+        ProcessId, ProcessState, USER_KSTACK_SIZE, UserProcess, kmalloc, memcpy, memset,
         pmm_alloc_page_phys, pmm_alloc_pages_phys, raw, vmm_create_user_page_table,
         vmm_destroy_page_table, vmm_get_physical_in_table, vmm_map_page_in_table,
     };
@@ -638,7 +638,7 @@ pub(crate) mod raw {
 
     /// 物理页 → 内核可写指针 (用于代码段 chunk 复制)。
     pub fn phys_to_kern_mut(phys: u64, off: u64) -> *mut u8 {
-        (phys + KERNEL_BASE + off) as *mut u8
+        (crate::privileged::mm::phys_to_virt(phys) + off) as *mut u8
     }
 
     /// ELF 文件指针 + 偏移。
@@ -1318,7 +1318,7 @@ impl UserProcManager {
             }
             return None;
         }
-        let kstack_top = kstack as u64 + KERNEL_BASE + USER_KSTACK_SIZE;
+        let kstack_top = crate::privileged::mm::phys_to_virt(kstack as u64) + USER_KSTACK_SIZE;
         crate::klog_boot_info!(
             "[USER] create: kstack_phys={:#X} kstack_top={:#X} (KERNEL_BASE={:#X})",
             kstack as u64,
@@ -1658,7 +1658,7 @@ impl UserProcManager {
             crate::privileged::mm::VirtAddr(code_page_virt),
         ) {
             // 通过内核映射读取用户代码页内容
-            let kernel_virt = phys.0 + crate::privileged::mm::KERNEL_BASE;
+            let kernel_virt = crate::privileged::mm::phys_to_virt(phys.0);
             let code_ptr = kernel_virt as *const u8;
             // 读取前 16 字节作为指令样本
             let mut instr_sample = [0u8; 16];
@@ -1793,7 +1793,7 @@ impl UserProcManager {
         // SAFETY: 入口 `# Safety` 段要求 table_phys 为有效页表页物理地址; 高半区
         // `KERNEL_BASE` 直接映射使其内核可读; index < 512 保证不越出该页.
         unsafe {
-            let base = (table_phys + crate::privileged::mm::KERNEL_BASE) as *const u64;
+            let base = crate::privileged::mm::phys_to_virt(table_phys) as *const u64;
             base.add(index).read_volatile()
         }
     }
