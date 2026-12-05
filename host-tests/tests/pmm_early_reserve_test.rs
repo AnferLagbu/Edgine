@@ -15,6 +15,8 @@
 //! 5. 只预留不搬移的区 (DTB 语义): 即便落在窗内也不动
 //! 6. 多条搬移区目的址互斥
 //! 7. fail-closed: 零长度 / 表满 / 索引越界一律停机, 不静默丢条目
+//! 8. 元数据六区避开**不搬移**的固件区 (不只避开可搬移源区)
+//! 9. fail-closed: 元数据六区在 RAM 内装不下时停机, 不越界静默截断
 
 use edgine::kernel::privileged::mm::early_reserve::MAX_EARLY_REGIONS;
 use edgine::kernel::privileged::mm::pmm::{PhysicalMemoryManager, VecMetaStore};
@@ -258,4 +260,40 @@ fn table_full_fails_closed() {
 fn early_region_index_out_of_range_fails_closed() {
     let pmm = setup_pmm();
     let _ = pmm.early_region(0);
+}
+
+#[test]
+fn metadata_layout_skips_non_relocatable_region() {
+    // 固件区 (非搬移语义) 落在"从 kernel_end 直接起排"的元数据窗内. 旧实现只
+    // 扫描 `relocate == true` 的源区, 会把这段当空地先清零/填 0xFF; 现在的落点
+    // 由预留表扫描得出, 内容必须逐字节存活.
+    const FIRMWARE_BASE: u64 = KERNEL_END + RESERVED_AFTER_KERNEL + 0x8000;
+    let data = payload(PAGE);
+    let pmm = setup_pmm_seeded(&[(FIRMWARE_BASE, &data)]);
+    let idx = pmm.early_reserve(FIRMWARE_BASE, PAGE_SIZE, "firmware");
+    pmm.init_bitmap(RESERVED_AFTER_KERNEL);
+
+    assert_eq!(
+        pmm.early_region(idx).base,
+        FIRMWARE_BASE,
+        "不搬移的固件区不得被挪动"
+    );
+    assert_eq!(
+        pmm.host_read_ram(FIRMWARE_BASE, data.len()),
+        data,
+        "元数据六区不得覆写已登记的固件区"
+    );
+    assert_reserved(&pmm, FIRMWARE_BASE, PAGE);
+}
+
+#[test]
+#[should_panic(expected = "放不下")]
+fn metadata_that_cannot_fit_fails_closed() {
+    // 6 MiB RAM + 4 MiB 内核: 仅固定堆窗 (10 MiB) 就已越过 RAM 上界, 六区必然装不下.
+    // 旧实现会把六区铺到 RAM 之外, 再靠 `mark_reserved_pages` 的 `.min(total_pages)`
+    // 静默截断置位 (越界部分不置位也不报错). 现在必须在落位时停机.
+    let pmm = PhysicalMemoryManager::new();
+    pmm.inject_meta_store(VecMetaStore::new());
+    pmm.init(6 * 1024 * 1024, KERNEL_END);
+    pmm.init_bitmap(RESERVED_AFTER_KERNEL);
 }

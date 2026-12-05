@@ -157,7 +157,7 @@ fn has_frame_owner_region(init_bitmap_squashed: &str) -> bool {
 fn frame_owner_size_is_derived(init_bitmap_squashed: &str) -> bool {
     init_bitmap_squashed
         .contains("owner_bytes.div_ceil(crate::privileged::glue::usize_from_u64(PAGE_SIZE))")
-        && init_bitmap_squashed.contains("owner_phys+owner_pages*PAGE_SIZE+PAGE_SIZE")
+        && init_bitmap_squashed.contains("letcow_phys=page_align(cursor)")
 }
 
 /// 不变式 6: trait 声明 + 两份实现, 每个所有权方法恰出现 3 次.
@@ -229,10 +229,11 @@ fn retire_attribution_bounds_checked(body: &str) -> bool {
 #[test]
 fn frame_owner_region_is_built_and_reserved() {
     let pmm = read(PMM_RS);
-    // init_bitmap 已按阶段拆为编排体 + 三个 helper (布局推导 / 载体预置 / 位图预留),
-    // 不变式跨这三段成立, 故拼合后判定.
+    // init_bitmap 已按阶段拆为编排体 + 布局纯函数 + 三个 helper (尺寸推导 / 载体
+    // 预置 / 位图预留), 不变式跨这几段成立, 故拼合后判定.
     let built = squash(&prod_code(&format!(
-        "{}{}{}",
+        "{}{}{}{}",
+        fn_body(&pmm, "fn layout_meta_at"),
         fn_body(&pmm, "fn plan_meta_layout"),
         fn_body(&pmm, "fn install_meta_store"),
         fn_body(&pmm, "fn mark_reserved_pages"),

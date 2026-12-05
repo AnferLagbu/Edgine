@@ -86,6 +86,27 @@
   - 方案：已在 `plan_meta_layout` 增加「元数据上界预判」：若元数据窗压到
     `relocate=true` 的源区，则把布局起点推到源区之后；未命中保持旧布局与
     「窗外不搬移」快路径。UEFI/BIOS 4 GiB 与 24 GiB 均已复测到 Ring 3。
+    **该启发式已被下一条「结构收敛」取代，保留为历史读数。**
+  - 状态：[X]
+
+- **PMM 元数据布局结构收敛（M-4 前置批）**
+  - 描述：上一条的上界预判依赖「每页 64 字节」这个经验系数，而六区实际已到
+    50.1 B/页（bitmap 0.125 + `buddy_meta` 1 + `FREE_LINKS` 16 + 计数 1 + 所有权
+    16 + COW 16）。再加一个按页计费的元数据区、或调宽任一字段，预判就低估，覆写
+    复发且没有任何断言会红。判据不是「这次躲过了」，而是「结构上撞不上」。
+  - 方案：三件事一起做，全在 `pmm.rs`。① **精确跨度**：`layout_meta_at()` 是六区
+    布局的纯函数，同一份算术既在 0 基址上量跨度、又用于最终落位，删掉 64 B/页
+    常数，跨度不可能与实现漂移；② **预留感知落点**：`early_alloc_run()` 从
+    `early_current` 起扫整张预留表（含 `relocate=false` 的固件区），返回第一个
+    零交集的连续段，元数据六区与搬移目的址共用它；③ **落位后硬校验**：
+    `verify_meta_layout()` 断言整段在 `[RAM_BASE, RAM_BASE+mem_size)` 内、且与任何
+    登记区零交集，违反即停机。回归四例：`metadata_layout_skips_non_relocatable_region`
+    （固件区不得被覆写）、`metadata_that_cannot_fit_fails_closed`（装不下停机，
+    不靠 `.min(total_pages)` 越界静默截断）、`verify_rejects_layout_overlapping_early_region`
+    （硬校验负控制）、以及原有的 512 MiB 源区搬移用例。负控制读数：把
+    `early_alloc_run` 临时改回「只避让 `relocate=true`」的旧口径，新用例在
+    `verify_meta_layout` 的重叠断言处变红（`0x400000..0xEC9000` vs
+    `0xE08000..0xE09000`）。
   - 状态：[X]
 
 ### 方案
@@ -154,6 +175,15 @@
   - 方案：所有失败路径打印具体地址与原因；启动日志保留 `[BOOT]` 前缀，便于串口
     验收。
   - 状态：[]
+
+- **元数据布局的剩余边界**
+  - 描述：前置批只保证「元数据六区与搬移目的址不与任何已登记区相交」。initrd 落进
+    固定堆窗（`kernel_end+2 MiB` 起 8 MiB）时仍需搬移，故 `relocate_early_regions`
+    保留；要让搬移整个消失，得让 kmalloc 堆窗也从可用区间里挑，而堆依赖「堆末尾
+    上方 2 MiB 缺口」向上生长，改动会扩散到分配器契约。
+  - 方案：前置批不做堆窗动态化，另立工程。MB2 信息块 / ACPI 表（`relocate=false`）
+    如今已被落点扫描覆盖，不再依赖「ACPI 解析早于堆长出」这一时序假设。
+  - 状态：[X]
 
 - **不做**
   - 描述：本册不实现 UEFI/ACPI 启动协议、内核 PIE 重定位、NUMA 节点化或热插拔；

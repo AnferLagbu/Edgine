@@ -1106,6 +1106,9 @@ unsafe impl Send for PhysicalMemoryManager {}
 
 /// `init_bitmap` 计算出的元数据区布局 (物理地址 / 字节数 / 页数).
 struct MetaLayout {
+    /// 六区 (含其前置预留窗) 的起点; 与 [`MetaLayout::span_end`] 共同界定本次
+    /// 布局真正占用的物理区间, 供落位后硬校验使用.
+    floor: u64,
     total_pages: usize,
     bitmap_bytes: usize,
     bitmap_aligned: u64,
@@ -1125,6 +1128,87 @@ struct MetaLayout {
     cow_bytes: usize,
     cow_pages: u64,
     reserved_aligned: u64,
+}
+
+impl MetaLayout {
+    /// 六区布局的末尾 (不含尾部预留) — 即本次布局吃掉区间的上界.
+    fn span_end(&self) -> u64 {
+        self.cow_phys + self.cow_pages * PAGE_SIZE
+    }
+}
+
+/// 把六区按固定顺序铺在 `base` 起的位置, 返回各区的物理地址与字节数 (纯函数).
+///
+/// 同一份算术既用于"量跨度"(`base = 0`) 又用于"最终落位", 故跨度与落位由构造
+/// 一致: 不存在需要跟着实现维护的"每页开销"常数, 也就不存在估低后静默覆写载荷
+/// 这一整类失效 (旧实现按 64 B/页估窗, 实际已是 50.1 B/页且随时可能再涨).
+///
+/// 六区顺序与语义:
+/// 1. bitmap (每页 1 bit, 以 u32 字为单位);
+/// 2. `buddy_meta` (每页 1 字节, buddy 阶数);
+/// 3. `FREE_LINKS` (每页 16 字节, prev/next 各 8 字节存 pfn);
+/// 4. 帧持有计数 (每页 1 字节);
+/// 5. 帧所有权槽 (每帧 16 字节: 分配点 / 最近归还点);
+/// 6. COW 待破标记 (每帧 16 字节: state + token).
+fn layout_meta_at(base: u64, total_pages: usize, reserved_after_kernel: u64) -> MetaLayout {
+    let page_align = |value: u64| (value + PAGE_SIZE - 1) & !(PAGE_SIZE - 1);
+
+    // 内核映像之后固定预留的堆窗 (kmalloc 堆 + 两侧间隙) 落在六区之前.
+    let reserved_aligned = page_align(reserved_after_kernel);
+    let mut cursor = base.saturating_add(reserved_aligned);
+
+    let bitmap_words = total_pages.div_ceil(32);
+    let bitmap_bytes = bitmap_words * 4;
+    let bitmap_aligned = page_align(cursor);
+    cursor = bitmap_aligned.saturating_add(bitmap_bytes as u64);
+
+    let buddy_meta_bytes = total_pages;
+    let buddy_meta_phys = page_align(cursor);
+    let buddy_meta_pages = (buddy_meta_bytes as u64).div_ceil(PAGE_SIZE);
+    cursor = buddy_meta_phys.saturating_add(buddy_meta_pages * PAGE_SIZE);
+
+    let free_links_bytes = total_pages * 16;
+    let free_links_phys = page_align(cursor);
+    let free_links_pages = (free_links_bytes as u64).div_ceil(PAGE_SIZE);
+    cursor = free_links_phys.saturating_add(free_links_pages * PAGE_SIZE);
+
+    let counts_bytes = total_pages;
+    let counts_phys = page_align(cursor);
+    let counts_pages = (counts_bytes as u64).div_ceil(PAGE_SIZE);
+    cursor = counts_phys.saturating_add(counts_pages * PAGE_SIZE);
+
+    let owner_bytes = total_pages * core::mem::size_of::<OwnerIndex>();
+    let owner_phys = page_align(cursor);
+    let owner_pages =
+        owner_bytes.div_ceil(crate::privileged::glue::usize_from_u64(PAGE_SIZE)) as u64;
+    cursor = owner_phys.saturating_add(owner_pages * PAGE_SIZE);
+
+    let cow_bytes = total_pages * COW_META_STRIDE;
+    let cow_phys = page_align(cursor);
+    let cow_pages = (cow_bytes as u64).div_ceil(PAGE_SIZE);
+
+    MetaLayout {
+        floor: base,
+        total_pages,
+        bitmap_bytes,
+        bitmap_aligned,
+        buddy_meta_phys,
+        buddy_meta_bytes,
+        buddy_meta_pages,
+        free_links_phys,
+        free_links_bytes,
+        free_links_pages,
+        counts_phys,
+        counts_bytes,
+        counts_pages,
+        owner_phys,
+        owner_bytes,
+        owner_pages,
+        cow_phys,
+        cow_bytes,
+        cow_pages,
+        reserved_aligned,
+    }
 }
 
 impl Default for PhysicalMemoryManager {
@@ -1325,8 +1409,8 @@ impl PhysicalMemoryManager {
     ///
     /// 引导窗 = `[RAM_BASE, early_current)`, 即内核映像 + 固定堆窗 + 元数据六区
     /// 的全部所有地 (`plan_meta_layout` 跑完后 `early_current` 恰为其上界).
-    /// 新址同样从 `early_current` 拨出并推进之, 随后由 `mark_reserved_pages`
-    /// 按表内置位, 故 buddy 空闲链表不会包含它.
+    /// 新址由 [`Self::early_alloc_run`] 在预留表上扫出 (与元数据同一分配器),
+    /// 随后由 `mark_reserved_pages` 按表内置位, 故 buddy 空闲链表不会包含它.
     ///
     /// 原址**不**解除预留: 它落在引导窗内, 本就被 blanket 置位覆盖.
     ///
@@ -1357,17 +1441,12 @@ impl PhysicalMemoryManager {
                 continue;
             }
             let bytes = region.size.div_ceil(PAGE_SIZE) * PAGE_SIZE;
-            let dst = self.early_current.fetch_add(bytes, Ordering::Relaxed);
+            let src = region.base;
+            let dst = self.early_alloc_run(bytes, region.label);
+            self.early_current.store(dst + bytes, Ordering::Relaxed);
             assert!(
                 dst.is_multiple_of(PAGE_SIZE),
                 "[PMM] early_current not page-aligned: 0x{dst:X}"
-            );
-            assert!(
-                dst + bytes <= RAM_BASE + self.read_mem_size(),
-                "[PMM] early relocate '{}' OOM: dst=0x{:X} bytes={}",
-                region.label,
-                dst,
-                bytes
             );
             // 载荷复制经 MetaStore 载体 (与元数据六区同法): 生产走 phys_to_virt
             // 裸指针, host 测试走 Vec 影子, 搬移算法本身仅一份代码.
@@ -1375,7 +1454,7 @@ impl PhysicalMemoryManager {
                 .expect("[PMM] early relocate before meta store install")
                 .copy_payload(
                     dst,
-                    region.base,
+                    src,
                     crate::privileged::glue::usize_from_u64(region.size),
                 );
             // SAFETY: 同 region 读取; 本处是该条目的唯一搬移写入点.
@@ -1383,7 +1462,7 @@ impl PhysicalMemoryManager {
             klog_pmm!(
                 "[PMM] Early relocate '{}': 0x{:X} -> 0x{:X} ({} B, 与引导窗互斥)",
                 region.label,
-                region.base,
+                src,
                 dst,
                 region.size
             );
@@ -1429,165 +1508,96 @@ impl PhysicalMemoryManager {
         self.update_stats();
     }
 
-    /// 计算元数据六区的布局起点, 避开仍待搬移的引导载荷源区.
+    /// 在引导窗内为一整段连续区间找落点: 从当前游标起, 返回第一个与**任何**
+    /// 已登记早期预留区零交集的起点.
     ///
-    /// 大内存下 `FREE_LINKS` / 所有权槽 / COW 标记按页计费, 4 GiB 已达约 64 MiB.
-    /// 若仍从 `kernel_end` 起排, 会先覆写 initrd 源区 (UEFI 4 GiB 实测源区
-    /// 0x1780000 被元数据清零, 解包 0 文件), 搬移时已无内容可拷. 这里用保守上界
-    /// 预判元数据窗是否压到可搬移源区; 命中则把起点推到源区之后, 搬移目的再从
-    /// 元数据之后拨出. 未命中保持旧布局, 保留「源区在元数据窗之外则不搬移」快路径.
+    /// 这是"布局不撞已登记区"的唯一保证点 — 落点由分配器在预留表上扫描得出,
+    /// 而不是先按估算落位、再指望事后避让。扫描面含 `relocate == false` 的固件区
+    /// (mb2-info / ACPI / DTB / framebuffer): 那些区不搬移, 更禁不起覆写。
     ///
-    /// 上界取 64 B/页 (实际六区约 34 B/页 + 对齐), 再加固定堆窗预留; 多估只会
-    /// 多推一点, 不会漏判.
-    fn meta_floor_avoiding_sources(&self, total_pages: usize, reserved_after_kernel: u64) -> u64 {
-        let meta_bound = reserved_after_kernel
-            .saturating_add((total_pages as u64).saturating_mul(64))
-            .saturating_add(8 * PAGE_SIZE);
+    /// # Panics
+    /// 装不下时停机 — 元数据放到 RAM 之外或压到载荷上都是静默腐败, 早停更诚实。
+    fn early_alloc_run(&self, bytes: u64, what: &str) -> u64 {
+        let limit = RAM_BASE.saturating_add(self.read_mem_size());
         let count = self.early_region_count.load(Ordering::Acquire);
-        let mut floor = self.early_current.load(Ordering::Relaxed);
+        let mut cand = self.early_current.load(Ordering::Relaxed);
         loop {
-            let window_end = floor.saturating_add(meta_bound);
-            let mut moved = floor;
+            let mut blocked_end = 0u64;
             for idx in 0..count {
                 // SAFETY: idx < count ≤ MAX_EARLY_REGIONS (push 侧上界检查), 启动期单写者.
                 let region = unsafe { (*self.early_regions.get())[idx] };
-                if region.relocate
-                    && ranges_overlap(
-                        region.base,
-                        region.size,
-                        floor,
-                        window_end.saturating_sub(floor),
-                    )
-                {
-                    moved = moved.max(region.base.saturating_add(region.size));
+                if ranges_overlap(region.base, region.size, cand, bytes) {
+                    blocked_end = blocked_end.max(region.base.saturating_add(region.size));
                 }
             }
-            if moved == floor {
+            if blocked_end == 0 {
                 break;
             }
-            floor = (moved + PAGE_SIZE - 1) & !(PAGE_SIZE - 1);
+            // 冲突区必有 base + size > cand (size > 0 且相交), 故游标严格单调前进,
+            // 循环至多推进 count + 1 次.
+            cand = (blocked_end + PAGE_SIZE - 1) & !(PAGE_SIZE - 1);
         }
-        floor
+        assert!(
+            cand.saturating_add(bytes) <= limit,
+            "[PMM] {what} 放不下: 需 {bytes} B, 起点 0x{cand:X}, RAM 上界 0x{limit:X}"
+        );
+        cand
+    }
+
+    /// 布局落位后的硬校验: 六区整段落在 RAM 内, 且与任何已登记预留区零交集.
+    ///
+    /// 这条断言是"估算"与"结构保证"的分水岭: 尺寸算错、预留表漏登、或将来有人
+    /// 新增按页计费的元数据区时, 这里必红, 而不是先写再指望搬移能救回来。
+    ///
+    /// # Panics
+    /// 任一条件不成立即停机 (fail-closed).
+    fn verify_meta_layout(&self, layout: &MetaLayout) {
+        let limit = RAM_BASE.saturating_add(self.read_mem_size());
+        let start = layout.floor;
+        let end = layout.span_end();
+        assert!(
+            end <= limit,
+            "[PMM] 元数据六区越出 RAM: 0x{start:X}..0x{end:X} > 上界 0x{limit:X}"
+        );
+        let count = self.early_region_count.load(Ordering::Acquire);
+        for idx in 0..count {
+            // SAFETY: idx < count ≤ MAX_EARLY_REGIONS (push 侧上界检查), 启动期单写者.
+            let region = unsafe { (*self.early_regions.get())[idx] };
+            assert!(
+                !ranges_overlap(region.base, region.size, start, end - start),
+                "[PMM] 元数据六区 0x{start:X}..0x{end:X} 与早期预留区 '{}' 0x{:X}..0x{:X} 重叠",
+                region.label,
+                region.base,
+                region.base.saturating_add(region.size)
+            );
+        }
     }
 
     /// 计算 bitmap / buddy 元数据 / `FREE_LINKS` / 帧持有计数 / 帧所有权槽 / COW 待破
     /// 标记六区布局, 并推进 `early_current`. 返回各区的物理地址与字节数.
+    ///
+    /// 三步都是结构性的, 没有"估窗口有多宽"这一步:
+    /// 1. [`layout_meta_at`] 在 0 基址上量出六区跨度 — 与最终落位同一份算术, 故不存在
+    ///    需要跟着实现维护的每页开销常数;
+    /// 2. [`Self::early_alloc_run`] 在早期预留表上扫出第一个零交集的整块落点;
+    /// 3. [`Self::verify_meta_layout`] 对落位结果做硬校验, 违反即停机.
     fn plan_meta_layout(&self, reserved_after_kernel: u64) -> MetaLayout {
         let info = self.info.get();
         let total_pages = crate::privileged::glue::usize_from_u64(info.total_pages);
-        let floor = self.meta_floor_avoiding_sources(total_pages, reserved_after_kernel);
-        self.early_current.store(floor, Ordering::Relaxed);
 
-        let reserved_aligned = (reserved_after_kernel + PAGE_SIZE - 1) & !(PAGE_SIZE - 1);
+        // 跨度与基址无关: 基址、预留窗、各区起点全部页对齐.
+        let probe = layout_meta_at(0, total_pages, reserved_after_kernel);
+        let span = probe.span_end();
+        let floor = self.early_alloc_run(span, "元数据六区");
+        assert!(
+            floor.is_multiple_of(PAGE_SIZE),
+            "[PMM] 元数据落点未页对齐: 0x{floor:X}"
+        );
+        let layout = layout_meta_at(floor, total_pages, reserved_after_kernel);
+        self.verify_meta_layout(&layout);
         self.early_current
-            .fetch_add(reserved_aligned, Ordering::Relaxed);
-
-        let bitmap_words = total_pages.div_ceil(32);
-        let bitmap_bytes = bitmap_words * 4;
-
-        // ---- Bitmap placement ----
-        let bitmap_phys = self
-            .early_current
-            .fetch_add(bitmap_bytes as u64, Ordering::Relaxed);
-        let bitmap_aligned = (bitmap_phys + PAGE_SIZE - 1) & !(PAGE_SIZE - 1);
-
-        // ---- Buddy 元数据布局 (位于 bitmap 之后, 页对齐) ----
-        let buddy_meta_bytes = total_pages;
-        let buddy_meta_phys =
-            (bitmap_aligned + bitmap_bytes as u64 + PAGE_SIZE - 1) & !(PAGE_SIZE - 1);
-        let buddy_meta_pages =
-            buddy_meta_bytes.div_ceil(crate::privileged::glue::usize_from_u64(PAGE_SIZE)) as u64;
-
-        // 将 early_current 推过 buddy 元数据
-        self.early_current.store(
-            buddy_meta_phys + buddy_meta_pages * PAGE_SIZE + PAGE_SIZE,
-            Ordering::Relaxed,
-        );
-
-        // ---- FREE_LINKS 索引式链表布局 (位于 buddy 元数据之后, 页对齐) ----
-        // H-02 (2026-09-06): 每个空闲块头项 16 字节 (prev/next 各 8 字节, 存 pfn),
-        // 长度 = total_pages, 与 buddy_meta 同法从 early 区分配.
-        let free_links_bytes = total_pages * 16;
-        let free_links_phys =
-            (buddy_meta_phys + buddy_meta_pages * PAGE_SIZE + PAGE_SIZE - 1) & !(PAGE_SIZE - 1);
-        let free_links_pages =
-            free_links_bytes.div_ceil(crate::privileged::glue::usize_from_u64(PAGE_SIZE)) as u64;
-
-        // 将 early_current 推过 FREE_LINKS
-        self.early_current.store(
-            free_links_phys + free_links_pages * PAGE_SIZE + PAGE_SIZE,
-            Ordering::Relaxed,
-        );
-
-        // ---- 帧持有计数布局 (位于 FREE_LINKS 之后, 页对齐) ----
-        // 按 pfn 索引, 每页 1 字节: 0 = 未计数帧, n >= 1 = n 个持有者.
-        // 语义与契约见 `frame_inc` / `frame_dec`; 不复用 buddy_meta (该字节已被
-        // buddy 阶数语义占用), 故独立成区.
-        let counts_bytes = total_pages;
-        let counts_phys =
-            (free_links_phys + free_links_pages * PAGE_SIZE + PAGE_SIZE - 1) & !(PAGE_SIZE - 1);
-        let counts_pages =
-            counts_bytes.div_ceil(crate::privileged::glue::usize_from_u64(PAGE_SIZE)) as u64;
-
-        // 将 early_current 推过计数区
-        self.early_current.store(
-            counts_phys + counts_pages * PAGE_SIZE + PAGE_SIZE,
-            Ordering::Relaxed,
-        );
-
-        // ---- 帧所有权槽布局 (位于计数区之后, 页对齐) ----
-        // 按 pfn 索引, 每帧 16 字节: `[0,8)` 分配点 Location 指针,
-        // `[8,16)` 最近归还 / 退役点 Location 指针 (0 = 无记录).
-        // 与计数区同理不复用 buddy_meta / FREE_LINKS (那两块语义已被 buddy
-        // 阶数与空闲链关系占用), 归还后所有权槽仍保留至下次分配.
-        let owner_bytes = total_pages * core::mem::size_of::<OwnerIndex>();
-        let owner_phys =
-            (counts_phys + counts_pages * PAGE_SIZE + PAGE_SIZE - 1) & !(PAGE_SIZE - 1);
-        let owner_pages =
-            owner_bytes.div_ceil(crate::privileged::glue::usize_from_u64(PAGE_SIZE)) as u64;
-
-        // 将 early_current 推过所有权槽区
-        self.early_current.store(
-            owner_phys + owner_pages * PAGE_SIZE + PAGE_SIZE,
-            Ordering::Relaxed,
-        );
-
-        // ---- COW 元数据布局 (位于所有权槽区之后, 页对齐) ----
-        // 按 pfn 索引, 每页 16 字节: state @0 + token @8. 2 状态需要 token 才能在
-        // 释放 VMM_LOCK 后把"本次破页"与"下一次 fork 的新一代"区分开; token 放帧内
-        // 取代原来的 256 槽固定表, 因此没有表满 fail-closed 分支.
-        let cow_bytes = total_pages * COW_META_STRIDE;
-        let cow_phys = (owner_phys + owner_pages * PAGE_SIZE + PAGE_SIZE - 1) & !(PAGE_SIZE - 1);
-        let cow_pages =
-            cow_bytes.div_ceil(crate::privileged::glue::usize_from_u64(PAGE_SIZE)) as u64;
-
-        // 将 early_current 推过 COW 标记区
-        self.early_current.store(
-            cow_phys + cow_pages * PAGE_SIZE + PAGE_SIZE,
-            Ordering::Relaxed,
-        );
-
-        MetaLayout {
-            total_pages,
-            bitmap_bytes,
-            bitmap_aligned,
-            buddy_meta_phys,
-            buddy_meta_bytes,
-            buddy_meta_pages,
-            free_links_phys,
-            free_links_bytes,
-            free_links_pages,
-            counts_phys,
-            counts_bytes,
-            counts_pages,
-            owner_phys,
-            owner_bytes,
-            owner_pages,
-            cow_phys,
-            cow_bytes,
-            cow_pages,
-            reserved_aligned,
-        }
+            .store(layout.span_end(), Ordering::Relaxed);
+        layout
     }
 
     /// 建立元数据载体并把六区指针交给 `MetaStoreImpl`, 随后打印各区日志.
@@ -3563,5 +3573,39 @@ mod cow_pending_ring_tests {
         assert!(!ring.overflow, "reset 必须清溢出标");
         assert_eq!(ring.len, 0, "reset 必须清空环");
         assert!(ring.push(1), "reset 后应可重新入环");
+    }
+}
+
+#[cfg(test)]
+mod meta_layout_guard_tests {
+    use super::{PhysicalMemoryManager, VecMetaStore, layout_meta_at};
+
+    const MEM: u64 = 64 * 1024 * 1024;
+    const KERNEL_END: u64 = 4 * 1024 * 1024;
+    const RESERVED: u64 = 10 * 1024 * 1024;
+
+    /// 负控制: 布局落位与已登记预留区重叠 (等同"尺寸估低 / 避让漏判") 时, 硬校验
+    /// 必须停机.
+    ///
+    /// 判别力: 删掉 `verify_meta_layout` 里的重叠断言, 本测试不再 panic 而变红;
+    /// 只保留"落点会避让"的分配器、不做落位后复核时, 同类回归无人报警.
+    #[test]
+    #[should_panic(expected = "重叠")]
+    fn verify_rejects_layout_overlapping_early_region() {
+        let pmm = PhysicalMemoryManager::new();
+        pmm.inject_meta_store(VecMetaStore::new());
+        pmm.init(MEM, KERNEL_END);
+        // 固件区正落在"从 kernel_end 直接起排"的元数据窗内 (偏移 32 KiB = FREE_LINKS).
+        let firmware = KERNEL_END + RESERVED + 0x8000;
+        let idx = pmm.early_reserve(firmware, super::PAGE_SIZE, "firmware");
+        assert_eq!(idx, 0);
+
+        let total_pages = crate::privileged::glue::usize_from_u64(MEM / super::PAGE_SIZE);
+        let bad = layout_meta_at(KERNEL_END, total_pages, RESERVED);
+        assert!(
+            bad.floor < firmware && firmware < bad.span_end(),
+            "前置条件: 该布局确实压过固件区"
+        );
+        pmm.verify_meta_layout(&bad);
     }
 }
