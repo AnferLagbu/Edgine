@@ -22,14 +22,18 @@ use gfx_console::GfxConsole;
 // `#[cfg(not(target_arch = "smp"))]` 隔离 (若启用 SMP 配置必须重构).
 static GFX_CONSOLE_PTR: AtomicPtr<GfxConsole> = AtomicPtr::new(core::ptr::null_mut());
 
-/// SMP 启用后关闭图形控制台同步镜像.
+/// SMP 启用后关闭**帧缓冲控制台**的同步镜像.
 ///
-/// `GfxConsole` 目前只有 BSP 单线程 boot 契约; 次核上前必须切断 klog 热路径,
+/// `GfxConsole` 目前只有 BSP 单线程 boot 契约; 次核上前必须切断它的访问路径,
 /// 否则 `with_console` 会在多核下同时取得两个 `&mut GfxConsole` (别名 UB), 且
 /// 每行日志的整屏滚动会在 QEMU TCG 下累积成数 GB 的 guest memmove.
+///
+/// 射程只到 `GfxConsole`: 门控判在 `with_console` / `with_console_try` 内, 串口与
+/// x86_64 的 VGA 文本控制台 (`vga_text`, 自带 `SCREEN` 锁) 在 AP 上线后照常输出,
+/// 无帧缓冲的机器上屏上不会停在 SMP 时刻.
 static GFX_CONSOLE_SMP_DISABLED: AtomicBool = AtomicBool::new(false);
 
-/// 在启动 AP 之前关闭图形控制台镜像 (只关 `GfxConsole`, 串口不受影响).
+/// 在启动 AP 之前关闭帧缓冲控制台镜像 (只关 `GfxConsole`; 串口与 VGA 文本控制台不受影响).
 pub fn disable_gfx_console_for_smp() {
     GFX_CONSOLE_SMP_DISABLED.store(true, Ordering::Release);
 }
@@ -116,11 +120,9 @@ where
 /// 派发次序: 已建立的帧缓冲控制台 → VGA 文本控制台. 两者互斥 (`gfx_console_init`
 /// 会让文本控制台让位), 因此一行日志只会落到其中一处.
 ///
-/// **单核约束**: 仅 BSP 单线程 boot 阶段调用. SMP 启用后需重构.
+/// **SMP 边界**: `GFX_CONSOLE_SMP_DISABLED` 只挡帧缓冲这条腿 (判在 `with_console`
+/// 内), 本函数不再自查 —— 文本控制台自带 `SCREEN` 锁, AP 上线后仍可继续出字.
 pub fn mirror_line(line: &[u8]) {
-    if GFX_CONSOLE_SMP_DISABLED.load(Ordering::Acquire) {
-        return;
-    }
     let gfx_written = core::str::from_utf8(line)
         .is_ok_and(|s| with_console(|c, fb| c.write_str(fb, s)).is_some());
     #[cfg(target_arch = "x86_64")]

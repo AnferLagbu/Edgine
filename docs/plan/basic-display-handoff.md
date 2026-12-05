@@ -68,7 +68,12 @@
   - 描述：`GfxConsole` 建立之前的日志只进了串口与 klog 环形缓冲，屏上历史从接管那一刻才开始 —— 无串口机器上早段整段缺失（ARM 侧尤其明显：帧缓冲控制台是唯一可见面）。Linux 的对应机制是 console 注册时按 `CON_PRINTBUFFER` 回放 log buffer。
   - 方案：[klog/mod.rs](../../src/kernel/privileged/klog/mod.rs) 新增 `replay_to_console()`：在 `LOG_EMIT_LOCK` 内按偏移取环快照，锁外逐行交 `mirror_line`（不引入日志锁 → 控制台锁的嵌套边）；`gfx_console_init` 改为返回「是否真正接管到帧缓冲」，[display/mod.rs](../../src/kernel/privileged/driver/display/mod.rs) 只在为真时回放，避免接管失败时退回文本控制台把已实时显示过的行重复打一遍。
   - 状态：[X]
-  - 详情：单测 4 例（多行按序/尾部半行留待下轮/整块无换行不交付/空输入）钉行切分口径，`console_replay_wiring_test` 钉接线与锁序；QEMU 文本腿回归确认无重复输出。**已知边界**：`disable_gfx_console_for_smp` 在 AP 启动前切断全部可见控制台镜像，多核机器上接管发生在 SMP 之后，回放不会触发（屏上输出也停在同一时刻）—— 该门控是否收窄另议。
+  - 详情：单测 4 例（多行按序/尾部半行留待下轮/整块无换行不交付/空输入）钉行切分口径，`console_replay_wiring_test` 钉接线与锁序；QEMU 文本腿回归确认无重复输出。**已收窄**：`disable_gfx_console_for_smp` 原先在 AP 启动前切断全部可见控制台镜像（多核机器上屏上输出停在 SMP 时刻，回放也不会触发）—— 现只切 `GfxConsole`，见下一条。
+- **SMP 门控收窄到帧缓冲控制台**
+  - 描述：`disable_gfx_console_for_smp` 原来是一行总闸，`mirror_line` 在函数开头即 `return`，于是 `GfxConsole` 与 VGA 文本控制台一起被切断。QEMU 抓屏实证：同一张 `edgine.iso` 在 `-smp 2` 下屏上从始至终只有显示自检图案（`GfxConsole initialized` 之后一条日志都没有），`-smp 1` 正常；无帧缓冲的真机（文本介质）反而因此失去唯一可见面。
+  - 方案：[console/mod.rs](../../src/kernel/privileged/console/mod.rs) 把门控判点留在两个帧缓冲访问器（`with_console` / `with_console_try`）内部，`mirror_line` 不再自查；帧缓冲没写成（含门控关闭）时照常落 `vga_text::write_bytes` —— 其状态在 `SCREEN: IrqSpinLock` 内，跨核安全，锁竞争时丢弃该块而不阻塞。`disable_gfx_console_for_smp` 语义随之收窄为「只关帧缓冲控制台」，串口与文本控制台不受影响。
+  - 状态：[X]
+  - 详情：`console_smp_gate_scope_test` 三例钉住「`mirror_line` 不碰门控 / 两个访问器各保留一个判点 / 切门只翻标志」；QEMU `-smp 2` 文本腿实测屏上越过了 AP 上线点，一路到 `Entering Ring 3`。图形腿在 SMP 下仍只剩串口 —— `GfxConsole` 的单核借用契约未变（给控制台加内部锁是独立一轮）。
 
 ### 待办
 - **真机黑屏二分（已定位到 ACPI 表项越读）**

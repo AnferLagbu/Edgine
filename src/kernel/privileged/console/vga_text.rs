@@ -19,9 +19,10 @@
 //!
 //! ## 并发约束
 //!
-//! 与 `GfxConsole` 同一契约: 只在 BSP 单线程 boot 阶段输出. 启动 AP 前
-//! `console::disable_gfx_console_for_smp` 会一并切断本控制台 (见 `klog_output_baremetal`
-//! 的镜像路径), 避免多核并发下光标状态撕裂.
+//! 光标与绘制状态全在 `SCREEN: IrqSpinLock<Screen>` 内, 一整块字节的写入/滚动
+//! 在锁内完成, 多核并发安全; 锁被占用时 `write_bytes` 直接丢弃该块 (`try_lock`),
+//! 不在中断上下文自旋. 因此启动 AP 后本控制台继续输出 ——
+//! `console::disable_gfx_console_for_smp` 只切 `GfxConsole`, 不波及这里.
 //!
 //! ## 已知边界 (SIMPLIFIED)
 //!
