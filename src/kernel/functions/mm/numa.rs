@@ -25,22 +25,22 @@ use crate::privileged::syscall::Errno;
 /// ## 策略层职责
 ///
 /// - 参数校验: 页对齐 / `mode` 合法性 (`MPOL_*` → `NumaPolicy` 映射) / `flags` 保留位 /
-///   `nodemask` 非空 (Bind/Interleave)
-/// - 用户内存读取: `nodemask` 首个 u64 字 (`privileged::syscall::api::read_u64_from_user`)
+///   `nodemask` 非空 (Bind/Interleave) / 掩码只含在线节点
+/// - 用户内存读取: `nodemask` 按 `min(maxnode, 64)` 位宽逐字节读取
+///   (`privileged::mm::numa::read_nodemask_from_user`)
 /// - 委托机制: `MmStruct::set_numa_policy_range` 写入 VMA 级策略 (策略落地, 见下 SIMPLIFIED)
 ///
 /// ## 语义
 ///
 /// - `MPOL_DEFAULT`: 清除范围策略, 回退进程级 (`NumaMempolicy`); 要求 `nodemask == NULL`
 /// - 非 `MPOL_DEFAULT`: 要求 `nodemask != NULL` 且 `maxnode > 0`; Bind/Interleave 非空位掩码
+/// - `MPOL_MF_MOVE` / `MPOL_MF_MOVE_ALL`: 页迁移未实装, 返 `ENOSYS` (N-0, DECISION-N03)
 ///
-/// SIMPLIFIED: `flags` 仅校验保留位 (`MPOL_MF_VALID` = 0xF), `MPOL_MF_MOVE` /
-/// `MPOL_MF_MOVE_ALL` 的"迁移已触达页"能力不实现 (无页迁移机制) — 不报错也不迁移;
-/// `maxnode > 64` 仅取低 64 位 (节点空间上限 `MAX_NUMA_NODES` = 8).
-/// 影响面: 策略写入 VMA 供查询; 分配路径目前只消费内核默认策略 (P-09.4
-/// `select_numa_node` → `best_alloc_node`), 不消费本处 VMA 级策略, 已触达页不发生
-/// 节点迁移. 何时需扩展: PMM 引入 per-node 分区 + 页迁移, 并让分配上下文拿到
-/// 可无锁读取的进程/VMA 节点提示后, 由分配路径消费策略并实现 MOVE 语义.
+/// SIMPLIFIED: 策略写入 VMA 供查询, 分配路径目前只消费内核默认策略 (P-09.4
+/// `select_numa_node` → `best_alloc_node`), 不消费本处 VMA 级策略.
+/// 影响面: 已触达页不发生节点迁移 (MOVE 位显式报 ENOSYS).
+/// 何时需扩展: PMM 引入 per-node 分区 + 页迁移 (N-4), 并让分配上下文拿到
+/// 可无锁读取的进程/VMA 节点提示 (N-3) 后, 由分配路径消费策略.
 #[must_use]
 pub fn mbind_syscall(
     addr: u64,
@@ -50,8 +50,12 @@ pub fn mbind_syscall(
     maxnode: u64,
     flags: u32,
 ) -> i64 {
-    /// `mbind` flags 合法位 (Linux `MPOL_MF_VALID`)
-    const MPOL_MF_VALID: u32 = 0xF;
+    /// `mbind` flags 合法位 (Linux `MPOL_MF_VALID` = STRICT | MOVE | `MOVE_ALL`)
+    const MPOL_MF_VALID: u32 = 0x7;
+    /// 迁移已触达页 (未实装)
+    const MPOL_MF_MOVE: u32 = 0x2;
+    /// 迁移全部页, 含其他进程共享页 (未实装)
+    const MPOL_MF_MOVE_ALL: u32 = 0x4;
 
     let page_size = crate::privileged::mm::PAGE_SIZE;
 
@@ -60,6 +64,9 @@ pub fn mbind_syscall(
     }
     if flags & !MPOL_MF_VALID != 0 {
         return Errno::Einval.as_ret();
+    }
+    if flags & (MPOL_MF_MOVE | MPOL_MF_MOVE_ALL) != 0 {
+        return Errno::Enosys.as_ret();
     }
 
     let Some(policy_mode) = NumaPolicy::from_linux_mode(mode) else {
@@ -84,15 +91,18 @@ pub fn mbind_syscall(
         if maxnode == 0 {
             return Errno::Einval.as_ret();
         }
-        let Some(raw) = crate::privileged::syscall::api::read_u64_from_user(nodemask_ptr) else {
+        let Some(raw) = read_nodemask_from_user(nodemask_ptr, maxnode) else {
             return Errno::Efault.as_ret();
         };
-        // maxnode >= 64: 节点空间上限 8, 高位无意义, 取低 64 位
+        // 按 maxnode 位宽读取后仍截断: 用户缓冲区末字节可能带出 maxnode 之外的高位
         let mask = if maxnode >= 64 {
             raw
         } else {
             raw & ((1u64 << maxnode) - 1)
         };
+        if !nodemask_is_valid(mask) {
+            return Errno::Einval.as_ret();
+        }
         if mask == 0 && matches!(policy_mode, NumaPolicy::Bind | NumaPolicy::Interleave) {
             return Errno::Einval.as_ret();
         }
@@ -114,5 +124,57 @@ pub fn mbind_syscall(
     ) {
         Ok(_) => 0,
         Err(e) => e.as_ret(),
+    }
+}
+
+// ============================================================================
+// 单元测试 (N-0 ABI 对齐)
+// ============================================================================
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::privileged::mm::PAGE_SIZE;
+
+    /// `mbind` 的 MOVE 位在页迁移实装前必须显式 ENOSYS (不得静默接受)
+    #[test]
+    fn mbind_move_flags_fail_closed() {
+        let addr = PAGE_SIZE;
+        assert_eq!(
+            mbind_syscall(addr, PAGE_SIZE, MPOL_BIND, 0, 0, 0x2),
+            Errno::Enosys.as_ret(),
+            "MPOL_MF_MOVE 必须 ENOSYS"
+        );
+        assert_eq!(
+            mbind_syscall(addr, PAGE_SIZE, MPOL_BIND, 0, 0, 0x4),
+            Errno::Enosys.as_ret(),
+            "MPOL_MF_MOVE_ALL 必须 ENOSYS"
+        );
+        // 0x8 是 Linux 内部位, 用户态传入必须 EINVAL (旧 MPOL_MF_VALID = 0xF 会放过)
+        assert_eq!(
+            mbind_syscall(addr, PAGE_SIZE, MPOL_BIND, 0, 0, 0x8),
+            Errno::Einval.as_ret(),
+            "内部位必须 EINVAL"
+        );
+    }
+
+    /// 参数面: 零长度 / 未对齐 / 越界模式在进入 mm 之前就被拒绝
+    #[test]
+    fn mbind_rejects_bad_arguments() {
+        assert_eq!(
+            mbind_syscall(PAGE_SIZE, 0, MPOL_BIND, 0, 0, 0),
+            Errno::Einval.as_ret(),
+            "len == 0 必须 EINVAL"
+        );
+        assert_eq!(
+            mbind_syscall(PAGE_SIZE + 1, PAGE_SIZE, MPOL_BIND, 0, 0, 0),
+            Errno::Einval.as_ret(),
+            "未页对齐必须 EINVAL"
+        );
+        assert_eq!(
+            mbind_syscall(PAGE_SIZE, PAGE_SIZE, 99, 0, 0, 0),
+            Errno::Einval.as_ret(),
+            "越界 mode 必须 EINVAL"
+        );
     }
 }
