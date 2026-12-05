@@ -17,7 +17,6 @@ pub mod acpi;
 pub mod apic;
 pub mod gdt;
 pub mod ioapic;
-pub mod mtrr;
 pub mod smp_init;
 pub mod tss;
 
