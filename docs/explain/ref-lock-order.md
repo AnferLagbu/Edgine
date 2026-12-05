@@ -70,7 +70,8 @@
 层级 13: Driver（驱动）
   UEFI.gop_mode, UEFI.memory_map, UEFI.variables,
   KEYBOARD_DEVICE, GLOBAL_FRAMEBUFFER（设备特定锁的代表条目；AHCI / NVMe / E1000 /
-  VirtIO 走各自设备锁）
+  VirtIO 走各自设备锁）, SCREEN（VGA 文本兜底控制台的光标/属性状态；与
+  GLOBAL_FRAMEBUFFER 互斥，持锁期间只写 `0xB8000`、不取任何其它锁）
 
 层级 14: Block Device Registry（块设备注册表）
   NVME_CONTROLLERS, AHCI_CONTROLLERS, ATA_CONTROLLERS, HOTPLUG_MANAGER,

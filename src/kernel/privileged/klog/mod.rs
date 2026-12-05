@@ -828,10 +828,11 @@ fn klog_output_baremetal(level: LogLevel, cat: LogCategory, msg: &[u8]) {
     ring.push_str(line);
     drop(emit);
 
-    // 3. 图形控制台在锁外 (console 有自己的互斥, 不与日志锁嵌套)
+    // 3. 可见控制台在锁外 (console 有自己的互斥, 不与日志锁嵌套)
     //    必须喂整行 (含时间戳/级别/分类/换行), 与串口 sink 同口径; 只喂 `msg`
-    //    会丢掉记录边界, 图形控制台会把相邻日志首尾粘连, 只能按列宽硬折行.
-    crate::privileged::console::gfx_console_write(line);
+    //    会丢掉记录边界, 控制台会把相邻日志首尾粘连, 只能按列宽硬折行.
+    //    派发面 = 帧缓冲控制台 / VGA 文本控制台 (互斥, 见 `console::mirror_line`).
+    crate::privileged::console::mirror_line(line);
 }
 
 // ============================================================================

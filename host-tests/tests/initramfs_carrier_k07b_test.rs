@@ -230,8 +230,8 @@ fn test_makefile_user_and_kernel_targets_depend_on_cpio() {
     );
     assert_eq!(
         count_needle(&mk, "$(USER_CPIO)"),
-        6,
-        "归档引用点 = 2 条 user 目标 + 2 条 $(RUST_LIB) 规则 + 归档规则自身 + iso 载体拷贝 (D4-f)"
+        7,
+        "归档引用点 = 2 条 user 目标 + 2 条 $(RUST_LIB) 规则 + 归档规则自身 + 两条 iso 载体拷贝 (默认图形 + 纯文本诊断, D4-f)"
     );
     // ELF → .bin 的文件规则对 (两架构各一份, 内容同形). 用内联 @cp 落产物不能成为
     // 归档规则的依赖边 —— 归档会静默少打几个文件而 make 依旧绿.

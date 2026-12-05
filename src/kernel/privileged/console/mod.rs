@@ -1,4 +1,7 @@
 pub mod gfx_console;
+/// VGA 文本模式兜底控制台 (`0xB8000`) — 仅 x86_64 有该硬件窗口
+#[cfg(target_arch = "x86_64")]
+pub mod vga_text;
 
 use crate::privileged::driver::Framebuffer;
 use core::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
@@ -43,6 +46,9 @@ pub fn gfx_console_init(console: &'static mut GfxConsole) {
         core::ptr::from_mut::<GfxConsole>(console),
         Ordering::Release,
     );
+    // 帧缓冲接管后文本显存不再参与输出, 否则每行日志会被写两遍 (其中一遍不可见).
+    #[cfg(target_arch = "x86_64")]
+    vga_text::supersede();
 }
 
 /// 安全访问 `GfxConsole` (闭包形式).
@@ -98,30 +104,48 @@ where
     Some(f(console, fb))
 }
 
-/// 将内核日志同步到图形控制台（在 `klog_output` 中调用）
+/// 将内核日志镜像到当前可见控制台（在 `klog_output` 中调用）
+///
+/// 派发次序: 已建立的帧缓冲控制台 → VGA 文本控制台. 两者互斥 (`gfx_console_init`
+/// 会让文本控制台让位), 因此一行日志只会落到其中一处.
 ///
 /// **单核约束**: 仅 BSP 单线程 boot 阶段调用. SMP 启用后需重构.
-pub fn gfx_console_write(msg: &[u8]) {
-    if let Ok(s) = core::str::from_utf8(msg) {
-        let _ = with_console(|c, fb| c.write_str(fb, s));
+pub fn mirror_line(line: &[u8]) {
+    if GFX_CONSOLE_SMP_DISABLED.load(Ordering::Acquire) {
+        return;
     }
+    let gfx_written = core::str::from_utf8(line)
+        .is_ok_and(|s| with_console(|c, fb| c.write_str(fb, s)).is_some());
+    #[cfg(target_arch = "x86_64")]
+    if !gfx_written {
+        vga_text::write_bytes(line);
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = gfx_written;
 }
 
-/// Panic 发生时接管图形控制台 — 绘制崩溃横幅并输出消息
+/// Panic 发生时接管可见控制台 — 绘制崩溃横幅并输出消息
 ///
 /// 此函数在 panic handler 中调用，无论是否初始化都尝试接管。
-/// 优先使用已存在的 `GfxConsole` 实例，如果没有则什么也不做（至少串口已输出）。
+/// 优先使用已存在的 `GfxConsole` 实例; 未建立时退到 VGA 文本控制台, 两者都没有
+/// (aarch64 或文本控制台也未接管) 时什么也不做 (至少串口已输出)。
 ///
 /// **单核约束**: panic handler 串行触发, 不与其它 `with_console` 调用并发.
 pub fn gfx_console_panic_reclaim(msg: &str) {
-    let _ = with_console_try(|c, fb| c.panic_reclaim(fb, msg));
+    if with_console_try(|c, fb| c.panic_reclaim(fb, msg)).is_none() {
+        #[cfg(target_arch = "x86_64")]
+        vga_text::panic_reclaim();
+    }
 }
 
-/// Panic 模式下向图形控制台追加崩溃详情
+/// Panic 模式下向可见控制台追加崩溃详情
 ///
 /// 在 `gfx_console_panic_reclaim` 之后再调用此函数输出寄存器转储等信息。
 ///
 /// **单核约束**: 见 `gfx_console_panic_reclaim`.
 pub fn gfx_console_panic_write(msg: &str) {
-    let _ = with_console_try(|c, fb| c.panic_write(fb, msg));
+    if with_console_try(|c, fb| c.panic_write(fb, msg)).is_none() {
+        #[cfg(target_arch = "x86_64")]
+        vga_text::panic_write(msg);
+    }
 }

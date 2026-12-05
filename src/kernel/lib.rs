@@ -455,6 +455,17 @@ fn alloc_error(layout: alloc::alloc::Layout) -> ! {
 /// Boot 栈 canary 校验失败 (栈溢出至栈底) 时立即 panic, 断言内核状态不可信.
 #[unsafe(no_mangle)]
 pub extern "C" fn kernel_init() {
+    // 0. VGA 文本兜底控制台 — 必须是第一条语句.
+    //
+    // 真机上引导器可能没交可用线性帧缓冲 (BIOS `gfxpayload=text` / 无 VBE LFB /
+    // 布局被拒), 此时 `display_init` 只会往串口写一行 warn 就继续无显示地跑;
+    // 没有串口时 "内核崩了" 与 "显示关了" 在屏幕上是同一个现象 (全黑). 文本显存
+    // (`0xB8000`, 直射区别名) 与帧缓冲/GPU 全部无关, 只要机器在 VGA 文本模式就能
+    // 出字, 因此把它放在 klog 之前 —— klog 自举失败一类的极早期崩溃也看得见.
+    // 帧缓冲控制台建立后 (`gfx_console_init`) 本控制台自动让位.
+    #[cfg(target_arch = "x86_64")]
+    crate::privileged::console::vga_text::init();
+
     // 0. KLog — 自举串口驱动, 必须先于所有子系统
     // SAFETY: `klog_init` 的契约是「先于任何日志输出、且只调用一次」。本块是
     // `kernel_init` 的首条语句, 引导器 (x86_64 `boot.asm` trampoline64_high /

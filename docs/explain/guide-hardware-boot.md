@@ -37,10 +37,12 @@
 脚本执行 `make ARCH=x86_64 iso`，该目标把内核 ELF 与用户态 initramfs cpio 装入 `other/isodir/boot/`，生成 GRUB 配置并以 `grub2-mkrescue` 打包为 `other/build/x86_64/edgine.iso`，脚本再拷贝为 `edgine-x86_64.iso`。**严格零嵌入**：内核镜像不含任何用户态字节，PID 1 只来自引导器交付的 boot-module，故 GRUB 配置必须同时给出 `multiboot2` 与 `module2` 两行（由 [Makefile](../../Makefile) `iso` 目标生成）：
 
 ```
+set timeout=0
+set default=0
 insmod all_video
 insmod gfxterm
 set gfxmode=auto
-terminal_output gfxterm
+terminal_output console gfxterm
 
 menuentry "Edgine" {
     set gfxpayload=keep
@@ -49,9 +51,17 @@ menuentry "Edgine" {
 }
 ```
 
+`terminal_output console gfxterm` 让菜单在两个终端上都可用：`gfxterm` 初始化失败（没有可用 VBE 模式的老机器）时，GRUB 不会连菜单都画不出来，而是退回 VGA 文本终端。
+
 `module2` 即 multiboot2 的模块标签（tag 3），内核在 [boot/mod.rs](../../src/kernel/privileged/boot/mod.rs) 中解析其 `mod_start` / `mod_end` 得到 cpio 物理区间，与 CI 载体 [boot_module.sh](../../scripts/boot_module.sh) 走的是同一条路径。内核不读 ISO9660，因此介质里放裸二进制（`/bin/*.bin`）不会被看到——用户态内容只能经 cpio 进入 VFS。
 
 `all_video` / `gfxterm` / `gfxmode` 让 GRUB 在引导阶段把 VGA 或 UEFI GOP 设成图形模式；`gfxpayload=keep` 要求切换内核时保留该模式。内核不初始化显示控制器，只消费 GRUB 经 Multiboot2 tag 8 交出的线性帧缓冲。GRUB 只有在 [boot.asm](../../src/kernel/privileged/boot/boot.asm) 的 Multiboot2 头带 **framebuffer request tag（type 5）** 时才保证回传 tag 8——两者缺一，日志会落到 `no usable framebuffer from MB2/DTB/PCI; display disabled`。需要固定分辨率时把 `gfxmode=auto` 换成如 `1024x768x32`。
+
+**别指望 `gfxpayload=text`**：GRUB 2.12 的 multiboot2 装载器不消费这个变量——实测把 `gfxpayload` 显式设成 `1024x768x32` 或 `text`，内核收到的仍是菜单已设的 `800x600x24`。想让机器停在 VGA 文本模式，唯一可靠的做法是让内核**不请求帧缓冲**，即从 Multiboot2 头里去掉 type 5；诊断介质 `edgine-text.iso` 就是这么做的（构建期由 [mb2_strip_fb_request.py](../../scripts/mb2_strip_fb_request.py) 把该 tag 就地改写成等尺寸的信息请求 tag，装载器因此不设图形模式，机器保持固件遗留的文本模式）。
+
+**文本兜底控制台**：内核的可见输出面有三个，互斥派发（[console/mod.rs](../../src/kernel/privileged/console/mod.rs) 的 `mirror_line`）：帧缓冲上的 `GfxConsole` 一旦建立即接管；未建立时落到 [vga_text.rs](../../src/kernel/privileged/console/vga_text.rs) 的 VGA 文本控制台（`0xB8000` 直射别名，80x25，支持滚动与 panic 红底横幅）；两者都不可用则只剩串口。它初始化为 `kernel_init` 的第一条语句，早于 `klog_init`，因此 `klog` 自举一类的极早期崩溃也看得见；`gfx_console_init` 会把它 `supersede`，不重复绘制。文本控制台按 CP437 出字，非 ASCII（含中文日志）每个 UTF-8 序列折叠成一个 `?`——ASCII 部分（模块名、十六进制地址、`Entering Ring 3` 一类里程碑）完整可读。无串口机器上"黑屏"由此可二分：屏上有字 = 内核在跑，显示路径的问题；屏上无字 = 崩在 `kernel_init` 之前（或整机不在文本模式）。
+
+诊断介质用 `make ARCH=x86_64 iso-text` 产出 `other/build/x86_64/edgine-text.iso`：GRUB 全程 `terminal_output console`、不加载 `gfxterm`，内核侧的类型 5 已被改写，装载器因此不设图形模式，机器保持固件遗留的 VGA 文本模式。该介质在 UEFI 上不会出字（UEFI 没有 VGA 文本模式），此时它退化为"无帧缓冲分支"，行为可预期但屏幕无输出。
 
 写入 USB 后，在目标机 BIOS/UEFI 启动菜单选择该 USB 设备即可。若要直接写入块设备：
 

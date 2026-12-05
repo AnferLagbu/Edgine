@@ -54,7 +54,26 @@
   - 方案：更新 [guide-hardware-boot.md](../explain/guide-hardware-boot.md)。
   - 状态：[X]
 
+- **VGA 文本兜底控制台**
+  - 描述：内核只有「串口 + 帧缓冲」两个输出面，`display_init` 拿不到可用帧缓冲时只往串口打一行 warn 就继续跑。真机无串口时，"内核崩了"与"显示关了"在屏幕上是同一个现象（全黑），无法二分——本仓真机试跑即栽在这里：GRUB 打印 `Welcome to GRUB` 后走完引导即黑屏，无从判断是崩溃还是显示驱动。
+  - 方案：新增 [vga_text.rs](../../src/kernel/privileged/console/vga_text.rs)，直接写 `0xB8000` 的 80x25 文本显存（`phys_to_virt` 直射别名，与帧缓冲/GPU/显示控制器无关），支持换行/折行/滚动/`\t`/`\b` 与 panic 红底横幅；非 ASCII 逐 UTF-8 序列折叠为 `?`（CP437 无中文字形）。初始化为 `kernel_init` 第一条语句（早于 `klog_init`）；`klog` 的镜像路径改为 [console/mod.rs](../../src/kernel/privileged/console/mod.rs) 的 `mirror_line`，按「帧缓冲控制台 → 文本控制台」互斥派发，`gfx_console_init` 让文本控制台 `supersede`；panic 两条入口同样带文本兜底。
+  - 状态：[X]
+  - 详情：单测 8 例覆盖 ASCII 落格/换行/整行折行/滚动/`\t` 对齐/UTF-8 折叠/退格/panic 属性；QEMU 实测（`-vga cirrus`，PCI 探测不认该卡 → 无帧缓冲）屏上完整滚动出 ACPI/IOAPIC 日志，串口同步显示 `no usable framebuffer from MB2/DTB/PCI; display disabled` 与 `Entering Ring 3`。
+- **纯文本诊断介质**
+  - 描述：菜单里加一条"文本模式"条目做不到——GRUB 2.12 的 multiboot2 装载器不消费 `gfxpayload`，实测显式请求 `1024x768x32` 与 `text` 均沿用菜单已设的 `800x600x24`；而只要内核头部带 type 5，装载器就会主动设图形模式。
+  - 方案：[Makefile](../../Makefile) 增 `iso-text` 目标，产 `other/build/x86_64/edgine-text.iso`：GRUB 全程 `terminal_output console`、不加载 `gfxterm`；内核副本由 [mb2_strip_fb_request.py](../../scripts/mb2_strip_fb_request.py) 把 20 字节的帧缓冲请求 tag 就地改写成同尺寸的信息请求 tag（`4/5/6`，装载器默认即提供），于是装载器不设图形模式、机器保持固件遗留的文本模式，内核落到 VGA 文本控制台。脚本对头部校验和零影响（校验和只覆盖前三个字），找不到 tag 或尺寸不符时 fail-closed 不产出。
+  - 状态：[X]
+  - 详情：QEMU BIOS 腿（`-vga cirrus`）导出 `0xB8000` 显存逐格解码，25 行滚动内容与串口日志一致；默认 ISO 腿回归不变（`800x600x24 @ 0xFD000000`，`GfxConsole initialized`，`Entering Ring 3`）。该介质只在 BIOS/VGA 文本模式出字，UEFI 上退化为无帧缓冲分支。
+
 ### 待办
+- **真机黑屏二分（等实测）**
+  - 描述：目标机 BIOS/UEFI 未知、无串口。已交付两张介质：默认 `edgine-x86_64.iso`（图形）与 `edgine-text.iso`（纯文本）。判据：文本介质屏上有字 = 内核在跑，问题在显示路径（帧缓冲探测/映射/缓存属性）；屏上无字 = 崩在 `kernel_init` 之前，或整机不是 BIOS 文本模式（UEFI）。
+  - 方案：真机分别试两张介质，按屏上最后一行里程碑定位；需要更细粒度时再加 COM1 排针或 PIT 蜂鸣器打点。
+  - 状态：[]
+- **帧缓冲缓存属性（WB → WC/UC）**
+  - 描述：[mm/mod.rs](../../src/kernel/privileged/mm/mod.rs) 的 `map_framebuffer()` 以 `PRESENT|WRITABLE|GLOBAL` 建 2MB 大页，注释写"暂不配置 Write-Combining 不会阻止像素正常显示"。该判断依赖固件把显存区间 MTRR 声明为 UC：若目标机把该段留在默认 WB，写入会停在缓存里，扫描端永远看不到——现象正是"自检全过、屏幕全黑"（QEMU 因显存与宿主内存一致复现不出）。
+  - 方案：先由文本介质确认内核确实跑过 `display_init`；确认后为帧缓冲别名建立 UC/WC 属性。现成 `map_huge_page` 对已存在的 2MB 项直接返回 `Ok(())` 不改旗标，需另加"改写既有巨页属性 + 局部 TLB 失效"原语，属 VMM 变更，单独立项。
+  - 状态：[]
 - **x86_64 UEFI/OVMF 腿复测**
   - 描述：BIOS 腿实测 `800x600x24 @ 0xFD000000`；UEFI/OVMF 腿已用新 GRUB 配置真跑，GOP 路径产出 tag 8，内核日志为 `got framebuffer from Multiboot2: 800x600x24 @ 0x80000000`，自检与 `GfxConsole` 均通过（`other/build/log/uefi_boot_x86_64.log`，`ci/audit.sh full` 的 UEFI 腿同轮通过）。
   - 方案：已跑 `scripts/uefi_boot_test.sh` 与 `ci/audit.sh` full 的 UEFI 腿；后续改动 GRUB 视频配置时沿用该腿。

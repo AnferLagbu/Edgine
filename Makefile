@@ -11,6 +11,8 @@ ARCH ?= x86_64
 #   REPORT_DIR      - 运行期测试日志
 BUILD_DIR := other/build
 ISODIR := other/isodir
+# 诊断介质 (纯文本 GRUB) 的暂存目录, 与默认 ISO 分开避免互相覆盖
+ISODIR_TEXT := other/isodir-text
 REPORT_DIR := other/tests-reports
 LOG_DIR := $(BUILD_DIR)/log
 # 内核产物按架构分目录 (S-6 防线① 的同构扩展; 登记见
@@ -309,7 +311,7 @@ WASI_P3_FIXTURE = scripts/fixtures/wasi_p3_probe.wasm
 STAGE1_BIN = $(ARCH_BUILD_DIR)/stage1.bin
 DISK_IMAGE = $(ARCH_BUILD_DIR)/edgine.img
 
-.PHONY: all clean run run-net debug log log-net iso run-iso disk run-disk user test test-host test-kernel-host test-kernel-host-release-compile test-kernel-feature-release-compile test-unit \
+.PHONY: all clean run run-net debug log log-net iso iso-text run-iso disk run-disk user test test-host test-kernel-host test-kernel-host-release-compile test-kernel-feature-release-compile test-unit \
          test-all test-chaos test-smp test-smp-multicore
 
 ifeq ($(ARCH),aarch64)
@@ -628,22 +630,50 @@ iso: all user
 	@mkdir -p $(ISODIR)/boot/grub
 	cp $(ARCH_BUILD_DIR)/kernel.bin $(ISODIR)/boot/kernel.bin
 	cp $(USER_CPIO) $(ISODIR)/boot/initramfs.cpio
-	echo 'set timeout=0' > $(ISODIR)/boot/grub/grub.cfg
-	echo 'set default=0' >> $(ISODIR)/boot/grub/grub.cfg
-	echo 'insmod all_video' >> $(ISODIR)/boot/grub/grub.cfg
-	echo 'insmod gfxterm' >> $(ISODIR)/boot/grub/grub.cfg
-	echo 'set gfxmode=auto' >> $(ISODIR)/boot/grub/grub.cfg
-	echo 'terminal_output gfxterm' >> $(ISODIR)/boot/grub/grub.cfg
-	echo '' >> $(ISODIR)/boot/grub/grub.cfg
-	echo 'menuentry "Edgine" {' >> $(ISODIR)/boot/grub/grub.cfg
-	echo '    set gfxpayload=keep' >> $(ISODIR)/boot/grub/grub.cfg
-	echo '    multiboot2 /boot/kernel.bin' >> $(ISODIR)/boot/grub/grub.cfg
-	echo '    module2 /boot/initramfs.cpio initramfs' >> $(ISODIR)/boot/grub/grub.cfg
-	echo '}' >> $(ISODIR)/boot/grub/grub.cfg
+	printf '%s\n' \
+	  'set timeout=0' \
+	  'set default=0' \
+	  'insmod all_video' \
+	  'insmod gfxterm' \
+	  'set gfxmode=auto' \
+	  'terminal_output console gfxterm' \
+	  '' \
+	  'menuentry "Edgine" {' \
+	  '    set gfxpayload=keep' \
+	  '    multiboot2 /boot/kernel.bin' \
+	  '    module2 /boot/initramfs.cpio initramfs' \
+	  '}' \
+	  > $(ISODIR)/boot/grub/grub.cfg
 	grub2-mkrescue -o $(ARCH_BUILD_DIR)/edgine.iso $(ISODIR)
 
+# 真机诊断介质: GRUB 全程文本终端, **不设置任何图形模式**.
+#
+# 为什么单出一张: GRUB 2.12 的 multiboot2 装载器不消费 `gfxpayload` (实测显式请求
+# `1024x768x32` 与 `text` 都沿用菜单模式), 所以"菜单里加一条文本条目"做不到切换
+# 视频模式; 唯一能让内核拿到文本模式的办法是 GRUB 根本不设图形模式. 由此:
+#   - 引导后无 MB2 tag 8 -> `display_init` 走无帧缓冲分支 -> 内核使用 VGA 文本控制台
+#     (privileged/console/vga_text.rs), 屏幕直接显示从 `Edgine starting` 起的全部日志;
+#   - 无串口也能看出内核跑到哪一行, 用于定位"黑屏是崩了还是显示关了".
+# 仅对 BIOS/VGA 文本模式有效; UEFI 无文本模式, 该介质在 UEFI 上仍走同一无帧缓冲分支
+# (屏幕无输出, 但行为可预期).
+iso-text: all user
+	@mkdir -p $(ISODIR_TEXT)/boot/grub
+	python3 scripts/mb2_strip_fb_request.py $(ARCH_BUILD_DIR)/kernel.bin $(ISODIR_TEXT)/boot/kernel.bin
+	cp $(USER_CPIO) $(ISODIR_TEXT)/boot/initramfs.cpio
+	printf '%s\n' \
+	  'set timeout=0' \
+	  'set default=0' \
+	  'terminal_output console' \
+	  '' \
+	  'menuentry "Edgine (VGA text console)" {' \
+	  '    multiboot2 /boot/kernel.bin' \
+	  '    module2 /boot/initramfs.cpio initramfs' \
+	  '}' \
+	  > $(ISODIR_TEXT)/boot/grub/grub.cfg
+	grub2-mkrescue -o $(ARCH_BUILD_DIR)/edgine-text.iso $(ISODIR_TEXT)
+
 clean:
-	rm -rf $(BUILD_DIR)/ $(ISODIR)/
+	rm -rf $(BUILD_DIR)/ $(ISODIR)/ $(ISODIR_TEXT)/
 	cd src/kernel && cargo clean
 	cd $(RUST_USER_DIR) && cargo clean
 
