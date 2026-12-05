@@ -1429,15 +1429,59 @@ impl PhysicalMemoryManager {
         self.update_stats();
     }
 
+    /// 计算元数据六区的布局起点, 避开仍待搬移的引导载荷源区.
+    ///
+    /// 大内存下 `FREE_LINKS` / 所有权槽 / COW 标记按页计费, 4 GiB 已达约 64 MiB.
+    /// 若仍从 `kernel_end` 起排, 会先覆写 initrd 源区 (UEFI 4 GiB 实测源区
+    /// 0x1780000 被元数据清零, 解包 0 文件), 搬移时已无内容可拷. 这里用保守上界
+    /// 预判元数据窗是否压到可搬移源区; 命中则把起点推到源区之后, 搬移目的再从
+    /// 元数据之后拨出. 未命中保持旧布局, 保留「源区在元数据窗之外则不搬移」快路径.
+    ///
+    /// 上界取 64 B/页 (实际六区约 34 B/页 + 对齐), 再加固定堆窗预留; 多估只会
+    /// 多推一点, 不会漏判.
+    fn meta_floor_avoiding_sources(&self, total_pages: usize, reserved_after_kernel: u64) -> u64 {
+        let meta_bound = reserved_after_kernel
+            .saturating_add((total_pages as u64).saturating_mul(64))
+            .saturating_add(8 * PAGE_SIZE);
+        let count = self.early_region_count.load(Ordering::Acquire);
+        let mut floor = self.early_current.load(Ordering::Relaxed);
+        loop {
+            let window_end = floor.saturating_add(meta_bound);
+            let mut moved = floor;
+            for idx in 0..count {
+                // SAFETY: idx < count ≤ MAX_EARLY_REGIONS (push 侧上界检查), 启动期单写者.
+                let region = unsafe { (*self.early_regions.get())[idx] };
+                if region.relocate
+                    && ranges_overlap(
+                        region.base,
+                        region.size,
+                        floor,
+                        window_end.saturating_sub(floor),
+                    )
+                {
+                    moved = moved.max(region.base.saturating_add(region.size));
+                }
+            }
+            if moved == floor {
+                break;
+            }
+            floor = (moved + PAGE_SIZE - 1) & !(PAGE_SIZE - 1);
+        }
+        floor
+    }
+
     /// 计算 bitmap / buddy 元数据 / `FREE_LINKS` / 帧持有计数 / 帧所有权槽 / COW 待破
     /// 标记六区布局, 并推进 `early_current`. 返回各区的物理地址与字节数.
     fn plan_meta_layout(&self, reserved_after_kernel: u64) -> MetaLayout {
+        let info = self.info.get();
+        let total_pages = crate::privileged::glue::usize_from_u64(info.total_pages);
+        let floor = self.meta_floor_avoiding_sources(total_pages, reserved_after_kernel);
+        self.early_current.store(floor, Ordering::Relaxed);
+
         let reserved_aligned = (reserved_after_kernel + PAGE_SIZE - 1) & !(PAGE_SIZE - 1);
         self.early_current
             .fetch_add(reserved_aligned, Ordering::Relaxed);
 
-        let info = self.info.get();
-        let total_pages = crate::privileged::glue::usize_from_u64(info.total_pages);
         let bitmap_words = total_pages.div_ceil(32);
         let bitmap_bytes = bitmap_words * 4;
 

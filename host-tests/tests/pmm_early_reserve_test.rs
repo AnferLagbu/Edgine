@@ -134,6 +134,36 @@ fn relocatable_inside_window_moves_and_payload_survives() {
 }
 
 #[test]
+fn relocatable_source_under_metadata_is_moved_before_metadata_writes() {
+    // 512 MiB 的元数据六区约 6 MiB, 从 `kernel_end + 10 MiB` 起排; 源区 16 MiB
+    // 正落在其中. 修复前元数据先写、后搬移, 搬移只能拷到已清零页; 修复后布局
+    // 起点先推过源区, 源字节必须完整存活.
+    const MEM_512M: u64 = 512 * 1024 * 1024;
+    const SOURCE_BASE: u64 = 16 * 1024 * 1024;
+    let data = payload(5000);
+    let pmm = PhysicalMemoryManager::new();
+    let store = VecMetaStore::new();
+    store.seed_ram(SOURCE_BASE, &data);
+    pmm.inject_meta_store(store);
+    pmm.init(MEM_512M, KERNEL_END);
+    let idx = pmm.early_reserve_relocatable(SOURCE_BASE, 5000, "initrd");
+    pmm.init_bitmap(RESERVED_AFTER_KERNEL);
+
+    let region = pmm.early_region(idx);
+    assert_ne!(region.base, SOURCE_BASE, "源区在元数据窗内必须搬移");
+    assert!(
+        region.base >= SOURCE_BASE + 5000,
+        "新址 0x{:X} 须落在源区之后",
+        region.base
+    );
+    assert_eq!(
+        pmm.host_read_ram(region.base, data.len()),
+        data,
+        "搬移后载荷字节须完整存活 (不得先被元数据清零)"
+    );
+}
+
+#[test]
 fn relocated_pages_never_handed_out_by_buddy() {
     let data = payload(5000);
     let pmm = setup_pmm_seeded(&[(GRUB_MODULE_BASE, &data)]);
