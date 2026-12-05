@@ -33,6 +33,20 @@ impl Font {
         }
     }
 
+    /// 返回字形在指定像素行的位图字节 (bit7 为最左像素).
+    ///
+    /// 供控制台从 RAM 文本网格做写-only 重绘: 调用方自己决定 fg/bg,
+    /// 并负责把空行也铺成背景色。字符或行越界时返回 0 (全背景)。
+    #[must_use]
+    pub fn glyph_row(&self, ch: char, row: u32) -> u8 {
+        let idx = ch as u32;
+        if idx >= self.glyph_count || row >= self.glyph_height {
+            return 0;
+        }
+        let offset = (idx * self.glyph_height + row) as usize;
+        self.data.get(offset).copied().unwrap_or(0)
+    }
+
     /// 在帧缓冲上绘制一个字符
     ///
     /// 返回绘制后下一个光标位置 (advance width)。

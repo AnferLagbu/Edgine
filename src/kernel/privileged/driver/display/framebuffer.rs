@@ -462,11 +462,77 @@ impl Framebuffer {
         }
     }
 
+    /// 将一行原始像素字节写入帧缓冲 (写-only, 不读显存).
+    ///
+    /// `row` 的字节布局必须与 [`PixelFormat`] 一致; 超过 `pitch` 或帧缓冲
+    /// 末尾的部分被截断。控制台重绘用它把 RAM 行缓冲整行写回显存, 避免在
+    /// UC 显存上做逐像素写或读回。
+    ///
+    /// # Panics
+    /// 内部把行缓冲按 8/4 字节切块时使用定长转换; 剩余长度由循环条件保证,
+    /// 正常路径不会 panic.
+    pub fn write_row_raw(&mut self, y: u32, row: &[u8]) {
+        if y >= self.height {
+            return;
+        }
+        let offset = y as usize * self.pitch as usize;
+        let len = row
+            .len()
+            .min(self.pitch as usize)
+            .min(self.iomem.len().saturating_sub(offset));
+        if len == 0 {
+            return;
+        }
+
+        // 不能用 `copy_nonoverlapping`: 它落到内核的逐字节 `memcpy`, 在 UC 显存上
+        // 会退化成每字节一次总线事务. 这里按行偏移的对齐宽度选最宽的 volatile
+        // 单次存储 (8/4/1 B), 用宽度摊薄每次 MMIO 事务的固定开销; volatile 同时
+        // 阻止编译器把这段合并成 memcpy 或向量化搬运.
+        let start = offset;
+        if self.pitch.is_multiple_of(8) && self.iomem.virt_addr().is_multiple_of(8) {
+            let mut i = 0;
+            while i + 8 <= len {
+                // 长度由 `i + 8 <= len` 保证, 下面的 `expect` 不会触发;
+                // 定长转换在优化后是一条 8 字节装载.
+                let word = <[u8; 8]>::try_from(&row[i..i + 8])
+                    .expect("行缓冲剩余长度 >= 8 由 while 条件保证");
+                self.iomem.write_u64(start + i, u64::from_le_bytes(word));
+                i += 8;
+            }
+            while i < len {
+                self.iomem.write_u8(start + i, row[i]);
+                i += 1;
+            }
+        } else if self.pitch.is_multiple_of(4) && self.iomem.virt_addr().is_multiple_of(4) {
+            let mut i = 0;
+            while i + 4 <= len {
+                // 长度由 `i + 4 <= len` 保证.
+                let word = <[u8; 4]>::try_from(&row[i..i + 4])
+                    .expect("行缓冲剩余长度 >= 4 由 while 条件保证");
+                self.iomem.write_u32(start + i, u32::from_le_bytes(word));
+                i += 4;
+            }
+            while i < len {
+                self.iomem.write_u8(start + i, row[i]);
+                i += 1;
+            }
+        } else {
+            for (i, &byte) in row[..len].iter().enumerate() {
+                self.iomem.write_u8(start + i, byte);
+            }
+        }
+    }
+
     /// 向上滚动像素行区间 (机制原语: 帧缓冲内存搬移)
     ///
     /// 将像素行区间 `[region_top, region_bottom)` 整体上移 `lines` 行, 并把区间
     /// 底部腾出的 `lines` 行清零. 用于图形控制台的文本滚动.
     /// 参数越界时按有效高度裁剪; 区间为空或 `lines` 超出区间高度时不执行任何操作.
+    ///
+    /// **注意**: 该原语是「读 + 写」搬移. 真机帧缓冲通常是不可缓存 MMIO,
+    /// 读端是 non-posted, 在 UC 显存上会把一次整屏滚动拖到数十秒. 图形控制台
+    /// 已改用 RAM 文本网格 + [`Self::write_row_raw`] 的写-only 重绘, 不再调用
+    /// 本方法; 保留它是给确实需要原地搬移的调用方, 不要在控制台热路径使用.
     pub fn scroll_rows_up(&mut self, region_top: u32, region_bottom: u32, lines: u32) {
         let top = region_top.min(self.height);
         let bottom = region_bottom.min(self.height);

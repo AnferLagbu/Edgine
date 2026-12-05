@@ -84,7 +84,7 @@
   - 描述：真机（R5-3500U，HDMI 接小屏）上同一张 `edgine.iso` 内核启动正常，但屏幕自上而下缓慢刷新、像一条扫描条在爬，约 3 分钟仍未出完。根因是每来一行日志就整屏 `memmove`：帧缓冲在真机上是不可缓存区间，一次整屏「读 + 写」要数十毫秒，1000+ 行启动日志把可见面拖成分钟级；QEMU 里同一机制把端到端就绪拖到 34.9 s（`-smp 2`，800x600x24）。
   - 方案：[gfx_console.rs](../../src/kernel/privileged/console/gfx_console.rs) 的换行到屏底后不再逐行滚动，改为整页上翻：保留可用区域底部约 3/4 行，只把最旧的 1/4 顶出屏幕（`page_shift`），显存搬移从「每行一次整屏」降到「每 1/4 屏一次」。`Framebuffer::scroll_rows_up` 保持原样。
   - 状态：[X]
-  - 详情：`page_shift` 四例单测（3/4 保留 / 顶部边距 / 单行退化 / 1..200 行边界扫描）；QEMU 实测 `[DISPLAY] OK` → `GfxConsole initialized` 2.8 s → 1.6 s，端到端 `[tcp] Listening` 34.9 s → 20.1 s。真机判据：扫描条消失、启动日志秒级出完；若仍慢，则需给帧缓冲建立 WC/UC 属性（见下一条待办）。
+  - 详情：`page_shift` 四例单测（3/4 保留 / 顶部边距 / 单行退化 / 1..200 行边界扫描）；QEMU 实测 `[DISPLAY] OK` → `GfxConsole initialized` 2.8 s → 1.6 s，端到端 `[tcp] Listening` 34.9 s → 20.1 s。真机复测（2026-12-06，R5-3500U，`1280x720x32 @ 0xFD000000`，size=3686400）：45 s 视频只走到日志第 51 行（`[KPTI] map_text_region`），`[DISPLAY] OK` 在第 144 行；首屏 45 行 0.25–0.5 s 填满，之后约 2.8 s/行、31 s/页；一页 memmove 5.57 MB（读+写），折 ~180 KB/s。屏上重复块是搬移撕裂，不是日志重复。结论：整页上翻只降频不降读，需写-only 重绘（RAM 文本网格，不读显存）+ WC。
 
 - **日志限频不做（开发期日志优先）**
   - 描述：慢屏曾用「TLB shootdown 采样」压启动时间。用户裁定：Edgine 现阶段日志信息对开发更重要，日志限频/降噪不作为方向，慢屏只从显存映射与绘制路径解决。
@@ -100,7 +100,7 @@
   - 详情：负控制 — 把表项数算式临时换回旧式后，`sdt_entry_count_counts_from_full_36_byte_header` 实测 `left: 6, right: 3` 真红，恢复后绿；QEMU 读数 `RSDT length=52 entries=4`（旧式会算成 10），文本腿与图形腿均照常到 `Entering Ring 3`。真机复测待用户烧录新介质；判据：文本介质屏上有字 = 内核在跑（问题转到显示路径/缓存属性），屏上无字 = 崩在 `kernel_init` 之前或整机不是 BIOS 文本模式（UEFI）。
 - **帧缓冲缓存属性（WB → WC/UC）**
   - 描述：[mm/mod.rs](../../src/kernel/privileged/mm/mod.rs) 的 `map_framebuffer()` 以 `PRESENT|WRITABLE|GLOBAL` 建 2MB 大页，注释写"暂不配置 Write-Combining 不会阻止像素正常显示"。该判断依赖固件把显存区间 MTRR 声明为 UC：若目标机把该段留在默认 WB，写入会停在缓存里，扫描端永远看不到——现象正是"自检全过、屏幕全黑"（QEMU 因显存与宿主内存一致复现不出）。
-  - 方案：先由文本介质确认内核确实跑过 `display_init`；确认后为帧缓冲别名建立 UC/WC 属性。真机 R5-3500U 已给出代价读数：每行整屏 `memmove` 约数十至上百毫秒（翻页重绘已去掉显存读、把整屏写降到 1/4 屏一次，见上一条），要进一步提速仍需把该区间标成 WC。现成 `map_huge_page` 对已存在的 2MB 项直接返回 `Ok(())` 不改旗标，需另加"改写既有巨页属性 + 局部 TLB 失效"原语，属 VMM 变更，单独立项。
+  - 方案：先由文本介质确认内核确实跑过 `display_init`；确认后为帧缓冲别名建立 UC/WC 属性。真机 R5-3500U 实测帧缓冲 `1280x720x32 @ 0xFD000000`（size=3686400），整页 memmove 5.57 MB（读+写）约 31 s/页（~180 KB/s）；写-only 重绘按首屏写速 7–15 MB/s 估约 0.25–0.5 s/页（22–43 行/s）。因此先做写-only 重绘，再把 `[0xFD000000, 0xFD400000)` 标成 WC。现成 `map_huge_page` 对已存在的 2MB 项直接返回 `Ok(())` 不改旗标，需另加"改写既有巨页属性 + 局部 TLB 失效"原语，属 VMM 变更，单独立项。
   - 状态：[]
 - **x86_64 UEFI/OVMF 腿复测**
   - 描述：BIOS 腿实测 `800x600x24 @ 0xFD000000`；UEFI/OVMF 腿已用新 GRUB 配置真跑，GOP 路径产出 tag 8，内核日志为 `got framebuffer from Multiboot2: 800x600x24 @ 0x80000000`，自检与 `GfxConsole` 均通过（`other/build/log/uefi_boot_x86_64.log`，`ci/audit.sh full` 的 UEFI 腿同轮通过）。

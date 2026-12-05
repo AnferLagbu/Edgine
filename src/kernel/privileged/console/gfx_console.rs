@@ -2,14 +2,113 @@
 //!
 //! 通过 PSF 字体在帧缓冲上绘制字符, 支持自动换行/整页上翻与 panic 紧急模式.
 //! 控制台本身不持有帧缓冲引用, 每次绘制由调用方传入 `&mut Framebuffer`.
+//!
+//! ## 真机慢屏与写-only 重绘
+//!
+//! 真机帧缓冲通常是不可缓存 (UC) MMIO. 在 UC 显存上做「显存 → 显存」的
+//! `memmove` 时, 读端是 non-posted, CPU 必须逐字节等待总线往返; 一次整屏
+//! 搬移会被拖到数十秒, 屏上表现为一条缓慢下移的扫描条.
+//!
+//! 因此控制台在 RAM 里维护一份字符网格 (`TextGrid`): 换行到屏底时只在 RAM
+//! 内移网格, 然后从网格**写-only**重绘整屏 (行缓冲 + `Framebuffer::write_row_raw`),
+//! 绝不再从显存读回像素. 写端是 posted, 代价比读端低一到两个数量级.
 
 #![deny(missing_docs)]
 
-use crate::privileged::driver::{Color, Font, Framebuffer, Rect, colors, current_framebuffer_ops};
+use crate::privileged::driver::{
+    Color, Font, Framebuffer, PixelFormat, Rect, colors, current_framebuffer_ops,
+};
+use alloc::vec;
+use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering};
 
 /// 全局紧急/panic 标记 — 当为 true 时，GfxConsole 输出使用 panic 专用配色
 pub static PANIC_MODE: AtomicBool = AtomicBool::new(false);
+
+/// 文本网格单元: 字符 + 前景/背景色.
+///
+/// 字体只有 256 个字形, 控制台也只接收 ASCII 可打印字符, 因此用 `u8` 存字符.
+#[derive(Clone, Copy)]
+struct Cell {
+    ch: u8,
+    fg: Color,
+    bg: Color,
+}
+
+/// RAM 文本网格 — 控制台滚屏的唯一真源.
+///
+/// 所有字符在落到显存的同时也写入本网格; 翻页时只在本网格内 `copy_within`
+/// (RAM 内 memmove, 微秒级), 再从网格写-only 重绘显存. 这样显存只承担写,
+/// 不承担读.
+struct TextGrid {
+    cols: u32,
+    rows: u32,
+    cells: Vec<Cell>,
+    blank: Cell,
+}
+
+impl TextGrid {
+    fn new(cols: u32, rows: u32, fg: Color, bg: Color) -> Self {
+        let blank = Cell { ch: b' ', fg, bg };
+        let len = (cols as usize).saturating_mul(rows as usize);
+        Self {
+            cols,
+            rows,
+            cells: vec![blank; len],
+            blank,
+        }
+    }
+
+    fn index(&self, x: u32, y: u32) -> Option<usize> {
+        if x >= self.cols || y >= self.rows {
+            return None;
+        }
+        Some(y as usize * self.cols as usize + x as usize)
+    }
+
+    fn put(&mut self, x: u32, y: u32, ch: u8, fg: Color, bg: Color) {
+        if let Some(idx) = self.index(x, y) {
+            self.cells[idx] = Cell { ch, fg, bg };
+        }
+    }
+
+    fn get(&self, x: u32, y: u32) -> Cell {
+        self.index(x, y).map_or(self.blank, |idx| self.cells[idx])
+    }
+
+    fn clear(&mut self) {
+        self.cells.fill(self.blank);
+    }
+
+    fn set_blank(&mut self, fg: Color, bg: Color) {
+        self.blank = Cell { ch: b' ', fg, bg };
+    }
+
+    /// 在 `[top, rows)` 内上移 `lines` 行, 底部 `lines` 行填空白.
+    ///
+    /// 纯 RAM 操作, 不触碰显存. `lines` 覆盖整个可用区域时等价于清空该区域.
+    fn scroll_region(&mut self, top: u32, lines: u32) {
+        let top = top.min(self.rows);
+        let usable = self.rows - top;
+        if usable == 0 || lines == 0 {
+            return;
+        }
+        let cols = self.cols as usize;
+        let region_start = top as usize * cols;
+        let region_end = self.rows as usize * cols;
+
+        if lines >= usable {
+            self.cells[region_start..region_end].fill(self.blank);
+            return;
+        }
+
+        let src = (top + lines) as usize * cols;
+        let len = (usable - lines) as usize * cols;
+        self.cells.copy_within(src..src + len, region_start);
+        let fill_start = (self.rows - lines) as usize * cols;
+        self.cells[fill_start..region_end].fill(self.blank);
+    }
+}
 
 /// 图形控制台 — 在帧缓冲上模拟文本终端
 ///
@@ -45,6 +144,10 @@ pub struct GfxConsole {
     panic_banner_height: u32,
     /// 光标停在右边界, 等待下一个可打印字符再折行 (VT 延迟换行).
     need_wrap: bool,
+    /// RAM 字符网格 — 翻页的唯一真源.
+    grid: TextGrid,
+    /// 重绘用的行缓冲, 按最大 4 B/像素预分配.
+    row_buf: Vec<u8>,
 }
 
 impl GfxConsole {
@@ -53,17 +156,23 @@ impl GfxConsole {
     pub fn new(width: u32, height: u32, font: &'static Font) -> Self {
         let cols = width / font.glyph_width;
         let rows = height / font.glyph_height;
+        let fg_color = colors::WHITE;
+        let bg_color = colors::BLACK;
         Self {
             font,
             cursor_x: 0,
             cursor_y: 0,
             cols,
             rows,
-            fg_color: colors::WHITE,
-            bg_color: colors::BLACK,
+            fg_color,
+            bg_color,
             top_margin: 0,
             panic_banner_height: 0,
             need_wrap: false,
+            grid: TextGrid::new(cols, rows, fg_color, bg_color),
+            // 4 B/像素覆盖 Argb8888/Bgra8888/Rgbx8888/Xbgr8888 的上限;
+            // 16/24 bpp 只用前 width*bpp 字节.
+            row_buf: vec![0u8; width as usize * 4],
         }
     }
 
@@ -76,10 +185,13 @@ impl GfxConsole {
     pub fn set_colors(&mut self, fg: Color, bg: Color) {
         self.fg_color = fg;
         self.bg_color = bg;
+        self.grid.set_blank(fg, bg);
     }
 
     /// 以背景色清屏并将光标移至顶部边距起始处.
     pub fn clear(&mut self, fb: &mut Framebuffer) {
+        self.grid.set_blank(self.fg_color, self.bg_color);
+        self.grid.clear();
         let (fb_w, fb_h) = (fb.width(), fb.height());
         // 绘图策略未注册时 fail-quiet 跳过 (启动早期串口日志仍可用)
         if let Some(ops) = current_framebuffer_ops() {
@@ -145,6 +257,9 @@ impl GfxConsole {
         self.bg_color = colors::BLACK;
         self.top_margin = banner_rows + 1;
         self.need_wrap = false;
+        // panic 模式不滚屏, 网格只需与后续 panic 文本保持一致; 清空避免残留.
+        self.grid.set_blank(self.fg_color, self.bg_color);
+        self.grid.clear();
 
         // 5. 输出消息
         self.write_str(fb, msg);
@@ -196,6 +311,7 @@ impl GfxConsole {
                     let py = self.cursor_y * self.font.glyph_height;
                     let fg = self.fg_color;
                     let bg = self.bg_color;
+                    self.grid.put(self.cursor_x, self.cursor_y, b' ', fg, bg);
                     self.font.render_char(fb, ' ', px, py, fg, bg);
                 }
                 self.need_wrap = false;
@@ -210,6 +326,8 @@ impl GfxConsole {
                         let py = self.cursor_y * self.font.glyph_height;
                         let fg = self.fg_color;
                         let bg = self.bg_color;
+                        self.grid
+                            .put(self.cursor_x, self.cursor_y, ch as u8, fg, bg);
                         self.font.render_char(fb, ch, px, py, fg, bg);
                         if self.cursor_x + 1 >= self.cols {
                             self.need_wrap = true;
@@ -232,24 +350,54 @@ impl GfxConsole {
         }
     }
 
-    /// 满屏后整页上翻: 保留底部约 3/4 行, 用一次搬移替代逐行搬移.
+    /// 满屏后整页上翻: 保留底部约 3/4 行, 只把最旧的 1/4 顶出屏幕.
     ///
-    /// 真机帧缓冲通常是不可缓存区间, 一次整屏「读 + 写」以数十毫秒计;
-    /// 每来一行就滚动会让启动日志在屏上表现为一条自上而下的扫描条.
-    /// 把滚动攒到整页一次, 显存搬移量降到约 1/9.
+    /// 关键点是**只动 RAM 网格**: 先在 `TextGrid` 内把保留行上移, 再从网格
+    /// 写-only 重绘显存. 显存侧只执行写, 不再做「读 + 写」的 `memmove`.
     fn page_up(&mut self, fb: &mut Framebuffer) {
-        self.scroll_up(fb, page_shift(self.rows, self.top_margin));
-    }
-
-    fn scroll_up(&mut self, fb: &mut Framebuffer, lines: u32) {
-        let glyph_h = self.font.glyph_height;
-        let margin_px = self.top_margin * glyph_h;
-        // 内存搬移属帧缓冲机制原语, 由 Framebuffer 的安全方法完成 (0 unsafe).
-        fb.scroll_rows_up(margin_px, fb.height(), glyph_h * lines);
-
-        self.cursor_y -= lines;
+        let lines = page_shift(self.rows, self.top_margin);
+        self.grid.scroll_region(self.top_margin, lines);
+        self.cursor_y = self.cursor_y.saturating_sub(lines);
         if self.cursor_y < self.top_margin {
             self.cursor_y = self.top_margin;
+        }
+        self.repaint(fb);
+    }
+
+    /// 从 RAM 网格写-only 重绘 `[top_margin, rows)`.
+    ///
+    /// 每个像素行先在 `row_buf` 里按帧缓冲格式拼好, 再用
+    /// `Framebuffer::write_row_raw` 整行写回. 整个过程不读显存.
+    fn repaint(&mut self, fb: &mut Framebuffer) {
+        let start = self.top_margin.min(self.rows);
+        if start >= self.rows {
+            return;
+        }
+        let glyph_h = self.font.glyph_height;
+        let glyph_w = self.font.glyph_width as usize;
+        let bpp = fb.bytes_per_pixel();
+        let format = fb.format();
+        let row_len = (self.cols as usize)
+            .saturating_mul(glyph_w)
+            .saturating_mul(bpp);
+        if row_len == 0 || row_len > self.row_buf.len() {
+            return;
+        }
+
+        for text_row in start..self.rows {
+            let base_y = text_row * glyph_h;
+            for py in 0..glyph_h {
+                build_scanline(
+                    &self.grid,
+                    self.font,
+                    format,
+                    text_row,
+                    py,
+                    bpp,
+                    &mut self.row_buf[..row_len],
+                );
+                fb.write_row_raw(base_y + py, &self.row_buf[..row_len]);
+            }
         }
     }
 
@@ -257,6 +405,81 @@ impl GfxConsole {
     pub fn write_str(&mut self, fb: &mut Framebuffer, s: &str) {
         for ch in s.chars() {
             self.putchar(fb, ch);
+        }
+    }
+}
+
+/// 把一个文本行的一个像素行拼进 `out` (按帧缓冲像素格式编码).
+fn build_scanline(
+    grid: &TextGrid,
+    font: &Font,
+    format: PixelFormat,
+    text_row: u32,
+    py: u32,
+    bpp: usize,
+    out: &mut [u8],
+) {
+    let glyph_w = font.glyph_width as usize;
+    for col in 0..grid.cols {
+        let cell = grid.get(col, text_row);
+        let bits = font.glyph_row(cell.ch as char, py);
+        for bit in 0..glyph_w {
+            // 当前字体固定 8 像素宽; 位图 bit7 是最左像素.
+            let shift = 7usize.saturating_sub(bit);
+            let color = if (bits >> shift) & 1 != 0 {
+                cell.fg
+            } else {
+                cell.bg
+            };
+            let px = col as usize * glyph_w + bit;
+            write_pixel(out, px, bpp, color, format);
+        }
+    }
+}
+
+/// 按 `format` 把 `color` 编码到 `out[index]`, 与 `Framebuffer::set_pixel` 同字节序.
+fn write_pixel(out: &mut [u8], index: usize, bpp: usize, color: Color, format: PixelFormat) {
+    let off = index * bpp;
+    if off + bpp > out.len() {
+        return;
+    }
+    match format {
+        PixelFormat::Rgb565 => {
+            out[off..off + 2].copy_from_slice(&color.to_rgb565().to_le_bytes());
+        }
+        PixelFormat::Rgb888 => {
+            out[off] = color.r;
+            out[off + 1] = color.g;
+            out[off + 2] = color.b;
+        }
+        PixelFormat::Bgr888 => {
+            out[off] = color.b;
+            out[off + 1] = color.g;
+            out[off + 2] = color.r;
+        }
+        PixelFormat::Argb8888 => {
+            out[off..off + 4].copy_from_slice(&color.to_argb8888().to_le_bytes());
+        }
+        PixelFormat::Bgra8888 => {
+            let word = (u32::from(color.b) << 24)
+                | (u32::from(color.g) << 16)
+                | (u32::from(color.r) << 8)
+                | u32::from(color.a);
+            out[off..off + 4].copy_from_slice(&word.to_le_bytes());
+        }
+        PixelFormat::Rgbx8888 => {
+            let word = u32::from(color.r)
+                | (u32::from(color.g) << 8)
+                | (u32::from(color.b) << 16)
+                | 0xFF00_0000;
+            out[off..off + 4].copy_from_slice(&word.to_le_bytes());
+        }
+        PixelFormat::Xbgr8888 => {
+            let word = (u32::from(color.b) << 8)
+                | (u32::from(color.r) << 24)
+                | (u32::from(color.g) << 16)
+                | 0xFF;
+            out[off..off + 4].copy_from_slice(&word.to_le_bytes());
         }
     }
 }
@@ -273,12 +496,131 @@ fn page_shift(rows: u32, top_margin: u32) -> u32 {
 
 #[cfg(test)]
 mod tests {
-    use super::page_shift;
+    use super::{Cell, GfxConsole, TextGrid, build_scanline, page_shift};
+    use crate::privileged::driver::{Color, Font, PixelFormat, colors};
+
+    fn fill_rows(grid: &mut TextGrid, ch: u8) {
+        for y in 0..grid.rows {
+            for x in 0..grid.cols {
+                grid.put(x, y, ch, colors::WHITE, colors::BLACK);
+            }
+        }
+    }
+
+    fn row_ch(grid: &TextGrid, y: u32) -> u8 {
+        grid.get(0, y).ch
+    }
+
+    #[test]
+    fn text_grid_put_get_and_clamp() {
+        let mut grid = TextGrid::new(3, 2, colors::WHITE, colors::BLACK);
+        grid.put(2, 1, b'Z', colors::WHITE, colors::BLACK);
+        assert_eq!(grid.get(2, 1).ch, b'Z');
+        // 越界写入被忽略, 越界读取返回 blank.
+        grid.put(3, 1, b'X', colors::WHITE, colors::BLACK);
+        assert_eq!(grid.get(3, 1).ch, b' ');
+    }
+
+    #[test]
+    fn text_grid_scroll_region_keeps_tail_and_blanks_bottom() {
+        let mut grid = TextGrid::new(3, 5, colors::WHITE, colors::BLACK);
+        for y in 0..5 {
+            for x in 0..3 {
+                grid.put(x, y, b'0' + y as u8, colors::WHITE, colors::BLACK);
+            }
+        }
+        grid.scroll_region(1, 2);
+        // 顶部边距外不动.
+        assert_eq!(row_ch(&grid, 0), b'0');
+        // [1, 5) 上移 2 行: 1←3, 2←4, 3/4 清空.
+        assert_eq!(row_ch(&grid, 1), b'3');
+        assert_eq!(row_ch(&grid, 2), b'4');
+        assert_eq!(row_ch(&grid, 3), b' ');
+        assert_eq!(row_ch(&grid, 4), b' ');
+    }
+
+    #[test]
+    fn text_grid_scroll_covering_region_clears_it() {
+        let mut grid = TextGrid::new(2, 3, colors::WHITE, colors::BLACK);
+        fill_rows(&mut grid, b'A');
+        grid.scroll_region(0, 3);
+        assert_eq!(row_ch(&grid, 0), b' ');
+        assert_eq!(row_ch(&grid, 2), b' ');
+    }
+
+    #[test]
+    fn text_grid_scroll_zero_lines_is_noop() {
+        let mut grid = TextGrid::new(2, 2, colors::WHITE, colors::BLACK);
+        fill_rows(&mut grid, b'A');
+        grid.scroll_region(0, 0);
+        assert_eq!(row_ch(&grid, 0), b'A');
+        assert_eq!(row_ch(&grid, 1), b'A');
+    }
+
+    #[test]
+    fn scanline_fills_background_and_glyph_pixels() {
+        let font = Font::builtin_8x16();
+        let blank = TextGrid::new(1, 1, colors::WHITE, colors::BLACK);
+        let mut out = [0u8; 8 * 4];
+        build_scanline(&blank, &font, PixelFormat::Argb8888, 0, 0, 4, &mut out);
+        for px in 0..8 {
+            let word = u32::from_le_bytes([
+                out[px * 4],
+                out[px * 4 + 1],
+                out[px * 4 + 2],
+                out[px * 4 + 3],
+            ]);
+            assert_eq!(word, colors::BLACK.to_argb8888());
+        }
+
+        let mut glyph = TextGrid::new(1, 1, colors::WHITE, colors::BLACK);
+        glyph.put(0, 0, b'A', colors::WHITE, colors::BLACK);
+        let mut saw_fg = false;
+        for py in 0..font.glyph_height {
+            build_scanline(&glyph, &font, PixelFormat::Argb8888, 0, py, 4, &mut out);
+            for px in 0..8 {
+                let word = u32::from_le_bytes([
+                    out[px * 4],
+                    out[px * 4 + 1],
+                    out[px * 4 + 2],
+                    out[px * 4 + 3],
+                ]);
+                assert!(word == colors::WHITE.to_argb8888() || word == colors::BLACK.to_argb8888());
+                saw_fg |= word == colors::WHITE.to_argb8888();
+            }
+        }
+        assert!(saw_fg, "字形 'A' 至少应有一个前景像素");
+    }
+
+    #[test]
+    fn scanline_matches_set_pixel_word_for_32bpp() {
+        // 直接复用 set_pixel 的编码表达式, 防止重绘与即时绘制字节序漂移.
+        let color = Color::new(0x12, 0x34, 0x56);
+        let mut out = [0u8; 4];
+        super::write_pixel(&mut out, 0, 4, color, PixelFormat::Rgbx8888);
+        let expected = u32::from(color.r)
+            | (u32::from(color.g) << 8)
+            | (u32::from(color.b) << 16)
+            | 0xFF00_0000;
+        assert_eq!(out, expected.to_le_bytes());
+    }
+
+    #[test]
+    fn console_new_builds_grid_with_expected_shape() {
+        let font = crate::privileged::driver::display::font::default_font();
+        let console = GfxConsole::new(1280, 720, font);
+        assert_eq!(console.cols, 160);
+        assert_eq!(console.rows, 45);
+        assert_eq!(console.grid.cols, 160);
+        assert_eq!(console.grid.rows, 45);
+        assert_eq!(console.row_buf.len(), 1280 * 4);
+    }
 
     #[test]
     fn page_shift_keeps_three_quarters() {
         assert_eq!(page_shift(37, 0), 9);
         assert_eq!(page_shift(40, 0), 10);
+        assert_eq!(page_shift(45, 0), 11);
     }
 
     #[test]
@@ -299,5 +641,16 @@ mod tests {
             assert!(page_shift(rows, 0) >= 1);
             assert!(page_shift(rows, 0) < rows.max(2));
         }
+    }
+
+    #[test]
+    fn cell_is_copy_and_blank_default() {
+        let cell = Cell {
+            ch: b' ',
+            fg: colors::WHITE,
+            bg: colors::BLACK,
+        };
+        let copy = cell;
+        assert_eq!(copy.ch, b' ');
     }
 }
