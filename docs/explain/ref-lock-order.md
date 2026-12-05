@@ -71,7 +71,9 @@
   UEFI.gop_mode, UEFI.memory_map, UEFI.variables,
   KEYBOARD_DEVICE, GLOBAL_FRAMEBUFFER（设备特定锁的代表条目；AHCI / NVMe / E1000 /
   VirtIO 走各自设备锁）, SCREEN（VGA 文本兜底控制台的光标/属性状态；与
-  GLOBAL_FRAMEBUFFER 互斥，持锁期间只写 `0xB8000`、不取任何其它锁）
+  GLOBAL_FRAMEBUFFER 互斥，持锁期间只写 `0xB8000`、不取任何其它锁）,
+  GFX_CONSOLE（图形控制台访问令牌；持锁期间取 GLOBAL_FRAMEBUFFER，同层固定序为
+  控制台令牌先于帧缓冲锁，反向路径不存在；持帧缓冲锁的代码不打 klog）
 
 层级 14: Block Device Registry（块设备注册表）
   NVME_CONTROLLERS, AHCI_CONTROLLERS, ATA_CONTROLLERS, HOTPLUG_MANAGER,

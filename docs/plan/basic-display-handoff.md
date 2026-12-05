@@ -68,12 +68,17 @@
   - 描述：`GfxConsole` 建立之前的日志只进了串口与 klog 环形缓冲，屏上历史从接管那一刻才开始 —— 无串口机器上早段整段缺失（ARM 侧尤其明显：帧缓冲控制台是唯一可见面）。Linux 的对应机制是 console 注册时按 `CON_PRINTBUFFER` 回放 log buffer。
   - 方案：[klog/mod.rs](../../src/kernel/privileged/klog/mod.rs) 新增 `replay_to_console()`：在 `LOG_EMIT_LOCK` 内按偏移取环快照，锁外逐行交 `mirror_line`（不引入日志锁 → 控制台锁的嵌套边）；`gfx_console_init` 改为返回「是否真正接管到帧缓冲」，[display/mod.rs](../../src/kernel/privileged/driver/display/mod.rs) 只在为真时回放，避免接管失败时退回文本控制台把已实时显示过的行重复打一遍。
   - 状态：[X]
-  - 详情：单测 4 例（多行按序/尾部半行留待下轮/整块无换行不交付/空输入）钉行切分口径，`console_replay_wiring_test` 钉接线与锁序；QEMU 文本腿回归确认无重复输出。**已收窄**：`disable_gfx_console_for_smp` 原先在 AP 启动前切断全部可见控制台镜像（多核机器上屏上输出停在 SMP 时刻，回放也不会触发）—— 现只切 `GfxConsole`，见下一条。
+  - 详情：单测 4 例（多行按序/尾部半行留待下轮/整块无换行不交付/空输入）钉行切分口径，`console_replay_wiring_test` 钉接线与锁序；QEMU 文本腿回归确认无重复输出。**已收窄**：`disable_gfx_console_for_smp` 原先在 AP 启动前切断全部可见控制台镜像（多核机器上屏上输出停在 SMP 时刻，回放也不会触发）—— 现只切 `GfxConsole`，见下两条。
 - **SMP 门控收窄到帧缓冲控制台**
   - 描述：`disable_gfx_console_for_smp` 原来是一行总闸，`mirror_line` 在函数开头即 `return`，于是 `GfxConsole` 与 VGA 文本控制台一起被切断。QEMU 抓屏实证：同一张 `edgine.iso` 在 `-smp 2` 下屏上从始至终只有显示自检图案（`GfxConsole initialized` 之后一条日志都没有），`-smp 1` 正常；无帧缓冲的真机（文本介质）反而因此失去唯一可见面。
   - 方案：[console/mod.rs](../../src/kernel/privileged/console/mod.rs) 把门控判点留在两个帧缓冲访问器（`with_console` / `with_console_try`）内部，`mirror_line` 不再自查；帧缓冲没写成（含门控关闭）时照常落 `vga_text::write_bytes` —— 其状态在 `SCREEN: IrqSpinLock` 内，跨核安全，锁竞争时丢弃该块而不阻塞。`disable_gfx_console_for_smp` 语义随之收窄为「只关帧缓冲控制台」，串口与文本控制台不受影响。
   - 状态：[X]
-  - 详情：`console_smp_gate_scope_test` 三例钉住「`mirror_line` 不碰门控 / 两个访问器各保留一个判点 / 切门只翻标志」；QEMU `-smp 2` 文本腿实测屏上越过了 AP 上线点，一路到 `Entering Ring 3`。图形腿在 SMP 下仍只剩串口 —— `GfxConsole` 的单核借用契约未变（给控制台加内部锁是独立一轮）。
+  - 详情：`console_smp_gate_scope_test` 三例钉住「`mirror_line` 不碰门控 / 两个访问器各保留一个判点 / 切门只翻标志」；QEMU `-smp 2` 文本腿实测屏上越过了 AP 上线点，一路到 `Entering Ring 3`。图形腿当时仍只剩串口；下一条把 `GfxConsole` 收进锁之后，门控整体退役。
+- **图形控制台跨 SMP（`GfxConsole` 锁托管，SMP 门控退役）**
+  - 描述：`GfxConsole` 原先只有「BSP 单线程调用」的口头契约，AP 上线前靠 `disable_gfx_console_for_smp` 切断输出——图形介质在多核机器上屏上停在 AP 上线那一刻，之后只能靠串口。Linux 的对应层是 `console_lock`（所有 console 驱动输出在锁下串行，任意 CPU 可写）。
+  - 方案：[console/mod.rs](../../src/kernel/privileged/console/mod.rs) 把实例收进 `static GFX_CONSOLE: IrqSpinLock<Option<&'static mut GfxConsole>>`：持锁才拿得到 `&mut GfxConsole`，因此任意 CPU 都能安全输出；`GFX_CONSOLE_PTR` 与 unsafe 解引用一并删除。锁序固定为 `GFX_CONSOLE` → `GLOBAL_FRAMEBUFFER`（同层 13，先令牌后帧缓冲），登记进 [lock_class_order.json](../../scripts/lock_class_order.json) 与 [ref-lock-order.md](../explain/ref-lock-order.md)。panic 路径两把锁都 try，拿不到就退文本控制台/串口。`disable_gfx_console_for_smp` 与其调用点删除。
+  - 状态：[X]
+  - 详情：`console_smp_lock_wiring_test` 五例钉住「锁托管形态 / 访问器先令牌后帧缓冲 / panic 用 try / 初始化交锁 / 门控与裸指针零残留」；QEMU `-smp 2` 图形腿 `-vga std` 抓屏可见 AP 上线后的 `[SMP] TLB shootdown` 行（改前同一位置只有自检图案），`Entering Ring 3` 墙钟 4.2 s → 6.4 s。配套收口：TLB shootdown 逐条日志改采样（前 32 次 Info，其后 2 的幂次与每 256 次，其余降 Debug），否则整屏逐行滚动把 QEMU 端到端就绪拖到 44 s（窗口 40 s）；采样后实测 37 s、`qemu_boot_test.sh x86_64` 全绿。**边界**：锁内重入的中断（NMI）会丢该次输出，per-console ownership 属后续。
 
 ### 待办
 - **真机黑屏二分（已定位到 ACPI 表项越读）**

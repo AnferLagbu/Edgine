@@ -21,8 +21,8 @@
 //!
 //! 光标与绘制状态全在 `SCREEN: IrqSpinLock<Screen>` 内, 一整块字节的写入/滚动
 //! 在锁内完成, 多核并发安全; 锁被占用时 `write_bytes` 直接丢弃该块 (`try_lock`),
-//! 不在中断上下文自旋. 因此启动 AP 后本控制台继续输出 ——
-//! `console::disable_gfx_console_for_smp` 只切 `GfxConsole`, 不波及这里.
+//! 不在中断上下文自旋. 因此启动 AP 后本控制台照常输出 —— 帧缓冲控制台那边由
+//! `console::GFX_CONSOLE` 锁串行, 两者互不阻塞.
 //!
 //! ## 已知边界 (SIMPLIFIED)
 //!

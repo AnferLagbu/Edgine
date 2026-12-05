@@ -4,6 +4,7 @@
 
 #![deny(missing_docs)]
 
+use crate::privileged::klog::{LogCategory, LogLevel};
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering, fence};
 
 static SMP_ENABLED: AtomicBool = AtomicBool::new(false);
@@ -315,17 +316,42 @@ fn send_tlb_shootdown_to_online() -> u64 {
 pub fn tlb_gen_publish_and_shoot() -> u64 {
     let g = tlb_gen_publish();
     let targets = send_tlb_shootdown_to_online();
-    // SIMPLIFIED: 每次 shootdown 都打印一行日志 (无采样/无阈值); 高频 unmap 负载下串口输出
-    // 量线性增长, 可能拖慢该路径; 当 shootdown 成为热路径或日志刷屏时, 改为首次/每 N 次采样打印.
     let count = TLB_SHOOTDOWN_COUNT.fetch_add(1, Ordering::Relaxed) + 1;
-    crate::klog_info!(
-        Kernel,
-        "[SMP] TLB shootdown #{} gen={} targets={} mode=full",
-        count,
-        g,
-        targets
-    );
+    log_shootdown(count, g, targets, None);
     g
+}
+
+/// shootdown 逐条日志的采样判据.
+///
+/// 前 32 次全打印 (首启取证与门禁 grep 需要), 之后只打印 2 的幂次与每 256 次,
+/// 其余降级 Debug (默认 `MIN_LEVEL=Info` 过滤). 依据: 高频 unmap 下每核每秒数十次
+/// shootdown, 全量逐条打印会让慢速控制台 (帧缓冲每行整屏滚动约 2 MB) 成为启动
+/// 瓶颈 —— QEMU 端到端实测被拖到 44 s (就绪窗口 40 s).
+fn shootdown_logged(count: u64) -> bool {
+    count <= 32 || count.is_power_of_two() || count.is_multiple_of(256)
+}
+
+/// 按采样判据输出一行 shootdown 日志; `range` 为 `Some` 时走范围失效形态.
+fn log_shootdown(count: u64, g: u64, targets: u64, range: Option<(u64, u64)>) {
+    let level = if shootdown_logged(count) {
+        LogLevel::Info
+    } else {
+        LogLevel::Debug
+    };
+    match range {
+        Some((start, end)) => crate::privileged::klog::log_filtered(
+            level,
+            LogCategory::Kernel,
+            format_args!(
+                "[SMP] TLB shootdown #{count} gen={g} targets={targets} mode=range {start:#x}-{end:#x}"
+            ),
+        ),
+        None => crate::privileged::klog::log_filtered(
+            level,
+            LogCategory::Kernel,
+            format_args!("[SMP] TLB shootdown #{count} gen={g} targets={targets} mode=full"),
+        ),
+    }
 }
 
 /// 发布新代 + entry area 地址范围, 并向全部在线核发送 `0xFD` 定向 IPI.
@@ -355,15 +381,7 @@ pub fn tlb_gen_publish_range_and_shoot(start: u64, end: u64) -> u64 {
 
     let targets = send_tlb_shootdown_to_online();
     let count = TLB_SHOOTDOWN_COUNT.fetch_add(1, Ordering::Relaxed) + 1;
-    crate::klog_info!(
-        Kernel,
-        "[SMP] TLB shootdown #{} gen={} targets={} mode=range {:#x}-{:#x}",
-        count,
-        g,
-        targets,
-        start,
-        end
-    );
+    log_shootdown(count, g, targets, Some((start, end)));
     g
 }
 
@@ -522,7 +540,19 @@ pub extern "C" fn smp_send_reschedule_ipi(cpu_index: u32) {
 
 #[cfg(all(test, target_arch = "x86_64"))]
 mod tests {
-    use super::range_payload_matches;
+    use super::{range_payload_matches, shootdown_logged};
+
+    #[test]
+    fn shootdown_logging_keeps_first_burst_then_samples() {
+        // 前 32 次逐条打印: 首启取证与 Makefile 的 `targets=N` grep 依赖这一段.
+        assert!((1..=32).all(shootdown_logged));
+        // 之后只保留 2 的幂次与每 256 次: 高频 unmap 下不再逐条刷屏.
+        assert!(!shootdown_logged(33));
+        assert!(!shootdown_logged(100));
+        assert!(shootdown_logged(64));
+        assert!(shootdown_logged(256));
+        assert!(shootdown_logged(1024));
+    }
 
     #[test]
     fn range_payload_accepts_exactly_next_generation() {

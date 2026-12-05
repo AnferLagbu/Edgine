@@ -100,6 +100,7 @@
     { "level": 13, "name": "KEYBOARD_DEVICE", "anchor": "symbol" },
     { "level": 13, "name": "GLOBAL_FRAMEBUFFER", "anchor": "symbol" },
     { "level": 13, "name": "SCREEN", "anchor": "symbol", "note": "VGA 文本兜底控制台状态 (光标/属性/UTF-8 续字节计数); 与 GLOBAL_FRAMEBUFFER 互斥 (帧缓冲控制台建立即 supersede), 持锁期间只写 0xB8000, 不取任何其它锁" },
+    { "level": 13, "name": "GFX_CONSOLE", "anchor": "symbol", "note": "图形控制台访问令牌 (锁内托管 `Option<&mut GfxConsole>`); 持锁期间取 GLOBAL_FRAMEBUFFER (同层固定序: 控制台令牌先于帧缓冲锁), 反向路径不存在; 持 GLOBAL_FRAMEBUFFER 的代码不打 klog" },
     { "level": 14, "name": "NVME_CONTROLLERS", "anchor": "symbol" },
     { "level": 14, "name": "AHCI_CONTROLLERS", "anchor": "symbol" },
     { "level": 14, "name": "ATA_CONTROLLERS", "anchor": "symbol" },
