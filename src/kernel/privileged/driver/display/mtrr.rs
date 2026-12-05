@@ -398,7 +398,7 @@ fn flush_tlb() {
 ///
 /// 固定 MTRR 开启时忽略 1 MiB 以下的区间 —— 固件固定区间已声明其类型,
 /// 改默认类型不影响它们.
-fn required_cacheable_ranges(fixed_enabled: bool) -> ([ (u64, u64); MAX_REQUIRED_RANGES], usize) {
+fn required_cacheable_ranges(fixed_enabled: bool) -> ([(u64, u64); MAX_REQUIRED_RANGES], usize) {
     let mut out = [(0u64, 0u64); MAX_REQUIRED_RANGES];
     let mut count = 0usize;
     let Some(boot_info) = try_boot_info() else {
@@ -635,8 +635,7 @@ pub fn enable_wc_for_framebuffer(phys: u64, size: u64) -> WcOutcome {
         };
     };
 
-    let (required, required_count) =
-        required_cacheable_ranges(snapshot.def & DEF_TYPE_FIXED != 0);
+    let (required, required_count) = required_cacheable_ranges(snapshot.def & DEF_TYPE_FIXED != 0);
     if required_count == 0 {
         return WcOutcome {
             applied: false,
@@ -663,7 +662,10 @@ pub fn enable_wc_for_framebuffer(phys: u64, size: u64) -> WcOutcome {
         },
         WcPlan::Unsupported(reason) => {
             if reason.starts_with("RAM not fully") {
-                log_uncovered_ram(&required[..required_count], &snapshot.ranges[..snapshot.count]);
+                log_uncovered_ram(
+                    &required[..required_count],
+                    &snapshot.ranges[..snapshot.count],
+                );
             }
             WcOutcome {
                 applied: false,
@@ -681,8 +683,8 @@ pub fn enable_wc_for_framebuffer(phys: u64, size: u64) -> WcOutcome {
 #[cfg(test)]
 mod tests {
     use super::{
-        MEMTYPE_UC, MEMTYPE_WB, MEMTYPE_WC, VariableRange, covered_by, decode_range, encode_range,
-        plan_wc, power_of_two_cover, WcPlan,
+        MEMTYPE_UC, MEMTYPE_WB, MEMTYPE_WC, VariableRange, WcPlan, covered_by, decode_range,
+        encode_range, plan_wc, power_of_two_cover,
     };
 
     fn range(base: u64, size: u64, mem_type: u8) -> VariableRange {

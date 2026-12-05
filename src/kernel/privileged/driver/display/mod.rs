@@ -21,11 +21,11 @@
 
 pub mod font;
 pub mod framebuffer;
+/// 帧缓冲绘图策略契约与注册表 (functions 实现, privileged 调用)
+pub mod framebuffer_ops;
 /// 帧缓冲 MTRR/Write-Combining 策略 (x86_64)
 #[cfg(target_arch = "x86_64")]
 pub mod mtrr;
-/// 帧缓冲绘图策略契约与注册表 (functions 实现, privileged 调用)
-pub mod framebuffer_ops;
 /// 帧缓冲自检: 初始化后校验绘制、滚动与像素读写的基本功能
 pub mod self_test;
 
