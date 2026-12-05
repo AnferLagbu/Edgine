@@ -95,6 +95,87 @@ pub fn try_get_framebuffer()
 }
 
 // ============================================================================
+// MTRR / WC 与写吞吐探针 (x86_64)
+// ============================================================================
+
+/// 读 TSC (以 `lfence` 保证不越过前面的存储).
+#[cfg(target_arch = "x86_64")]
+fn read_tsc() -> u64 {
+    let (low, high): (u32, u32);
+    // SAFETY: `rdtsc` 只读时间戳计数器, 无操作数; `lfence` 是顺序屏障.
+    unsafe {
+        core::arch::asm!("lfence; rdtsc", out("eax") low, out("edx") high, options(nomem, nostack));
+    }
+    (u64::from(high) << 32) | u64::from(low)
+}
+
+/// 用 `write_row_raw` 写屏底 8 行, 返回 `(耗时 TSC 周期, 写入字节数)`.
+///
+/// MTRR 改成 WC 前后各测一次, 用周期比值判断带宽是否真的提升. 这里直接
+/// 走控制台热路径的同一个写函数, 测的就是真实重绘代价.
+#[cfg(target_arch = "x86_64")]
+fn probe_framebuffer_write() -> Option<(u64, u64)> {
+    /// 探针源数据: 全零, 只关心写带宽.
+    static ROW: [u8; 8192] = [0; 8192];
+    GLOBAL_FRAMEBUFFER.with_mut(|opt| -> Option<(u64, u64)> {
+        let framebuffer = opt.as_mut()?;
+        let row_len = (framebuffer.pitch() as usize).min(ROW.len());
+        if row_len == 0 {
+            return None;
+        }
+        let rows = 8u32.min(framebuffer.height());
+        let start = framebuffer.height() - rows;
+        let begin = read_tsc();
+        let mut bytes = 0u64;
+        for y in start..framebuffer.height() {
+            framebuffer.write_row_raw(y, &ROW[..row_len]);
+            bytes += row_len as u64;
+        }
+        // SAFETY: `sfence` 只做存储顺序屏障, 无操作数; WC 缓冲在此排空.
+        unsafe {
+            core::arch::asm!("sfence", options(nomem, nostack));
+        }
+        Some((read_tsc().wrapping_sub(begin), bytes))
+    })
+}
+
+/// 尝试把帧缓冲置为 WC, 并用前后写探针量化收益.
+///
+/// 任何无法证明安全的情况都保持原状 (fail-closed), 只记录原因.
+#[cfg(target_arch = "x86_64")]
+fn setup_framebuffer_wc(phys: u64, size: u64) {
+    use crate::privileged::arch::x86_64::mtrr;
+
+    mtrr::log_state();
+    let before = probe_framebuffer_write();
+    let outcome = mtrr::enable_wc_for_framebuffer(phys, size);
+    let after = probe_framebuffer_write();
+
+    crate::klog_info!(
+        Driver,
+        "[DISPLAY] MTRR WC: applied={} reason={} cover=0x{:X}+0x{:X}",
+        u8::from(outcome.applied),
+        outcome.reason,
+        outcome.cover.0,
+        outcome.cover.1
+    );
+    match (before, after) {
+        (Some((pre_cycles, pre_bytes)), Some((post_cycles, _))) => {
+            let permille = post_cycles.saturating_mul(1000) / pre_cycles.max(1);
+            crate::klog_info!(
+                Driver,
+                "[DISPLAY] fb write probe: {} B {} -> {} cycles (after={}/1000 of before)",
+                pre_bytes,
+                pre_cycles,
+                post_cycles,
+                permille
+            );
+        }
+        _ => crate::klog_drv_warn!("[DISPLAY] fb write probe unavailable"),
+    }
+}
+
+// ============================================================================
 // 像素格式推断
 // ============================================================================
 
@@ -737,6 +818,10 @@ pub fn display_init() -> infra::Result<()> {
     } else {
         crate::klog_drv_warn!("[DISPLAY] self-test: {} FAILURES", self_test_failures);
     }
+
+    // 自检完成后再改 MTRR: 自检保持原有 UC 语义, 随后的控制台回放才吃 WC 带宽.
+    #[cfg(target_arch = "x86_64")]
+    setup_framebuffer_wc(fb.addr, fb_size);
 
     // 控制台必须在帧缓冲锁外初始化: klog 的图形输出会获取该锁, 若仍在
     // `GLOBAL_FRAMEBUFFER.with_mut` 内初始化并打日志, 会形成同核自旋死锁.

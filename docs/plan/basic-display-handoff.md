@@ -98,10 +98,11 @@
   - 方案：① 表项数改由 `size_of::<SdtHeader>()`（36）计算并 `saturating_sub`，两处调用点（`find_madt` / `parse_all_tables`）统一；② 表指针与表长双重 fail-closed 校验（`table_ptr_plausible` / `table_len_plausible`：非零、不低页、整表不越直射区上界），不合格的条目跳过并 `klog_warn` 留痕；③ `parse_dmar` 改用 `phys_to_virt` 直射区别名（原实现直接按物理地址解引用，低半区恒等窗 K-1e 退役后必挂）；④ GPF 日志补 RIP/RSP/CS；⑤ 新增 `[ACPI] XSDT/RSDT length=N entries=M` 取证行。
   - 状态：[X]
   - 详情：负控制 — 把表项数算式临时换回旧式后，`sdt_entry_count_counts_from_full_36_byte_header` 实测 `left: 6, right: 3` 真红，恢复后绿；QEMU 读数 `RSDT length=52 entries=4`（旧式会算成 10），文本腿与图形腿均照常到 `Entering Ring 3`。真机复测待用户烧录新介质；判据：文本介质屏上有字 = 内核在跑（问题转到显示路径/缓存属性），屏上无字 = 崩在 `kernel_init` 之前或整机不是 BIOS 文本模式（UEFI）。
-- **帧缓冲缓存属性（WB → WC/UC）**
-  - 描述：[mm/mod.rs](../../src/kernel/privileged/mm/mod.rs) 的 `map_framebuffer()` 以 `PRESENT|WRITABLE|GLOBAL` 建 2MB 大页，注释写"暂不配置 Write-Combining 不会阻止像素正常显示"。该判断依赖固件把显存区间 MTRR 声明为 UC：若目标机把该段留在默认 WB，写入会停在缓存里，扫描端永远看不到——现象正是"自检全过、屏幕全黑"（QEMU 因显存与宿主内存一致复现不出）。
-  - 方案：先由文本介质确认内核确实跑过 `display_init`；确认后为帧缓冲别名建立 UC/WC 属性。真机 R5-3500U 实测帧缓冲 `1280x720x32 @ 0xFD000000`（size=3686400），整页 memmove 5.57 MB（读+写）约 31 s/页（~180 KB/s）；写-only 重绘按首屏写速 7–15 MB/s 估约 0.25–0.5 s/页（22–43 行/s）。因此先做写-only 重绘，再把 `[0xFD000000, 0xFD400000)` 标成 WC。现成 `map_huge_page` 对已存在的 2MB 项直接返回 `Ok(())` 不改旗标，需另加"改写既有巨页属性 + 局部 TLB 失效"原语，属 VMM 变更，单独立项。
+- **帧缓冲缓存属性（MTRR WC）**
+  - 描述：写-only 重绘把真机从「2.8 s/行」提升到突发约 64 行/s（45 行/0.7 s），但整屏 3.69 MB 仍按 UC 写，反推显存写带宽仅约 21 MB/s、每 8 B 存储约 374 ns；每 11 行一次整屏重绘表现为周期性「刷一下」，不如 Linux 连续滚动。帧缓冲线性排列，无硬件 panning，滚屏必须整屏重写，唯一出路是把帧缓冲从 UC 提到 WC。
+  - 方案：新增 [arch/x86_64/mtrr.rs](../../src/kernel/privileged/arch/x86_64/mtrr.rs)，在显示自检之后、控制台接管之前改 MTRR。策略：为包含帧缓冲的 2 的幂区间（3.5 MiB → `[0xFD000000, 0xFD400000)`）写一条 WC 变量区间；若该区间被 UC 变量区间压着，则失效这些 UC 区间；若默认类型不是 UC，则把 `IA32_MTRR_DEF_TYPE` 改成 UC，让同一 MMIO hole 内其余设备寄存器由默认 UC 兜底（避免拆成多条 2 的幂区间，VCNT 仅 8）。安全门（全部 fail-closed）：改默认 UC 前逐条校验可用 RAM + 内核映像 + initrd 均被 WB/WT 变量区间覆盖；WC 覆盖区间不得与任何 RAM 相交；没有空槽则不改；写 MSR 后逐条回读，默认类型/失效/WC 任一写不进去即回滚并如实报告。PAT 不用改：直射区 2MB 页的 PTE 无 PCD/PWT，PAT=WB 与 MTRR WC 组合生效为 WC；`sys_fb_mmap` 用户映射带 PWT（WT），不受影响。
   - 状态：[]
+  - 详情：QEMU 读数（`qemu_boot_x86_64.log`）：`cap=0x508 vcnt=8 def=0xC06 (E=1 FE=1 type=WB)`，`var0=0x80000000-0x100000000 type=UC`，无 WB 变量区间——改默认 UC 会让 1 MiB–2 GiB 的 RAM 变 UC，按门禁拒绝（`applied=0 reason=RAM not fully WB-covered`），并打印 `uncovered RAM` 缺口；QEMU 行为不变，证明 fail-closed 生效。真机 MTRR 布局未知（固件可能是 `DEF=UC + WB 变量区间`，此时无需改默认类型，直接加 WC 区间；也可能像 QEMU 一样 `DEF=WB + UC 大区间`，则当前策略会拒绝），需新 ISO 的 `[MTRR]` 日志确认。真机判据：日志出现 `MTRR WC: applied=1 reason=WC applied` 与 `fb write probe` 前后周期比明显下降；屏上翻页不再有整屏「刷一下」。
 - **x86_64 UEFI/OVMF 腿复测**
   - 描述：BIOS 腿实测 `800x600x24 @ 0xFD000000`；UEFI/OVMF 腿已用新 GRUB 配置真跑，GOP 路径产出 tag 8，内核日志为 `got framebuffer from Multiboot2: 800x600x24 @ 0x80000000`，自检与 `GfxConsole` 均通过（`other/build/log/uefi_boot_x86_64.log`，`ci/audit.sh full` 的 UEFI 腿同轮通过）。
   - 方案：已跑 `scripts/uefi_boot_test.sh` 与 `ci/audit.sh` full 的 UEFI 腿；后续改动 GRUB 视频配置时沿用该腿。
