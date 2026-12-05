@@ -361,6 +361,46 @@ struct SdtHeader {
     _creator_revision: u32,
 }
 
+/// ACPI SDT 表头的线上尺寸 (规范固定 36 字节).
+///
+/// 表项从表头**之后**开始, 且 `length` 是整表字节数 (含表头) —— 这是 RSDT/XSDT
+/// 表项数计算的唯一正确基准 (取 `size_of` 而非抄常数, 免得结构体增删后静默跑偏).
+const SDT_HEADER_LEN: usize = core::mem::size_of::<SdtHeader>();
+
+/// 由 RSDT/XSDT 表总长算表项数.
+///
+/// 旧实现按 `length - 12` 算, 比真实表项多读 24 字节 (XSDT 3 项 / RSDT 6 项) 越过
+/// 表尾: QEMU 表尾恰为 0 所以一直被当作空项跳过, 真机表尾是固件数据, 读出的"表指针"
+/// 解引用即打成非规范地址 —— 症状正是一次无 RIP 的 GPF (错误码 0).
+fn sdt_entry_count(length: u32, uses_xsdt: bool) -> usize {
+    let entry_bytes = if uses_xsdt { 8 } else { 4 };
+    crate::privileged::glue::usize_from_u64(u64::from(length)).saturating_sub(SDT_HEADER_LEN)
+        / entry_bytes
+}
+
+/// 表物理地址能否安全地按直射区别名读取表头 (fail-closed).
+///
+/// 拒绝 0 / 低页 / 越过直射区上界的地址: 这些地址一旦 `phys_to_virt` 就是非规范
+/// 虚拟地址 (GPF) 或未映射页 (缺页), 没有"读了再说"的余地.
+fn table_ptr_plausible(phys: u64) -> bool {
+    phys >= 0x1000
+        && phys
+            .checked_add(SDT_HEADER_LEN as u64)
+            .is_some_and(|end| end <= crate::privileged::mm::direct_map_limit())
+}
+
+/// 表长能否覆盖表头, 且整表仍落在直射区内 (fail-closed).
+///
+/// 表头里的 `length` 是固件给的, 越界时 `parse_madt_entries` 之类的按長遍历会走出
+/// 直射区; 因此整表边界也必须在读表头**之前**判掉.
+fn table_len_plausible(phys: u64, len: u32) -> bool {
+    let len = u64::from(len);
+    len >= SDT_HEADER_LEN as u64
+        && phys
+            .checked_add(len)
+            .is_some_and(|end| end <= crate::privileged::mm::direct_map_limit())
+}
+
 #[derive(Debug, Clone, Copy)]
 #[repr(C, packed)]
 struct MadtHeader {
@@ -442,11 +482,7 @@ pub fn parse_madt(multiboot2_info_ptr: u64) -> bool {
     let uses_xsdt =
         revision >= 2 && unsafe { rsdp_ptr.add(24).cast::<u64>().read_unaligned() } != 0;
 
-    let table_count = if uses_xsdt {
-        (rsdt_or_xsdt.length - 12) / 8
-    } else {
-        (rsdt_or_xsdt.length - 12) / 4
-    } as usize;
+    let table_count = sdt_entry_count(rsdt_or_xsdt.length, uses_xsdt);
 
     // SAFETY: 本块从 `entries_ptr` (RSDT/XSDT 表头之后) 按 `table_count` 逐项读取
     // 4/8 字节表项, 读取宽度与 `uses_xsdt` 一致, 表项用 `read_unaligned` 取; 表项指向
@@ -464,11 +500,16 @@ pub fn parse_madt(multiboot2_info_ptr: u64) -> bool {
                 u64::from(entries_ptr.add(i * 4).cast::<u32>().read_unaligned())
             };
 
-            if madt_ptr == 0 {
+            if madt_ptr == 0 || !table_ptr_plausible(madt_ptr) {
                 continue;
             }
 
+            // SAFETY: 沿用外层 `unsafe` 块契约 (表项在表体内, 只读); `table_ptr_plausible`
+            // 另保证 [madt_ptr, madt_ptr+36) 落在直射区内, 该别名必然已建页表.
             let header = &*(crate::privileged::mm::phys_to_virt(madt_ptr) as *const SdtHeader);
+            if !table_len_plausible(madt_ptr, header.length) {
+                continue;
+            }
             if header.signature == *b"APIC" {
                 parse_madt_entries(madt_ptr);
                 MADT_BASE.store(madt_ptr, Ordering::Release);
@@ -1172,15 +1213,17 @@ static DMAR_HOST_ADDR_WIDTH: IrqSpinLock<u8> = IrqSpinLock::new(0);
 static DMAR_FOUND: AtomicBool = AtomicBool::new(false);
 
 fn parse_dmar(dmar_ptr: u64) {
-    // SAFETY: `dmar_ptr` 指向已验证有效的 ACPI/BIOS 表头 (长度 ≥ sizeof(DmarTable)); 只读访问
-    let dmar = unsafe { &*(dmar_ptr as *const DmarTable) };
+    // 统一走直射区别名 (决策 D 批次 0): 形参是**物理地址**, 低半区恒等窗已在 K-1e
+    // 退役, 直接按物理指针解引用在高半区内核里是悬空的 (有 VT-d 的机器必挂).
+    let dmar_va = crate::privileged::mm::phys_to_virt(dmar_ptr);
+    // SAFETY: 调用点已用 `table_ptr_plausible` / `table_len_plausible` 保证整表落在
+    // 直射区内; 只读访问
+    let dmar = unsafe { &*(dmar_va as *const DmarTable) };
     DMAR_FOUND.store(true, Ordering::Release);
     *DMAR_HOST_ADDR_WIDTH.lock() = dmar.host_addr_width;
 
-    let entries_start =
-        crate::privileged::glue::usize_from_u64(dmar_ptr) + core::mem::size_of::<DmarTable>();
-    let entries_end =
-        crate::privileged::glue::usize_from_u64(dmar_ptr) + dmar.header.length as usize;
+    let entries_start = dmar_va + core::mem::size_of::<DmarTable>() as u64;
+    let entries_end = dmar_va + u64::from(dmar.header.length);
 
     let mut offset = entries_start;
     while offset + 4 <= entries_end {
@@ -1193,7 +1236,8 @@ fn parse_dmar(dmar_ptr: u64) {
             break;
         }
 
-        if entry_type == DMAR_TYPE_DRHD && offset + core::mem::size_of::<DrhdEntry>() <= entries_end
+        if entry_type == DMAR_TYPE_DRHD
+            && offset + core::mem::size_of::<DrhdEntry>() as u64 <= entries_end
         {
             // SAFETY: `offset` 指向已验证有效的 ACPI/BIOS 表头 (长度 ≥ sizeof(DrhdEntry)); 只读访问
             let drhd = unsafe { &*(offset as *const DrhdEntry) };
@@ -1212,7 +1256,7 @@ fn parse_dmar(dmar_ptr: u64) {
             DMAR_DRHD_LIST.lock().push(info);
         }
 
-        offset += entry_len as usize;
+        offset += u64::from(entry_len);
     }
 
     crate::klog_info!(
@@ -1244,6 +1288,83 @@ pub fn has_dmar() -> bool {
 // 统一 SDT 遍历 — 发现所有表
 // ============================================================================
 
+/// 单个 SDT 表项的分派: 校验指针/长度后按签名解析 MADT/FADT/HPET/DMAR.
+///
+/// 校验失败即跳过并 `klog_warn` 留痕: 表尾残留被当成表指针时, 一次解引用就是
+/// 非规范地址 GPF (真机无串口时表现为一屏日志冻住), 而这类条目本来就不是表.
+fn dispatch_sdt(table_ptr: u64, index: usize) {
+    if table_ptr == 0 {
+        return;
+    }
+
+    if !table_ptr_plausible(table_ptr) {
+        crate::klog_warn!(
+            Acpi,
+            "[ACPI] skip implausible table pointer 0x{:X} (entry {})",
+            table_ptr,
+            index
+        );
+        return;
+    }
+
+    // SAFETY: `table_ptr_plausible` 保证 [table_ptr, table_ptr+36) 已在直射区内,
+    // 解引用经 `phys_to_virt` 直射区别名 (决策 D 批次 0); 只读访问
+    let header = unsafe { &*(crate::privileged::mm::phys_to_virt(table_ptr) as *const SdtHeader) };
+    // packed 表头字段按值取出: 直接对字段取引用会构成未对齐引用.
+    let signature = header.signature;
+    let table_len_u32 = header.length;
+    if !table_len_plausible(table_ptr, table_len_u32) {
+        crate::klog_warn!(
+            Acpi,
+            "[ACPI] skip table at 0x{:X}: implausible length {} (entry {})",
+            table_ptr,
+            table_len_u32,
+            index
+        );
+        return;
+    }
+    let table_len = crate::privileged::glue::usize_from_u64(u64::from(table_len_u32));
+
+    if signature == *b"APIC" {
+        parse_madt_entries(table_ptr);
+        MADT_BASE.store(table_ptr, Ordering::Release);
+        MADT_FOUND.store(true, Ordering::Release);
+    } else if signature == *b"FACP" {
+        if table_len < FADT_MIN_LEN {
+            crate::klog_warn!(
+                Acpi,
+                "[ACPI] FADT too short ({} < {}), skipped",
+                table_len,
+                FADT_MIN_LEN
+            );
+        } else {
+            parse_fadt(table_ptr, table_len);
+        }
+    } else if signature == *b"HPET" {
+        if table_len < core::mem::size_of::<HpetTable>() {
+            crate::klog_warn!(
+                Acpi,
+                "[ACPI] HPET too short ({} < {}), skipped",
+                table_len,
+                core::mem::size_of::<HpetTable>()
+            );
+        } else {
+            parse_hpet(table_ptr);
+        }
+    } else if signature == *b"DMAR" {
+        if table_len < core::mem::size_of::<DmarTable>() {
+            crate::klog_warn!(
+                Acpi,
+                "[ACPI] DMAR too short ({} < {}), skipped",
+                table_len,
+                core::mem::size_of::<DmarTable>()
+            );
+        } else {
+            parse_dmar(table_ptr);
+        }
+    }
+}
+
 /// 解析所有 ACPI 表 (MADT + FADT + HPET + DMAR)
 ///
 /// 启动期由 `smp_init::init` 调用: 单次 RSDT/XSDT 遍历完成全部四类表的发现与解析,
@@ -1266,11 +1387,17 @@ pub fn parse_all_tables(multiboot2_info_ptr: u64) -> bool {
     let uses_xsdt =
         revision >= 2 && unsafe { rsdp_ptr.add(24).cast::<u64>().read_unaligned() } != 0;
 
-    let table_count = if uses_xsdt {
-        (rsdt_or_xsdt.length - 12) / 8
-    } else {
-        (rsdt_or_xsdt.length - 12) / 4
-    } as usize;
+    // packed 表头字段按值取出 (直接对字段取引用会构成未对齐引用).
+    let sdt_length = rsdt_or_xsdt.length;
+    let table_count = sdt_entry_count(sdt_length, uses_xsdt);
+    // 真机取证用: 表长与表项数一并落屏, 下次黑屏时能直接判"是不是越读了表尾".
+    crate::klog_info!(
+        Acpi,
+        "[ACPI] {} length={} entries={}",
+        if uses_xsdt { "XSDT" } else { "RSDT" },
+        sdt_length,
+        table_count
+    );
 
     // SAFETY: `const` 指向 ACPI/BIOS 探测过的物理地址; 只读访问
     let entries_ptr = unsafe {
@@ -1290,55 +1417,7 @@ pub fn parse_all_tables(multiboot2_info_ptr: u64) -> bool {
                 u64::from(entries_ptr.add(i * 4).cast::<u32>().read_unaligned())
             }
         };
-
-        if table_ptr == 0 {
-            continue;
-        }
-
-        // SAFETY: `table_ptr` 指向已验证有效的 ACPI/BIOS 表头 (长度 ≥ sizeof(SdtHeader));
-        // 解引用经 `phys_to_virt` 直射区别名 (决策 D 批次 0); 只读访问
-        let header =
-            unsafe { &*(crate::privileged::mm::phys_to_virt(table_ptr) as *const SdtHeader) };
-        let table_len = header.length as usize;
-
-        if header.signature == *b"APIC" {
-            parse_madt_entries(table_ptr);
-            MADT_BASE.store(table_ptr, Ordering::Release);
-            MADT_FOUND.store(true, Ordering::Release);
-        } else if header.signature == *b"FACP" {
-            if table_len < FADT_MIN_LEN {
-                crate::klog_warn!(
-                    Acpi,
-                    "[ACPI] FADT too short ({} < {}), skipped",
-                    table_len,
-                    FADT_MIN_LEN
-                );
-            } else {
-                parse_fadt(table_ptr, table_len);
-            }
-        } else if header.signature == *b"HPET" {
-            if table_len < core::mem::size_of::<HpetTable>() {
-                crate::klog_warn!(
-                    Acpi,
-                    "[ACPI] HPET too short ({} < {}), skipped",
-                    table_len,
-                    core::mem::size_of::<HpetTable>()
-                );
-            } else {
-                parse_hpet(table_ptr);
-            }
-        } else if header.signature == *b"DMAR" {
-            if table_len < core::mem::size_of::<DmarTable>() {
-                crate::klog_warn!(
-                    Acpi,
-                    "[ACPI] DMAR too short ({} < {}), skipped",
-                    table_len,
-                    core::mem::size_of::<DmarTable>()
-                );
-            } else {
-                parse_dmar(table_ptr);
-            }
-        }
+        dispatch_sdt(table_ptr, i);
     }
 
     crate::klog_info!(
@@ -1731,5 +1810,36 @@ mod tests {
         assert!(rsdp_bytes_valid(&rsdp_v2(0x1F10_0000)));
         assert!(!rsdp_bytes_valid(b"RSD PTR "));
         assert!(!rsdp_bytes_valid(&[]));
+    }
+
+    /// 负控制: 真机 GPF 的根因就在这个算式 —— 表项从 36 字节表头之后开始, 旧实现
+    /// 按 `length - 12` 算, XSDT 越读 3 项 / RSDT 越读 6 项 (24 字节), 读到的固件
+    /// 残留被当成表指针解引用, 直接打成非规范地址.
+    #[test]
+    fn sdt_entry_count_counts_from_full_36_byte_header() {
+        // XSDT: 36 字节头 + 3 项 = 60 → 3 (旧公式 (60-12)/8 得 6)
+        assert_eq!(sdt_entry_count(60, true), 3);
+        assert_eq!(sdt_entry_count(36, true), 0);
+        // RSDT: 36 + 6*4 = 60 → 6 (旧公式 (60-12)/4 得 12)
+        assert_eq!(sdt_entry_count(60, false), 6);
+        assert_eq!(sdt_entry_count(36, false), 0);
+        // 长度短于表头不得下溢成天文数字 (release 里 usize 下溢会回绕)
+        assert_eq!(sdt_entry_count(12, true), 0);
+        assert_eq!(sdt_entry_count(0, false), 0);
+    }
+
+    #[test]
+    fn table_guards_reject_unreadable_addresses_and_lengths() {
+        // 0 / 低页不是表; 直射区上界起 phys_to_virt 会切到高地址段, 也拒绝
+        assert!(!table_ptr_plausible(0));
+        assert!(!table_ptr_plausible(0x8));
+        assert!(table_ptr_plausible(0x7F00_0000));
+        let beyond = crate::privileged::mm::direct_map_limit();
+        assert!(!table_ptr_plausible(beyond));
+        assert!(!table_ptr_plausible(beyond.saturating_add(0x1000)));
+        // 表长必须覆盖 36 字节表头且整表不越界
+        assert!(!table_len_plausible(0x7F00_0000, 8));
+        assert!(!table_len_plausible(0x7F00_0000, u32::MAX));
+        assert!(table_len_plausible(0x7F00_0000, 64));
     }
 }

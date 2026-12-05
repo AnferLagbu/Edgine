@@ -494,14 +494,21 @@ impl GeneralProtectionFaultHandler {
             _ => "Unknown",
         };
 
+        // packed 帧字段按值取出 (取引用会构成未对齐引用).
+        let (rip, rsp, cs) = (frame.rip, frame.rsp, frame.cs);
         // TD-11: klog 替代原 let _ = ...
+        // 真机无串口时这行是唯一的故障现场: 错误码只说"为什么", RIP/RSP 才说"在哪".
+        // 错误码 0 (无段选择子) 几乎总是非规范地址访问, 此时 RIP 指向肇事指令本身.
         klog_warn!(
             Kernel,
-            "GPF external={} idt_flag={} table={} index={}",
+            "GPF external={} idt_flag={} table={} index={} rip=0x{:X} rsp=0x{:X} cs=0x{:X}",
             external,
             idt_flag,
             table_name,
-            index
+            index,
+            rip,
+            rsp,
+            cs
         );
     }
 }

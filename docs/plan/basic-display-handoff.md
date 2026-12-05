@@ -66,6 +66,11 @@
   - 详情：QEMU BIOS 腿（`-vga cirrus`）导出 `0xB8000` 显存逐格解码，25 行滚动内容与串口日志一致；默认 ISO 腿回归不变（`800x600x24 @ 0xFD000000`，`GfxConsole initialized`，`Entering Ring 3`）。该介质只在 BIOS/VGA 文本模式出字，UEFI 上退化为无帧缓冲分支。
 
 ### 待办
+- **真机黑屏二分（已定位到 ACPI 表项越读）**
+  - 描述：目标机 BIOS、无串口。`edgine-text.iso` 在真机上把全部日志打到了 VGA 文本屏上，停在 `[ACPI] HPET: base=0xFED00000 ...` 之后、`Table scan complete` 之前，随后是 `GPF external=false idt_flag=false table=IDT index=0`（错误码 0 = 无段选择子）与两条 `[FREG] Rollback ... result=-1`。根因：RSDT/XSDT 表项数按 `length - 12` 计算，而表项从 36 字节表头之后开始 —— XSDT 越读 3 项 / RSDT 越读 6 项（24 字节）到表尾之后；QEMU 表尾恰为 0 被当空项跳过，真机表尾是固件残留，读出的"表指针"经 `phys_to_virt` 变成非规范地址，解引用即 GPF（错误码 0）。
+  - 方案：① 表项数改由 `size_of::<SdtHeader>()`（36）计算并 `saturating_sub`，两处调用点（`find_madt` / `parse_all_tables`）统一；② 表指针与表长双重 fail-closed 校验（`table_ptr_plausible` / `table_len_plausible`：非零、不低页、整表不越直射区上界），不合格的条目跳过并 `klog_warn` 留痕；③ `parse_dmar` 改用 `phys_to_virt` 直射区别名（原实现直接按物理地址解引用，低半区恒等窗 K-1e 退役后必挂）；④ GPF 日志补 RIP/RSP/CS；⑤ 新增 `[ACPI] XSDT/RSDT length=N entries=M` 取证行。
+  - 状态：[X]
+  - 详情：负控制 — 把表项数算式临时换回旧式后，`sdt_entry_count_counts_from_full_36_byte_header` 实测 `left: 6, right: 3` 真红，恢复后绿；QEMU 读数 `RSDT length=52 entries=4`（旧式会算成 10），文本腿与图形腿均照常到 `Entering Ring 3`。真机复测待用户烧录新介质。
 - **真机黑屏二分（等实测）**
   - 描述：目标机 BIOS/UEFI 未知、无串口。已交付两张介质：默认 `edgine-x86_64.iso`（图形）与 `edgine-text.iso`（纯文本）。判据：文本介质屏上有字 = 内核在跑，问题在显示路径（帧缓冲探测/映射/缓存属性）；屏上无字 = 崩在 `kernel_init` 之前，或整机不是 BIOS 文本模式（UEFI）。
   - 方案：真机分别试两张介质，按屏上最后一行里程碑定位；需要更细粒度时再加 COM1 排针或 PIT 蜂鸣器打点。

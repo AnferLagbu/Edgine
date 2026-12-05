@@ -152,11 +152,9 @@ fn mb2_rsdp_is_interpreted_as_inline_copy() {
 #[test]
 fn full_table_parser_dispatches_four_signatures() {
     let acpi = code_only(&read_src(ACPI));
-    let all = section(
-        &acpi,
-        "pub fn parse_all_tables",
-        "pub extern \"C\" fn acpi_parse_all",
-    );
+    // 分派面已抽到 `dispatch_sdt` (parse_all_tables 只负责遍历与汇总), 断言随之指向
+    // 该函数: 判据仍是"四个签名都识别、都真调对应解析器", 不随函数切分漂移.
+    let all = section(&acpi, "fn dispatch_sdt", "pub fn parse_all_tables");
     for (signature, parser) in [
         ("*b\"APIC\"", "parse_madt_entries(table_ptr)"),
         ("*b\"FACP\"", "parse_fadt(table_ptr, table_len)"),

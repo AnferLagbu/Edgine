@@ -928,6 +928,9 @@ impl IdtManager {
     /// 输出, 无法区分 "内核 panic" 与 "idle 停机". 这里在关中断前把第一现场写 COM1,
     /// 终止序列本身 (`cli(); halt_loop();`) 逐字保留.
     fn kernel_panic(message: &str, vector: u8, rip: u64) {
+        // 可见面先行: 无串口机器上异常路径 panic 若只写 COM1, 现场就是"最后一屏
+        // 日志冻住", 与死循环不可区分. 横幅/消息走 GfxConsole, 未建立时落 VGA 文本.
+        crate::privileged::console::gfx_console_panic_reclaim(message);
         crate::privileged::klog::serial_write_bytes(b"\n[PANIC] ");
         crate::privileged::klog::serial_write_bytes(message.as_bytes());
         super::forensic::field(b"vec", u64::from(vector));
