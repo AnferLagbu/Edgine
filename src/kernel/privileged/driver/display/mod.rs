@@ -743,7 +743,11 @@ pub fn display_init() -> infra::Result<()> {
     let console = alloc::boxed::Box::new(crate::privileged::console::gfx_console::GfxConsole::new(
         fb.width, fb.height, font,
     ));
-    crate::privileged::console::gfx_console_init(alloc::boxed::Box::leak(console));
+    // 控制台接管成功才回放历史: 接管失败时 `mirror_line` 会退回文本控制台,
+    // 那里已经实时显示过这些行, 回放会造成整段重复.
+    if crate::privileged::console::gfx_console_init(alloc::boxed::Box::leak(console)) {
+        crate::privileged::klog::replay_to_console();
+    }
     crate::klog_info!(Driver, "[DISPLAY] GfxConsole initialized");
 
     crate::privileged::egdf::egdf_register_driver(

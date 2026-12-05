@@ -36,12 +36,17 @@ pub fn disable_gfx_console_for_smp() {
 
 /// 初始化图形控制台 —— 绑定到已分配在静态存储中的 `GfxConsole`
 ///
+/// 返回 `true` 表示帧缓冲已注册、控制台完成接管; `false` 表示帧缓冲不可用,
+/// 此后 `mirror_line` 会落到文本控制台 (x86_64) 或只剩串口. 调用方据此决定
+/// 是否回放接管前的历史日志 —— 接管失败时回放会把已实时显示过的行重复打到
+/// 文本控制台上.
+///
 /// # Safety
 ///
 /// - `console` 必须来自静态存储（`Box::leak` 出品）
 /// - 仅调用一次
 /// - **必须在 BSP 单线程阶段调用** (AP 未启动). SMP 启动后调用需重新设计见上方并发约束.
-pub fn gfx_console_init(console: &'static mut GfxConsole) {
+pub fn gfx_console_init(console: &'static mut GfxConsole) -> bool {
     GFX_CONSOLE_PTR.store(
         core::ptr::from_mut::<GfxConsole>(console),
         Ordering::Release,
@@ -49,6 +54,8 @@ pub fn gfx_console_init(console: &'static mut GfxConsole) {
     // 帧缓冲接管后文本显存不再参与输出, 否则每行日志会被写两遍 (其中一遍不可见).
     #[cfg(target_arch = "x86_64")]
     vga_text::supersede();
+    // 就绪判据与 `mirror_line` 同源: 控制台指针已设且帧缓冲可取.
+    with_console(|_, _| ()).is_some()
 }
 
 /// 安全访问 `GfxConsole` (闭包形式).

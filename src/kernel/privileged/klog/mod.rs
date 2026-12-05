@@ -567,6 +567,24 @@ impl RingBuf {
             self.push(b);
         }
     }
+
+    /// 当前有效历史字节数 (`head` → `tail`; 已被覆盖的前段不计入).
+    fn history_len(&self) -> usize {
+        (self.tail + RING_SIZE - self.head) % RING_SIZE
+    }
+
+    /// 从逻辑偏移 (`0` = 最旧一个字节) 起拷贝最多 `out.len()` 字节, 返回拷贝数.
+    ///
+    /// 偏移落在有效历史之外时返回 0; 尾部不足部分不补零, 由调用方按返回长度截断.
+    fn copy_from(&self, offset: usize, out: &mut [u8]) -> usize {
+        let len = self.history_len();
+        let mut n = 0usize;
+        while n < out.len() && offset + n < len {
+            out[n] = self.data[(self.head + offset + n) % RING_SIZE];
+            n += 1;
+        }
+        n
+    }
 }
 
 #[cfg(not(feature = "host-test"))]
@@ -593,6 +611,70 @@ static RING: RingLock = RingLock {
         total: 0,
     }),
 };
+
+/// 按行切分一块环快照, 把每条完整行 (含行尾 `\n`) 依次交给 `emit`,
+/// 返回消耗的字节数 (即最后一条完整行的末尾偏移).
+///
+/// 块内没有换行时返回 0 且不回调 —— 只可能是最旧一行被覆盖截断, 该块整体放弃.
+/// 单测覆盖本函数 (`cargo test --features host-test` 下环不存在, 但切分口径可测).
+#[cfg(any(test, not(feature = "host-test")))]
+fn emit_complete_lines(bytes: &[u8], emit: &mut impl FnMut(&[u8])) -> usize {
+    let mut offset = 0usize;
+    while let Some(pos) = bytes[offset..].iter().position(|&b| b == b'\n') {
+        let end = offset + pos + 1;
+        emit(&bytes[offset..end]);
+        offset = end;
+    }
+    offset
+}
+
+/// 把环形缓冲里现存的历史日志回放到当前可见控制台.
+///
+/// 帧缓冲控制台 (`GfxConsole`) 在 `gfx_console_init` 之前不存在, 屏上只能从接管
+/// 那一刻开始出字; 回放把接管前积在环里的行按写入顺序补画一遍, 使屏上历史从第一条
+/// 起连续 —— 与 Linux `fbcon` 接管时按 console `CON_PRINTBUFFER` 回放 log buffer 同构.
+///
+/// 锁口径与 `klog_output` 一致: 环只在 `LOG_EMIT_LOCK` 临界区内取快照,
+/// `mirror_line` 一律在锁外调用, 不引入 `LOG_EMIT_LOCK → 控制台锁` 的嵌套边.
+///
+/// **调用时机**: BSP 单线程 boot 阶段, 帧缓冲控制台刚接管、尚未输出任何行时.
+/// 回放期间若有新写入推进环, 覆盖的只会是最旧段: 最坏表现是首行残缺, 不会重复.
+///
+/// host-test 下 klog 整体 no-op (`RING` 不存在), 本函数为空实现.
+#[cfg(feature = "host-test")]
+pub fn replay_to_console() {}
+
+/// 把环形缓冲里现存的历史日志回放到当前可见控制台.
+///
+/// 语义与 host-test 空实现同源 (见上方同名条目); 实装为裸机路径.
+#[cfg(not(feature = "host-test"))]
+pub fn replay_to_console() {
+    // 总长只取一次快照: 环只增不减, 按这个长度回放即覆盖调用时刻的全部历史.
+    let total = {
+        let _emit = LOG_EMIT_LOCK.lock();
+        // SAFETY: 环的唯一写入点在 `klog_output` 的同一临界区内; 本处只取 `&`
+        //         读快照, 不越过 `total`, 不与写入构成别名或越界.
+        unsafe { &*RING.inner.get() }.history_len()
+    };
+    // 单行上限 `KLOG_LINE_MAX`: 一次拷贝必能覆盖整行, 行尾一定落在块内.
+    let mut buf = [0u8; KLOG_LINE_MAX];
+    let mut offset = 0usize;
+    while offset < total {
+        let n = {
+            let _emit = LOG_EMIT_LOCK.lock();
+            // SAFETY: 同 `klog_output` — 本临界区内独占 `RING`; 这里只读.
+            unsafe { &*RING.inner.get() }.copy_from(offset, &mut buf)
+        };
+        if n == 0 {
+            break;
+        }
+        let consumed = emit_complete_lines(&buf[..n], &mut |line| {
+            crate::privileged::console::mirror_line(line);
+        });
+        // 块内没有行尾: 最旧一行被覆盖截断, 丢弃该块继续, 不因一行残缺丢掉整段历史.
+        offset += if consumed == 0 { n } else { consumed };
+    }
+}
 
 // ============================================================================
 // 全局状态
@@ -1211,5 +1293,52 @@ mod tests {
         // SAFETY: 扫描上限 CSTR_MAX 不超过数组长度, 不越界读.
         let s = unsafe { cstr_slice(unterminated.as_ptr(), &mut buf) };
         assert_eq!(s, &b"(truncated)"[..]);
+    }
+
+    /// 回放切分: 多条完整行按序交付, 每行含行尾换行, 返回消耗到最后一行的末尾.
+    #[test]
+    fn emit_complete_lines_emits_each_line_in_order() {
+        let expected: [&[u8]; 2] = [b"a\n", b"bb\n"];
+        let mut n = 0usize;
+        let mut matched = true;
+        let consumed = emit_complete_lines(b"a\nbb\nccc", &mut |line| {
+            matched &= n < expected.len() && line == expected[n];
+            n += 1;
+        });
+        assert_eq!(consumed, 5);
+        assert_eq!(n, 2);
+        assert!(matched, "交付的行内容或次序与期望不符");
+    }
+
+    /// 回放切分: 尾部半行不交付, 下一轮从半行起点续读 (块边界不吞行).
+    #[test]
+    fn emit_complete_lines_leaves_partial_tail_for_next_round() {
+        let mut n = 0usize;
+        let mut first_is_a = false;
+        let consumed = emit_complete_lines(b"a\npar", &mut |line| {
+            first_is_a = line == b"a\n";
+            n += 1;
+        });
+        assert_eq!(consumed, 2);
+        assert_eq!(n, 1);
+        assert!(first_is_a, "首行应为完整行 `a\\n`");
+    }
+
+    /// 回放切分: 整块无换行 (最旧一行被覆盖截断) 时不交付任何行, 消耗为 0.
+    #[test]
+    fn emit_complete_lines_without_newline_emits_nothing() {
+        let mut called = 0usize;
+        let consumed = emit_complete_lines(b"truncated", &mut |_| called += 1);
+        assert_eq!(consumed, 0);
+        assert_eq!(called, 0);
+    }
+
+    /// 回放切分: 空快照不交付也不消耗.
+    #[test]
+    fn emit_complete_lines_empty_input_is_noop() {
+        let mut called = 0usize;
+        let consumed = emit_complete_lines(b"", &mut |_| called += 1);
+        assert_eq!(consumed, 0);
+        assert_eq!(called, 0);
     }
 }

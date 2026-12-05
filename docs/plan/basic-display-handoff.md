@@ -64,17 +64,18 @@
   - 方案：[Makefile](../../Makefile) 增 `iso-text` 目标，产 `other/build/x86_64/edgine-text.iso`：GRUB 全程 `terminal_output console`、不加载 `gfxterm`；内核副本由 [mb2_strip_fb_request.py](../../scripts/mb2_strip_fb_request.py) 把 20 字节的帧缓冲请求 tag 就地改写成同尺寸的信息请求 tag（`4/5/6`，装载器默认即提供），于是装载器不设图形模式、机器保持固件遗留的文本模式，内核落到 VGA 文本控制台。脚本对头部校验和零影响（校验和只覆盖前三个字），找不到 tag 或尺寸不符时 fail-closed 不产出。
   - 状态：[X]
   - 详情：QEMU BIOS 腿（`-vga cirrus`）导出 `0xB8000` 显存逐格解码，25 行滚动内容与串口日志一致；默认 ISO 腿回归不变（`800x600x24 @ 0xFD000000`，`GfxConsole initialized`，`Entering Ring 3`）。该介质只在 BIOS/VGA 文本模式出字，UEFI 上退化为无帧缓冲分支。
+- **控制台接管时回放日志**
+  - 描述：`GfxConsole` 建立之前的日志只进了串口与 klog 环形缓冲，屏上历史从接管那一刻才开始 —— 无串口机器上早段整段缺失（ARM 侧尤其明显：帧缓冲控制台是唯一可见面）。Linux 的对应机制是 console 注册时按 `CON_PRINTBUFFER` 回放 log buffer。
+  - 方案：[klog/mod.rs](../../src/kernel/privileged/klog/mod.rs) 新增 `replay_to_console()`：在 `LOG_EMIT_LOCK` 内按偏移取环快照，锁外逐行交 `mirror_line`（不引入日志锁 → 控制台锁的嵌套边）；`gfx_console_init` 改为返回「是否真正接管到帧缓冲」，[display/mod.rs](../../src/kernel/privileged/driver/display/mod.rs) 只在为真时回放，避免接管失败时退回文本控制台把已实时显示过的行重复打一遍。
+  - 状态：[X]
+  - 详情：单测 4 例（多行按序/尾部半行留待下轮/整块无换行不交付/空输入）钉行切分口径，`console_replay_wiring_test` 钉接线与锁序；QEMU 文本腿回归确认无重复输出。**已知边界**：`disable_gfx_console_for_smp` 在 AP 启动前切断全部可见控制台镜像，多核机器上接管发生在 SMP 之后，回放不会触发（屏上输出也停在同一时刻）—— 该门控是否收窄另议。
 
 ### 待办
 - **真机黑屏二分（已定位到 ACPI 表项越读）**
   - 描述：目标机 BIOS、无串口。`edgine-text.iso` 在真机上把全部日志打到了 VGA 文本屏上，停在 `[ACPI] HPET: base=0xFED00000 ...` 之后、`Table scan complete` 之前，随后是 `GPF external=false idt_flag=false table=IDT index=0`（错误码 0 = 无段选择子）与两条 `[FREG] Rollback ... result=-1`。根因：RSDT/XSDT 表项数按 `length - 12` 计算，而表项从 36 字节表头之后开始 —— XSDT 越读 3 项 / RSDT 越读 6 项（24 字节）到表尾之后；QEMU 表尾恰为 0 被当空项跳过，真机表尾是固件残留，读出的"表指针"经 `phys_to_virt` 变成非规范地址，解引用即 GPF（错误码 0）。
   - 方案：① 表项数改由 `size_of::<SdtHeader>()`（36）计算并 `saturating_sub`，两处调用点（`find_madt` / `parse_all_tables`）统一；② 表指针与表长双重 fail-closed 校验（`table_ptr_plausible` / `table_len_plausible`：非零、不低页、整表不越直射区上界），不合格的条目跳过并 `klog_warn` 留痕；③ `parse_dmar` 改用 `phys_to_virt` 直射区别名（原实现直接按物理地址解引用，低半区恒等窗 K-1e 退役后必挂）；④ GPF 日志补 RIP/RSP/CS；⑤ 新增 `[ACPI] XSDT/RSDT length=N entries=M` 取证行。
   - 状态：[X]
-  - 详情：负控制 — 把表项数算式临时换回旧式后，`sdt_entry_count_counts_from_full_36_byte_header` 实测 `left: 6, right: 3` 真红，恢复后绿；QEMU 读数 `RSDT length=52 entries=4`（旧式会算成 10），文本腿与图形腿均照常到 `Entering Ring 3`。真机复测待用户烧录新介质。
-- **真机黑屏二分（等实测）**
-  - 描述：目标机 BIOS/UEFI 未知、无串口。已交付两张介质：默认 `edgine-x86_64.iso`（图形）与 `edgine-text.iso`（纯文本）。判据：文本介质屏上有字 = 内核在跑，问题在显示路径（帧缓冲探测/映射/缓存属性）；屏上无字 = 崩在 `kernel_init` 之前，或整机不是 BIOS 文本模式（UEFI）。
-  - 方案：真机分别试两张介质，按屏上最后一行里程碑定位；需要更细粒度时再加 COM1 排针或 PIT 蜂鸣器打点。
-  - 状态：[]
+  - 详情：负控制 — 把表项数算式临时换回旧式后，`sdt_entry_count_counts_from_full_36_byte_header` 实测 `left: 6, right: 3` 真红，恢复后绿；QEMU 读数 `RSDT length=52 entries=4`（旧式会算成 10），文本腿与图形腿均照常到 `Entering Ring 3`。真机复测待用户烧录新介质；判据：文本介质屏上有字 = 内核在跑（问题转到显示路径/缓存属性），屏上无字 = 崩在 `kernel_init` 之前或整机不是 BIOS 文本模式（UEFI）。
 - **帧缓冲缓存属性（WB → WC/UC）**
   - 描述：[mm/mod.rs](../../src/kernel/privileged/mm/mod.rs) 的 `map_framebuffer()` 以 `PRESENT|WRITABLE|GLOBAL` 建 2MB 大页，注释写"暂不配置 Write-Combining 不会阻止像素正常显示"。该判断依赖固件把显存区间 MTRR 声明为 UC：若目标机把该段留在默认 WB，写入会停在缓存里，扫描端永远看不到——现象正是"自检全过、屏幕全黑"（QEMU 因显存与宿主内存一致复现不出）。
   - 方案：先由文本介质确认内核确实跑过 `display_init`；确认后为帧缓冲别名建立 UC/WC 属性。现成 `map_huge_page` 对已存在的 2MB 项直接返回 `Ok(())` 不改旗标，需另加"改写既有巨页属性 + 局部 TLB 失效"原语，属 VMM 变更，单独立项。

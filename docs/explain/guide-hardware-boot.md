@@ -61,6 +61,8 @@ menuentry "Edgine" {
 
 **文本兜底控制台**：内核的可见输出面有三个，互斥派发（[console/mod.rs](../../src/kernel/privileged/console/mod.rs) 的 `mirror_line`）：帧缓冲上的 `GfxConsole` 一旦建立即接管；未建立时落到 [vga_text.rs](../../src/kernel/privileged/console/vga_text.rs) 的 VGA 文本控制台（`0xB8000` 直射别名，80x25，支持滚动与 panic 红底横幅）；两者都不可用则只剩串口。它初始化为 `kernel_init` 的第一条语句，早于 `klog_init`，因此 `klog` 自举一类的极早期崩溃也看得见；`gfx_console_init` 会把它 `supersede`，不重复绘制。文本控制台按 CP437 出字，非 ASCII（含中文日志）每个 UTF-8 序列折叠成一个 `?`——ASCII 部分（模块名、十六进制地址、`Entering Ring 3` 一类里程碑）完整可读。无串口机器上"黑屏"由此可二分：屏上有字 = 内核在跑，显示路径的问题；屏上无字 = 崩在 `kernel_init` 之前（或整机不在文本模式）。
 
+**接管时回放**：`GfxConsole` 建立时屏上是空的——接管之前已经写进串口和日志环形缓冲的行不会自己出现。`display_init` 在 `gfx_console_init` 返回「接管成功」后调 [klog::replay_to_console](../../src/kernel/privileged/klog/mod.rs)，把环里现存历史按行补画到屏上（等价于 Linux `fbcon` 接管时按 `CON_PRINTBUFFER` 回放 log buffer，见 [console/mod.rs](../../src/kernel/privileged/console/mod.rs)）；接管失败时**不**回放，否则 `mirror_line` 会退回文本控制台，把已实时显示过的行再打一遍。回放只在日志锁内取快照、锁外写控制台，与 `klog_output` 同口径。**边界**：AP 启动前 `disable_gfx_console_for_smp` 会切断整个可见控制台镜像（含文本控制台），多核机器上屏上输出停在这一刻——之后的日志（含接管与回放）只进串口；单核机器（`ap_count <= 1`）不受影响。
+
 诊断介质用 `make ARCH=x86_64 iso-text` 产出 `other/build/x86_64/edgine-text.iso`：GRUB 全程 `terminal_output console`、不加载 `gfxterm`，内核侧的类型 5 已被改写，装载器因此不设图形模式，机器保持固件遗留的 VGA 文本模式。该介质在 UEFI 上不会出字（UEFI 没有 VGA 文本模式），此时它退化为"无帧缓冲分支"，行为可预期但屏幕无输出。
 
 写入 USB 后，在目标机 BIOS/UEFI 启动菜单选择该 USB 设备即可。若要直接写入块设备：
