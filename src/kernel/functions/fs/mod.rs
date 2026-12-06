@@ -285,6 +285,11 @@ pub fn init() {
     static POLICY: FunctionsFsBackend = FunctionsFsBackend;
     let _ = register_fs_backend(&POLICY);
     install_filesystem_registry();
+    // DevFS 标准设备 (null/zero/console/tty/sgeg) 必须先注册: 生产启动当前不挂
+    // `/dev`, 但 P1 的 tty 引用计数要求 mount 后的 `/dev/tty` 能解析到真实设备.
+    // 不在此处挂载 —— 挂载点由 init/测试决定; 缺注册时 mount 成功也只会得到空目录.
+    crate::functions::fs::devfs::init_global();
+    crate::functions::fs::devfs::init();
     let _ = crate::functions::fs::vfs_poll_policy::register_default_vfs_poll_policy();
     let _ = register_egfs_fs(crate::functions::fs::egfs::entry::get_egfs());
     crate::functions::fs::egfs::entry::egfs_hotplug_register();

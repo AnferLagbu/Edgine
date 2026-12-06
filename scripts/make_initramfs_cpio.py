@@ -85,6 +85,9 @@ ARCHIVE_LAYOUT: tuple[tuple[str, str, str], ...] = (
     ("bin/ahci-wake", "file", "ahci-wake.flag"),
     # B-05: 基准探针标记；只有 bench 腿创建，普通启动缺失即跳过。
     ("bin/blk-bench", "file", "blk-bench.flag"),
+    # P1: 真实用户态 VT/tty 探针标记。只由 scripts/qemu_vt_test.sh 在重打 cpio
+    # 前创建；普通启动缺失即跳过，init 不挂测试专用 devfs。
+    ("bin/vt-ioctl", "file", "vt-ioctl.flag"),
     ("bin/eash", "file", "eash.bin"),
     ("bin/proctest", "file", "proctest.bin"),
     ("bin/exectest", "file", "exectest.bin"),

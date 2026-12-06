@@ -170,7 +170,7 @@ impl GfxConsole {
     /// 以帧缓冲尺寸与字体创建控制台（不持有帧缓冲）
     ///
     /// # Panics
-    /// 网格或行缓冲分配失败时 panic; 运行期按需创建 VT 应使用 [`Self::try_new`].
+    /// 网格或行缓冲分配失败时 panic; 运行期按需创建 VT 应使用 `Self::try_new`.
     #[must_use]
     pub fn new(width: u32, height: u32, font: &'static Font) -> Self {
         Self::try_new(width, height, font).expect("GfxConsole 缓冲区分配失败")

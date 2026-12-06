@@ -34,6 +34,7 @@
 - **启动只分配 VT 1**：其余 VT 首次切换或显式申请时才创建 `GfxConsole`（文本网格 + 行缓冲）；网格与行缓冲都走 `try_reserve`，失败返回失败并保持槽位空闲，不把用户触发的分配失败升级为 panic。
 - **编号稳定**：分配期间不重排编号；`VT_ACTIVATE`（ioctl `0x5606`）只激活已分配号，未分配返回 `ENXIO`，不触发懒分配。P1 的键盘 `Ctrl+Alt+F1..F12` 作为策略例外，可按需创建目标 VT。
 - **释放**：`/dev/tty` 与 `/dev/console` 每次 open 锁定 active VT 并递增引用，最后一次 close/drop 递减；只有**曾被 tty 打开过**、非 active 且计数归零的槽位才在锁外析构回收，键盘懒创建但从未打开的 VT 保留其文本网格。VT 1 永不释放，0 号 dummy 不参与。
+- **DevFS 前置**：标准设备（`null/zero/console/tty/sgeg`）在 `functions::fs::init` 注册；生产启动当前仍不挂 `/dev`。真实用户态验证由测试专用 init 探针把 devfs 挂到 `/dev`，`open("/dev/tty")` → `VT_ACTIVATE(1)` → close → 再 `VT_ACTIVATE(2)=ENXIO`，证明确实回收了 VT2；普通启动无探针标记，不执行该挂载。
 - **渲染资源**：字体是全局静态引用，所有 VT 共享；P1 每个 VT 暂持独立行缓冲（16 个约 80 KiB），P2 再把渲染器收敛为单实例。VT 的 RAM 网格是切回时重绘的唯一真源。
 - **滚动历史**：P1 不做 scrollback；P2 单独设预算，不能按「16 × N 屏」无条件预分配。
 - **键盘**：`Ctrl+Alt+F1..F12` 直达 VT 1..12；13..16 用 `Alt+Left/Right` 在 1..16 首尾循环，或由 `VT_ACTIVATE` 显式激活，不硬凑 F13..F16。

@@ -960,10 +960,11 @@ if [ "$MODE" = "full" ]; then
             err "QEMU 双架构启动测试失败 (exit=$QEMU_RC, 全量输出见 $QEMU_EVIDENCE)"
         fi
 
-        # P1 VT 键盘切换腿: ISO 由上一子腿的 boot_module_iso_x86 重建, 此处直接真启动
-        # 送 Ctrl+Alt+F2 / F1, 断言串口出现 `[VT] switch: active=2` 与 `active=1`.
-        # 该腿覆盖「IDT IRQ1 + IOAPIC 路由 + 键盘扫描码 + softirq + 懒分配 VT2」整链,
-        # 单靠 qemu_boot_test 的启动里程碑无法发现键盘 IRQ 未接线.
+        # P1 VT 腿: 键盘 Ctrl+Alt+F2/F1 覆盖「IDT IRQ1 + IOAPIC 路由 + 扫描码 +
+        # softirq + 懒分配 VT2」整链; 同一 VM 内再跑真实用户态探针:
+        # init 把 devfs 挂到 /dev, open /dev/tty 绑定 VT2 → VT_ACTIVATE(1) →
+        # close 回收 → 再 VT_ACTIVATE(2) 得 ENXIO。单靠 qemu_boot_test 的启动
+        # 里程碑无法发现键盘 IRQ 未接线, 也无法证明 tty 引用计数/回收真的发生.
         VT_EVIDENCE="$EVIDENCE_DIR/audit_qemu_vt.log"
         set +e
         VT_OUT=$("$PROJECT_ROOT/scripts/qemu_vt_test.sh" 2>&1)
@@ -973,9 +974,9 @@ if [ "$MODE" = "full" ]; then
         printf '%s\n' "$VT_OUT" | tail -6
         printf '   全量输出: %s\n' "$VT_EVIDENCE"
         if [ "$VT_RC" -eq 0 ]; then
-            ok "QEMU VT 键盘切换: Ctrl+Alt+F2/F1 + Alt+Right/Left 循环通过 (P1)"
+            ok "QEMU VT 键盘切换 + 真实用户态 /dev/tty/ioctl 通过 (P1)"
         else
-            err "QEMU VT 键盘切换失败 (exit=$VT_RC, 全量输出见 $VT_EVIDENCE)"
+            err "QEMU VT 键盘/用户态 tty 切换失败 (exit=$VT_RC, 全量输出见 $VT_EVIDENCE)"
         fi
 
         # K-07a: 线程组判据的固定轮次压力 (专项脚本 scripts/thread_stress_test.sh).

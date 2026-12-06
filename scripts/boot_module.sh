@@ -27,7 +27,9 @@ boot_module_build_nolockdep() {
 
 # x86_64: 组 GRUB module2 ISO (multiboot2 kernel.bin + module2 cpio),
 # 产出 other/build/x86_64/boot_module.iso。
+# 可选参数 $1 = 输出路径 (测试腿用独立 ISO, 避免覆盖共享 boot_module.iso).
 boot_module_iso_x86() {
+    local out="${1:-other/build/x86_64/boot_module.iso}"
     local idir="other/build/boot_module_isodir"
     rm -rf "$idir"; mkdir -p "$idir/boot/grub"
     cp other/build/x86_64/kernel.bin "$idir/boot/kernel.bin" || return 1
@@ -46,7 +48,7 @@ menuentry "Edgine" {
 }
 GEOF
     command -v grub2-mkrescue >/dev/null 2>&1 || return 1
-    grub2-mkrescue -o other/build/x86_64/boot_module.iso "$idir" >/dev/null 2>&1
+    grub2-mkrescue -o "$out" "$idir" >/dev/null 2>&1
 }
 
 # 引导产物路径 (x86_64 = GRUB ISO; aarch64 = arm64 Image)。

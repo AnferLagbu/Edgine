@@ -21,6 +21,9 @@ use userlib::sys::{
 // 仅 x86_64 探针用到的匿名映射标志; aarch64 无 MM-01 e2e 腿, 分列以免未用导入告警.
 #[cfg(target_arch = "x86_64")]
 use userlib::sys::{MAP_ANONYMOUS, MAP_PRIVATE};
+// 仅 x86_64 的 VT 用户态探针用到: 测试专用 devfs 挂载 + tty ioctl.
+#[cfg(target_arch = "x86_64")]
+use userlib::sys::{fs_mount, fs_unmount, ioctl};
 // 仅 x86_64 探针 (ipv6_udp_probe / udp_connect_probe / mcast_probe / udp_echo_probe) 用到的
 // UDP 与组播成员管理 ABI; aarch64 无对应 NIC/RA/注帧环境, 故按架构分列以免未用导入告警.
 #[cfg(target_arch = "x86_64")]
@@ -74,6 +77,11 @@ pub extern "C" fn _start() -> ! {
     // 同时用 MAP_PRIVATE 负测试锁 COW 隔离. 须在 switch_root 前完成, 不依赖文件.
     #[cfg(target_arch = "x86_64")]
     anon_shared_probe();
+    // P1: 真实用户态 tty/VT_ACTIVATE 探针。标记只在 qemu_vt_test.sh 重打 cpio
+    // 时注入；须在 switch_root 前跑，标记文件才在引导根可见。它等键盘先切到
+    // VT2，再走 open("/.../tty") → VT_ACTIVATE(1) → close 回收的完整用户路径。
+    #[cfg(target_arch = "x86_64")]
+    vt_user_probe();
     // ── D5-h: Linux 式 switch_root (须在所有探针之前) ──────────────────────
     // 带盘时把视图根从引导根 (ramfs) pivot 到磁盘真实根 /disk, 此后下方所有
     // 探针的路径都落到 EGFS; 无盘时打印 SKIP, 探针仍在引导根下跑 (既有腿不变).
@@ -322,6 +330,98 @@ fn switch_root_probe() {
     print("[SWROOT] PASS: pivot to /disk, read /init bytes=");
     print_dec(i64::from(n));
     print_char(b'\n');
+}
+
+/// P1: 真实用户态 VT/tty 探针 (仅 x86_64, 仅测试载荷).
+///
+/// 生产启动目前不挂 `/dev`; 测试载荷在这里把 devfs 挂到真实 `/dev`, 不改变
+/// 产品启动路径. 序列必须由 QEMU monitor 先按 `Ctrl+Alt+F2` 建出并激活 VT2:
+/// 1. open `/dev/tty` —— `DevFS` 在 active VT2 上取一次 tty 引用;
+/// 2. `VT_ACTIVATE(1)` —— 真实用户态 ioctl 切回 VT1;
+/// 3. close —— 归还 VT2 引用, 触发非 active 槽位回收;
+/// 4. 在 VT1 上再 open, `VT_ACTIVATE(2)` 必须返回 `ENXIO` —— 证明确实回收了.
+///
+/// 若第 3 步没有回收, 第 4 步会成功切到 VT2 (rc=0), 探针 FAIL.
+#[cfg(target_arch = "x86_64")]
+fn vt_user_probe() {
+    const VT_ACTIVATE: u64 = 0x5606;
+    const ENXIO: i32 = 6;
+    const PROBE_MOUNT: &[u8] = b"/dev\0";
+    const PROBE_TTY: &[u8] = b"/dev/tty\0";
+
+    if !file_present(b"/bin/vt-ioctl\0") {
+        return;
+    }
+
+    println("[VT-USER] ready");
+    // 等 host monitor 看到 ready 后送 Ctrl+Alt+F2. 4s 覆盖 monitor 连接/命令延迟;
+    // 只存在于测试 cpio, 普通启动不会走这里.
+    let req = Timespec {
+        tv_sec: 4,
+        tv_nsec: 0,
+    };
+    let _ = nanosleep(&req);
+
+    let mkdir_rc = fs_mkdir(PROBE_MOUNT);
+    if mkdir_rc != 0 && mkdir_rc != -EEXIST {
+        print("[VT-USER] FAIL: mkdir rc=");
+        print_dec(i64::from(mkdir_rc));
+        print_char(b'\n');
+        return;
+    }
+    let mount_rc = fs_mount(b"none\0", PROBE_MOUNT, b"devfs\0", b"defaults\0");
+    if mount_rc != 0 {
+        print("[VT-USER] FAIL: mount devfs rc=");
+        print_dec(i64::from(mount_rc));
+        print_char(b'\n');
+        return;
+    }
+
+    // 此时 active 必须是 VT2 (由 monitor 刚切过去), 否则后续回收断言无意义.
+    let fd2 = fs_open(PROBE_TTY, O_RDWR, 0);
+    if fd2 < 0 {
+        print("[VT-USER] FAIL: open tty on VT2 rc=");
+        print_dec(i64::from(fd2));
+        print_char(b'\n');
+        return;
+    }
+    print("[VT-USER] open vt2 fd=");
+    print_dec(i64::from(fd2));
+    print_char(b'\n');
+
+    let to_vt1 = ioctl(fd2, VT_ACTIVATE, 1);
+    print("[VT-USER] activate(1)=");
+    print_dec(i64::from(to_vt1));
+    print_char(b'\n');
+
+    let close2 = fs_close(fd2);
+    print("[VT-USER] close vt2=");
+    print_dec(i64::from(close2));
+    print_char(b'\n');
+
+    let fd1 = fs_open(PROBE_TTY, O_RDWR, 0);
+    if fd1 < 0 {
+        print("[VT-USER] FAIL: open tty on VT1 rc=");
+        print_dec(i64::from(fd1));
+        print_char(b'\n');
+        return;
+    }
+    let to_vt2 = ioctl(fd1, VT_ACTIVATE, 2);
+    print("[VT-USER] activate(2)=");
+    print_dec(i64::from(to_vt2));
+    print(" (expect ");
+    print_dec(i64::from(-ENXIO));
+    print(")\n");
+    let _ = fs_close(fd1);
+
+    // 卸载测试挂载点; 失败只影响清理, 不篡改上面的判据.
+    let _ = fs_unmount(PROBE_MOUNT);
+
+    if to_vt1 == 0 && close2 == 0 && to_vt2 == -ENXIO {
+        println("[VT-USER] PASS: tty open/VT_ACTIVATE/close-reap");
+    } else {
+        println("[VT-USER] FAIL: VT_ACTIVATE(1) or close-reap mismatch");
+    }
 }
 
 /// B-04.2: 若引导载荷带 `/bin/ahci-wake` 标记，fork 一个用户进程做块 I/O。

@@ -4,9 +4,13 @@
 #
 # 验证: Ctrl+Alt+F2 从 VT 1 切到按需创建的 VT 2, Ctrl+Alt+F1 切回 VT 1;
 #       Alt+Right 再进入 VT 2/3, Alt+Left 回到 VT 2/1.
-# 判据: 串口出现 `[VT] switch: active=2`、`active=3` 与 `active=1`.
+# 另加 P1 真实用户态腿 (默认开启, VT_USER_PROBE=0 可退回纯键盘):
+#       init 把 devfs 挂到 `/dev`, open `/dev/tty` 绑定 VT2 →
+#       ioctl(VT_ACTIVATE, 1) 切回 → close 回收 VT2 → 再 VT_ACTIVATE(2) 得 ENXIO.
+# 判据: 串口出现 `[VT] switch: active=2`、`active=3` 与 `active=1`,
+#       以及 `[VT-USER] PASS`.
 #
-# 依赖: qemu-system-x86_64、python3、other/build/x86_64/edgine.iso.
+# 依赖: qemu-system-x86_64、python3、grub2-mkrescue、make.
 # 用法: ./scripts/qemu_vt_test.sh
 # ============================================================================
 
@@ -14,20 +18,61 @@ set -euo pipefail
 
 PROJECT_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$PROJECT_ROOT"
+source scripts/boot_module.sh
 
 ISO="other/build/x86_64/edgine.iso"
+TEST_ISO="other/build/x86_64/edgine-vt-test.iso"
 LOG="other/build/log/qemu_vt_x86_64.log"
 MON="/tmp/edgine_vt_${$}.mon"
 QEMU_PID=""
+USER_PROBE="${VT_USER_PROBE:-1}"
+CPIO="other/build/x86_64/user/initramfs.cpio"
+FLAG="other/build/x86_64/user/vt-ioctl.flag"
+CPIO_DIRTY=0
+
+restore_cpio() {
+    if [ "$CPIO_DIRTY" = 1 ]; then
+        rm -f "$FLAG"
+        python3 scripts/make_initramfs_cpio.py --arch x86_64 \
+            --src other/build/x86_64/user --out "$CPIO" >/dev/null 2>&1 || true
+        CPIO_DIRTY=0
+    fi
+}
 
 cleanup() {
     if [ -n "$QEMU_PID" ] && kill -0 "$QEMU_PID" 2>/dev/null; then
         kill "$QEMU_PID" 2>/dev/null || true
         wait "$QEMU_PID" 2>/dev/null || true
     fi
-    rm -f "$MON"
+    restore_cpio
+    rm -f "$MON" "$TEST_ISO"
 }
 trap cleanup EXIT INT TERM
+
+if [ "$USER_PROBE" = 1 ]; then
+    # 测试 ISO 不覆盖出货 edgine.iso: 用 boot_module.sh 的独立 ISO 路径,
+    # 并在打包后立刻把 cpio 恢复成不含探针标记的版本.
+    echo "-> 构建含用户态 VT 探针的测试 ISO"
+    if ! make ARCH=x86_64 all user >/tmp/edgine_vt_build.log 2>&1; then
+        echo "构建失败; 见 /tmp/edgine_vt_build.log" >&2
+        tail -20 /tmp/edgine_vt_build.log >&2
+        exit 1
+    fi
+    mkdir -p other/build/x86_64/user
+    : > "$FLAG"
+    CPIO_DIRTY=1
+    if ! python3 scripts/make_initramfs_cpio.py --arch x86_64 \
+        --src other/build/x86_64/user --out "$CPIO" >/tmp/edgine_vt_cpio.log 2>&1; then
+        echo "重打 cpio 失败; 见 /tmp/edgine_vt_cpio.log" >&2
+        exit 1
+    fi
+    if ! boot_module_iso_x86 "$TEST_ISO"; then
+        echo "测试 ISO 组包失败" >&2
+        exit 1
+    fi
+    ISO="$TEST_ISO"
+    restore_cpio
+fi
 
 if [ ! -f "$ISO" ]; then
     echo "缺少 $ISO; 先跑 make ARCH=x86_64 iso" >&2
@@ -39,7 +84,24 @@ command -v python3 >/dev/null || { echo "缺少 python3" >&2; exit 1; }
 mkdir -p "$(dirname "$LOG")"
 rm -f "$LOG" "$MON"
 
-echo "-> 启动 QEMU (VT 键盘切换)"
+wait_marker() {
+    local marker="$1"
+    local timeout_s="$2"
+    for _ in $(seq 1 $((timeout_s * 10))); do
+        if grep -q "$marker" "$LOG" 2>/dev/null; then
+            return 0
+        fi
+        if ! kill -0 "$QEMU_PID" 2>/dev/null; then
+            echo "QEMU 提前退出; 见 $LOG 与 /tmp/edgine_vt_qemu.out" >&2
+            return 1
+        fi
+        sleep 0.1
+    done
+    echo "等待 '$marker' 超时 (${timeout_s}s)" >&2
+    return 1
+}
+
+echo "-> 启动 QEMU (VT 键盘切换 + 用户态 tty/ioctl)"
 qemu-system-x86_64 \
     -serial "file:${LOG}" \
     -display none \
@@ -50,28 +112,19 @@ qemu-system-x86_64 \
     >/tmp/edgine_vt_qemu.out 2>&1 &
 QEMU_PID=$!
 
-# 等控制台接管完成再送键, 避免 IRQ1 尚未接线时按键丢失.
-for _ in $(seq 1 300); do
-    if grep -q "GfxConsole initialized" "$LOG" 2>/dev/null; then
-        break
-    fi
-    if ! kill -0 "$QEMU_PID" 2>/dev/null; then
-        echo "QEMU 提前退出; 见 $LOG 与 /tmp/edgine_vt_qemu.out" >&2
-        exit 1
-    fi
-    sleep 0.1
-done
-if ! grep -q "GfxConsole initialized" "$LOG" 2>/dev/null; then
-    echo "等待 GfxConsole initialized 超时" >&2
-    exit 1
-fi
+marker_count() {
+    local marker="$1"
+    grep -c "$marker" "$LOG" 2>/dev/null || true
+}
 
-python3 - "$MON" <<'PY'
+# 单次 QEMU monitor 按键. 每次重连是幂等的; 连接失败直接返回 1.
+send_key() {
+    python3 - "$MON" "$1" <<'PY'
 import socket
 import sys
 import time
 
-path = sys.argv[1]
+path, key = sys.argv[1], sys.argv[2]
 for _ in range(200):
     try:
         s = socket.socket(socket.AF_UNIX)
@@ -81,20 +134,78 @@ for _ in range(200):
         time.sleep(0.05)
 else:
     raise SystemExit("连接 QEMU monitor 超时")
-
-def send(cmd: str) -> None:
-    s.sendall((cmd + "\n").encode())
-    time.sleep(1.2)
-
-send("sendkey ctrl-alt-f2")
-send("sendkey ctrl-alt-f1")
-# Alt+Left/Right 循环: VT1 -> VT2 -> VT3 -> VT2 -> VT1, 覆盖 13..16 同一循环路径.
-send("sendkey alt-right")
-send("sendkey alt-right")
-send("sendkey alt-left")
-send("sendkey alt-left")
+s.sendall((key + "\n").encode())
+time.sleep(0.2)
 s.close()
 PY
+}
+
+# 发一个键并等**新增**的 active=N 日志; 固定 sleep 在 loaded CI 上会丢键,
+# 这里以日志计数为握手, 未出现就重发 (同目标键重发在已切换后是 no-op).
+send_key_wait() {
+    local key="$1"
+    local marker="$2"
+    local timeout_s="${3:-8}"
+    local attempts="${4:-5}"
+    local baseline
+    baseline=$(marker_count "$marker")
+    local attempt=0
+    while [ "$attempt" -lt "$attempts" ]; do
+        if ! send_key "$key"; then
+            echo "发送 $key 失败" >&2
+            return 1
+        fi
+        local waited=0
+        while [ "$waited" -lt $((timeout_s * 10)) ]; do
+            if [ "$(marker_count "$marker")" -gt "$baseline" ]; then
+                return 0
+            fi
+            if ! kill -0 "$QEMU_PID" 2>/dev/null; then
+                echo "QEMU 提前退出; 见 $LOG 与 /tmp/edgine_vt_qemu.out" >&2
+                return 1
+            fi
+            sleep 0.1
+            waited=$((waited + 1))
+        done
+        attempt=$((attempt + 1))
+        echo "  重发 $key (未观察到 $marker)" >&2
+    done
+    return 1
+}
+
+if [ "$USER_PROBE" = 1 ]; then
+    # 用户态探针先等 host 看到 ready 再送键, 避免 IRQ1 尚未接线时按键丢失.
+    wait_marker "\[VT-USER\] ready" 30
+    send_key_wait "sendkey ctrl-alt-f2" "\[VT\] switch: active=2" 8 5 || {
+        echo "用户态探针前 Ctrl+Alt+F2 未能激活 VT2" >&2
+        grep -a "\[VT" "$LOG" >&2 || true
+        exit 1
+    }
+    wait_marker "\[VT-USER\] PASS" 25
+else
+    # 纯键盘腿: 等控制台接管完成再送键.
+    wait_marker "GfxConsole initialized" 30
+fi
+
+send_key_wait "sendkey ctrl-alt-f2" "\[VT\] switch: active=2" 8 5 || {
+    echo "Ctrl+Alt+F2 未能激活 VT2" >&2; exit 1;
+}
+send_key_wait "sendkey ctrl-alt-f1" "\[VT\] switch: active=1" 8 5 || {
+    echo "Ctrl+Alt+F1 未能切回 VT1" >&2; exit 1;
+}
+# Alt+Left/Right 循环: VT1 -> VT2 -> VT3 -> VT2 -> VT1, 覆盖 13..16 同一循环路径.
+send_key_wait "sendkey alt-right" "\[VT\] switch: active=2" 8 5 || {
+    echo "Alt+Right 未能进入 VT2" >&2; exit 1;
+}
+send_key_wait "sendkey alt-right" "\[VT\] switch: active=3" 8 5 || {
+    echo "Alt+Right 未能进入 VT3" >&2; exit 1;
+}
+send_key_wait "sendkey alt-left" "\[VT\] switch: active=2" 8 5 || {
+    echo "Alt+Left 未能回到 VT2" >&2; exit 1;
+}
+send_key_wait "sendkey alt-left" "\[VT\] switch: active=1" 8 5 || {
+    echo "Alt+Left 未能回到 VT1" >&2; exit 1;
+}
 
 sleep 1
 if ! grep -q "\[VT\] switch: active=2" "$LOG" \
@@ -103,6 +214,16 @@ if ! grep -q "\[VT\] switch: active=2" "$LOG" \
     echo "VT 切换判据失败:" >&2
     grep -a "\[VT\]" "$LOG" >&2 || true
     exit 1
+fi
+if [ "$USER_PROBE" = 1 ]; then
+    if ! grep -q "\[VT-USER\] PASS" "$LOG" \
+        || ! grep -q "\[VT-USER\] activate(1)=0" "$LOG" \
+        || ! grep -q "\[VT-USER\] activate(2)=-6" "$LOG"; then
+        echo "VT 用户态 tty/ioctl 判据失败:" >&2
+        grep -a "\[VT-USER\]" "$LOG" >&2 || true
+        exit 1
+    fi
+    echo "✓ VT 用户态 tty/ioctl 通过: open VT2 → activate(1) → close-reap → activate(2)=ENXIO"
 fi
 
 echo "✓ VT 键盘切换通过: Ctrl+Alt+F2/F1 + Alt+Right/Left 循环"
