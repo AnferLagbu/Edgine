@@ -650,15 +650,42 @@ use alloc::sync::Arc;
 pub struct DevFsInode {
     dev_type: u8,
     mount_idx: u32,
+    /// 打开 `/dev/tty`/`/dev/console` 时锁定的 VT; 最后 close/drop 归还.
+    vt_ref: Option<u8>,
 }
 
 impl DevFsInode {
-    /// 构造设备文件 Inode。
+    /// 构造设备文件 Inode (路径解析/元数据查询, 不持有 tty 引用).
     #[must_use]
     pub fn new(dev_type: u8, mount_idx: u32) -> Self {
         Self {
             dev_type,
             mount_idx,
+            vt_ref: None,
+        }
+    }
+
+    /// 构造已打开的 tty 设备 Inode: 锁定当前 active VT 并持有一次引用.
+    ///
+    /// 只有 `fs_open` 调用本构造; `fs_resolve_inode` 等短生命周期查询走
+    /// [`DevFsInode::new`], 否则会把元数据查询误记成 tty 打开.
+    fn new_opened(dev_type: u8, mount_idx: u32) -> Self {
+        let vt_ref = match DevKind::from_u8(dev_type) {
+            Some(DevKind::Tty | DevKind::Console) => crate::privileged::console::vt_open(),
+            _ => None,
+        };
+        Self {
+            dev_type,
+            mount_idx,
+            vt_ref,
+        }
+    }
+}
+
+impl Drop for DevFsInode {
+    fn drop(&mut self) {
+        if let Some(vt) = self.vt_ref {
+            crate::privileged::console::vt_close(vt);
         }
     }
 }
@@ -709,6 +736,13 @@ impl Inode for DevFsInode {
         false
     }
 
+    fn is_terminal(&self) -> bool {
+        matches!(
+            DevKind::from_u8(self.dev_type),
+            Some(DevKind::Tty | DevKind::Console)
+        )
+    }
+
     fn set_times(&self, _atime: u64, _mtime: u64, _pwm: u64) -> KernelResult<()> {
         // DevFS: 设备文件, 无时间戳
         Ok(())
@@ -755,7 +789,7 @@ impl FileSystem for DevfsData {
         _subject: SubjectId,
     ) -> KernelResult<Arc<dyn Inode>> {
         match self.open(rel_path) {
-            Some((_index, dev_type)) => Ok(Arc::new(DevFsInode::new(dev_type, 0))),
+            Some((_index, dev_type)) => Ok(Arc::new(DevFsInode::new_opened(dev_type, 0))),
             None => Err(KernelError::FileNotFound),
         }
     }

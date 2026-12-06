@@ -25,12 +25,26 @@ use super::gfx_console::GfxConsole;
 use crate::privileged::driver::Font;
 use crate::privileged::irq::{self, SoftirqVec};
 use crate::privileged::sync::OnceLock;
+use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, Ordering};
 
 /// 用户可见 VT 的最大编号 (1..=16).
 pub(crate) const MAX_VTS: u8 = 16;
 
 /// 槽位总数: 0 号 dummy + 16 个用户 VT.
 pub(crate) const VT_SLOTS: usize = MAX_VTS as usize + 1;
+
+/// 当前 active VT 的无锁快照 — 键盘 IRQ 只读此值, 不取 VT 表锁.
+static ACTIVE_VT: AtomicU8 = AtomicU8::new(0);
+
+/// 每个 VT 的 tty 打开计数 — open 在 `fs_open` 侧递增, 最后一次 close 递减.
+static VT_USERS: [AtomicU16; VT_SLOTS] = [const { AtomicU16::new(0) }; VT_SLOTS];
+
+/// 每个 VT 是否曾被 tty 打开过 — 只有被打开过的槽位才允许按计数回收.
+///
+/// 键盘懒创建的 VT 没有 tty 引用时也必须保留其文本网格; 若不区分
+/// 「从未打开」与「打开后全部关闭」, 一次切换就会把仍在跑的 shell 用的
+/// VT 当成空槽回收.
+static VT_EVER_OPENED: [AtomicBool; VT_SLOTS] = [const { AtomicBool::new(false) }; VT_SLOTS];
 
 /// 创建新 VT 所需的几何信息 (宽、高、字体).
 #[derive(Clone, Copy)]
@@ -86,6 +100,11 @@ impl VtTable {
     }
 }
 
+/// 当前 active VT 编号; 0 表示控制台尚未安装.
+pub(crate) fn active() -> u8 {
+    ACTIVE_VT.load(Ordering::Acquire)
+}
+
 /// 把启动控制台装进 VT 1 — 调用方随后经 `with_console(resume)` 认领显示.
 ///
 /// 只做槽位安放, 不取帧缓冲锁; 这样 `display_init` 可以在帧缓冲锁外调用.
@@ -99,6 +118,8 @@ pub(crate) fn install_boot(console: GfxConsole) {
     let mut table = super::GFX_CONSOLE.lock();
     table.slots[1] = Some(Vt { console });
     table.active = 1;
+    VT_EVER_OPENED[1].store(false, Ordering::Release);
+    ACTIVE_VT.store(1, Ordering::Release);
 }
 
 /// 注册 VT 切换 softirq — 只在启动期调用一次.
@@ -138,10 +159,92 @@ pub(crate) fn switch(target: u8) -> bool {
         let mut table = super::GFX_CONSOLE.lock();
         if table.slots[target as usize].is_none() {
             table.slots[target as usize] = Some(Vt { console });
+            // 新槽位从未被 tty 打开; 清掉上一轮回收留下的历史标记.
+            VT_EVER_OPENED[target as usize].store(false, Ordering::Release);
         }
     }
 
-    activate(target)
+    let ok = activate(target);
+    if ok {
+        reap_free();
+    }
+    ok
+}
+
+/// 只激活已分配的 VT, 不做懒分配 — 供 `VT_ACTIVATE` ioctl 使用.
+///
+/// 返回 `false` 表示目标越界、未分配或帧缓冲不可用; 调用方保持当前 VT.
+pub(crate) fn switch_existing(target: u8) -> bool {
+    if target == 0 || target > MAX_VTS {
+        return false;
+    }
+    {
+        let table = super::GFX_CONSOLE.lock();
+        if table.slots[target as usize].is_none() {
+            return false;
+        }
+    }
+    let ok = activate(target);
+    if ok {
+        reap_free();
+    }
+    ok
+}
+
+/// tty open 时锁定当前 active VT, 返回其编号; 未安装控制台时返回 `None`.
+///
+/// 计数只在打开期间持有; `/dev/tty` 与 `/dev/console` 的 `DevFsInode`
+/// 在最后一次 close/drop 时经 [`release`] 归还.
+pub(crate) fn acquire_active() -> Option<u8> {
+    // 与 reap_free/activate 共用 VT 表锁: 打开只能绑定 active 槽位, 回收只动
+    // 非 active 槽位, 两者因此不会互相把对方刚拿到的引用/槽位抽走.
+    let table = super::GFX_CONSOLE.lock();
+    let vt = table.active;
+    if vt == 0 || vt > MAX_VTS {
+        return None;
+    }
+    let slot = &VT_USERS[vt as usize];
+    slot.try_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_add(1))
+        .ok()?;
+    VT_EVER_OPENED[vt as usize].store(true, Ordering::Release);
+    Some(vt)
+}
+
+/// tty close 时归还引用; 非 active 且计数归零的槽位随后被回收.
+pub(crate) fn release(vt: u8) {
+    if vt == 0 || vt > MAX_VTS {
+        return;
+    }
+    let slot = &VT_USERS[vt as usize];
+    let _ = slot.try_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1));
+    reap_free();
+}
+
+/// 回收非 active、无 tty 引用且非 VT1 的槽位.
+///
+/// 用 `try_lock`: close/drop 可能发生在已持控制台锁的路径上, 此处宁可
+/// 留到下一次切换再回收, 也不在 Drop 中自旋死锁. 被摘出的 `Vt` 在锁外
+/// 析构, 避免在驱动锁 (level 13) 内取内核堆锁 (level 2).
+fn reap_free() {
+    let mut removed: [Option<Vt>; VT_SLOTS] = core::array::from_fn(|_| None);
+    {
+        let Some(mut table) = super::GFX_CONSOLE.try_lock() else {
+            return;
+        };
+        let active = table.active as usize;
+        for idx in 2..=MAX_VTS as usize {
+            if idx == active {
+                continue;
+            }
+            if VT_USERS[idx].load(Ordering::Acquire) == 0
+                && VT_EVER_OPENED[idx].load(Ordering::Acquire)
+            {
+                removed[idx] = table.slots[idx].take();
+            }
+        }
+    }
+    // removed 在锁外析构: GfxConsole 的 Vec 释放会取内核堆锁.
+    drop(removed);
 }
 
 /// 在 VT 表锁内完成 suspend/resume 与 active 切换.
@@ -169,13 +272,34 @@ fn activate(target: u8) -> bool {
         new_console.resume(fb);
     }
     table.active = target;
+    ACTIVE_VT.store(target, Ordering::Release);
     true
+}
+
+/// 循环切换目标: 1..=16 首尾相接, 供 Alt+Left/Right 使用.
+fn cycle_target(delta: i8) -> u8 {
+    let current = match active() {
+        0 => 1,
+        vt => vt,
+    };
+    if delta < 0 {
+        if current <= 1 { MAX_VTS } else { current - 1 }
+    } else if current >= MAX_VTS {
+        1
+    } else {
+        current + 1
+    }
 }
 
 /// softirq 入口: 取走 IRQ 侧写入的目标号并执行切换.
 fn console_softirq() {
-    let Some(target) = crate::privileged::driver::input::take_pending_vt() else {
+    let Some(request) = crate::privileged::driver::input::take_pending_vt() else {
         return;
+    };
+    let target = match request {
+        crate::privileged::driver::input::VT_CYCLE_PREV => cycle_target(-1),
+        crate::privileged::driver::input::VT_CYCLE_NEXT => cycle_target(1),
+        vt => vt,
     };
     if switch(target) {
         crate::klog_info!(Driver, "[VT] switch: active={}", target);

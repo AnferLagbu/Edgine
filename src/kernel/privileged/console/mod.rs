@@ -81,6 +81,36 @@ pub fn gfx_console_init(console: GfxConsole) -> bool {
     ready
 }
 
+/// 用户可见 VT 的最大编号 (1..=16).
+#[must_use]
+pub const fn vt_capacity() -> u8 {
+    vt::MAX_VTS
+}
+
+/// `/dev/tty` 或 `/dev/console` 打开时锁定当前 active VT 的引用.
+///
+/// 返回本次打开绑定的 VT 编号; 控制台尚未安装时返回 `None`. 调用方必须在
+/// 文件对象最后一次关闭时用 [`vt_close`] 归还同一个编号.
+#[must_use]
+pub fn vt_open() -> Option<u8> {
+    vt::acquire_active()
+}
+
+/// 归还一次 [`vt_open`] 取得的 VT 引用.
+///
+/// 非 active 且计数归零的槽位会被回收; VT 1 永不释放.
+pub fn vt_close(vt: u8) {
+    vt::release(vt);
+}
+
+/// 只激活已分配的 VT (不做懒分配), 供 `VT_ACTIVATE` ioctl 使用.
+///
+/// 返回 `false` 表示编号越界、目标未分配或帧缓冲不可用; 当前 VT 保持不变.
+#[must_use]
+pub fn vt_activate(target: u8) -> bool {
+    vt::switch_existing(target)
+}
+
 /// 安全访问 `GfxConsole` (闭包形式).
 ///
 /// 先取控制台锁拿到唯一 `&mut GfxConsole`, 再在**帧缓冲锁内**取得

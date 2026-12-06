@@ -84,6 +84,13 @@ pub trait File: Send + Sync + 'static {
     /// 对象类型 (`fstat` 的 `st_mode` 派生 + `/proc` 展示).
     fn file_type(&self) -> VfsFileType;
 
+    /// 是否为终端设备对象 (`/dev/tty` / `/dev/console`).
+    ///
+    /// `VT_ACTIVATE` 等 tty 专属 ioctl 用它拒绝普通文件/设备的误用.
+    fn is_terminal(&self) -> bool {
+        false
+    }
+
     /// 名字/描述 (默认无名; socket 等对象可给出 `socket:[ino]` 形态).
     fn name(&self) -> Option<&str> {
         None
@@ -191,6 +198,10 @@ impl File for RegularFile {
 
     fn file_type(&self) -> VfsFileType {
         self.file_type
+    }
+
+    fn is_terminal(&self) -> bool {
+        self.inode.is_terminal()
     }
 
     fn as_inode(&self) -> Option<&dyn Inode> {

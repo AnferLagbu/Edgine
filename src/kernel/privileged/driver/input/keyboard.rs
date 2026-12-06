@@ -694,6 +694,13 @@ impl KeyboardDriver {
                 && let Some(vt) = special_to_vt(special)
             {
                 super::request_vt_switch(vt);
+            } else if self.modifiers.alt_pressed() && !self.modifiers.ctrl_pressed() {
+                // Alt+Left/Right 循环切换所有 VT (含 13..16), 与 Linux 缺省键位一致.
+                match special {
+                    SpecialKey::ArrowLeft => super::request_vt_cycle(-1),
+                    SpecialKey::ArrowRight => super::request_vt_cycle(1),
+                    _ => {}
+                }
             }
             return None;
         }

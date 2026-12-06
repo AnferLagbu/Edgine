@@ -99,6 +99,18 @@ fn arg_zero_returns_einval() {
 }
 
 #[test]
+fn vt_activate_requires_open_tty_fd() {
+    // VT_ACTIVATE 是 tty 专属命令: host 侧没有 fd 表, 任意 fd 都必须
+    // 在触碰 VT 表之前返回 EBADF, 不能凭整数 fd 切屏.
+    let ret = ioctl_syscall(0, 0x5606, 2);
+    assert_eq!(
+        ret,
+        Errno::Ebadf.as_ret(),
+        "VT_ACTIVATE 在无打开的 tty fd 时必须返回 -EBADF, 实际 = {ret}"
+    );
+}
+
+#[test]
 fn tiocgwinsz_real_impl_fills_winsize() {
     // TIOCGWINSZ 是真实实现, 返回 0 并填充 ws 结构.
     // host 侧用 Box 分配的缓冲区: 地址 < USER_ADDR_MAX, 内核用户指针校验通过.

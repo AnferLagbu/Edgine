@@ -2,8 +2,9 @@
 # ============================================================================
 # Edgine VT 键盘切换真跑测试 (QEMU x86_64)
 #
-# 验证: Ctrl+Alt+F2 从 VT 1 切到按需创建的 VT 2, Ctrl+Alt+F1 切回 VT 1.
-# 判据: 串口出现 `[VT] switch: active=2` 与 `[VT] switch: active=1`.
+# 验证: Ctrl+Alt+F2 从 VT 1 切到按需创建的 VT 2, Ctrl+Alt+F1 切回 VT 1;
+#       Alt+Right 再进入 VT 2/3, Alt+Left 回到 VT 2/1.
+# 判据: 串口出现 `[VT] switch: active=2`、`active=3` 与 `active=1`.
 #
 # 依赖: qemu-system-x86_64、python3、other/build/x86_64/edgine.iso.
 # 用法: ./scripts/qemu_vt_test.sh
@@ -87,14 +88,21 @@ def send(cmd: str) -> None:
 
 send("sendkey ctrl-alt-f2")
 send("sendkey ctrl-alt-f1")
+# Alt+Left/Right 循环: VT1 -> VT2 -> VT3 -> VT2 -> VT1, 覆盖 13..16 同一循环路径.
+send("sendkey alt-right")
+send("sendkey alt-right")
+send("sendkey alt-left")
+send("sendkey alt-left")
 s.close()
 PY
 
 sleep 1
-if ! grep -q "\[VT\] switch: active=2" "$LOG" || ! grep -q "\[VT\] switch: active=1" "$LOG"; then
+if ! grep -q "\[VT\] switch: active=2" "$LOG" \
+    || ! grep -q "\[VT\] switch: active=3" "$LOG" \
+    || ! grep -q "\[VT\] switch: active=1" "$LOG"; then
     echo "VT 切换判据失败:" >&2
     grep -a "\[VT\]" "$LOG" >&2 || true
     exit 1
 fi
 
-echo "✓ VT 键盘切换通过: VT1 -> VT2 -> VT1"
+echo "✓ VT 键盘切换通过: Ctrl+Alt+F2/F1 + Alt+Right/Left 循环"

@@ -26,10 +26,27 @@ use core::sync::atomic::{AtomicU8, Ordering};
 /// 处理程序里执行, 避免在关中断上下文搬整屏帧缓冲.
 static PENDING_VT: AtomicU8 = AtomicU8::new(0);
 
+/// 循环切换请求: 上一个 / 下一个 VT (不占用 1..=16 的目标号空间).
+pub(crate) const VT_CYCLE_PREV: u8 = 0xFE;
+/// 循环切换请求: 下一个 VT.
+pub(crate) const VT_CYCLE_NEXT: u8 = 0xFF;
+
 /// 请求切换到目标 VT (IRQ/任意上下文均可调用).
 #[cfg(target_arch = "x86_64")]
 pub(crate) fn request_vt_switch(vt: u8) {
     PENDING_VT.store(vt, Ordering::Release);
+    irq::raise_softirq(SoftirqVec::Console);
+}
+
+/// 请求按方向循环切换 VT; 目标号由 softirq 侧按 active 快照计算.
+#[cfg(target_arch = "x86_64")]
+pub(crate) fn request_vt_cycle(delta: i8) {
+    let request = if delta < 0 {
+        VT_CYCLE_PREV
+    } else {
+        VT_CYCLE_NEXT
+    };
+    PENDING_VT.store(request, Ordering::Release);
     irq::raise_softirq(SoftirqVec::Console);
 }
 

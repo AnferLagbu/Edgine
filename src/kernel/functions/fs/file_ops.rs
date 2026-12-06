@@ -20,6 +20,8 @@ use crate::privileged::syscall::Errno;
 use super::subject;
 const TIOCGWINSZ: u64 = 0x5413;
 const TCGETS: u64 = 0x5401;
+/// Linux `VT_ACTIVATE`: 参数是目标 VT 编号 (不是用户指针).
+const VT_ACTIVATE: u64 = 0x5606;
 
 /// ioctl(fd, request, arg) 策略
 ///
@@ -30,6 +32,32 @@ pub fn ioctl_syscall(fd: i32, request: u64, arg: u64) -> i64 {
     if arg == 0 {
         return Errno::Einval.as_ret();
     }
+    // VT_ACTIVATE 是 tty 专属 ioctl: 先验证 fd 确实是打开的终端, 再执行.
+    // 目标未分配按 Linux 语义返回 ENXIO; 参数是整数编号, 不读用户内存.
+    let handle_id =
+        crate::functions::fs::vfs_get_fd_handle(crate::functions::intcast::usize_from_i32(fd));
+    if request == VT_ACTIVATE {
+        let Some(handle_id) = handle_id else {
+            return Errno::Ebadf.as_ret();
+        };
+        let is_terminal = crate::functions::fs::OPEN_FILE_TABLE
+            .with_file(handle_id, |of| of.file().is_terminal())
+            .unwrap_or(false);
+        if !is_terminal {
+            return Errno::Enotty.as_ret();
+        }
+        let Ok(target) = u8::try_from(arg) else {
+            return Errno::Einval.as_ret();
+        };
+        if target == 0 || target > crate::privileged::console::vt_capacity() {
+            return Errno::Einval.as_ret();
+        }
+        return if crate::privileged::console::vt_activate(target) {
+            0
+        } else {
+            Errno::Enxio.as_ret()
+        };
+    }
     // userfaultfd ioctl: 对象类型路由 (Linux 语义: uffd 的 ioctl 只认 UFFDIO_*).
     // 在 OFT 锁外执行, 避免 UFFDIO_COPY / ZEROPAGE 的用户拷贝与页供给落入临界区.
     if let Some((idx, _nonblock)) = super::uffd::resolve_uffd(fd) {
@@ -37,9 +65,7 @@ pub fn ioctl_syscall(fd: i32, request: u64, arg: u64) -> i64 {
     }
     // VFS fd: 交给对象 io_control; 对象未实现 (NotSupported / 无对象) 时
     // 回落终端/默认策略, 保持 stdio 与常规文件既有 ENOTTY 语义.
-    if let Some(handle_id) =
-        crate::functions::fs::vfs_get_fd_handle(crate::functions::intcast::usize_from_i32(fd))
-    {
+    if let Some(handle_id) = handle_id {
         let cmd = crate::functions::intcast::low_u32_from_u64(request);
         let arg_usize = crate::functions::intcast::usize_from_u64(arg);
         let outcome = crate::functions::fs::OPEN_FILE_TABLE

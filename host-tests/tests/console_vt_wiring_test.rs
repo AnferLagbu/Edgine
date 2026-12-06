@@ -5,7 +5,9 @@
 //! - 0 号保留 dummy, 用户 VT 1..16, 槽位表 17 项;
 //! - 新 VT 的 `GfxConsole` 在 VT 表锁外 `try_new`, 失败不 panic;
 //! - 切换时旧后端 `suspend`, 新后端 `resume` 并按需重绘;
-//! - 键盘 IRQ 只写 pending + raise `SoftirqVec::Console`, 不在 IRQ 里搬屏.
+//! - 键盘 IRQ 只写 pending + raise `SoftirqVec::Console`, 不在 IRQ 里搬屏;
+//! - Alt+Left/Right 循环 1..16, `VT_ACTIVATE` 只激活已分配槽位;
+//! - `/dev/tty` / `/dev/console` 的 open/drop 维护每 VT 引用计数.
 
 use std::fs;
 use std::path::PathBuf;
@@ -15,6 +17,8 @@ const CONSOLE: &str = "src/kernel/privileged/console/mod.rs";
 const KEYBOARD: &str = "src/kernel/privileged/driver/input/keyboard.rs";
 const INPUT: &str = "src/kernel/privileged/driver/input/mod.rs";
 const IRQ: &str = "src/kernel/privileged/irq/mod.rs";
+const DEVFS: &str = "src/kernel/functions/fs/devfs.rs";
+const FILE_OPS: &str = "src/kernel/functions/fs/file_ops.rs";
 
 fn repo_root() -> PathBuf {
     let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
@@ -204,6 +208,137 @@ fn keyboard_irq1_is_registered_and_routed() {
     assert!(
         has(route, "IdtManager::enable_irq(1)"),
         "路由成功后必须解除 IRQ1 屏蔽"
+    );
+}
+
+#[test]
+fn keyboard_alt_arrows_cycle_all_vts() {
+    let kb = code_only(&read_src(KEYBOARD));
+    let body = body_of(&kb, "pub fn handle_interrupt(");
+    assert!(
+        has(
+            body,
+            "self.modifiers.alt_pressed() && !self.modifiers.ctrl_pressed()"
+        ),
+        "Alt+Left/Right 只在未按 Ctrl 时循环, 避免与 Ctrl+Alt+F* 冲突"
+    );
+    assert!(
+        has(body, "SpecialKey::ArrowLeft => super::request_vt_cycle(-1)")
+            && has(body, "SpecialKey::ArrowRight => super::request_vt_cycle(1)"),
+        "Alt+Left/Right 必须分别登记反向/正向循环"
+    );
+
+    let input = code_only(&read_src(INPUT));
+    assert!(
+        has(&input, "pub(crate) const VT_CYCLE_PREV: u8 = 0xFE")
+            && has(&input, "pub(crate) const VT_CYCLE_NEXT: u8 = 0xFF"),
+        "循环请求必须用 1..=16 之外的哨兵, 不能伪装成目标号"
+    );
+    assert!(
+        has(&input, "PENDING_VT.store(request, Ordering::Release)")
+            && has(&input, "irq::raise_softirq(SoftirqVec::Console)"),
+        "循环请求同样只写 pending + raise softirq"
+    );
+
+    let vt = code_only(&read_src(VT));
+    let cycle = body_of(&vt, "fn cycle_target(");
+    assert!(
+        has(cycle, "if current >= MAX_VTS { 1 } else { current + 1 }")
+            && has(cycle, "if current <= 1 { MAX_VTS } else { current - 1 }"),
+        "循环必须在 1..=16 首尾相接, 不能越界到 0 或 17"
+    );
+}
+
+#[test]
+fn vt_activate_ioctl_only_activates_existing_slot() {
+    let ops = code_only(&read_src(FILE_OPS));
+    assert!(
+        has(&ops, "const VT_ACTIVATE: u64 = 0x5606"),
+        "VT_ACTIVATE 必须使用 Linux ABI 命令号 0x5606"
+    );
+    assert!(
+        has(&ops, "crate::privileged::console::vt_activate(target)"),
+        "ioctl 必须调用只激活已分配槽位的入口"
+    );
+    assert!(
+        has(&ops, "Errno::Enxio.as_ret()"),
+        "目标未分配时按 Linux 语义返回 ENXIO"
+    );
+    assert!(
+        has(&ops, "of.file().is_terminal()") && has(&ops, "Errno::Enotty.as_ret()"),
+        "VT_ACTIVATE 必须拒绝非 tty fd, 不能凭任意 fd 切屏"
+    );
+
+    let vt = code_only(&read_src(VT));
+    let existing = body_of(&vt, "pub(crate) fn switch_existing(");
+    assert!(
+        !existing.contains("GfxConsole::try_new"),
+        "VT_ACTIVATE 不得触发键盘路径的懒分配"
+    );
+    assert!(
+        has(existing, "table.slots[target as usize].is_none()"),
+        "VT_ACTIVATE 必须先确认目标槽位已分配"
+    );
+}
+
+#[test]
+fn tty_open_close_tracks_vt_refcount() {
+    let devfs = code_only(&read_src(DEVFS));
+    let fs_open = body_of(&devfs, "fn fs_open(");
+    assert!(
+        has(fs_open, "DevFsInode::new_opened(dev_type, 0)"),
+        "tty/console 的 open 路径必须走持有引用的构造"
+    );
+    let opened = body_of(&devfs, "fn new_opened(");
+    assert!(
+        has(opened, "DevKind::Tty | DevKind::Console")
+            && has(opened, "crate::privileged::console::vt_open()"),
+        "只有 /dev/tty 与 /dev/console 打开时获取 active VT 引用"
+    );
+    let drop_impl = body_of(&devfs, "impl Drop for DevFsInode");
+    assert!(
+        has(drop_impl, "crate::privileged::console::vt_close(vt)"),
+        "last close/drop 必须归还 VT 引用"
+    );
+
+    let vt = code_only(&read_src(VT));
+    assert!(
+        has(
+            &vt,
+            "static VT_USERS: [AtomicU16; VT_SLOTS] = [const { AtomicU16::new(0) }; VT_SLOTS]"
+        ),
+        "每 VT 引用计数必须是固定槽位数组, 不引入无界状态"
+    );
+    assert!(
+        has(&vt, "static VT_EVER_OPENED: [AtomicBool; VT_SLOTS]"),
+        "必须区分从未打开的懒创建 VT 与打开后全部关闭的 VT"
+    );
+    let acquire = body_of(&vt, "pub(crate) fn acquire_active(");
+    assert!(
+        has(acquire, "VT_EVER_OPENED[vt as usize].store(true"),
+        "tty 首次打开必须留下可回收标记"
+    );
+    let reap = body_of(&vt, "fn reap_free(");
+    assert!(
+        has(reap, "VT_EVER_OPENED[idx].load(Ordering::Acquire)"),
+        "只有曾被 tty 打开过的槽位才允许按计数回收"
+    );
+    let release = body_of(&vt, "pub(crate) fn release(");
+    assert!(
+        has(release, "try_update(") && has(release, "reap_free()"),
+        "close 必须递减引用并尝试回收空槽位"
+    );
+    assert!(
+        has(reap, "super::GFX_CONSOLE.try_lock()"),
+        "Drop 路径不得在持锁时自旋; 回收失败留到下次切换"
+    );
+    assert!(
+        has(reap, "removed[idx] = table.slots[idx].take()") && has(reap, "drop(removed)"),
+        "槽位必须在锁外析构, 避免驱动锁内取内核堆锁"
+    );
+    assert!(
+        has(reap, "for idx in 2..=MAX_VTS as usize"),
+        "VT1 永不回收, 0 号 dummy 也不参与"
     );
 }
 

@@ -80,6 +80,13 @@ pub trait Inode: Send + Sync {
     /// 是否为目录
     fn is_dir(&self) -> bool;
 
+    /// 是否为终端设备 (`/dev/tty` / `/dev/console`).
+    ///
+    /// 供 tty 专属 ioctl (如 `VT_ACTIVATE`) 做准入判定; 默认非终端.
+    fn is_terminal(&self) -> bool {
+        false
+    }
+
     /// 读取目录项 (仅目录 Inode 实现)
     ///
     /// - `offset`: 目录偏移 (字节)
