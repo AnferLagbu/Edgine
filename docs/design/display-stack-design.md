@@ -1,0 +1,44 @@
+# 图形栈设计立场：VT + KMS
+
+> 目标形态取 Linux / FreeBSD 路线：内核保留 **VT** 与 **KMS** 机制，控制台是 VT 的一个客户端；GUI 通过 KMS 拥有显示，VT 切换时控制台重画。不取 macOS 式 GUI 独占、无 VT 的路线。
+
+## 一、为什么选这条
+
+- **与既有引导交接连续**：固件/引导器设模式，内核消费线性帧缓冲；KMS 只是把「谁设模式、谁拥有显示」从引导器延伸到内核驱动。现有 `display_init()` 的探测、自检、MTRR WC 都能原样保留为 KMS 之前的简化后端。
+- **控制台与 GUI 的共存有明确语义**：不是硬件文本模式与图形模式并存，而是同一图形模式下多个客户端轮流拥有屏幕；VT 切换是绘制权/缓冲区切换，不是 VGA 模式切换。
+- **与 framekernel 分工一致**：KMS 的 MMIO、中断、命令提交属 privileged 机制；VT 策略、控制台布局、GUI 合成属 functions / 用户态。
+- **业界已验证**：Linux `fbcon` + DRM/KMS、FreeBSD `vt(4)` + KMS 在 x86 上走通；OpenBSD / NetBSD 的 `wscons` 同构。Edgine 不需要发明新的显示模型。
+
+## 二、目标分层
+
+从下到上：
+
+1. **显示设备与模式设置（KMS）**：枚举 connector / encoder / crtc，设模式，管理 framebuffer、plane、page flip、vblank。
+2. **帧缓冲控制台后端（fbcon 等价）**：把字符网格画进当前 scanout framebuffer；负责滚动、字体、光标。
+3. **VT 层**：多个虚拟终端，每个有独立的文本网格、滚动缓冲和前台状态；active VT 绑定到 console 后端；VT switch 负责保存/恢复。
+4. **控制台核心**：`klog` 输出路由到 active VT；panic 路径绕过 VT 锁，直接写当前 scanout。
+5. **用户态显示服务 / 合成器**：通过 KMS ioctl 或内核安全代理拿显示权；GUI 运行时 console VT 被挂起，切回时重画。
+
+## 三、阶段
+
+- **P0 所有权抽象**：把 `GfxConsole` 从「全局唯一实例」改成「可挂起/恢复的 console 后端」，引入 display owner token；`display_init()` 只负责探测和初始绑定。此阶段不改变用户可见行为。
+- **P1 VT 层**：多 VT + 键盘输入 + VT switch；先只有文本 VT，验证 `Ctrl+Alt+F1..Fn`、panic 切换、console 重画。
+- **P2 控制台重绘**：fbcon 等价的 damage / scroll（copyarea 或 dirty rect）与滚动缓冲；WC 已具备，重点是从整屏重画过渡到局部更新。
+- **P3 最小 KMS**：先 virtio-gpu / Bochs 这类可测试设备，做 modeset + dumb framebuffer + page flip + vblank；AMD R5-3500U 的 `amdgpu` 属后置大工程，不在首轮。
+- **P4 用户态 GUI**：合成器通过 KMS 拿显示；VT 与 GUI 切换；console 作为 VT 保留。
+- **P5 加速与多显示器**：GPU 2D/3D、多 connector、hotplug。
+
+## 四、边界与非目标
+
+- 不在 KMS 之前引入合成器；不把 GUI 直接画到 boot framebuffer 上绕过所有权。
+- 不保留 VGA 文本模式作为 GUI 运行时的一部分；`vga_text` 只作无帧缓冲 / 文本介质的兜底，等价 `vgacon`。
+- 不做 macOS 式「GUI 独占、无 VT」，也不做 Plan 9 式「内核完全不管显示」。
+- 不在第一阶段追 AMD GPU 全功能；R5-3500U 先验证 boot framebuffer + WC，KMS 从虚拟/简单设备起步。
+
+## 五、与现有代码的接点
+
+- `src/kernel/privileged/driver/display/mod.rs::display_init()`：探测 framebuffer、自检、MTRR WC、绑定 console；未来改为注册 display device + 初始 console 绑定。
+- `src/kernel/privileged/console/gfx_console.rs`：未来的 fbcon 后端；`TextGrid` 可下沉为 VT 的 screen buffer。
+- `src/kernel/privileged/console/mod.rs::GFX_CONSOLE`：未来的 console core / active VT 绑定；锁序保持 console → framebuffer。
+- `src/kernel/privileged/console/vga_text.rs`：文本介质兜底，保留但不参与 GUI 运行时。
+- `klog` 的 `mirror_line`：未来路由到 active VT，而不是固定 `GfxConsole`。

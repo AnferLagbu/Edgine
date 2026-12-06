@@ -115,3 +115,7 @@
   - 描述：当前内核运行在 `ExitBootServices` 之后，无法调用 GOP 协议；若坚持内核内 GOP 调用，需要 Edgine 自有 UEFI stub 在退出前抓 `Mode->Info` / `FrameBufferBase`。
   - 方案：单独立项，涉及 x86_64 PE/COFF 与 arm64 stub、构建产物和测试链，不与本次基本显示混做。
   - 状态：[]
+- **图形栈路线：VT + KMS**
+  - 描述：GUI 目标形态取 FreeBSD / Linux 路线——内核保留 VT 与 KMS 机制，控制台是 VT 的一个客户端，GUI 通过 KMS 拥有显示，VT 切换时控制台重画；不取 macOS 式 GUI 独占、无 VT 路线。当前仍以 boot framebuffer + `GfxConsole` 为唯一可见面，本条目只登记路线，不启动实现。
+  - 方案：按 P0 所有权抽象 → P1 VT 层 → P2 fbcon 等价重绘 → P3 最小 KMS（virtio-gpu / Bochs 起步）→ P4 用户态合成器 → P5 加速 / 多显示器推进；设计立场与边界见 [display-stack-design.md](../design/display-stack-design.md)。
+  - 状态：[]
