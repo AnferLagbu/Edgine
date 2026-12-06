@@ -119,3 +119,8 @@
   - 描述：GUI 目标形态取 FreeBSD / Linux 路线——内核保留 VT 与 KMS 机制，控制台是 VT 的一个客户端，GUI 通过 KMS 拥有显示，VT 切换时控制台重画；不取 macOS 式 GUI 独占、无 VT 路线。当前仍以 boot framebuffer + `GfxConsole` 为唯一可见面，本条目只登记路线，不启动实现。
   - 方案：按 P0 所有权抽象 → P1 VT 层 → P2 fbcon 等价重绘 → P3 最小 KMS（virtio-gpu / Bochs 起步）→ P4 用户态合成器 → P5 加速 / 多显示器推进；设计立场与边界见 [display-stack-design.md](../design/display-stack-design.md)。
   - 状态：[]
+- **P0：显示权令牌与可挂起/恢复后端**
+  - 描述：`GfxConsole` 原先一旦初始化就永久拥有屏幕，没有「谁当前持有 scanout」的显式状态，也没有挂起/恢复语义；VT / KMS 无法安全接管。P0 只做所有权抽象，不改变用户可见行为。
+  - 方案：[console/mod.rs](../../src/kernel/privileged/console/mod.rs) 新增 `DISPLAY_OWNER`（`Unclaimed` / `Gfx`）与 `mirror_line` 的令牌判定；`gfx_console_init` 先 `resume`，成功后才认领显示并让 VGA 文本控制台让位；[gfx_console.rs](../../src/kernel/privileged/console/gfx_console.rs) 给 `GfxConsole` 增加 `active` / `needs_repaint`，`suspend` 让出显示，`resume` 按需从 RAM 网格整屏重绘；panic 接管前调用 `suspend` 结束正常模式。
+  - 状态：[X]
+  - 详情：初始状态 `active=false` / `needs_repaint=false`，因此首次 `resume` 只置位、不重绘，显示自检图案不会被擦掉；`resume` 的重绘复用既有写-only `repaint`，不读显存。回归锁 [console_display_owner_test.rs](../../host-tests/tests/console_display_owner_test.rs) 四例覆盖令牌判定、认领顺序、挂起/恢复与 panic 让位；既有 `console_smp_lock_wiring_test` / `console_replay_wiring_test` 同步新判据。`make test-kernel-host` 759 passed、`make test-host` 全绿、`./ci/build.sh all` 6/0、`scripts/qemu_boot_test.sh x86_64` 1/1（`GfxConsole initialized` 2.04 s、`Entering Ring 3` 2.50 s，与改前同量级）、`bash ci/audit.sh full` RC=0、`make -f Makefile.ci ci-rustdoc` 双架构 0 链接错误。

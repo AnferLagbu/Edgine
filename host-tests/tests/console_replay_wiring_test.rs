@@ -90,8 +90,8 @@ fn gfx_console_init_reports_whether_takeover_landed() {
         "gfx_console_init 必须返回接管结果: 调用方据此决定是否回放历史"
     );
     assert!(
-        has(&console, "with_console(|_, _| ()).is_some()"),
-        "就绪判据必须与 mirror_line 同源 (控制台指针已设且帧缓冲可取)"
+        has(&console, "with_console(GfxConsole::resume).is_some()"),
+        "就绪判据必须与 mirror_line 同源 (控制台指针已设、帧缓冲可取, 且 resume 成功)"
     );
 }
 

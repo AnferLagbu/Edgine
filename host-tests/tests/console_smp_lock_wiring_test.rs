@@ -129,8 +129,8 @@ fn init_hands_the_console_to_the_lock() {
         "初始化必须把控制台交给锁托管, 之后所有访问都经锁"
     );
     assert!(
-        has(body, "with_console(|_, _| ()).is_some()"),
-        "就绪判据必须与 mirror_line 同源 (已托管且帧缓冲可取)"
+        has(body, "with_console(GfxConsole::resume).is_some()"),
+        "就绪判据必须与 mirror_line 同源 (已托管、帧缓冲可取, 且后端 resume 成功)"
     );
 }
 

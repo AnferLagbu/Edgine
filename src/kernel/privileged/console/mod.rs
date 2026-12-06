@@ -5,7 +5,33 @@ pub mod vga_text;
 
 use crate::privileged::driver::Framebuffer;
 use crate::privileged::sync::IrqSpinLock;
+use core::sync::atomic::{AtomicU8, Ordering};
 use gfx_console::GfxConsole;
+
+/// 可见显示权的当前持有者.
+///
+/// 只区分「图形控制台持有」与「未认领」: 未认领时 `mirror_line` 落 VGA 文本
+/// 控制台 / 串口, 这是启动早期和无帧缓冲介质的默认路径. 未来的 VT / KMS 会在
+/// 这里扩展更多 owner, 但始终只有一方能写当前 scanout.
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+enum DisplayOwner {
+    /// 没有图形控制台认领显示; 日志走文本/串口兜底.
+    Unclaimed = 0,
+    /// `GfxConsole` 持有 scanout, 日志写入帧缓冲.
+    Gfx = 1,
+}
+
+/// 显示权令牌 — `GfxConsole` 只有在 `resume` 成功后才会置位.
+static DISPLAY_OWNER: AtomicU8 = AtomicU8::new(DisplayOwner::Unclaimed as u8);
+
+/// 读取当前显示权持有者.
+fn display_owner() -> DisplayOwner {
+    match DISPLAY_OWNER.load(Ordering::Acquire) {
+        x if x == DisplayOwner::Gfx as u8 => DisplayOwner::Gfx,
+        _ => DisplayOwner::Unclaimed,
+    }
+}
 
 // B04-08 / B04-AUDIT-005 #5: 控制台实例放在 `GFX_CONSOLE` 锁里, 锁本身就是访问
 // 令牌 —— 只有持有守卫才拿得到 `&mut GfxConsole`, 因此多核并发下不可能出现两个
@@ -33,14 +59,22 @@ static GFX_CONSOLE: IrqSpinLock<Option<&'static mut GfxConsole>> = IrqSpinLock::
 /// 是否回放接管前的历史日志 —— 接管失败时回放会把已实时显示过的行重复打到
 /// 文本控制台上.
 ///
+/// 接管分两步: 先把实例存进 `GFX_CONSOLE`, 再经 `GfxConsole::resume` 取得
+/// 显示权; 只有 `resume` 成功才置 `DISPLAY_OWNER`, 并让 VGA 文本控制台让位.
+/// `resume` 在初始状态只置位不重绘, 因此不会擦掉显示自检图案.
+///
 /// `console` 必须来自静态存储（`Box::leak` 出品）, 且本函数只调用一次.
 pub fn gfx_console_init(console: &'static mut GfxConsole) -> bool {
     *GFX_CONSOLE.lock() = Some(console);
-    // 帧缓冲接管后文本显存不再参与输出, 否则每行日志会被写两遍 (其中一遍不可见).
-    #[cfg(target_arch = "x86_64")]
-    vga_text::supersede();
-    // 就绪判据与 `mirror_line` 同源: 控制台已托管且帧缓冲可取.
-    with_console(|_, _| ()).is_some()
+    // 就绪判据与 `mirror_line` 同源: 控制台已托管、帧缓冲可取, 且后端 resume 成功.
+    let ready = with_console(GfxConsole::resume).is_some();
+    if ready {
+        DISPLAY_OWNER.store(DisplayOwner::Gfx as u8, Ordering::Release);
+        // 帧缓冲接管后文本显存不再参与输出, 否则每行日志会被写两遍 (其中一遍不可见).
+        #[cfg(target_arch = "x86_64")]
+        vga_text::supersede();
+    }
+    ready
 }
 
 /// 安全访问 `GfxConsole` (闭包形式).
@@ -80,14 +114,16 @@ where
 
 /// 将内核日志镜像到当前可见控制台（在 `klog_output` 中调用）
 ///
-/// 派发次序: 已建立的帧缓冲控制台 → VGA 文本控制台. 两者互斥 (`gfx_console_init`
-/// 会让文本控制台让位), 因此一行日志只会落到其中一处.
+/// 派发次序: 已认领显示的图形控制台 → VGA 文本控制台. 两者互斥
+/// (`gfx_console_init` 只在 `resume` 成功后让文本控制台让位), 因此一行日志
+/// 只会落到其中一处.
 ///
 /// **并发**: 任意 CPU 可调用. 帧缓冲这条腿由 `GFX_CONSOLE` 锁串行 (整行原子落屏),
 /// 文本这条腿由 `vga_text` 自己的 `SCREEN` 锁串行; 两者都无"仅 BSP"约束.
 pub fn mirror_line(line: &[u8]) {
-    let gfx_written = core::str::from_utf8(line)
-        .is_ok_and(|s| with_console(|c, fb| c.write_str(fb, s)).is_some());
+    let gfx_written = display_owner() == DisplayOwner::Gfx
+        && core::str::from_utf8(line)
+            .is_ok_and(|s| with_console(|c, fb| c.write_str(fb, s)).is_some());
     #[cfg(target_arch = "x86_64")]
     if !gfx_written {
         vga_text::write_bytes(line);

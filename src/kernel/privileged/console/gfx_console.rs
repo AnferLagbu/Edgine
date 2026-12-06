@@ -144,6 +144,14 @@ pub struct GfxConsole {
     panic_banner_height: u32,
     /// 光标停在右边界, 等待下一个可打印字符再折行 (VT 延迟换行).
     need_wrap: bool,
+    /// 是否持有可见显示权: `resume` 后为真, `suspend` 后为假.
+    ///
+    /// 显示权由 `console::DISPLAY_OWNER` 统一裁决, 派发端在令牌不是 `Gfx` 时
+    /// 不会把日志送到这里; 本字段只描述后端自己的绘制状态, 决定 `resume` 是否
+    /// 需要从 RAM 网格整屏重绘.
+    active: bool,
+    /// 挂起期间屏幕可能已被其他 owner 改写, `resume` 时必须整屏重绘.
+    needs_repaint: bool,
     /// RAM 字符网格 — 翻页的唯一真源.
     grid: TextGrid,
     /// 重绘用的行缓冲, 按最大 4 B/像素预分配.
@@ -169,11 +177,39 @@ impl GfxConsole {
             top_margin: 0,
             panic_banner_height: 0,
             need_wrap: false,
+            active: false,
+            needs_repaint: false,
             grid: TextGrid::new(cols, rows, fg_color, bg_color),
             // 4 B/像素覆盖 Argb8888/Bgra8888/Rgbx8888/Xbgr8888 的上限;
             // 16/24 bpp 只用前 width*bpp 字节.
             row_buf: vec![0u8; width as usize * 4],
         }
+    }
+
+    /// 让出可见显示权: 后续 `resume` 需要从 RAM 网格整屏重绘.
+    ///
+    /// 只改本后端的绘制状态, 不触碰帧缓冲; 显示权令牌由 `console` 模块维护.
+    /// panic 接管前调用, 表示正常模式结束.
+    pub(crate) fn suspend(&mut self) {
+        if self.active {
+            self.active = false;
+            self.needs_repaint = true;
+        }
+    }
+
+    /// 接管可见显示权; 若挂起期间屏幕已被改写, 先从 RAM 网格整屏重绘.
+    ///
+    /// 初始状态 (`active=false`, `needs_repaint=false`) 下调用只置位, 不重绘;
+    /// 这样 `display_init` 不会擦掉自检图案, 首次可见内容仍由日志回放写入.
+    pub(crate) fn resume(&mut self, fb: &mut Framebuffer) {
+        if self.active {
+            return;
+        }
+        if self.needs_repaint {
+            self.repaint(fb);
+            self.needs_repaint = false;
+        }
+        self.active = true;
     }
 
     /// 设置顶部保留边距 (行数, 不超过总行数).
@@ -190,6 +226,9 @@ impl GfxConsole {
 
     /// 以背景色清屏并将光标移至顶部边距起始处.
     pub fn clear(&mut self, fb: &mut Framebuffer) {
+        if !self.active {
+            self.needs_repaint = true;
+        }
         self.grid.set_blank(self.fg_color, self.bg_color);
         self.grid.clear();
         let (fb_w, fb_h) = (fb.width(), fb.height());
@@ -211,6 +250,8 @@ impl GfxConsole {
     /// 4. 设置光标到横幅下方
     /// 5. 禁用后续滚动，保留崩溃现场
     pub fn panic_reclaim(&mut self, fb: &mut Framebuffer, msg: &str) {
+        // 正常模式结束: 若之后有人调 resume, 必须先从网格重绘而不是沿用旧屏.
+        self.suspend();
         PANIC_MODE.store(true, Ordering::Release);
         let fb_w = fb.width();
         let fb_h = fb.height();
@@ -292,6 +333,9 @@ impl GfxConsole {
 
     /// 字符输出实现; `allow_scroll=false` 用于 panic 模式与 `panic_write`.
     fn putchar_impl(&mut self, fb: &mut Framebuffer, ch: char, allow_scroll: bool) {
+        if !self.active {
+            self.needs_repaint = true;
+        }
         match ch {
             '\n' => self.advance_line(fb, allow_scroll),
             '\r' => {
