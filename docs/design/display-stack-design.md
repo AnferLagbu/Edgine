@@ -42,3 +42,15 @@
 - `src/kernel/privileged/console/mod.rs::GFX_CONSOLE`：未来的 console core / active VT 绑定；锁序保持 console → framebuffer。
 - `src/kernel/privileged/console/vga_text.rs`：文本介质兜底，保留但不参与 GUI 运行时。
 - `klog` 的 `mirror_line`：未来路由到 active VT，而不是固定 `GfxConsole`。
+
+## 六、验证策略
+
+日常开发与回归以 **QEMU 为默认门禁**，host 单测与 QEMU 启动断言覆盖绝大多数改动；真机不作为每轮回归的必需项，只在以下节点验收：
+
+- 引导链与介质：GRUB / U-Boot 交付、固件帧缓冲交接；
+- 显示时序与缓存属性：MTRR WC 是否 `applied=1`、写探针周期比、翻页是否连续；
+- VT 切换与输入：真实键盘、`Ctrl+Alt+F1..Fn`、console 重画；
+- KMS modeset / page flip：真实 GPU 或 virtio-gpu 的 scanout、vblank、DPMS；
+- 发布候选：整机冷启动、长时间运行、panic 路径。
+
+`x86_64` 真机启动可行性已确认，后续实现默认在 QEMU 中推进；真机只在这些节点上补时序与硬件差异证据。
