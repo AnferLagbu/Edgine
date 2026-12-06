@@ -5,10 +5,11 @@
 # 验证: Ctrl+Alt+F2 从 VT 1 切到按需创建的 VT 2, Ctrl+Alt+F1 切回 VT 1;
 #       Alt+Right 再进入 VT 2/3, Alt+Left 回到 VT 2/1.
 # 另加 P1 真实用户态腿 (默认开启, VT_USER_PROBE=0 可退回纯键盘):
-#       init 把 devfs 挂到 `/dev`, open `/dev/tty` 绑定 VT2 →
-#       ioctl(VT_ACTIVATE, 1) 切回 → close 回收 VT2 → 再 VT_ACTIVATE(2) 得 ENXIO.
-# 判据: 串口出现 `[VT] switch: active=2`、`active=3` 与 `active=1`,
-#       以及 `[VT-USER] PASS`.
+#       生产 init 启动步骤把 devfs 挂到最终根 `/dev` (`[DEVMNT] PASS`), 探针自身
+#       不挂载; open `/dev/tty` 绑定 VT2 → ioctl(VT_ACTIVATE, 1) 切回 →
+#       close 回收 VT2 → 再 VT_ACTIVATE(2) 得 ENXIO.
+# 判据: 串口出现 `[DEVMNT] PASS`、`[VT] switch: active=2`、`active=3` 与
+#       `active=1`, 以及 `[VT-USER] PASS`.
 #
 # 依赖: qemu-system-x86_64、python3、grub2-mkrescue、make.
 # 用法: ./scripts/qemu_vt_test.sh
@@ -216,6 +217,11 @@ if ! grep -q "\[VT\] switch: active=2" "$LOG" \
     exit 1
 fi
 if [ "$USER_PROBE" = 1 ]; then
+    if ! grep -q "\[DEVMNT\] PASS" "$LOG"; then
+        echo "生产 /dev 挂载判据失败:" >&2
+        grep -a "\[DEVMNT\]" "$LOG" >&2 || true
+        exit 1
+    fi
     if ! grep -q "\[VT-USER\] PASS" "$LOG" \
         || ! grep -q "\[VT-USER\] activate(1)=0" "$LOG" \
         || ! grep -q "\[VT-USER\] activate(2)=-6" "$LOG"; then

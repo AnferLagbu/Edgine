@@ -74,6 +74,10 @@ PERM_EXEC = 0o0755
 ARCHIVE_LAYOUT: tuple[tuple[str, str, str], ...] = (
     (".", "dir", ""),
     ("init", "file", "init.bin"),
+    # 生产 `dev_mount()` 的挂载点; 引导根必须自带 `/dev` (Linux initramfs 同构).
+    # 有盘时磁盘根另有 installer 建的 `/dev`, mkdir EEXIST 复用. 放在 init 之后:
+    # 生成器自测钉住「根条目 . 在前、init 紧随」(PID 1 载体优先解析).
+    ("dev", "dir", ""),
     # B-05: 系统级基准数据文件。仅 bench 腿在重打 cpio 前创建 4 MiB
     # `bench.dat`；普通构建缺失即跳过。放在大目录之前，避免尾段安装回归
     # 把基准载体误判成安装失败。

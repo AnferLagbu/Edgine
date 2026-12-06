@@ -974,7 +974,7 @@ if [ "$MODE" = "full" ]; then
         printf '%s\n' "$VT_OUT" | tail -6
         printf '   全量输出: %s\n' "$VT_EVIDENCE"
         if [ "$VT_RC" -eq 0 ]; then
-            ok "QEMU VT 键盘切换 + 真实用户态 /dev/tty/ioctl 通过 (P1)"
+            ok "QEMU VT 键盘切换 + 生产 /dev 挂载 + 真实用户态 /dev/tty/ioctl 通过 (P1)"
         else
             err "QEMU VT 键盘/用户态 tty 切换失败 (exit=$VT_RC, 全量输出见 $VT_EVIDENCE)"
         fi

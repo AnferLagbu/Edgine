@@ -9,7 +9,7 @@
 use super::api::ptr_to_str;
 use super::backend_trait::current_fs_backend;
 use super::vfs_manager::VFS_MANAGER;
-use super::vfs_types::{FsType, IntoI32, KernelError, VFS_MAX_MOUNTS};
+use super::vfs_types::{FsType, IntoI32, KernelError, VFS_MAX_MOUNTS, VFS_MAX_PATH};
 use crate::functions::fs::ramfs_core::RAMFS_DATA;
 
 static RAMFS_MOUNTED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
@@ -18,10 +18,32 @@ static RAMFS_MOUNTED: core::sync::atomic::AtomicBool = core::sync::atomic::Atomi
 // VFS 核心接口 (内部)
 // ============================================================================
 
+/// 把调用方视图路径解析为挂载表使用的真实路径 (根前缀 / `chroot` / `pivot_root` 展开).
+///
+/// 挂载表按真实路径登记 ([`VfsManager::mount_with_fs`]) 并按真实路径最长前缀匹配
+/// ([`VfsManager::find_mount`]); 若此处登记视图字面路径, 切根后该挂载点永远不被
+/// 命中 —— 挂载成功却不可见. 故与 open 同一口径先解析再落表.
+///
+/// # Errors
+/// 路径超长或非 UTF-8 边界返回 [`KernelError::NameTooLong`].
+fn resolve_mount_path<'a>(
+    path: &str,
+    buf: &'a mut [u8; VFS_MAX_PATH],
+) -> Result<&'a str, KernelError> {
+    VFS_MANAGER
+        .resolve_user_path(path, buf)
+        .ok_or(KernelError::NameTooLong)
+}
+
 /// C ABI 内部挂载入口: 按文件系统名分发挂载, 返回 0 或负 errno
 pub extern "C" fn vfs_mount_internal(path: *const u8, fs_name: *const u8) -> i32 {
     let path = ptr_to_str(path);
     let fs_name = ptr_to_str(fs_name);
+    let mut path_buf = [0u8; VFS_MAX_PATH];
+    let path = match resolve_mount_path(path, &mut path_buf) {
+        Ok(p) => p,
+        Err(e) => return e.as_i32(),
+    };
     // `FsType` 只作挂载记账标签; 实例解析一律经注册表 (S-1), 不再各自维护清单.
     let fs_type = FsType::from_name(fs_name);
 
@@ -121,6 +143,11 @@ pub extern "C" fn vfs_umount_internal(path: *const u8, _flags: i32) -> i32 {
         return -22; // -EINVAL
     }
     let path = ptr_to_str(path);
+    let mut path_buf = [0u8; VFS_MAX_PATH];
+    let path = match resolve_mount_path(path, &mut path_buf) {
+        Ok(p) => p,
+        Err(e) => return e.as_i32(),
+    };
     match VFS_MANAGER.unmount(path) {
         Ok(()) => 0,
         Err(_) => -2, // -ENOENT

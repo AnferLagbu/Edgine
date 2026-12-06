@@ -21,9 +21,10 @@ use userlib::sys::{
 // 仅 x86_64 探针用到的匿名映射标志; aarch64 无 MM-01 e2e 腿, 分列以免未用导入告警.
 #[cfg(target_arch = "x86_64")]
 use userlib::sys::{MAP_ANONYMOUS, MAP_PRIVATE};
-// 仅 x86_64 的 VT 用户态探针用到: 测试专用 devfs 挂载 + tty ioctl.
+// 生产 `/dev` 挂载双架构都用; tty ioctl 仅 x86_64 的 VT 用户态探针用.
+use userlib::sys::fs_mount;
 #[cfg(target_arch = "x86_64")]
-use userlib::sys::{fs_mount, fs_unmount, ioctl};
+use userlib::sys::ioctl;
 // 仅 x86_64 探针 (ipv6_udp_probe / udp_connect_probe / mcast_probe / udp_echo_probe) 用到的
 // UDP 与组播成员管理 ABI; aarch64 无对应 NIC/RA/注帧环境, 故按架构分列以免未用导入告警.
 #[cfg(target_arch = "x86_64")]
@@ -77,15 +78,21 @@ pub extern "C" fn _start() -> ! {
     // 同时用 MAP_PRIVATE 负测试锁 COW 隔离. 须在 switch_root 前完成, 不依赖文件.
     #[cfg(target_arch = "x86_64")]
     anon_shared_probe();
-    // P1: 真实用户态 tty/VT_ACTIVATE 探针。标记只在 qemu_vt_test.sh 重打 cpio
-    // 时注入；须在 switch_root 前跑，标记文件才在引导根可见。它等键盘先切到
-    // VT2，再走 open("/.../tty") → VT_ACTIVATE(1) → close 回收的完整用户路径。
+    // P1: 真实用户态 tty/VT_ACTIVATE 探针标记。标记只在 qemu_vt_test.sh 重打
+    // cpio 时注入，且只存在于引导根；切根后 `/bin` 指向磁盘根，故必须在切根前
+    // 取标记，探针本体放到 `dev_mount()` 之后跑（那时 `/dev` 已由生产路径挂好）。
     #[cfg(target_arch = "x86_64")]
-    vt_user_probe();
+    let vt_probe_enabled = file_present(b"/bin/vt-ioctl\0");
     // ── D5-h: Linux 式 switch_root (须在所有探针之前) ──────────────────────
     // 带盘时把视图根从引导根 (ramfs) pivot 到磁盘真实根 /disk, 此后下方所有
     // 探针的路径都落到 EGFS; 无盘时打印 SKIP, 探针仍在引导根下跑 (既有腿不变).
     switch_root_probe();
+    // 生产启动: 在最终根把 DevFS 挂到 `/dev`, 此后 `/dev/tty` 等标准设备节点
+    // 对所有用户进程可达 (不再依赖测试载荷自挂).
+    dev_mount();
+    // P1 真实用户态 tty 探针: 依赖上面 dev_mount() 生产出的 `/dev`, 自身不再挂载.
+    #[cfg(target_arch = "x86_64")]
+    vt_user_probe(vt_probe_enabled);
     // IPC 机制探针: 覆盖 `kernel_init` 的 `ipc_init()` 接线 (未接线时首次
     // `pipe()` 会按 0..IPC_MAX_PIPES 索引空 Vec 而越界 panic). 须在 fork 前
     // 同步完成, 避免与 echo 子进程的 fd 分配交错.
@@ -276,6 +283,44 @@ pub extern "C" fn _start() -> ! {
 /// `mkdir` 的 `EEXIST` 返回码 (内核 `Errno::Eexist = 17`, syscall 取负).
 const EEXIST: i32 = 17;
 
+/// 生产启动: 把 `DevFS` 挂到最终根的 `/dev`.
+///
+/// 必须在 [`switch_root_probe`] 之后调用. 挂载表按**真实路径**登记并按真实路径
+/// 最长前缀匹配, 而用户的 `/dev` 要经根前缀才落到真实路径: 无盘时是 `/dev`,
+/// 带盘 pivot 后是 `/disk/dev`. 切根前挂会随旧根留在旧挂载下, 切根后不可见;
+/// 故统一在根定下来之后挂一次, 且只挂一次 (`VFS_MAX_MOUNTS = 8`).
+///
+/// A-14 同口径三态: mkdir/mount/自证任一步失败打印 FAIL 并继续 (不 panic),
+/// 判据由启动门禁消费 `[DEVMNT] PASS`.
+fn dev_mount() {
+    // 引导根 cpio 已带 dev 目录; 磁盘根由 installer 建 /dev. EEXIST 即复用.
+    let mkdir_rc = fs_mkdir(b"/dev\0");
+    if mkdir_rc != 0 && mkdir_rc != -EEXIST {
+        print("[DEVMNT] FAIL: mkdir /dev rc=");
+        print_dec(i64::from(mkdir_rc));
+        print_char(b'\n');
+        return;
+    }
+    let mount_rc = fs_mount(b"none\0", b"/dev\0", b"devfs\0", b"defaults\0");
+    if mount_rc != 0 {
+        print("[DEVMNT] FAIL: mount devfs rc=");
+        print_dec(i64::from(mount_rc));
+        print_char(b'\n');
+        return;
+    }
+    // 自证: mount 返回 0 只证明挂载表登记成功, 再打开一个标准设备节点证明
+    // devfs 实例真的覆盖了 `/dev`, 而不是空挂载点.
+    let fd = fs_open(b"/dev/null\0", O_RDONLY, 0);
+    if fd < 0 {
+        print("[DEVMNT] FAIL: open /dev/null rc=");
+        print_dec(i64::from(fd));
+        print_char(b'\n');
+        return;
+    }
+    let _ = fs_close(fd);
+    println("[DEVMNT] PASS: /dev devfs mounted, /dev/null reachable");
+}
+
 /// D5-h: Linux 式 `switch_root` — 把视图根从引导根换成磁盘真实根.
 ///
 /// 拓扑由 D5-e 裁定: 内核恒把 ramfs 挂 "/", EGFS 只挂非根挂载点 "/disk", 并把
@@ -334,8 +379,9 @@ fn switch_root_probe() {
 
 /// P1: 真实用户态 VT/tty 探针 (仅 x86_64, 仅测试载荷).
 ///
-/// 生产启动目前不挂 `/dev`; 测试载荷在这里把 devfs 挂到真实 `/dev`, 不改变
-/// 产品启动路径. 序列必须由 QEMU monitor 先按 `Ctrl+Alt+F2` 建出并激活 VT2:
+/// `/dev` 由生产路径 [`dev_mount`] 挂好, 探针自身**不再挂载/卸载** —— 门禁证明
+/// 的是产品启动下的 tty 可达性. 序列必须由 QEMU monitor 先按 `Ctrl+Alt+F2` 建出
+/// 并激活 VT2:
 /// 1. open `/dev/tty` —— `DevFS` 在 active VT2 上取一次 tty 引用;
 /// 2. `VT_ACTIVATE(1)` —— 真实用户态 ioctl 切回 VT1;
 /// 3. close —— 归还 VT2 引用, 触发非 active 槽位回收;
@@ -343,13 +389,12 @@ fn switch_root_probe() {
 ///
 /// 若第 3 步没有回收, 第 4 步会成功切到 VT2 (rc=0), 探针 FAIL.
 #[cfg(target_arch = "x86_64")]
-fn vt_user_probe() {
+fn vt_user_probe(enabled: bool) {
     const VT_ACTIVATE: u64 = 0x5606;
     const ENXIO: i32 = 6;
-    const PROBE_MOUNT: &[u8] = b"/dev\0";
     const PROBE_TTY: &[u8] = b"/dev/tty\0";
 
-    if !file_present(b"/bin/vt-ioctl\0") {
+    if !enabled {
         return;
     }
 
@@ -361,21 +406,6 @@ fn vt_user_probe() {
         tv_nsec: 0,
     };
     let _ = nanosleep(&req);
-
-    let mkdir_rc = fs_mkdir(PROBE_MOUNT);
-    if mkdir_rc != 0 && mkdir_rc != -EEXIST {
-        print("[VT-USER] FAIL: mkdir rc=");
-        print_dec(i64::from(mkdir_rc));
-        print_char(b'\n');
-        return;
-    }
-    let mount_rc = fs_mount(b"none\0", PROBE_MOUNT, b"devfs\0", b"defaults\0");
-    if mount_rc != 0 {
-        print("[VT-USER] FAIL: mount devfs rc=");
-        print_dec(i64::from(mount_rc));
-        print_char(b'\n');
-        return;
-    }
 
     // 此时 active 必须是 VT2 (由 monitor 刚切过去), 否则后续回收断言无意义.
     let fd2 = fs_open(PROBE_TTY, O_RDWR, 0);
@@ -413,9 +443,6 @@ fn vt_user_probe() {
     print_dec(i64::from(-ENXIO));
     print(")\n");
     let _ = fs_close(fd1);
-
-    // 卸载测试挂载点; 失败只影响清理, 不篡改上面的判据.
-    let _ = fs_unmount(PROBE_MOUNT);
 
     if to_vt1 == 0 && close2 == 0 && to_vt2 == -ENXIO {
         println("[VT-USER] PASS: tty open/VT_ACTIVATE/close-reap");
