@@ -18,7 +18,6 @@
 use crate::privileged::driver::{
     Color, Font, Framebuffer, PixelFormat, Rect, colors, current_framebuffer_ops,
 };
-use alloc::vec;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering};
 
@@ -48,15 +47,24 @@ struct TextGrid {
 }
 
 impl TextGrid {
+    #[cfg(test)]
     fn new(cols: u32, rows: u32, fg: Color, bg: Color) -> Self {
+        Self::try_new(cols, rows, fg, bg).expect("TextGrid 网格分配失败")
+    }
+
+    /// 可失败构造 — 供运行期按需创建的 VT 使用, 避免用户触发的分配失败变成 panic.
+    fn try_new(cols: u32, rows: u32, fg: Color, bg: Color) -> Option<Self> {
         let blank = Cell { ch: b' ', fg, bg };
-        let len = (cols as usize).saturating_mul(rows as usize);
-        Self {
+        let len = (cols as usize).checked_mul(rows as usize)?;
+        let mut cells = Vec::new();
+        cells.try_reserve_exact(len).ok()?;
+        cells.resize(len, blank);
+        Some(Self {
             cols,
             rows,
-            cells: vec![blank; len],
+            cells,
             blank,
-        }
+        })
     }
 
     fn index(&self, x: u32, y: u32) -> Option<usize> {
@@ -160,13 +168,34 @@ pub struct GfxConsole {
 
 impl GfxConsole {
     /// 以帧缓冲尺寸与字体创建控制台（不持有帧缓冲）
+    ///
+    /// # Panics
+    /// 网格或行缓冲分配失败时 panic; 运行期按需创建 VT 应使用 [`Self::try_new`].
     #[must_use]
     pub fn new(width: u32, height: u32, font: &'static Font) -> Self {
+        Self::try_new(width, height, font).expect("GfxConsole 缓冲区分配失败")
+    }
+
+    /// 可失败构造 — 供运行期按需创建的 VT 使用.
+    ///
+    /// 网格 (`TextGrid`) 与行缓冲都走 `try_reserve`, 分配失败返回 `None`,
+    /// 由调用方 fail-closed 拒绝本次 VT 创建, 不把用户触发的分配失败升级为 panic.
+    pub(crate) fn try_new(width: u32, height: u32, font: &'static Font) -> Option<Self> {
         let cols = width / font.glyph_width;
         let rows = height / font.glyph_height;
+        if cols == 0 || rows == 0 {
+            return None;
+        }
         let fg_color = colors::WHITE;
         let bg_color = colors::BLACK;
-        Self {
+        let grid = TextGrid::try_new(cols, rows, fg_color, bg_color)?;
+        // 4 B/像素覆盖 Argb8888/Bgra8888/Rgbx8888/Xbgr8888 的上限;
+        // 16/24 bpp 只用前 width*bpp 字节.
+        let row_bytes = (width as usize).checked_mul(4)?;
+        let mut row_buf = Vec::new();
+        row_buf.try_reserve_exact(row_bytes).ok()?;
+        row_buf.resize(row_bytes, 0);
+        Some(Self {
             font,
             cursor_x: 0,
             cursor_y: 0,
@@ -179,11 +208,26 @@ impl GfxConsole {
             need_wrap: false,
             active: false,
             needs_repaint: false,
-            grid: TextGrid::new(cols, rows, fg_color, bg_color),
-            // 4 B/像素覆盖 Argb8888/Bgra8888/Rgbx8888/Xbgr8888 的上限;
-            // 16/24 bpp 只用前 width*bpp 字节.
-            row_buf: vec![0u8; width as usize * 4],
-        }
+            grid,
+            row_buf,
+        })
+    }
+
+    /// 返回创建同尺寸 VT 所需的几何信息 (宽、高、字体).
+    ///
+    /// 宽度取行缓冲的实际容量 (原始 framebuffer 宽度), 不能按
+    /// `cols * glyph_width` 反推 —— 非 8 像素整数倍的宽度会被截断, 导致新 VT
+    /// 的行缓冲短于 framebuffer pitch, `render_row` 会拒绝绘制.
+    pub(crate) fn spec(&self) -> (u32, u32, &'static Font) {
+        let width = u32::try_from(self.row_buf.len() / 4).unwrap_or(0);
+        (width, self.rows * self.font.glyph_height, self.font)
+    }
+
+    /// 标记当前屏幕内容不可信, 下一次 `resume` 必须从 RAM 网格整屏重绘.
+    ///
+    /// 用于新建 VT: 它的网格是空白, 但屏幕仍停留在上一个 VT 的画面.
+    pub(crate) fn invalidate(&mut self) {
+        self.needs_repaint = true;
     }
 
     /// 让出可见显示权: 后续 `resume` 需要从 RAM 网格整屏重绘.

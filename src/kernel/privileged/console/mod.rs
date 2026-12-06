@@ -2,6 +2,8 @@ pub mod gfx_console;
 /// VGA 文本模式兜底控制台 (`0xB8000`) — 仅 x86_64 有该硬件窗口
 #[cfg(target_arch = "x86_64")]
 pub mod vga_text;
+/// VT 层 — 16 个用户槽位, 按需分配与 active 切换
+pub mod vt;
 
 use crate::privileged::driver::Framebuffer;
 use crate::privileged::sync::IrqSpinLock;
@@ -34,14 +36,16 @@ fn display_owner() -> DisplayOwner {
 }
 
 // B04-08 / B04-AUDIT-005 #5: 控制台实例放在 `GFX_CONSOLE` 锁里, 锁本身就是访问
-// 令牌 —— 只有持有守卫才拿得到 `&mut GfxConsole`, 因此多核并发下不可能出现两个
+// 令牌 —— 只有持有守卫才拿得到 active `GfxConsole`, 因此多核并发下不可能出现两个
 // 别名借用. 历史上这里是 `AtomicPtr<GfxConsole>` + unsafe 解引用 + "仅 BSP
 // 单线程"的口头契约, 已按模块原定扩展路径 (锁自管, 去掉裸指针) 收敛.
 //
+// P1 起锁内是 VT 槽位表 (`vt::VtTable`), active 槽位的后端才持有显示权.
+//
 // # 锁序
 //
-// `GFX_CONSOLE` 先于 `GLOBAL_FRAMEBUFFER` (先取控制台令牌, 再取帧缓冲锁), 两条
-// 都登记在 `scripts/lock_class_order.json` 层级 13. 反向路径不存在: display
+// `GFX_CONSOLE` 先于 `GLOBAL_FRAMEBUFFER` (先取 VT 表/控制台令牌, 再取帧缓冲锁),
+// 两条都登记在 `scripts/lock_class_order.json` 层级 13. 反向路径不存在: display
 // 初始化刻意在帧缓冲锁外建控制台, 且持帧缓冲锁的代码不打 klog (会自旋死锁,
 // 见 `display::init` 注释).
 //
@@ -50,26 +54,26 @@ fn display_owner() -> DisplayOwner {
 // `with_console_try` 两把锁都用 try, 拿不到就退文本控制台/串口, 不在 panic
 // 上下文自旋. NMI 一类的"锁内再 log"仍不在射程 —— 那需要 Linux `nbcon` 式的
 // per-console ownership, 属后续工作.
-static GFX_CONSOLE: IrqSpinLock<Option<&'static mut GfxConsole>> = IrqSpinLock::new(None);
+static GFX_CONSOLE: IrqSpinLock<vt::VtTable> = IrqSpinLock::new(vt::VtTable::new());
 
-/// 初始化图形控制台 —— 把静态存储中的 `GfxConsole` 交给控制台锁托管
+/// 初始化图形控制台 —— 把启动控制台装进 VT 1 并认领显示
 ///
 /// 返回 `true` 表示帧缓冲已注册、控制台完成接管; `false` 表示帧缓冲不可用,
 /// 此后 `mirror_line` 会落到文本控制台 (x86_64) 或只剩串口. 调用方据此决定
 /// 是否回放接管前的历史日志 —— 接管失败时回放会把已实时显示过的行重复打到
 /// 文本控制台上.
 ///
-/// 接管分两步: 先把实例存进 `GFX_CONSOLE`, 再经 `GfxConsole::resume` 取得
-/// 显示权; 只有 `resume` 成功才置 `DISPLAY_OWNER`, 并让 VGA 文本控制台让位.
+/// 接管分两步: 先把实例装进 VT 1, 再经 `GfxConsole::resume` 取得显示权;
+/// 只有 `resume` 成功才置 `DISPLAY_OWNER`, 并让 VGA 文本控制台让位.
 /// `resume` 在初始状态只置位不重绘, 因此不会擦掉显示自检图案.
-///
-/// `console` 必须来自静态存储（`Box::leak` 出品）, 且本函数只调用一次.
-pub fn gfx_console_init(console: &'static mut GfxConsole) -> bool {
-    *GFX_CONSOLE.lock() = Some(console);
-    // 就绪判据与 `mirror_line` 同源: 控制台已托管、帧缓冲可取, 且后端 resume 成功.
+pub fn gfx_console_init(console: GfxConsole) -> bool {
+    vt::install_boot(console);
+    // 就绪判据与 `mirror_line` 同源: VT 表已有 active 控制台、帧缓冲可取, 且后端 resume 成功.
     let ready = with_console(GfxConsole::resume).is_some();
     if ready {
         DISPLAY_OWNER.store(DisplayOwner::Gfx as u8, Ordering::Release);
+        // 键盘 Ctrl+Alt+F1..F12 的切换在 softirq 里执行.
+        vt::register_softirq();
         // 帧缓冲接管后文本显存不再参与输出, 否则每行日志会被写两遍 (其中一遍不可见).
         #[cfg(target_arch = "x86_64")]
         vga_text::supersede();
@@ -90,8 +94,8 @@ fn with_console<F, R>(f: F) -> Option<R>
 where
     F: FnOnce(&mut GfxConsole, &mut Framebuffer) -> R,
 {
-    let mut slot = GFX_CONSOLE.lock();
-    let console = slot.as_deref_mut()?;
+    let mut table = GFX_CONSOLE.lock();
+    let console = table.active_console()?;
     let mut guard = crate::privileged::driver::get_framebuffer()?;
     let fb = guard.as_mut()?;
     Some(f(console, fb))
@@ -105,8 +109,8 @@ fn with_console_try<F, R>(f: F) -> Option<R>
 where
     F: FnOnce(&mut GfxConsole, &mut Framebuffer) -> R,
 {
-    let mut slot = GFX_CONSOLE.try_lock()?;
-    let console = slot.as_deref_mut()?;
+    let mut table = GFX_CONSOLE.try_lock()?;
+    let console = table.active_console()?;
     let mut guard = crate::privileged::driver::try_get_framebuffer()?;
     let fb = guard.as_mut()?;
     Some(f(console, fb))

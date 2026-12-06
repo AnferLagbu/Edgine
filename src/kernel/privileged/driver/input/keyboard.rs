@@ -178,6 +178,25 @@ pub(crate) fn get_special_key(scancode: u8) -> SpecialKey {
     }
 }
 
+/// 特殊按键到 VT 号的映射 — 仅 `Ctrl+Alt+F1..F12` 直达前 12 个 VT.
+fn special_to_vt(key: SpecialKey) -> Option<u8> {
+    match key {
+        SpecialKey::F1 => Some(1),
+        SpecialKey::F2 => Some(2),
+        SpecialKey::F3 => Some(3),
+        SpecialKey::F4 => Some(4),
+        SpecialKey::F5 => Some(5),
+        SpecialKey::F6 => Some(6),
+        SpecialKey::F7 => Some(7),
+        SpecialKey::F8 => Some(8),
+        SpecialKey::F9 => Some(9),
+        SpecialKey::F10 => Some(10),
+        SpecialKey::F11 => Some(11),
+        SpecialKey::F12 => Some(12),
+        _ => None,
+    }
+}
+
 // ============================================================================
 // 键盘状态结构体
 // ============================================================================
@@ -669,8 +688,13 @@ impl KeyboardDriver {
         // 检查是否为特殊按键
         let special = get_special_key(key_code);
         if special != SpecialKey::None {
-            // 特殊按键处理 (如 F1-F12, 方向键等)
-            // 当前仅返回 None, 可扩展为特殊按键事件
+            // Ctrl+Alt+F1..F12: 只登记目标 VT 并 raise softirq, 不在 IRQ 里搬屏.
+            if self.modifiers.ctrl_pressed()
+                && self.modifiers.alt_pressed()
+                && let Some(vt) = special_to_vt(special)
+            {
+                super::request_vt_switch(vt);
+            }
             return None;
         }
 
@@ -782,12 +806,43 @@ impl KeyboardDriver {
 /// 全局键盘驱动实例 (无 unsafe, Mutex 保护)
 static KEYBOARD_DEVICE: Mutex<Option<Box<KeyboardDriver>>> = Mutex::new(None);
 
+/// 注册 IRQ1 并接通 IOAPIC 路由.
+///
+/// `register_irq` 只装 IDT handler, 不写 IOAPIC 重定向表; ACPI 存在时
+/// `enable_irq` 走 IOAPIC 分支, 若没有 `route_intx_irq` 先建表项, IRQ1 会
+/// 永远不投递 (键盘缓冲区一直是空的). 本函数把两步按序做完, 失败只告警,
+/// 不让键盘初始化整体失败.
+#[cfg(target_arch = "x86_64")]
+fn register_keyboard_irq() {
+    use crate::privileged::idt::{IRQ_BASE, IdtManager};
+
+    extern "C" fn entry(_frame: *mut crate::privileged::idt::InterruptFrame) {
+        keyboard_irq_handler();
+    }
+
+    if IdtManager::instance()
+        .register_irq(1, entry, "ps2-keyboard", 0)
+        .is_err()
+    {
+        crate::klog_warn!(Driver, "keyboard: IRQ1 IDT 注册失败, 键盘只能轮询/不可用");
+        return;
+    }
+    let apic_id = crate::privileged::glue::low_u8_from_u32(crate::privileged::arch::apic::get_id());
+    if crate::privileged::arch::ioapic::route_intx_irq(1, IRQ_BASE + 1, apic_id).is_err() {
+        crate::klog_warn!(Driver, "keyboard: IRQ1 IOAPIC 路由失败, 键盘不可用");
+        return;
+    }
+    IdtManager::enable_irq(1);
+}
+
 /// 初始化键盘 (C 兼容接口)
 // SAFETY: FFI 导出函数，通过 C ABI 与外部代码互操作
 #[unsafe(no_mangle)]
 pub extern "C" fn keyboard_init() {
     let mut driver = Box::new(KeyboardDriver::new());
     let _ = driver.init();
+    #[cfg(target_arch = "x86_64")]
+    register_keyboard_irq();
 
     let raw_ptr: *mut KeyboardDriver = &raw mut *driver;
     let _id = crate::privileged::egdf::egdf_register_with_ops(

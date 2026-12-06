@@ -20,7 +20,7 @@ const DISPLAY: &str = "src/kernel/privileged/driver/display/mod.rs";
 
 /// 控制台接管 + 条件回放的接线形态.
 const GUARDED_REPLAY: &str = "if crate::privileged::console::gfx_console_init(\
-alloc::boxed::Box::leak(console)) { crate::privileged::klog::replay_to_console(); }";
+console) { crate::privileged::klog::replay_to_console(); }";
 
 /// 回放逐行交付: 整行 (含 `\n`) 交 `mirror_line`, 在日志锁临界区之外.
 const REPLAY_SINK: &str = "emit_complete_lines(&buf[..n], &mut |line| { \
@@ -85,7 +85,7 @@ fn gfx_console_init_reports_whether_takeover_landed() {
     assert!(
         has(
             &console,
-            "pub fn gfx_console_init(console: &'static mut GfxConsole) -> bool"
+            "pub fn gfx_console_init(console: GfxConsole) -> bool"
         ),
         "gfx_console_init 必须返回接管结果: 调用方据此决定是否回放历史"
     );

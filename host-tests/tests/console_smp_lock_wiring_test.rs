@@ -6,7 +6,7 @@
 //! 总闸, AP 上线前置位后帧缓冲控制台再无输出 —— 多核机器上屏上停在自检图案,
 //! 无帧缓冲的真机则失去唯一可见面.
 //!
-//! 修复形态: `GfxConsole` 收入 `IrqSpinLock<Option<&'static mut GfxConsole>>`,
+//! 修复形态: active `GfxConsole` 由 `GFX_CONSOLE` 锁内的 VT 槽位表托管,
 //! 持锁才拿得到 `&mut`, 因此任意 CPU 都能安全输出; 锁序为 `GFX_CONSOLE` →
 //! `GLOBAL_FRAMEBUFFER`, 反向路径不存在.
 
@@ -79,11 +79,8 @@ fn body_of<'a>(src: &'a str, sig: &str) -> &'a str {
 fn console_lives_inside_an_irq_spin_lock() {
     let src = code_only(&read_src(CONSOLE));
     assert!(
-        has(
-            &src,
-            "static GFX_CONSOLE: IrqSpinLock<Option<&'static mut GfxConsole>>"
-        ),
-        "控制台实例必须由锁托管: 锁是唯一访问令牌, 取代 BSP 单线程口头契约"
+        has(&src, "static GFX_CONSOLE: IrqSpinLock<vt::VtTable>"),
+        "控制台槽位表必须由锁托管: 锁是唯一访问令牌, 取代 BSP 单线程口头契约"
     );
     assert!(
         !src.contains("AtomicPtr"),
@@ -101,8 +98,12 @@ fn accessors_take_the_console_token_before_the_framebuffer() {
 
     let blocking = body_of(&src, "fn with_console<F, R>");
     assert!(
-        has(blocking, "let mut slot = GFX_CONSOLE.lock()"),
-        "阻塞访问器必须先取控制台令牌"
+        has(blocking, "let mut table = GFX_CONSOLE.lock()"),
+        "阻塞访问器必须先取控制台槽位表锁"
+    );
+    assert!(
+        has(blocking, "table.active_console()?"),
+        "必须只访问 active VT 的后端, 不能绕过槽位表直接拿实例"
     );
     assert!(
         before(blocking, "GFX_CONSOLE.lock()", "get_framebuffer()"),
@@ -115,6 +116,10 @@ fn accessors_take_the_console_token_before_the_framebuffer() {
         "panic 路径必须用 try: 持锁瞬间崩溃时不能自旋"
     );
     assert!(
+        has(panicking, "table.active_console()?"),
+        "panic 路径同样只取 active VT"
+    );
+    assert!(
         before(panicking, "GFX_CONSOLE.try_lock()", "try_get_framebuffer()"),
         "panic 路径同样先令牌后帧缓冲"
     );
@@ -125,8 +130,8 @@ fn init_hands_the_console_to_the_lock() {
     let src = code_only(&read_src(CONSOLE));
     let body = body_of(&src, "pub fn gfx_console_init(");
     assert!(
-        has(body, "*GFX_CONSOLE.lock() = Some(console)"),
-        "初始化必须把控制台交给锁托管, 之后所有访问都经锁"
+        has(body, "vt::install_boot(console)"),
+        "初始化必须把启动控制台装进 VT 1, 之后所有访问都经槽位表锁"
     );
     assert!(
         has(body, "with_console(GfxConsole::resume).is_some()"),

@@ -826,12 +826,11 @@ pub fn display_init() -> infra::Result<()> {
 
     // 控制台必须在帧缓冲锁外初始化: klog 的图形输出会获取该锁, 若仍在
     // `GLOBAL_FRAMEBUFFER.with_mut` 内初始化并打日志, 会形成同核自旋死锁.
-    let console = alloc::boxed::Box::new(crate::privileged::console::gfx_console::GfxConsole::new(
-        fb.width, fb.height, font,
-    ));
+    let console =
+        crate::privileged::console::gfx_console::GfxConsole::new(fb.width, fb.height, font);
     // 控制台接管成功才回放历史: 接管失败时 `mirror_line` 会退回文本控制台,
     // 那里已经实时显示过这些行, 回放会造成整段重复.
-    if crate::privileged::console::gfx_console_init(alloc::boxed::Box::leak(console)) {
+    if crate::privileged::console::gfx_console_init(console) {
         crate::privileged::klog::replay_to_console();
     }
     crate::klog_info!(Driver, "[DISPLAY] GfxConsole initialized");

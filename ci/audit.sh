@@ -960,6 +960,24 @@ if [ "$MODE" = "full" ]; then
             err "QEMU 双架构启动测试失败 (exit=$QEMU_RC, 全量输出见 $QEMU_EVIDENCE)"
         fi
 
+        # P1 VT 键盘切换腿: ISO 由上一子腿的 boot_module_iso_x86 重建, 此处直接真启动
+        # 送 Ctrl+Alt+F2 / F1, 断言串口出现 `[VT] switch: active=2` 与 `active=1`.
+        # 该腿覆盖「IDT IRQ1 + IOAPIC 路由 + 键盘扫描码 + softirq + 懒分配 VT2」整链,
+        # 单靠 qemu_boot_test 的启动里程碑无法发现键盘 IRQ 未接线.
+        VT_EVIDENCE="$EVIDENCE_DIR/audit_qemu_vt.log"
+        set +e
+        VT_OUT=$("$PROJECT_ROOT/scripts/qemu_vt_test.sh" 2>&1)
+        VT_RC=$?
+        set -e
+        printf '%s\n' "$VT_OUT" > "$VT_EVIDENCE"
+        printf '%s\n' "$VT_OUT" | tail -6
+        printf '   全量输出: %s\n' "$VT_EVIDENCE"
+        if [ "$VT_RC" -eq 0 ]; then
+            ok "QEMU VT 键盘切换: VT1 -> VT2 -> VT1 通过 (P1)"
+        else
+            err "QEMU VT 键盘切换失败 (exit=$VT_RC, 全量输出见 $VT_EVIDENCE)"
+        fi
+
         # K-07a: 线程组判据的固定轮次压力 (专项脚本 scripts/thread_stress_test.sh).
         # 多线程缺陷 (丢唤醒 / join 竞态 / 跨核时序) 天然偶发, 单次启动不足以判稳;
         # full 档固定每架构 N 轮 (默认 3, THREAD_STRESS_ROUNDS 可上调). 与上一子腿

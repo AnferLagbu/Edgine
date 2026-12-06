@@ -17,6 +17,31 @@
 #![deny(missing_docs)]
 
 #[cfg(target_arch = "x86_64")]
+use crate::privileged::irq::{self, SoftirqVec};
+use core::sync::atomic::{AtomicU8, Ordering};
+
+/// IRQ 侧记录的目标 VT — 0 表示没有待处理切换.
+///
+/// 键盘 IRQ 只写这里并 raise softirq, 真正的搬屏在 `SoftirqVec::Console`
+/// 处理程序里执行, 避免在关中断上下文搬整屏帧缓冲.
+static PENDING_VT: AtomicU8 = AtomicU8::new(0);
+
+/// 请求切换到目标 VT (IRQ/任意上下文均可调用).
+#[cfg(target_arch = "x86_64")]
+pub(crate) fn request_vt_switch(vt: u8) {
+    PENDING_VT.store(vt, Ordering::Release);
+    irq::raise_softirq(SoftirqVec::Console);
+}
+
+/// 取走待处理的目标 VT; 0 表示没有.
+pub(crate) fn take_pending_vt() -> Option<u8> {
+    match PENDING_VT.swap(0, Ordering::AcqRel) {
+        0 => None,
+        vt => Some(vt),
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
 pub mod keyboard;
 
 #[cfg(target_arch = "x86_64")]

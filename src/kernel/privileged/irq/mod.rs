@@ -31,7 +31,7 @@ use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering};
 use crate::privileged::config::MAX_CPUS;
 use crate::privileged::racy_cell::RacyCell;
 
-const MAX_SOFTIRQS: usize = 10;
+const MAX_SOFTIRQS: usize = 11;
 
 /// 软中断向量枚举: 各类可延迟执行工作的编号.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -55,8 +55,10 @@ pub enum SoftirqVec {
     Kswapd = 7,
     /// Hotplug: PCIe/USB 热插拔槽位轮询 (由 scheduler tick 周期驱动)
     Hotplug = 8,
+    /// Console: VT 切换 / 控制台延后绘制 (键盘 IRQ 只置 pending)
+    Console = 9,
     /// 软中断向量总数（哨兵值）。
-    Count = 9,
+    Count = 10,
 }
 
 impl SoftirqVec {
@@ -81,6 +83,7 @@ impl SoftirqVec {
             6 => Some(Self::Sched),
             7 => Some(Self::Kswapd),
             8 => Some(Self::Hotplug),
+            9 => Some(Self::Console),
             _ => None,
         }
     }

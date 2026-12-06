@@ -28,6 +28,17 @@
 - **P4 用户态 GUI**：合成器通过 KMS 拿显示；VT 与 GUI 切换；console 作为 VT 保留。
 - **P5 加速与多显示器**：GPU 2D/3D、多 connector、hotplug。
 
+### P1 VT 容量与分配（暂定）
+
+- **上限固定 16 个用户 VT**：0 号保留 dummy，用户可见编号 1..16，槽位表 17 项。不照搬 Linux 的 63——那是 `MAX_NR_CONSOLES` 的历史 ABI 上限（串口控制台从 64 起），不是硬件限制；16 已足够容纳内核控制台、GUI 与若干 shell/诊断 VT。
+- **启动只分配 VT 1**：其余 VT 首次切换或显式申请时才创建 `GfxConsole`（文本网格 + 行缓冲）；网格与行缓冲都走 `try_reserve`，失败返回失败并保持槽位空闲，不把用户触发的分配失败升级为 panic。
+- **编号稳定**：分配期间不重排编号；`VT_OPENQRY` 取最小空闲号，`VT_ACTIVATE` 对未分配号返回 `ENXIO`。P1 的键盘 `Ctrl+Alt+F1..F12` 作为策略例外，可按需创建目标 VT。
+- **释放**：P1 不回收槽位；接入 tty open/close 引用计数后再释放，VT 1 永不释放。
+- **渲染资源**：字体是全局静态引用，所有 VT 共享；P1 每个 VT 暂持独立行缓冲（16 个约 80 KiB），P2 再把渲染器收敛为单实例。VT 的 RAM 网格是切回时重绘的唯一真源。
+- **滚动历史**：P1 不做 scrollback；P2 单独设预算，不能按「16 × N 屏」无条件预分配。
+- **键盘**：`Ctrl+Alt+F1..F12` 直达 VT 1..12；13..16 用 `Alt+Left/Right` 循环或 `VT_ACTIVATE`，不硬凑 F13..F16。
+- **锁序**：VT 表锁（`GFX_CONSOLE`）→ `GLOBAL_FRAMEBUFFER`；VT 切换先定目标，再 suspend 旧后端、resume 新后端。键盘 IRQ 只写 pending 并 raise `SoftirqVec::Console`，搬屏在 softirq 中执行。
+
 ## 四、边界与非目标
 
 - 不在 KMS 之前引入合成器；不把 GUI 直接画到 boot framebuffer 上绕过所有权。

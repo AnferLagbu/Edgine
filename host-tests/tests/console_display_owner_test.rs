@@ -133,7 +133,7 @@ fn backend_suspends_and_repaints_on_resume() {
         "挂起后必须记录恢复时需要重绘"
     );
 
-    let new_body = body_of(&src, "pub fn new(");
+    let new_body = body_of(&src, "pub(crate) fn try_new(");
     assert!(
         has(new_body, "active: false") && has(new_body, "needs_repaint: false"),
         "新控制台初始为未激活、无需重绘: 首次 resume 不得擦掉自检图案"
