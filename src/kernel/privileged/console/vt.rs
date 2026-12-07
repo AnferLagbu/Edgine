@@ -25,7 +25,7 @@ use super::gfx_console::GfxConsole;
 use crate::privileged::driver::Font;
 use crate::privileged::irq::{self, SoftirqVec};
 use crate::privileged::sync::{IrqSpinLock, OnceLock};
-use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicU32, Ordering};
 
 /// 用户可见 VT 的最大编号 (1..=16).
 pub(crate) const MAX_VTS: u8 = 16;
@@ -38,6 +38,14 @@ static ACTIVE_VT: AtomicU8 = AtomicU8::new(0);
 
 /// 每个 VT 的 tty 打开计数 — open 在 `fs_open` 侧递增, 最后一次 close 递减.
 static VT_USERS: [AtomicU16; VT_SLOTS] = [const { AtomicU16::new(0) }; VT_SLOTS];
+
+/// 每个 VT 的前台进程组 (0 = 尚未认领) — tty 作业控制的单一真相源.
+///
+/// 位置刻意选在**终端**而不是会话: 本内核还没有把会话绑定到具体终端
+/// (`TIOCSCTTY` 未接线, 首个用户进程的 sid 为 0), 若把前台组挂在会话上,
+/// `TIOCGPGRP` 就只能永远返回 0. 按 VT 记账与 Linux 的 `tty->pgrp` 同位 ——
+/// 一个终端一个前台组, `TIOCSPGRP` 显式改, tty open 时若为空则认领打开者.
+static VT_FG_PGRP: [AtomicU32; VT_SLOTS] = [const { AtomicU32::new(0) }; VT_SLOTS];
 
 /// 每个 VT 是否曾被 tty 打开过 — 只有被打开过的槽位才允许按计数回收.
 ///
@@ -196,6 +204,42 @@ pub(crate) fn clear_input(vt: u8) {
     if let Some(ring) = rings.get_mut(vt as usize) {
         ring.clear();
     }
+}
+
+/// 指定 VT 的前台进程组; 编号越界返回 `None`, 尚未认领返回 `Some(0)`.
+///
+/// 只读一个原子字, 不取 VT 表锁 —— 读路径 (每次 read 都要过作业控制闸门)
+/// 不能为一个 u32 去等整屏重绘.
+pub(crate) fn fg_pgrp(vt: u8) -> Option<u32> {
+    if vt == 0 || vt > MAX_VTS {
+        return None;
+    }
+    Some(VT_FG_PGRP[vt as usize].load(Ordering::Acquire))
+}
+
+/// 设置指定 VT 的前台进程组; 编号越界或 `pgid == 0` 返回 `false`.
+///
+/// 不校验目标进程组是否存在 —— 那是调用方 (`TIOCSPGRP` 策略层) 的职责:
+/// 机制层只记账, 策略层负责"组必须在本会话内"之类的准入判定.
+pub(crate) fn set_fg_pgrp(vt: u8, pgid: u32) -> bool {
+    if vt == 0 || vt > MAX_VTS || pgid == 0 {
+        return false;
+    }
+    VT_FG_PGRP[vt as usize].store(pgid, Ordering::Release);
+    true
+}
+
+/// tty open 时认领前台组: 只有当前值为 0 (无主) 才写入打开者的进程组.
+///
+/// Linux `tty_open` 同样把 `tty->pgrp` 设为打开进程的进程组; 之后由
+/// `TIOCSPGRP` 显式移交. 槽位未分配 / 已有主时不改, 返回 `false`.
+pub(crate) fn claim_fg_pgrp(vt: u8, pgid: u32) -> bool {
+    if vt == 0 || vt > MAX_VTS || pgid == 0 {
+        return false;
+    }
+    VT_FG_PGRP[vt as usize]
+        .compare_exchange(0, pgid, Ordering::AcqRel, Ordering::Acquire)
+        .is_ok()
 }
 
 /// 创建新 VT 所需的几何信息 (宽、高、字体).
@@ -424,9 +468,10 @@ fn reap_free() {
             }
         }
     }
-    // 输入环在 VT 表锁外清: 避免 GFX_CONSOLE → VT_INPUT 的嵌套锁序.
+    // 输入环与前台组在 VT 表锁外清: 避免 GFX_CONSOLE → VT_INPUT 的嵌套锁序.
     for &vt in &reaped[..reaped_n] {
         clear_input(vt);
+        VT_FG_PGRP[vt as usize].store(0, Ordering::Release);
     }
     // removed 在锁外析构: GfxConsole 的 Vec 释放会取内核堆锁.
     drop(removed);

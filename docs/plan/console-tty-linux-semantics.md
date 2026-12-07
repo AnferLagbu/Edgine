@@ -73,16 +73,44 @@ Linux 的 stdio 是 fd，前提是 tty 有输入队列；无队列时 `read` 只
 
 ## 档 C：怎么处理 —— 不做，但把"没实现"做成可见的
 
-档 C 不是"以后再说"，而是**现在就把 errno 边界钉死**：不实现的能力必须显式失败，绝不返回 0 或假结构让程序以为能力存在。分三级：
+档 C 不是"以后再说"，而是**现在就把 errno 边界钉死**：不实现的能力必须显式失败，绝不返回 0 或假结构让程序以为能力存在。分三级（C2 再拆 C2a 已落地 / C2b 未做）：
 
 **C1 廉价兼容（已做）**
 - `TIOCGWINSZ`：几何取自该终端**绑定的 VT**（`Inode::tty_vt` → `console::vt_geometry`），stdio 旁路（fd 0/1/2 无表项）取 active VT；两者都没有 → `ENOTTY`。原先固定返回 80×25 是假值，程序会按错误宽度排版，已删除。
 - 用户指针边界先于终端判定：内核空间地址仍返回 `EFAULT`（I4 契约不随"有没有 VT"漂移）。
 - QEMU 腿断言 `[VT-GEO] rc=0 cols=… rows=…`（本机 800×600/8×16 ⇒ 100×37；门禁只钉"成功 + 合理量级"，不把分辨率写成第二个真相源）。
 
-**C2 依赖作业控制（P2 输入队列已落地，本项仍未做）**
-- 现状：输入队列已按 VT 归属（档 B），但没有前台进程组概念，因此后台读 `/dev/tty` **不会**收到 `SIGTTIN` —— 它读到的是自己绑定 VT 的字节。这是与 Linux 的已知差异，不是遗漏。
-- 作业控制：`TIOCSPGRP` / `TIOCGPGRP`、`SIGTTIN`/`SIGTTOU`、前台进程组。没有进程组前台概念之前，这些只能是 `ENOTTY`；实现它们要先有前台组，属独立一批。
+**C2a 作业控制（已落地）**
+
+前台进程组是**终端**属性，不是会话属性 —— Linux 的 `tty_struct` 就是这么放的。据此：
+
+- `VT_FG_PGRP: [AtomicU32; VT_SLOTS]`（`console/vt.rs`，普通原子静态，不新增锁类）。读路径只取一个原子字、**不取 `GFX_CONSOLE`** —— 每次 `read` 都要过闸门，不能为它等整屏重绘。槽位回收时一并清 0，新 VT 不继承上一轮的前台。
+- open 认领：`DevFsInode::new_opened` 在 `vt_open()` 之后按打开者的进程组 `compare_exchange(0, pgid)`（Linux `tty_open` 同款）。已有主不改 —— 后开的进程不能靠 open 抢前台。
+- `TIOCGPGRP`(0x540F) / `TIOCSPGRP`(0x5410) 走 `file_ops::tty_pgrp_ioctl`，准入顺序：非终端 `ENOTTY` → 用户指针 `EFAULT` → 请求专属。`TIOCGPGRP` 在未认领时返回 `EIO`（Linux 同款，不返回假 pgid）；`TIOCSPGRP` 依次 `SIGTTOU`/`EINTR` → `pgid==0` `EINVAL` → 组不存在 `ESRCH` → 记账。
+- 读闸门在 `read_syscall` 里、**VFS 分发之前**：后台且 `SIGTTIN` 未屏蔽 → 向自己的组投 `SIGTTIN` + `EINTR`；已屏蔽 → 放行（Linux 行为，否则屏蔽了也读不了就成了死等）。后台改前台同一套 `SIGTTOU` 逻辑。
+- `/dev/console` 的闸门跟随 active VT，`/dev/tty` 跟随 open 时绑定的 VT —— 由 `Inode::tty_current_vt`（默认转调 `tty_vt`）与各自的**读路径同源**，闸门不会拦错屏。
+- `tcgetpgrp`/`tcsetpgrp`（号位 130/133，**非 Linux 号位的自定义 syscall**，无用户侧调用者）语义已对齐 `TIOCGPGRP`/`TIOCSPGRP`：按 **fd 的终端**解析，不再"忽略 fd 读当前会话"。
+
+证据（`scripts/qemu_vt_test.sh` 的 `[JC]` 腿，init 里跑真 `fork`+`setpgid`+`read`）：
+
+```
+[JC] getfg rc=0 ok=1 pg=5 mine=5      # 前台组初值来自真实 TIOCGPGRP
+[JC] bg n=-4 exp=-4 sig=1             # 后台读 → EINTR，handler 命中 1 次
+[JC] setfg rc=0                        # 父组 TIOCSPGRP 移交成功
+[JC] fg n2=1 ch=j                      # 轮到前台后 read(0) 取到 monitor 的 'j'
+```
+
+负控制两条：① 把 `tty_read_gate` 的判据短路成放行，`[JC] bg` 一行根本不出现（后台读直接挂住等按键），门禁 25s 超时判红；② 把 `TIOCGPGRP` 的未认领返回值改成 `EINVAL`，host 形状锁 `console_tty_job_control_test` 立刻红。
+
+基线同步：`tcgetpgrp`/`tcsetpgrp` 改按 fd 的终端解析后，`functions/proc/session.rs` 对 privileged 全局 `SESSION_MANAGER` 的生产引用由 1 处降为 0 ⇒ `audit_implicit_deps` 债项消解 1 处（38 → **37 处 / 13 项 / 13 文件 / 9 全局**），已 `--update-baseline` 重导快照并随本批提交。
+
+顺带修掉的真实缺陷：userlib `SYS_GETPGID` 写的是 111（内核是 121，111 无 dispatch）⇒ `getpgid()` 恒返 `-38`(ENOSYS)；作业控制里"交还前台"因此拿到组号 0。已对齐并加形状锁钉住两处同号。
+
+**C2b 作业控制（未做，已定性质）**
+
+- **真停止态**：`SIGSTOP`/`SIGTSTP` 的默认动作现在只是把状态写 `Blocked`，`ProcessState::Frozen` 另属 cgroup freezer；`wait4` 的 `WUNTRACED` 只做参数校验，`waitid` 明确拒绝 `WSTOPPED`/`WCONTINUED`。后果：C2a 里后台读的默认动作不可观测，探针必须自己装 handler 才能看到 `EINTR` —— 这是 C2b 要补的第一件事（`Frozen` 与 freezer 语义分离 + 停止/继续可收割）。
+- **会话↔终端绑定**：`sys_tiocsctty` 有实现但 `TIOCSCTTY` 没接线，且首个用户进程 `sid == 0` 又已是组长 ⇒ `setsid()` 必失败。所以 C2a 的 `TIOCSPGRP` 只钉"组存在"，**不假装校验会话**（Linux 还要求组在本会话内）。
+- `SIGTTIN`/`SIGTTOU` 的 `SIG_IGN` 分支：现在只判 blocked，Linux 在忽略时放行；补这条属 C2b 口径。
 
 **C3 明确不做，也不假装**
 - `termios` / 行规程（`TCGETS`/`TCSETS` 保持 `ENOSYS`，`isatty()` 因此正确返回 0）；

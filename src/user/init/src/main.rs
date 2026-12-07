@@ -23,8 +23,11 @@ use userlib::sys::{
 use userlib::sys::{MAP_ANONYMOUS, MAP_PRIVATE};
 // 生产 `/dev` 挂载双架构都用; tty ioctl 仅 x86_64 的 VT 用户态探针用.
 use userlib::sys::fs_mount;
+// 进程组读写只被 C2a 作业控制探针用, 而该探针是 x86_64 专属 ⇒ 按架构分列.
 #[cfg(target_arch = "x86_64")]
 use userlib::sys::ioctl;
+#[cfg(target_arch = "x86_64")]
+use userlib::sys::{getpgid, setpgid};
 // 仅 x86_64 探针 (ipv6_udp_probe / udp_connect_probe / mcast_probe / udp_echo_probe) 用到的
 // UDP 与组播成员管理 ABI; aarch64 无对应 NIC/RA/注帧环境, 故按架构分列以免未用导入告警.
 #[cfg(target_arch = "x86_64")]
@@ -96,6 +99,9 @@ pub extern "C" fn _start() -> ! {
     // 档 B: 键盘 → active VT 输入环 → read(0) 的端到端探针 (仅测试载荷).
     #[cfg(target_arch = "x86_64")]
     kbd_read_probe(file_present(b"/bin/kbd-in\0"));
+    // C2a: tty 作业控制 (前台进程组 / SIGTTIN / SIGTTOU) 端到端探针.
+    #[cfg(target_arch = "x86_64")]
+    jc_probe(file_present(b"/bin/jc\0"));
     // P1 真实用户态 tty 探针: 依赖上面 dev_mount() 生产出的 `/dev`, 自身不再挂载.
     #[cfg(target_arch = "x86_64")]
     vt_user_probe(vt_probe_enabled);
@@ -435,6 +441,129 @@ fn kbd_read_probe(enabled: bool) {
         print_char(buf[0]);
     }
     print_char(b'\n');
+}
+
+/// C2a 探针: SIGTTIN 计数 (跨 fork 由子进程递增, 单进程内存不共享也可读).
+#[cfg(target_arch = "x86_64")]
+static JC_TTIN_HITS: AtomicU32 = AtomicU32::new(0);
+
+/// SIGTTIN handler: 只计数. 装 handler 是为了让后台读返回 `EINTR` 而不是
+/// 默认动作 (停止) —— 停止态本批还未建模 (C2b), 见计划文档.
+#[cfg(target_arch = "x86_64")]
+extern "C" fn jc_ttin_handler(_signum: i32) {
+    JC_TTIN_HITS.fetch_add(1, Ordering::AcqRel);
+}
+
+/// C2a: tty 作业控制端到端探针 (仅 x86_64, 仅测试载荷).
+///
+/// 证明链 (全部走真实 syscall/ioctl, 不经内核测试钩子):
+/// 1. `open("/dev/console")` 时前台组被打开者认领 ⇒ `TIOCGPGRP` 返回自己的
+///    进程组 (`getpgid(0)`), 这是 Linux `tty_open` 的初值语义;
+/// 2. 子进程 `setpgid(0,0)` 另立进程组 ⇒ 相对终端成为**后台**; 它读 fd 0 时
+///    内核投 `SIGTTIN` 并返回 `EINTR` —— 子进程装了 handler, 所以能继续跑;
+/// 3. 父进程 `TIOCSPGRP` 把前台交给子进程组 ⇒ 子进程再读就阻塞到真实按键,
+///    取到字符后把前台交还父进程组再退出.
+///
+/// 门禁要的三行: `[JC] getfg`, `[JC] bg`, `[JC] fg`.
+#[cfg(target_arch = "x86_64")]
+fn jc_probe(enabled: bool) {
+    const TIOCGPGRP: u64 = 0x540F;
+    const TIOCSPGRP: u64 = 0x5410;
+    const SIGTTIN: i32 = 21;
+    const EINTR: i32 = 4;
+    if !enabled {
+        return;
+    }
+
+    // ── 1) 打开者已认领前台组 ──
+    let mut fg: i32 = 0;
+    let rc = ioctl(0, TIOCGPGRP, (&raw mut fg).cast::<u8>() as u64);
+    let mine = getpgid(0);
+    print("[JC] getfg rc=");
+    print_dec(i64::from(rc));
+    print(" ok=");
+    print_dec(i64::from(rc == 0 && i64::from(fg) == mine));
+    print(" pg=");
+    print_dec(i64::from(fg));
+    print(" mine=");
+    print_dec(mine);
+    print_char(b'\n');
+
+    // ── 2) 子进程另立进程组, 后台读 ──
+    let child = fork();
+    if child == 0 {
+        let _ = setpgid(0, 0);
+        let _ = rt_sigaction(SIGTTIN, jc_ttin_handler as *const () as u64);
+        let mut buf = [0u8; 1];
+        let n = fs_read(0, &mut buf);
+        print("[JC] bg n=");
+        print_dec(i64::from(n));
+        print(" exp=");
+        print_dec(i64::from(-EINTR));
+        print(" sig=");
+        print_dec(i64::from(JC_TTIN_HITS.load(Ordering::Acquire)));
+        print_char(b'\n');
+        // 等父进程把前台交过来 (它要睡 300 ms). 仍处后台时每次读都吃 SIGTTIN,
+        // 故按 200 ms 重试; 一旦轮到前台, 读就会阻塞到 monitor 送键为止.
+        let mut n2 = n;
+        let mut tries = 0u8;
+        while tries < 10 {
+            let nap = Timespec {
+                tv_sec: 0,
+                tv_nsec: 200_000_000,
+            };
+            let _ = nanosleep(&nap);
+            n2 = fs_read(0, &mut buf);
+            if i64::from(n2) != -i64::from(EINTR) {
+                break;
+            }
+            tries += 1;
+        }
+        print("[JC] fg n2=");
+        print_dec(i64::from(n2));
+        if n2 == 1 {
+            print(" ch=");
+            print_char(buf[0]);
+        }
+        print_char(b'\n');
+        // 交还前台: 此时自己仍是前台组, 允许 (后台组会吃 SIGTTOU).
+        let mut back: i32 = 0;
+        if let Ok(pg) = i32::try_from(mine) {
+            back = pg;
+        }
+        let _ = ioctl(0, TIOCSPGRP, (&raw const back).cast::<u8>() as u64);
+        proc_exit(0);
+    }
+    // fork 失败时返回的是负错误码经无符号回绕的巨大值: 判据是 `> i32::MAX`.
+    if child > u64::from(i32::MAX.cast_unsigned()) {
+        print("[JC] FAIL: fork rc=");
+        print_dec(i64::try_from(child).unwrap_or(-1));
+        print_char(b'\n');
+        return;
+    }
+
+    // 让子进程先撞到后台读 (它要跑 setpgid + sigaction).
+    let nap = Timespec {
+        tv_sec: 0,
+        tv_nsec: 300_000_000,
+    };
+    let _ = nanosleep(&nap);
+
+    // ── 3) 把前台交给子进程组 (子 pid 即组号) ──
+    let mut child_pg: i32 = 0;
+    if let Ok(pg) = i32::try_from(child) {
+        child_pg = pg;
+    }
+    let set = ioctl(0, TIOCSPGRP, (&raw const child_pg).cast::<u8>() as u64);
+    print("[JC] setfg rc=");
+    print_dec(i64::from(set));
+    print(" pg=");
+    print_dec(i64::from(child_pg));
+    print_char(b'\n');
+
+    // 收割子进程, 避免探针留下僵尸.
+    let mut status: i32 = 0;
+    let _ = wait_pid_status(child_pg, &mut status);
 }
 
 /// P1: 真实用户态 VT/tty 探针 (仅 x86_64, 仅测试载荷).

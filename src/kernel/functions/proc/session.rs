@@ -19,55 +19,46 @@
 
 pub use crate::privileged::proc::session::*;
 
-use crate::privileged::proc::process_for_each;
-use crate::privileged::proc::process_get_current_pid;
-use crate::privileged::proc::process_with;
 use crate::privileged::syscall::Errno;
 
-/// tcgetpgrp(fd) 策略 — 获取当前会话的前台进程组
+/// tcgetpgrp(fd) 策略 — 取该终端的前台进程组
 ///
-/// T2 批 2 自 privileged 回退层迁移. POSIX 简化语义: `fd` 忽略 (无控制终端
-/// 设备模型), 直接返回当前进程所属会话的前台进程组.
+/// 归属按 **fd 的终端**解析 (Linux `TIOCGPGRP` 的语义), 不再"忽略 fd 读当前
+/// 会话": 非终端 fd → `ENOTTY`, 终端尚未认领 → `EIO`, 正常返回前台组.
 #[must_use]
-pub fn tcgetpgrp_syscall(_fd: i32) -> i64 {
-    i64::from(crate::privileged::proc::get_foreground_pgid())
+pub fn tcgetpgrp_syscall(fd: i32) -> i64 {
+    let Some(vt) = crate::functions::fs::io::tty_vt_of(fd) else {
+        return Errno::Enotty.as_ret();
+    };
+    match crate::privileged::console::vt_fg_pgrp(vt) {
+        Some(0) => Errno::Eio.as_ret(),
+        Some(pgid) => i64::from(pgid.cast_signed()),
+        None => Errno::Enotty.as_ret(),
+    }
 }
 
-/// tcsetpgrp(fd, pgid) 策略 — 设置前台进程组
+/// tcsetpgrp(fd, pgid) 策略 — 设置该终端的前台进程组
 ///
-/// T2 批 2 自 privileged 回退层迁移. 校验 pgid 属于当前会话的进程组后,
-/// 委托 `SESSION_MANAGER.set_foreground_pgid`. POSIX 简化语义: `fd` 忽略.
-pub fn tcsetpgrp_syscall(_fd: i32, pgid: i32) -> i64 {
+/// 与 `TIOCSPGRP` 同一套准入: 后台组调用先收 `SIGTTOU`(`EINTR`), 目标组必须
+/// 存在; 本内核尚无会话↔终端绑定, 会话一致性留到 C2b, 这里只钉"组存在".
+#[must_use]
+pub fn tcsetpgrp_syscall(fd: i32, pgid: i32) -> i64 {
     if pgid <= 0 {
         return Errno::Einval.as_ret();
     }
-
-    let proc_id = process_get_current_pid();
-    if proc_id == 0 {
-        return -1;
+    let Some(vt) = crate::functions::fs::io::tty_vt_of(fd) else {
+        return Errno::Enotty.as_ret();
+    };
+    if crate::functions::fs::io::tty_tostop_gate(vt) {
+        return Errno::Eintr.as_ret();
     }
-
-    // K-04: 会话与进程组是线程组属性, 组内任一线程读到同一值.
-    let sid = process_with(proc_id, |p| p.group().session_id()).unwrap_or(0);
-    if sid == 0 {
-        return -1;
+    let target = pgid.cast_unsigned();
+    if !crate::functions::fs::file_ops::process_group_exists(target) {
+        return Errno::Esrch.as_ret();
     }
-
-    let mut found = false;
-    process_for_each(|proc| {
-        if proc.group().pgid() == pgid.cast_unsigned() && proc.group().session_id() == sid {
-            found = true;
-        }
-        true
-    });
-
-    if !found {
-        return Errno::Einval.as_ret();
-    }
-
-    if crate::privileged::proc::SESSION_MANAGER.set_foreground_pgid(sid, pgid.cast_unsigned()) {
+    if crate::privileged::console::vt_set_fg_pgrp(vt, target) {
         0
     } else {
-        -1
+        Errno::Einval.as_ret()
     }
 }

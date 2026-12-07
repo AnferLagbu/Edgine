@@ -91,6 +91,99 @@ fn wait_tty_eagain(fd: i32) -> bool {
     true
 }
 
+/// SIGTTIN / SIGTTOU 的编号 (Linux x86_64 通用).
+const SIGTTIN: u8 = 21;
+const SIGTTOU: u8 = 22;
+
+/// 该 fd 指向的终端**此刻**对应的 VT; 非终端返回 `None`.
+///
+/// `/dev/console` 跟随 active, `/dev/tty` 用 open 时绑定号 — 与各自的读路径
+/// 同源 (见 `Inode::tty_current_vt`).
+pub(crate) fn tty_vt_of(fd: i32) -> Option<u8> {
+    if fd < 0 {
+        return None;
+    }
+    let handle = super::handle::vfs_get_fd_handle(crate::functions::intcast::usize_from_i32(fd))?;
+    super::open_file_table::OPEN_FILE_TABLE
+        .with_file(handle, |of| {
+            of.file()
+                .as_inode()
+                .and_then(super::inode::Inode::tty_current_vt)
+        })
+        .flatten()
+}
+
+/// 该终端的前台进程组; 非终端 / 越界返回 `None`, 尚未认领返回 `Some(0)`.
+pub(crate) fn tty_fg_pgrp(vt: u8) -> Option<u32> {
+    crate::privileged::console::vt_fg_pgrp(vt)
+}
+
+/// 当前进程是否处在**后台**相对该终端的位置 (前台组已认领且不是我).
+pub(crate) fn tty_is_background(vt: u8) -> bool {
+    let Some(fg) = tty_fg_pgrp(vt) else {
+        return false;
+    };
+    if fg == 0 {
+        return false;
+    }
+    let mine = crate::privileged::proc::current_pgid();
+    mine != 0 && mine != fg
+}
+
+/// 信号是否被当前进程屏蔽 — 被屏蔽时 Linux 不按"后台访问"处置.
+fn signal_is_blocked(sig: u8) -> bool {
+    let pid = crate::privileged::proc::process_get_current_pid();
+    if pid == 0 {
+        return false;
+    }
+    let mask = crate::privileged::proc::get_blocked_mask(pid);
+    mask & (1u64 << (u32::from(sig) - 1)) != 0
+}
+
+/// 把作业控制信号投给当前进程组.
+fn send_to_own_group(sig: u8) -> bool {
+    let pgid = crate::privileged::proc::current_pgid();
+    if pgid == 0 {
+        return false;
+    }
+    crate::privileged::proc::do_signal_send_extended(-pgid.cast_signed(), sig).is_ok()
+}
+
+/// 读终端前的作业控制闸门.
+///
+/// 返回 `Some(errno)` = 立即按该 errno 返回; `None` = 放行.
+///
+/// 规则与 Linux `n_tty_read` 的 `tty_check_change` 同形:
+/// - fd 不是终端 / 前台组尚未认领 → 放行 (没人接管就不拦);
+/// - 自己在后台组且 `SIGTTIN` 未被屏蔽 → 投 `SIGTTIN` 到本组并返回 `EINTR`
+///   (默认动作是停止, 装 handler 的程序会看到 `EINTR`);
+/// - `SIGTTIN` 已被屏蔽 → 放行 (Linux 同款, 避免无法处理的死等).
+pub(crate) fn tty_read_gate(fd: i32) -> Option<Errno> {
+    let vt = tty_vt_of(fd)?;
+    if !tty_is_background(vt) {
+        return None;
+    }
+    if signal_is_blocked(SIGTTIN) {
+        return None;
+    }
+    send_to_own_group(SIGTTIN);
+    Some(Errno::Eintr)
+}
+
+/// 改前台组前的作业控制闸门 — 后台组调 `TIOCSPGRP` 时投 `SIGTTOU`.
+///
+/// 返回 `true` = 调用方应立即以 `EINTR` 返回.
+pub(crate) fn tty_tostop_gate(vt: u8) -> bool {
+    if !tty_is_background(vt) {
+        return false;
+    }
+    if signal_is_blocked(SIGTTOU) {
+        return false;
+    }
+    send_to_own_group(SIGTTOU);
+    true
+}
+
 /// read 系统调用策略
 ///
 /// fd 路由: **stdin 没有旁路** —— fd 0 必须由 `open`/`dup2` 装成真实终端或
@@ -111,6 +204,11 @@ pub fn read_syscall(fd: i32, buf: u64, count: u64) -> Result<usize, Errno> {
     let has_entry = fd_table_has_entry(fd);
     if (fd == 1 || fd == 2) && !has_entry {
         return Err(Errno::Ebadf);
+    }
+    // 作业控制: 后台进程组读终端 → SIGTTIN + EINTR (Linux `n_tty_read`).
+    // 放在 VFS 分发之前: 拦的是"能不能读这个终端", 与读的内容无关.
+    if let Some(errno) = tty_read_gate(fd) {
+        return Err(errno);
     }
     // 档 B: fd 0/1/2 的 syscall 旁路已撤. 标准流必须是真实 fd —— stdin 由 init
     // 用 `open("/dev/console")` + `dup2` 装好后, 读走下面统一的 VFS 路径,

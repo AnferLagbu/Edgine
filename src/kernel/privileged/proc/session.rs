@@ -266,7 +266,12 @@ impl SessionManager {
         }
     }
 
-    /// 设置前台进程组
+    /// 设置前台进程组.
+    ///
+    /// 当前（C2a）**无写入方**：前台组已改挂到终端（`console/vt.rs::VT_FG_PGRP`），
+    /// 会话级字段只被读、被 `release_controlling_terminal` 清零。写入方等 C2b 的
+    /// 会话↔终端绑定落地后再接；在此之前 `get_foreground_pgid()` 恒返 0，不要拿它
+    /// 当投递目标（`signal_foreground_pgid` 因此是空转的）。已登记 R1 零引用台账。
     pub fn set_foreground_pgid(&self, session_id: u64, pgid: u32) -> bool {
         if let Some(idx) = self.find_session(session_id) {
             let table = self.session_table.lock();
@@ -437,6 +442,21 @@ pub fn proc_setpgid(pid: i32, pgid_arg: i32) -> i64 {
         Some(()) => 0,
         None => -3,
     }
+}
+
+/// 当前线程组的进程组 ID; 无当前进程时返回 0.
+///
+/// 与 [`proc_getpgid`] 的区别: 本函数只回答"我是哪个组的", 不做 pid 解析,
+/// 供 tty 作业控制 (前台组比对 / 打开时认领) 在热路径上直接调用.
+#[must_use]
+pub fn current_pgid() -> u32 {
+    let pid = process_get_current_pid();
+    if pid == 0 {
+        return 0;
+    }
+    PROCESS_TABLE
+        .with_process(pid, |proc| proc.group().pgid())
+        .unwrap_or(0)
 }
 
 /// getpgid(pid) — 取进程组 ID

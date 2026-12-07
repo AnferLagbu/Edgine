@@ -709,6 +709,15 @@ impl DevFsInode {
             Some(DevKind::Tty | DevKind::Console) => crate::privileged::console::vt_open(),
             _ => None,
         };
+        // 作业控制: 终端无主时由打开者认领前台组 (Linux `tty_open` 同款).
+        // 已有主不改 —— 后开的进程不能靠 open 抢走前台.
+        if let Some(vt) = vt_ref {
+            // 返回值只表示"本次是否认领成功"; 已有主时无需动作, 故显式丢弃.
+            let _ = crate::privileged::console::vt_claim_fg_pgrp(
+                vt,
+                crate::privileged::proc::current_pgid(),
+            );
+        }
         Self {
             dev_type,
             mount_idx,
@@ -775,6 +784,15 @@ impl Inode for DevFsInode {
 
     fn tty_vt(&self) -> Option<u8> {
         self.vt_ref
+    }
+
+    fn tty_current_vt(&self) -> Option<u8> {
+        match DevKind::from_u8(self.dev_type) {
+            // 系统控制台跟随 active: 它的读路径 (`DevfsData::read`) 就是这么取的,
+            // 作业控制必须与它同源, 否则闸门会拦错屏.
+            Some(DevKind::Console) => crate::privileged::console::active_vt(),
+            _ => self.vt_ref,
+        }
     }
 
     fn set_times(&self, _atime: u64, _mtime: u64, _pwm: u64) -> KernelResult<()> {

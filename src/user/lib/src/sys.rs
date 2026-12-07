@@ -861,7 +861,8 @@ pub fn sched_snapshot() -> i64 {
 pub const SYS_TRUNCATE: u64 = 76;
 pub const SYS_FTRUNCATE: u64 = 77;
 pub const SYS_FSYNC: u64 = 170;
-pub const SYS_GETPGID: u64 = 111;
+pub const SYS_GETPGID: u64 = 121;
+pub const SYS_SETPGID: u64 = 109;
 pub const SYS_SETSID: u64 = 112;
 pub const SYS_NANOSLEEP: u64 = 35;
 pub const SYS_RT_SIGACTION: u64 = 13;
@@ -1085,6 +1086,24 @@ pub fn getpgid(pid: i32) -> i64 {
     // 用户内存.
     unsafe { sys1(SYS_GETPGID, arg_bits(i64::from(pid))) }
 }
+/// `setpgid(pid, pgid)` — 把线程组移入指定进程组 (`pgid=0` 表示新建组, 组号=pid).
+/// (形参名 `target_pgid` 只为避开 `clippy::similar_names` 对 `pid`/`pgid` 的告警.)
+///
+/// 返回 0 成功; 负错误码 = `EINVAL`(负参数) / `ESRCH`(目标不存在) /
+/// `EPERM`(跨会话或非自己/子进程). 作业控制测试用它把子进程挪到后台组.
+#[must_use]
+pub fn setpgid(pid: i32, target_pgid: i32) -> i64 {
+    // SAFETY: S 类 — 两个参数都是数值; 内核按编号改线程组的进程组归属, 不访存
+    // 用户内存.
+    unsafe {
+        sys2(
+            SYS_SETPGID,
+            arg_bits(i64::from(pid)),
+            arg_bits(i64::from(target_pgid)),
+        )
+    }
+}
+
 #[must_use]
 pub fn setsid() -> i64 {
     // SAFETY: S 类 — 无参数, 门只搬运编号; 内核仅改当前进程的会话/进程组归属.

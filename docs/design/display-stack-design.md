@@ -40,6 +40,7 @@
 - **console/tty 写路径（Linux 归属）**：`/dev/console` 是系统控制台，写 = 串口 + **当前 active** VT；`/dev/tty` 是进程控制终端，写只进 **open 时绑定**的那个 VT（后台 VT 只更新 RAM 网格并置 `needs_repaint`，恢复时整屏重绘），不镜像串口。`GfxConsole` 的后台写路径形参里没有帧缓冲，"不糊前台屏"由类型保证，不靠调用方自觉。`TIOCGWINSZ` 取自绑定 VT 的真实网格（无终端 → `ENOTTY`），不再返回 80×25 假值。
 
 - **console/tty 输入路径（Linux 归属）**：键盘 IRQ 只把 ASCII 投进**当时 active VT** 的输入环（每 VT 固定 64 字节，满即丢新字节，不扩容）；`/dev/console` 读 active VT，`/dev/tty` 读 open 时绑定的 VT，空环返回 `EAGAIN`，由 syscall 层以 5 ms 有界睡眠重试（IRQ 不调调度器）。字节流语义，不等行尾 —— 行规程属明确不做的档 C。`init` 在挂好 `/dev` 后用 `open("/dev/console")` + `dup2` ×3 把 0/1/2 装成真实 fd；`fd 0` 的键盘旁路已删除，没有 fd 表条目一律 `EBADF`。
+- **console/tty 作业控制（Linux 归属，C2a）**：前台进程组挂在**终端**上（每 VT 一个原子字，`VT_FG_PGRP`），open 时由打开者按 `compare_exchange(0, pgid)` 认领、槽位回收清 0；读路径只取原子字，不取 `GFX_CONSOLE`。`TIOCGPGRP`(0x540F)/`TIOCSPGRP`(0x5410) 按 fd 的终端解析（`/dev/console` 跟随 active、`/dev/tty` 跟随绑定），后台读在 VFS 分发前投 `SIGTTIN`+`EINTR`（`SIGTTIN` 已屏蔽则放行），后台改前台投 `SIGTTOU`+`EINTR`。未认领的终端 `TIOCGPGRP` 返回 `EIO`，不返回假 pgid。真停止态与 `TIOCSCTTY` 会话绑定属 C2b，当前不做也不假装。
 - **带盘门禁（双架构）**：`[DEVMNT] PASS` 必须在**带盘切根**的启动腿上也成立 —— 挂载点按真实路径登记与解析，只有 pivot 之后才暴露"挂载成功却不可见"。aarch64 三腿（空盘首启 / 同盘二启 / 无盘负控制）在 `scripts/aarch64_egfs_disk_boot_test.sh` 里各自断言；x86_64 由 `scripts/x86_64_ahci_qd_boot_test.sh devmnt` 承担（出货默认镜像、不切诊断 feature、空盘首启 + 同盘二启、看到判据行即结束 QEMU），并接入 `ci/audit.sh full` 步骤 4。两架构一律 `[DEVMNT] FAIL` 与 panic 硬零。
 - **渲染资源**：字体是全局静态引用，所有 VT 共享；P1 每个 VT 暂持独立行缓冲（16 个约 80 KiB），P2 再把渲染器收敛为单实例。VT 的 RAM 网格是切回时重绘的唯一真源。
 - **滚动历史**：P1 不做 scrollback；P2 单独设预算，不能按「16 × N 屏」无条件预分配。

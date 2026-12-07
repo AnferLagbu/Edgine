@@ -27,6 +27,7 @@ const CLONE_SRC: &str = "src/kernel/functions/proc/clone.rs";
 const WAIT4_SRC: &str = "src/kernel/functions/proc/wait4.rs";
 const SCHED_SRC: &str = "src/kernel/privileged/proc/scheduler.rs";
 const SESSION_SRC: &str = "src/kernel/privileged/proc/session.rs";
+const FILE_OPS_SRC: &str = "src/kernel/functions/fs/file_ops.rs";
 const FS_SESSION_SRC: &str = "src/kernel/functions/proc/session.rs";
 const SIGNAL_SRC: &str = "src/kernel/privileged/proc/signal.rs";
 const COREDUMP_SRC: &str = "src/kernel/functions/proc/coredump.rs";
@@ -454,20 +455,30 @@ fn session_syscalls_read_group_identity() {
         "K-04: 会话 leader 退出判定必须读线程组"
     );
 
+    // C2a 起 tcsetpgrp 改按 **fd 的终端** 解析 (Linux TIOCSPGRP 语义), 不再
+    // "忽略 fd 扫当前会话": 组归属的判定下沉到 `process_group_exists`, 会话
+    // 一致性 (Linux 还要求组在本会话内) 属 C2b, 此处只钉"不扫会话、读线程组".
     let tcsetpgrp = fn_body(
         &code_only(&read_src(FS_SESSION_SRC)),
-        "pub fn tcsetpgrp_syscall(_fd: i32, pgid: i32)",
+        "pub fn tcsetpgrp_syscall(fd: i32, pgid: i32)",
     );
     assert!(
-        has(
-            &tcsetpgrp,
-            "process_with(proc_id, |p| p.group().session_id())"
-        ) && has(
-            &tcsetpgrp,
-            "proc.group().pgid() == pgid.cast_unsigned()
-                     && proc.group().session_id() == sid"
-        ),
-        "K-04: tcsetpgrp 的会话与进程组校验必须读线程组"
+        has(&tcsetpgrp, "tty_vt_of(fd)")
+            && has(&tcsetpgrp, "process_group_exists(target)")
+            && has(&tcsetpgrp, "vt_set_fg_pgrp(vt, target)"),
+        "K-04/C2a: tcsetpgrp 必须按 fd 的终端接线, 组存在性由线程组判定"
+    );
+    assert!(
+        !has(&tcsetpgrp, "session_id()"),
+        "K-04/C2a: 会话一致性属 C2b, 现在不得假装校验"
+    );
+    let exists = fn_body(
+        &code_only(&read_src(FILE_OPS_SRC)),
+        "pub(crate) fn process_group_exists(pgid: u32)",
+    );
+    assert!(
+        has(&exists, "proc.group().pgid() == pgid"),
+        "K-04: 组存在性必须读线程组 (不得读 TCB 私有字段)"
     );
 }
 

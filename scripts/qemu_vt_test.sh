@@ -31,11 +31,12 @@ USER_PROBE="${VT_USER_PROBE:-1}"
 CPIO="other/build/x86_64/user/initramfs.cpio"
 FLAG="other/build/x86_64/user/vt-ioctl.flag"
 FLAG_KBD="other/build/x86_64/user/kbd-in.flag"
+FLAG_JC="other/build/x86_64/user/jc.flag"
 CPIO_DIRTY=0
 
 restore_cpio() {
     if [ "$CPIO_DIRTY" = 1 ]; then
-        rm -f "$FLAG" "$FLAG_KBD"
+        rm -f "$FLAG" "$FLAG_KBD" "$FLAG_JC"
         python3 scripts/make_initramfs_cpio.py --arch x86_64 \
             --src other/build/x86_64/user --out "$CPIO" >/dev/null 2>&1 || true
         CPIO_DIRTY=0
@@ -64,6 +65,7 @@ if [ "$USER_PROBE" = 1 ]; then
     mkdir -p other/build/x86_64/user
     : > "$FLAG"
     : > "$FLAG_KBD"
+    : > "$FLAG_JC"
     CPIO_DIRTY=1
     if ! python3 scripts/make_initramfs_cpio.py --arch x86_64 \
         --src other/build/x86_64/user --out "$CPIO" >/tmp/edgine_vt_cpio.log 2>&1; then
@@ -186,6 +188,14 @@ if [ "$USER_PROBE" = 1 ]; then
         grep -a "\[KBD-IN\]\|\[STDIO\]" "$LOG" >&2 || true
         exit 1
     }
+    # C2a: 作业控制. 子进程已另立进程组并撞到后台读 (`bg n=-4`), 父进程随后
+    # 把前台交给它; 此时送键, 只有"前台"那次读能拿到字符.
+    wait_marker "\[JC\] bg n=-4" 25
+    send_key_wait "sendkey j" "\[JC\] fg n2=1 ch=j" 10 5 || {
+        echo "作业控制前台读未取到按键:" >&2
+        grep -a "\[JC\]" "$LOG" >&2 || true
+        exit 1
+    }
     # 用户态探针先等 host 看到 ready 再送键, 避免 IRQ1 尚未接线时按键丢失.
     wait_marker "\[VT-USER\] ready" 30
     send_key_wait "sendkey ctrl-alt-f2" "\[VT\] switch: active=2" 8 5 || {
@@ -233,6 +243,26 @@ if [ "$USER_PROBE" = 1 ]; then
         grep -a "\[STDIO\]" "$LOG" >&2 || true
         exit 1
     fi
+    if ! grep -q "\[JC\] getfg rc=0 ok=1" "$LOG"; then
+        echo "作业控制前台组初值判据失败:" >&2
+        grep -a "\[JC\] getfg" "$LOG" >&2 || true
+        exit 1
+    fi
+    if ! grep -q "\[JC\] bg n=-4 exp=-4 sig=1" "$LOG"; then
+        echo "后台读 SIGTTIN/EINTR 判据失败:" >&2
+        grep -a "\[JC\] bg" "$LOG" >&2 || true
+        exit 1
+    fi
+    if ! grep -q "\[JC\] setfg rc=0" "$LOG"; then
+        echo "前台组移交判据失败:" >&2
+        grep -a "\[JC\] setfg" "$LOG" >&2 || true
+        exit 1
+    fi
+    if ! grep -q "\[JC\] fg n2=1 ch=j" "$LOG"; then
+        echo "前台读按键判据失败:" >&2
+        grep -a "\[JC\]" "$LOG" >&2 || true
+        exit 1
+    fi
     if ! grep -q "\[KBD-IN\] n=1 ch=h" "$LOG"; then
         echo "键盘输入判据失败:" >&2
         grep -a "\[KBD-IN\]" "$LOG" >&2 || true
@@ -271,6 +301,7 @@ if [ "$USER_PROBE" = 1 ]; then
     echo "✓ VT 用户态 tty/ioctl 通过: open VT2 → activate(1) → close-reap → activate(2)=ENXIO"
     echo "✓ console/tty 写路径分流通过: console→串口+active VT, tty→绑定 VT (串口无泄漏)"
     echo "✓ 标准流与输入通过: fd 0/1/2 → /dev/console, sendkey h → read(0) 取到 'h'"
+    echo "✓ 作业控制通过: 后台读 SIGTTIN→EINTR, 移交前台后 read(0) 取到 'j'"
 fi
 
 echo "✓ VT 键盘切换通过: Ctrl+Alt+F2/F1 + Alt+Right/Left 循环"

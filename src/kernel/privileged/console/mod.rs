@@ -119,6 +119,29 @@ pub fn vt_geometry(vt: u8) -> Option<(u16, u16)> {
     vt::geometry(vt)
 }
 
+/// 指定 VT 的前台进程组; 编号越界返回 `None`, 尚未认领返回 `Some(0)`.
+///
+/// `TIOCGPGRP` 的真实来源: 前台组是**终端**属性 (Linux `tty->pgrp`), 不是
+/// 会话属性 —— 本内核的会话尚未绑定终端, 挂会话上会永远读不到值.
+#[must_use]
+pub fn vt_fg_pgrp(vt: u8) -> Option<u32> {
+    vt::fg_pgrp(vt)
+}
+
+/// 设置指定 VT 的前台进程组; 编号越界或 `pgid == 0` 返回 `false`.
+///
+/// 只记账, 不校验目标组是否存在 —— 准入判定属 `TIOCSPGRP` 策略层.
+#[must_use]
+pub fn vt_set_fg_pgrp(vt: u8, pgid: u32) -> bool {
+    vt::set_fg_pgrp(vt, pgid)
+}
+
+/// tty open 时认领前台组 (仅当当前无主).
+#[must_use]
+pub fn vt_claim_fg_pgrp(vt: u8, pgid: u32) -> bool {
+    vt::claim_fg_pgrp(vt, pgid)
+}
+
 /// 当前 active VT 编号; 控制台尚未安装时返回 `None`.
 #[must_use]
 pub fn active_vt() -> Option<u8> {

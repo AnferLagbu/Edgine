@@ -95,6 +95,15 @@ pub trait Inode: Send + Sync {
         None
     }
 
+    /// 该终端**此刻**对应的 VT 编号 — 作业控制与读闸门的归属来源.
+    ///
+    /// 与 [`Inode::tty_vt`] 的差别只在 `/dev/console`: 它的读写都跟随 active
+    /// (系统控制台就是当前那块屏), 而 `tty_vt` 是 open 时绑定的编号.
+    /// `/dev/tty` 两者相同; 非终端一律 `None`.
+    fn tty_current_vt(&self) -> Option<u8> {
+        self.tty_vt()
+    }
+
     /// 读取目录项 (仅目录 Inode 实现)
     ///
     /// - `offset`: 目录偏移 (字节)

@@ -21,8 +21,84 @@ use crate::privileged::syscall::Errno;
 use super::subject;
 const TIOCGWINSZ: u64 = 0x5413;
 const TCGETS: u64 = 0x5401;
+/// Linux `TIOCGPGRP`: 取前台进程组, 参数是 `pid_t` 用户指针 (写方向).
+const TIOCGPGRP: u64 = 0x540F;
+/// Linux `TIOCSPGRP`: 设前台进程组, 参数是 `pid_t` 用户指针 (读方向).
+const TIOCSPGRP: u64 = 0x5410;
 /// Linux `VT_ACTIVATE`: 参数是目标 VT 编号 (不是用户指针).
 const VT_ACTIVATE: u64 = 0x5606;
+
+/// 该 fd 表项指向的终端此刻的 VT; 非终端返回 `None`.
+fn terminal_vt(handle: u32) -> Option<u8> {
+    crate::functions::fs::OPEN_FILE_TABLE
+        .with_file(handle, |of| {
+            of.file()
+                .as_inode()
+                .and_then(crate::functions::fs::inode::Inode::tty_current_vt)
+        })
+        .flatten()
+}
+
+/// 目标进程组是否存在 (至少有一个成员进程).
+pub(crate) fn process_group_exists(pgid: u32) -> bool {
+    use crate::privileged::proc::process_for_each;
+    let mut found = false;
+    process_for_each(|proc| {
+        if proc.group().pgid() == pgid {
+            found = true;
+        }
+        !found
+    });
+    found
+}
+
+/// `TIOCGPGRP` / `TIOCSPGRP` — 终端前台进程组读写.
+///
+/// 两路共用的准入顺序是"先判终端, 再判用户指针": 非终端 fd 一律 `ENOTTY`
+/// (Linux 的 `tty_ioctl` 前置检查), 指针不可写/不可读再报 `EFAULT`.
+#[must_use]
+fn tty_pgrp_ioctl(request: u64, handle_id: Option<u32>, arg: u64) -> i64 {
+    let Some(vt) = handle_id.and_then(terminal_vt) else {
+        return Errno::Enotty.as_ret();
+    };
+    if !crate::privileged::syscall::api::validate_user_buf(arg, 4) {
+        return Errno::Efault.as_ret();
+    }
+    if request == TIOCGPGRP {
+        let Some(fg) = super::io::tty_fg_pgrp(vt) else {
+            return Errno::Enotty.as_ret();
+        };
+        // 未认领 (0) 与 Linux 对齐: 没有前台组就是 EIO, 不返回一个假 pgid.
+        if fg == 0 {
+            return Errno::Eio.as_ret();
+        }
+        if !crate::privileged::syscall::api::write_struct_to_user(arg, &fg) {
+            return Errno::Efault.as_ret();
+        }
+        return 0;
+    }
+    // 后台组改前台 → SIGTTOU + EINTR (Linux `tiocspgrp` 的 tty_check_change).
+    if super::io::tty_tostop_gate(vt) {
+        return Errno::Eintr.as_ret();
+    }
+    let mut pgid: u32 = 0;
+    if !crate::privileged::syscall::api::read_struct_from_user(arg, &mut pgid) {
+        return Errno::Efault.as_ret();
+    }
+    if pgid == 0 {
+        return Errno::Einval.as_ret();
+    }
+    // 准入: 目标必须是**存在**的进程组 (Linux: 组必须在本会话内且非空).
+    // 本内核尚无会话↔终端绑定, 先钉"组存在"这条, 不假装校验会话.
+    if !process_group_exists(pgid) {
+        return Errno::Esrch.as_ret();
+    }
+    if crate::privileged::console::vt_set_fg_pgrp(vt, pgid) {
+        0
+    } else {
+        Errno::Einval.as_ret()
+    }
+}
 
 /// ioctl(fd, request, arg) 策略
 ///
@@ -116,6 +192,7 @@ pub fn ioctl_syscall(fd: i32, request: u64, arg: u64) -> i64 {
             }
             0
         }
+        TIOCGPGRP | TIOCSPGRP => tty_pgrp_ioctl(request, handle_id, arg),
         TCGETS => Errno::Enosys.as_ret(),
         _ => Errno::Enotty.as_ret(),
     }

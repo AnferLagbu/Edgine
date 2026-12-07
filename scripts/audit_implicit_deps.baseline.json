@@ -5,10 +5,10 @@
     "disposition": "P-49 冻结存量债, 消解归 framekernel-paradigm-enforcement §7 批次 Z"
   },
   "totals": {
-    "sites": 38,
-    "items": 14,
-    "files": 14,
-    "globals": 10
+    "sites": 37,
+    "items": 13,
+    "files": 13,
+    "globals": 9
   },
   "entries": [
     [
@@ -70,11 +70,6 @@
       "src/kernel/functions/proc/sched.rs",
       "PROCESS_TABLE",
       3
-    ],
-    [
-      "src/kernel/functions/proc/session.rs",
-      "SESSION_MANAGER",
-      1
     ],
     [
       "src/kernel/functions/proc/table.rs",

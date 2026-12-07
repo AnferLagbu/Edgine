@@ -95,6 +95,7 @@ ARCHIVE_LAYOUT: tuple[tuple[str, str, str], ...] = (
     # 档 B: 键盘 → 输入环 → read(0) 端到端探针标记。只由 scripts/qemu_vt_test.sh
     # 在重打 cpio 前创建；普通启动缺失即跳过，init 不会阻塞等键。
     ("bin/kbd-in", "file", "kbd-in.flag"),
+    ("bin/jc", "file", "jc.flag"),
     ("bin/eash", "file", "eash.bin"),
     ("bin/proctest", "file", "proctest.bin"),
     ("bin/exectest", "file", "exectest.bin"),
