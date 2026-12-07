@@ -298,7 +298,9 @@ fn schedule_never_requeues_exiting(sched: &str) -> bool {
         return false;
     };
     body.contains("&&(prev_state_code==1||prev_state_code==2)&&!prev_exiting")
-        && body.contains("prev_state_code==3||prev_state_code==4||prev_exiting")
+        && body.contains("&&(prev_state_code==3||prev_state_code==4")
+        && body.contains("ProcessState::Stoppedasu32")
+        && body.contains("||prev_exiting)")
 }
 
 // ============================================================================

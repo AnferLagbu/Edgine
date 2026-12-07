@@ -291,9 +291,15 @@ fn tty_open_close_tracks_vt_refcount() {
     );
     let opened = body_of(&devfs, "fn new_opened(");
     assert!(
-        has(opened, "DevKind::Tty | DevKind::Console")
-            && has(opened, "crate::privileged::console::vt_open()"),
-        "只有 /dev/tty 与 /dev/console 打开时获取 active VT 引用"
+        has(
+            opened,
+            "Some(DevKind::Tty) => crate::privileged::proc::current_controlling_vt()"
+        ) && has(opened, ".or_else(crate::privileged::console::vt_open)")
+            && has(
+                opened,
+                "Some(DevKind::Console) => crate::privileged::console::vt_open()"
+            ),
+        "C2b2: /dev/tty 先绑本会话控制终端、无主回退 active; /dev/console 只跟 active"
     );
     let drop_impl = body_of(&devfs, "impl Drop for DevFsInode");
     assert!(

@@ -40,9 +40,10 @@ fn wait_reap_blocks_then_rechecks_before_yield() {
     let block_at = src
         .find("scheduler_block(BlockReason::WaitingForChild)")
         .expect("阻塞等待必须经 WaitingForChild 置 Blocked (P-78)");
+    // C2b1 起复核改成"重扫候选": 退出 / 停止 / 继续都是事件, 只读退出码会漏掉后两者.
     let recheck_at = src
-        .find("let child_ready = api::process_group_exit_code(child_tgid)")
-        .expect("置 Blocked 之后必须复核子组退出码 (闭合丢唤醒窗口)");
+        .find("let changed = scan_children(current_pid, target_pid, report).is_some()")
+        .expect("置 Blocked 之后必须复核子组状态 (闭合丢唤醒窗口)");
     let gone_at = src
         .find("let child_gone =")
         .expect("置 Blocked 之后必须复核子组是否已被并发回收");

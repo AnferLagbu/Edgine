@@ -25,7 +25,7 @@ use super::gfx_console::GfxConsole;
 use crate::privileged::driver::Font;
 use crate::privileged::irq::{self, SoftirqVec};
 use crate::privileged::sync::{IrqSpinLock, OnceLock};
-use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicU32, AtomicU64, Ordering};
 
 /// 用户可见 VT 的最大编号 (1..=16).
 pub(crate) const MAX_VTS: u8 = 16;
@@ -46,6 +46,13 @@ static VT_USERS: [AtomicU16; VT_SLOTS] = [const { AtomicU16::new(0) }; VT_SLOTS]
 /// `TIOCGPGRP` 就只能永远返回 0. 按 VT 记账与 Linux 的 `tty->pgrp` 同位 ——
 /// 一个终端一个前台组, `TIOCSPGRP` 显式改, tty open 时若为空则认领打开者.
 static VT_FG_PGRP: [AtomicU32; VT_SLOTS] = [const { AtomicU32::new(0) }; VT_SLOTS];
+
+/// 每个 VT 的**控制会话** SID (0 = 无主) — Linux `tty->ctrl.session` 的对位.
+///
+/// 控制终端归属必须双向记: 会话侧记"我的终端是哪块屏", 终端侧记"这块屏属于哪个
+/// 会话". 只记一侧时, 第二个会话可以把已被占用的 VT 认作自己的控制终端 ——
+/// 也就是 `TIOCSCTTY` 的"不抢占"无法成立. 两侧都在各自的锁域内用 CAS 落定.
+static VT_CT_SESSION: [AtomicU64; VT_SLOTS] = [const { AtomicU64::new(0) }; VT_SLOTS];
 
 /// 每个 VT 是否曾被 tty 打开过 — 只有被打开过的槽位才允许按计数回收.
 ///
@@ -242,6 +249,28 @@ pub(crate) fn claim_fg_pgrp(vt: u8, pgid: u32) -> bool {
         .is_ok()
 }
 
+/// 把指定 VT 认给会话 `sid` 作控制终端: 仅当无主**或**已属于同一会话.
+///
+/// 返回 `true` 表示认领成立 (同一会话重复调用按幂等成功); `false` 表示已被
+/// 别的会话占用 —— 调用方按 `EPERM` 上报, 不做抢占.
+pub(crate) fn claim_ct_session(vt: u8, sid: u64) -> bool {
+    if vt == 0 || vt > MAX_VTS || sid == 0 {
+        return false;
+    }
+    VT_CT_SESSION[vt as usize]
+        .compare_exchange(0, sid, Ordering::AcqRel, Ordering::Acquire)
+        .map_or_else(|cur| cur == sid, |_| true)
+}
+
+/// 释放 VT 的控制会话归属; 只清"确实是 `sid`"的记录, 不误清别人的.
+pub(crate) fn release_ct_session(vt: u8, sid: u64) {
+    if vt == 0 || vt > MAX_VTS || sid == 0 {
+        return;
+    }
+    let _ =
+        VT_CT_SESSION[vt as usize].compare_exchange(sid, 0, Ordering::AcqRel, Ordering::Acquire);
+}
+
 /// 创建新 VT 所需的几何信息 (宽、高、字体).
 #[derive(Clone, Copy)]
 struct VtSpec {
@@ -428,6 +457,25 @@ pub(crate) fn acquire_active() -> Option<u8> {
     Some(vt)
 }
 
+/// tty open 时锁定**指定** VT 的引用; 槽位未分配 / 编号越界返回 `None`.
+///
+/// 与 [`acquire_active`] 分开: `/dev/tty` 若已被会话认作控制终端, 打开的应是
+/// 那次认领的屏, 不跟随此后 active 的切换. 槽位存在性检查与计数递增都在
+/// 同一把表锁内完成 —— 与 `reap_free` 共用这把锁, 回收只动计数为 0 的槽位,
+/// 不会把刚拿到的引用抽走.
+pub(crate) fn acquire(vt: u8) -> Option<u8> {
+    if vt == 0 || vt > MAX_VTS {
+        return None;
+    }
+    let table = super::GFX_CONSOLE.lock();
+    table.slots[vt as usize].as_ref()?;
+    let slot = &VT_USERS[vt as usize];
+    slot.try_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_add(1))
+        .ok()?;
+    VT_EVER_OPENED[vt as usize].store(true, Ordering::Release);
+    Some(vt)
+}
+
 /// tty close 时归还引用; 非 active 且计数归零的槽位随后被回收.
 pub(crate) fn release(vt: u8) {
     if vt == 0 || vt > MAX_VTS {
@@ -472,6 +520,7 @@ fn reap_free() {
     for &vt in &reaped[..reaped_n] {
         clear_input(vt);
         VT_FG_PGRP[vt as usize].store(0, Ordering::Release);
+        VT_CT_SESSION[vt as usize].store(0, Ordering::Release);
     }
     // removed 在锁外析构: GfxConsole 的 Vec 释放会取内核堆锁.
     drop(removed);

@@ -103,6 +103,15 @@ pub fn vt_close(vt: u8) {
     vt::release(vt);
 }
 
+/// 打开**指定** VT 的引用 — `/dev/tty` 绑定会话控制终端时用.
+///
+/// 返回 `None` 表示编号越界或槽位未分配 (控制终端所在 VT 已被回收); 调用方
+/// 按"没有控制终端"处置, 不静默换成别的屏.
+#[must_use]
+pub fn vt_open_at(vt: u8) -> Option<u8> {
+    vt::acquire(vt)
+}
+
 /// 只激活已分配的 VT (不做懒分配), 供 `VT_ACTIVATE` ioctl 使用.
 ///
 /// 返回 `false` 表示编号越界、目标未分配或帧缓冲不可用; 当前 VT 保持不变.
@@ -140,6 +149,17 @@ pub fn vt_set_fg_pgrp(vt: u8, pgid: u32) -> bool {
 #[must_use]
 pub fn vt_claim_fg_pgrp(vt: u8, pgid: u32) -> bool {
     vt::claim_fg_pgrp(vt, pgid)
+}
+
+/// 把 VT 认给会话 `sid` 作控制终端; 已有别的会话占用时返回 `false` (不抢占).
+#[must_use]
+pub fn vt_claim_ct_session(vt: u8, sid: u64) -> bool {
+    vt::claim_ct_session(vt, sid)
+}
+
+/// 释放 VT 的控制会话归属 — 只清确实是 `sid` 的记录.
+pub fn vt_release_ct_session(vt: u8, sid: u64) {
+    vt::release_ct_session(vt, sid);
 }
 
 /// 当前 active VT 编号; 控制台尚未安装时返回 `None`.

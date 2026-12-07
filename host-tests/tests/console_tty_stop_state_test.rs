@@ -174,8 +174,9 @@ fn stop_default_action_deactivates_and_yields_cpu() {
 #[test]
 fn wait4_encodes_linux_wstatus() {
     let w = code_only(&read_src(WAIT4));
-    assert!(has(&w, "Stopped { pid: u32, signal: u8 }"));
-    assert!(has(&w, "Continued { pid: u32 }"));
+    // 字段带文档后 rustfmt 会拆成多行, 断言只锁字段名与类型, 不锁右花括号.
+    assert!(has(&w, "Stopped { pid: u32, signal: u8"));
+    assert!(has(&w, "Continued { pid: u32"));
     assert!(has(&w, "pub struct WaitReport"));
     // 停止: WIFSTOPPED=(status&0xff)==0x7f
     assert!(has(&w, "(i32::from(signal) << 8) | 0x7f"));

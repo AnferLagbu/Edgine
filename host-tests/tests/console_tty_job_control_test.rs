@@ -111,7 +111,10 @@ fn tiocgpgrp_and_tiocspgrp_follow_linux_rules() {
     );
     assert!(has(h, "write_struct_to_user(arg, &fg)"));
     assert!(has(h, "tty_tostop_gate(vt)"), "后台组改前台先吃 SIGTTOU");
-    assert!(has(h, "process_group_exists(pgid)"));
+    assert!(
+        has(h, "process_group_in_session(pgid,"),
+        "C2b2: 只认本会话的组, 跨会话的 pgid 不得被接收"
+    );
     assert!(has(h, "Errno::Esrch.as_ret()"));
     assert!(has(h, "vt_set_fg_pgrp(vt, pgid)"));
 }
@@ -173,7 +176,10 @@ fn tty_open_claims_and_session_syscalls_delegate_to_the_terminal() {
         .expect("找不到 tcsetpgrp_syscall");
     let set = &sess[start..];
     assert!(has(set, "tty_tostop_gate(vt)"));
-    assert!(has(set, "process_group_exists(target)"));
+    assert!(
+        has(set, "process_group_in_session(") && has(set, "current_session_id()"),
+        "C2b2: tcsetpgrp 与 TIOCSPGRP 同口径, 都要会话校验"
+    );
 
     // 控制台自身暴露的 facade 不得绕过终端记账.
     let console = code_only(&read_src(CONSOLE));
@@ -217,5 +223,8 @@ fn userlib_getpgid_matches_kernel_syscall_number() {
         norm(kernel_no),
         "userlib 与内核的 SYS_GETPGID 号必须一致"
     );
-    assert!(has(&lib, "pub fn setpgid(pid: i32, pgid: i32) -> i64"));
+    assert!(
+        has(&lib, "pub fn setpgid(pid: i32, "),
+        "setpgid 必须收 i32 对"
+    );
 }

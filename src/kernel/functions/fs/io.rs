@@ -140,6 +140,19 @@ fn signal_is_blocked(sig: u8) -> bool {
     mask & (1u64 << (u32::from(sig) - 1)) != 0
 }
 
+/// 信号是否被当前进程显式忽略 (`SIG_IGN`).
+///
+/// 忽略与屏蔽在作业控制上的效果相同: 送出去的信号不会有任何作用, 再拦下来
+/// 只会让调用方拿一个它无法处理的 `EINTR`. Linux `tty_check_change` 把两者
+/// 一并视为"不按后台访问处置".
+fn signal_is_ignored(sig: u8) -> bool {
+    let pid = crate::privileged::proc::process_get_current_pid();
+    if pid == 0 {
+        return false;
+    }
+    crate::privileged::proc::get_sigaction(pid, sig) == Some(crate::privileged::proc::SIG_IGN)
+}
+
 /// 把作业控制信号投给当前进程组.
 fn send_to_own_group(sig: u8) -> bool {
     let pgid = crate::privileged::proc::current_pgid();
@@ -155,15 +168,16 @@ fn send_to_own_group(sig: u8) -> bool {
 ///
 /// 规则与 Linux `n_tty_read` 的 `tty_check_change` 同形:
 /// - fd 不是终端 / 前台组尚未认领 → 放行 (没人接管就不拦);
-/// - 自己在后台组且 `SIGTTIN` 未被屏蔽 → 投 `SIGTTIN` 到本组并返回 `EINTR`
-///   (默认动作是停止, 装 handler 的程序会看到 `EINTR`);
-/// - `SIGTTIN` 已被屏蔽 → 放行 (Linux 同款, 避免无法处理的死等).
+/// - 自己在后台组且 `SIGTTIN` 未被屏蔽、未被忽略 → 投 `SIGTTIN` 到本组并返回
+///   `EINTR` (默认动作是停止, 装 handler 的程序会看到 `EINTR`);
+/// - `SIGTTIN` 已被屏蔽或设为 `SIG_IGN` → 放行 (Linux 同款: 送出去的信号不会
+///   有任何作用, 再拦只会给出调用方无法处理的 `EINTR`).
 pub(crate) fn tty_read_gate(fd: i32) -> Option<Errno> {
     let vt = tty_vt_of(fd)?;
     if !tty_is_background(vt) {
         return None;
     }
-    if signal_is_blocked(SIGTTIN) {
+    if signal_is_blocked(SIGTTIN) || signal_is_ignored(SIGTTIN) {
         return None;
     }
     send_to_own_group(SIGTTIN);
@@ -172,12 +186,14 @@ pub(crate) fn tty_read_gate(fd: i32) -> Option<Errno> {
 
 /// 改前台组前的作业控制闸门 — 后台组调 `TIOCSPGRP` 时投 `SIGTTOU`.
 ///
-/// 返回 `true` = 调用方应立即以 `EINTR` 返回.
+/// 返回 `true` = 调用方应立即以 `EINTR` 返回. `SIGTTOU` 被屏蔽或设为 `SIG_IGN`
+/// 时放行 (与 [`tty_read_gate`] 同一口径): 否则 `trap '' TTOU` 的 shell 永远改
+/// 不了前台组.
 pub(crate) fn tty_tostop_gate(vt: u8) -> bool {
     if !tty_is_background(vt) {
         return false;
     }
-    if signal_is_blocked(SIGTTOU) {
+    if signal_is_blocked(SIGTTOU) || signal_is_ignored(SIGTTOU) {
         return false;
     }
     send_to_own_group(SIGTTOU);

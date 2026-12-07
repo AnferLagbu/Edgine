@@ -425,10 +425,20 @@ fn fn_body(src: &str, sig: &str) -> String {
 fn placement_kinds_are_wired_at_the_right_entries() {
     let sched = code_only(&read_src(SCHED));
 
-    let unblock = fn_body(&sched, "pub fn unblock");
+    // C2b1 把唤醒面拆成两个入口 (普通 unblock / SIGCONT 的 resume_stopped),
+    // 主体统一在 unblock_inner; 两条入口都不得绕过它, 主体必须按 Wake 入队.
+    assert!(has(
+        &sched,
+        "pub fn unblock(pid: Pid) { Self::unblock_inner(pid, false)"
+    ));
+    assert!(has(
+        &sched,
+        "pub fn resume_stopped(pid: Pid) { Self::unblock_inner(pid, true)"
+    ));
+    let unblock = fn_body(&sched, "fn unblock_inner");
     assert!(
         has(&unblock, "PlacementKind::Wake"),
-        "E-05a: unblock 是唤醒面, 必须按 Wake 入队 (睡眠信用 + 重建切片)"
+        "E-05a: 唤醒主体必须按 Wake 入队 (睡眠信用 + 重建切片)"
     );
     let landed = pos(&unblock, "if !outcome.landed");
     let need = pos(&unblock, "if !outcome.need_resched");

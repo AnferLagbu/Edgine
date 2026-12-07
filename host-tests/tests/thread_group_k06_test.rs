@@ -635,18 +635,23 @@ fn wait4_reaps_thread_groups_only() {
     let wait4 = code_only(&read_src(WAIT4_SRC));
     let wait_reap = fn_body(
         &wait4,
-        "pub fn wait_reap(target_pid: i32, non_blocking: bool, keep_zombie: bool) -> WaitOutcome",
+        "pub fn wait_reap(", // 签名因参数增多已折行, 用前缀定位
+    );
+    // C2b1: 事件扫描下沉 scan_children, wait_reap 只保留阻塞/收割骨架.
+    let scan = fn_body(
+        &wait4,
+        "fn scan_children(parent_pid: u32, target_pid: i32, report: WaitReport)",
     );
     assert!(
         has(
-            &wait_reap,
+            &scan,
             "let exit_code = api::process_group_exit_code(child_tgid);"
         ),
         "K-06: wait4 就绪判定读组退出码"
     );
     assert!(
         has(
-            &wait_reap,
+            &scan,
             "if api::process_with(child_tgid, |p| p.group().tgid()).is_none() {"
         ),
         "K-06: 组长 TCB 消失即视为已被并发等待者收割"
@@ -672,13 +677,10 @@ fn wait4_reaps_thread_groups_only() {
         "K-06: 收割单位是线程组 tgid, WNOWAIT 不释放 Zombie"
     );
 
-    let find = fn_body(
-        &wait4,
-        "fn find_waitable_child(parent_pid: u32, target_pid: i32) -> Option<u32>",
-    );
+    // C2b1: 该判据现在在 scan_children 的循环头 (被并发等待者回收的组直接跳过).
     assert!(
         has(
-            &find,
+            &scan,
             "if api::process_with(child_tgid, |p| p.group().tgid()).is_none() { continue; }"
         ),
         "K-06: 非组长 TID 不是可等待对象, 已回收组跳过"

@@ -76,7 +76,7 @@ pub struct Session {
     pub pwm: core::sync::atomic::AtomicU64,
     /// 父会话 SID (0 = 无父会话)
     pub parent_sid: core::sync::atomic::AtomicU64,
-    /// 控制终端设备号 (0 = 无)
+    /// 控制终端 (本内核存 **VT 编号**, 不是 Linux 的 `dev_t`; 0 = 无)
     pub terminal: core::sync::atomic::AtomicU64,
     /// 前台进程组 ID
     pub foreground_pgid: core::sync::atomic::AtomicU32,
@@ -236,15 +236,21 @@ impl SessionManager {
         self.find_session(session_id)
     }
 
-    /// 设置会话的控制终端
+    /// 绑定会话的控制终端; 已绑定**同一个**终端视为成功 (幂等).
+    ///
+    /// `dev` 在本内核是 **VT 编号** (不是 Linux 的 `dev_t` —— tty 层没有设备号);
+    /// 已绑定到另一个终端时返回 `false`, 不做抢占 —— 抢占需要 capability 模型,
+    /// 见 [`bind_controlling_terminal`] 的说明.
     pub fn set_controlling_terminal(&self, session_id: u64, dev: u64) -> bool {
         if let Some(idx) = self.find_session(session_id) {
             let table = self.session_table.lock();
             let session = &table[idx];
-            if session.terminal.load(Ordering::SeqCst) == 0 {
+            let current = session.terminal.load(Ordering::SeqCst);
+            if current == 0 {
                 session.terminal.store(dev, Ordering::SeqCst);
                 return true;
             }
+            return current == dev;
         }
         false
     }
@@ -257,12 +263,18 @@ impl SessionManager {
         })
     }
 
-    /// 释放会话的控制终端
+    /// 释放会话的控制终端 (终端侧与会话侧一起清)
     pub fn release_controlling_terminal(&self, session_id: u64) {
         if let Some(idx) = self.find_session(session_id) {
             let table = self.session_table.lock();
+            let vt = table[idx].terminal.load(Ordering::SeqCst);
             table[idx].terminal.store(0, Ordering::SeqCst);
             table[idx].foreground_pgid.store(0, Ordering::SeqCst);
+            drop(table);
+            // 终端侧的归属也要还回去, 否则该 VT 会被已消失的会话永久占住.
+            if let Ok(vt) = u8::try_from(vt) {
+                crate::privileged::console::vt_release_ct_session(vt, session_id);
+            }
         }
     }
 
@@ -481,44 +493,77 @@ pub fn proc_getpgid(pid: i32) -> i64 {
 // 控制终端辅助
 // ============================================================================
 
-/// TIOCSCTTY — 设置控制终端
-pub fn sys_tiocsctty(fd: i32) -> i64 {
+/// 当前线程组所属会话的 SID; 尚未加入会话 (引导期) 返回 0.
+#[must_use]
+pub fn current_session_id() -> u64 {
+    let pid = process_get_current_pid();
+    if pid == 0 {
+        return 0;
+    }
+    PROCESS_TABLE
+        .with_process(pid, |p| p.group().session_id())
+        .unwrap_or(0)
+}
+
+/// TIOCSCTTY 的机制面 — 把当前会话的控制终端绑定为 VT `vt`.
+///
+/// 前置 (Linux `tiocsctty` 同款): 调用者的线程组必须就是会话 leader
+/// (`sid != 0 && sid == tgid`); 会话尚无控制终端, 或已绑定到同一个 VT.
+///
+/// `force` 对应 `TIOCSCTTY` 的 `arg == 1`: Linux 用它允许持有 `CAP_SYS_ADMIN`
+/// 的会话 leader 抢占已有控制终端. 本内核没有 capability 模型, 因此**不实现
+/// 抢占** —— `force == true` 与普通调用同样失败, 不假装成功.
+///
+/// 返回 `0` 成功; `-1`(`EPERM`: 非会话 leader / 已被别的终端占用);
+/// `-6`(`ENXIO`: VT 编号越界).
+pub fn bind_controlling_terminal(vt: u8, force: bool) -> i64 {
     let pid = process_get_current_pid();
     if pid == 0 {
         return -1;
     }
-
-    let (tgid, sid) = PROCESS_TABLE
-        .with_process(pid, |p| (p.tgid(), p.group().session_id()))
-        .unwrap_or((0, 0));
-
-    // 仅会话 leader (SID == 线程组 tgid) 可设置控制终端
+    let Some((tgid, sid)) = PROCESS_TABLE.with_process(pid, |p| (p.tgid(), p.group().session_id()))
+    else {
+        return -1;
+    };
+    // force 只影响"已有控制终端时是否抢占"; 本内核一律不抢占, 故只标注意图.
+    let _ = force;
     if sid == 0 || sid != u64::from(tgid) {
         return -1;
     }
-
-    let dev = crate::privileged::glue::u64_from_i32(fd);
-
-    if SESSION_MANAGER.set_controlling_terminal(sid, dev) {
+    if vt == 0 || vt > crate::privileged::console::vt_capacity() {
+        return -6;
+    }
+    // 幂等: 本会话已绑定同一终端 (Linux `tiocsctty` 对同一会话返回 0).
+    if SESSION_MANAGER.get_controlling_terminal(sid) == u64::from(vt) {
+        return 0;
+    }
+    // 终端侧先认领: 已被**别的**会话占用时返回 `EPERM` —— 只记会话侧会让第二个
+    // 会话把同一块屏也认成自己的控制终端, "不抢占"就不成立了.
+    if !crate::privileged::console::vt_claim_ct_session(vt, sid) {
+        return -1;
+    }
+    if SESSION_MANAGER.set_controlling_terminal(sid, u64::from(vt)) {
         0
     } else {
+        // 会话侧已有另一个终端 (或槽位消失): 回滚终端侧认领, 不留半绑定.
+        crate::privileged::console::vt_release_ct_session(vt, sid);
         -1
     }
 }
 
-/// 获取当前进程的控制终端设备号
-pub fn get_controlling_terminal() -> u64 {
-    let pid = process_get_current_pid();
-    if pid == 0 {
-        return 0;
-    }
-    let sid = PROCESS_TABLE
-        .with_process(pid, |p| p.group().session_id())
-        .unwrap_or(0);
+/// 当前进程所在会话的控制终端 VT 编号; 无会话 / 尚未绑定 / 槽位编号越界返回 `None`.
+///
+/// `/dev/tty` 的 open 用它决定绑定哪块屏: 有控制终端就开控制终端, 没有才回退
+/// active (回退是本内核相对 Linux `ENXIO` 的偏差, 见
+/// `docs/plan/console-tty-linux-semantics.md` C2b2 节).
+#[must_use]
+pub fn current_controlling_vt() -> Option<u8> {
+    let sid = current_session_id();
     if sid == 0 {
-        return 0;
+        return None;
     }
-    SESSION_MANAGER.get_controlling_terminal(sid)
+    let vt = SESSION_MANAGER.get_controlling_terminal(sid);
+    u8::try_from(vt).ok().filter(|v| *v != 0)
 }
 
 /// 获取当前会话的前台进程组

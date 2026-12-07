@@ -1,0 +1,182 @@
+// SPDX-License-Identifier: MPL-2.0
+//! 回归: 会话↔终端绑定 (C2b2) 的接线形状.
+//!
+//! 端到端由 `scripts/qemu_vt_test.sh` 的 `[CT]` 腿证明 (fork→setsid→TIOCSCTTY
+//! 成功、`/dev/tty` 跟随控制终端、后台 `SIG_IGN` 读得 `EAGAIN`、异会话 `EPERM`).
+//! 本测试钉住八条结构事实:
+//! - `TIOCSCTTY` 在 `arg == 0 → EINVAL` 的通用前置**之前**分流 (它的参数是整数);
+//! - 绑定要求调用者是会话 leader (`sid != 0 && sid == tgid`);
+//! - 终端侧记控制会话 (`VT_CT_SESSION`), 用 CAS 认领, 是"不抢占"的真相源;
+//! - 会话侧记的是 VT 编号 (不是 `dev_t`), 释放时两侧一起还;
+//! - `TIOCSPGRP` 与 `tcsetpgrp` 都补上同会话校验;
+//! - `/dev/tty` open 先绑控制终端, 没有再回退 active;
+//! - `SIG_IGN` 与 blocked 同口径放行 (读闸门 / 改前台闸门);
+//! - `O_NONBLOCK` 不再在 flags 转换里被丢掉 (非阻塞 tty 读能拿到 `EAGAIN`).
+
+use std::fs;
+use std::path::PathBuf;
+
+const FILE_OPS: &str = "src/kernel/functions/fs/file_ops.rs";
+const FUNC_SESSION: &str = "src/kernel/functions/proc/session.rs";
+const PRIV_SESSION: &str = "src/kernel/privileged/proc/session.rs";
+const VT: &str = "src/kernel/privileged/console/vt.rs";
+const DEVFS: &str = "src/kernel/functions/fs/devfs.rs";
+const IO: &str = "src/kernel/functions/fs/io.rs";
+const OPEN: &str = "src/kernel/functions/fs/open.rs";
+
+fn repo_root() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .to_path_buf()
+}
+
+fn read_src(rel: &str) -> String {
+    let p = repo_root().join(rel);
+    fs::read_to_string(&p).unwrap_or_else(|e| panic!("无法读取 {}: {}", p.display(), e))
+}
+
+/// 去掉行注释, 避免把文档里的"反例描述"当成代码断言.
+fn code_only(src: &str) -> String {
+    src.lines()
+        .filter(|l| !l.trim_start().starts_with("//"))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn norm(s: &str) -> String {
+    s.chars().filter(|c| !c.is_whitespace()).collect::<String>()
+}
+
+fn has(hay: &str, needle: &str) -> bool {
+    norm(hay).contains(&norm(needle))
+}
+
+fn slice_between<'a>(src: &'a str, from: &str, to: &str) -> &'a str {
+    let start = src
+        .find(from)
+        .unwrap_or_else(|| panic!("找不到起点: {from}"));
+    let rest = &src[start..];
+    let end = rest.find(to).unwrap_or_else(|| panic!("找不到终点: {to}"));
+    &rest[..end]
+}
+
+/// `TIOCSCTTY` 的参数是整数标志 (0 合法), 必须在 `arg == 0` 前置之前分流,
+/// 否则 `TIOCSCTTY(fd, 0)` 永远 `EINVAL`.
+#[test]
+fn tiocsctty_dispatches_before_arg_zero_guard() {
+    let f = code_only(&read_src(FILE_OPS));
+    assert!(has(&f, "const TIOCSCTTY: u64 = 0x540E"));
+    let body = slice_between(&f, "pub fn ioctl_syscall", "if arg == 0");
+    assert!(has(body, "request == TIOCSCTTY"));
+    assert!(has(body, "tty_ctty_ioctl"));
+    // 参数只接受 0/1, 其余 EINVAL (Linux 只判 == 1, 但 >1 属于无意义输入).
+    let ctty = slice_between(&f, "fn tty_ctty_ioctl", "pub fn ioctl_syscall");
+    assert!(has(ctty, "if arg > 1"));
+    assert!(has(ctty, "Errno::Einval"));
+}
+
+/// 绑定只对会话 leader 开放, 且 `force` 不实现抢占.
+#[test]
+fn ctty_requires_session_leader() {
+    let s = code_only(&read_src(PRIV_SESSION));
+    let body = slice_between(
+        &s,
+        "pub fn bind_controlling_terminal",
+        "pub fn current_controlling_vt",
+    );
+    assert!(has(body, "sid == 0 || sid != u64::from(tgid)"));
+    assert!(has(body, "vt_claim_ct_session"));
+    // 会话侧写入失败时回滚终端侧认领, 不留半绑定.
+    assert!(has(body, "vt_release_ct_session"));
+}
+
+/// 终端侧的归属是"不抢占"的真相源: CAS 认领, 幂等同会话, 回收时清 0.
+#[test]
+fn terminal_side_owns_ct_claim() {
+    let v = code_only(&read_src(VT));
+    assert!(has(&v, "static VT_CT_SESSION: [AtomicU64; VT_SLOTS]"));
+    let claim = slice_between(
+        &v,
+        "pub(crate) fn claim_ct_session",
+        "pub(crate) fn release_ct_session",
+    );
+    assert!(has(claim, "compare_exchange(0, sid"));
+    assert!(has(claim, "|cur| cur == sid"));
+    let release = slice_between(&v, "pub(crate) fn release_ct_session", "struct VtSpec");
+    assert!(has(release, "compare_exchange(sid, 0"));
+    assert!(has(&v, "VT_CT_SESSION[vt as usize].store(0"));
+}
+
+/// 会话侧记 VT 编号, 释放时把终端侧归属一起还回去.
+#[test]
+fn session_records_vt_number() {
+    let s = read_src(PRIV_SESSION);
+    assert!(has(&s, "本内核存 **VT 编号**"));
+    let c = code_only(&s);
+    let body = slice_between(
+        &c,
+        "pub fn release_controlling_terminal",
+        "pub fn set_foreground_pgid",
+    );
+    assert!(has(body, "vt_release_ct_session"));
+    // 释放后槽位可复用: 会话与终端的双向记录都必须归零.
+    assert!(has(body, "terminal.store(0"));
+}
+
+/// `TIOCSPGRP` 与 `tcsetpgrp` 同一套会话校验; 旧的"只判组存在"已退役.
+#[test]
+fn tiocspgrp_and_tcsetpgrp_check_session() {
+    let f = code_only(&read_src(FILE_OPS));
+    assert!(has(&f, "fn process_group_in_session"));
+    assert!(!has(&f, "fn process_group_exists"));
+    let pgrp = slice_between(&f, "fn tty_pgrp_ioctl", "fn ioctl_syscall");
+    assert!(has(pgrp, "process_group_in_session"));
+    // tcsetpgrp 与 ioctl 同源: 不能只给 ioctl 加校验.
+    let p = code_only(&read_src(FUNC_SESSION));
+    assert!(has(&p, "process_group_in_session"));
+}
+
+/// `/dev/tty` 先绑会话控制终端, 没有再回退 active (偏差已在计划文档登记).
+#[test]
+fn dev_tty_prefers_controlling_terminal() {
+    let d = code_only(&read_src(DEVFS));
+    let body = slice_between(&d, "fn new_opened", "impl Drop for DevFsInode");
+    assert!(has(body, "current_controlling_vt"));
+    assert!(has(body, "vt_open_at"));
+    assert!(has(body, "or_else(crate::privileged::console::vt_open)"));
+}
+
+/// 两个闸门都认 `SIG_IGN`, 与 blocked 同口径放行.
+#[test]
+fn sig_ign_is_honored_at_both_gates() {
+    let io = code_only(&read_src(IO));
+    assert!(has(&io, "fn signal_is_ignored"));
+    assert!(has(
+        &io,
+        "get_sigaction(pid, sig) == Some(crate::privileged::proc::SIG_IGN)"
+    ));
+    let read_gate = slice_between(
+        &io,
+        "pub(crate) fn tty_read_gate",
+        "pub(crate) fn tty_tostop_gate",
+    );
+    assert!(has(
+        read_gate,
+        "signal_is_blocked(SIGTTIN) || signal_is_ignored(SIGTTIN)"
+    ));
+    let tostop = slice_between(&io, "pub(crate) fn tty_tostop_gate", "pub fn read_syscall");
+    assert!(has(
+        tostop,
+        "signal_is_blocked(SIGTTOU) || signal_is_ignored(SIGTTOU)"
+    ));
+}
+
+/// `O_NONBLOCK` 要活着穿过 flags 转换: 丢掉它, 非阻塞 tty 读会退化成 5 ms 轮询.
+#[test]
+fn nonblock_survives_open_flag_translation() {
+    let o = code_only(&read_src(OPEN));
+    assert!(has(&o, "pub const O_NONBLOCK: i32 = 0o4000"));
+    let body = slice_between(&o, "fn linux_o_flags_to_vfs", "pub fn open_syscall");
+    assert!(has(body, "out |= 0o4000"));
+}

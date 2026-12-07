@@ -249,7 +249,8 @@ fn clone_registers_only_process_children_on_parent_group() {
 #[test]
 fn wait4_reads_group_children_and_group_pgid() {
     let src = code_only(&read_src(WAIT4_SRC));
-    let find = fn_body(&src, "fn find_waitable_child");
+    // C2b1 把"找可等待子组"拆成 has_matching_child (存在性) 与 scan_children (事件).
+    let find = fn_body(&src, "fn has_matching_child");
 
     assert!(
         has(
@@ -260,9 +261,10 @@ fn wait4_reads_group_children_and_group_pgid() {
         ),
         "K-04: wait4 的子进程账与调用方进程组必须来自线程组"
     );
+    let matches = fn_body(&src, "fn pid_matches");
     assert!(
         has(
-            &find,
+            &matches,
             "let pgid = api::process_with(child_tgid, |p| p.group().pgid()).unwrap_or(0);"
         ),
         "K-04: wait4 的进程组匹配必须读子线程组"
@@ -435,14 +437,19 @@ fn session_syscalls_read_group_identity() {
         "K-04: 独立 pgid 初始化必须退役 (组构造已落 pgid)"
     );
 
-    let tiocsctty = fn_body(&session, "pub fn sys_tiocsctty(fd: i32)");
+    // C2b2: 旧 `sys_tiocsctty(fd)` 死代码删除, 控制终端绑定收敛到
+    // `bind_controlling_terminal`, leader 判定必须仍在.
+    let ctty = fn_body(
+        &session,
+        "pub fn bind_controlling_terminal(vt: u8, force: bool)",
+    );
     assert!(
         has(
-            &tiocsctty,
-            "let (tgid, sid) = PROCESS_TABLE
+            &ctty,
+            "let Some((tgid, sid)) = PROCESS_TABLE
                  .with_process(pid, |p| (p.tgid(), p.group().session_id()))"
-        ) && has(&tiocsctty, "sid != u64::from(tgid)"),
-        "K-04: 控制终端只认会话 leader (SID == tgid)"
+        ) && has(&ctty, "sid == 0 || sid != u64::from(tgid)"),
+        "K-04/C2b2: 控制终端只认会话 leader (SID == tgid)"
     );
 
     let leader_exit = fn_body(&session, "pub fn session_leader_exit(pid: u32)");
@@ -456,29 +463,30 @@ fn session_syscalls_read_group_identity() {
     );
 
     // C2a 起 tcsetpgrp 改按 **fd 的终端** 解析 (Linux TIOCSPGRP 语义), 不再
-    // "忽略 fd 扫当前会话": 组归属的判定下沉到 `process_group_exists`, 会话
-    // 一致性 (Linux 还要求组在本会话内) 属 C2b, 此处只钉"不扫会话、读线程组".
+    // "忽略 fd 扫当前会话"; C2b2 起组归属再收紧为"同会话" (Linux 同款).
     let tcsetpgrp = fn_body(
         &code_only(&read_src(FS_SESSION_SRC)),
         "pub fn tcsetpgrp_syscall(fd: i32, pgid: i32)",
     );
     assert!(
         has(&tcsetpgrp, "tty_vt_of(fd)")
-            && has(&tcsetpgrp, "process_group_exists(target)")
+            && has(&tcsetpgrp, "process_group_in_session(")
+            && has(&tcsetpgrp, "current_session_id()")
             && has(&tcsetpgrp, "vt_set_fg_pgrp(vt, target)"),
-        "K-04/C2a: tcsetpgrp 必须按 fd 的终端接线, 组存在性由线程组判定"
+        "K-04/C2b2: tcsetpgrp 按 fd 的终端接线, 且只接受本会话的组"
     );
-    assert!(
-        !has(&tcsetpgrp, "session_id()"),
-        "K-04/C2a: 会话一致性属 C2b, 现在不得假装校验"
-    );
+    // C2a 时这里有一条"C2b 未做, 不得假装校验会话"的临时禁令; C2b2 落地后
+    // 禁令转成上面的正向断言 (必须同时校验 pgid 与 session_id).
     let exists = fn_body(
         &code_only(&read_src(FILE_OPS_SRC)),
-        "pub(crate) fn process_group_exists(pgid: u32)",
+        "pub(crate) fn process_group_in_session(pgid: u32, sid: u64)",
     );
     assert!(
-        has(&exists, "proc.group().pgid() == pgid"),
-        "K-04: 组存在性必须读线程组 (不得读 TCB 私有字段)"
+        has(
+            &exists,
+            "proc.group().pgid() == pgid && proc.group().session_id() == sid"
+        ),
+        "K-04/C2b2: 组归属必须读线程组, 且带会话维度"
     );
 }
 

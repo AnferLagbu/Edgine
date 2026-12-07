@@ -39,8 +39,8 @@ pub fn tcgetpgrp_syscall(fd: i32) -> i64 {
 
 /// tcsetpgrp(fd, pgid) 策略 — 设置该终端的前台进程组
 ///
-/// 与 `TIOCSPGRP` 同一套准入: 后台组调用先收 `SIGTTOU`(`EINTR`), 目标组必须
-/// 存在; 本内核尚无会话↔终端绑定, 会话一致性留到 C2b, 这里只钉"组存在".
+/// 与 `TIOCSPGRP` 同一套准入: 后台组调用先收 `SIGTTOU`(`EINTR`, 被屏蔽或
+/// `SIG_IGN` 时放行), 目标组必须存在**且属于调用者的会话**.
 #[must_use]
 pub fn tcsetpgrp_syscall(fd: i32, pgid: i32) -> i64 {
     if pgid <= 0 {
@@ -53,7 +53,10 @@ pub fn tcsetpgrp_syscall(fd: i32, pgid: i32) -> i64 {
         return Errno::Eintr.as_ret();
     }
     let target = pgid.cast_unsigned();
-    if !crate::functions::fs::file_ops::process_group_exists(target) {
+    if !crate::functions::fs::file_ops::process_group_in_session(
+        target,
+        crate::privileged::proc::current_session_id(),
+    ) {
         return Errno::Esrch.as_ret();
     }
     if crate::privileged::console::vt_set_fg_pgrp(vt, target) {

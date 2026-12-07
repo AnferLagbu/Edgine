@@ -121,62 +121,57 @@ fn redispatch_has_a_single_emission_point_and_every_site_is_wired() {
 }
 
 #[test]
-fn signal_raw_state_stores_are_unchanged_and_ordered_before_emission() {
+fn signal_state_changes_go_through_the_state_machine_before_emission() {
     let signal = code_only(&read_src(SIGNAL_SRC));
 
-    assert_eq!(
-        signal
-            .matches(".store(ProcessState::Ready as u32, Ordering::Release)")
-            .count(),
-        1,
-        "§5 语义未改: Cont 绕过状态机的原始写入必须原样保留"
+    // C2b1 订正: 信号默认动作不再绕过状态机裸写 Ready/Blocked —— Cont 落定在
+    // `job_continue` / `unblock`, Stop 落定在 `set_state_safe(Stopped)`. 裸写会让
+    // 任务的状态与"是否在运行队列记账里"脱节, 正是 L-2 隐形态的来源.
+    let flat: String = signal.chars().filter(|c| !c.is_whitespace()).collect();
+    for raw in [
+        "proc.state.store(ProcessState::Readyasu32,Ordering::Release)",
+        "proc.state.store(ProcessState::Blockedasu32,Ordering::Release)",
+    ] {
+        assert_eq!(
+            flat.matches(raw).count(),
+            0,
+            "C2b1 §5 订正: 信号路径仍有绕过状态机的裸写 ({raw})"
+        );
+    }
+
+    // 次序契约不变: 判据快照 → 改状态 → 锁外发射 (信号路径不持全局锁).
+    let cont = fn_body(&signal, "SignalDefaultAction::Cont =>");
+    let cont_snap = cont
+        .find("let state = proc.get_state();")
+        .expect("Cont 站点缺判据快照");
+    let cont_restore = cont
+        .find("Process::job_continue(proc, pid, parent_tgid)")
+        .expect("Cont 站点未经 job_continue 恢复停止态");
+    let cont_emit = cont.find("redispatch_emit(").expect("Cont 站点缺发射");
+    assert!(
+        cont_snap < cont_restore && cont_restore < cont_emit,
+        "Cont 站点必须「先取判据 → 再改状态 → 最后发射」"
     );
-    assert_eq!(
-        signal
-            .matches(".store(ProcessState::Blocked as u32, Ordering::Release)")
-            .count(),
-        1,
-        "§5 语义未改: Stop 绕过状态机的原始写入必须原样保留"
+    assert!(
+        has(&cont, "super::scheduler::Scheduler::unblock(pid)"),
+        "Cont 唤醒可中断睡眠必须走 unblock, 不得直写 Ready"
     );
 
-    // 次序契约: 判据快照 → 原始写入 → 锁外发射 (信号路径不持全局锁)。
+    let stop = fn_body(&signal, "SignalDefaultAction::Stop =>");
+    let stop_snap = stop
+        .find("let state = proc.get_state();")
+        .expect("Stop 站点缺判据快照");
+    let stop_write = stop
+        .find("proc.set_state_safe(ProcessState::Stopped)")
+        .expect("Stop 站点未经状态机写 Stopped");
+    let stop_emit = stop.find("redispatch_emit(").expect("Stop 站点缺发射");
     assert!(
-        has(
-            &signal,
-            "let state = proc.get_state();
-             let tgid = proc.group().tgid();
-             let group_exited = proc.group().has_exited();
-             proc.state
-                 .store(ProcessState::Ready as u32, Ordering::Release);
-             super::scheduler::Scheduler::redispatch_emit(
-                 &RD_SIGNAL_CONT,
-                 \"signal-cont\",
-                 pid,
-                 tgid,
-                 state,
-                 group_exited,
-             );"
-        ),
-        "Cont 站点必须「先取判据 → 再写状态 → 最后发射」"
+        stop_snap < stop_write && stop_write < stop_emit,
+        "Stop 站点必须「先取判据 → 再写状态 → 最后发射」"
     );
     assert!(
-        has(
-            &signal,
-            "let state = proc.get_state();
-             let tgid = proc.group().tgid();
-             let group_exited = proc.group().has_exited();
-             proc.state
-                 .store(ProcessState::Blocked as u32, Ordering::Release);
-             super::scheduler::Scheduler::redispatch_emit(
-                 &RD_SIGNAL_STOP,
-                 \"signal-stop\",
-                 pid,
-                 tgid,
-                 state,
-                 group_exited,
-             );"
-        ),
-        "Stop 站点必须「先取判据 → 再写状态 → 最后发射」"
+        has(&stop, "Scheduler::deactivate_stopped(pid)"),
+        "Stop 必须真的摘出运行队列, 否则下一轮会被选上核"
     );
 }
 

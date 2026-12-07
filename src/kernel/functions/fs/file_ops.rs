@@ -25,6 +25,11 @@ const TCGETS: u64 = 0x5401;
 const TIOCGPGRP: u64 = 0x540F;
 /// Linux `TIOCSPGRP`: 设前台进程组, 参数是 `pid_t` 用户指针 (读方向).
 const TIOCSPGRP: u64 = 0x5410;
+/// Linux `TIOCSCTTY`: 把该终端设为调用者会话的控制终端.
+///
+/// 参数是整数标志 (0 = 常规, 1 = Linux 的"抢占已有控制终端"), **不是用户指针**
+/// —— 因此它必须绕过 `arg == 0 → EINVAL` 的通用前置.
+const TIOCSCTTY: u64 = 0x540E;
 /// Linux `VT_ACTIVATE`: 参数是目标 VT 编号 (不是用户指针).
 const VT_ACTIVATE: u64 = 0x5606;
 
@@ -39,17 +44,36 @@ fn terminal_vt(handle: u32) -> Option<u8> {
         .flatten()
 }
 
-/// 目标进程组是否存在 (至少有一个成员进程).
-pub(crate) fn process_group_exists(pgid: u32) -> bool {
+/// 目标进程组是否存在**且与调用者在同一会话**.
+///
+/// Linux `tiocspgrp` 要求目标组属于调用者的会话; C2a 只钉了"组存在", C2b2 补上
+/// 会话维度. `sid == 0` 是引导期 (尚未有任何 `setsid`) 的组, 之间按同会话处理
+/// —— 否则 init 与其子组之间的合法前台移交会被判死.
+pub(crate) fn process_group_in_session(pgid: u32, sid: u64) -> bool {
     use crate::privileged::proc::process_for_each;
     let mut found = false;
     process_for_each(|proc| {
-        if proc.group().pgid() == pgid {
+        if proc.group().pgid() == pgid && proc.group().session_id() == sid {
             found = true;
         }
         !found
     });
     found
+}
+
+/// `TIOCSCTTY` — 会话 leader 把该 fd 的终端认作控制终端.
+///
+/// 参数只接受 0/1 (Linux 只判 `== 1`); 其余值 `EINVAL`, 不猜调用者意图.
+/// 抢占语义不实现, 见 `privileged::proc::bind_controlling_terminal`.
+#[must_use]
+fn tty_ctty_ioctl(handle_id: Option<u32>, arg: u64) -> i64 {
+    let Some(vt) = handle_id.and_then(terminal_vt) else {
+        return Errno::Enotty.as_ret();
+    };
+    if arg > 1 {
+        return Errno::Einval.as_ret();
+    }
+    crate::privileged::proc::bind_controlling_terminal(vt, arg == 1)
 }
 
 /// `TIOCGPGRP` / `TIOCSPGRP` — 终端前台进程组读写.
@@ -88,9 +112,9 @@ fn tty_pgrp_ioctl(request: u64, handle_id: Option<u32>, arg: u64) -> i64 {
     if pgid == 0 {
         return Errno::Einval.as_ret();
     }
-    // 准入: 目标必须是**存在**的进程组 (Linux: 组必须在本会话内且非空).
-    // 本内核尚无会话↔终端绑定, 先钉"组存在"这条, 不假装校验会话.
-    if !process_group_exists(pgid) {
+    // 准入: 目标必须是**存在**的进程组, 且属于调用者的会话 (Linux `tiocspgrp`).
+    // C2b2 起会话维度不再是"假装不了就不校验": 会话↔终端绑定已落地.
+    if !process_group_in_session(pgid, crate::privileged::proc::current_session_id()) {
         return Errno::Esrch.as_ret();
     }
     if crate::privileged::console::vt_set_fg_pgrp(vt, pgid) {
@@ -106,13 +130,18 @@ fn tty_pgrp_ioctl(request: u64, handle_id: Option<u32>, arg: u64) -> i64 {
 /// 其余走终端/设备策略.
 #[must_use]
 pub fn ioctl_syscall(fd: i32, request: u64, arg: u64) -> i64 {
+    let handle_id =
+        crate::functions::fs::vfs_get_fd_handle(crate::functions::intcast::usize_from_i32(fd));
+    // TIOCSCTTY 的参数是整数标志, 合法值含 0 —— 必须绕过下面 "arg == 0 即非法"
+    // 的通用前置, 否则 TIOCSCTTY(fd, 0) 永远 EINVAL.
+    if request == TIOCSCTTY {
+        return tty_ctty_ioctl(handle_id, arg);
+    }
     if arg == 0 {
         return Errno::Einval.as_ret();
     }
     // VT_ACTIVATE 是 tty 专属 ioctl: 先验证 fd 确实是打开的终端, 再执行.
     // 目标未分配按 Linux 语义返回 ENXIO; 参数是整数编号, 不读用户内存.
-    let handle_id =
-        crate::functions::fs::vfs_get_fd_handle(crate::functions::intcast::usize_from_i32(fd));
     if request == VT_ACTIVATE {
         let Some(handle_id) = handle_id else {
             return Errno::Ebadf.as_ret();

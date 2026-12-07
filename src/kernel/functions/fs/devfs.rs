@@ -700,13 +700,22 @@ impl DevFsInode {
         }
     }
 
-    /// 构造已打开的 tty 设备 Inode: 锁定当前 active VT 并持有一次引用.
+    /// 构造已打开的 tty 设备 Inode: 锁定要绑定的 VT 并持有一次引用.
+    ///
+    /// - `/dev/console`: 绑 active (系统控制台就是当前那块屏);
+    /// - `/dev/tty`: 优先绑**本会话的控制终端** — 有控制终端时它是一块具体的屏,
+    ///   不随 active 切换而改变; 没有控制终端 (或所在 VT 已回收) 才回退 active.
+    ///   Linux 在无控制终端时对 `/dev/tty` 返回 `ENXIO`, 本内核对 init 的引导期
+    ///   路径保留回退, 偏差已登记 (`docs/plan/console-tty-linux-semantics.md` C2b2).
     ///
     /// 只有 `fs_open` 调用本构造; `fs_resolve_inode` 等短生命周期查询走
     /// [`DevFsInode::new`], 否则会把元数据查询误记成 tty 打开.
     fn new_opened(dev_type: u8, mount_idx: u32) -> Self {
         let vt_ref = match DevKind::from_u8(dev_type) {
-            Some(DevKind::Tty | DevKind::Console) => crate::privileged::console::vt_open(),
+            Some(DevKind::Tty) => crate::privileged::proc::current_controlling_vt()
+                .and_then(crate::privileged::console::vt_open_at)
+                .or_else(crate::privileged::console::vt_open),
+            Some(DevKind::Console) => crate::privileged::console::vt_open(),
             _ => None,
         };
         // 作业控制: 终端无主时由打开者认领前台组 (Linux `tty_open` 同款).

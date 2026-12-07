@@ -73,7 +73,7 @@ Linux 的 stdio 是 fd，前提是 tty 有输入队列；无队列时 `read` 只
 
 ## 档 C：怎么处理 —— 不做，但把"没实现"做成可见的
 
-档 C 不是"以后再说"，而是**现在就把 errno 边界钉死**：不实现的能力必须显式失败，绝不返回 0 或假结构让程序以为能力存在。分三级（C2 再拆 C2a / C2b1 已落地 / C2b2 未做）：
+档 C 不是"以后再说"，而是**现在就把 errno 边界钉死**：不实现的能力必须显式失败，绝不返回 0 或假结构让程序以为能力存在。分三级（C2 再拆 C2a / C2b1 / C2b2，均已落地）：
 
 **C1 廉价兼容（已做）**
 - `TIOCGWINSZ`：几何取自该终端**绑定的 VT**（`Inode::tty_vt` → `console::vt_geometry`），stdio 旁路（fd 0/1/2 无表项）取 active VT；两者都没有 → `ENOTTY`。原先固定返回 80×25 是假值，程序会按错误宽度排版，已删除。
@@ -134,10 +134,44 @@ Linux 的 stdio 是 fd，前提是 tty 有输入队列；无队列时 `read` 只
 - `/proc` 未接 VFS 注册表（用户态 `mount("procfs")` 返回 `ENOTSUP`），状态字符只有 host 形状锁 `console_tty_stop_state_test` 钉，**没有端到端腿**。
 - `tick frozen=1` 只证明子进程没在跑用户代码，不区分"已摘出运行队列"与"仍在队列但在 `schedule` 里睡"；后者由上面那条负控制间接钉住。
 
-**C2b2 作业控制（未做，已定性质）**
+**C2b2 会话↔终端绑定（已落地）**
 
-- **会话↔终端绑定**：`sys_tiocsctty` 有实现但 `TIOCSCTTY` 没接线，且首个用户进程 `sid == 0` 又已是组长 ⇒ `setsid()` 必失败。所以 C2a 的 `TIOCSPGRP` 只钉"组存在"，**不假装校验会话**（Linux 还要求组在本会话内）。
-- `SIGTTIN`/`SIGTTOU` 的 `SIG_IGN` 分支：现在只判 blocked，Linux 在忽略时放行；补这条属 C2b2 口径。
+原状：`sys_tiocsctty` 有实现但没接线，控制终端只存在会话侧且存的是 fd 转来的整数（不是任何真实标识）；`TIOCSPGRP` 只钉"组存在"；`SIGTTIN`/`SIGTTOU` 只认 blocked。实测首个用户进程 pid=4、pgid=5 —— 它不是组长，fork 出的子进程确实能 `setsid`，缺的是接线而不是权限模型。
+
+- **双向归属**：终端侧 `VT_CT_SESSION[vt] = sid`（`compare_exchange(0, sid)`：同一会话幂等、别的会话 `EPERM`），会话侧 `terminal = vt`（存 **VT 编号**，不是 `dev_t` —— tty 层没有设备号）。只记会话侧时第二个会话能把同一块屏也认成自己的控制终端，"不抢占"就不成立（负控制实测变成 `rc=0`）。两侧在各自锁域用 CAS 落定，`release_controlling_terminal` 一起还，VT 槽回收时清 0。
+- `TIOCSCTTY`(0x540E) 接进 `ioctl_syscall`：**在 `arg == 0 → EINVAL` 的通用前置之前**分流 —— 它的参数是整数标志，`TIOCSCTTY(fd, 0)` 是合法调用。准入：fd 必须是终端（`ENOTTY`）→ 参数只接受 0/1（`EINVAL`）→ 调用者必须是会话 leader（`EPERM`）→ 终端已被别会话占用（`EPERM`）。`arg == 1` 的"抢占"不实现（没有 capability 模型），不假装成功。
+- `/dev/tty` open 先绑会话控制终端（`vt_open_at`），无控制终端或槽位已回收才回退 active。Linux 无控制终端时返回 `ENXIO`，本内核保留回退是因为 init 的引导期 stdio 就在这条路径上；偏差登记在此，不扩散。
+- `TIOCSPGRP` 与 `tcsetpgrp` 统一 `process_group_in_session(pgid, sid)`：目标组必须存在**且同会话**，否则 `ESRCH`。`sid == 0` 的引导期组之间按同会话处理，否则 init 与子组之间的合法移交会被判死。
+- `SIG_IGN` 与 blocked 同口径放行：被忽略的信号送出去不会有任何作用，再拦只会给调用方一个它无法处理的 `EINTR`。读闸门与改前台闸门都补。
+- 顺带修掉的既有缺陷：`open` 的 flags 转换丢了 `O_NONBLOCK`（`0o4000`）⇒ "非阻塞打开终端"会静默退化成 5 ms 轮询。现已保留该位，`[CT] ttin` 拿到 `EAGAIN` 就是它的端到端证据。
+
+证据（`[CT]` 腿，init 里跑真 `fork`+`setsid`+`ioctl`+`read`）：
+
+```
+[CT] setsid sid=4 ok=1
+[CT] ctty rc=0 ok=1
+[CT] ctty2 rc=0 ok=1                      # 同会话重复调用幂等
+[CT] ttyfg fd=3 rc=0 fg=5 pg=5 ok=1       # /dev/tty 跟随控制终端
+[CT] ttin n=-11 ok=1                      # SIG_IGN(SIGTTIN) + 非阻塞读 → EAGAIN
+[CT] ttou rc=0 ok=1                       # SIG_IGN(SIGTTOU) + 后台改前台成功
+[CT] xsess rc=-3 ok=1                     # 跨会话组 → ESRCH
+[CT] ctty_x sid=11 rc=-1 ok=1             # 第二个会话抢同一终端 → EPERM
+```
+
+负控制：把终端侧认领换成无条件 `store`（不查已有主），`[CT] ctty_x` 变成 `rc=0 ok=0`，门禁判红 —— 证明"不抢占"由终端侧归属钉住，不是会话侧的幂等分支顺带挡住的。
+
+覆盖边界（诚实记录三条）：
+
+- `/dev/tty` 的"跟随控制终端"与"回退 active"在本机同屏（只有一个 VT 在用），`[CT] ttyfg` 只证明它能打开并读到真实前台组，**不区分**这两条路径；区分由 host 形状锁 `console_tty_session_test` 钉。
+- `TIOCSCTTY(fd, 1)` 的抢占语义未实现（无 capability 模型），返回 `EPERM` 而非成功。
+- 会话 leader 退出时的 `SIGHUP`/`SIGCONT` 仍读 `session.foreground_pgid`（C2a 起就没有写入方，恒 0），本批**没有**把它接到 `VT_FG_PGRP`；这是独立的一小步，未做也不假装。
+
+门禁稳定性（本批取证时暴露，两条都不是本批逻辑引入）：
+
+- `scripts/qemu_vt_test.sh` 原用 `-serial file:`。QEMU 的文件 chardev 在事件循环下偶发延迟落盘，`wait_marker` 对着还没刷新的文件空转到超时 —— 同一镜像 10 次里 3~5 次假红，而日志事后完整、连 `[VT-USER] PASS` 都在。改为 `-serial stdio` + `stdbuf -o0`（每次 `write(1)` 直接落盘）后假红消失。
+- 另有一类**真卡死**：约 30~40% 的启动停在 `anon_shared_probe` 的 fork（`[STALL] no-syscall`，pid 5 停在 syscall 57，另一进程停在失败打印的 `write` 里）。用同一脚本在 `40fcc737`（C2b1，已推送）上跑 8 次，3 次复现完全相同的形态（`stall=9`、日志停在 30 KiB、无 `[VT-USER] PASS`）—— **与本批无关**，是既有缺陷。本批证据只取完整跑完的运行（多次 RC=0、`[CT]` 八条全 `ok=1`），并把该缺陷列为下一批 P0。
+
+同批订正（C2b1 的形状锁欠账）：C2b1 把 `unblock` 拆成两入口、`wait_reap` 增 `report`、事件扫描下沉 `scan_children`、SIGCONT/Stop 改走状态机，但收口时只跑了新增测试文件，没跑 host-tests 全量 —— 6 条旧形状锁仍锚在已消失的符号上。本批一并订正锚点（意图不变）：`smp_rq_migration` 的唤醒主体改指 `unblock_inner`；`reap_terminal_state` 的"不可重排集合"补 `Stopped`；`redispatch_diag` 的 §5 由"裸写必须保留"翻转为"裸写必须为 0、恢复必须经 `job_continue`/`set_state_safe(Stopped)`"；`thread_group_k04` 两处（`find_waitable_child` → `has_matching_child`/`pid_matches`、`sys_tiocsctty` → `bind_controlling_terminal`）与 `thread_group_k06` 的 `wait_reap` 签名/扫描位置同步更新。全量 `cargo test` 现为 1829 passed / 0 failed。
 
 **C3 明确不做，也不假装**
 - `termios` / 行规程（`TCGETS`/`TCSETS` 保持 `ENOSYS`，`isatty()` 因此正确返回 0）；

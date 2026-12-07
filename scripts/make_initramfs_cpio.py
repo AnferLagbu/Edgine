@@ -97,6 +97,7 @@ ARCHIVE_LAYOUT: tuple[tuple[str, str, str], ...] = (
     ("bin/kbd-in", "file", "kbd-in.flag"),
     ("bin/jc", "file", "jc.flag"),
     ("bin/js", "file", "js.flag"),
+    ("bin/ct", "file", "ct.flag"),
     ("bin/eash", "file", "eash.bin"),
     ("bin/proctest", "file", "proctest.bin"),
     ("bin/exectest", "file", "exectest.bin"),

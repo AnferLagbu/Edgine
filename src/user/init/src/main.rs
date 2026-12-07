@@ -27,7 +27,7 @@ use userlib::sys::fs_mount;
 #[cfg(target_arch = "x86_64")]
 use userlib::sys::ioctl;
 #[cfg(target_arch = "x86_64")]
-use userlib::sys::{getpgid, setpgid, wait_pid_options};
+use userlib::sys::{getpgid, setpgid, setsid, wait_pid_options};
 // 仅 x86_64 探针 (ipv6_udp_probe / udp_connect_probe / mcast_probe / udp_echo_probe) 用到的
 // UDP 与组播成员管理 ABI; aarch64 无对应 NIC/RA/注帧环境, 故按架构分列以免未用导入告警.
 #[cfg(target_arch = "x86_64")]
@@ -105,6 +105,9 @@ pub extern "C" fn _start() -> ! {
     // C2b1: 真停止态 + WUNTRACED/WCONTINUED 端到端探针 (自带 /proc 挂载).
     #[cfg(target_arch = "x86_64")]
     js_probe(file_present(b"/bin/js\0"));
+    // C2b2: 会话↔终端绑定 (TIOCSCTTY) + SIG_IGN 放行端到端探针.
+    #[cfg(target_arch = "x86_64")]
+    ct_probe(file_present(b"/bin/ct\0"));
     // P1 真实用户态 tty 探针: 依赖上面 dev_mount() 生产出的 `/dev`, 自身不再挂载.
     #[cfg(target_arch = "x86_64")]
     vt_user_probe(vt_probe_enabled);
@@ -567,6 +570,160 @@ fn jc_probe(enabled: bool) {
     // 收割子进程, 避免探针留下僵尸.
     let mut status: i32 = 0;
     let _ = wait_pid_status(child_pg, &mut status);
+}
+
+/// C2b2: 会话↔终端绑定 + `SIG_IGN` 放行 的端到端探针 (仅 x86_64, 仅测试载荷).
+///
+/// 证明链 (全部走真实 syscall/ioctl):
+/// 1. fork 出的子进程 `setsid` 建新会话并成为 leader —— 探针不假设 init 的
+///    pid/pgid 取值 (实测 pid=4 / pgid=5, 不是 1/1): `setsid` 的合法性只取决于
+///    "调用者不是组长", fork 出的子进程满足;
+/// 2. 子进程对 fd 0 (console, 绑当前 VT) 调 `TIOCSCTTY` → 该 VT 成为其会话的
+///    控制终端; 同一会话再调一次 → 0 (Linux 幂等);
+/// 3. `open("/dev/tty")` 绑控制终端所在 VT: `TIOCGPGRP` 读到该屏的真实前台组
+///    (父组), 不是 0;
+/// 4. `SIG_IGN(SIGTTIN)` 后, 后台组读非阻塞 `/dev/tty` → `EAGAIN` 而非 `EINTR`
+///    (忽略即放行, 真进到读路径);
+/// 5. `SIG_IGN(SIGTTOU)` 后, 后台组 `TIOCSPGRP` 改前台 → 0 (忽略即放行);
+/// 6. 自己已是前台, 对**父会话**的组 `TIOCSPGRP` → `ESRCH` (会话校验生效);
+/// 7. 孙进程另立会话后对同一终端 `TIOCSCTTY` → `EPERM` (终端侧归属, 不抢占).
+#[cfg(target_arch = "x86_64")]
+fn ct_probe(enabled: bool) {
+    const TIOCSCTTY: u64 = 0x540E;
+    const TIOCGPGRP: u64 = 0x540F;
+    const TIOCSPGRP: u64 = 0x5410;
+    const SIGTTIN: i32 = 21;
+    const SIGTTOU: i32 = 22;
+    const SIG_IGN: u64 = 1;
+    const ESRCH: i32 = 3;
+    if !enabled {
+        return;
+    }
+
+    // 父组必须在 fork 前取: 子进程 setsid 之后 `getpgid(0)` 已是它自己的新组.
+    let parent_pg = getpgid(0);
+    let child = fork();
+    if child == 0 {
+        // ── 1) 子进程另立会话 (它不是组长, setsid 允许) ──
+        let sid = setsid();
+        print("[CT] setsid sid=");
+        print_dec(sid);
+        print(" ok=");
+        print_dec(i64::from(sid > 0 && sid == getpid().cast_signed()));
+        print_char(b'\n');
+
+        // ── 2) 把 fd 0 的终端认作控制终端; 同会话重复调用是幂等成功 ──
+        let ctty = ioctl(0, TIOCSCTTY, 0);
+        print("[CT] ctty rc=");
+        print_dec(i64::from(ctty));
+        print(" ok=");
+        print_dec(i64::from(ctty == 0));
+        print_char(b'\n');
+
+        let again = ioctl(0, TIOCSCTTY, 0);
+        print("[CT] ctty2 rc=");
+        print_dec(i64::from(again));
+        print(" ok=");
+        print_dec(i64::from(again == 0));
+        print_char(b'\n');
+
+        // ── 3) /dev/tty 应绑控制终端那块屏: 读到的是父组 (此刻的前台组) ──
+        let fd = fs_open(b"/dev/tty\0", O_RDONLY | O_NONBLOCK, 0);
+        let mut fg: i32 = 0;
+        let got = if fd >= 0 {
+            ioctl(fd, TIOCGPGRP, (&raw mut fg).cast::<u8>() as u64)
+        } else {
+            -1
+        };
+        print("[CT] ttyfg fd=");
+        print_dec(i64::from(fd));
+        print(" rc=");
+        print_dec(i64::from(got));
+        print(" fg=");
+        print_dec(i64::from(fg));
+        print(" pg=");
+        print_dec(parent_pg);
+        print(" ok=");
+        print_dec(i64::from(fd >= 0 && got == 0 && i64::from(fg) == parent_pg));
+        print_char(b'\n');
+
+        // ── 4) SIGTTIN 被忽略: 后台读放行到读路径, 空环 + 非阻塞 ⇒ EAGAIN ──
+        let _ = rt_sigaction(SIGTTIN, SIG_IGN);
+        let mut byte = [0u8; 1];
+        let n = if fd >= 0 { fs_read(fd, &mut byte) } else { -1 };
+        print("[CT] ttin n=");
+        print_dec(i64::from(n));
+        print(" ok=");
+        print_dec(i64::from(n == -EAGAIN));
+        print_char(b'\n');
+
+        // ── 5) SIGTTOU 被忽略: 后台组改前台成功 ──
+        let _ = rt_sigaction(SIGTTOU, SIG_IGN);
+        let mine = getpgid(0);
+        let mut me: i32 = 0;
+        if let Ok(pg) = i32::try_from(mine) {
+            me = pg;
+        }
+        let set = ioctl(0, TIOCSPGRP, (&raw const me).cast::<u8>() as u64);
+        print("[CT] ttou rc=");
+        print_dec(i64::from(set));
+        print(" ok=");
+        print_dec(i64::from(set == 0));
+        print_char(b'\n');
+
+        // ── 6) 跨会话: 父组 (sid 0) 不属于本会话 ⇒ ESRCH ──
+        let mut parent_group: i32 = 0;
+        if let Ok(pg) = i32::try_from(parent_pg) {
+            parent_group = pg;
+        }
+        let cross = ioctl(0, TIOCSPGRP, (&raw const parent_group).cast::<u8>() as u64);
+        print("[CT] xsess rc=");
+        print_dec(i64::from(cross));
+        print(" ok=");
+        print_dec(i64::from(cross == -ESRCH));
+        print_char(b'\n');
+
+        // ── 7) 孙进程另立会话, 抢同一终端 ⇒ EPERM (终端侧已有主) ──
+        ct_probe_contested_terminal();
+        proc_exit(0);
+    }
+    if child > u64::from(i32::MAX.cast_unsigned()) {
+        print("[CT] FAIL: fork rc=");
+        print_dec(i64::try_from(child).unwrap_or(-1));
+        print_char(b'\n');
+        return;
+    }
+    if let Ok(pg) = i32::try_from(child) {
+        let mut status: i32 = 0;
+        let _ = wait_pid_status(pg, &mut status);
+    }
+}
+
+/// `ct_probe` 的第 7 步: 孙进程另立会话后抢同一终端, 必须 `EPERM`.
+///
+/// 拆出来是为了让 `ct_probe` 本体留在 clippy 的 100 行阈值内, 不是为复用.
+#[cfg(target_arch = "x86_64")]
+fn ct_probe_contested_terminal() {
+    const TIOCSCTTY: u64 = 0x540E;
+    const EPERM: i32 = 1;
+    let grand = fork();
+    if grand == 0 {
+        let gsid = setsid();
+        let grab = ioctl(0, TIOCSCTTY, 0);
+        print("[CT] ctty_x sid=");
+        print_dec(gsid);
+        print(" rc=");
+        print_dec(i64::from(grab));
+        print(" ok=");
+        print_dec(i64::from(gsid > 0 && grab == -EPERM));
+        print_char(b'\n');
+        proc_exit(0);
+    }
+    let pg = i32::try_from(grand).unwrap_or(-1);
+    if pg > 0 {
+        let mut st: i32 = 0;
+        let _ = wait_pid_status(pg, &mut st);
+    }
 }
 
 /// 起一个"忙转计数"子进程, 返回 (pid, 共享计数页地址).

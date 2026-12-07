@@ -42,6 +42,8 @@ pub const O_DIRECTORY: i32 = 0o200_000;
 pub const O_NOFOLLOW: i32 = 0o400_000;
 /// close-on-exec: exec 时关闭 fd
 pub const O_CLOEXEC: i32 = 0o2_000_000;
+/// 非阻塞 I/O: 读空即返回 `EAGAIN`, 不在 syscall 内等待
+pub const O_NONBLOCK: i32 = 0o4000;
 
 // ============================================================================
 // 内部辅助
@@ -114,6 +116,12 @@ fn linux_o_flags_to_vfs(flags: i32) -> u32 {
     }
     if flags & O_CLOEXEC != 0 {
         out |= VfsOpenFlags::CLOEXEC.bits();
+    }
+    // O_NONBLOCK 按 Linux 原值保留: `OpenFile.flags` 的读者 (io.rs 的阻塞判定、
+    // F_GETFL) 都按 `0o4000` 读这一位. 此前该位被丢弃, "非阻塞打开终端" 会静默
+    // 退化成 5 ms 轮询等待 —— 调用方拿不到它要求的 `EAGAIN` 语义.
+    if flags & O_NONBLOCK != 0 {
+        out |= 0o4000;
     }
     out
 }

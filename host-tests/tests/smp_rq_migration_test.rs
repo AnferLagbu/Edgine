@@ -233,10 +233,12 @@ fn test_credential_clear_always_paires_with_owner_clear() {
 #[test]
 fn test_wake_path_never_flips_state_before_placement() {
     let sched = prod_squashed(SCHED);
-    let unblock = fn_body(&sched, "pubfnunblock(pid:Pid)").expect("unblock 不存在");
+    // C2b1 把唤醒面拆成 unblock / resume_stopped, 主体在 unblock_inner.
+    let unblock = fn_body(&sched, "fnunblock_inner(pid:Pid,allow_stopped:bool)")
+        .expect("unblock_inner 不存在");
     let at_place = unblock
         .find("Self::eevdf_enqueue_to(")
-        .expect("unblock 的 EEVDF 路由未经搬定入口");
+        .expect("unblock_inner 的 EEVDF 路由未经搬定入口");
     // 全由搬定写 Ready 也合法: find 发 None 时无需断言.
     if let Some(at_ready) = unblock.find("set_state_safe(ProcessState::Ready)") {
         assert!(

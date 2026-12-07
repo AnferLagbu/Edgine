@@ -33,11 +33,12 @@ FLAG="other/build/x86_64/user/vt-ioctl.flag"
 FLAG_KBD="other/build/x86_64/user/kbd-in.flag"
 FLAG_JC="other/build/x86_64/user/jc.flag"
 FLAG_JS="other/build/x86_64/user/js.flag"
+FLAG_CT="other/build/x86_64/user/ct.flag"
 CPIO_DIRTY=0
 
 restore_cpio() {
     if [ "$CPIO_DIRTY" = 1 ]; then
-        rm -f "$FLAG" "$FLAG_KBD" "$FLAG_JC" "$FLAG_JS"
+        rm -f "$FLAG" "$FLAG_KBD" "$FLAG_JC" "$FLAG_JS" "$FLAG_CT"
         python3 scripts/make_initramfs_cpio.py --arch x86_64 \
             --src other/build/x86_64/user --out "$CPIO" >/dev/null 2>&1 || true
         CPIO_DIRTY=0
@@ -68,6 +69,7 @@ if [ "$USER_PROBE" = 1 ]; then
     : > "$FLAG_KBD"
     : > "$FLAG_JC"
     : > "$FLAG_JS"
+    : > "$FLAG_CT"
     CPIO_DIRTY=1
     if ! python3 scripts/make_initramfs_cpio.py --arch x86_64 \
         --src other/build/x86_64/user --out "$CPIO" >/tmp/edgine_vt_cpio.log 2>&1; then
@@ -110,14 +112,18 @@ wait_marker() {
 }
 
 echo "-> 启动 QEMU (VT 键盘切换 + 用户态 tty/ioctl)"
-qemu-system-x86_64 \
-    -serial "file:${LOG}" \
+# 串口不能走 `-serial file:`: QEMU 对文件 chardev 用 stdio 全缓冲, 输出要等
+# 4/64 KiB 攒满或进程退出才落盘, wait_marker 会对着空文件空转到超时 ——
+# 实测同一镜像 10 次里 3~5 次假红 (日志事后完整, 判定时读不到).
+# `-serial stdio` + stdbuf -o0 让每次 write(1) 直接落盘.
+stdbuf -o0 qemu-system-x86_64 \
+    -serial stdio \
     -display none \
     -no-reboot \
     -m 512 -smp 2 \
     -cdrom "$ISO" \
     -monitor "unix:${MON},server,nowait" \
-    >/tmp/edgine_vt_qemu.out 2>&1 &
+    > "$LOG" 2>/tmp/edgine_vt_qemu.out &
 QEMU_PID=$!
 
 marker_count() {
@@ -293,6 +299,24 @@ if [ "$USER_PROBE" = 1 ]; then
         grep -a "\[JS\]" "$LOG" >&2 || true
         exit 1
     fi
+    # setsid 的数值常被内核 printk 从中间截断 (串口交织), 故只按"随后三行内
+    # 出现 ok=1"判定, 不要求同行.
+    if ! grep -A3 "\[CT\] setsid" "$LOG" | grep -q "ok=1"; then
+        echo "子进程 setsid 未成功:" >&2
+        grep -a -A3 "\[CT\] setsid" "$LOG" >&2 || true
+        exit 1
+    fi
+    if ! grep -q "\[CT\] ctty rc=0.*ok=1" "$LOG" \
+        || ! grep -q "\[CT\] ctty2 rc=0.*ok=1" "$LOG" \
+        || ! grep -q "\[CT\] ttyfg fd=[0-9]*.*ok=1" "$LOG" \
+        || ! grep -q "\[CT\] ttin n=-11.*ok=1" "$LOG" \
+        || ! grep -q "\[CT\] ttou rc=0.*ok=1" "$LOG" \
+        || ! grep -q "\[CT\] xsess rc=-3.*ok=1" "$LOG" \
+        || ! grep -q "\[CT\] ctty_x sid=[0-9]*.*ok=1" "$LOG"; then
+        echo "会话↔终端绑定 / SIG_IGN 放行判据失败:" >&2
+        grep -a "\[CT\]" "$LOG" >&2 || true
+        exit 1
+    fi
     if ! grep -q "\[KBD-IN\] n=1 ch=h" "$LOG"; then
         echo "键盘输入判据失败:" >&2
         grep -a "\[KBD-IN\]" "$LOG" >&2 || true
@@ -333,6 +357,7 @@ if [ "$USER_PROBE" = 1 ]; then
     echo "✓ 标准流与输入通过: fd 0/1/2 → /dev/console, sendkey h → read(0) 取到 'h'"
     echo "✓ 作业控制通过: 后台读 SIGTTIN→EINTR, 移交前台后 read(0) 取到 'j'"
     echo "✓ 停止态通过: SIGSTOP→WUNTRACED(T,19), 停止中计数不涨, SIGCONT→WCONTINUED(0xffff)"
+    echo "✓ 会话↔终端通过: setsid→TIOCSCTTY 绑定, /dev/tty 跟随控制终端, 异会话 EPERM"
 fi
 
 echo "✓ VT 键盘切换通过: Ctrl+Alt+F2/F1 + Alt+Right/Left 循环"
