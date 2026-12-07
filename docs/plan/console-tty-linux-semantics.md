@@ -173,15 +173,66 @@ Linux 的 stdio 是 fd，前提是 tty 有输入队列；无队列时 `read` 只
 
 同批订正（C2b1 的形状锁欠账）：C2b1 把 `unblock` 拆成两入口、`wait_reap` 增 `report`、事件扫描下沉 `scan_children`、SIGCONT/Stop 改走状态机，但收口时只跑了新增测试文件，没跑 host-tests 全量 —— 6 条旧形状锁仍锚在已消失的符号上。本批一并订正锚点（意图不变）：`smp_rq_migration` 的唤醒主体改指 `unblock_inner`；`reap_terminal_state` 的"不可重排集合"补 `Stopped`；`redispatch_diag` 的 §5 由"裸写必须保留"翻转为"裸写必须为 0、恢复必须经 `job_continue`/`set_state_safe(Stopped)`"；`thread_group_k04` 两处（`find_waitable_child` → `has_matching_child`/`pid_matches`、`sys_tiocsctty` → `bind_controlling_terminal`）与 `thread_group_k06` 的 `wait_reap` 签名/扫描位置同步更新。全量 `cargo test` 现为 1829 passed / 0 failed。
 
-**C3 明确不做，也不假装**
-- `termios` / 行规程（`TCGETS`/`TCSETS` 保持 `ENOSYS`，`isatty()` 因此正确返回 0）；
-- UTF-8 宽字符与字体：VT 网格是 `u8` 单元，高位字节按 Latin-1 落格且通常无字形，已在 `write_bytes` 文档里写明；
-- `TIOCSTI` 一类注入命令：不支持，`ENOTTY`。
+**C3 不做的三块 — 已登记为可执行条目，不排期**
 
-判据（三条，缺一不可）：
+立场不变：不实现，且把"没实现"做成可见错误。以下三条是**将来真要开工时的工程内容**（涉及文件、数据结构、判据、依赖），状态均为 `[]`；登记不等于排期，也不改变当前 errno 契约。
+
+**C3-1 termios 结构与行规程**
+
+描述：现状是纯原始字节流。`TCGETS`(0x5401) 在 `functions/fs/file_ops.rs` 的 `ioctl_syscall` 显式返回 `ENOSYS`（`host-tests/tests/ioctl_enosys_test.rs` 钉住），`TCSETS`/`TCSETSW`/`TCSETSF`(0x5402–0x5404) 未定义常量、落默认分支 `ENOTTY`。输入侧 `VT_INPUT` 是每 VT 64 字节原始环，`read` 有 1 字节返 1 字节，不等换行、不回显、不解释特殊字符；以 `ioctl(TCGETS)` 成败判定的 `isatty()` 因此正确返回 0。不做的理由：行规程是一整层状态机（规范/原始模式、回显、特殊字符、信号、流控），做半个比不做更坏 —— 程序会看到"设置成功但行为不对"。
+
+方案（两阶段，可分别开工）：
+1. **结构面**：新增每 VT `Termios` 状态（`privileged/console/vt.rs`，随 VT 槽回收清零），布局以 Linux `asm-generic/termbits.h` 为准 —— `c_iflag`/`c_oflag`/`c_cflag`/`c_lflag` 各 u32 + `c_line` u8 + `c_cc[19]`，共 36 字节；**不是** glibc 的 `NCCS=32`/60 字节形态。`TCGETS` 按 `TIOCGWINSZ` 同一准入序：用户指针 `EFAULT` 先判 → 非终端 `ENOTTY` → 拷贝。`TCSETS`/`TCSETSW`/`TCSETSF` 接受 `optional_actions` 0/1/2 并保存；本内核 `write` 同步完成，`TCSETSW`/`TCSETSF` 的"排空"退化成立即生效（**在此登记为简化，不得对外宣称有输出队列**）；`TCSETSF` 的冲刷输入可落为清 `VT_INPUT` 环。
+2. **行规程面**：在 `read_syscall`（`functions/fs/io.rs`）拿到原始字节之后、`Inode::read` 的 `OPEN_FILE_TABLE` 自旋锁之外插入解释层 —— 行缓冲与编辑状态按 VT 存放（`VT_LINE_BUF`）。`ICANON` 下缓冲到 `\n`/`VEOL`；`VERASE` 删前一字符、`VKILL` 删整行、`VEOF` 产生 0 长度读；`ECHO` 回显走 `vt_write`（**必须在 OFT 锁外**，否则新增 `OPEN_FILE_TABLE → GFX_CONSOLE` 锁边，过不了 `audit_deadlock_matrix`）；`ISIG` 把 `VINTR`/`VQUIT`/`VSUSP` 投给前台组且该字节不入输入流；`IXON`/`IEXTEN` 要么实现要么显式不认，不许静默吞字节。
+状态：[]
+
+详情（判据与已知坑）：
+- 判据：host 形状锁（termios 结构读写、`TCSETSF` 清环、errno 表）+ QEMU `[TM]` 腿（ICANON 下 `read` 阻塞到换行；`VERASE` 生效；`ECHO` 后绑定 VT 网格可见；`ISIG` 下 Ctrl+C 触发 SIGINT 且 `read` 返 `EINTR`）。
+- 必须同批改的既有测试：`ioctl_enosys_test.rs` 的"未知命令"用例把 0x5404 当未知命令，而 0x5404 正是 `TCSETSF` 的值 —— 实现 TCSETS 族后该用例必然翻红，需换成真正未实现的命令（如 `TIOCSTI` 0x5412）。
+- aarch64 无键盘，输入环恒空：行规程逻辑双架构编译，端到端腿只挂 x86_64。
+
+**C3-2 UTF-8 宽字符与字体**
+
+描述：`TextGrid` 单元是 `Cell { ch: u8, fg, bg }`（`gfx_console.rs`），注释写明"字体只有 256 个字形，控制台只接收 ASCII"；`write_bytes` 逐字节 `char::from(b)` 按 Latin-1 落格，`putchar_core` 只对 `is_ascii_graphic() || ' '` 落格、其余静默丢弃；字体是 `include_bytes!("assets/font8x16.raw")` 的 8×16、256 字形单宽位图。不做的理由：这不是"加个解码器"，而是把整个显示层从"字节/单宽"改成"字符/显示宽度"模型，外加字体资产。
+
+方案：
+1. `Cell.ch: u8` → `char`（或 u32 + 宽度位），网格内存约 ×2–×4；`TextGrid` 的 `put`/`get`/`scroll_region` 随之改。
+2. 宽度模型：`putchar_core` 的光标推进按显示宽度（东亚宽字符 2 列、组合字符 0 列）；宽字符占两格时第二格写延续标记，`resume`/整屏重绘跳过延续格；`need_wrap`/`advance_line`/制表位逻辑同步。
+3. UTF-8 解码：`write_bytes` 增加**跨调用**解码状态（一次 `write(2)` 可能截断多字节序列），失败回退 U+FFFD，不静默丢。
+4. 字体：新增 CJK 位图（16×16，先做常用字子集；完整 GB2312 约 6763 字、资产 ~200KB–1MB）与按码点查找；`Font` 的 `glyph_count`/`glyph_width` 需支持双宽。
+状态：[]
+
+详情（判据与已知坑）：
+- 判据：host 单测（UTF-8 分片解码、宽字符推进两列、U+FFFD 回退、后台写 + `resume` 重绘一致性）；QEMU 端到端只钉"不 panic + 光标列正确"（当前无网格回读 API，不要为测试新开调试后门）。
+- 坑：`write_bytes_deferred`（后台写）与 `resume` 重绘必须共用同一宽度模型，否则切回 VT 时错位；panic 路径维持 ASCII-only 并登记，不在 panic 上下文做 UTF-8 解码。
+- `TIOCGWINSZ` 的列数语义不变（宽字符占两列，不改行列总数）。
+
+**C3-3 TIOCSTI 输入注入**
+
+描述：`TIOCSTI`(0x5412) 未定义，落默认 `ENOTTY`。Linux 语义是把用户指针指向的 1 字节塞进该终端输入队列，等同用户敲键 —— 历史上是向 root shell 注入命令的提权面，Linux 6.x 已默认关闭（`dev.tty.legacy_tiocsti=0`，需 `CAP_SYS_ADMIN`）。不做的理由：Edgine 没有 capability 模型，任何持有终端 fd 的进程都能调用，做了等于给全系统一个注入原语。
+
+方案（前置条件先于实现）：
+1. 前置：capability/权限模型落地（至少能判定"有管理权限的进程"）。没有它，这条永远 `ENOTTY`，不实现半套。
+2. 实现：`ioctl_syscall` 分流（参数是用户指针，可复用 `arg == 0 → EINVAL` 前置）→ fd 是终端否则 `ENOTTY` → 权限不足 `EPERM` → `copy_from_user` 1 字节 → `vt::push_input(vt, byte)`。
+3. aarch64 无键盘驱动，`push_input` 现为 `cfg(x86_64)`：该架构应返回 `ENOTTY`（无输入设备）并登记，不假装入队成功。
+状态：[]
+
+详情（判据与依赖）：
+- 判据：host 形状锁（无权限 `EPERM`、非终端 `ENOTTY`、`arg` 不可读 `EFAULT`）+ QEMU 腿（有权限注入的字节被同 VT 的 `read` 取到）。
+- 依赖：capability 模型、审计/留痕（注入行为应可追溯）。两条都没有时不开工。
+
+三条准入判据（现行契约，任何 C3 条目开工前后都不得违反）：
 1. 未知 / 未实现的 tty 命令一律 `ENOTTY`，没有"返回 0 但什么也没做"的分支；
 2. host 单测钉 errno 表（`ioctl_enosys_test.rs`），改语义必须同时改测试；
 3. 真机与用户程序兼容按需补，补之前先在本文档登记，不靠口头约定。
+
+现状 errno 对照（实现任何一条前先按此对表）：
+
+| 命令 | 编号 | 现状 | 目标 |
+| --- | --- | --- | --- |
+| `TCGETS` | 0x5401 | `ENOSYS`（显式分支） | 返回 36 字节 termios |
+| `TCSETS`/`TCSETSW`/`TCSETSF` | 0x5402–0x5404 | `ENOTTY`（默认分支） | 0（保存并生效） |
+| `TIOCSTI` | 0x5412 | `ENOTTY`（默认分支） | 有权限 0 / 无权限 `EPERM` |
 
 ## 风险
 
