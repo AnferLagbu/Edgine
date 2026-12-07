@@ -393,6 +393,19 @@ fn vt_user_probe(enabled: bool) {
     const VT_ACTIVATE: u64 = 0x5606;
     const ENXIO: i32 = 6;
     const PROBE_TTY: &[u8] = b"/dev/tty\0";
+    const PROBE_CONSOLE: &[u8] = b"/dev/console\0";
+    const CON_OUT: &[u8] = b"CONOUT-OK\n";
+    const TTY_BG: &[u8] = b"TTYBG-SECRET";
+    const TIOCGWINSZ: u64 = 0x5413;
+
+    /// `TIOCGWINSZ` 的用户侧结构 (与内核 `file_ops` 的 `Winsize` 同布局).
+    #[repr(C)]
+    struct Winsize {
+        row: u16,
+        col: u16,
+        xpixel: u16,
+        ypixel: u16,
+    }
 
     if !enabled {
         return;
@@ -419,9 +432,45 @@ fn vt_user_probe(enabled: bool) {
     print_dec(i64::from(fd2));
     print_char(b'\n');
 
+    // TIOCGWINSZ 必须给出**这个终端**的真实网格, 而不是 80x25 的假值.
+    // 走 devfs 的 tty 绑定, 与写路径同一个 open.
+    let mut ws = Winsize {
+        row: 0,
+        col: 0,
+        xpixel: 0,
+        ypixel: 0,
+    };
+    let geo = ioctl(fd2, TIOCGWINSZ, (&raw mut ws).cast::<u8>() as u64);
+    print("[VT-GEO] rc=");
+    print_dec(i64::from(geo));
+    print(" cols=");
+    print_dec(i64::from(ws.col));
+    print(" rows=");
+    print_dec(i64::from(ws.row));
+    print_char(b'\n');
+
     let to_vt1 = ioctl(fd2, VT_ACTIVATE, 1);
     print("[VT-USER] activate(1)=");
     print_dec(i64::from(to_vt1));
+    print_char(b'\n');
+
+    // 绑定写路径: fd2 绑的是 VT2, 此刻 active 已让给 VT1 ⇒ 这次写必须走
+    // "只落 RAM 网格" 的后台路径, 且 `/dev/tty` 不镜像到串口. 下面用串口
+    // 缺席来反证路由: 若被错当成 `/dev/console`, TTYBG 会出现在串口日志里.
+    let n_tty = fs_write(fd2, TTY_BG);
+    print("[VT-WR] tty-bg n=");
+    print_dec(i64::from(n_tty));
+    print_char(b'\n');
+
+    // `/dev/console` 是系统控制台: 写 = 串口 + 当前 active VT (这里是 VT1).
+    // CONOUT-OK 必须原样出现在串口日志里.
+    let fdc = fs_open(PROBE_CONSOLE, O_RDWR, 0);
+    let n_con = if fdc < 0 { fdc } else { fs_write(fdc, CON_OUT) };
+    if fdc >= 0 {
+        let _ = fs_close(fdc);
+    }
+    print("[VT-WR] console n=");
+    print_dec(i64::from(n_con));
     print_char(b'\n');
 
     let close2 = fs_close(fd2);
@@ -444,8 +493,17 @@ fn vt_user_probe(enabled: bool) {
     print(")\n");
     let _ = fs_close(fd1);
 
-    if to_vt1 == 0 && close2 == 0 && to_vt2 == -ENXIO {
+    let wr_ok = i64::from(n_tty) == i64::try_from(TTY_BG.len()).unwrap_or(-1)
+        && i64::from(n_con) == i64::try_from(CON_OUT.len()).unwrap_or(-1)
+        && i64::from(geo) == 0
+        && ws.col > 0
+        && ws.row > 0;
+    if to_vt1 == 0 && close2 == 0 && to_vt2 == -ENXIO && wr_ok {
+        println("[VT-USER] PASS: tty open/VT_ACTIVATE/close-reap + bound write");
+        println("[VT-WR] PASS: tty->bound VT (no serial), console->serial+active VT");
+    } else if to_vt1 == 0 && close2 == 0 && to_vt2 == -ENXIO {
         println("[VT-USER] PASS: tty open/VT_ACTIVATE/close-reap");
+        println("[VT-WR] FAIL: bound write length mismatch");
     } else {
         println("[VT-USER] FAIL: VT_ACTIVATE(1) or close-reap mismatch");
     }

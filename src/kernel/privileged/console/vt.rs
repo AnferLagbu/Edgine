@@ -83,6 +83,17 @@ impl VtTable {
         self.slots.get_mut(idx)?.as_mut().map(|vt| &mut vt.console)
     }
 
+    /// 指定编号槽位的后端; 越界或未分配时返回 `None`.
+    ///
+    /// 与 [`Self::active_console`] 分开: 这里按编号取, 供 `/dev/tty` 的绑定
+    /// 写路径使用 —— 绑定目标不必是 active.
+    pub(crate) fn slot_console(&mut self, vt: u8) -> Option<&mut GfxConsole> {
+        self.slots
+            .get_mut(vt as usize)?
+            .as_mut()
+            .map(|slot| &mut slot.console)
+    }
+
     /// 同时取得旧/新 active 后端的可变引用 (槽位不相同时).
     fn pair_mut(&mut self, old: u8, new: u8) -> Option<(&mut GfxConsole, &mut GfxConsole)> {
         if old == new {
@@ -98,6 +109,17 @@ impl VtTable {
             Some((&mut hi_vt.console, &mut lo_vt.console))
         }
     }
+}
+
+/// 指定 VT 的网格尺寸 `(列, 行)`; 槽位未分配时返回 `None`.
+pub(crate) fn geometry(vt: u8) -> Option<(u16, u16)> {
+    if vt == 0 || vt > MAX_VTS {
+        return None;
+    }
+    let table = super::GFX_CONSOLE.lock();
+    let slot = table.slots.get(vt as usize)?.as_ref()?;
+    let (cols, rows) = slot.console.size_cells();
+    Some((u16::try_from(cols).ok()?, u16::try_from(rows).ok()?))
 }
 
 /// 当前 active VT 编号; 0 表示控制台尚未安装.

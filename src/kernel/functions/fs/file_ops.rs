@@ -15,6 +15,7 @@
 //! - 通过 privileged 公开 API 访问
 //! - 无 unsafe, 无裸指针
 
+use crate::functions::fs::inode::Inode;
 use crate::privileged::syscall::Errno;
 
 use super::subject;
@@ -86,9 +87,27 @@ pub fn ioctl_syscall(fd: i32, request: u64, arg: u64) -> i64 {
                 xpixel: u16,
                 ypixel: u16,
             }
+            // 用户指针边界先判 (I4): 内核空间地址一律 EFAULT, 不因"这台机器
+            // 没有 VT"退化成 ENOTTY, 否则 I4 的契约会随终端有无而漂移.
+            let ws_size = u64::try_from(core::mem::size_of::<Winsize>()).unwrap_or(0);
+            if !crate::privileged::syscall::api::validate_user_buf(arg, ws_size) {
+                return Errno::Efault.as_ret();
+            }
+            // 几何取自**该终端绑定的 VT**; stdio 旁路 (fd 0/1/2 无表项) 视为
+            // 系统控制台, 用 active VT. 都没有就是没有终端 —— 返回 ENOTTY,
+            // 不再用 80x25 这种假值让程序按错误宽度排版.
+            let bound_vt = handle_id.and_then(|handle| {
+                crate::functions::fs::OPEN_FILE_TABLE
+                    .with_file(handle, |of| of.file().as_inode().and_then(Inode::tty_vt))
+                    .flatten()
+            });
+            let vt = bound_vt.or_else(crate::privileged::console::active_vt);
+            let Some((cols, rows)) = vt.and_then(crate::privileged::console::vt_geometry) else {
+                return Errno::Enotty.as_ret();
+            };
             let ws = Winsize {
-                row: 25,
-                col: 80,
+                row: rows,
+                col: cols,
                 xpixel: 0,
                 ypixel: 0,
             };

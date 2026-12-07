@@ -111,6 +111,54 @@ pub fn vt_activate(target: u8) -> bool {
     vt::switch_existing(target)
 }
 
+/// 指定 VT 的网格尺寸 `(列, 行)`; 槽位未分配时返回 `None`.
+///
+/// `TIOCGWINSZ` 的真实来源: 程序按它排版, 返回假值比返回 `ENOTTY` 更有害.
+#[must_use]
+pub fn vt_geometry(vt: u8) -> Option<(u16, u16)> {
+    vt::geometry(vt)
+}
+
+/// 当前 active VT 编号; 控制台尚未安装时返回 `None`.
+#[must_use]
+pub fn active_vt() -> Option<u8> {
+    match vt::active() {
+        0 => None,
+        v => Some(v),
+    }
+}
+
+/// 向**指定 VT** 写字节流 — `/dev/tty` 的写路径.
+///
+/// 目标是 open 时绑定的 VT 编号, 不跟随 active 切换: active 的写满速落屏,
+/// 后台的只更新 RAM 网格并置 `needs_repaint`, 恢复时整屏重绘. 后台分支拿不到
+/// `&mut Framebuffer`, 因此"后台写不碰显存"由类型保证.
+///
+/// 返回 `false` 表示编号越界、槽位未分配或 active 槽位取不到帧缓冲; 调用方按
+/// 写失败处理 (不静默丢弃).
+#[must_use]
+pub fn vt_write(vt: u8, bytes: &[u8]) -> bool {
+    if vt == 0 || vt > vt::MAX_VTS {
+        return false;
+    }
+    let mut table = GFX_CONSOLE.lock();
+    let Some(console) = table.slot_console(vt) else {
+        return false;
+    };
+    if !console.is_active() {
+        console.write_bytes_deferred(bytes);
+        return true;
+    }
+    let Some(mut guard) = crate::privileged::driver::get_framebuffer() else {
+        return false;
+    };
+    let Some(fb) = guard.as_mut() else {
+        return false;
+    };
+    console.write_bytes(fb, bytes);
+    true
+}
+
 /// 安全访问 `GfxConsole` (闭包形式).
 ///
 /// 先取控制台锁拿到唯一 `&mut GfxConsole`, 再在**帧缓冲锁内**取得

@@ -369,19 +369,68 @@ impl GfxConsole {
         self.putchar_impl(fb, ch, false);
     }
 
+    /// 网格尺寸 `(列, 行)` — `TIOCGWINSZ` 的真实来源.
+    #[must_use]
+    pub fn size_cells(&self) -> (u32, u32) {
+        (self.cols, self.rows)
+    }
+
+    /// 当前后端是否持有可见显示权 (即是否该落显存).
+    pub(crate) fn is_active(&self) -> bool {
+        self.active
+    }
+
     /// 输出单个字符 — 处理换行/回车/制表/退格, 采用 VT 延迟换行.
+    ///
+    /// 非 active 的后端没有显示权: 只更新 RAM 网格并置 `needs_repaint`,
+    /// 显存留给恢复时的整屏重绘 (见 [`Self::putchar_core`]).
     pub fn putchar(&mut self, fb: &mut Framebuffer, ch: char) {
         let allow_scroll = !PANIC_MODE.load(Ordering::Acquire);
         self.putchar_impl(fb, ch, allow_scroll);
     }
 
+    /// 向本后端写字节流 (active 时同时落显存).
+    ///
+    /// tty 语义是字节流而非 `&str`: 每个字节按 Latin-1 折成字符, 控制字符
+    /// 仍由 [`Self::putchar_core`] 解释. 字体只有 ASCII 字形, 高位字节落格
+    /// 但通常无字形可见 — 这是 VT 层当前的真实边界, 不在此假装支持 UTF-8.
+    pub fn write_bytes(&mut self, fb: &mut Framebuffer, bytes: &[u8]) {
+        let allow_scroll = !PANIC_MODE.load(Ordering::Acquire);
+        for &b in bytes {
+            let backend = if self.active { Some(&mut *fb) } else { None };
+            self.putchar_core(backend, char::from(b), allow_scroll);
+        }
+    }
+
+    /// 只写 RAM 网格的字节流 — 后台 VT 的写路径.
+    ///
+    /// 形参里**没有**帧缓冲, 因此"后台写不碰显存"由类型保证, 而不是靠调用方
+    /// 自觉. 恢复显示时由 `resume` 从网格整屏重绘.
+    pub(crate) fn write_bytes_deferred(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.putchar_core(None, char::from(b), true);
+        }
+    }
+
     /// 字符输出实现; `allow_scroll=false` 用于 panic 模式与 `panic_write`.
     fn putchar_impl(&mut self, fb: &mut Framebuffer, ch: char, allow_scroll: bool) {
-        if !self.active {
+        // 没有显示权就不把帧缓冲交下去: 网格照写, 显存由 resume 的整屏重绘补.
+        let backend = if self.active { Some(fb) } else { None };
+        self.putchar_core(backend, ch, allow_scroll);
+    }
+
+    /// 字符输出核心: `backend = None` 表示只更新 RAM 网格.
+    fn putchar_core(
+        &mut self,
+        mut backend: Option<&mut Framebuffer>,
+        ch: char,
+        allow_scroll: bool,
+    ) {
+        if backend.is_none() {
             self.needs_repaint = true;
         }
         match ch {
-            '\n' => self.advance_line(fb, allow_scroll),
+            '\n' => self.advance_line(backend, allow_scroll),
             '\r' => {
                 self.cursor_x = 0;
                 self.need_wrap = false;
@@ -400,14 +449,16 @@ impl GfxConsole {
                     let fg = self.fg_color;
                     let bg = self.bg_color;
                     self.grid.put(self.cursor_x, self.cursor_y, b' ', fg, bg);
-                    self.font.render_char(fb, ' ', px, py, fg, bg);
+                    if let Some(fb) = backend.as_deref_mut() {
+                        self.font.render_char(fb, ' ', px, py, fg, bg);
+                    }
                 }
                 self.need_wrap = false;
             }
             _ => {
                 if (ch.is_ascii_graphic() || ch == ' ') && self.cursor_y < self.rows {
                     if self.need_wrap {
-                        self.advance_line(fb, allow_scroll);
+                        self.advance_line(backend.as_deref_mut(), allow_scroll);
                     }
                     if self.cursor_y < self.rows {
                         let px = self.cursor_x * self.font.glyph_width;
@@ -416,7 +467,9 @@ impl GfxConsole {
                         let bg = self.bg_color;
                         self.grid
                             .put(self.cursor_x, self.cursor_y, ch as u8, fg, bg);
-                        self.font.render_char(fb, ch, px, py, fg, bg);
+                        if let Some(fb) = backend {
+                            self.font.render_char(fb, ch, px, py, fg, bg);
+                        }
                         if self.cursor_x + 1 >= self.cols {
                             self.need_wrap = true;
                         } else {
@@ -429,12 +482,12 @@ impl GfxConsole {
     }
 
     /// 下移一行; 正常模式下越过底部时滚屏, panic 模式只把光标移出屏幕.
-    fn advance_line(&mut self, fb: &mut Framebuffer, allow_scroll: bool) {
+    fn advance_line(&mut self, backend: Option<&mut Framebuffer>, allow_scroll: bool) {
         self.cursor_x = 0;
         self.need_wrap = false;
         self.cursor_y += 1;
         if allow_scroll && self.cursor_y >= self.rows {
-            self.page_up(fb);
+            self.page_up(backend);
         }
     }
 
@@ -442,14 +495,18 @@ impl GfxConsole {
     ///
     /// 关键点是**只动 RAM 网格**: 先在 `TextGrid` 内把保留行上移, 再从网格
     /// 写-only 重绘显存. 显存侧只执行写, 不再做「读 + 写」的 `memmove`.
-    fn page_up(&mut self, fb: &mut Framebuffer) {
+    fn page_up(&mut self, backend: Option<&mut Framebuffer>) {
         let lines = page_shift(self.rows, self.top_margin);
         self.grid.scroll_region(self.top_margin, lines);
         self.cursor_y = self.cursor_y.saturating_sub(lines);
         if self.cursor_y < self.top_margin {
             self.cursor_y = self.top_margin;
         }
-        self.repaint(fb);
+        match backend {
+            Some(fb) => self.repaint(fb),
+            // 后台滚动只改网格; 恢复时整屏重绘即可, 不做增量拼接.
+            None => self.needs_repaint = true,
+        }
     }
 
     /// 从 RAM 网格写-only 重绘 `[top_margin, rows)`.
@@ -729,6 +786,34 @@ mod tests {
             assert!(page_shift(rows, 0) >= 1);
             assert!(page_shift(rows, 0) < rows.max(2));
         }
+    }
+
+    #[test]
+    fn deferred_write_updates_grid_without_framebuffer() {
+        // 本测试**没有 Framebuffer**: 后台写路径若还依赖显存, 这里连编译都过不了.
+        let font = crate::privileged::driver::display::font::default_font();
+        let mut console = GfxConsole::new(1280, 720, font);
+        assert!(!console.is_active());
+        assert!(!console.needs_repaint);
+
+        console.write_bytes_deferred(b"AB\nC");
+        assert_eq!(console.grid.get(0, 0).ch, b'A');
+        assert_eq!(console.grid.get(1, 0).ch, b'B');
+        assert_eq!(console.grid.get(0, 1).ch, b'C');
+        assert_eq!((console.cursor_x, console.cursor_y), (1, 1));
+        assert!(console.needs_repaint, "后台写必须置重绘标记");
+    }
+
+    #[test]
+    fn deferred_write_treats_bytes_literally() {
+        // tty 是字节流: 高位字节按 Latin-1 落格, 控制字符仍按 VT 语义解释,
+        // 不能被 UTF-8 解码吞掉整段.
+        let font = crate::privileged::driver::display::font::default_font();
+        let mut console = GfxConsole::new(1280, 720, font);
+        console.write_bytes_deferred(b"\x08\x08A");
+        assert_eq!(console.grid.get(0, 0).ch, b'A');
+        console.write_bytes_deferred(b"\tB");
+        assert_eq!(console.grid.get(4, 0).ch, b'B');
     }
 
     #[test]

@@ -37,6 +37,8 @@
 - **DevFS 前置**：标准设备（`null/zero/console/tty/sgeg`）在 `functions::fs::init` 注册；生产 init 在根定下来之后（`switch_root` 之后）把 devfs 挂到 `/dev`，切根前后统一由挂载表按真实路径解析，带盘 pivot 后落到 `/disk/dev`。真实用户态验证由测试专用 init 探针在**已挂好的** `/dev` 上跑：`open("/dev/tty")` → `VT_ACTIVATE(1)` → close → 再 `VT_ACTIVATE(2)=ENXIO`，证明确实回收了 VT2。挂载动作本身是产品启动路径，探针不再自建挂载点。
 挂载动作本身是产品启动路径，探针不再自建挂载点。
 
+- **console/tty 写路径（Linux 归属）**：`/dev/console` 是系统控制台，写 = 串口 + **当前 active** VT；`/dev/tty` 是进程控制终端，写只进 **open 时绑定**的那个 VT（后台 VT 只更新 RAM 网格并置 `needs_repaint`，恢复时整屏重绘），不镜像串口。`GfxConsole` 的后台写路径形参里没有帧缓冲，"不糊前台屏"由类型保证，不靠调用方自觉。`TIOCGWINSZ` 取自绑定 VT 的真实网格（无终端 → `ENOTTY`），不再返回 80×25 假值。
+
 - **带盘门禁（双架构）**：`[DEVMNT] PASS` 必须在**带盘切根**的启动腿上也成立 —— 挂载点按真实路径登记与解析，只有 pivot 之后才暴露"挂载成功却不可见"。aarch64 三腿（空盘首启 / 同盘二启 / 无盘负控制）在 `scripts/aarch64_egfs_disk_boot_test.sh` 里各自断言；x86_64 由 `scripts/x86_64_ahci_qd_boot_test.sh devmnt` 承担（出货默认镜像、不切诊断 feature、空盘首启 + 同盘二启、看到判据行即结束 QEMU），并接入 `ci/audit.sh full` 步骤 4。两架构一律 `[DEVMNT] FAIL` 与 panic 硬零。
 - **渲染资源**：字体是全局静态引用，所有 VT 共享；P1 每个 VT 暂持独立行缓冲（16 个约 80 KiB），P2 再把渲染器收敛为单实例。VT 的 RAM 网格是切回时重绘的唯一真源。
 - **滚动历史**：P1 不做 scrollback；P2 单独设预算，不能按「16 × N 屏」无条件预分配。

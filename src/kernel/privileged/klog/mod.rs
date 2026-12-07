@@ -317,9 +317,14 @@ pub fn console_write_bytes(data: &[u8]) {
         while !rest.is_empty() {
             let cut = console_emit_segment_len(rest);
             let (segment, tail) = rest.split_at(cut);
-            let emit = LOG_EMIT_LOCK.lock();
-            serial_write_bytes(segment);
-            drop(emit);
+            {
+                let _emit = LOG_EMIT_LOCK.lock();
+                serial_write_bytes(segment);
+            }
+            // `/dev/console` 是系统控制台: 串口之外还要镜像到**当前 active** VT
+            // (Linux console 链语义). 必须在 LOG_EMIT_LOCK 之外 —— 控制台锁先于
+            // 帧缓冲锁、且与日志锁不嵌套 (见 `klog_output_baremetal` 第 3 步).
+            crate::privileged::console::mirror_line(segment);
             rest = tail;
         }
     }

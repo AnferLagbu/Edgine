@@ -4,7 +4,7 @@
 //! 1. TCGETS stub 必须返回 -ENOSYS 而非假装成功
 //! 2. 未知 ioctl 命令返回 -ENOTTY
 //! 3. arg=0 返回 -EINVAL
-//! 4. TIOCGWINSZ 返回 0 (真实实现, 填 ws 结构)
+//! 4. TIOCGWINSZ 无终端时返回 -ENOTTY (几何取自绑定 VT, 不再填 80x25 假值)
 //!
 //! ## B08-20 迁移 (2026-09-06)
 //! 删除本地 `sys_ioctl_contract` / `Winsize` / 错误码常量平行镜像, 改引内核
@@ -111,14 +111,17 @@ fn vt_activate_requires_open_tty_fd() {
 }
 
 #[test]
-fn tiocgwinsz_real_impl_fills_winsize() {
-    // TIOCGWINSZ 是真实实现, 返回 0 并填充 ws 结构.
-    // host 侧用 Box 分配的缓冲区: 地址 < USER_ADDR_MAX, 内核用户指针校验通过.
+fn tiocgwinsz_without_terminal_returns_enotty() {
+    // TIOCGWINSZ 的几何现在取自**该终端绑定的 VT** (2026-12-07: 原先固定返回
+    // 80x25 假值). host 侧没有装 VT 控制台, 也不存在 tty 绑定 ⇒ 必须 ENOTTY,
+    // 不能返回假尺寸让程序按错误宽度排版. 真尺寸由 QEMU 腿 `[VT-GEO]` 断言.
     let mut ws = Box::new(Winsize::default());
     let ret = ioctl_syscall(1, TIOCGWINSZ, &raw mut *ws as u64);
-    assert_eq!(ret, 0, "P1-I-39: TIOCGWINSZ 应返回 0");
-    assert_eq!(ws.row, 25, "P1-I-39: 终端行数应为 25");
-    assert_eq!(ws.col, 80, "P1-I-39: 终端列数应为 80");
+    assert_eq!(
+        ret,
+        Errno::Enotty.as_ret(),
+        "P1-I-39: 无终端时必须返回 -ENOTTY (不得填假 80x25)"
+    );
 }
 
 #[test]

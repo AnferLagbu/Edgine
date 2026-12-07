@@ -87,6 +87,14 @@ pub trait Inode: Send + Sync {
         false
     }
 
+    /// open 时绑定的 VT 编号 (仅 `/dev/tty` / `/dev/console` 有).
+    ///
+    /// `TIOCGWINSZ` 用它取**该终端**的几何, 而不是想当然地返回当前 active 屏
+    /// 尺寸; 其它 Inode 一律 `None`.
+    fn tty_vt(&self) -> Option<u8> {
+        None
+    }
+
     /// 读取目录项 (仅目录 Inode 实现)
     ///
     /// - `offset`: 目录偏移 (字节)

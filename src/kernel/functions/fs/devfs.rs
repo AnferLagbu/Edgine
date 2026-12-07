@@ -357,18 +357,34 @@ impl DevfsData {
     }
 
     /// 按设备类型写入，返回消耗的字节数（负数为错误码）。
+    ///
+    /// `vt` 是 open 时绑定的 VT 编号, 只有 `Tty` 使用:
+    /// - `Console` 是**系统控制台**, 写 = 串口 + 当前 active VT (跟随切换);
+    /// - `Tty` 是**进程控制终端**, 写只进绑定的那个 VT, 不跟 active, 也不上串口.
+    ///
+    /// `vt` 为 `None` 表示这条路径没有绑定信息 (legacy `DevFile`/handle 写),
+    /// `Tty` 在这种情况下 fail-closed, 不退回"写 active" —— 那会把别人的输出
+    /// 打到前台屏幕上.
     #[must_use]
-    pub fn write(dev_type: u8, buf: &[u8]) -> i32 {
+    pub fn write(dev_type: u8, vt: Option<u8>, buf: &[u8]) -> i32 {
         match DevKind::from_u8(dev_type) {
             Some(DevKind::Null | DevKind::Zero) => {
                 crate::functions::intcast::low_i32_from_usize(buf.len())
             }
-            Some(DevKind::Console | DevKind::Tty) => {
+            Some(DevKind::Console) => {
                 // functions 层不能使用 klog_info! (含 unsafe), 改走 safe 的控制台写出单点
-                // (持 LOG_EMIT_LOCK 的行原子写出, 不与内核日志互相插行)
+                // (持 LOG_EMIT_LOCK 的行原子写出, 不与内核日志互相插行); 该单点同时
+                // 把字节镜像到当前 active VT, 与 Linux 的 console 链同口径.
                 crate::privileged::klog::console_write_bytes(buf);
                 crate::functions::intcast::low_i32_from_usize(buf.len())
             }
+            Some(DevKind::Tty) => match vt {
+                Some(vt) if crate::privileged::console::vt_write(vt, buf) => {
+                    crate::functions::intcast::low_i32_from_usize(buf.len())
+                }
+                // 未绑定或目标槽位不存在: 返回错误, 不静默吞字节.
+                _ => -1,
+            },
             Some(DevKind::Sgeg) => {
                 let input = core::str::from_utf8(buf).unwrap_or("");
                 let input = input.trim_end_matches(['\n', '\r', '\0']);
@@ -541,7 +557,8 @@ impl SafeDevFs {
     /// # Errors
     /// 当底层设备写操作失败时返回 `Io`.
     pub fn write(dev: DevFile, buf: &[u8]) -> Result<usize, KernelError> {
-        let rc = DevfsData::write(dev.kind as u8, buf);
+        // legacy `DevFile` 路径没有 tty 绑定信息: `Tty` 写在此 fail-closed.
+        let rc = DevfsData::write(dev.kind as u8, None, buf);
         if rc < 0 {
             Err(KernelError::Io)
         } else {
@@ -701,7 +718,7 @@ impl Inode for DevFsInode {
     }
 
     fn write(&self, _offset: u64, buf: &[u8], _pwm: u64) -> KernelResult<usize> {
-        let result = DevfsData::write(self.dev_type, buf);
+        let result = DevfsData::write(self.dev_type, self.vt_ref, buf);
         if result < 0 {
             Err(KernelError::Io)
         } else {
@@ -741,6 +758,10 @@ impl Inode for DevFsInode {
             DevKind::from_u8(self.dev_type),
             Some(DevKind::Tty | DevKind::Console)
         )
+    }
+
+    fn tty_vt(&self) -> Option<u8> {
+        self.vt_ref
     }
 
     fn set_times(&self, _atime: u64, _mtime: u64, _pwm: u64) -> KernelResult<()> {
@@ -821,7 +842,12 @@ impl FileSystem for DevfsData {
         buf: &[u8],
         _subject: SubjectId,
     ) -> KernelResult<usize> {
-        let result = DevfsData::write(crate::functions::intcast::low_u8_from_u32(handle), buf);
+        // handle 只编码 dev_type, 不带 open 时的 VT 绑定; `Tty` 在此 fail-closed.
+        let result = DevfsData::write(
+            crate::functions::intcast::low_u8_from_u32(handle),
+            None,
+            buf,
+        );
         if result < 0 {
             Err(KernelError::Io)
         } else {

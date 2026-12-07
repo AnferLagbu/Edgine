@@ -9,7 +9,8 @@
 #       不挂载; open `/dev/tty` 绑定 VT2 → ioctl(VT_ACTIVATE, 1) 切回 →
 #       close 回收 VT2 → 再 VT_ACTIVATE(2) 得 ENXIO.
 # 判据: 串口出现 `[DEVMNT] PASS`、`[VT] switch: active=2`、`active=3` 与
-#       `active=1`, 以及 `[VT-USER] PASS`.
+#       `active=1`, 以及 `[VT-USER] PASS`; 写路径分流: `[VT-WR] PASS` 且
+#       `CONOUT-OK` 在串口、`TTYBG-SECRET` 不在串口 (tty 不镜像串口).
 #
 # 依赖: qemu-system-x86_64、python3、grub2-mkrescue、make.
 # 用法: ./scripts/qemu_vt_test.sh
@@ -229,7 +230,26 @@ if [ "$USER_PROBE" = 1 ]; then
         grep -a "\[VT-USER\]" "$LOG" >&2 || true
         exit 1
     fi
+    # 写路径分流 (/dev/tty vs /dev/console 的 Linux 归属):
+    # - console 写必须落串口 ⇒ CONOUT-OK 出现在日志里;
+    # - tty 写只进绑定 VT ⇒ TTYBG-SECRET 必须**不在**串口日志里 (负判据).
+    # TIOCGWINSZ 必须报**真实网格**: rc=0 且行列数非零. 具体列数取决于本次
+    # 引导拿到的扫描模式 (本机 QEMU 为 800x600/8x16 ⇒ 100 列 37 行), 把分辨率
+    # 写死在门禁里等于制造第二个会漂移的真相源, 故只钉"成功 + 合理量级".
+    if ! grep -qE "\[VT-GEO\] rc=0 cols=([4-9][0-9]|[1-9][0-9]{2,}) rows=([1-9][0-9])" "$LOG"; then
+        echo "TIOCGWINSZ 真实几何判据失败:" >&2
+        grep -a "\[VT-GEO\]" "$LOG" >&2 || true
+        exit 1
+    fi
+    if ! grep -q "\[VT-WR\] PASS" "$LOG" \
+        || ! grep -q "CONOUT-OK" "$LOG" \
+        || grep -q "TTYBG-SECRET" "$LOG"; then
+        echo "console/tty 写路径判据失败:" >&2
+        grep -a "\[VT-WR\]\|CONOUT-OK\|TTYBG-SECRET" "$LOG" >&2 || true
+        exit 1
+    fi
     echo "✓ VT 用户态 tty/ioctl 通过: open VT2 → activate(1) → close-reap → activate(2)=ENXIO"
+    echo "✓ console/tty 写路径分流通过: console→串口+active VT, tty→绑定 VT (串口无泄漏)"
 fi
 
 echo "✓ VT 键盘切换通过: Ctrl+Alt+F2/F1 + Alt+Right/Left 循环"
