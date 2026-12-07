@@ -35,6 +35,9 @@
 - **编号稳定**：分配期间不重排编号；`VT_ACTIVATE`（ioctl `0x5606`）只激活已分配号，未分配返回 `ENXIO`，不触发懒分配。P1 的键盘 `Ctrl+Alt+F1..F12` 作为策略例外，可按需创建目标 VT。
 - **释放**：`/dev/tty` 与 `/dev/console` 每次 open 锁定 active VT 并递增引用，最后一次 close/drop 递减；只有**曾被 tty 打开过**、非 active 且计数归零的槽位才在锁外析构回收，键盘懒创建但从未打开的 VT 保留其文本网格。VT 1 永不释放，0 号 dummy 不参与。
 - **DevFS 前置**：标准设备（`null/zero/console/tty/sgeg`）在 `functions::fs::init` 注册；生产 init 在根定下来之后（`switch_root` 之后）把 devfs 挂到 `/dev`，切根前后统一由挂载表按真实路径解析，带盘 pivot 后落到 `/disk/dev`。真实用户态验证由测试专用 init 探针在**已挂好的** `/dev` 上跑：`open("/dev/tty")` → `VT_ACTIVATE(1)` → close → 再 `VT_ACTIVATE(2)=ENXIO`，证明确实回收了 VT2。挂载动作本身是产品启动路径，探针不再自建挂载点。
+挂载动作本身是产品启动路径，探针不再自建挂载点。
+
+- **带盘门禁（双架构）**：`[DEVMNT] PASS` 必须在**带盘切根**的启动腿上也成立 —— 挂载点按真实路径登记与解析，只有 pivot 之后才暴露"挂载成功却不可见"。aarch64 三腿（空盘首启 / 同盘二启 / 无盘负控制）在 `scripts/aarch64_egfs_disk_boot_test.sh` 里各自断言；x86_64 由 `scripts/x86_64_ahci_qd_boot_test.sh devmnt` 承担（出货默认镜像、不切诊断 feature、空盘首启 + 同盘二启、看到判据行即结束 QEMU），并接入 `ci/audit.sh full` 步骤 4。两架构一律 `[DEVMNT] FAIL` 与 panic 硬零。
 - **渲染资源**：字体是全局静态引用，所有 VT 共享；P1 每个 VT 暂持独立行缓冲（16 个约 80 KiB），P2 再把渲染器收敛为单实例。VT 的 RAM 网格是切回时重绘的唯一真源。
 - **滚动历史**：P1 不做 scrollback；P2 单独设预算，不能按「16 × N 屏」无条件预分配。
 - **键盘**：`Ctrl+Alt+F1..F12` 直达 VT 1..12；13..16 用 `Alt+Left/Right` 在 1..16 首尾循环，或由 `VT_ACTIVATE` 显式激活，不硬凑 F13..F16。

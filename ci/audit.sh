@@ -1136,6 +1136,27 @@ if [ "$MODE" = "full" ]; then
             skip_leg "uefi" "$UEFI_PROBE"
         fi
 
+        # P1 生产 /dev 带盘腿 (x86_64): scripts/x86_64_ahci_qd_boot_test.sh devmnt.
+        # 前面所有 x86 启动腿都**不带盘**, 而生产 init 的 /dev 挂载发生在 pivot 之后;
+        # 挂载点登记/解析按真实路径做, 只有带盘切根才暴露"挂载成功却不可见"这类缺陷.
+        # 本腿用出货默认镜像 (不切诊断 feature) 跑空盘首启 + 同盘二启, 判据:
+        # 首启 FORMAT Complete + EGFS mounted at /disk + [SWROOT] PASS + [DEVMNT] PASS;
+        # 二启 Valid uberblock found + 同上两条 PASS; 两启 panic / FAIL 硬零.
+        # 脚本自带 devmnt 模式 (看到判据行即结束 QEMU), 单次约 10s.
+        X86_DEVMNT_EVIDENCE="$EVIDENCE_DIR/audit_x86_64_disk_devmnt.log"
+        set +e
+        X86_DEVMNT_OUT=$("$PROJECT_ROOT/scripts/x86_64_ahci_qd_boot_test.sh" devmnt 2>&1)
+        X86_DEVMNT_RC=$?
+        set -e
+        printf '%s\n' "$X86_DEVMNT_OUT" > "$X86_DEVMNT_EVIDENCE"
+        printf '%s\n' "$X86_DEVMNT_OUT" | tail -6
+        printf '   全量输出: %s\n' "$X86_DEVMNT_EVIDENCE"
+        if [ "$X86_DEVMNT_RC" -eq 0 ]; then
+            ok "x86_64 带盘切根 + 生产 /dev 挂载真跑腿: 两启判据全符合 (P1)"
+        else
+            err "x86_64 带盘切根 + 生产 /dev 挂载真跑腿失败 (exit=$X86_DEVMNT_RC, 全量输出见 $X86_DEVMNT_EVIDENCE)"
+        fi
+
         # D5-b: aarch64 EGFS 磁盘挂载真跑腿 (专项脚本 scripts/aarch64_egfs_disk_boot_test.sh).
         # 既有启动腿一律**不带盘**, 故全绿证不了磁盘挂载成立 —— D5 的三处修复 (virtio-blk
         # legacy 初始化序 / 挂载调用处 NUL 终止 / 去 x86-only 门控) 只在带盘真启动下暴露.

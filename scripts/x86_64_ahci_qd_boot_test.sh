@@ -11,6 +11,7 @@
 #   scripts/x86_64_ahci_qd_boot_test.sh wake       # 第二盘启动期节流 + 用户进程唤醒
 #   scripts/x86_64_ahci_qd_boot_test.sh wake-fault # 唤醒 + 完成后超时/竞态负控制
 #   scripts/x86_64_ahci_qd_boot_test.sh bench      # B-05 系统级块/EGFS 基准
+#   scripts/x86_64_ahci_qd_boot_test.sh devmnt     # 默认镜像 + 带盘: 切根后 /dev 仍挂上
 #
 # 仅诊断用: 构建时点亮 ahci-qd-probe (+ ahci-ncq-off), 日常镜像不含.
 set -euo pipefail
@@ -35,8 +36,12 @@ case "$MODE" in
     bench)
         FEATURES="ahci-wake"
         ;;
+    devmnt)
+        # 生产面腿: 不切任何诊断 feature, 用出货默认镜像跑带盘启动.
+        FEATURES=""
+        ;;
     *)
-        echo "usage: $0 [ncq|ncq-off|wake|wake-fault|bench]" >&2
+        echo "usage: $0 [ncq|ncq-off|wake|wake-fault|bench|devmnt]" >&2
         exit 2
         ;;
 esac
@@ -95,6 +100,33 @@ run_once() {
         -cdrom other/build/x86_64/boot_module.iso \
         -drive "file=$IMG,if=none,id=sd0,format=raw" \
         -device ide-hd,drive=sd0,bus=ide.0 >/dev/null 2>&1 || true
+    echo "$log"
+}
+
+# devmnt 腿: 看到判据行就结束 QEMU. 本腿只关心用户态启动面, 没有探针要等,
+# 让 QEMU 跑满 120s 超时纯属浪费 (整套审计只有这一腿带盘, 见 ci/audit.sh).
+run_until() {
+    local tag="$1"
+    local pattern="$2"
+    local log="$LOG_DIR/ahci_qd_boot_${MODE}_${tag}.log"
+    rm -f "$log"
+    timeout 120 qemu-system-x86_64 \
+        -M q35 -display none -no-reboot -m 512 -smp 2 -boot order=d \
+        -serial "file:$log" \
+        -cdrom other/build/x86_64/boot_module.iso \
+        -drive "file=$IMG,if=none,id=sd0,format=raw" \
+        -device ide-hd,drive=sd0,bus=ide.0 >/dev/null 2>&1 &
+    local qpid=$!
+    if ! wait_log "$log" "$pattern" 2400; then
+        echo "[ahci-qd:${MODE}] FAIL: '$pattern' timeout" >&2
+        tail -40 "$log" >&2 || true
+        kill "$qpid" 2>/dev/null || true
+        wait "$qpid" 2>/dev/null || true
+        exit 1
+    fi
+    sleep 0.2
+    kill "$qpid" 2>/dev/null || true
+    wait "$qpid" 2>/dev/null || true
     echo "$log"
 }
 
@@ -174,9 +206,40 @@ forbid() {
     done
 }
 
+# devmnt: 出货默认镜像 + 带盘两启. 判据只取用户态启动面 (切根 / 磁盘挂载 /
+# 生产 /dev 挂载), 不涉及 NCQ 与块队列; 判据全在 [SWROOT]/[DEVMNT] 两行,
+# 看到即收工, 不让 QEMU 空转.
+if [ "$MODE" = "devmnt" ]; then
+    LOG1="$(run_until format '\[DEVMNT\] (PASS|FAIL)')"
+    need "$LOG1" \
+        'No valid uberblock found, formatting first drive' \
+        'FORMAT: Complete' \
+        'EGFS mounted at /disk' \
+        '\[SWROOT\] PASS' \
+        '\[DEVMNT\] PASS'
+    forbid "$LOG1" '\[SWROOT\] FAIL' '\[DEVMNT\] FAIL' 'kernel panic'
+    LOG2="$(run_until remount '\[DEVMNT\] (PASS|FAIL)')"
+    need "$LOG2" \
+        'Valid uberblock found' \
+        'EGFS mounted at /disk' \
+        '\[SWROOT\] PASS' \
+        '\[DEVMNT\] PASS'
+    forbid "$LOG2" '\[SWROOT\] FAIL' '\[DEVMNT\] FAIL' 'kernel panic'
+    echo "[ahci-qd:${MODE}] PASS"
+    echo "  format:  $LOG1"
+    echo "  remount: $LOG2"
+    exit 0
+fi
+
 # 第一启: 空盘格式化, 同时跑 QD 探针；wake 腿首启不节流（安装/格式化阶段
 # 节流会拖死 pid 4 的首次 EGFS 读），只让唤醒探针在无节流下先跑一遍。
 LOG1="$(run_once format)"
+
+# 生产 /dev 挂载 (dev_mount) 的带盘判据: pivot 到 /disk 之后 devfs 仍要可见,
+# 且 /dev/null 可打开. 与 [SWROOT] 同属用户态启动面, 与 NCQ 模式无关, 故在
+# 所有模式下统一判定 (bench 早退前也已覆盖).
+need "$LOG1" '\[DEVMNT\] PASS'
+forbid "$LOG1" '\[DEVMNT\] FAIL'
 
 # bench 只跑第一启: EGFS 当前单 BP 对象无法持久化 4 MiB 读文件, 第二启
 # 读回的是最后一次 256 B 写留下的块; 不把该已知限制伪装成 remount 读数.
@@ -208,6 +271,9 @@ if [ "$MODE" = "wake" ] || [ "$MODE" = "wake-fault" ]; then
 else
     LOG2="$(run_once remount)"
 fi
+
+need "$LOG2" '\[DEVMNT\] PASS'
+forbid "$LOG2" '\[DEVMNT\] FAIL'
 
 if [ "$MODE" = "ncq" ]; then
     need "$LOG1" \
