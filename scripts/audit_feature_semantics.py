@@ -70,7 +70,7 @@ FUNCTIONS_WHITELIST = [
 #   e1000.rs          E1000 真实实现 (DMA 环分配) 与探测桩的构建组合切换
 #   driver/net/mod.rs net_functions_probe 复合探测槽注册 (裸机 PCI/MMIO 枚举)
 #   virtio/mod.rs     virtio_net_registration 随唯一消费者同门控 (§5 F9 死代码防线)
-#   fs/io.rs          stdin 键盘输入源仅 x86_64 生产构建存在
+#   fs/io.rs          (档 B 已删 fd 0 键盘旁路, 对应 x86_64 门控随之消失, 登记同步移除)
 #   sgeg/storage/disk.rs + syscall/dispatch.rs  引导安装 (磁盘扇区写) 仅 x86_64 生产实装
 #   net/dhcpv6/mod.rs driver 门控镜像 privileged `net::init` 的 `not(kernel_test)`
 #                     (driver 依赖 `init::dhcpv6::Dhcpv6PollCtx`, 仅 privileged init
@@ -102,8 +102,6 @@ FUNCTIONS_WHITELIST_GATES = {
      '#[cfg(not(feature = "kernel_test"))]'): 2,
     ('src/kernel/functions/driver/virtio/mod.rs',
      '#[cfg(not(feature = "kernel_test"))]'): 1,
-    ('src/kernel/functions/fs/io.rs',
-     '#[cfg(all(target_arch = "x86_64", not(feature = "kernel_test")))]'): 1,
     ('src/kernel/functions/sgeg/storage/disk.rs',
      '#[cfg(all(not(feature = "kernel_test"), target_arch = "x86_64"))]'): 1,
     ('src/kernel/functions/sgeg/storage/disk.rs',

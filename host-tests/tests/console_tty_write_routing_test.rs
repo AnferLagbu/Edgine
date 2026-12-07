@@ -74,7 +74,14 @@ fn devfs_write_signature_carries_bound_vt() {
 #[test]
 fn console_write_is_serial_plus_active_vt() {
     let src = code_only(&read_src(DEVFS));
-    let arm = slice_between(&src, "Some(DevKind::Console) =>", "Some(DevKind::Tty) =>");
+    // 只为写函数取分支: read 里也有 `Console` 分支 (读 active VT), 不能从全文
+    // 第一次出现处切.
+    let write_fn = slice_between(&src, "pub fn write(dev_type", "Some(DevKind::Sgeg) =>");
+    let arm = slice_between(
+        write_fn,
+        "Some(DevKind::Console) =>",
+        "Some(DevKind::Tty) =>",
+    );
     assert!(
         has(arm, "klog::console_write_bytes(buf)"),
         "/dev/console 写必须走系统控制台单点"
@@ -190,7 +197,7 @@ fn console_write_bytes_mirrors_after_serial_outside_emit_lock() {
     // 镜像必须在串口临界区之外: 控制台锁先于帧缓冲锁, 不能与日志锁嵌套.
     let serial_block = slice_between(
         body,
-        "let emit = LOG_EMIT_LOCK.lock();",
+        "let _emit = LOG_EMIT_LOCK.lock();",
         "console::mirror_line(segment)",
     );
     assert!(

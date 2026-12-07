@@ -43,13 +43,33 @@
 
 门禁：host 侧后台写后 `Framebuffer` 字节不变（负控制：删掉 `active` 判据即变红）；QEMU 侧在非 active 的 VT2 写字符串，切到 VT2 后可见、VT1 屏不变；`/dev/console` 写同时出现在串口与当前 active 屏。
 
-## 档 B：stdio 变真实 fd（需与 P2 输入队列同批）
+## 档 B：stdio 变真实 fd（含 P2 输入队列）—— 已落地
 
-Linux 的 stdio 是 fd，前提是 tty 有输入队列；无队列时 `read` 只能 EOF。若先做 B，`init` 的 stdin 会从"键盘旁路"退化成"永远 EOF"，属于可见回退。故 B 的前置是 P2 输入队列（前台 VT 收键、后台读者阻塞/`EAGAIN`）。
+Linux 的 stdio 是 fd，前提是 tty 有输入队列；无队列时 `read` 只能 EOF。故档 B 先做 P2 输入队列，再把 0/1/2 换成真实 fd。
 
-形态选 **init 侧 open + `dup2` 三次**（BSD 式，语义与 Linux 等价），而不是内核 `console_on_rootfs`：本内核的 devfs 由 init 在根定下来后挂载，内核里没有可打开的 `/dev/console`；为对齐 Linux 而把挂载搬回内核，等于撤销"生产 init 挂 `/dev`"这条已定路线。
+**P2 输入队列（形状）**
+- 队列在 VT 层：`VT_INPUT: IrqSpinLock<[InputRing; VT_SLOTS]>`，每 VT 固定 64 字节环（`VT_INPUT_CAPACITY`），满即丢**新**字节，不扩容、不覆盖旧字节。
+- 键盘扫描码转 ASCII 后只投 `push_input_active(ascii)` —— 键位归属当时前台 VT（Linux `kbd`/`vc` 归属规则）。驱动里原来的私有 `KeyboardBuffer` 已删除：单队列 = 单真相源。
+- 与 `GFX_CONSOLE` 分开成一把锁：键盘 IRQ 不为投递一个字节去等整屏重绘结束。
+- 槽位回收（`reap_free`）在 VT 表锁**外**清输入环，避免 `GFX_CONSOLE → VT_INPUT` 嵌套锁序。
+- 生产者只有 PS/2 键盘，故 `push_input`/`push_input_active`/`pop_input`/`pop_input_active` 与 `InputRing::push` 都按 `target_arch = "x86_64"` 收窄；aarch64 上环恒空，`read` 一律 EAGAIN —— 没有键盘驱动就不假装有输入，读侧（devfs）与 `clear_input` 仍双架构编译。
 
-配套：撤掉 `io.rs` 里 fd 0/1/2 的旁路分支，`write(1)` 与 `write(fd_of_console)` 走同一条路径。
+**读语义**
+- `DevfsData::read(dev_type, vt, buf) -> KernelResult<usize>`：`Console` 读 active VT；`Tty` 读 open 时绑定号，`vt=None`（legacy `DevFile`/handle）→ `InvalidArgument` fail-closed；空环 → `WouldBlock`（EAGAIN）。
+- 不睡眠的理由：`Inode::read` 在 `OPEN_FILE_TABLE` 自旋锁内执行，锁内睡眠会死锁。
+- 阻塞由 syscall 层承担：`read_syscall` 收到终端 EAGAIN 后 `wait_tty_eagain` 睡 5 ms 重试（`O_NONBLOCK` 直接返回 EAGAIN）。**取舍**：键盘 IRQ 不在中断上下文调 `scheduler_unblock`，所以用有界轮询睡眠；代价是每次击键最多多等一个睡眠片，收益是 IRQ 路径保持纯粹。若日后要真唤醒，应走 softirq 排空。
+- 字节流（非行规程）：有 1 字节就返回 1 字节，不等换行 —— 行规程属 C3。
+
+**stdio 形态**
+- `init` 在 `dev_mount()` 之后 `open("/dev/console")` 并把结果 `dup2` 到 0/1/2，打印 `[STDIO] PASS`（BSD 式，与"init 生产挂 `/dev`"自洽）。
+- `io.rs` 的 **fd 0 键盘旁路已删除**：没有 fd 表条目时按 Linux 语义 `EBADF`，不再"猜"键盘。
+- **遗留偏差（明确登记）**：`write_syscall` 的 fd 1/2 后备分支仍保留。原因：`init` 的第一行输出发生在 `/dev` 挂载之前，那时无法 `open("/dev/console")`；该分支因此等价于引导期 printk，而不是产品期 stdio。关闭条件是"内核在启动 init 前挂好 devfs"，属另一条路线，未纳入本批。
+
+**证据**
+- host：`make test-kernel-host` 804 + 760 通过；`host-tests/tests/console_tty_input_routing_test.rs` 5 条形状锁（IRQ 只投 active、环固定容量、devfs 归属、无 fd 0 旁路、init 装 stdio 顺序）。
+- QEMU：`scripts/qemu_vt_test.sh` 新增 `[STDIO] PASS` 与 `[KBD-IN] n=1 ch=h` 判据 —— 用 monitor `sendkey h` 打到真实 IRQ1，`init` 阻塞在 `read(0)` 后取到 `h`。
+- 口径修正：档 A 提交时 host-tests 实为红（`console_display_owner_test` / `console_line_atomicity_test` / `console_tty_write_routing_test` 三条断言停在档 A 之前的形状），本批已按落地形态对齐 —— 即档 A 的"host-tests 全绿"验收口径不完整。
+- 负控制：① 日志里把 `[KBD-IN] n=1 ch=h` 改成 `n=0`，门禁立刻变红；② 把 `push_input_active` 临时改成固定投 VT2，VT1 上的 `read(0)` 收不到键，门禁在 50s 内判红（已恢复）。
 
 ## 档 C：怎么处理 —— 不做，但把"没实现"做成可见的
 
@@ -60,8 +80,9 @@ Linux 的 stdio 是 fd，前提是 tty 有输入队列；无队列时 `read` 只
 - 用户指针边界先于终端判定：内核空间地址仍返回 `EFAULT`（I4 契约不随"有没有 VT"漂移）。
 - QEMU 腿断言 `[VT-GEO] rc=0 cols=… rows=…`（本机 800×600/8×16 ⇒ 100×37；门禁只钉"成功 + 合理量级"，不把分辨率写成第二个真相源）。
 
-**C2 依赖 P2，随档 B 一起**
-- 作业控制：`TIOCSPGRP` / `TIOCGPGRP`、`SIGTTIN`/`SIGTTOU`、前台进程组。没有输入队列与进程组前台概念之前，这些只能是 `ENOTTY`；实现它们等于先做 P2。
+**C2 依赖作业控制（P2 输入队列已落地，本项仍未做）**
+- 现状：输入队列已按 VT 归属（档 B），但没有前台进程组概念，因此后台读 `/dev/tty` **不会**收到 `SIGTTIN` —— 它读到的是自己绑定 VT 的字节。这是与 Linux 的已知差异，不是遗漏。
+- 作业控制：`TIOCSPGRP` / `TIOCGPGRP`、`SIGTTIN`/`SIGTTOU`、前台进程组。没有进程组前台概念之前，这些只能是 `ENOTTY`；实现它们要先有前台组，属独立一批。
 
 **C3 明确不做，也不假装**
 - `termios` / 行规程（`TCGETS`/`TCSETS` 保持 `ENOSYS`，`isatty()` 因此正确返回 0）；

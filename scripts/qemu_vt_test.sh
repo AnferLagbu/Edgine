@@ -30,11 +30,12 @@ QEMU_PID=""
 USER_PROBE="${VT_USER_PROBE:-1}"
 CPIO="other/build/x86_64/user/initramfs.cpio"
 FLAG="other/build/x86_64/user/vt-ioctl.flag"
+FLAG_KBD="other/build/x86_64/user/kbd-in.flag"
 CPIO_DIRTY=0
 
 restore_cpio() {
     if [ "$CPIO_DIRTY" = 1 ]; then
-        rm -f "$FLAG"
+        rm -f "$FLAG" "$FLAG_KBD"
         python3 scripts/make_initramfs_cpio.py --arch x86_64 \
             --src other/build/x86_64/user --out "$CPIO" >/dev/null 2>&1 || true
         CPIO_DIRTY=0
@@ -62,6 +63,7 @@ if [ "$USER_PROBE" = 1 ]; then
     fi
     mkdir -p other/build/x86_64/user
     : > "$FLAG"
+    : > "$FLAG_KBD"
     CPIO_DIRTY=1
     if ! python3 scripts/make_initramfs_cpio.py --arch x86_64 \
         --src other/build/x86_64/user --out "$CPIO" >/tmp/edgine_vt_cpio.log 2>&1; then
@@ -176,6 +178,14 @@ send_key_wait() {
 }
 
 if [ "$USER_PROBE" = 1 ]; then
+    # 档 B: 键盘 → active VT 输入环 → read(0) 的端到端. init 在打印 `[KBD-IN] wait`
+    # 后**阻塞**在 read(0), 必须先送这一键, 否则后面的用户态探针永远不会启动.
+    wait_marker "\[KBD-IN\] wait" 30
+    send_key_wait "sendkey h" "\[KBD-IN\] n=1 ch=h" 10 5 || {
+        echo "键盘输入未送达 read(0):" >&2
+        grep -a "\[KBD-IN\]\|\[STDIO\]" "$LOG" >&2 || true
+        exit 1
+    }
     # 用户态探针先等 host 看到 ready 再送键, 避免 IRQ1 尚未接线时按键丢失.
     wait_marker "\[VT-USER\] ready" 30
     send_key_wait "sendkey ctrl-alt-f2" "\[VT\] switch: active=2" 8 5 || {
@@ -218,6 +228,16 @@ if ! grep -q "\[VT\] switch: active=2" "$LOG" \
     exit 1
 fi
 if [ "$USER_PROBE" = 1 ]; then
+    if ! grep -q "\[STDIO\] PASS" "$LOG"; then
+        echo "标准流安装判据失败:" >&2
+        grep -a "\[STDIO\]" "$LOG" >&2 || true
+        exit 1
+    fi
+    if ! grep -q "\[KBD-IN\] n=1 ch=h" "$LOG"; then
+        echo "键盘输入判据失败:" >&2
+        grep -a "\[KBD-IN\]" "$LOG" >&2 || true
+        exit 1
+    fi
     if ! grep -q "\[DEVMNT\] PASS" "$LOG"; then
         echo "生产 /dev 挂载判据失败:" >&2
         grep -a "\[DEVMNT\]" "$LOG" >&2 || true
@@ -250,6 +270,7 @@ if [ "$USER_PROBE" = 1 ]; then
     fi
     echo "✓ VT 用户态 tty/ioctl 通过: open VT2 → activate(1) → close-reap → activate(2)=ENXIO"
     echo "✓ console/tty 写路径分流通过: console→串口+active VT, tty→绑定 VT (串口无泄漏)"
+    echo "✓ 标准流与输入通过: fd 0/1/2 → /dev/console, sendkey h → read(0) 取到 'h'"
 fi
 
 echo "✓ VT 键盘切换通过: Ctrl+Alt+F2/F1 + Alt+Right/Left 循环"

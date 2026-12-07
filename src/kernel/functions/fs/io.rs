@@ -62,11 +62,40 @@ fn wait_pipe_eagain(fd: i32, want_read: bool) -> bool {
     })
 }
 
+/// 终端 fd 空环 (`EAGAIN`) 时的阻塞等待.
+///
+/// 键盘 IRQ 只写输入环, 不在中断上下文调调度器 (`scheduler_unblock` 属进程
+/// 上下文), 因此这里用**有界轮询睡眠**: 睡 5 ms 后让调用方重试. 代价是每次
+/// 击键最多多等一个睡眠片; 收益是 IRQ 路径保持纯粹 —— 这是 P2 明确取舍,
+/// 若日后要真唤醒, 应走 softirq 排空而非在 ISR 里改调度器状态.
+///
+/// 返回 `false` = 不是终端 fd / 已置 `O_NONBLOCK` / 当前无法睡眠.
+fn wait_tty_eagain(fd: i32) -> bool {
+    if fd < 0 {
+        return false;
+    }
+    let Some(handle_id) =
+        super::handle::vfs_get_fd_handle(crate::functions::intcast::usize_from_i32(fd))
+    else {
+        return false;
+    };
+    let wait = super::open_file_table::OPEN_FILE_TABLE
+        .with_file(handle_id, |of| {
+            of.is_terminal() && of.flags & O_NONBLOCK_BIT == 0
+        })
+        .unwrap_or(false);
+    if !wait {
+        return false;
+    }
+    crate::privileged::timer::sleep_ns(5_000_000);
+    true
+}
+
 /// read 系统调用策略
 ///
-/// fd 路由: 0/1/2 仅在 fd 表无对应条目时按标准流处理 (stdin 键盘 / stdout
-/// stderr 只写), 否则走 VFS (支持 `dup2` 重定向); eventfd/signalfd/inotify/
-/// timerfd 与其余 fd 走 VFS 对象分发.
+/// fd 路由: **stdin 没有旁路** —— fd 0 必须由 `open`/`dup2` 装成真实终端或
+/// 管道, 否则按 Linux 语义 `EBADF`; fd 1/2 无表项时同样 `EBADF` (写方向另有
+/// 引导期后备, 见 [`write_syscall`]); 其余 fd 走 VFS 对象分发.
 ///
 /// # Errors
 /// - `buf` 为空或 `count` 为 0 → `EINVAL`
@@ -83,18 +112,11 @@ pub fn read_syscall(fd: i32, buf: u64, count: u64) -> Result<usize, Errno> {
     if (fd == 1 || fd == 2) && !has_entry {
         return Err(Errno::Ebadf);
     }
-    if fd == 0 && !has_entry {
-        // stdin: 键盘输入 (x86_64 生产构建); 其余配置无输入源, 返回 EOF
-        #[cfg(all(target_arch = "x86_64", not(feature = "kernel_test")))]
-        if let Some(c) = api::read_keyboard_byte() {
-            // copy_to_user: 异常表兜底的 safe 用户内存写入 (1 字节)
-            return match crate::privileged::mm::copy_user::copy_to_user(buf, &[c], 1) {
-                Ok(_) => Ok(1),
-                Err(_) => Err(Errno::Efault),
-            };
-        }
-        return Ok(0);
-    }
+    // 档 B: fd 0/1/2 的 syscall 旁路已撤. 标准流必须是真实 fd —— stdin 由 init
+    // 用 `open("/dev/console")` + `dup2` 装好后, 读走下面统一的 VFS 路径,
+    // 输入归属在 open 时绑定的 VT 上; 没有 fd 表条目时按 Linux 语义返回 EBADF,
+    // 不再"猜"键盘.
+
     // userfaultfd 事件读取: 对象解析在 syscall 层完成 (`File::read_at` 在
     // OpenFileTable 自旋锁内执行, 不可睡眠); 无事件时按 O_NONBLOCK 阻塞/立即返回.
     if let Some((idx, nonblock)) = super::uffd::resolve_uffd(fd) {
@@ -115,7 +137,9 @@ pub fn read_syscall(fd: i32, buf: u64, count: u64) -> Result<usize, Errno> {
         }
         let errno = Errno::from_ret(ret);
         if errno == Errno::Eagain
-            && (wait_pipe_eagain(fd, true) || super::timerfd::TimerFdFile::wait_readable(fd))
+            && (wait_pipe_eagain(fd, true)
+                || super::timerfd::TimerFdFile::wait_readable(fd)
+                || wait_tty_eagain(fd))
         {
             continue;
         }
@@ -125,7 +149,10 @@ pub fn read_syscall(fd: i32, buf: u64, count: u64) -> Result<usize, Errno> {
 
 /// write 系统调用策略
 ///
-/// fd 路由: 1/2 仅在 fd 表无对应条目时按控制台 (串口输出) 处理; 其余走 VFS
+/// fd 路由: 1/2 在**没有 fd 表条目**时按控制台 (串口 + active VT) 处理.
+/// 这是引导期 printk 的等价物 —— `init` 的第一行输出发生在 `/dev` 挂载之前,
+/// 那时还没有 `/dev/console` 可 `open`; 装上 stdio 之后 fd 1/2 有真实表项,
+/// 走的就是 VFS 的 devfs Console, 与设备写同一条路径. 其余 fd 一律走 VFS
 /// (支持管道端点、eventfd 对象与 `dup2` 重定向).
 /// 用户数据经 `mm::copy_user::copy_from_user` (异常表兜底) 分块拷入内核.
 ///
@@ -319,6 +346,8 @@ const F_SETFL: i32 = 4;
 /// `O_NONBLOCK` (Linux/x86 `0o4000`): `fcntl(F_GETFL/F_SETFL)` 的 status flag (D10).
 /// 非 inode 对象 (socket / eventfd / signalfd) 的该位由 `OpenFile::nonblock` 承载.
 const O_NONBLOCK: i32 = 0o4000;
+/// 同一位宽, `OpenFile::flags` 是 `u32` — 用它避免在热路径上做有符号转换.
+const O_NONBLOCK_BIT: u32 = 0o4000;
 
 /// fd 级 close-on-exec 标志位 (`F_GETFD/F_SETFD` 的掩码, 与 POSIX `FD_CLOEXEC` 一致)
 const FD_CLOEXEC: u64 = 1;

@@ -44,15 +44,30 @@ fn console_write_point_holds_emit_lock_per_segment() {
     let src = read(KLOG);
     let body = fn_body(&src, "console_write_bytes");
     let lock = body
-        .find("LOG_EMIT_LOCK.lock()")
+        .find("let _emit = LOG_EMIT_LOCK.lock();")
         .expect("写出单点必须持 LOG_EMIT_LOCK, 否则与内核日志仍会互插");
     let write = body
         .find("serial_write_bytes(segment)")
         .expect("临界区内必须整段写出");
     assert!(lock < write, "必须持锁后再写: 锁在写出之后等于没保护");
+    // 每段一个临界区块 (`let _emit` 的作用域块), 段与段之间必须已经离开临界区:
+    // 否则后续段会搭同一把锁, 一次大写出会把中断关闭时间叠成整段长度.
+    let block_end = body[write..]
+        .find('}')
+        .map(|i| write + i)
+        .expect("串口写出必须在临界区块内");
     assert!(
-        body.contains("drop(emit)"),
-        "每段写完必须释放锁, 不能让后续段搭同一临界区"
+        block_end < body.find("rest = tail").expect("必须推进到下一段"),
+        "每段写完必须离开临界区块再进入下一段"
+    );
+    // 档 A: `/dev/console` 的 VT 镜像必须在日志锁之外 —— 控制台锁先于帧缓冲锁,
+    // 与日志锁嵌套会形成反序.
+    let mirror = body
+        .find("mirror_line(segment)")
+        .expect("console 写必须镜像到 active VT");
+    assert!(
+        write < mirror && body[write..mirror].contains('}'),
+        "镜像必须在 LOG_EMIT_LOCK 临界区之外执行"
     );
     assert!(
         body.contains("let mut rest") && body.contains("while !rest.is_empty()"),

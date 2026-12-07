@@ -24,7 +24,7 @@
 use super::gfx_console::GfxConsole;
 use crate::privileged::driver::Font;
 use crate::privileged::irq::{self, SoftirqVec};
-use crate::privileged::sync::OnceLock;
+use crate::privileged::sync::{IrqSpinLock, OnceLock};
 use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, Ordering};
 
 /// 用户可见 VT 的最大编号 (1..=16).
@@ -45,6 +45,158 @@ static VT_USERS: [AtomicU16; VT_SLOTS] = [const { AtomicU16::new(0) }; VT_SLOTS]
 /// 「从未打开」与「打开后全部关闭」, 一次切换就会把仍在跑的 shell 用的
 /// VT 当成空槽回收.
 static VT_EVER_OPENED: [AtomicBool; VT_SLOTS] = [const { AtomicBool::new(false) }; VT_SLOTS];
+
+/// 每个 VT 的输入环容量 (字节).
+///
+/// 满时丢**新**字节并计数: 键盘是人手速度, 64 字节能吸收一次粘贴级突发;
+/// 无界扩容会把 IRQ 路径变成内存分配者, 明确不做.
+pub(crate) const VT_INPUT_CAPACITY: usize = 64;
+
+/// 单 VT 的输入环 — 只在关中断临界区内访问.
+struct InputRing {
+    bytes: [u8; VT_INPUT_CAPACITY],
+    head: usize,
+    count: usize,
+}
+
+impl InputRing {
+    const fn new() -> Self {
+        Self {
+            bytes: [0u8; VT_INPUT_CAPACITY],
+            head: 0,
+            count: 0,
+        }
+    }
+
+    /// 追加一字节; 环满返回 `false` (调用方计数丢弃).
+    ///
+    /// 生产者只有 PS/2 键盘 (x86_64), 非 x86 上环恒空, 只留读侧与 clear.
+    #[cfg(target_arch = "x86_64")]
+    fn push(&mut self, byte: u8) -> bool {
+        if self.count >= VT_INPUT_CAPACITY {
+            return false;
+        }
+        let tail = (self.head + self.count) % VT_INPUT_CAPACITY;
+        self.bytes[tail] = byte;
+        self.count += 1;
+        true
+    }
+
+    fn pop(&mut self) -> Option<u8> {
+        if self.count == 0 {
+            return None;
+        }
+        let byte = self.bytes[self.head];
+        self.head = (self.head + 1) % VT_INPUT_CAPACITY;
+        self.count -= 1;
+        Some(byte)
+    }
+
+    fn clear(&mut self) {
+        self.head = 0;
+        self.count = 0;
+    }
+}
+
+/// 按 VT 编号索引的输入环 — 键盘 IRQ 写 active 槽, 读者按绑定号取.
+///
+/// 与 `GFX_CONSOLE` 分开成一把锁: 键盘 IRQ 不能为了投递一个字节去等整屏
+/// 重绘结束, 否则会拉长中断关闭时间.
+static VT_INPUT: IrqSpinLock<[InputRing; VT_SLOTS]> =
+    IrqSpinLock::new([const { InputRing::new() }; VT_SLOTS]);
+
+/// 向指定 VT 的输入环投递一字节; 越界或环满返回 `false`.
+///
+/// 供键盘 IRQ 与测试使用. 中断上下文安全 (只取短临界区, 不调调度器).
+#[cfg(target_arch = "x86_64")]
+pub(crate) fn push_input(vt: u8, byte: u8) -> bool {
+    if vt == 0 || vt > MAX_VTS {
+        return false;
+    }
+    let mut rings = VT_INPUT.lock();
+    let Some(ring) = rings.get_mut(vt as usize) else {
+        return false;
+    };
+    let ok = ring.push(byte);
+    drop(rings);
+    // 环满: 丢**新**字节 (fail-closed). 不覆盖旧字节、不扩容 —— 手速达不到
+    // 64 字节/中断周期的量级, 真出现说明 IRQ 侧被长时间饿死, 那时该查的是
+    // 关中断时长而不是放大缓冲.
+    ok
+}
+
+/// 向**当前 active** VT 投递一字节; 无 active 控制台时丢弃.
+///
+/// 键盘 IRQ 的唯一投递入口 — 键位属于当时前台 VT, 这是 Linux `kbd` 的
+/// 归属规则 (`console` 层只把字符交给 active 的 vc).
+#[cfg(target_arch = "x86_64")]
+pub(crate) fn push_input_active(byte: u8) -> bool {
+    push_input(active(), byte)
+}
+
+/// 从指定 VT 的输入环取一字节; 空环返回 `None`.
+///
+/// 只有 legacy 单字节接口 (`KeyboardDriver::read_char`) 用它; 非 x86 没有
+/// 键盘驱动, 编译期不保留.
+#[cfg(target_arch = "x86_64")]
+pub(crate) fn pop_input(vt: u8) -> Option<u8> {
+    if vt == 0 || vt > MAX_VTS {
+        return None;
+    }
+    let mut rings = VT_INPUT.lock();
+    rings.get_mut(vt as usize)?.pop()
+}
+
+/// 从 active VT 的输入环取一字节; 供 legacy 字节接口使用.
+#[cfg(target_arch = "x86_64")]
+pub(crate) fn pop_input_active() -> Option<u8> {
+    pop_input(active())
+}
+
+/// 批量取字节: 最多填满 `dst`, 返回实际字节数 (0 表示当前无输入).
+///
+/// 不睡眠 — 阻塞语义由 syscall 层负责 (先返回 `EAGAIN`, 再由调用方重试),
+/// 因为 `Inode::read` 在 `OPEN_FILE_TABLE` 自旋锁内执行, 锁内睡眠会死锁.
+pub fn read_input(vt: u8, dst: &mut [u8]) -> usize {
+    if vt == 0 || vt > MAX_VTS || dst.is_empty() {
+        return 0;
+    }
+    let mut rings = VT_INPUT.lock();
+    let Some(ring) = rings.get_mut(vt as usize) else {
+        return 0;
+    };
+    let mut n = 0;
+    while n < dst.len() {
+        let Some(byte) = ring.pop() else {
+            break;
+        };
+        dst[n] = byte;
+        n += 1;
+    }
+    n
+}
+
+/// 指定 VT 是否有待读输入.
+pub fn input_pending(vt: u8) -> bool {
+    if vt == 0 || vt > MAX_VTS {
+        return false;
+    }
+    let mut rings = VT_INPUT.lock();
+    rings
+        .get_mut(vt as usize)
+        .is_some_and(|ring| ring.count != 0)
+}
+
+/// 清空指定 VT 的输入环 — 槽位回收时调用, 避免新 VT 读到上一轮残留.
+pub(crate) fn clear_input(vt: u8) {
+    if vt == 0 || vt > MAX_VTS {
+        return;
+    }
+    let mut rings = VT_INPUT.lock();
+    if let Some(ring) = rings.get_mut(vt as usize) {
+        ring.clear();
+    }
+}
 
 /// 创建新 VT 所需的几何信息 (宽、高、字体).
 #[derive(Clone, Copy)]
@@ -249,6 +401,8 @@ pub(crate) fn release(vt: u8) {
 /// 析构, 避免在驱动锁 (level 13) 内取内核堆锁 (level 2).
 fn reap_free() {
     let mut removed: [Option<Vt>; VT_SLOTS] = core::array::from_fn(|_| None);
+    let mut reaped: [u8; VT_SLOTS] = [0; VT_SLOTS];
+    let mut reaped_n = 0usize;
     {
         let Some(mut table) = super::GFX_CONSOLE.try_lock() else {
             return;
@@ -260,10 +414,19 @@ fn reap_free() {
             }
             if VT_USERS[idx].load(Ordering::Acquire) == 0
                 && VT_EVER_OPENED[idx].load(Ordering::Acquire)
+                && table.slots[idx].is_some()
             {
                 removed[idx] = table.slots[idx].take();
+                if let Ok(vt) = u8::try_from(idx) {
+                    reaped[reaped_n] = vt;
+                    reaped_n += 1;
+                }
             }
         }
+    }
+    // 输入环在 VT 表锁外清: 避免 GFX_CONSOLE → VT_INPUT 的嵌套锁序.
+    for &vt in &reaped[..reaped_n] {
+        clear_input(vt);
     }
     // removed 在锁外析构: GfxConsole 的 Vec 释放会取内核堆锁.
     drop(removed);

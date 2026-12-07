@@ -284,13 +284,32 @@ impl DevfsData {
         None
     }
 
-    /// 按设备类型读取，返回写入 `buf` 的字节数（负数为错误码）。
-    pub fn read(dev_type: u8, buf: &mut [u8]) -> i32 {
+    /// 按设备类型读取, 返回写入 `buf` 的字节数.
+    ///
+    /// 终端语义 (Linux `/dev/console` / `/dev/tty`):
+    /// - `Console` 读**当前 active** VT 的输入环 (跟随切换);
+    /// - `Tty` 读 open 时绑定的 VT, `vt` 为 `None` 时 fail-closed;
+    /// - 环空返回 [`KernelError::WouldBlock`] (EAGAIN), 由 syscall 层决定阻塞
+    ///   还是立即返回 —— `Inode::read` 在 fd 表锁内执行, 此处不能睡眠.
+    ///
+    /// # Errors
+    /// 终端未绑定 / 无 active 控制器 → `InvalidArgument` / `NoDevice`;
+    /// 暂无可读字节 → `WouldBlock`.
+    pub fn read(dev_type: u8, vt: Option<u8>, buf: &mut [u8]) -> KernelResult<usize> {
         match DevKind::from_u8(dev_type) {
-            Some(DevKind::Null | DevKind::Console | DevKind::Tty) => 0,
+            Some(DevKind::Null) => Ok(0),
+            Some(DevKind::Console) => {
+                let active =
+                    crate::privileged::console::active_vt().ok_or(KernelError::NoDevice)?;
+                read_vt_input(active, buf)
+            }
+            Some(DevKind::Tty) => {
+                let bound = vt.ok_or(KernelError::InvalidArgument)?;
+                read_vt_input(bound, buf)
+            }
             Some(DevKind::Zero) => {
                 buf.fill(0);
-                crate::functions::intcast::low_i32_from_usize(buf.len())
+                Ok(buf.len())
             }
             Some(DevKind::Sgeg) => {
                 let pwm = crate::functions::fs::subject::current_raw();
@@ -343,16 +362,19 @@ impl DevfsData {
                         buf[off] = b'\n';
                         off += 1;
                     }
-                    crate::functions::intcast::low_i32_from_usize(off)
+                    Ok(off)
                 } else {
                     let msg = b"ERR not_authenticated\n";
                     let len = msg.len().min(buf.len());
                     buf[..len].copy_from_slice(&msg[..len]);
-                    crate::functions::intcast::low_i32_from_usize(len)
+                    Ok(len)
                 }
             }
-            // E6-9a: 物理设备 I/O 路由待 E6-9b (EGDF 桥接) 实现; 未知类型同样拒绝
-            Some(DevKind::Block | DevKind::Char | DevKind::Net | DevKind::Input) | None => -1,
+            // E6-9a: 物理设备 I/O 路由待 E6-9b (EGDF 桥接) 实现; 未知类型同样拒绝.
+            // 保持历史 errno (EIO): 这批只改终端读语义, 不顺带改其它设备的错误码.
+            Some(DevKind::Block | DevKind::Char | DevKind::Net | DevKind::Input) | None => {
+                Err(KernelError::Io)
+            }
         }
     }
 
@@ -544,12 +566,8 @@ impl SafeDevFs {
     /// # Errors
     /// 当底层设备读操作失败时返回 `Io`.
     pub fn read(dev: DevFile, buf: &mut [u8]) -> Result<usize, KernelError> {
-        let rc = DevfsData::read(dev.kind as u8, buf);
-        if rc < 0 {
-            Err(KernelError::Io)
-        } else {
-            Ok(crate::functions::intcast::usize_from_i32(rc))
-        }
+        // legacy 路径没有 tty 绑定信息: `Tty` 读在此 fail-closed (`InvalidArgument`).
+        DevfsData::read(dev.kind as u8, None, buf)
     }
 
     /// 向设备写
@@ -709,12 +727,7 @@ impl Drop for DevFsInode {
 
 impl Inode for DevFsInode {
     fn read(&self, _offset: u64, buf: &mut [u8], _pwm: u64) -> KernelResult<usize> {
-        let result = DevfsData::read(self.dev_type, buf);
-        if result < 0 {
-            Err(KernelError::Io)
-        } else {
-            Ok(crate::functions::intcast::usize_from_i32(result))
-        }
+        DevfsData::read(self.dev_type, self.vt_ref, buf)
     }
 
     fn write(&self, _offset: u64, buf: &[u8], _pwm: u64) -> KernelResult<usize> {
@@ -826,13 +839,12 @@ impl FileSystem for DevfsData {
         buf: &mut [u8],
         _subject: SubjectId,
     ) -> KernelResult<usize> {
-        // DevFS read 需要 dev_type, handle 即为 dev_type
-        let result = DevfsData::read(crate::functions::intcast::low_u8_from_u32(handle), buf);
-        if result < 0 {
-            Err(KernelError::Io)
-        } else {
-            Ok(crate::functions::intcast::usize_from_i32(result))
-        }
+        // DevFS read 需要 dev_type, handle 即为 dev_type; 该路径无 tty 绑定信息.
+        DevfsData::read(
+            crate::functions::intcast::low_u8_from_u32(handle),
+            None,
+            buf,
+        )
     }
 
     fn fs_write(
@@ -1003,15 +1015,15 @@ mod tests {
     #[test]
     fn test_devfs_read_null() {
         let mut buf = [0xAAu8; 16];
-        let n = DevfsData::read(0, &mut buf);
-        assert_eq!(n, 0, "null device should return 0 bytes");
+        let n = DevfsData::read(0, None, &mut buf);
+        assert_eq!(n.ok(), Some(0), "null device should return 0 bytes");
     }
 
     #[test]
     fn test_devfs_read_zero() {
         let mut buf = [0xFFu8; 16];
-        let n = DevfsData::read(1, &mut buf);
-        assert_eq!(n, 16, "zero device should fill buffer");
+        let n = DevfsData::read(1, None, &mut buf);
+        assert_eq!(n.ok(), Some(16), "zero device should fill buffer");
         assert_eq!(buf, [0u8; 16], "zero device should fill with zeros");
     }
 
@@ -1095,5 +1107,21 @@ mod tests {
         for name in ["null", "zero", "console", "tty", "sgeg"] {
             assert!(g.open(name).is_ok(), "global devfs should open {name}");
         }
+    }
+}
+
+/// 从指定 VT 的输入环取字节, 空环返回 `EAGAIN`.
+///
+/// 字节流语义 (非行规程): 有 1 字节就返回 1 字节, 不多等换行 —— termios /
+/// 行规程属档 C3, 明确不做.
+fn read_vt_input(vt: u8, buf: &mut [u8]) -> KernelResult<usize> {
+    if buf.is_empty() {
+        return Ok(0);
+    }
+    let n = crate::privileged::console::vt::read_input(vt, buf);
+    if n == 0 {
+        Err(KernelError::WouldBlock)
+    } else {
+        Ok(n)
     }
 }

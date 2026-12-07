@@ -11,11 +11,11 @@ use userlib::sys::{
     O_RDWR, O_TRUNC, POLLIN, PROT_READ, PROT_WRITE, PollFd, SHUT_WR, SO_REUSEADDR, SOCK_STREAM,
     SOL_SOCKET, SockaddrIn, TCP_NODELAY, TFD_NONBLOCK, Timespec, accept, ahci_qd_fault,
     ahci_qd_race, ahci_qd_wake, arch_prctl, bind, clock_gettime, clone_thread, close_socket,
-    env_chdir, env_chroot, env_pivot_root, exit_group, fork, fs_close, fs_mkdir, fs_open, fs_read,
-    fs_unlink, fs_write, ftruncate, futex_wait, futex_wait_bitset, futex_wake, getpid, getsockopt,
-    gettid, kill, listen, mmap, msync, munmap, nanosleep, pipe_create, poll, proc_exec, proc_exit,
-    recv, rt_sigaction, sched_snapshot, sched_yield, send, set_tid_address, setsockopt, shutdown,
-    socket, tgkill, timerfd_create, timerfd_settime, wait_pid, wait_pid_status,
+    dup2_fd, env_chdir, env_chroot, env_pivot_root, exit_group, fork, fs_close, fs_mkdir, fs_open,
+    fs_read, fs_unlink, fs_write, ftruncate, futex_wait, futex_wait_bitset, futex_wake, getpid,
+    getsockopt, gettid, kill, listen, mmap, msync, munmap, nanosleep, pipe_create, poll, proc_exec,
+    proc_exit, recv, rt_sigaction, sched_snapshot, sched_yield, send, set_tid_address, setsockopt,
+    shutdown, socket, tgkill, timerfd_create, timerfd_settime, wait_pid, wait_pid_status,
     wait_pid_status_nohang,
 };
 // 仅 x86_64 探针用到的匿名映射标志; aarch64 无 MM-01 e2e 腿, 分列以免未用导入告警.
@@ -90,6 +90,12 @@ pub extern "C" fn _start() -> ! {
     // 生产启动: 在最终根把 DevFS 挂到 `/dev`, 此后 `/dev/tty` 等标准设备节点
     // 对所有用户进程可达 (不再依赖测试载荷自挂).
     dev_mount();
+    // 档 B: 标准流装成真实 fd (0/1/2 → open("/dev/console")), 此后读写都走
+    // VFS 的 DevFS 对象, 不再依赖 syscall 层的 fd 0/1/2 旁路.
+    install_stdio();
+    // 档 B: 键盘 → active VT 输入环 → read(0) 的端到端探针 (仅测试载荷).
+    #[cfg(target_arch = "x86_64")]
+    kbd_read_probe(file_present(b"/bin/kbd-in\0"));
     // P1 真实用户态 tty 探针: 依赖上面 dev_mount() 生产出的 `/dev`, 自身不再挂载.
     #[cfg(target_arch = "x86_64")]
     vt_user_probe(vt_probe_enabled);
@@ -374,6 +380,60 @@ fn switch_root_probe() {
     }
     print("[SWROOT] PASS: pivot to /disk, read /init bytes=");
     print_dec(i64::from(n));
+    print_char(b'\n');
+}
+
+/// 档 B: 把 0/1/2 装成真实终端 fd.
+///
+/// `/dev/console` 打开时绑定当前 active VT; 之后 stdin 读该 VT 的输入环,
+/// stdout/stderr 写 devfs Console (串口 + active VT). 任何一步失败都打印
+/// FAIL 并保留原状 (fail-closed, 不伪造一个"看起来能用"的 fd).
+fn install_stdio() {
+    const PROBE_CONSOLE: &[u8] = b"/dev/console\0";
+    let fd = fs_open(PROBE_CONSOLE, O_RDWR, 0);
+    if fd < 0 {
+        print("[STDIO] FAIL: open /dev/console rc=");
+        print_dec(i64::from(fd));
+        print_char(b'\n');
+        return;
+    }
+    let mut ok = true;
+    let mut target = 0;
+    while target < 3 {
+        ok &= dup2_fd(fd, target) == target;
+        target += 1;
+    }
+    if fd > 2 {
+        let _ = fs_close(fd);
+    }
+    if ok {
+        println("[STDIO] PASS: fd 0/1/2 -> /dev/console");
+    } else {
+        print("[STDIO] FAIL: dup2 rc mismatch, src fd=");
+        print_dec(i64::from(fd));
+        print_char(b'\n');
+    }
+}
+
+/// 档 B: 键盘输入端到端探针 (仅测试载荷注入 `/bin/kbd-in` 时运行).
+///
+/// 证明链: PS/2 IRQ → active VT 输入环 → `read(0)` 阻塞 (空环 EAGAIN + 轮询
+/// 睡眠) → 取到字符. 读的 fd 0 是 [`install_stdio`] 装出来的真实终端对象,
+/// 不是 syscall 旁路.
+#[cfg(target_arch = "x86_64")]
+fn kbd_read_probe(enabled: bool) {
+    if !enabled {
+        return;
+    }
+    println("[KBD-IN] wait");
+    let mut buf = [0u8; 1];
+    let n = fs_read(0, &mut buf);
+    print("[KBD-IN] n=");
+    print_dec(i64::from(n));
+    if n == 1 {
+        print(" ch=");
+        print_char(buf[0]);
+    }
     print_char(b'\n');
 }
 

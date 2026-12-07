@@ -20,6 +20,9 @@
 
 #![deny(missing_docs)]
 
+use crate::privileged::console::vt::{
+    active, clear_input, input_pending, pop_input_active, push_input_active,
+};
 use crate::privileged::driver::{DeviceInfo, DeviceType, Driver, DriverError, DriverResult};
 use crate::privileged::ioport::IoPort;
 use crate::privileged::sync::IrqSpinLock as Mutex;
@@ -45,9 +48,6 @@ const KB_CMD_SCANCODE: u8 = 0xF0;
 const KB_LED_SCROLL_LOCK: u8 = 0x01;
 pub(crate) const KB_LED_NUM_LOCK: u8 = 0x02;
 pub(crate) const KB_LED_CAPS_LOCK: u8 = 0x04;
-
-/// 缓冲区大小
-const KEYBOARD_BUFFER_SIZE: usize = 128;
 
 /// PS/2 控制器缓冲区等待的墙钟预算
 const PS2_IO_TIMEOUT_MS: u64 = 100;
@@ -288,69 +288,10 @@ impl ModifierState {
     }
 }
 
-/// 环形键盘缓冲区
-pub(crate) struct KeyboardBuffer {
-    buffer: [u8; KEYBOARD_BUFFER_SIZE],
-    head: usize,
-    tail: usize,
-    count: usize,
-}
-
-impl Default for KeyboardBuffer {
-    fn default() -> Self {
-        Self {
-            buffer: [0u8; KEYBOARD_BUFFER_SIZE],
-            head: 0,
-            tail: 0,
-            count: 0,
-        }
-    }
-}
-
-impl KeyboardBuffer {
-    pub(crate) fn push(&mut self, byte: u8) -> DriverResult<()> {
-        if self.count >= KEYBOARD_BUFFER_SIZE {
-            return Err(DriverError::Busy);
-        }
-
-        self.buffer[self.tail] = byte;
-        self.tail = (self.tail + 1) % KEYBOARD_BUFFER_SIZE;
-        self.count += 1;
-        Ok(())
-    }
-
-    pub(crate) fn pop(&mut self) -> Option<u8> {
-        if self.count == 0 {
-            return None;
-        }
-
-        let byte = self.buffer[self.head];
-        self.head = (self.head + 1) % KEYBOARD_BUFFER_SIZE;
-        self.count -= 1;
-        Some(byte)
-    }
-
-    pub(crate) fn is_empty(&self) -> bool {
-        self.count == 0
-    }
-
-    pub(crate) fn len(&self) -> usize {
-        self.count
-    }
-
-    fn clear(&mut self) {
-        self.head = 0;
-        self.tail = 0;
-        self.count = 0;
-    }
-}
-
 /// PS/2 键盘驱动器
 pub struct KeyboardDriver {
     /// 修饰键状态
     modifiers: ModifierState,
-    /// 键盘缓冲区
-    buffer: KeyboardBuffer,
     /// 设备信息
     info: DeviceInfo,
     /// 是否已初始化
@@ -541,8 +482,8 @@ impl Driver for KeyboardDriver {
         // 4. 发送 SET LED 命令设置初始 LED 状态
         update_leds(&self.cmd_port, &self.data_port, self.modifiers);
 
-        // 5. 清空缓冲区
-        self.buffer.clear();
+        // 5. 清空 active VT 的输入环 (上电残留的扫描码按 Linux 语义丢弃)
+        clear_input(active());
 
         self.initialized = true;
         Ok(())
@@ -596,7 +537,6 @@ impl KeyboardDriver {
             unsafe { IoPort::new(PS2_CMD_PORT, 1, "ps2-cmd") }.expect("ps2-cmd port init failed");
         Self {
             modifiers: ModifierState::default(),
-            buffer: KeyboardBuffer::default(),
             info: DeviceInfo::new("ps2_keyboard", DeviceType::Input),
             initialized: false,
             data_port,
@@ -712,91 +652,29 @@ impl KeyboardDriver {
             SCANCODE_TABLE[key_code as usize]
         };
 
-        // 存入缓冲区
+        // 投递到 active VT 的输入环 — 键位归属当时前台 VT (Linux 语义).
         if ascii != 0x00 {
-            let _ = self.buffer.push(ascii);
+            let _ = push_input_active(ascii);
             Some(ascii)
         } else {
             None
         }
     }
 
-    /// 读取一个字符 (非阻塞)
+    /// 读取一个字符 (非阻塞) — 队列在 VT 层, 按 active VT 取.
     ///
     /// # Returns
     /// * `Some(u8)` - 缓冲区中的字符
     /// * `None` - 缓冲区为空
-    pub fn read_char(&mut self) -> Option<u8> {
-        self.buffer.pop()
-    }
-
-    /// 读取一行文本 (阻塞直到遇到 Enter)
-    ///
-    /// # Arguments
-    /// * `buffer` - 输出缓冲区
-    /// * `max_len` - 最大长度
-    ///
-    /// # Returns
-    /// 实际读取的字符数 (不含换行符)
-    pub fn read_line(&mut self, buffer: &mut [u8], max_len: usize) -> usize {
-        let mut count: usize = 0;
-
-        loop {
-            if let Some(ch) = self.read_char() {
-                match ch {
-                    b'\n' | b'\r' => {
-                        break;
-                    }
-                    0x08 => {
-                        // Backspace
-                        count = count.saturating_sub(1);
-                    }
-                    _ if count < max_len => {
-                        buffer[count] = ch;
-                        count += 1;
-                    }
-                    _ => {} // 缓冲区满，忽略
-                }
-            }
-
-            // 让出 CPU (避免忙等待)
-            #[cfg(not(feature = "kernel_test"))]
-            // SAFETY: 本块只声明 `scheduler_yield_ex` 的 extern 签名并调用它; 该符号由
-            // privileged::proc::sched_ops 以 `#[unsafe(no_mangle)] extern "C"` 导出,
-            // 无参数/返回值, 故无指针或类型前提; 调用发生在键盘 read_line 的进程上下文中.
-            unsafe {
-                // SAFETY: scheduler_yield_ex 由框架调度器提供, 进程上下文安全调用
-                unsafe extern "C" {
-                    fn scheduler_yield_ex();
-                }
-                scheduler_yield_ex();
-            }
-        }
-
-        count
-    }
-
-    /// 检查缓冲区是否为空
     #[must_use]
-    pub fn is_buffer_empty(&self) -> bool {
-        self.buffer.is_empty()
-    }
-
-    /// 获取缓冲区中的字符数
-    #[must_use]
-    pub fn buffer_length(&self) -> usize {
-        self.buffer.len()
+    pub fn read_char() -> Option<u8> {
+        pop_input_active()
     }
 
     /// 获取当前修饰键状态
     #[must_use]
     pub fn get_modifiers(&self) -> &ModifierState {
         &self.modifiers
-    }
-
-    /// 清空键盘缓冲区
-    pub fn clear_buffer(&mut self) {
-        self.buffer.clear();
     }
 
     /// 获取设备信息
@@ -975,26 +853,6 @@ mod tests {
     }
 
     #[test]
-    fn test_keyboard_buffer() {
-        let mut buf = KeyboardBuffer::default();
-
-        assert!(buf.is_empty());
-        assert_eq!(buf.len(), 0);
-
-        // 写入数据
-        assert!(buf.push(b'A').is_ok());
-        assert!(buf.push(b'B').is_ok());
-        assert!(!buf.is_empty());
-        assert_eq!(buf.len(), 2);
-
-        // 读取数据
-        assert_eq!(buf.pop(), Some(b'A'));
-        assert_eq!(buf.pop(), Some(b'B'));
-        assert!(buf.is_empty());
-        assert_eq!(buf.pop(), None);
-    }
-
-    #[test]
     fn test_driver_trait_meta() {
         // UT-07 (2026-09-26): 注册侧 driver::keyboard::driver_trait 的纯逻辑断言迁入 —
         // 只验证 trait 元数据表面; `init()` 走端口 I/O (host 下 SIGSEGV) 故不调用.
@@ -1022,9 +880,8 @@ extern "C" fn kb_input_read(driver_data: *mut u8) -> *const u8 {
     if driver_data.is_null() {
         return core::ptr::null();
     }
-    // SAFETY: driver_data 由 EGDF InputOps 契约保证有效。
-    let kb = unsafe { &mut *(driver_data as usize as *mut KeyboardDriver) };
-    kb.read_char().map_or(core::ptr::null(), |b| {
+    // 队列在 VT 层 (按 active VT 索引), 驱动句柄只用于确认实例存在.
+    KeyboardDriver::read_char().map_or(core::ptr::null(), |b| {
         // 使用原子槽位存放返回值, 调用方在返回后立即拷贝
         KB_READ_SLOT.store(b, Ordering::Relaxed);
         (&raw const KB_READ_SLOT).cast::<u8>()
@@ -1039,9 +896,7 @@ extern "C" fn kb_input_has(driver_data: *mut u8) -> bool {
     if driver_data.is_null() {
         return false;
     }
-    // SAFETY: 同上。
-    let kb = unsafe { &*(driver_data as usize as *const KeyboardDriver) };
-    !kb.is_buffer_empty()
+    !input_pending(active())
 }
 
 extern "C" fn kb_input_irq(driver_data: *mut u8) {

@@ -167,9 +167,19 @@ fn panic_reclaim_leaves_normal_mode_and_writes_while_suspended() {
         before(panic, "self.suspend()", "PANIC_MODE.store"),
         "先让出显示权, 再进入 panic 模式"
     );
+    // 档 A 起显示权判据下沉为“形参里有没有 Framebuffer”: 挂起时 putchar_impl
+    // 传 `None`, 由 putchar_core 置 `needs_repaint`, 不再在 impl 里直接写网格.
     let putchar = body_of(&src, "fn putchar_impl(");
     assert!(
-        has(putchar, "if !self.active") && has(putchar, "self.needs_repaint = true"),
-        "挂起期间若有字符落下, 必须标记恢复重绘"
+        has(
+            putchar,
+            "let backend = if self.active { Some(fb) } else { None };"
+        ) && has(putchar, "self.putchar_core(backend, ch, allow_scroll)"),
+        "挂起时必须把 None 作为后端传下去 (后台写不碰显存由类型保证)"
+    );
+    let core = body_of(&src, "fn putchar_core(");
+    assert!(
+        has(core, "if backend.is_none() { self.needs_repaint = true; }"),
+        "挂起期间若有字符落下, 必须在核心路径标记恢复重绘"
     );
 }

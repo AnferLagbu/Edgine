@@ -1163,6 +1163,7 @@ src/kernel/functions/driver/acpi.rs::ioapic_list
 src/kernel/functions/driver/acpi.rs::madt_parsed
 src/kernel/functions/driver/acpi.rs::rsdp_found
 src/kernel/functions/driver/char/serial.rs::available_bytes
+src/kernel/functions/driver/char/serial.rs::clear_buffer
 src/kernel/functions/driver/char/serial.rs::clear_tx_buffer
 src/kernel/functions/driver/char/serial.rs::enqueue_tx
 src/kernel/functions/driver/char/serial.rs::read_from_buffer

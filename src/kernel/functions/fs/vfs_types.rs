@@ -729,6 +729,11 @@ impl OpenFile {
         of
     }
 
+    /// 是否为终端对象 (`/dev/tty` / `/dev/console` 等字符终端).
+    pub fn is_terminal(&self) -> bool {
+        self.file.is_terminal()
+    }
+
     /// 是否为匿名管道端点
     pub fn is_pipe_endpoint(&self) -> bool {
         self.pipe_key != 0
