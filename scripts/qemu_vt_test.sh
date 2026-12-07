@@ -32,11 +32,12 @@ CPIO="other/build/x86_64/user/initramfs.cpio"
 FLAG="other/build/x86_64/user/vt-ioctl.flag"
 FLAG_KBD="other/build/x86_64/user/kbd-in.flag"
 FLAG_JC="other/build/x86_64/user/jc.flag"
+FLAG_JS="other/build/x86_64/user/js.flag"
 CPIO_DIRTY=0
 
 restore_cpio() {
     if [ "$CPIO_DIRTY" = 1 ]; then
-        rm -f "$FLAG" "$FLAG_KBD" "$FLAG_JC"
+        rm -f "$FLAG" "$FLAG_KBD" "$FLAG_JC" "$FLAG_JS"
         python3 scripts/make_initramfs_cpio.py --arch x86_64 \
             --src other/build/x86_64/user --out "$CPIO" >/dev/null 2>&1 || true
         CPIO_DIRTY=0
@@ -66,6 +67,7 @@ if [ "$USER_PROBE" = 1 ]; then
     : > "$FLAG"
     : > "$FLAG_KBD"
     : > "$FLAG_JC"
+    : > "$FLAG_JS"
     CPIO_DIRTY=1
     if ! python3 scripts/make_initramfs_cpio.py --arch x86_64 \
         --src other/build/x86_64/user --out "$CPIO" >/tmp/edgine_vt_cpio.log 2>&1; then
@@ -263,6 +265,34 @@ if [ "$USER_PROBE" = 1 ]; then
         grep -a "\[JC\]" "$LOG" >&2 || true
         exit 1
     fi
+    # C2b1: 真停止态. `st=4991` = (19<<8)|0x7f —— WIFSTOPPED 且 WSTOPSIG==SIGSTOP;
+    # `tick frozen=1` 证明子进程在停止期间真的没在跑 (不只是状态字改成 T);
+    # `cont st=65535` 是 Linux 的 WIFCONTINUED 编码.
+    if ! grep -q "\[JS\] stop r=[0-9]* st=4991 sig=19 ok=1" "$LOG"; then
+        echo "停止态 SIGSTOP/WUNTRACED 判据失败:" >&2
+        grep -a "\[JS\]" "$LOG" >&2 || true
+        exit 1
+    fi
+    if ! grep -q "\[JS\] tick before=[0-9]* after=[0-9]* frozen=1" "$LOG"; then
+        echo "停止态未真正停止 (计数仍在增长):" >&2
+        grep -a "\[JS\]" "$LOG" >&2 || true
+        exit 1
+    fi
+    if ! grep -q "\[JS\] nohang r=0 st=-1 ok=1" "$LOG"; then
+        echo "停止期间 WNOHANG 误报判据失败:" >&2
+        grep -a "\[JS\]" "$LOG" >&2 || true
+        exit 1
+    fi
+    if ! grep -q "\[JS\] cont r=[0-9]* st=65535 ok=1" "$LOG"; then
+        echo "继续态 SIGCONT/WCONTINUED 判据失败:" >&2
+        grep -a "\[JS\]" "$LOG" >&2 || true
+        exit 1
+    fi
+    if ! grep -q "\[JS\] kill r=[0-9]* .* ok=1" "$LOG"; then
+        echo "停止态可终止判据失败:" >&2
+        grep -a "\[JS\]" "$LOG" >&2 || true
+        exit 1
+    fi
     if ! grep -q "\[KBD-IN\] n=1 ch=h" "$LOG"; then
         echo "键盘输入判据失败:" >&2
         grep -a "\[KBD-IN\]" "$LOG" >&2 || true
@@ -302,6 +332,7 @@ if [ "$USER_PROBE" = 1 ]; then
     echo "✓ console/tty 写路径分流通过: console→串口+active VT, tty→绑定 VT (串口无泄漏)"
     echo "✓ 标准流与输入通过: fd 0/1/2 → /dev/console, sendkey h → read(0) 取到 'h'"
     echo "✓ 作业控制通过: 后台读 SIGTTIN→EINTR, 移交前台后 read(0) 取到 'j'"
+    echo "✓ 停止态通过: SIGSTOP→WUNTRACED(T,19), 停止中计数不涨, SIGCONT→WCONTINUED(0xffff)"
 fi
 
 echo "✓ VT 键盘切换通过: Ctrl+Alt+F2/F1 + Alt+Right/Left 循环"

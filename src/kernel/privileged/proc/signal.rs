@@ -67,7 +67,7 @@
 
 use core::sync::atomic::{AtomicU64, Ordering};
 
-use super::process::PROCESS_TABLE;
+use super::process::{PROCESS_TABLE, Process};
 use super::types::{Pid, ProcessState};
 
 /// L-2 取证站点预算: 信号默认动作 `Cont` 把死 TCB 直接写回 `Ready` 的读数.
@@ -509,12 +509,60 @@ pub fn do_signal_send(pid: Pid, sig: u8) -> Result<(), i32> {
     // 设置 pending 位
     proc.signal_pending_set(u32::from(sig));
 
-    // 唤醒目标进程 (如果处于可中断睡眠). 必须经调度器入队: 直接改状态为
-    // Ready 只会让它脱离睡眠原因, 却不在任何运行队列上, 形成永久丢唤醒.
-    // 调度器按状态判定, Running / Zombie / Created 调用为空操作.
-    super::scheduler::Scheduler::unblock(pid);
+    wake_target_after_pending(pid, sig);
 
     Ok(())
+}
+
+/// 目标已置好 pending 位之后: 按状态与信号种类决定怎么把它拉起来.
+///
+/// - `Blocked` 及可运行态: 走 [`Scheduler::unblock`] —— 普通唤醒点看不见
+///   `Stopped`, 不能指望它们把停止的进程放回队列.
+/// - `Stopped` + `SIGCONT`: 在发送侧落定"继续"语义 (与 Linux `signal_wake_up`
+///   同侧), 否则停着的目标永远等不到自己执行 `Cont` 默认动作.
+/// - `Stopped` + `SIGKILL`: 只拉起, 不置 `CONT_NOTIFY` —— 父进程该看到的是
+///   "被信号终止", 不是"继续".
+fn wake_target_after_pending(pid: Pid, sig: u8) {
+    let Some(ptr) = PROCESS_TABLE.get(pid) else {
+        return;
+    };
+    // SAFETY: 进程在表中期间不会释放; 本函数不再取表锁 (仅原子读与调度器调用).
+    let proc = unsafe { &*ptr };
+    if proc.get_state() == ProcessState::Stopped {
+        if sig == SIGCONT {
+            Process::job_continue(proc, pid, proc.group().parent());
+        } else if sig == SIGKILL {
+            super::scheduler::Scheduler::resume_stopped(pid);
+        }
+    } else {
+        // 唤醒目标进程 (如果处于可中断睡眠). 必须经调度器入队: 直接改状态为
+        // Ready 只会让它脱离睡眠原因, 却不在任何运行队列上, 形成永久丢唤醒.
+        // 调度器按状态判定, Running / Zombie / Created 调用为空操作.
+        super::scheduler::Scheduler::unblock(pid);
+    }
+}
+
+impl Process {
+    /// 把作业控制停止的进程恢复为可运行, 并落下一次性"已继续"通知.
+    ///
+    /// 只在发送侧 (`SIGCONT` / `SIGKILL`) 与 `Cont` 默认动作两处使用: 前者覆盖
+    /// "目标停着不会自己上核"的情形, 后者覆盖信号在目标上核途中被处理的情形.
+    /// 两处都调是安全的 —— 状态一旦不是 `Stopped`, 本函数只做 `jobctl` 去重.
+    fn job_continue(proc: &Process, pid: Pid, parent_tgid: Pid) {
+        if proc.get_state() != ProcessState::Stopped {
+            return;
+        }
+        proc.jobctl
+            .fetch_and(!super::types::JOBCTL_STOP_NOTIFY, Ordering::AcqRel);
+        proc.jobctl
+            .fetch_or(super::types::JOBCTL_CONT_NOTIFY, Ordering::AcqRel);
+        proc.stop_signal.store(0, Ordering::Release);
+        super::scheduler::Scheduler::resume_stopped(pid);
+        // 唤醒的是**父组**: `wait4` 由父调用, 被停止的组自己没人在等自己.
+        if parent_tgid != 0 {
+            super::scheduler::Scheduler::wake_child_waiters(parent_tgid);
+        }
+    }
 }
 
 /// `do_signal_send_extended` — kill 4 种 pid 语义 (解决 TRACK-315B7C)
@@ -694,8 +742,9 @@ pub fn do_signal_send_group(tgid: Pid, sig: u8) -> Result<usize, i32> {
                 let _ = PROCESS_TABLE.with_process(tid, |proc| {
                     proc.signal_pending_set(u32::from(sig));
                 });
-                // 已唤醒/已运行的判定与入队由调度器统一收口 (Blocked 才搬运).
-                super::scheduler::Scheduler::unblock(tid);
+                // 已唤醒/已运行的判定与入队由调度器统一收口 (Blocked 才搬运);
+                // 停止态的恢复口径与单 TCB 投递共用同一个 helper.
+                wake_target_after_pending(tid, sig);
                 return Ok(1);
             }
             Some(2) => saw_live = true,
@@ -783,14 +832,21 @@ pub fn do_signal_default_action(pid: Pid, sig: u8, frame_addr: u64) {
             if let Some(proc_ptr) = PROCESS_TABLE.get(pid) {
                 // SAFETY: PROCESS_TABLE 保证指针有效
                 let proc = unsafe { &*proc_ptr };
-                // L-2 取证 (只读): 本支绕过状态机直接写 `Ready`, 是内核里唯一能把
-                // `Zombie` 翻回可运行态的形态. 判据在写入前取, 锁外发射; 写入本身
-                // 逐字未变 (本轮纯读数, 不改语义).
                 let state = proc.get_state();
                 let tgid = proc.group().tgid();
                 let group_exited = proc.group().has_exited();
-                proc.state
-                    .store(ProcessState::Ready as u32, Ordering::Release);
+                let parent_tgid = proc.group().parent();
+                // 停止态恢复: `Stopped → Ready` 必须经状态机并入队 —— 它与
+                // `Blocked` 一样已被摘出可运行集, 只写状态不投送就是永久隐形.
+                // 同时置一次性继续通知, 让 `wait4(WCONTINUED)` 能观测到.
+                if state == ProcessState::Stopped {
+                    Process::job_continue(proc, pid, parent_tgid);
+                } else if state == ProcessState::Blocked {
+                    // Linux: `SIGCONT` 也唤醒可中断睡眠. 走 `unblock` 而不是直写
+                    // `Ready` —— 直写会让它脱离 `Blocked` 却不在任何运行队列上.
+                    // `Frozen` 不在本支: freezer 的冻结只能由 freezer 解冻.
+                    super::scheduler::Scheduler::unblock(pid);
+                }
                 super::scheduler::Scheduler::redispatch_emit(
                     &RD_SIGNAL_CONT,
                     "signal-cont",
@@ -805,13 +861,29 @@ pub fn do_signal_default_action(pid: Pid, sig: u8, frame_addr: u64) {
             if let Some(proc_ptr) = PROCESS_TABLE.get(pid) {
                 // SAFETY: PROCESS_TABLE 保证指针有效, 进程在表中期间不会释放
                 let proc = unsafe { &*proc_ptr };
-                // L-2 取证: 同上, `Stop` 直接写 `Blocked` 会让死 TCB 既不是 Zombie
-                // 也不在可运行集, 变成无人收割的隐形态; 本行记录写入前状态.
                 let state = proc.get_state();
                 let tgid = proc.group().tgid();
                 let group_exited = proc.group().has_exited();
-                proc.state
-                    .store(ProcessState::Blocked as u32, Ordering::Release);
+                let parent_tgid = proc.group().parent();
+                // 经状态机写 `Stopped` (不是 `Blocked`): 作业控制停止有独立状态,
+                // 才能被 `wait4(WUNTRACED)` 观测、被 `SIGCONT` 精确恢复.
+                // 拒绝路径 (Zombie/Terminated) 正是 L-2 记的那种"死 TCB 隐形态":
+                // 直写会让死 TCB 既不 Zombie 也不在可运行集, 这里改成写失败即不动.
+                if proc.set_state_safe(ProcessState::Stopped).is_ok() {
+                    proc.stop_signal.store(u32::from(sig), Ordering::Release);
+                    proc.jobctl
+                        .fetch_or(super::types::JOBCTL_STOP_NOTIFY, Ordering::AcqRel);
+                    proc.jobctl
+                        .fetch_and(!super::types::JOBCTL_CONT_NOTIFY, Ordering::AcqRel);
+                    // 真的离开运行队列 —— 否则下一轮调度会把这个 Stopped 任务
+                    // 选上核 (状态机拒绝 Running, 它就以停止态跑用户代码).
+                    super::scheduler::Scheduler::deactivate_stopped(pid);
+                    // 父进程可能正阻塞在 `wait4(WUNTRACED)` 上, 必须唤醒父组
+                    // 重扫; 否则停止事件要等到子组退出才可见.
+                    if !group_exited && parent_tgid != 0 {
+                        super::scheduler::Scheduler::wake_child_waiters(parent_tgid);
+                    }
+                }
                 super::scheduler::Scheduler::redispatch_emit(
                     &RD_SIGNAL_STOP,
                     "signal-stop",
@@ -906,6 +978,17 @@ pub fn do_signal_deliver<F: UserFrame>(frame: &mut F) -> bool {
                 // 如果进程被终止或停止, 不再投递更多信号
                 let state = proc.state.load(Ordering::Acquire);
                 if state == ProcessState::Zombie as u32 || state == ProcessState::Blocked as u32 {
+                    break;
+                }
+                if state == ProcessState::Stopped as u32 {
+                    // 作业控制停止必须在此真正让出 CPU: 已摘出运行队列, 只剩
+                    // `SIGCONT` (`resume_stopped`) 能把它放回去. 被放回后
+                    // `schedule` 从本栈返回, 循环退出, 带着原用户帧返回用户态.
+                    while proc.get_state() == ProcessState::Stopped {
+                        if super::scheduler::Scheduler::schedule().is_none() {
+                            break;
+                        }
+                    }
                     break;
                 }
             }
@@ -1106,6 +1189,8 @@ pub fn has_deliverable_signal(pid: Pid) -> bool {
 pub const SIGKILL: u8 = 9;
 /// `SIGSTOP` 信号编号 (不可捕获/不可屏蔽)
 pub const SIGSTOP: u8 = 19;
+/// `SIGCONT` 信号编号 (继续已停止的进程)
+pub const SIGCONT: u8 = 18;
 /// `SIGALRM` 信号编号 (`alarm(2)` / `setitimer(ITIMER_REAL)` 到期投递)
 pub const SIGALRM: u8 = 14;
 

@@ -73,7 +73,7 @@ Linux 的 stdio 是 fd，前提是 tty 有输入队列；无队列时 `read` 只
 
 ## 档 C：怎么处理 —— 不做，但把"没实现"做成可见的
 
-档 C 不是"以后再说"，而是**现在就把 errno 边界钉死**：不实现的能力必须显式失败，绝不返回 0 或假结构让程序以为能力存在。分三级（C2 再拆 C2a 已落地 / C2b 未做）：
+档 C 不是"以后再说"，而是**现在就把 errno 边界钉死**：不实现的能力必须显式失败，绝不返回 0 或假结构让程序以为能力存在。分三级（C2 再拆 C2a / C2b1 已落地 / C2b2 未做）：
 
 **C1 廉价兼容（已做）**
 - `TIOCGWINSZ`：几何取自该终端**绑定的 VT**（`Inode::tty_vt` → `console::vt_geometry`），stdio 旁路（fd 0/1/2 无表项）取 active VT；两者都没有 → `ENOTTY`。原先固定返回 80×25 是假值，程序会按错误宽度排版，已删除。
@@ -106,11 +106,38 @@ Linux 的 stdio 是 fd，前提是 tty 有输入队列；无队列时 `read` 只
 
 顺带修掉的真实缺陷：userlib `SYS_GETPGID` 写的是 111（内核是 121，111 无 dispatch）⇒ `getpgid()` 恒返 `-38`(ENOSYS)；作业控制里"交还前台"因此拿到组号 0。已对齐并加形状锁钉住两处同号。
 
-**C2b 作业控制（未做，已定性质）**
+**C2b1 真停止态（已落地）**
 
-- **真停止态**：`SIGSTOP`/`SIGTSTP` 的默认动作现在只是把状态写 `Blocked`，`ProcessState::Frozen` 另属 cgroup freezer；`wait4` 的 `WUNTRACED` 只做参数校验，`waitid` 明确拒绝 `WSTOPPED`/`WCONTINUED`。后果：C2a 里后台读的默认动作不可观测，探针必须自己装 handler 才能看到 `EINTR` —— 这是 C2b 要补的第一件事（`Frozen` 与 freezer 语义分离 + 停止/继续可收割）。
+用户裁定走"新增独立状态"而不是复用 `Frozen`：`Frozen` 只归 cgroup freezer / 调试挂起，`Stopped` 对位 Linux `TASK_STOPPED`。合并会两头错 —— freezer 会把作业控制信号当成解冻放行，`SIGCONT` 也会把 freezer 冻着的任务放跑。
+
+- `ProcessState::Stopped = 7`（`Frozen` 仍 `6`），`is_job_stopped()` 是唯一判定口径；`thaw_target_state` 只处理 `Frozen`，`Stopped` 的恢复路径是 `SIGCONT`。
+- 停止默认动作：经状态机写 `Stopped` → `Scheduler::deactivate_stopped`（**真的摘出运行队列**，与 `block()` 同一撤账口径）→ `jobctl |= JOBCTL_STOP_NOTIFY` + 记 `stop_signal` → 唤醒父组内阻塞于 `wait*` 的线程。投递点 `do_signal_deliver` 随后 `while Stopped { schedule() }` 让出 CPU —— 只改状态就返回用户态会让"停止"退化成一个 tick 的延迟，父进程看到 `T` 时子进程其实还在跑。
+- 恢复：`SIGCONT` 在**发送侧**落定（目标停着不会自己上核执行默认动作），与 `Cont` 默认动作共用 `job_continue`：清 `STOP_NOTIFY` / 置 `CONT_NOTIFY` / `stop_signal=0` / `Scheduler::resume_stopped` / 唤醒父组。`resume_stopped` 是唯一接受 `Stopped` 的入队入口（普通 `unblock` 不接受），使"谁能恢复停止态"在调用图上是可数的。
+- 停止中的 `SIGKILL`：只拉起、不置 `CONT_NOTIFY` —— 父进程该看到"被信号终止"，不是"继续"。
+- `wait4`/`waitid`：`WaitOutcome` 增 `Stopped{pid,signal}` / `Continued{pid}`；wstatus 按 Linux 编码 —— 停止 `(sig<<8)|0x7f`（`WIFSTOPPED`），继续 `0xffff`（`WIFCONTINUED`）；`waitid` 撤掉对 `WSTOPPED`/`WCONTINUED` 的 `EINVAL`，改报 `CLD_STOPPED(5)` / `CLD_CONTINUED(6)`，继续事件的 `si_status` 固定 `SIGCONT`。通知位在报告后清除（一次停止只报告一次），扫描顺序是**组内退出优先于停止/继续**（对齐 `wait_consider_task`）。
+- `/proc/[pid]/stat` 状态字符订正：旧表整体错位一位（`4`=Zombie 写 "T"、`6`=Frozen 落 "X"、`5`=Terminated 写 "Z"）。现为 `4=Z 5=X 6=D 7=T`；`Frozen` 取 `D` 是因为 Linux 不改 `task->state`、没有对应字符，取 `T` 会与作业控制停止混淆。
+
+证据（`scripts/qemu_vt_test.sh` 的 `[JS]` 腿，init 里跑真 `fork`+`kill`+`wait4`）：
+
+```
+[JS] stop r=9 st=4991 sig=19 ok=1            # (19<<8)|0x7f
+[JS] nohang r=0 st=-1 ok=1                   # 无 WUNTRACED 时不把停止当退出
+[JS] tick before=2330 after=2330 frozen=1    # 停止期间子进程计数不涨
+[JS] cont r=9 st=65535 ok=1                  # WIFCONTINUED
+[JS] kill r=9 st=622336 ok=1                 # 停止中可终止并回收
+```
+
+负控制：把 `deactivate_stopped` 去掉（停止后任务仍挂在运行队列上），`resume_stopped` 的入队与既有 `on_rq` 记账冲突，`[JS] kill` 一行不再出现、门禁 30s 超时判红。
+
+覆盖边界（诚实记录两条）：
+
+- `/proc` 未接 VFS 注册表（用户态 `mount("procfs")` 返回 `ENOTSUP`），状态字符只有 host 形状锁 `console_tty_stop_state_test` 钉，**没有端到端腿**。
+- `tick frozen=1` 只证明子进程没在跑用户代码，不区分"已摘出运行队列"与"仍在队列但在 `schedule` 里睡"；后者由上面那条负控制间接钉住。
+
+**C2b2 作业控制（未做，已定性质）**
+
 - **会话↔终端绑定**：`sys_tiocsctty` 有实现但 `TIOCSCTTY` 没接线，且首个用户进程 `sid == 0` 又已是组长 ⇒ `setsid()` 必失败。所以 C2a 的 `TIOCSPGRP` 只钉"组存在"，**不假装校验会话**（Linux 还要求组在本会话内）。
-- `SIGTTIN`/`SIGTTOU` 的 `SIG_IGN` 分支：现在只判 blocked，Linux 在忽略时放行；补这条属 C2b 口径。
+- `SIGTTIN`/`SIGTTOU` 的 `SIG_IGN` 分支：现在只判 blocked，Linux 在忽略时放行；补这条属 C2b2 口径。
 
 **C3 明确不做，也不假装**
 - `termios` / 行规程（`TCGETS`/`TCSETS` 保持 `ENOSYS`，`isatty()` 因此正确返回 0）；

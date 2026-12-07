@@ -877,12 +877,20 @@ impl ProcfsData {
             // 标志, 次缺页, 次缺页累计, 主缺页, 主缺页累计,
             // 用户时间, 系统时间, 子用户时间, 子系统时间, 优先级, nice值,
             // 线程数, 虚拟启动时间, 虚拟内存大小, 常驻集大小
+            // 状态字符按 Linux `/proc/[pid]/stat` 的语义: R/S/D/T/Z/X.
+            // 旧表把 `4`(Zombie) 写成 "T"、把 `6`(Frozen) 落到 "X" —— 状态值
+            // 与字符错位一位. 本次按 `ProcessState` 的实际编码订正, 并补
+            // `7`(Stopped) 的 "T".
             let state = match proc.state.load(core::sync::atomic::Ordering::SeqCst) {
                 0..=2 => "R", // Created/Ready/Running 均显示 R
                 3 => "S",     // Blocked
-                4 => "T",     // Frozen
-                5 => "Z",     // Zombie
-                _ => "X",     // Terminated
+                4 => "Z",     // Zombie
+                // cgroup freezer 的挂起态: Linux 不改 `task->state`, 无对应字符;
+                // 取 D 是把它与作业控制停止 (T) 区分开, 不假装能被信号唤醒.
+                6 => "D",
+                7 => "T", // Stopped (作业控制停止)
+                // Terminated(5) 与越界编码同为"已不可运行", 一并落 X.
+                _ => "X",
             };
 
             let parent_pid = proc.group().parent();

@@ -219,6 +219,16 @@ pub struct Process {
     /// 阻塞原因 (`BlockReason` 编码), 仅在 `Blocked` 状态有意义.
     pub block_reason: AtomicU32,
 
+    /// 作业控制通知位 (`JOBCTL_STOP_NOTIFY` / `JOBCTL_CONT_NOTIFY`).
+    ///
+    /// 停止/继续各自产生**一次性**事件: 置位表示"有一个父进程还没看到的
+    /// 状态变化", `wait4(WUNTRACED)`/`wait4(WCONTINUED)` 报告后清除. 没有这两位
+    /// 时, 阻塞在 `wait` 里的父进程会被同一次停止反复唤醒, 或永远看不到继续.
+    pub jobctl: AtomicU32,
+    /// 导致本次停止的信号号 (`SIGSTOP`/`SIGTSTP`/`SIGTTIN`/`SIGTTOU`);
+    /// 0 表示当前没有停止事件. `wait4` 用它回填 `WSTOPSIG`.
+    pub stop_signal: AtomicU32,
+
     /// 调度策略 (`SchedPolicy` 编码).
     pub sched_policy: AtomicU32,
     /// 实时调度优先级 (仅实时策略使用).
@@ -498,6 +508,8 @@ impl Process {
             sys_time: AtomicU64::new(0),
             tick_count: AtomicU64::new(0),
             block_reason: AtomicU32::new(BlockReason::Unknown as u32),
+            jobctl: AtomicU32::new(0),
+            stop_signal: AtomicU32::new(0),
             sched_policy: AtomicU32::new(SchedPolicy::Normal as u32),
             rt_priority: AtomicU32::new(0),
             nice: AtomicU32::new(0),
@@ -727,29 +739,42 @@ impl Process {
 
         // ✅ 状态机合法性检查 (防止非法转换)
         // 允许的正常转换: 创建→就绪, 就绪↔运行, 运行→阻塞/僵尸/冻结, 就绪/阻塞→冻结,
-        // 阻塞→就绪/僵尸, 僵尸→终止, 冻结→就绪/阻塞 (thaw 后仍需等待)
+        // 阻塞→就绪/僵尸, 僵尸→终止, 冻结→就绪/阻塞 (thaw 后仍需等待),
+        // 存活态→停止 (作业控制), 停止→就绪 (SIGCONT) / 僵尸 (停止中被杀).
         match (current, new_state) {
             // 创建→就绪
             (ProcessState::Created, ProcessState::Ready)
-            // 就绪→运行/冻结
-            | (ProcessState::Ready, ProcessState::Running | ProcessState::Frozen)
-            // 运行→就绪/阻塞/僵尸/冻结
+            // 就绪→运行/冻结/停止
+            | (
+                ProcessState::Ready,
+                ProcessState::Running | ProcessState::Frozen | ProcessState::Stopped,
+            )
+            // 运行→就绪/阻塞/僵尸/冻结/停止
             | (
                 ProcessState::Running,
                 ProcessState::Ready
                 | ProcessState::Blocked
                 | ProcessState::Zombie
-                | ProcessState::Frozen,
+                | ProcessState::Frozen
+                | ProcessState::Stopped,
             )
-            // 阻塞→就绪/僵尸/冻结
+            // 阻塞→就绪/僵尸/冻结/停止
             | (
                 ProcessState::Blocked,
-                ProcessState::Ready | ProcessState::Zombie | ProcessState::Frozen,
+                ProcessState::Ready
+                | ProcessState::Zombie
+                | ProcessState::Frozen
+                | ProcessState::Stopped,
             )
             // 僵尸→终止
             | (ProcessState::Zombie, ProcessState::Terminated)
             // 冻结→就绪/阻塞
-            | (ProcessState::Frozen, ProcessState::Ready | ProcessState::Blocked) => {}
+            | (ProcessState::Frozen, ProcessState::Ready | ProcessState::Blocked)
+            // 停止→就绪 (SIGCONT) / 僵尸 (停止中被 SIGKILL); 重复 SIGSTOP 幂等
+            | (
+                ProcessState::Stopped,
+                ProcessState::Ready | ProcessState::Zombie | ProcessState::Stopped,
+            ) => {}
 
             // ❌ 禁止的非法转换
             _ => return Err("Illegal process state transition"),

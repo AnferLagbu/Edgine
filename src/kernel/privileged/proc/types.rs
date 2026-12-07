@@ -28,12 +28,12 @@ pub struct ProcessId(pub Pid);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ThreadId(pub Tid);
 
-/// ✅ 优化后的进程状态模型 (七状态完整实现)
+/// ✅ 优化后的进程状态模型 (八状态完整实现)
 ///
 /// 状态生命周期:
 /// Created → Ready → Running ↔ Blocked  // 进程状态机
-///                  ↓         ↓
-///                Frozen   Zombie → Terminated  // 终止分支
+///                  ↓    ↓    ↓
+///               冻结态 / 停止态 / 僵尸态终将落到 Terminated
 ///
 /// 每个状态的含义:
 /// - Created:    PCB 已分配, 资源初始化中 (尚未可运行)
@@ -42,7 +42,16 @@ pub struct ThreadId(pub Tid);
 /// - Blocked:    等待事件 (I/O/子进程/信号/睡眠)
 /// - Zombie:     已调用 `exit()`, PCB 保留供父进程 `wait()`
 /// - Terminated: PCB 已被回收, PID 可重用
-/// - Frozen:     被挂起 (SIGSTOP/cgroup freezer/调试断点)
+/// - Frozen:     cgroup freezer / 调试断点挂起 (**不是**作业控制停止)
+/// - Stopped:    作业控制停止 (SIGSTOP/SIGTSTP/SIGTTIN/SIGTTOU 的默认动作)
+///
+/// `Frozen` 与 `Stopped` 必须是两个状态, 不能合并:
+/// - `Frozen` 由 freezer 机制驱动, 只有 freezer 的解冻路径 (与显式 thaw) 能让它
+///   回到可运行集; 它不因 `SIGCONT` 解开, 也不向父进程报告停止/继续。
+/// - `Stopped` 是 Linux `TASK_STOPPED` 的对位: 由作业控制信号的**默认动作**写入,
+///   只由 `SIGCONT` 恢复, 并产生可被 `wait4(WUNTRACED)`/`waitid(WSTOPPED)` 观测
+///   的一次性通知。合并会让 `SIGCONT` 把冻结进程解冻, 或让 freezer 的冻结被父进程
+///   当成作业控制停止收割 —— 两个方向都是错的。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProcessState {
     /// 已创建: PCB 已分配, 资源初始化中 (尚不可运行)
@@ -57,9 +66,23 @@ pub enum ProcessState {
     Zombie = 4,
     /// 已终止: PCB 已回收, PID 可重用
     Terminated = 5,
-    /// 已冻结: 被挂起 (SIGSTOP / cgroup freezer / 调试断点)
+    /// 已冻结: cgroup freezer / 调试断点挂起 (不因 `SIGCONT` 解开)
     Frozen = 6,
+    /// 已停止: 作业控制停止 (Linux `TASK_STOPPED`), 只由 `SIGCONT` 恢复
+    Stopped = 7,
 }
+
+/// `jobctl` 位: 「本次停止尚未被父进程的 `wait4(WUNTRACED)` 报告」.
+///
+/// 与 Linux `JOBCTL_STOPPED` 同职: 置位表示有一个待报告的停止事件, 父进程
+/// `wait` 报告后清除 —— 同一次停止只报告一次, 不会在 `wait` 循环里反复命中。
+pub const JOBCTL_STOP_NOTIFY: u32 = 1 << 0;
+
+/// `jobctl` 位: 「本次继续尚未被父进程的 `wait4(WCONTINUED)` 报告」.
+///
+/// 与 Linux `JOBCTL_TRAPPING`/`JOBCTL_TRACED` 族里的继续通知同位: `SIGCONT`
+/// 把 `Stopped` 拉回可运行集时置位, 父进程报告后清除。
+pub const JOBCTL_CONT_NOTIFY: u32 = 1 << 1;
 
 impl ProcessState {
     /// 安全的从 u8 值转换为 `ProcessState`
@@ -72,6 +95,7 @@ impl ProcessState {
             4 => Self::Zombie,
             5 => Self::Terminated,
             6 => Self::Frozen,
+            7 => Self::Stopped,
             _ => Self::Created, // 无效值安全回退
         }
     }
@@ -93,6 +117,7 @@ impl ProcessState {
             Self::Zombie => "Zombie",
             Self::Terminated => "Terminated",
             Self::Frozen => "Frozen",
+            Self::Stopped => "Stopped",
         }
     }
 
@@ -102,7 +127,17 @@ impl ProcessState {
         !matches!(self, Self::Zombie | Self::Terminated)
     }
 
+    /// ✅ 是否处于作业控制停止态 (可被 `wait4(WUNTRACED)` 观测).
+    #[must_use]
+    pub fn is_job_stopped(self) -> bool {
+        matches!(self, Self::Stopped)
+    }
+
     /// ✅ 检查进程是否可以被唤醒 (从 Frozen 解冻后应转到的状态)
+    ///
+    /// 只有 cgroup freezer 的 `Frozen` 在解冻范围内; `Stopped` 的恢复路径是
+    /// `SIGCONT` (见 `Scheduler::resume_stopped`), 不走本函数 —— 两条恢复路径
+    /// 不共用入口, 免得 freezer 的解冻顺手把作业控制停止也解开.
     #[must_use]
     pub fn thaw_target_state(self) -> Option<Self> {
         match self {

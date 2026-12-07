@@ -538,6 +538,24 @@ pub fn wait_pid_status(pid: i32, status: &mut i32) -> i64 {
     }
 }
 
+/// `wait4(pid, &status, options)` — 带显式 options 的等待.
+///
+/// 用于 `WUNTRACED`(0x2) / `WCONTINUED`(0x8) 这类作业控制等待; 返回值语义同
+/// [`wait_pid_status`]: 成功返回发生事件的子进程 pid, `WNOHANG` 下无事件返回 0.
+#[must_use]
+pub fn wait_pid_options(pid: i32, status: &mut i32, options: i32) -> i64 {
+    // SAFETY: T 类 — 同 wait_pid_status: from_mut 活借用, 内核只写一个 i32;
+    // options 是 S 类标量.
+    unsafe {
+        sys3(
+            SYS_WAIT4,
+            arg_bits(i64::from(pid)),
+            core::ptr::from_mut(status) as u64,
+            arg_bits(i64::from(options)),
+        )
+    }
+}
+
 /// `wait4(pid, &status, WNOHANG)` — 非阻塞回收.
 ///
 /// 子进程仍在运行时返回 0; 调用方自行按墙钟时间决定何时放弃等待.

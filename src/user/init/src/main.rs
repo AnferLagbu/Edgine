@@ -27,7 +27,7 @@ use userlib::sys::fs_mount;
 #[cfg(target_arch = "x86_64")]
 use userlib::sys::ioctl;
 #[cfg(target_arch = "x86_64")]
-use userlib::sys::{getpgid, setpgid};
+use userlib::sys::{getpgid, setpgid, wait_pid_options};
 // 仅 x86_64 探针 (ipv6_udp_probe / udp_connect_probe / mcast_probe / udp_echo_probe) 用到的
 // UDP 与组播成员管理 ABI; aarch64 无对应 NIC/RA/注帧环境, 故按架构分列以免未用导入告警.
 #[cfg(target_arch = "x86_64")]
@@ -102,6 +102,9 @@ pub extern "C" fn _start() -> ! {
     // C2a: tty 作业控制 (前台进程组 / SIGTTIN / SIGTTOU) 端到端探针.
     #[cfg(target_arch = "x86_64")]
     jc_probe(file_present(b"/bin/jc\0"));
+    // C2b1: 真停止态 + WUNTRACED/WCONTINUED 端到端探针 (自带 /proc 挂载).
+    #[cfg(target_arch = "x86_64")]
+    js_probe(file_present(b"/bin/js\0"));
     // P1 真实用户态 tty 探针: 依赖上面 dev_mount() 生产出的 `/dev`, 自身不再挂载.
     #[cfg(target_arch = "x86_64")]
     vt_user_probe(vt_probe_enabled);
@@ -564,6 +567,170 @@ fn jc_probe(enabled: bool) {
     // 收割子进程, 避免探针留下僵尸.
     let mut status: i32 = 0;
     let _ = wait_pid_status(child_pg, &mut status);
+}
+
+/// 起一个"忙转计数"子进程, 返回 (pid, 共享计数页地址).
+///
+/// 计数页用 `MAP_SHARED|MAP_ANONYMOUS`: fork 后父子同页, 父进程据此判断
+/// 停止期间子进程是否真的没在跑. 子侧保持可抢占的忙转 —— 停止时延才有界,
+/// 也不会因睡死错过 `SIGSTOP`.
+#[cfg(target_arch = "x86_64")]
+fn js_spawn_ticker() -> Option<(i32, u64)> {
+    const PAGE_LEN: u64 = 4096;
+    let shared = mmap(
+        0,
+        PAGE_LEN,
+        PROT_READ | PROT_WRITE,
+        MAP_SHARED | MAP_ANONYMOUS,
+        -1,
+        0,
+    );
+    if shared <= 0 {
+        print("[JS] FAIL: mmap shared rc=");
+        print_dec(shared);
+        print_char(b'\n');
+        return None;
+    }
+    let tick_addr = u64::try_from(shared).ok()?;
+    // SAFETY: `tick_addr` 是刚由 mmap 返回的可读写共享页, 8 字节 u64 在页内且对齐.
+    unsafe { core::ptr::write_volatile(tick_addr as *mut u64, 0) };
+
+    let child = fork();
+    if child == 0 {
+        loop {
+            // SAFETY: fork 后子侧同一 VA 仍指向该共享页; 父子共用同一物理页,
+            // 父进程靠这里的自增判断"停止后是否还在跑".
+            unsafe {
+                let c = core::ptr::read_volatile(tick_addr as *const u64);
+                core::ptr::write_volatile(tick_addr as *mut u64, c.wrapping_add(1));
+            }
+            sched_yield();
+        }
+    }
+    if child > u64::from(i32::MAX.cast_unsigned()) {
+        print("[JS] FAIL: fork rc=");
+        print_dec(i64::try_from(child).unwrap_or(-1));
+        print_char(b'\n');
+        return None;
+    }
+    Some((i32::try_from(child).ok()?, tick_addr))
+}
+
+/// C2b1: 真停止态 + `WUNTRACED`/`WCONTINUED` 端到端探针 (仅 x86_64, 仅测试载荷).
+///
+/// 判据 (门禁逐行匹配 `[JS]`):
+/// 1. `kill(SIGSTOP)` → 父 `wait4(WUNTRACED)` 取到 `r == pid` 且
+///    `wstatus == (19 << 8) | 0x7f` (`WIFSTOPPED` + `WSTOPSIG`);
+/// 2. 停止期间 `wait4(WNOHANG)` **不带** `WUNTRACED` 返回 0 —— 停止事件不被
+///    误当作退出, 也不脱漏成 `ECHILD`;
+/// 3. `kill(SIGCONT)` → `wait4(WCONTINUED)` 取到 `wstatus == 0xffff`;
+/// 4. `kill(SIGKILL)` 后 `wait4` 能回收 —— 停止中的进程可终止, 不留僵尸.
+///
+/// `/proc/[pid]/stat` 的状态字符 `T` 不在本探针覆盖内: procfs 尚未接入 VFS
+/// 注册表, 用户态 `mount("procfs")` 返回 `ENOTSUP`, 该映射由 host 形状锁钉住.
+#[cfg(target_arch = "x86_64")]
+fn js_probe(enabled: bool) {
+    const SIGKILL: i32 = 9;
+    const SIGCONT: i32 = 18;
+    const SIGSTOP: i32 = 19;
+    const WNOHANG: i32 = 1;
+    const WUNTRACED: i32 = 2;
+    const WCONTINUED: i32 = 8;
+    if !enabled {
+        return;
+    }
+
+    let Some((child_pid, tick_addr)) = js_spawn_ticker() else {
+        print("[JS] FAIL: spawn ticker\n");
+        return;
+    };
+
+    // 让子进程先上核跑起来, 保证 SIGSTOP 打在 Running 上.
+    let nap = Timespec {
+        tv_sec: 0,
+        tv_nsec: 200_000_000,
+    };
+    let _ = nanosleep(&nap);
+
+    // ── 1) SIGSTOP → WUNTRACED 观测停止 ──
+    let _ = kill(child_pid, SIGSTOP);
+    let mut st: i32 = 0;
+    let r1 = wait_pid_options(child_pid, &mut st, WUNTRACED);
+    let stop_sig = (st >> 8) & 0xff;
+    let stopped_ok = r1 == i64::from(child_pid) && (st & 0xff) == 0x7f && stop_sig == SIGSTOP;
+    print("[JS] stop r=");
+    print_dec(r1);
+    print(" st=");
+    print_dec(i64::from(st));
+    print(" sig=");
+    print_dec(i64::from(stop_sig));
+    print(" ok=");
+    print_dec(i64::from(stopped_ok));
+    print_char(b'\n');
+
+    // ── 2) 停止期间 WNOHANG 无 WUNTRACED → 0 (不误报退出) ──
+    let mut st2: i32 = -1;
+    let r2 = wait_pid_options(child_pid, &mut st2, WNOHANG);
+    print("[JS] nohang r=");
+    print_dec(r2);
+    print(" st=");
+    print_dec(i64::from(st2));
+    print(" ok=");
+    print_dec(i64::from(r2 == 0 && st2 == -1));
+    print_char(b'\n');
+
+    // ── 2b) 停止期间计数必须不涨 (真停止, 不是只改状态字) ──
+    // SAFETY: 同上的共享页, 单写者 (子进程) 单读者 (父进程), volatile 足够.
+    let before = unsafe { core::ptr::read_volatile(tick_addr as *const u64) };
+    let stop_nap = Timespec {
+        tv_sec: 0,
+        tv_nsec: 100_000_000,
+    };
+    let _ = nanosleep(&stop_nap);
+    // SAFETY: 同上.
+    let after = unsafe { core::ptr::read_volatile(tick_addr as *const u64) };
+    let frozen = before == after;
+    print("[JS] tick before=");
+    print_dec(i64::try_from(before).unwrap_or(-1));
+    print(" after=");
+    print_dec(i64::try_from(after).unwrap_or(-1));
+    print(" frozen=");
+    print_dec(i64::from(frozen));
+    print_char(b'\n');
+
+    // ── 4) SIGCONT → WCONTINUED ──
+    let _ = kill(child_pid, SIGCONT);
+    let mut st3: i32 = 0;
+    let r3 = wait_pid_options(child_pid, &mut st3, WCONTINUED);
+    let cont_ok = r3 == i64::from(child_pid) && st3 == 0xffff;
+    print("[JS] cont r=");
+    print_dec(r3);
+    print(" st=");
+    print_dec(i64::from(st3));
+    print(" ok=");
+    print_dec(i64::from(cont_ok));
+    print_char(b'\n');
+
+    // ── 5) SIGKILL 回收 ──
+    let _ = kill(child_pid, SIGKILL);
+    let mut st4: i32 = 0;
+    let r4 = wait_pid_status(child_pid, &mut st4);
+    let reap_ok = r4 == i64::from(child_pid);
+    print("[JS] kill r=");
+    print_dec(r4);
+    print(" st=");
+    print_dec(i64::from(st4));
+    print(" ok=");
+    print_dec(i64::from(reap_ok));
+    print_char(b'\n');
+
+    if stopped_ok && frozen && r2 == 0 && cont_ok && reap_ok {
+        println(
+            "✓ 停止态通过: SIGSTOP→WUNTRACED(19), 停止中计数不涨, SIGCONT→WCONTINUED(0xffff), 停止中可 kill",
+        );
+    } else {
+        println("[JS] FAIL: 停止态判据不成立");
+    }
 }
 
 /// P1: 真实用户态 VT/tty 探针 (仅 x86_64, 仅测试载荷).

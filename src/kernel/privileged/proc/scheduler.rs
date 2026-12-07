@@ -1604,7 +1604,10 @@ impl Scheduler {
         if prev_requeue {
             Self::requeue_prev(per_cpu, current_pid);
         } else if prev_ptr.is_some()
-            && (prev_state_code == 3 || prev_state_code == 4 || prev_exiting)
+            && (prev_state_code == 3
+                || prev_state_code == 4
+                || prev_state_code == ProcessState::Stopped as u32
+                || prev_exiting)
         {
             // prev 切走且不可重排 (Blocked / Zombie / 退出中): 离开 EEVDF 可运行集 —— 撤账.
             // 幂等: `block()` 已撤账者其 on_rq 凭证已为 false, 此处不二次扣减;
@@ -2204,8 +2207,33 @@ impl Scheduler {
         }
     }
 
+    /// 作业控制停止: 把任务摘出可运行集 (`Stopped` 状态由调用方经状态机写入).
+    ///
+    /// 与 [`Self::block`] 同一撤账口径, 只是状态不同 —— 停止态必须**真的离开
+    /// 运行队列**, 否则下一轮 `pick_next_task` 会把一个 `Stopped` 任务选上核,
+    /// 而 `set_state_safe(Running)` 会拒绝, 于是它以停止态执行用户代码.
+    pub fn deactivate_stopped(pid: Pid) {
+        Self::eevdf_deactivate(pid);
+        per_cpu().need_reschedule.store(true, Ordering::SeqCst);
+    }
+
     /// 唤醒任务: 按策略重新放入运行队列 (已在可运行记账中的任务不重复投送)
     pub fn unblock(pid: Pid) {
+        Self::unblock_inner(pid, false);
+    }
+
+    /// `SIGCONT` 专用: 把**作业控制停止**的任务拉回可运行集.
+    ///
+    /// 与 [`Self::unblock`] 的唯一差别是选集接受 `Stopped` —— 普通的唤醒点
+    /// (I/O 完成 / futex / 睡眠到期) 都不该唤醒一个被停止的进程, 只有 `SIGCONT`
+    /// 可以. 用一个独立入口而不是给 `unblock` 加 `Stopped` 选集, 是为了让
+    /// "谁能恢复停止态"在调用图上是可数的.
+    pub fn resume_stopped(pid: Pid) {
+        Self::unblock_inner(pid, true);
+    }
+
+    /// 唤醒主体; `allow_stopped` 只接受来自 `SIGCONT` 的调用.
+    fn unblock_inner(pid: Pid, allow_stopped: bool) {
         let snap = PROCESS_TABLE.with_process(pid, |proc| {
             let state = proc.get_state();
             // 唤醒判据取"是否已在可运行记账中", 而非只看状态: 旧实现
@@ -2221,6 +2249,7 @@ impl Scheduler {
             // 也不再会被重扫拾起 —— 一次可恢复的丢唤醒就变成永久隐形.
             let need_enqueue = match state {
                 ProcessState::Blocked | ProcessState::Frozen => true,
+                ProcessState::Stopped => allow_stopped,
                 ProcessState::Ready => !proc.eevdf_on_rq.load(Ordering::Acquire),
                 _ => false,
             };
@@ -2362,7 +2391,12 @@ impl Scheduler {
     /// 调用: 非组长等待者不在唤醒目标内, 会永久睡在队列外. 成员表快照在进程
     /// 表锁内取 (合法锁序 7→9); 逐 TCB 的状态判定各自独立加锁, `unblock`
     /// (进程表 → rq) 一律在表锁之外调用, 不得在持锁闭包内嵌套.
-    fn wake_child_waiters(parent_tgid: Pid) {
+    /// 唤醒阻塞在 `wait*` 上的父线程组成员.
+    ///
+    /// 退出侧与**作业控制状态变化侧**共用: 子组停止/继续也要让父进程从
+    /// `wait4(WUNTRACED|WCONTINUED)` 里醒来重扫, 否则停止事件要等到子组退出
+    /// 才可见.
+    pub(crate) fn wake_child_waiters(parent_tgid: Pid) {
         let waiters = PROCESS_TABLE
             .with_process(parent_tgid, |proc| proc.group().members())
             .unwrap_or_default();

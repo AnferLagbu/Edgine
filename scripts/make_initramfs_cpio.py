@@ -96,6 +96,7 @@ ARCHIVE_LAYOUT: tuple[tuple[str, str, str], ...] = (
     # 在重打 cpio 前创建；普通启动缺失即跳过，init 不会阻塞等键。
     ("bin/kbd-in", "file", "kbd-in.flag"),
     ("bin/jc", "file", "jc.flag"),
+    ("bin/js", "file", "js.flag"),
     ("bin/eash", "file", "eash.bin"),
     ("bin/proctest", "file", "proctest.bin"),
     ("bin/exectest", "file", "exectest.bin"),
