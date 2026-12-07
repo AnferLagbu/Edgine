@@ -10,6 +10,10 @@
 //   1. 等待路径先 `scheduler_block(BlockReason::WaitingForChild)`, 置 Blocked
 //      **之后**复核子组状态并 `scheduler_unblock(current_pid)` 回滚 —— 闭合
 //      "读退出码 → 置 Blocked" 之间错过唤醒广播的窗口;
+//   1b. 复核结果必须**直接消费**并返回, 不得只取 `is_some()` 再 `continue`:
+//      `take_job_notify` 是一次性通知位 (报告即清位), 丢弃后回到循环顶部重扫
+//      已读不到同一事件, 父进程第二次阻塞后无唤醒源 (门禁 ~30-40% 静默卡死的
+//      直接机制);
 //   2. 真正让出 CPU 用 `scheduler_yield_ex` (唤醒返回处收口 SIGKILL 组退出);
 //   3. 子组整体退出时, 退出侧唤醒父组内**全部** WaitingForChild 等待者
 //      (wait4 可由非组长线程调用, 只唤醒 `parent_tgid` 会漏).
@@ -42,8 +46,13 @@ fn wait_reap_blocks_then_rechecks_before_yield() {
         .expect("阻塞等待必须经 WaitingForChild 置 Blocked (P-78)");
     // C2b1 起复核改成"重扫候选": 退出 / 停止 / 继续都是事件, 只读退出码会漏掉后两者.
     let recheck_at = src
-        .find("let changed = scan_children(current_pid, target_pid, report).is_some()")
+        .find("if let Some(candidate) = scan_children(current_pid, target_pid, report)")
         .expect("置 Blocked 之后必须复核子组状态 (闭合丢唤醒窗口)");
+    // 复核结果直接消费并返回: `take_job_notify` 清位是一次性的, 丢弃后重扫读不到.
+    assert!(
+        src.contains("return match candidate {"),
+        "复核结果必须直接消费返回, 不得只判 is_some() 后再 continue (一次性通知位)"
+    );
     let gone_at = src
         .find("let child_gone =")
         .expect("置 Blocked 之后必须复核子组是否已被并发回收");

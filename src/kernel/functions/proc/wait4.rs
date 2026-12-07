@@ -271,12 +271,25 @@ pub fn wait_reap(
         scheduler_block(BlockReason::WaitingForChild);
         // 丢唤醒闭窗: "扫描 → 置 Blocked" 之间子组可能已完成状态变化并广播
         // 唤醒, 彼时本线程仍是 Running, `unblock` 对 Running 不投送, 唤醒被
-        // 丢弃. 故置 Blocked **之后**在本轮内复核一次: 条件已成立就撤销阻塞
-        // 并回到循环顶部重新扫描; 否则才真正让出 CPU.
-        let changed = scan_children(current_pid, target_pid, report).is_some();
+        // 丢弃. 故置 Blocked **之后**在本轮内复核一次.
+        //
+        // 复核结果必须**直接消费**: `take_job_notify` 是一次性通知位 (报告后即
+        // 清位), 若只取 `is_some()` 再 `continue`, 回到顶部重扫时位已被本次
+        // 复核清掉, 事件永久丢失, 父进程第二次阻塞后再无唤醒源 (门禁 ~30-40%
+        // 静默卡死在 `[JS] stop` 之前的直接机制).
+        if let Some(candidate) = scan_children(current_pid, target_pid, report) {
+            scheduler_unblock(current_pid);
+            return match candidate {
+                Candidate::Exited(child_tgid, exit_code) => {
+                    reap_group(child_tgid, exit_code, keep_zombie)
+                }
+                Candidate::Stopped(pid, signal) => WaitOutcome::Stopped { pid, signal },
+                Candidate::Continued(pid) => WaitOutcome::Continued { pid },
+            };
+        }
         let child_gone =
             api::process_with(current_pid, |p| p.group().children()).is_none_or(|c| c.is_empty());
-        if changed || child_gone {
+        if child_gone {
             scheduler_unblock(current_pid);
             continue;
         }

@@ -169,7 +169,12 @@ Linux 的 stdio 是 fd，前提是 tty 有输入队列；无队列时 `read` 只
 门禁稳定性（本批取证时暴露，两条都不是本批逻辑引入）：
 
 - `scripts/qemu_vt_test.sh` 原用 `-serial file:`。QEMU 的文件 chardev 在事件循环下偶发延迟落盘，`wait_marker` 对着还没刷新的文件空转到超时 —— 同一镜像 10 次里 3~5 次假红，而日志事后完整、连 `[VT-USER] PASS` 都在。改为 `-serial stdio` + `stdbuf -o0`（每次 `write(1)` 直接落盘）后假红消失。
-- 另有一类**真卡死**：约 30~40% 的启动停在 `anon_shared_probe` 的 fork（`[STALL] no-syscall`，pid 5 停在 syscall 57，另一进程停在失败打印的 `write` 里）。用同一脚本在 `40fcc737`（C2b1，已推送）上跑 8 次，3 次复现完全相同的形态（`stall=9`、日志停在 30 KiB、无 `[VT-USER] PASS`）—— **与本批无关**，是既有缺陷。本批证据只取完整跑完的运行（多次 RC=0、`[CT]` 八条全 `ok=1`），并把该缺陷列为下一批 P0。
+- 另有一类**真卡死**（本批已定位并修复；此前"C2b2 门禁稳定性"一节把它记成"停在 `anon_shared_probe` 的 fork"，该结论是错的）：约 30~40% 的启动停在 `[JC] fg n2=1 ch=j` 之后、`[JS]` 首行之前，`wait4` 父进程永久阻塞。同一份卡死日志里 `[ANONSHARED] PASS` 已打印，`[SWROOT] SKIP` / `[DEVMNT] PASS` / `[STDIO] PASS` / `[KBD-IN] n=1 ch=h` / `[JC] getfg`·`bg`·`setfg`·`fg` 全部通过，卡点在 `jc_probe` 收尾与 `js_probe` 首行之间，**不在**匿名共享探针。
+  根因（`functions/proc/wait4.rs::wait_reap` 的丢唤醒闭窗）：`take_job_notify` 是**一次性**通知位——读到 `JOBCTL_STOP_NOTIFY` 就清位并返回 `Candidate::Stopped`；而"置 Blocked 后复核"只取 `scan_children(...).is_some()`，把候选**丢弃**再 `continue`，回到循环顶部重扫时位已被本次复核清掉，事件永久丢失；父进程第二次 `scheduler_block` 后再无唤醒源。
+  取证：把 `serial_write_bytes` 裸写临时插进 SIGSTOP 默认动作与 `wake_child_waiters`。卡死样本呈 `[SIGSTOP] enter ok`（停止已生效）→ `[WAKE] hit`（父确被唤醒一次）→ 静默；通过样本同位置多为 `[WAKE] direct`（唤醒先于父 block 到达，无害）。这排除了"SIGSTOP 未生效"与"父 wait 从未被唤醒"两个候选。
+  修复：复核结果**直接消费并按候选返回**（`Exited` / `Stopped` / `Continued`），不再丢弃后重扫；`child_gone` 分支保持原样。回归锁 `host-tests/tests/p78_wait_reap_blocking_test.rs` 增"复核结果必须直接消费返回"断言。
+  实测：修复前 8 次 3 过（5 次卡死）；修复后 11 次 11 次内核探针全过。
+- 新增登记（修复后暴露，与本卡死无关）：用户态探针行与内核 klog 并发写串口时会**交错**，`[JS] kill r=` 被 `4.002000 [INFO] ...` 从中间穿过，脚本的整行正则漏判 ⇒ 约 1/10 假红，内核事实完整（`✓ 停止态通过` 与 `[TIMERFD] PASS` 均在）。未做；可选修法是判据改分段匹配，或让用户态探针行经行原子写点。
 
 同批订正（C2b1 的形状锁欠账）：C2b1 把 `unblock` 拆成两入口、`wait_reap` 增 `report`、事件扫描下沉 `scan_children`、SIGCONT/Stop 改走状态机，但收口时只跑了新增测试文件，没跑 host-tests 全量 —— 6 条旧形状锁仍锚在已消失的符号上。本批一并订正锚点（意图不变）：`smp_rq_migration` 的唤醒主体改指 `unblock_inner`；`reap_terminal_state` 的"不可重排集合"补 `Stopped`；`redispatch_diag` 的 §5 由"裸写必须保留"翻转为"裸写必须为 0、恢复必须经 `job_continue`/`set_state_safe(Stopped)`"；`thread_group_k04` 两处（`find_waitable_child` → `has_matching_child`/`pid_matches`、`sys_tiocsctty` → `bind_controlling_terminal`）与 `thread_group_k06` 的 `wait_reap` 签名/扫描位置同步更新。全量 `cargo test` 现为 1829 passed / 0 failed。
 
