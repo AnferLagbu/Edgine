@@ -212,7 +212,7 @@ mod tests {
     use super::*;
     use crate::functions::intcast::{low_i32_from_usize, low_u32_from_usize, usize_from_i32};
     use crate::privileged::proc::PROCESS_TABLE;
-    use crate::privileged::proc::raw;
+    use crate::privileged::proc::TempProcess;
     use crate::privileged::proc::scheduler::Scheduler;
     use core::sync::atomic::Ordering;
 
@@ -221,15 +221,10 @@ mod tests {
 
     /// 临时安装当前进程 (含独立 FdTable), 执行闭包后无条件拆除现场
     fn with_temp_process<F: FnOnce()>(name: &str, f: F) {
-        let Some(pid) = PROCESS_TABLE.allocate_pid() else {
-            panic!("临时进程: 无空闲 pid");
+        let Some(temp) = TempProcess::install(name) else {
+            panic!("临时进程: 安装失败");
         };
-        let proc_ptr = raw::alloc_process(pid, name, None);
-        if !PROCESS_TABLE.insert(proc_ptr) {
-            raw::drop_boxed_process(proc_ptr);
-            PROCESS_TABLE.free_pid(pid);
-            panic!("临时进程: 插入进程表失败");
-        }
+        let pid = temp.pid();
 
         let prev_current = Scheduler::current();
         Scheduler::set_current(pid);
@@ -237,29 +232,12 @@ mod tests {
         f();
 
         Scheduler::set_current(prev_current.unwrap_or(0));
-        let _ = PROCESS_TABLE.remove(pid);
-        raw::drop_boxed_process(proc_ptr);
-        PROCESS_TABLE.free_pid(pid);
+        drop(temp);
     }
 
-    /// 分配一个非当前的目标进程 (不切换调度器), 返回 `(pid, PCB 指针)`.
-    fn alloc_target(name: &str) -> (u32, *mut crate::privileged::proc::Process) {
-        let Some(pid) = PROCESS_TABLE.allocate_pid() else {
-            panic!("目标进程: 无空闲 pid");
-        };
-        let proc_ptr = raw::alloc_process(pid, name, None);
-        if !PROCESS_TABLE.insert(proc_ptr) {
-            raw::drop_boxed_process(proc_ptr);
-            PROCESS_TABLE.free_pid(pid);
-            panic!("目标进程: 插入进程表失败");
-        }
-        (pid, proc_ptr)
-    }
-
-    fn target_cleanup(pid: u32, proc_ptr: *mut crate::privileged::proc::Process) {
-        let _ = PROCESS_TABLE.remove(pid);
-        raw::drop_boxed_process(proc_ptr);
-        PROCESS_TABLE.free_pid(pid);
+    /// 分配一个非当前的目标进程 (不切换调度器), 返回持有 PCB 的临时句柄.
+    fn alloc_target(name: &str) -> TempProcess {
+        TempProcess::install(name).unwrap_or_else(|| panic!("目标进程: 安装失败"))
     }
 
     fn ref_count(pid: u32) -> u32 {
@@ -412,7 +390,8 @@ mod tests {
             assert_eq!(pidfd_send_signal(0, 64, 0, 0), Err(Errno::Einval));
 
             // 目标退出 ⇒ poll 可读
-            let (target_pid, target_ptr) = alloc_target("pidfd-target");
+            let target = alloc_target("pidfd-target");
+            let target_pid = target.pid();
             let fd = pidfd_open(target_pid, 0).expect("打开目标 pidfd");
             let handle = crate::functions::fs::vfs_get_fd_handle(fd).expect("OpenFile");
             assert_eq!(
@@ -426,7 +405,7 @@ mod tests {
                 "目标退出后 pidfd 应报告可读"
             );
             assert_eq!(close_fd(fd), 0);
-            target_cleanup(target_pid, target_ptr);
+            drop(target);
         });
     }
 }

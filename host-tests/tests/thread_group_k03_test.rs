@@ -154,7 +154,7 @@ fn clone_adopts_group_resources_after_registration() {
     let src = code_only(&read_src(CLONE_SRC));
 
     let register = fn_body(&src, "fn vm_child_register");
-    let insert_at = index_of(&register, "api::process_insert(");
+    let insert_at = index_of(&register, "if !child.insert() {");
     let adopt_at = index_of(
         &register,
         "vm_child_adopt_resources(flags, child, parent_pid);",

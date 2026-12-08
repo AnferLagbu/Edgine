@@ -14,8 +14,7 @@
 
 use crate::functions::config::memory::USER_KSTACK_SIZE;
 use crate::privileged::proc::api;
-use crate::privileged::proc::raw;
-use crate::privileged::proc::{Process, ProcessState};
+use crate::privileged::proc::{ForkChild, Process, ProcessState};
 use crate::privileged::syscall::Errno;
 use core::sync::atomic::Ordering;
 
@@ -265,16 +264,15 @@ fn clone_vm_path(
     // 登记前的任何失败都必须归还 PID 位图槽位: PCB 由各回滚分支自行释放,
     // 但 `Process::drop` 不碰位图 (只有 `remove_and_free` 才释放), 漏还即永久
     // 占用一个 PID (与 `sys_fork` 失败路径同口径).
-    let Some(child_ptr) = vm_child_alloc(parent_pid, child_pid, parent_cr3, joins_group) else {
+    let Some(mut child) = vm_child_alloc(parent_pid, child_pid, parent_cr3, joins_group) else {
         api::proc_free_pid(child_pid);
         return Errno::Enomem.as_ret();
     };
-    let child = raw::process_ref_mut(child_ptr);
 
-    // 继承父进程属性 / 内核栈 / 上下文 (失败时内部已回滚 PCB)
+    // 继承父进程属性 / 内核栈 / 上下文 (失败时句柄 Drop 回滚 PCB)
     if let Err(ret) = vm_child_inherit(
         parent_pid,
-        &mut *child,
+        &mut child,
         parent_cr3,
         child_stack,
         tls,
@@ -286,7 +284,7 @@ fn clone_vm_path(
 
     if let Err(ret) = vm_child_register(
         flags,
-        &mut *child,
+        &mut child,
         child_pid,
         parent_pid,
         parent_tidptr,
@@ -294,7 +292,7 @@ fn clone_vm_path(
         joins_group,
     ) {
         // `vm_child_register` 的失败分支都在进程表登记之前 (含 TID 回写失败),
-        // PID 仍归本路径持有.
+        // PID 仍归本路径持有; 句柄 Drop 释放半成品 PCB.
         api::proc_free_pid(child_pid);
         return ret;
     }
@@ -311,7 +309,7 @@ fn vm_child_alloc(
     child_pid: u32,
     parent_cr3: u64,
     joins_group: bool,
-) -> Option<*mut crate::privileged::proc::Process> {
+) -> Option<ForkChild> {
     // 克隆父进程名称
     let name_str = api::process_with(parent_pid, |p| {
         let name = p.name.lock();
@@ -328,34 +326,11 @@ fn vm_child_alloc(
             api::process_with(parent_pid, Process::tgid).unwrap_or(parent_pid),
         ))
     };
-    let child_ptr = raw::alloc_process(child_pid, name_str.as_str(), parent_record);
-    if child_ptr.is_null() {
-        return None;
-    }
-    let child = raw::process_ref_mut(child_ptr);
-
-    // 共享地址空间: 子进程使用父进程的 CR3
-    child.cr3.store(parent_cr3, Ordering::SeqCst);
-
-    // G1 修复: 共享父进程地址空间必须登记一个持有者.
-    // 父子各持同一个 PML4 物理地址 ⇒ 两者的 Process::drop 都会释放同一张页表;
-    // 无持有计数时先退出者会把另一方仍在使用的页表销毁 (UAF). 计数登记处只此一处
-    // (`child_ctx.cr3` 是上下文快照, 不承担所有权, 不重复计数).
-    if !crate::privileged::mm::pmm::get_pmm().frame_inc(crate::privileged::mm::PhysAddr(parent_cr3))
-    {
-        // 登记失败 (父 cr3 未处于计数态, 契约违反): 回滚已写入的 cr3,
-        // 避免子进程 drop 时误释放父进程地址空间.
-        crate::slog_err!(
-            Kernel,
-            "clone: CLONE_VM 无法登记 cr3 持有者 (cr3={:#X}), 拒绝共享地址空间",
-            parent_cr3
-        );
-        child.cr3.store(0, Ordering::SeqCst);
-        raw::drop_boxed_process(child_ptr);
-        return None;
-    }
-
-    Some(child_ptr)
+    // 共享地址空间: 子进程使用父进程的 CR3, 并由 privileged 侧登记持有计数.
+    // G1 修复: 父子各持同一个 PML4 物理地址 ⇒ 两者的 Process::drop 都会释放
+    // 同一张页表; 无持有计数时先退出者会把另一方仍在使用的页表销毁 (UAF).
+    // 登记失败时 ForkChild::allocate 内部已回滚并释放 PCB.
+    ForkChild::allocate(child_pid, name_str.as_str(), parent_record, parent_cr3)
 }
 
 /// 继承父进程属性、复制内核栈并初始化子进程上下文
@@ -364,7 +339,7 @@ fn vm_child_alloc(
 /// 失败路径释放半成品 PCB (含共享 cr3 引用).
 fn vm_child_inherit(
     parent_pid: u32,
-    child: &mut crate::privileged::proc::Process,
+    child: &mut ForkChild,
     parent_cr3: u64,
     child_stack: u64,
     tls: u64,
@@ -381,28 +356,30 @@ fn vm_child_inherit(
             )
         })
         .unwrap_or((0, 0, 0, 0));
-    child.pwm.store(parent_pwm, Ordering::SeqCst);
-    child
-        .sched_policy
-        .store(parent_sched_policy, Ordering::SeqCst);
-    child
-        .rt_priority
-        .store(parent_rt_priority, Ordering::SeqCst);
-    // 未指定 CLONE_SETTLS 时子线程继承父线程的 TLS 基址 (Linux 语义)
-    child.tls_base.store(parent_tls_base, Ordering::Release);
-    // CLONE_VM: 子线程与父线程共享同一地址空间描述符 (VMA 查询单一真源,
-    // 指向与 cr3 共享同一地址空间). M5: 继承走 privileged 层安全入口,
-    // 由它在子进程侧登记一份持有引用 (与 cr3 帧计数分层). 父进程不在表时
-    // 保持未挂载同态 (与原 `if let Some` 语义一致).
-    let _ = child.inherit_mm_from(parent_pid);
-    child.exit_signal.store(
-        crate::privileged::glue::low_u32_from_u64(exit_signal),
-        Ordering::Release,
-    );
+    child.with_process_mut(|child| {
+        child.pwm.store(parent_pwm, Ordering::SeqCst);
+        child
+            .sched_policy
+            .store(parent_sched_policy, Ordering::SeqCst);
+        child
+            .rt_priority
+            .store(parent_rt_priority, Ordering::SeqCst);
+        // 未指定 CLONE_SETTLS 时子线程继承父线程的 TLS 基址 (Linux 语义)
+        child.tls_base.store(parent_tls_base, Ordering::Release);
+        // CLONE_VM: 子线程与父线程共享同一地址空间描述符 (VMA 查询单一真源,
+        // 指向与 cr3 共享同一地址空间). M5: 继承走 privileged 层安全入口,
+        // 由它在子进程侧登记一份持有引用 (与 cr3 帧计数分层). 父进程不在表时
+        // 保持未挂载同态 (与原 `if let Some` 语义一致).
+        let _ = child.inherit_mm_from(parent_pid);
+        child.exit_signal.store(
+            crate::privileged::glue::low_u32_from_u64(exit_signal),
+            Ordering::Release,
+        );
+    });
 
-    // 分配内核栈 (用户 TCB 统一 USER_KSTACK_SIZE, 与 fork 路径和释放口径同源)
-    if !child.allocate_user_kernel_stack() {
-        raw::drop_boxed_process(core::ptr::from_ref(child).cast_mut());
+    // 分配内核栈 (用户 TCB 统一 USER_KSTACK_SIZE, 与 fork 路径和释放口径同源).
+    // 失败时调用方句柄 Drop 释放半成品 PCB.
+    if !child.with_process_mut(|child| child.allocate_user_kernel_stack()) {
         return Err(Errno::Enomem.as_ret());
     }
 
@@ -413,7 +390,6 @@ fn vm_child_inherit(
     // 同一偏移, 见 `arch/aarch64/context.rs` 头注释, 故必须按架构分别写)
     let Some(parent_ctx) = api::process_with(parent_pid, Process::context_snapshot) else {
         crate::slog_err!(Kernel, "clone: 父进程 {} 在进程表中未找到", parent_pid);
-        raw::drop_boxed_process(core::ptr::from_ref(child).cast_mut());
         return Err(Errno::Esrch.as_ret());
     };
     vm_child_init_context(child, &parent_ctx, parent_cr3, child_stack, tls);
@@ -422,67 +398,63 @@ fn vm_child_inherit(
 }
 
 /// 复制父进程内核栈并重写栈底 canary
-fn vm_child_copy_kstack(parent_pid: u32, child: &mut crate::privileged::proc::Process) {
+fn vm_child_copy_kstack(parent_pid: u32, child: &mut ForkChild) {
     let parent_kstack =
         api::process_with(parent_pid, |p| p.kernel_stack.load(Ordering::SeqCst)).unwrap_or(0);
-    let child_kernel_sp = child.kernel_stack.load(Ordering::SeqCst);
     let stack_size = crate::privileged::glue::usize_from_u64(USER_KSTACK_SIZE);
     // 源/目标都从"顶部向下 size"起算: 栈顶上方不属于本栈, 正向拷贝会越界读写.
-    raw::copy_kstack(
-        child_kernel_sp - stack_size as u64,
-        parent_kstack - stack_size as u64,
-        stack_size,
-    );
-    crate::privileged::proc::kernel_stack_write_canary(child_kernel_sp);
+    child.copy_kernel_stack_from(parent_kstack, stack_size);
 }
 
 /// 初始化子进程上下文 (共享 CR3, 子进程返回 0) 并设置 TLS 基址
 fn vm_child_init_context(
-    child: &mut crate::privileged::proc::Process,
+    child: &mut ForkChild,
     parent_ctx: &crate::privileged::proc::ProcessContext,
     parent_cr3: u64,
     child_stack: u64,
     tls: u64,
 ) {
-    child.with_context_mut(|child_ctx| {
-        *child_ctx = *parent_ctx;
-        // aarch64 的页表根随上下文整体复制 (TTBR0 在 `*child_ctx = *parent_ctx` 中继承),
-        // 故该共享 CR3 入参仅在 x86_64 的显式 CR3 写入路径使用
-        #[cfg(not(target_arch = "x86_64"))]
-        let _ = parent_cr3;
-        #[cfg(target_arch = "x86_64")]
-        {
-            child_ctx.cr3 = parent_cr3; // 共享 CR3
-            child_ctx.rax = 0; // 子进程返回 0
-            // 如果指定了 child_stack, 修改 RSP
-            if child_stack != 0 {
-                child_ctx.rsp = child_stack;
+    child.with_process_mut(|child| {
+        child.with_context_mut(|child_ctx| {
+            *child_ctx = *parent_ctx;
+            // aarch64 的页表根随上下文整体复制 (TTBR0 在 `*child_ctx = *parent_ctx` 中继承),
+            // 故该共享 CR3 入参仅在 x86_64 的显式 CR3 写入路径使用
+            #[cfg(not(target_arch = "x86_64"))]
+            let _ = parent_cr3;
+            #[cfg(target_arch = "x86_64")]
+            {
+                child_ctx.cr3 = parent_cr3; // 共享 CR3
+                child_ctx.rax = 0; // 子进程返回 0
+                // 如果指定了 child_stack, 修改 RSP
+                if child_stack != 0 {
+                    child_ctx.rsp = child_stack;
+                }
             }
-        }
-        #[cfg(target_arch = "aarch64")]
-        {
-            // KPTI-17: 子线程 x0 = 0 (clone 返回值); 用户栈指针在 @128 (SP_EL0).
-            child_ctx.extra_regs[0] = 0;
-            if child_stack != 0 {
-                child_ctx.ss = child_stack;
+            #[cfg(target_arch = "aarch64")]
+            {
+                // KPTI-17: 子线程 x0 = 0 (clone 返回值); 用户栈指针在 @128 (SP_EL0).
+                child_ctx.extra_regs[0] = 0;
+                if child_stack != 0 {
+                    child_ctx.ss = child_stack;
+                }
+                // SP_EL1 (@96) 必须是子线程**自己的**内核栈顶: 沿用父线程的值会
+                // 让子线程首次陷入 EL1 时把异常帧压进父线程的栈页.
+                child_ctx.ds = child.kernel_stack.load(Ordering::SeqCst) & !0xF;
+                // `fpu_pad`(@136, EL0 的 TTBR0) 与 `es`(@104, EL1 视图根) 随 ctx
+                // 复制而来: 本路径恒共享父线程页表 (上文 cr3 = parent_cr3), 二者
+                // 对父子线程同值, 无需改写.
             }
-            // SP_EL1 (@96) 必须是子线程**自己的**内核栈顶: 沿用父线程的值会
-            // 让子线程首次陷入 EL1 时把异常帧压进父线程的栈页.
-            child_ctx.ds = child.kernel_stack.load(Ordering::SeqCst) & !0xF;
-            // `fpu_pad`(@136, EL0 的 TTBR0) 与 `es`(@104, EL1 视图根) 随 ctx
-            // 复制而来: 本路径恒共享父线程页表 (上文 cr3 = parent_cr3), 二者
-            // 对父子线程同值, 无需改写.
+        });
+
+        // CLONE_SETTLS: 子线程显式指定的 TLS 基址覆盖上面继承自父线程的值.
+        // 切换恢复已实装: x86_64 由 process_switch_asm 在装载 fs 段后写
+        // IA32_FS_BASE, aarch64 由 context_switch 写 TPIDR_EL0, 取值即本字段.
+        if tls != 0 {
+            child
+                .tls_base
+                .store(tls, core::sync::atomic::Ordering::Release);
         }
     });
-
-    // CLONE_SETTLS: 子线程显式指定的 TLS 基址覆盖上面继承自父线程的值.
-    // 切换恢复已实装: x86_64 由 process_switch_asm 在装载 fs 段后写
-    // IA32_FS_BASE, aarch64 由 context_switch 写 TPIDR_EL0, 取值即本字段.
-    if tls != 0 {
-        child
-            .tls_base
-            .store(tls, core::sync::atomic::Ordering::Release);
-    }
 }
 
 /// 注册子进程到进程表、写回 TID 指针并加入就绪队列
@@ -493,15 +465,16 @@ fn vm_child_init_context(
 /// 在登记成功后进入父线程组的 `children`, 成为可被 wait 收割的独立进程.
 fn vm_child_register(
     flags: u64,
-    child: &mut crate::privileged::proc::Process,
+    child: &mut ForkChild,
     child_pid: u32,
     parent_pid: u32,
     parent_tidptr: u64,
     child_tidptr: u64,
     joins_group: bool,
 ) -> Result<(), i64> {
-    // TID 回写放在登记/入组之前: 失败时子 TCB 尚未进进程表、未入组, 可直接释放,
-    // 调用方归还 PID; 不会留下“TID 没写进去却已登记”的半成品线程.
+    // TID 回写放在登记/入组之前: 失败时子 TCB 尚未进进程表、未入组,
+    // 调用方归还 PID、句柄 Drop 释放 PCB; 不会留下“TID 没写进去却已登记”的
+    // 半成品线程.
     //
     // 写路径经 `write_struct_to_user` 的逐页可写预检: 用户传只读/未映射指针返回
     // `false`, 这里转成 `EFAULT` 而不是静默忽略(UEFI `CR0.WP=1` 下裸 store 会核态
@@ -509,9 +482,6 @@ fn vm_child_register(
     if flags & CLONE_PARENT_SETTID != 0 && parent_tidptr != 0 {
         let tid: i32 = child_pid.cast_signed();
         if !crate::privileged::syscall::api::write_struct_to_user(parent_tidptr, &tid) {
-            raw::drop_boxed_process(
-                core::ptr::from_ref::<crate::privileged::proc::Process>(child).cast_mut(),
-            );
             return Err(Errno::Efault.as_ret());
         }
     }
@@ -519,46 +489,36 @@ fn vm_child_register(
     if flags & CLONE_CHILD_SETTID != 0 && child_tidptr != 0 {
         let tid: i32 = child_pid.cast_signed();
         if !crate::privileged::syscall::api::write_struct_to_user(child_tidptr, &tid) {
-            raw::drop_boxed_process(
-                core::ptr::from_ref::<crate::privileged::proc::Process>(child).cast_mut(),
-            );
             return Err(Errno::Efault.as_ret());
         }
     }
 
     if flags & CLONE_CHILD_CLEARTID != 0 && child_tidptr != 0 {
-        child
-            .clear_child_tid
-            .store(child_tidptr, core::sync::atomic::Ordering::Release);
+        child.with_process_mut(|child| {
+            child
+                .clear_child_tid
+                .store(child_tidptr, core::sync::atomic::Ordering::Release);
+        });
     }
 
     if joins_group {
         let Some(group) = api::process_with(parent_pid, |p| alloc::sync::Arc::clone(p.group()))
         else {
-            raw::drop_boxed_process(
-                core::ptr::from_ref::<crate::privileged::proc::Process>(child).cast_mut(),
-            );
             return Err(Errno::Esrch.as_ret());
         };
         // 组正在 exec de_thread 或已发起组退出: 拒绝入组 (否则 de_thread 完成后
         // 会留下一个停在旧映像的线程; 组退出后会有个永不退出的幽灵线程).
         // 两者都是短暂状态, 可重试, 按 EAGAIN 返回.
-        if !child.join_thread_group(group) {
-            raw::drop_boxed_process(
-                core::ptr::from_ref::<crate::privileged::proc::Process>(child).cast_mut(),
-            );
+        if !child.with_process_mut(|child| child.join_thread_group(group)) {
             return Err(Errno::Eagain.as_ret());
         }
     }
 
     // 注册到进程表; 失败时回滚组成员身份与 PCB (含内核栈 / cr3 引用).
-    if !api::process_insert(
-        core::ptr::from_ref::<crate::privileged::proc::Process>(child).cast_mut(),
-    ) {
-        let _ = child.thread_group.leave(child_pid);
-        raw::drop_boxed_process(
-            core::ptr::from_ref::<crate::privileged::proc::Process>(child).cast_mut(),
-        );
+    if !child.insert() {
+        child.with_process_mut(|child| {
+            let _ = child.thread_group.leave(child_pid);
+        });
         return Err(Errno::Enomem.as_ret());
     }
 
@@ -579,10 +539,12 @@ fn vm_child_register(
     // 晚于 `process_exit_group` 的成员快照 —— 该快照遍历到时进程表里还没有本
     // TID, SIGKILL 会落空, 组里留下一个永不退出的"幽灵线程". 入队前复查一次组
     // 退出请求: 命中即自挂 SIGKILL, 本线程返回用户态时按致命信号退出.
-    if joins_group && child.thread_group.exit_requested() {
-        child.signal_pending_set(u32::from(crate::privileged::proc::signal::SIGKILL));
-    }
-    let _ = child.set_state_safe(ProcessState::Ready);
+    child.with_process_mut(|child| {
+        if joins_group && child.thread_group.exit_requested() {
+            child.signal_pending_set(u32::from(crate::privileged::proc::signal::SIGKILL));
+        }
+        let _ = child.set_state_safe(ProcessState::Ready);
+    });
     api::scheduler_add_to_run_queue(child_pid);
     Ok(())
 }
@@ -595,29 +557,27 @@ fn vm_child_register(
 /// 调用点在子 TCB 登记成功之后、置 `Ready` 之前: 子进程已可被进程表查到, 但
 /// 尚未进入运行队列, 资源归属改写无并发读者; 此调用之后无失败路径, 不需要
 /// 回滚已递增的共享计数.
-fn vm_child_adopt_resources(
-    flags: u64,
-    child: &mut crate::privileged::proc::Process,
-    parent_pid: u32,
-) {
-    let _ = api::process_with(parent_pid, |p| {
-        if flags & CLONE_SIGHAND != 0 {
-            child.share_signal_actions(&p.sigaction_table);
-        } else {
-            child.copy_signal_actions_from(&p.sigaction_table);
-        }
-        if flags & CLONE_FILES != 0 {
-            child.share_fd_table(&p.fd_table);
-        } else {
-            // 递增必须在持源表锁期间完成, 否则并发 close 可先释放该句柄.
-            let ops = crate::privileged::fs::current_vfs_ops();
-            child.copy_fd_table_from(&p.fd_table, |handle| ops.inc_open_file_ref(handle));
-        }
-        if flags & CLONE_FS != 0 {
-            child.share_fs_context(&p.fs_context);
-        } else {
-            child.copy_fs_context_from(&p.fs_context);
-        }
+fn vm_child_adopt_resources(flags: u64, child: &mut ForkChild, parent_pid: u32) {
+    child.with_process_mut(|child| {
+        let _ = api::process_with(parent_pid, |p| {
+            if flags & CLONE_SIGHAND != 0 {
+                child.share_signal_actions(&p.sigaction_table);
+            } else {
+                child.copy_signal_actions_from(&p.sigaction_table);
+            }
+            if flags & CLONE_FILES != 0 {
+                child.share_fd_table(&p.fd_table);
+            } else {
+                // 递增必须在持源表锁期间完成, 否则并发 close 可先释放该句柄.
+                let ops = crate::privileged::fs::current_vfs_ops();
+                child.copy_fd_table_from(&p.fd_table, |handle| ops.inc_open_file_ref(handle));
+            }
+            if flags & CLONE_FS != 0 {
+                child.share_fs_context(&p.fs_context);
+            } else {
+                child.copy_fs_context_from(&p.fs_context);
+            }
+        });
     });
 }
 

@@ -48,6 +48,8 @@ pub mod eevdf;
 pub mod elf;
 /// D2: cgroup 资源控制器
 pub mod fd_table;
+/// fork/thread 创建期间的子进程 PCB 所有权句柄 (F2: 不向 functions 暴露裸指针)
+mod fork_child;
 /// 进程文件系统上下文 (cwd / 根前缀 / umask, K-03)
 pub mod fs_context;
 /// `ITIMER_REAL` / `alarm(2)` — hrtimer 驱动的每进程实时间隔定时器
@@ -73,6 +75,9 @@ pub mod seccomp;
 pub mod session;
 pub mod signal;
 pub mod signal_trait;
+/// functions 单测专用临时进程夹具 (仅测试构建可见)
+#[cfg(any(test, feature = "host-test"))]
+mod test_support;
 /// 线程组: tgid、成员账与组退出状态 (K-01)
 pub mod thread_group;
 pub mod types;
@@ -107,6 +112,13 @@ pub use cpu_queue::init_cpu_queue;
 
 // api 公共接口 re-export — 避免跨子系统直接访问 proc::api 内部
 pub use api::*;
+
+// fork/thread 子进程 PCB 所有权句柄 — functions 层只经此安全类型管理未登记 PCB
+pub use fork_child::ForkChild;
+
+// 测试专用临时进程夹具 — 仅 kernel 测试构建 (`test` / `host-test`) 可见
+#[cfg(any(test, feature = "host-test"))]
+pub use test_support::TempProcess;
 
 // proc_ops / sched_ops 公共接口 re-export
 pub use proc_ops::*;

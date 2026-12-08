@@ -5,14 +5,29 @@
 //! - SEC-6: `IrqLine` 有阶段门/注销 API, 且启动末尾在进入用户态前封窗;
 //! - SEC-3: privileged 网络层不再直接调用会 panic 的 `SocketSet::get_mut`;
 //! - SEC-1: release 显式开启溢出检查;
-//! - SEC-2: 两处 vendored panic 源的前置不变量仍在源码中可见.
+//! - SEC-2: 两处 vendored panic 源的前置不变量仍在源码中可见;
+//! - F2: functions 层不得再触碰 `privileged::proc::raw`, 子进程 PCB 生命周期
+//!   只经 `ForkChild` RAII 句柄.
 
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 fn read(rel: &str) -> String {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(rel);
     fs::read_to_string(&path).unwrap_or_else(|e| panic!("读取 {} 失败: {e}", path.display()))
+}
+
+/// 递归收集目录下所有 `.rs` 文件 (结构锁只做文本扫描, 不依赖模块图).
+fn collect_rs(dir: &Path, out: &mut Vec<PathBuf>) {
+    let entries = fs::read_dir(dir).unwrap_or_else(|e| panic!("读取 {} 失败: {e}", dir.display()));
+    for entry in entries {
+        let path = entry.expect("读取目录项失败").path();
+        if path.is_dir() {
+            collect_rs(&path, out);
+        } else if path.extension().is_some_and(|ext| ext == "rs") {
+            out.push(path);
+        }
+    }
 }
 
 #[test]
@@ -177,5 +192,61 @@ fn sec2_vendored_panic_preconditions_remain_visible() {
     assert!(
         purity.contains("vendored 源与上游 byte-level 一致"),
         "SEC-2: vendored smoltcp 仍受 byte-level 纯度约束"
+    );
+}
+
+#[test]
+fn f2_functions_never_touch_privileged_proc_raw() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../src/kernel/functions");
+    let mut files = Vec::new();
+    collect_rs(&root, &mut files);
+    assert!(!files.is_empty(), "F2: functions 目录下未找到源码");
+
+    for path in &files {
+        let src = fs::read_to_string(path).expect("读取 functions 源码失败");
+        assert!(
+            !src.contains("privileged::proc::raw"),
+            "F2: {} 仍导入 privileged::proc::raw",
+            path.display()
+        );
+    }
+
+    let clone = read("../src/kernel/functions/proc/clone.rs");
+    assert!(
+        clone.contains("use crate::privileged::proc::{ForkChild, Process, ProcessState}"),
+        "F2: clone 必须以 ForkChild 为唯一子进程 PCB 句柄"
+    );
+    for forbidden in [
+        "raw::alloc_process(",
+        "raw::process_ref_mut(",
+        "raw::drop_boxed_process(",
+        "raw::copy_kstack(",
+    ] {
+        assert!(
+            !clone.contains(forbidden),
+            "F2: clone 仍直接调用 proc::raw::{forbidden}"
+        );
+    }
+
+    let fork_child = read("../src/kernel/privileged/proc/fork_child.rs");
+    for api in [
+        "pub fn allocate(",
+        "pub fn with_process<",
+        "pub fn with_process_mut<",
+        "pub fn insert(",
+        "pub fn copy_kernel_stack_from(",
+        "impl Drop for ForkChild",
+    ] {
+        assert!(fork_child.contains(api), "F2: ForkChild 缺少安全 API {api}");
+    }
+    assert!(
+        fork_child.contains("registered: bool"),
+        "F2: ForkChild 必须记录所有权是否已移交进程表"
+    );
+
+    let boundary = read("../scripts/audit_functions_boundary.py");
+    assert!(
+        boundary.contains("'privileged::proc::raw'"),
+        "F2: functions 边界审计必须禁入 privileged::proc::raw"
     );
 }

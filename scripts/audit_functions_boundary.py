@@ -91,6 +91,10 @@ FORBIDDEN_PRIVILEGED_MODULES = [
     # P-74 甲: raw 是 unsafe 集中点, functions 只能走 api.rs 的 safe 包装
     # (validate_user_ptr/buf、read/write_*_to_user、get_ticks、read_keyboard_byte).
     'privileged::syscall::raw',
+    # R1-5 / F2: 子进程 PCB 生命周期只经 `proc::ForkChild` RAII 句柄
+    # (alloc/cr3 持有计数/内核栈拷贝/登记/失败 Drop), functions 不得再碰
+    # `proc::raw` 的 alloc_process/process_ref_mut/drop_boxed_process/copy_kstack.
+    'privileged::proc::raw',
     # errno 不列入禁止: privileged::errno 是刻意的中性 re-export
     # (实际定义在 functions::syscall::types, 见 privileged/errno.rs 头注释),
     # 用于消除 proc/mm/fs/io 对 syscall 子系统的直接依赖.

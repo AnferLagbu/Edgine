@@ -102,7 +102,7 @@ fn clone_vm_path_splits_thread_from_shared_vm_process() {
     );
     for callee in [
         "vm_child_alloc(parent_pid, child_pid, parent_cr3, joins_group)",
-        "vm_child_inherit(parent_pid, &mut *child, parent_cr3, child_stack, tls, exit_signal,)",
+        "vm_child_inherit(parent_pid, &mut child, parent_cr3, child_stack, tls, exit_signal,)",
         "vm_child_register(",
     ] {
         assert!(has(&body, callee), "K-02: clone_vm_path 必须接线 {callee}");
@@ -162,8 +162,11 @@ fn thread_registration_joins_group_before_insert_and_rolls_back() {
     let src = code_only(&read_src(CLONE_SRC));
     let body = fn_body(&src, "fn vm_child_register");
 
-    let join_at = index_of(&body, "if !child.join_thread_group(group) {");
-    let insert_at = index_of(&body, "api::process_insert(");
+    let join_at = index_of(
+        &body,
+        "if !child.with_process_mut(|child| child.join_thread_group(group)) {",
+    );
+    let insert_at = index_of(&body, "if !child.insert() {");
     assert!(
         join_at < insert_at,
         "K-02: 入组必须先于进程表登记 (getpid 首次运行即读对 tgid)"
@@ -181,8 +184,8 @@ fn thread_registration_joins_group_before_insert_and_rolls_back() {
         "K-02: 登记失败必须撤回组成员身份"
     );
     assert!(
-        has(&body, "raw::drop_boxed_process("),
-        "K-02: 登记失败必须释放半成品 PCB"
+        !has(&body, "raw::drop_boxed_process("),
+        "K-02: 登记失败由 ForkChild 句柄 Drop 回滚 PCB, 不得在 functions 层直接释放"
     );
     assert!(
         has(&body, "Err(Errno::Esrch.as_ret())") && has(&body, "Err(Errno::Enomem.as_ret())"),

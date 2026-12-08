@@ -379,21 +379,15 @@ pub fn read_event(idx: usize, buf: u64, count: u64, blocking: bool) -> Result<us
 mod tests {
     use super::*;
     use crate::functions::intcast::{low_u32_from_usize, usize_from_i32};
-    use crate::privileged::proc::PROCESS_TABLE;
-    use crate::privileged::proc::raw;
+    use crate::privileged::proc::TempProcess;
     use crate::privileged::proc::scheduler::Scheduler;
 
     /// 临时安装当前进程 (含独立 FdTable), 执行闭包后无条件拆除现场
     fn with_temp_process<F: FnOnce()>(name: &str, f: F) {
-        let Some(pid) = PROCESS_TABLE.allocate_pid() else {
-            panic!("临时进程: 无空闲 pid");
+        let Some(temp) = TempProcess::install(name) else {
+            panic!("临时进程: 安装失败");
         };
-        let proc_ptr = raw::alloc_process(pid, name, None);
-        if !PROCESS_TABLE.insert(proc_ptr) {
-            raw::drop_boxed_process(proc_ptr);
-            PROCESS_TABLE.free_pid(pid);
-            panic!("临时进程: 插入进程表失败");
-        }
+        let pid = temp.pid();
 
         let prev_current = Scheduler::current();
         Scheduler::set_current(pid);
@@ -401,9 +395,7 @@ mod tests {
         f();
 
         Scheduler::set_current(prev_current.unwrap_or(0));
-        let _ = PROCESS_TABLE.remove(pid);
-        raw::drop_boxed_process(proc_ptr);
-        PROCESS_TABLE.free_pid(pid);
+        drop(temp);
     }
 
     fn close_fd(fd: usize) -> i32 {

@@ -414,8 +414,7 @@ mod tests {
     /// per-process fd 分配依赖当前进程上下文; 与 `fs` 模块的单测共用
     /// `FS_GLOBAL_TEST_LOCK` 串行化全局进程表改动.
     fn with_temp_process<F: FnOnce()>(name: &str, f: F) {
-        use crate::privileged::proc::PROCESS_TABLE;
-        use crate::privileged::proc::raw;
+        use crate::privileged::proc::TempProcess;
         use crate::privileged::proc::scheduler::Scheduler;
 
         // host 测试没有启动时基；timerfd 设时现在必须真正消费 StartOutcome，
@@ -425,15 +424,10 @@ mod tests {
             crate::privileged::timer::hrtimer_init();
         }
 
-        let Some(pid) = PROCESS_TABLE.allocate_pid() else {
-            panic!("临时进程: 无空闲 pid");
+        let Some(temp) = TempProcess::install(name) else {
+            panic!("临时进程: 安装失败");
         };
-        let proc_ptr = raw::alloc_process(pid, name, None);
-        if !PROCESS_TABLE.insert(proc_ptr) {
-            raw::drop_boxed_process(proc_ptr);
-            PROCESS_TABLE.free_pid(pid);
-            panic!("临时进程: 插入进程表失败");
-        }
+        let pid = temp.pid();
 
         let prev_current = Scheduler::current();
         Scheduler::set_current(pid);
@@ -441,9 +435,7 @@ mod tests {
         f();
 
         Scheduler::set_current(prev_current.unwrap_or(0));
-        let _ = PROCESS_TABLE.remove(pid);
-        raw::drop_boxed_process(proc_ptr);
-        PROCESS_TABLE.free_pid(pid);
+        drop(temp);
     }
 
     /// 关闭 fd (u32 形态)
