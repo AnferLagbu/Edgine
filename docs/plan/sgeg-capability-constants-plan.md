@@ -5,6 +5,8 @@
 > 准则来源：分册 7 DECISION-078（用户 2026-08-31 确立）。
 >
 > **2026-11-10 用户裁定：本册整体进入休眠/阻塞态**——B/C 类未实施项不施工，作为日后改版增强的铺路输入保留；与 FREG 同属休眠面，解除须另行裁定。
+>
+> **0.1 后置（2026-12-09，R2-4）**：B1–B5、C1–C2 共 7 项统一记 `[~]`；0.1 不实施。唤醒条件：用户另行裁定解除休眠并指定实施批次后，按本册治理决策逐项施工；B5/C1 须先澄清，C2 可随命名治理低风险推进。
 
 ## 背景
 
@@ -28,18 +30,18 @@
 
 | # | 先例 | 位置 | 现状问题 | 治理决策 | 状态 |
 |---|---|---|---|---|---|
-| B1 | reboot（重启系统） | `functions/proc/sysinfo.rs:155` | 复用 SYSTEM `0x01`，但重启是独立系统操作，Linux 语义应 CAP_SYS_BOOT | **新增专用能力位**（CAP_SYS_BOOT 语义） | [] 待实施 |
-| B2 | open_by_handle_at | `functions/fs/file_handle.rs:150` | 复用 SYSTEM `0x01`（B06-03 曾裁决），但绕过路径直接开 inode 句柄属高敏操作，Linux 语义应 CAP_DAC_READ_SEARCH | **新增专用能力位**（CAP_DAC_READ_SEARCH 语义，回溯 B06-03 裁决） | [] 待实施 |
-| B3 | sethostname | `functions/proc/sysinfo.rs:136` | **0x09 未命名魔法数**（=bit0\|bit3，非 0x01 也非命名常量），疑似 bug | **修复为命名常量**（新增 SET_HOSTNAME 位，或归入命名后的系统管理位） | [] 待实施 |
-| B4 | mmap | `functions/mm/mmap.rs:304` | MEM 域 `0x01` **无命名常量**（capability.rs 无 MEM_CAP_* 定义） | **新增 MEM_CAP_* 命名位**（补 capability.rs MEM 域常量） | [] 待实施 |
-| B5 | sys_boot_install | `privileged/syscall/dispatch.rs:1188` | `pwm_has_capability(pwm, 4, 0)` **required=0 可疑**（无实际位要求） | **留待澄清**——先确认意图（缺位 bug 还是有意为之）再定 | [] 待澄清 |
+| B1 | reboot（重启系统） | `functions/proc/sysinfo.rs:155` | 复用 SYSTEM `0x01`，但重启是独立系统操作，Linux 语义应 CAP_SYS_BOOT | **新增专用能力位**（CAP_SYS_BOOT 语义） | [~] 后置（R2-4） |
+| B2 | open_by_handle_at | `functions/fs/file_handle.rs:150` | 复用 SYSTEM `0x01`（B06-03 曾裁决），但绕过路径直接开 inode 句柄属高敏操作，Linux 语义应 CAP_DAC_READ_SEARCH | **新增专用能力位**（CAP_DAC_READ_SEARCH 语义，回溯 B06-03 裁决） | [~] 后置（R2-4） |
+| B3 | sethostname | `functions/proc/sysinfo.rs:136` | **0x09 未命名魔法数**（=bit0\|bit3，非 0x01 也非命名常量），疑似 bug | **修复为命名常量**（新增 SET_HOSTNAME 位，或归入命名后的系统管理位） | [~] 后置（R2-4） |
+| B4 | mmap | `functions/mm/mmap.rs:304` | MEM 域 `0x01` **无命名常量**（capability.rs 无 MEM_CAP_* 定义） | **新增 MEM_CAP_* 命名位**（补 capability.rs MEM 域常量） | [~] 后置（R2-4） |
+| B5 | sys_boot_install | `privileged/syscall/dispatch.rs:1188` | `pwm_has_capability(pwm, 4, 0)` **required=0 可疑**（无实际位要求） | **留待澄清**——先确认意图（缺位 bug 还是有意为之）再定 | [~] 后置（R2-4） |
 
 ### C 类：域号冲突 / 语义错位（2026-08-31 追加核实，比 B 类更严重）
 
 | # | 先例 | 位置 | 现状问题 | 治理决策 | 状态 |
 |---|---|---|---|---|---|
-| C1 | **sgeg disk storage 域冲突** | `functions/sgeg/storage/disk.rs:23-24` | `PWM_DOMAIN_STORAGE = 4` 与 `CAP_DOMAIN_DEVICE = 4`（capability.rs:17）**编号冲突**——storage"域"实际就是 DEVICE 域；且用 `required=1`（= DEVICE_CAP_MMIO bit0）保护磁盘格式化，**语义错位**（格式化是存储操作，非 MMIO 访问） | **澄清 + 命名**：要么归属 DEVICE 域并新增 DEVICE_CAP_STORAGE 位，要么独立域；消除本地重复常量，改用公共命名 | [] 待澄清+实施 |
-| C2 | **裸数字域号**（非语义 bug，规范问题） | `mount.rs:52/86`（0）、`namespace.rs:812`（0）、`file_handle.rs:150`（0）、`mmap.rs:304`（7）、`ramfs_data.rs:345`（1）、`unkfs_data.rs:530`（3）、`dispatch.rs:1188`（4）、`sysinfo.rs:136/155`（0） | 域号本身正确（0=SYSTEM,7=MEM,1=FS,3=PROC,4=DEVICE），但用**裸数字**而非 `CAP_DOMAIN_*` 命名常量，可读性差、易写错 | **统一改用 `CAP_DOMAIN_*` 命名常量**（纯规范，低风险） | [] 待实施 |
+| C1 | **sgeg disk storage 域冲突** | `functions/sgeg/storage/disk.rs:23-24` | `PWM_DOMAIN_STORAGE = 4` 与 `CAP_DOMAIN_DEVICE = 4`（capability.rs:17）**编号冲突**——storage"域"实际就是 DEVICE 域；且用 `required=1`（= DEVICE_CAP_MMIO bit0）保护磁盘格式化，**语义错位**（格式化是存储操作，非 MMIO 访问） | **澄清 + 命名**：要么归属 DEVICE 域并新增 DEVICE_CAP_STORAGE 位，要么独立域；消除本地重复常量，改用公共命名 | [~] 后置（R2-4） |
+| C2 | **裸数字域号**（非语义 bug，规范问题） | `mount.rs:52/86`（0）、`namespace.rs:812`（0）、`file_handle.rs:150`（0）、`mmap.rs:304`（7）、`ramfs_data.rs:345`（1）、`unkfs_data.rs:530`（3）、`dispatch.rs:1188`（4）、`sysinfo.rs:136/155`（0） | 域号本身正确（0=SYSTEM,7=MEM,1=FS,3=PROC,4=DEVICE），但用**裸数字**而非 `CAP_DOMAIN_*` 命名常量，可读性差、易写错 | **统一改用 `CAP_DOMAIN_*` 命名常量**（纯规范，低风险） | [~] 后置（R2-4） |
 
 > 注：C1 与 B5 同处 dispatch.rs:1188 的 `4` 域，合并排查。A/B/C 类合计，除已治理的 A 类 3 项外，待办共 B 类 5 项 + C 类 2 项。
 

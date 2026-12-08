@@ -51,7 +51,7 @@ Wasmtime/Wasmer 需 std/libc，Edgine 用户态当前不具备，故 JIT/AOT 路
 - **描述**: 迁移首阶段对接 wasmi（no_std 纯解释器），不追求 Wasmtime JIT/AOT。
 - **方案**: wasmi vendored 进 `src/user/`（锁定版本，类比 smoltcp vendored 治理）；
   Wasmtime 路线作为开放议题延后，待用户态 libc/std 成熟 + #PF→SIGSEGV 修复后另立。
-- **状态**: []
+- **状态**: [~]（0.1 后置（R2-4）；触发条件：Wasmtime/JIT/AOT 待用户态 libc/std 成熟且 #PF→SIGSEGV 投递修复后另立，wasmi 解释器路线已由 P0–P4 收口。）
 - **详情**: wasmi 被 Polkadot/Substrate 采用，no_std+alloc 形态成熟。Edgine 用户态
   无 std/libc（[lib.rs](../../src/user/lib/src/lib.rs) `#![no_std]`），stock Wasmtime 不可跑。
   解释器路线同时绕开 JIT 的 exec 内存与 #PF trap 投递两个缺口，de-risk 最优。

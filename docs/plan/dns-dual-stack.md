@@ -205,13 +205,13 @@
 
 - **描述**: 查询缓存 (TTL) + search domain 补全.
 - **方案**: 独立缓存表 + 名字补全策略.
-- **状态**: [] (延后独立立项; 用户裁定本工程仅核心 + E1/E2)
+- **状态**: [~] (0.1 后置（R2-4）; 触发条件：DNS 缓存/search domain 另行独立立项)
 
 ### E4: 多服务器冗余 (抬 DNS_MAX_SERVER_COUNT)
 
 - **描述**: 支持同时 v4+v6 多服务器.
 - **方案**: 改 vendored build.rs `DNS_MAX_SERVER_COUNT` + 同步 `SMOLTCP_LOCAL_SRC_HASH` / purity 门禁.
-- **状态**: [] (延后独立立项; 涉 vendored 配置, 用户裁定本工程不做)
+- **状态**: [~] (0.1 后置（R2-4）; 触发条件：多服务器冗余另行立项并评估 vendored 配置变更)
 
 ---
 

@@ -11,6 +11,8 @@
 > [wasm-runtime-design.md](../design/wasm-runtime-design.md) §七; EGFS 现状证据见
 > [egfs-persistent-fs-assessment.md](../report/egfs-persistent-fs-assessment.md) T-01.
 
+> **0.1 后置（2026-12-09，R2-4）**：L0 记 `[~]`；0.1 保留现有 GRUB2/U-Boot 引导与真机介质能力，不推进 UEFI-native loader / 自研 stage1 退役。唤醒条件：真机介质排期或用户授权 UEFI-native loader（EFI-stub/EDK2）时另行立项。
+
 ---
 
 ## 背景与根因
@@ -141,7 +143,7 @@ multiboot loader** 读 MB1 头自载, **QEMU 专属、绕开真实 loader**; 自
   `edgine.img` 裸 MBR 盘产物 / `run-disk`; CI 用 QEMU 启 **真实 GRUB ISO(SeaBIOS) + `-bios OVMF`(UEFI)**
   与 U-Boot FAT 盘, 断言 GRUB/U-Boot 经 `multiboot2 module2` / `initrd` 装载内核与 cpio——比
   `-kernel`(QEMU 内建 loader) 贴近真机.
-- **状态**: []
+- **状态**: [~]（0.1 后置（R2-4）；触发条件：真机介质/UEFI-native loader 排期或用户授权后另行立项；0.1 保留现有 GRUB2/U-Boot 引导。）
 - **详情**: 用户裁定「GRUB2 + U-Boot 退 stage1」. stage1 1.56 MiB 读盘上限 < kernel 2.66 MiB, 修补
   它 = 重造轮子 (BIOS int13 多段读 / 跨固件脆) 且还要自实现 initrd 装载; 用 GRUB/U-Boot 一举两得
   (真机引导 + boot-module 载体, 正是 D1/D2 所需). UEFI-native (EFI-stub / EDK2) 为 BIOS 退场后的
@@ -485,7 +487,7 @@ multiboot loader** 读 MB1 头自载, **QEMU 专属、绕开真实 loader**; 自
 - **描述**: 全量验收与文档/台账同步.
 - **方案**: §2.3 七门槛全绿 (audit full + test-host + test-kernel-host + ci-rustdoc 分跑); 同步
   explain/design (载体与地址布局现状) + 本册状态 + 台账; 按路径提交推送.
-- **状态**: [X] (七门槛实测全绿, 读数见下; D6 当时 12 个状态字段 = 10 `[X]` / 2 `[]`；决策 D 后续于批次 8-11 收口 ⇒ 现 11 `[X]` / 1 `[]`，仍开放 = L0)
+- **状态**: [X] (七门槛实测全绿, 读数见下; D6 当时 12 个状态字段 = 10 `[X]` / 2 `[]`；决策 D 后续于批次 8-11 收口 ⇒ 现 11 `[X]` / 1 `[~]`（L0 于 R2-4 后置），仍开放 = L0)
 - **D6-a 七门槛实测读数 (2026-11-17, 同一棵树串行跑; 判据 = 日志内 `*-RC=` 回显, 非后台通知退出码)**:
   | 门槛 | 命令 | 读数 |
   |---|---|---|
