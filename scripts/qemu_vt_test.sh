@@ -299,11 +299,11 @@ if [ "$USER_PROBE" = 1 ]; then
         grep -a "\[JS\]" "$LOG" >&2 || true
         exit 1
     fi
-    # setsid 的数值常被内核 printk 从中间截断 (串口交织), 故只按"随后三行内
-    # 出现 ok=1"判定, 不要求同行.
-    if ! grep -A3 "\[CT\] setsid" "$LOG" | grep -q "ok=1"; then
+    # C3 起探针的数值行经 `userlib::line` **单次 write** 发出 (行原子), 不再被内核
+    # printk 从段间穿入; 故恢复同行判定 —— 比旧的 -A3 更严 (ok=1 必须与 sid 同行).
+    if ! grep -q "\[CT\] setsid sid=[0-9]* ok=1" "$LOG"; then
         echo "子进程 setsid 未成功:" >&2
-        grep -a -A3 "\[CT\] setsid" "$LOG" >&2 || true
+        grep -a "\[CT\] setsid" "$LOG" >&2 || true
         exit 1
     fi
     if ! grep -q "\[CT\] ctty rc=0.*ok=1" "$LOG" \

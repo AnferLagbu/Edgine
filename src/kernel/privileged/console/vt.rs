@@ -249,6 +249,17 @@ pub(crate) fn claim_fg_pgrp(vt: u8, pgid: u32) -> bool {
         .is_ok()
 }
 
+/// 清空指定 VT 的前台进程组; 编号越界时静默忽略.
+///
+/// 与 [`set_fg_pgrp`] 分开, 是因为后者把 `pgid == 0` 当"非法参数"拒绝 — 而
+/// 脱挂路径需要的正是"置空"这个动作本身.
+pub(crate) fn clear_fg_pgrp(vt: u8) {
+    if vt == 0 || vt > MAX_VTS {
+        return;
+    }
+    VT_FG_PGRP[vt as usize].store(0, Ordering::Release);
+}
+
 /// 把指定 VT 认给会话 `sid` 作控制终端: 仅当无主**或**已属于同一会话.
 ///
 /// 返回 `true` 表示认领成立 (同一会话重复调用按幂等成功); `false` 表示已被

@@ -164,7 +164,7 @@ Linux 的 stdio 是 fd，前提是 tty 有输入队列；无队列时 `read` 只
 
 - `/dev/tty` 的"跟随控制终端"与"回退 active"在本机同屏（只有一个 VT 在用），`[CT] ttyfg` 只证明它能打开并读到真实前台组，**不区分**这两条路径；区分由 host 形状锁 `console_tty_session_test` 钉。
 - `TIOCSCTTY(fd, 1)` 的抢占语义未实现（无 capability 模型），返回 `EPERM` 而非成功。
-- 会话 leader 退出时的 `SIGHUP`/`SIGCONT` 仍读 `session.foreground_pgid`（C2a 起就没有写入方，恒 0），本批**没有**把它接到 `VT_FG_PGRP`；这是独立的一小步，未做也不假装。
+- ~~会话 leader 退出时的 `SIGHUP`/`SIGCONT` 仍读 `session.foreground_pgid`~~ —— **已修（C3 收尾）**：改按 Linux `disassociate_ctty(on_exit=1)` 脱挂三步 —— 用具名终端（`get_controlling_terminal`）查 `VT_FG_PGRP` 得前台组 → 先 `SIGHUP` 再 `SIGCONT`（顺序不可反，被停止的组要先恢复才会处理挂断）→ 清该 VT 前台组（`vt_clear_fg_pgrp`）→ 还控制终端归属。旧形态的缺陷是判据表面成立却**永不发信号**（会话级字段恒 0）。回归锁 `console_tty_session_test::leader_exit_hangs_up_terminal_foreground_group` 钉形状。会话级 `foreground_pgid` 仍无写入方，`signal_foreground_pgid` 仍是空转，未接线。
 
 门禁稳定性（本批取证时暴露，两条都不是本批逻辑引入）：
 
@@ -174,7 +174,10 @@ Linux 的 stdio 是 fd，前提是 tty 有输入队列；无队列时 `read` 只
   取证：把 `serial_write_bytes` 裸写临时插进 SIGSTOP 默认动作与 `wake_child_waiters`。卡死样本呈 `[SIGSTOP] enter ok`（停止已生效）→ `[WAKE] hit`（父确被唤醒一次）→ 静默；通过样本同位置多为 `[WAKE] direct`（唤醒先于父 block 到达，无害）。这排除了"SIGSTOP 未生效"与"父 wait 从未被唤醒"两个候选。
   修复：复核结果**直接消费并按候选返回**（`Exited` / `Stopped` / `Continued`），不再丢弃后重扫；`child_gone` 分支保持原样。回归锁 `host-tests/tests/p78_wait_reap_blocking_test.rs` 增"复核结果必须直接消费返回"断言。
   实测：修复前 8 次 3 过（5 次卡死）；修复后 11 次 11 次内核探针全过。
-- 新增登记（修复后暴露，与本卡死无关）：用户态探针行与内核 klog 并发写串口时会**交错**，`[JS] kill r=` 被 `4.002000 [INFO] ...` 从中间穿过，脚本的整行正则漏判 ⇒ 约 1/10 假红，内核事实完整（`✓ 停止态通过` 与 `[TIMERFD] PASS` 均在）。未做；可选修法是判据改分段匹配，或让用户态探针行经行原子写点。
+- **已修**（与本卡死无关的测量缺陷）：用户态探针行原先用 `print` + `print_dec` 逐段拼，一行跨多个 `write`；内核 klog 的整行会从段间穿入，把 `[JS] kill r=<pid> st=<st> ok=1` 切成 `[JS] kill r=` / 内核日志行 / `622336 ok=1`，脚本的整行正则漏判 ⇒ 约 1/10 假红（内核事实完整，`✓ 停止态通过` 与 `[TIMERFD] PASS` 都在）。
+  修法（选"探针行行原子"，未选"判据放宽"）：`userlib` 新增 `LineWriter` / `line(..)`，把字符串与十进制数攒进栈上缓冲后**一次 `write`** 输出整行（正文 ≤255 + `\n` = 256，正好落在内核单次分块上限内）；`jc_probe` / `js_probe` / `ct_probe` / `[VT-GEO]` / `[VT-USER] activate(..)` 全部判据行改用该出口。未做全局行缓冲 —— 那会把没有换行的半行压住，恰是卡死取证最需要的可见性。
+  连带收紧：`[CT] setsid` 的判据从"随后三行内出现 `ok=1`"（旧 `-A3` 迁就）恢复成同行 `[CT] setsid sid=<n> ok=1` —— 证据强度回到"同一行必须自证"。
+  实测：连续 6 轮门禁 RC=0，判据行逐行完整，无截断样本。
 
 同批订正（C2b1 的形状锁欠账）：C2b1 把 `unblock` 拆成两入口、`wait_reap` 增 `report`、事件扫描下沉 `scan_children`、SIGCONT/Stop 改走状态机，但收口时只跑了新增测试文件，没跑 host-tests 全量 —— 6 条旧形状锁仍锚在已消失的符号上。本批一并订正锚点（意图不变）：`smp_rq_migration` 的唤醒主体改指 `unblock_inner`；`reap_terminal_state` 的"不可重排集合"补 `Stopped`；`redispatch_diag` 的 §5 由"裸写必须保留"翻转为"裸写必须为 0、恢复必须经 `job_continue`/`set_state_safe(Stopped)`"；`thread_group_k04` 两处（`find_waitable_child` → `has_matching_child`/`pid_matches`、`sys_tiocsctty` → `bind_controlling_terminal`）与 `thread_group_k06` 的 `wait_reap` 签名/扫描位置同步更新。全量 `cargo test` 现为 1829 passed / 0 failed。
 

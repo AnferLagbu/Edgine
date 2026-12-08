@@ -151,6 +151,16 @@ pub fn vt_claim_fg_pgrp(vt: u8, pgid: u32) -> bool {
     vt::claim_fg_pgrp(vt, pgid)
 }
 
+/// 清空指定 VT 的前台进程组 (会话 leader 退出时的脱挂步骤).
+///
+/// Linux `disassociate_ctty` 在向 `tty->ctrl.pgrp` 投递 SIGHUP/SIGCONT 之后把该
+/// 字段置空; 不清会让已消失会话的组号留在终端上 —— 下一个会话 open 时
+/// `vt_claim_fg_pgrp` 的 "无主才写" 判据永远不成立, 且后来者对同一 VT 的前台
+/// 投递会打到僵尸组号上.
+pub fn vt_clear_fg_pgrp(vt: u8) {
+    vt::clear_fg_pgrp(vt);
+}
+
 /// 把 VT 认给会话 `sid` 作控制终端; 已有别的会话占用时返回 `false` (不抢占).
 #[must_use]
 pub fn vt_claim_ct_session(vt: u8, sid: u64) -> bool {

@@ -180,3 +180,49 @@ fn nonblock_survives_open_flag_translation() {
     let body = slice_between(&o, "fn linux_o_flags_to_vfs", "pub fn open_syscall");
     assert!(has(body, "out |= 0o4000"));
 }
+
+/// 会话 leader 退出必须按 Linux `disassociate_ctty(on_exit=1)` 脱挂控制终端:
+/// 向**终端侧**前台组先送 `SIGHUP` 再送 `SIGCONT`, 之后清终端前台组并还归属.
+///
+/// 回归锁的缺陷形态: 旧实现读会话级 `foreground_pgid`, 而该字段自 C2a 起无写入方
+/// (恒 0) —— 判据表面成立, 实际**永远不发信号**.
+#[test]
+fn leader_exit_hangs_up_terminal_foreground_group() {
+    let s = code_only(&read_src(PRIV_SESSION));
+    // 该函数是文件末函数, 直接从起点切到文末 (code_only 不留尾换行, 不能用 "\n}\n" 收尾).
+    let start = s
+        .find("pub fn session_leader_exit")
+        .expect("必须有 session_leader_exit");
+    let body = &s[start..];
+    assert!(has(body, "get_controlling_terminal"), "必须先取控制终端");
+    assert!(
+        has(body, "crate::privileged::console::vt_fg_pgrp"),
+        "前台组的目标必须取自终端侧 VT_FG_PGRP"
+    );
+    assert!(
+        !has(body, "get_foreground_pgid(sid)"),
+        "不得再读会话级 foreground_pgid (无写入方, 恒 0 ⇒ 空转)"
+    );
+
+    let hup = body.find("SIGHUP").expect("必须投递 SIGHUP");
+    let cont = body.find("SIGCONT").expect("必须投递 SIGCONT");
+    assert!(hup < cont, "SIGHUP 必须先于 SIGCONT (被停止的组要先恢复)");
+
+    let send_at = body.find("do_signal_send_extended").expect("投递点");
+    let clear_at = body
+        .find("vt_clear_fg_pgrp")
+        .expect("脱挂后必须清终端前台组");
+    let release_at = body
+        .find("release_controlling_terminal")
+        .expect("必须释放控制终端");
+    assert!(
+        send_at < clear_at && clear_at < release_at,
+        "投递 → 清前台组 → 还归属"
+    );
+
+    // 机制层: "置空" 与 `set_fg_pgrp` 的 `pgid == 0` 拒绝是两件事, 必须分开.
+    let vt = code_only(&read_src(VT));
+    assert!(has(&vt, "pub(crate) fn clear_fg_pgrp"));
+    let console = code_only(&read_src("src/kernel/privileged/console/mod.rs"));
+    assert!(has(&console, "pub fn vt_clear_fg_pgrp"));
+}

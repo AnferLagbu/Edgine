@@ -38,6 +38,9 @@ use userlib::sys::{
     getsockname, recvfrom, sendto,
 };
 use userlib::{print, print_char, print_dec, println};
+// `line()` 只被 x86_64 门控的作业控制/VT 探针使用, aarch64 侧导入即 unused.
+#[cfg(target_arch = "x86_64")]
+use userlib::line;
 // DHCPv6 运行时策略配置面 (#298): 纯配置 syscall, 不依赖网络/NIC, 双架构通用.
 use userlib::sys::{EgDhcpv6Policy, dhcpv6_get_policy, dhcpv6_set_policy};
 
@@ -485,15 +488,16 @@ fn jc_probe(enabled: bool) {
     let mut fg: i32 = 0;
     let rc = ioctl(0, TIOCGPGRP, (&raw mut fg).cast::<u8>() as u64);
     let mine = getpgid(0);
-    print("[JC] getfg rc=");
-    print_dec(i64::from(rc));
-    print(" ok=");
-    print_dec(i64::from(rc == 0 && i64::from(fg) == mine));
-    print(" pg=");
-    print_dec(i64::from(fg));
-    print(" mine=");
-    print_dec(mine);
-    print_char(b'\n');
+    line(|w| {
+        w.s("[JC] getfg rc=")
+            .d(i64::from(rc))
+            .s(" ok=")
+            .d(i64::from(rc == 0 && i64::from(fg) == mine))
+            .s(" pg=")
+            .d(i64::from(fg))
+            .s(" mine=")
+            .d(mine);
+    });
 
     // ── 2) 子进程另立进程组, 后台读 ──
     let child = fork();
@@ -502,13 +506,14 @@ fn jc_probe(enabled: bool) {
         let _ = rt_sigaction(SIGTTIN, jc_ttin_handler as *const () as u64);
         let mut buf = [0u8; 1];
         let n = fs_read(0, &mut buf);
-        print("[JC] bg n=");
-        print_dec(i64::from(n));
-        print(" exp=");
-        print_dec(i64::from(-EINTR));
-        print(" sig=");
-        print_dec(i64::from(JC_TTIN_HITS.load(Ordering::Acquire)));
-        print_char(b'\n');
+        line(|w| {
+            w.s("[JC] bg n=")
+                .d(i64::from(n))
+                .s(" exp=")
+                .d(i64::from(-EINTR))
+                .s(" sig=")
+                .d(i64::from(JC_TTIN_HITS.load(Ordering::Acquire)));
+        });
         // 等父进程把前台交过来 (它要睡 300 ms). 仍处后台时每次读都吃 SIGTTIN,
         // 故按 200 ms 重试; 一旦轮到前台, 读就会阻塞到 monitor 送键为止.
         let mut n2 = n;
@@ -525,13 +530,12 @@ fn jc_probe(enabled: bool) {
             }
             tries += 1;
         }
-        print("[JC] fg n2=");
-        print_dec(i64::from(n2));
-        if n2 == 1 {
-            print(" ch=");
-            print_char(buf[0]);
-        }
-        print_char(b'\n');
+        line(|w| {
+            w.s("[JC] fg n2=").d(i64::from(n2));
+            if n2 == 1 {
+                w.s(" ch=").c(buf[0]);
+            }
+        });
         // 交还前台: 此时自己仍是前台组, 允许 (后台组会吃 SIGTTOU).
         let mut back: i32 = 0;
         if let Ok(pg) = i32::try_from(mine) {
@@ -561,11 +565,12 @@ fn jc_probe(enabled: bool) {
         child_pg = pg;
     }
     let set = ioctl(0, TIOCSPGRP, (&raw const child_pg).cast::<u8>() as u64);
-    print("[JC] setfg rc=");
-    print_dec(i64::from(set));
-    print(" pg=");
-    print_dec(i64::from(child_pg));
-    print_char(b'\n');
+    line(|w| {
+        w.s("[JC] setfg rc=")
+            .d(i64::from(set))
+            .s(" pg=")
+            .d(i64::from(child_pg));
+    });
 
     // 收割子进程, 避免探针留下僵尸.
     let mut status: i32 = 0;
@@ -606,26 +611,29 @@ fn ct_probe(enabled: bool) {
     if child == 0 {
         // ── 1) 子进程另立会话 (它不是组长, setsid 允许) ──
         let sid = setsid();
-        print("[CT] setsid sid=");
-        print_dec(sid);
-        print(" ok=");
-        print_dec(i64::from(sid > 0 && sid == getpid().cast_signed()));
-        print_char(b'\n');
+        line(|w| {
+            w.s("[CT] setsid sid=")
+                .d(sid)
+                .s(" ok=")
+                .d(i64::from(sid > 0 && sid == getpid().cast_signed()));
+        });
 
         // ── 2) 把 fd 0 的终端认作控制终端; 同会话重复调用是幂等成功 ──
         let ctty = ioctl(0, TIOCSCTTY, 0);
-        print("[CT] ctty rc=");
-        print_dec(i64::from(ctty));
-        print(" ok=");
-        print_dec(i64::from(ctty == 0));
-        print_char(b'\n');
+        line(|w| {
+            w.s("[CT] ctty rc=")
+                .d(i64::from(ctty))
+                .s(" ok=")
+                .d(i64::from(ctty == 0));
+        });
 
         let again = ioctl(0, TIOCSCTTY, 0);
-        print("[CT] ctty2 rc=");
-        print_dec(i64::from(again));
-        print(" ok=");
-        print_dec(i64::from(again == 0));
-        print_char(b'\n');
+        line(|w| {
+            w.s("[CT] ctty2 rc=")
+                .d(i64::from(again))
+                .s(" ok=")
+                .d(i64::from(again == 0));
+        });
 
         // ── 3) /dev/tty 应绑控制终端那块屏: 读到的是父组 (此刻的前台组) ──
         let fd = fs_open(b"/dev/tty\0", O_RDONLY | O_NONBLOCK, 0);
@@ -635,27 +643,29 @@ fn ct_probe(enabled: bool) {
         } else {
             -1
         };
-        print("[CT] ttyfg fd=");
-        print_dec(i64::from(fd));
-        print(" rc=");
-        print_dec(i64::from(got));
-        print(" fg=");
-        print_dec(i64::from(fg));
-        print(" pg=");
-        print_dec(parent_pg);
-        print(" ok=");
-        print_dec(i64::from(fd >= 0 && got == 0 && i64::from(fg) == parent_pg));
-        print_char(b'\n');
+        line(|w| {
+            w.s("[CT] ttyfg fd=")
+                .d(i64::from(fd))
+                .s(" rc=")
+                .d(i64::from(got))
+                .s(" fg=")
+                .d(i64::from(fg))
+                .s(" pg=")
+                .d(parent_pg)
+                .s(" ok=")
+                .d(i64::from(fd >= 0 && got == 0 && i64::from(fg) == parent_pg));
+        });
 
         // ── 4) SIGTTIN 被忽略: 后台读放行到读路径, 空环 + 非阻塞 ⇒ EAGAIN ──
         let _ = rt_sigaction(SIGTTIN, SIG_IGN);
         let mut byte = [0u8; 1];
         let n = if fd >= 0 { fs_read(fd, &mut byte) } else { -1 };
-        print("[CT] ttin n=");
-        print_dec(i64::from(n));
-        print(" ok=");
-        print_dec(i64::from(n == -EAGAIN));
-        print_char(b'\n');
+        line(|w| {
+            w.s("[CT] ttin n=")
+                .d(i64::from(n))
+                .s(" ok=")
+                .d(i64::from(n == -EAGAIN));
+        });
 
         // ── 5) SIGTTOU 被忽略: 后台组改前台成功 ──
         let _ = rt_sigaction(SIGTTOU, SIG_IGN);
@@ -665,11 +675,12 @@ fn ct_probe(enabled: bool) {
             me = pg;
         }
         let set = ioctl(0, TIOCSPGRP, (&raw const me).cast::<u8>() as u64);
-        print("[CT] ttou rc=");
-        print_dec(i64::from(set));
-        print(" ok=");
-        print_dec(i64::from(set == 0));
-        print_char(b'\n');
+        line(|w| {
+            w.s("[CT] ttou rc=")
+                .d(i64::from(set))
+                .s(" ok=")
+                .d(i64::from(set == 0));
+        });
 
         // ── 6) 跨会话: 父组 (sid 0) 不属于本会话 ⇒ ESRCH ──
         let mut parent_group: i32 = 0;
@@ -677,11 +688,12 @@ fn ct_probe(enabled: bool) {
             parent_group = pg;
         }
         let cross = ioctl(0, TIOCSPGRP, (&raw const parent_group).cast::<u8>() as u64);
-        print("[CT] xsess rc=");
-        print_dec(i64::from(cross));
-        print(" ok=");
-        print_dec(i64::from(cross == -ESRCH));
-        print_char(b'\n');
+        line(|w| {
+            w.s("[CT] xsess rc=")
+                .d(i64::from(cross))
+                .s(" ok=")
+                .d(i64::from(cross == -ESRCH));
+        });
 
         // ── 7) 孙进程另立会话, 抢同一终端 ⇒ EPERM (终端侧已有主) ──
         ct_probe_contested_terminal();
@@ -710,13 +722,14 @@ fn ct_probe_contested_terminal() {
     if grand == 0 {
         let gsid = setsid();
         let grab = ioctl(0, TIOCSCTTY, 0);
-        print("[CT] ctty_x sid=");
-        print_dec(gsid);
-        print(" rc=");
-        print_dec(i64::from(grab));
-        print(" ok=");
-        print_dec(i64::from(gsid > 0 && grab == -EPERM));
-        print_char(b'\n');
+        line(|w| {
+            w.s("[CT] ctty_x sid=")
+                .d(gsid)
+                .s(" rc=")
+                .d(i64::from(grab))
+                .s(" ok=")
+                .d(i64::from(gsid > 0 && grab == -EPERM));
+        });
         proc_exit(0);
     }
     let pg = i32::try_from(grand).unwrap_or(-1);
@@ -815,26 +828,28 @@ fn js_probe(enabled: bool) {
     let r1 = wait_pid_options(child_pid, &mut st, WUNTRACED);
     let stop_sig = (st >> 8) & 0xff;
     let stopped_ok = r1 == i64::from(child_pid) && (st & 0xff) == 0x7f && stop_sig == SIGSTOP;
-    print("[JS] stop r=");
-    print_dec(r1);
-    print(" st=");
-    print_dec(i64::from(st));
-    print(" sig=");
-    print_dec(i64::from(stop_sig));
-    print(" ok=");
-    print_dec(i64::from(stopped_ok));
-    print_char(b'\n');
+    line(|w| {
+        w.s("[JS] stop r=")
+            .d(r1)
+            .s(" st=")
+            .d(i64::from(st))
+            .s(" sig=")
+            .d(i64::from(stop_sig))
+            .s(" ok=")
+            .d(i64::from(stopped_ok));
+    });
 
     // ── 2) 停止期间 WNOHANG 无 WUNTRACED → 0 (不误报退出) ──
     let mut st2: i32 = -1;
     let r2 = wait_pid_options(child_pid, &mut st2, WNOHANG);
-    print("[JS] nohang r=");
-    print_dec(r2);
-    print(" st=");
-    print_dec(i64::from(st2));
-    print(" ok=");
-    print_dec(i64::from(r2 == 0 && st2 == -1));
-    print_char(b'\n');
+    line(|w| {
+        w.s("[JS] nohang r=")
+            .d(r2)
+            .s(" st=")
+            .d(i64::from(st2))
+            .s(" ok=")
+            .d(i64::from(r2 == 0 && st2 == -1));
+    });
 
     // ── 2b) 停止期间计数必须不涨 (真停止, 不是只改状态字) ──
     // SAFETY: 同上的共享页, 单写者 (子进程) 单读者 (父进程), volatile 足够.
@@ -847,39 +862,42 @@ fn js_probe(enabled: bool) {
     // SAFETY: 同上.
     let after = unsafe { core::ptr::read_volatile(tick_addr as *const u64) };
     let frozen = before == after;
-    print("[JS] tick before=");
-    print_dec(i64::try_from(before).unwrap_or(-1));
-    print(" after=");
-    print_dec(i64::try_from(after).unwrap_or(-1));
-    print(" frozen=");
-    print_dec(i64::from(frozen));
-    print_char(b'\n');
+    line(|w| {
+        w.s("[JS] tick before=")
+            .d(i64::try_from(before).unwrap_or(-1))
+            .s(" after=")
+            .d(i64::try_from(after).unwrap_or(-1))
+            .s(" frozen=")
+            .d(i64::from(frozen));
+    });
 
     // ── 4) SIGCONT → WCONTINUED ──
     let _ = kill(child_pid, SIGCONT);
     let mut st3: i32 = 0;
     let r3 = wait_pid_options(child_pid, &mut st3, WCONTINUED);
     let cont_ok = r3 == i64::from(child_pid) && st3 == 0xffff;
-    print("[JS] cont r=");
-    print_dec(r3);
-    print(" st=");
-    print_dec(i64::from(st3));
-    print(" ok=");
-    print_dec(i64::from(cont_ok));
-    print_char(b'\n');
+    line(|w| {
+        w.s("[JS] cont r=")
+            .d(r3)
+            .s(" st=")
+            .d(i64::from(st3))
+            .s(" ok=")
+            .d(i64::from(cont_ok));
+    });
 
     // ── 5) SIGKILL 回收 ──
     let _ = kill(child_pid, SIGKILL);
     let mut st4: i32 = 0;
     let r4 = wait_pid_status(child_pid, &mut st4);
     let reap_ok = r4 == i64::from(child_pid);
-    print("[JS] kill r=");
-    print_dec(r4);
-    print(" st=");
-    print_dec(i64::from(st4));
-    print(" ok=");
-    print_dec(i64::from(reap_ok));
-    print_char(b'\n');
+    line(|w| {
+        w.s("[JS] kill r=")
+            .d(r4)
+            .s(" st=")
+            .d(i64::from(st4))
+            .s(" ok=")
+            .d(i64::from(reap_ok));
+    });
 
     if stopped_ok && frozen && r2 == 0 && cont_ok && reap_ok {
         println(
@@ -954,18 +972,19 @@ fn vt_user_probe(enabled: bool) {
         ypixel: 0,
     };
     let geo = ioctl(fd2, TIOCGWINSZ, (&raw mut ws).cast::<u8>() as u64);
-    print("[VT-GEO] rc=");
-    print_dec(i64::from(geo));
-    print(" cols=");
-    print_dec(i64::from(ws.col));
-    print(" rows=");
-    print_dec(i64::from(ws.row));
-    print_char(b'\n');
+    line(|w| {
+        w.s("[VT-GEO] rc=")
+            .d(i64::from(geo))
+            .s(" cols=")
+            .d(i64::from(ws.col))
+            .s(" rows=")
+            .d(i64::from(ws.row));
+    });
 
     let to_vt1 = ioctl(fd2, VT_ACTIVATE, 1);
-    print("[VT-USER] activate(1)=");
-    print_dec(i64::from(to_vt1));
-    print_char(b'\n');
+    line(|w| {
+        w.s("[VT-USER] activate(1)=").d(i64::from(to_vt1));
+    });
 
     // 绑定写路径: fd2 绑的是 VT2, 此刻 active 已让给 VT1 ⇒ 这次写必须走
     // "只落 RAM 网格" 的后台路径, 且 `/dev/tty` 不镜像到串口. 下面用串口
@@ -999,11 +1018,13 @@ fn vt_user_probe(enabled: bool) {
         return;
     }
     let to_vt2 = ioctl(fd1, VT_ACTIVATE, 2);
-    print("[VT-USER] activate(2)=");
-    print_dec(i64::from(to_vt2));
-    print(" (expect ");
-    print_dec(i64::from(-ENXIO));
-    print(")\n");
+    line(|w| {
+        w.s("[VT-USER] activate(2)=")
+            .d(i64::from(to_vt2))
+            .s(" (expect ")
+            .d(i64::from(-ENXIO))
+            .s(")");
+    });
     let _ = fs_close(fd1);
 
     let wr_ok = i64::from(n_tty) == i64::try_from(TTY_BG.len()).unwrap_or(-1)

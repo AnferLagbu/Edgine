@@ -280,10 +280,11 @@ impl SessionManager {
 
     /// 设置前台进程组.
     ///
-    /// 当前（C2a）**无写入方**：前台组已改挂到终端（`console/vt.rs::VT_FG_PGRP`），
-    /// 会话级字段只被读、被 `release_controlling_terminal` 清零。写入方等 C2b 的
-    /// 会话↔终端绑定落地后再接；在此之前 `get_foreground_pgid()` 恒返 0，不要拿它
-    /// 当投递目标（`signal_foreground_pgid` 因此是空转的）。已登记 R1 零引用台账。
+    /// 当前（C2a 起）**无写入方**：前台组已改挂到终端（`console/vt.rs::VT_FG_PGRP`），
+    /// 会话级字段只被读、被 `release_controlling_terminal` 清零。`session_leader_exit`
+    /// 也不再读它（已改读控制终端的前台组并按 Linux 语义投递 SIGHUP/SIGCONT），
+    /// 故 `get_foreground_pgid()` / `signal_foreground_pgid()` 仍是空转的，不要拿它们
+    /// 当投递目标。已登记 R1 零引用台账。
     pub fn set_foreground_pgid(&self, session_id: u64, pgid: u32) -> bool {
         if let Some(idx) = self.find_session(session_id) {
             let table = self.session_table.lock();
@@ -586,6 +587,9 @@ pub fn get_foreground_pgid() -> u32 {
 // syscall-followup) — 本文件仅保留机制 (`SessionManager` / 会话进程组查询辅助).
 
 /// 向前台进程组发送信号
+///
+/// **空转**：读的是会话级 `foreground_pgid`，自 C2a 起无写入方（恒 0）。真正的
+/// 前台组在终端侧；会话 leader 退出的挂断路径已直接读 `VT_FG_PGRP`，不经此函数。
 pub fn signal_foreground_pgid(sig: u8) {
     let pgid = get_foreground_pgid();
     if pgid == 0 {
@@ -594,9 +598,19 @@ pub fn signal_foreground_pgid(sig: u8) {
     crate::privileged::proc::do_signal_send_extended(-pgid.cast_signed(), sig).ok();
 }
 
-/// 会话 leader 退出时释放控制终端
+/// 会话 leader 退出时脱挂控制终端
 ///
 /// K-04: 仅在线程组最后一个成员退出时调用; 会话归属按组 tgid 判定.
+///
+/// 对齐 Linux `disassociate_ctty(on_exit=1)` 的三步:
+/// 1. 向**控制终端的前台进程组**投递 `SIGHUP`, 再投递 `SIGCONT` ——
+///    顺序不能反: 被停止的组要先恢复才会去处理挂断;
+/// 2. 把终端的前台组置空 (Linux `tty->ctrl.pgrp = NULL`);
+/// 3. 释放控制终端归属.
+///
+/// 前台组的真实来源是终端 (`console/vt.rs::VT_FG_PGRP`), 不是会话级的
+/// `SessionManager::foreground_pgid` —— 后者自 C2a 起无写入方, 恒为 0, 拿它
+/// 当投递目标等于永远不发信号 (本函数此前的形态).
 pub fn session_leader_exit(pid: u32) {
     let Some((tgid, sid)) = PROCESS_TABLE.with_process(pid, |p| (p.tgid(), p.group().session_id()))
     else {
@@ -607,10 +621,24 @@ pub fn session_leader_exit(pid: u32) {
         return;
     }
 
-    let fg_pgid = SESSION_MANAGER.get_foreground_pgid(sid);
+    // 控制终端 → 该 VT 的前台组; 无控制终端 / 槽位已回收时无可投递目标.
+    let ct_vt = u8::try_from(SESSION_MANAGER.get_controlling_terminal(sid))
+        .ok()
+        .filter(|vt| *vt != 0);
+
+    let fg_pgid = ct_vt
+        .and_then(crate::privileged::console::vt_fg_pgrp)
+        .unwrap_or(0);
+
     if fg_pgid != 0 {
-        crate::privileged::proc::do_signal_send_extended(-fg_pgid.cast_signed(), 1).ok();
-        crate::privileged::proc::do_signal_send_extended(-fg_pgid.cast_signed(), 18).ok();
+        const SIGHUP: u8 = 1;
+        const SIGCONT: u8 = 18;
+        crate::privileged::proc::do_signal_send_extended(-fg_pgid.cast_signed(), SIGHUP).ok();
+        crate::privileged::proc::do_signal_send_extended(-fg_pgid.cast_signed(), SIGCONT).ok();
+    }
+
+    if let Some(vt) = ct_vt {
+        crate::privileged::console::vt_clear_fg_pgrp(vt);
     }
 
     SESSION_MANAGER.release_controlling_terminal(sid);
