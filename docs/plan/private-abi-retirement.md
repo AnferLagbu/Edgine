@@ -1,5 +1,7 @@
 # EG 私有 ABI / syscall 退役台账（Linux 生态路线）
 
+> **0.1 后置（2026-12-09，R2-3）**：R0 台账与冻结已建立；R0.5、R1、R2、R2.5、R3、R5 六个施工阶段统一后置为 `[~]`。0.1 不承诺“零私有 syscall”，私有号退役属整项目级路线，不阻塞 0.1 发布。唤醒条件：出现真实 Linux 生态兼容需求或安全审计要求时，按「五、施工顺序」逐阶段验收；R4 已完成，不重复施工。
+
 > 裁定：对外只承诺 **Linux ABI**；EG 私有号目标态为 **0**。若未来确有「Linux 无等价 + 真实产品用途」的需求，按本册三条件重新申请，不在本轮保留。
 > 本册是退役台账，不是一次性删除清单。盘点基准：2026-11-24，
 > `src/kernel/privileged/syscall/types.rs` + `src/rust/edgine-abi` 共 **76 个私有常量**；
@@ -146,6 +148,7 @@ SGEG 的能力不靠 syscall 命名空间表达，而是靠内核内部机制：
 - 更新 `syscall_abi_boundary_test.rs`：目标态只允许 **0 个**私有号通过；SGEG 删除先于范围收缩。
 
 ### R0.5：SGEG syscall 全部退役
+**状态**：[~]（0.1 后置；触发条件见节首）
 
 - 删除 32 条 `SYS_SGEG_*` 的常量、dispatch、用户库 wrapper、测试与文档引用。
 - 保留内核内部四原语：主体标签、客体标签、转移规则、判定；判定点收敛到 `vfs_open_internal` 的 `resolve → authorize → publish`。
@@ -155,18 +158,21 @@ SGEG 的能力不靠 syscall 命名空间表达，而是靠内核内部机制：
 - 出口：`rg "SYS_SGEG_" src host-tests` 零命中；ABI 边界测试改为“未知私有号 fail-closed”；SGEG 功能测试改走文件语义/内核钩子。
 
 ### R1：低风险系统管理重复项
+**状态**：[~]（0.1 后置；触发条件见节首）
 
 - 先迁 `SYS_SGEG_REBOOT`、`GETHOSTNAME` / `SETHOSTNAME`、`PROC_LIST`、`PROC_SETPRI`、`PROC_CPUTIME`。
 - 每条腿：Linux 原生路径落地 → 用户调用方切换 → host/集成测试 → 删私有 dispatch 与常量。
 - 这批不碰设备与网络，验证成本最低，适合作为退役样板。
 
 ### R2：存储、显示、固件
+**状态**：[~]（0.1 后置；触发条件见节首）
 
 - 先补 Linux 原生面：块设备 `ioctl`、fbdev `/dev/fb0`、sysfs firmware class。
 - 再把 `install` / `fbterm` / 固件加载调用方切过去，最后删私有号。
 - 这批依赖设备模型与 VFS 布局，工作量大于 R1。
 
 ### R2.5：EGFS 控制面与可移植性
+**状态**：[~]（0.1 后置；触发条件见节首）
 
 - 先定 EGFS 控制面 UAPI（建议文件/目录 `ioctl`）与快照语义。
 - 实现 EGFS 核心的 OS 适配边界：块设备、VFS、时钟、随机、锁；清掉对 SGEG / FREG 的硬依赖。
@@ -174,6 +180,7 @@ SGEG 的能力不靠 syscall 命名空间表达，而是靠内核内部机制：
 - 控制面落地后，删 `EG_SNAPSHOT_*` 四个私有号；EGFS 不保留任何 EG 私有 syscall。
 
 ### R3：网络、资源、调试、安全
+**状态**：[~]（0.1 后置；触发条件见节首）
 
 - netlink、cgroupfs、io_uring、efivarfs、TPM、tracefs 逐组落地。
 - `EG_CET`、`EG_PM`、`EG_TIMESYNC` 先做 syscall / sysfs 等价，再退役。
@@ -185,6 +192,7 @@ SGEG 的能力不靠 syscall 命名空间表达，而是靠内核内部机制：
 - 过渡 fallback 已移除：`execve` 的 `\0asm` 派发唯一指向用户态 `/bin/wasmrun`；F9 零抑制复核通过。
 
 ### R5：legacy 31
+**状态**：[~]（0.1 后置；触发条件见节首）
 
 - 用户库完成 Linux aarch64 公开号迁移后，删除 `PRIVATE_LEGACY_BASE` 回退映射。
 - 外部 Linux 程序不得依赖任何 legacy 私有号。
