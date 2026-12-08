@@ -1048,6 +1048,46 @@ fn test_audit_sh_lockbud_leg_separates_missing_tool_from_findings() {
     );
 }
 
+/// R1-6 结构锁: 发布证据模式必须把「零读数腿」从黄字台账变成失败.
+///
+/// 病灶: P-47 把未执行腿单列成台账, 但 `skip_leg` 不改退出码 —— 缺 QEMU 的机器上
+/// `ci/audit.sh full` 仍可 EXIT=0, 发布证据若直接引用这次「全绿」, 就等于把从未
+/// 执行的腿计为通过. R1-6 要求缺工具必须显式标注「未验证」且不得计入通过.
+///
+/// 三条判据:
+/// ① 脚本头部给出 `AUDIT_RELEASE=1` 的发布证据用法;
+/// ② 模式变量有缺省值 (缺省不阻断开发机, 与 P-55 乙 对 QEMU 的裁定同语义);
+/// ③ `report_unexecuted_legs` 在模式开启且台账非零时走 `err` (只打印不退出 ⇒ 红).
+#[test]
+fn test_r16_release_mode_rejects_skipped_legs() {
+    let sh = read(AUDIT_SH);
+    assert!(
+        sh.contains("#       AUDIT_RELEASE=1 ./ci/audit.sh full"),
+        "ci/audit.sh 头部未给出发布证据模式用法 —— R1-6 的执行入口不可发现"
+    );
+    assert!(
+        sh.contains("AUDIT_RELEASE=\"${AUDIT_RELEASE:-0}\""),
+        "发布证据模式缺少缺省值 —— 开发机上的 full 会被误伤, 或模式开关无法关闭"
+    );
+
+    let start = sh
+        .find("report_unexecuted_legs() {")
+        .unwrap_or_else(|| panic!("ci/audit.sh 缺少未执行腿台账函数 (R1-6 失去执法点)"));
+    let rest = &sh[start..];
+    let end = rest
+        .find("\n}\n")
+        .unwrap_or_else(|| panic!("未执行腿台账函数没有闭合 —— 结构锁无法定位函数体"));
+    let body = &rest[..end];
+    assert!(
+        body.contains("AUDIT_RELEASE") && body.contains("AUDIT_SKIPPED_COUNT"),
+        "未执行腿台账函数未把发布证据模式与跳过计数关联"
+    );
+    assert!(
+        body.contains("err \"发布证据模式"),
+        "发布证据模式下跳过腿仍未失败 —— 零读数腿会重新混进「全绿」"
+    );
+}
+
 /// P-48 结构锁 (甲＋丙): 门槛 3 的**档位判据**必须单源, 且脚本自述不得宣称已退役的工具.
 ///
 /// 病灶: `ci/audit.sh` 缺省档 = quick 而 quick 到步骤 2c 即退出; `Makefile.ci` 的 `ci-audit`

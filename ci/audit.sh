@@ -4,6 +4,7 @@
 #         src/rust 壳 / edgine-abi 四树, 含 feature 维) + rustfmt
 #         + audit_*.py 审计腿群 + Lockbud 死锁扫描 + QEMU 真实启动 (full 档)
 # 用法: ./ci/audit.sh [quick|full]   (缺省档 = quick)
+#       AUDIT_RELEASE=1 ./ci/audit.sh full   (发布证据模式: 任一腿零读数即失败)
 #
 # - quick: 步骤 0.5a–0.5n 审计腿群 + 1 双架构 check + 2/2b clippy (2 内核双架构 + 四树 pedantic
 #           扩围, 2b feature 维) + 2c rustfmt, 到 2c 后即退出
@@ -32,6 +33,11 @@ PROJECT_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$PROJECT_ROOT"
 
 MODE="${1:-quick}"
+
+# R1-6 发布证据模式: 缺省保持开发机可用 (P-55 乙: 缺 QEMU 仍可跑其余腿, 只记账不阻断),
+# 但发布证据不得把「未执行」读成「通过」. AUDIT_RELEASE=1 时任一腿零读数 ⇒ exit 1,
+# 由 report_unexecuted_legs 在两个档位出口统一判定 (不另设第二张 skip 台账).
+AUDIT_RELEASE="${AUDIT_RELEASE:-0}"
 
 # 构建模式显式化 (方案 B): 裸机构建显式注入 build-std (src/rust/.cargo/config.toml
 # 已删全局 [unstable] build-std). 避免 cwd 隐式加载 — src/rust 目录内 host-target
@@ -169,6 +175,13 @@ report_unexecuted_legs() {
     else
         echo -e "${YELLOW}━━━ 本轮因环境缺失未执行腿数: ${AUDIT_SKIPPED_COUNT} —— 以下腿零读数, 不可当作已验证 ━━━${NC}"
         printf '%s' "$AUDIT_SKIPPED_LEGS"
+    fi
+    # R1-6: 发布证据模式下, 零读数腿不再只是黄字台账 —— 它必须改变退出码.
+    if [ "$AUDIT_RELEASE" = "1" ]; then
+        if [ "$AUDIT_SKIPPED_COUNT" -ne 0 ]; then
+            err "发布证据模式: ${AUDIT_SKIPPED_COUNT} 条腿零读数 —— 不得计入通过 (R1-6)"
+        fi
+        ok "发布证据模式: 全部腿均有读数 (AUDIT_RELEASE=1)"
     fi
 }
 
