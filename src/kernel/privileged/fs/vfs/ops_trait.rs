@@ -60,6 +60,20 @@ pub trait VfsOps: Send + Sync {
         None
     }
 
+    /// 把 `pid` 登记到 `fd` 对应的对象级唤醒源 (管道端点队列 / 对象 token / fd 槽).
+    ///
+    /// 供 `epoll_wait` 在挂入实例等待队列时一并登记: 否则管道写端等其他 fd
+    /// 上的 I/O 只会唤醒对象队列, 按裸 fd 号匹配的 `epoll_pwake` 找不到监听方.
+    /// 返回 `true` 表示至少登记到一处唤醒源.
+    fn fd_wait_register(&self, _fd: i32, _pid: u32) -> bool {
+        false
+    }
+
+    /// 撤销 `pid` 在对象级唤醒源上的全部登记 (管道队列等按 pid 清理).
+    ///
+    /// 与 [`VfsOps::fd_wait_register`] 配对; 默认无人登记时为空操作.
+    fn fd_wait_unregister(&self, _pid: u32) {}
+
     /// 按 `OpenFile` handle 查询非 inode 承载对象的 poll 就绪位.
     ///
     /// 供 epoll 在 dup 别名或原 fd 已关闭但 `OpenFile` 仍存活时求值; 返回

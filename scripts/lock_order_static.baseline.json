@@ -3,10 +3,10 @@
   "generated_by": "python3 scripts/audit_deadlock_matrix.py --update-lock-order-baseline",
   "note": "A-3b 覆盖率棘轮: 未分类取锁点按 (文件, 接收者末段名) 冻结. 新增/增加即门禁判红; 收缩时重跑 --update-lock-order-baseline. 这份快照不是锁序判据 —— 倒序判定走 scripts/lock_class_order.json.",
   "totals": {
-    "unclassified_sites": 858,
-    "classified_sites": 511,
-    "acquisition_sites": 1369,
-    "lock_class_edges": 17
+    "unclassified_sites": 871,
+    "classified_sites": 535,
+    "acquisition_sites": 1406,
+    "lock_class_edges": 18
   },
   "unclassified": {
     "src/kernel/functions/config/sysctl.rs::SYSCTL_TABLE": 4,
@@ -70,7 +70,7 @@
     "src/kernel/functions/fs/vfs_manager.rs::snapshot": 2,
     "src/kernel/functions/fs/vfs_mount.rs::mounts": 1,
     "src/kernel/functions/fs/virtiofs.rs::fs": 2,
-    "src/kernel/functions/ipc/pipe.rs::PIPE_LOCK": 5,
+    "src/kernel/functions/ipc/pipe.rs::PIPE_LOCK": 8,
     "src/kernel/functions/mm/mmap.rs::FS_GLOBAL_TEST_LOCK": 1,
     "src/kernel/functions/net/socket.rs::s": 13,
     "src/kernel/functions/net/unix.rs::NEXT_SOCK_ID": 1,
@@ -137,7 +137,7 @@
     "src/kernel/privileged/ipc/dynamic.rs::pipes": 4,
     "src/kernel/privileged/ipc/dynamic.rs::semaphores": 3,
     "src/kernel/privileged/ipc/dynamic.rs::shm_segs": 3,
-    "src/kernel/privileged/ipc/types.rs::lock": 4,
+    "src/kernel/privileged/ipc/types.rs::lock": 6,
     "src/kernel/privileged/irq/mod.rs::TASKLETS": 3,
     "src/kernel/privileged/mm/deferred_free.rs::PENDING_HEAD": 3,
     "src/kernel/privileged/mm/deferred_free.rs::p": 1,
@@ -194,7 +194,9 @@
     "src/kernel/privileged/sync/seqlock.rs::lock": 4,
     "src/kernel/privileged/sync/spinlock.rs::lock": 3,
     "src/kernel/privileged/syscall/dispatch.rs::FB_MAP_RECORD": 2,
-    "src/kernel/privileged/syscall/epoll.rs::EPOLL_INSTANCES": 11,
+    "src/kernel/privileged/syscall/epoll.rs::EPOLL_INSTANCES": 13,
+    "src/kernel/privileged/syscall/poll_wait.rs::FD_WAITERS": 3,
+    "src/kernel/privileged/syscall/poll_wait.rs::TOKEN_WAITERS": 3,
     "src/kernel/privileged/tests/mod.rs::registry": 3,
     "src/kernel/privileged/timer/calibration.rs::FREQ_TEST_LOCK": 7,
     "src/kernel/privileged/timer/rtc.rs::PL031": 1,

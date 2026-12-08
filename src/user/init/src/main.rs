@@ -18,6 +18,11 @@ use userlib::sys::{
     shutdown, socket, tgkill, timerfd_create, timerfd_settime, wait_pid, wait_pid_status,
     wait_pid_status_nohang,
 };
+// LC-0-d: 事件等待 `[COMPAT]` 探针用的 select/pselect6/epoll 封装.
+use userlib::sys::{
+    EPOLLIN, EpollEvent, FdSet, Timeval, epoll_create1, epoll_ctl_add, epoll_wait, pselect6_read,
+    select_read,
+};
 // 仅 x86_64 探针用到的匿名映射标志; aarch64 无 MM-01 e2e 腿, 分列以免未用导入告警.
 #[cfg(target_arch = "x86_64")]
 use userlib::sys::{MAP_ANONYMOUS, MAP_PRIVATE};
@@ -124,6 +129,8 @@ pub extern "C" fn _start() -> ! {
     // uaccess 只读指针回归: clone 的 TID 回写目标若在 .text 只读页, 必须返回 EFAULT,
     // 不能把核态写保护故障升级成 panic/停机 (UEFI CR0.WP=1 下的 U-1 根因回归锁).
     uaccess_probe();
+    // LC-0-d: 事件等待语义 `[COMPAT]` 端到端腿 (双架构同一入口).
+    compat_probe();
     // 第一次 fork：子进程立即退出，父进程 wait4 收割 —— 收割路径 `remove_and_free`
     // 使 `Process::drop` 运行并销毁其地址空间 (走 destroy_page_table)，该批待释放帧
     // 必然滞留 pending 链（远程核尚未追平代），父进程继续执行
@@ -1468,6 +1475,328 @@ fn uaccess_probe() {
 extern "C" fn uaccess_ro_child(_arg: u64) {
     proc_exit(0);
 }
+
+// ============================================================
+// LC-0-d: `[COMPAT]` 事件等待端到端探针
+// ============================================================
+
+/// `[COMPAT]` 事件等待探针 — 四个入口 × 四类语义.
+///
+/// - 正超时: 空管道读端上 `poll/select/pselect6/epoll_wait` 必须落在窗口内返 0;
+/// - 事件先到: 写入字节后立即返 1 (epoll 用延迟写子进程覆盖"睡后才就绪");
+/// - 零超时: 无事件立即返 0;
+/// - 信号中断: 子进程 `tgkill(SIGUSR1)` 打断 `poll(-1 等价的长超时)` 返 `EINTR`.
+///
+/// 任一腿失败打印 `[COMPAT] FAIL: <tag>`, 全过打印单行 `[COMPAT] PASS`;
+/// `scripts/qemu_boot_test.sh` 对两类标记做 fail-closed 断言.
+fn compat_probe() {
+    let poll_ok = compat_poll_leg();
+    let select_ok = compat_select_leg();
+    let pselect_ok = compat_pselect_leg();
+    let epoll_ok = compat_epoll_leg();
+    let eintr_ok = compat_eintr_leg();
+    if poll_ok && select_ok && pselect_ok && epoll_ok && eintr_ok {
+        println("[COMPAT] PASS: poll/select/pselect6/epoll timeout+ready+EINTR");
+    }
+}
+
+/// 探针失败单行输出: 标记 + 失败标签 + 返回码 + 已耗毫秒.
+fn compat_fail(tag: &str, rc: i32, elapsed: i64) {
+    print("[COMPAT] FAIL: ");
+    print(tag);
+    print(" rc=");
+    print_dec(i64::from(rc));
+    print(" ms=");
+    print_dec(elapsed);
+    print_char(b'\n');
+}
+
+/// 建一对管道; 失败返回 `None`.
+fn compat_pipe() -> Option<(i32, i32)> {
+    let mut fds = [0i32; 2];
+    if pipe_create(&mut fds) != 0 {
+        return None;
+    }
+    Some((fds[0], fds[1]))
+}
+
+/// 自 `start` 起的毫秒差; 时钟不可读时 `-1`.
+fn compat_elapsed(start: u64) -> i64 {
+    monotonic_ms().map_or(-1, |now| {
+        i64::try_from(now.saturating_sub(start)).unwrap_or(i64::MAX)
+    })
+}
+
+/// 超时窗口判据: 下界挡住"立即返回", 上界挡住"没睡/睡死".
+fn compat_in_window(elapsed: i64, min: i64, max: i64) -> bool {
+    elapsed >= min && elapsed <= max
+}
+
+/// 置 `fd_set` 的 fd 位 (`fd >= 64` 时跨字).
+fn compat_fd_set_bit(set: &mut FdSet, fd: i32) {
+    let Ok(index) = usize::try_from(fd) else {
+        return;
+    };
+    let word = index / 64;
+    let bit = u32::try_from(index % 64).unwrap_or(0);
+    if let Some(slot) = set.get_mut(word) {
+        *slot |= 1u64 << bit;
+    }
+}
+
+/// `fd_set` 的 fd 位是否仍置位.
+fn compat_fd_set_has(set: &FdSet, fd: i32) -> bool {
+    let Ok(index) = usize::try_from(fd) else {
+        return false;
+    };
+    let bit = u32::try_from(index % 64).unwrap_or(0);
+    set.get(index / 64)
+        .is_some_and(|word| (word >> bit) & 1 == 1)
+}
+
+/// poll 腿: 正超时 / 零超时 / 事件先到.
+fn compat_poll_leg() -> bool {
+    let Some((read_fd, write_fd)) = compat_pipe() else {
+        compat_fail("poll-pipe", -1, -1);
+        return false;
+    };
+    let mut fds = [PollFd {
+        fd: read_fd,
+        events: POLLIN,
+        revents: 0,
+    }];
+    let Some(start) = monotonic_ms() else {
+        compat_fail("poll-clock", -1, -1);
+        return false;
+    };
+    let timeout_rc = poll(&mut fds, 40);
+    let elapsed = compat_elapsed(start);
+    if timeout_rc != 0 || !compat_in_window(elapsed, 20, 500) {
+        compat_fail("poll-timeout", timeout_rc, elapsed);
+        return false;
+    }
+    let zero_rc = poll(&mut fds, 0);
+    if zero_rc != 0 {
+        compat_fail("poll-zero", zero_rc, compat_elapsed(start));
+        return false;
+    }
+    if fs_write(write_fd, b"x") != 1 {
+        compat_fail("poll-write", -1, -1);
+        return false;
+    }
+    let ready_rc = poll(&mut fds, 0);
+    if ready_rc != 1 || fds[0].revents & POLLIN == 0 {
+        compat_fail("poll-ready", ready_rc, compat_elapsed(start));
+        return false;
+    }
+    let _ = fs_close(read_fd);
+    let _ = fs_close(write_fd);
+    true
+}
+
+/// select 腿: 正超时(位图必须被清零) / 事件先到(位图必须保留).
+fn compat_select_leg() -> bool {
+    let Some((read_fd, write_fd)) = compat_pipe() else {
+        compat_fail("select-pipe", -1, -1);
+        return false;
+    };
+    let mut set: FdSet = [0u64; 16];
+    compat_fd_set_bit(&mut set, read_fd);
+    let mut timeout = Timeval {
+        tv_sec: 0,
+        tv_usec: 40_000,
+    };
+    let Some(start) = monotonic_ms() else {
+        compat_fail("select-clock", -1, -1);
+        return false;
+    };
+    let timeout_rc = select_read(read_fd + 1, &mut set, &mut timeout);
+    let elapsed = compat_elapsed(start);
+    if timeout_rc != 0 || !compat_in_window(elapsed, 20, 500) || compat_fd_set_has(&set, read_fd) {
+        compat_fail("select-timeout", timeout_rc, elapsed);
+        return false;
+    }
+    if fs_write(write_fd, b"s") != 1 {
+        compat_fail("select-write", -1, -1);
+        return false;
+    }
+    compat_fd_set_bit(&mut set, read_fd);
+    let mut zero = Timeval {
+        tv_sec: 0,
+        tv_usec: 0,
+    };
+    let ready_rc = select_read(read_fd + 1, &mut set, &mut zero);
+    if ready_rc != 1 || !compat_fd_set_has(&set, read_fd) {
+        compat_fail("select-ready", ready_rc, compat_elapsed(start));
+        return false;
+    }
+    let _ = fs_close(read_fd);
+    let _ = fs_close(write_fd);
+    true
+}
+
+/// pselect6 腿: 正超时 / 事件先到 (第 6 参 NULL, 不替换掩码).
+fn compat_pselect_leg() -> bool {
+    let Some((read_fd, write_fd)) = compat_pipe() else {
+        compat_fail("pselect-pipe", -1, -1);
+        return false;
+    };
+    let mut set: FdSet = [0u64; 16];
+    compat_fd_set_bit(&mut set, read_fd);
+    let timeout = Timespec {
+        tv_sec: 0,
+        tv_nsec: 40_000_000,
+    };
+    let Some(start) = monotonic_ms() else {
+        compat_fail("pselect-clock", -1, -1);
+        return false;
+    };
+    let timeout_rc = pselect6_read(read_fd + 1, &mut set, &timeout);
+    let elapsed = compat_elapsed(start);
+    if timeout_rc != 0 || !compat_in_window(elapsed, 20, 500) || compat_fd_set_has(&set, read_fd) {
+        compat_fail("pselect-timeout", timeout_rc, elapsed);
+        return false;
+    }
+    if fs_write(write_fd, b"p") != 1 {
+        compat_fail("pselect-write", -1, -1);
+        return false;
+    }
+    compat_fd_set_bit(&mut set, read_fd);
+    let zero = Timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    let ready_rc = pselect6_read(read_fd + 1, &mut set, &zero);
+    if ready_rc != 1 || !compat_fd_set_has(&set, read_fd) {
+        compat_fail("pselect-ready", ready_rc, compat_elapsed(start));
+        return false;
+    }
+    let _ = fs_close(read_fd);
+    let _ = fs_close(write_fd);
+    true
+}
+
+/// epoll 腿: 正超时 / 延迟事件(子进程睡 25ms 后写管道 → 必须被唤醒).
+fn compat_epoll_leg() -> bool {
+    let Some((read_fd, write_fd)) = compat_pipe() else {
+        compat_fail("epoll-pipe", -1, -1);
+        return false;
+    };
+    let epfd = epoll_create1(0);
+    if epfd < 0 {
+        compat_fail("epoll-create", epfd, -1);
+        return false;
+    }
+    let event = EpollEvent {
+        events: EPOLLIN,
+        data: 0xC0DE_1234,
+    };
+    if epoll_ctl_add(epfd, read_fd, &event) != 0 {
+        compat_fail("epoll-ctl", -1, -1);
+        return false;
+    }
+    let mut out = [EpollEvent { events: 0, data: 0 }; 2];
+    let Some(start) = monotonic_ms() else {
+        compat_fail("epoll-clock", -1, -1);
+        return false;
+    };
+    let timeout_rc = epoll_wait(epfd, &mut out, 40);
+    let elapsed = compat_elapsed(start);
+    if timeout_rc != 0 || !compat_in_window(elapsed, 20, 500) {
+        compat_fail("epoll-timeout", timeout_rc, elapsed);
+        return false;
+    }
+
+    let child = fork();
+    if child == 0 {
+        let delay = Timespec {
+            tv_sec: 0,
+            tv_nsec: 25_000_000,
+        };
+        let _ = nanosleep(&delay);
+        let _ = fs_write(write_fd, b"e");
+        proc_exit(0);
+    }
+    let Ok(child_pid) = i32::try_from(child) else {
+        compat_fail("epoll-fork", -1, -1);
+        return false;
+    };
+    let delayed_start = monotonic_ms().unwrap_or(0);
+    let ready_rc = epoll_wait(epfd, &mut out, 300);
+    let delayed_elapsed = compat_elapsed(delayed_start);
+    let _ = wait_pid(child_pid);
+    let flags = out[0].events;
+    let user_data = out[0].data;
+    if ready_rc != 1
+        || flags & EPOLLIN == 0
+        || user_data != 0xC0DE_1234
+        || !compat_in_window(delayed_elapsed, 5, 400)
+    {
+        compat_fail("epoll-ready", ready_rc, delayed_elapsed);
+        return false;
+    }
+    let _ = fs_close(read_fd);
+    let _ = fs_close(write_fd);
+    true
+}
+
+/// EINTR 腿: 子进程 30ms 后 `tgkill(SIGUSR1)` 打断父进程的长超时 `poll`.
+fn compat_eintr_leg() -> bool {
+    const SIG_EINTR: i32 = 10; // SIGUSR1
+    let Some((read_fd, write_fd)) = compat_pipe() else {
+        compat_fail("eintr-pipe", -1, -1);
+        return false;
+    };
+    if rt_sigaction(SIG_EINTR, compat_sig_handler as *const () as u64) != 0 {
+        compat_fail("eintr-sigaction", -1, -1);
+        return false;
+    }
+    let (Ok(tgid), Ok(thread_id)) = (i32::try_from(getpid()), i32::try_from(gettid())) else {
+        compat_fail("eintr-ids", -1, -1);
+        return false;
+    };
+    let child = fork();
+    if child == 0 {
+        let delay = Timespec {
+            tv_sec: 0,
+            tv_nsec: 30_000_000,
+        };
+        let _ = nanosleep(&delay);
+        let _ = tgkill(tgid, thread_id, SIG_EINTR);
+        proc_exit(0);
+    }
+    let Ok(child_pid) = i32::try_from(child) else {
+        compat_fail("eintr-fork", -1, -1);
+        return false;
+    };
+    let mut fds = [PollFd {
+        fd: read_fd,
+        events: POLLIN,
+        revents: 0,
+    }];
+    let Some(start) = monotonic_ms() else {
+        compat_fail("eintr-clock", -1, -1);
+        return false;
+    };
+    let rc = poll(&mut fds, 300);
+    let elapsed = compat_elapsed(start);
+    let _ = wait_pid(child_pid);
+    if rc != -4 || !compat_in_window(elapsed, 5, 400) {
+        compat_fail("eintr-poll", rc, elapsed);
+        return false;
+    }
+    // 中断后同一 fd 必须还能正常做非阻塞扫描 (等待登记已回滚).
+    if poll(&mut fds, 0) != 0 {
+        compat_fail("eintr-repoll", -1, compat_elapsed(start));
+        return false;
+    }
+    let _ = fs_close(read_fd);
+    let _ = fs_close(write_fd);
+    true
+}
+
+/// EINTR 腿的空处理器 (只让信号"可投递", 不改变等待结论).
+extern "C" fn compat_sig_handler(_signum: i32) {}
 
 fn timerfd_probe() {
     let fd = timerfd_create(CLOCK_MONOTONIC, 0);

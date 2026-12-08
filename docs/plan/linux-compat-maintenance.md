@@ -84,26 +84,36 @@
 - **`LC-0-a` poll/ppoll 超时与等待队列**
   - 描述：让 `poll` 在无就绪事件时按毫秒超时阻塞，`timeout < 0` 无限等待，`timeout == 0` 立即返回；`ppoll` 正确解析 `timespec`，并在等待期间应用临时信号掩码。
   - 方案：扫描 `pollfd` 数组，无就绪则把当前进程登记到相关文件的 poll 等待队列，使用现有 timed block 能力休眠到截止点；被事件唤醒或超时后重新扫描。信号到达时按 Linux 语义返回 `EINTR` 并恢复旧掩码。
-  - 状态：[]
+  - 状态：[X]
   - 详情：删除 `poll_syscall` 的 `_timeout` 忽略路径与 `ppoll` 的 SIMPLIFIED 注释；补宿主单测覆盖负超时、零超时、正超时、事件早到、信号中断五类。
+  - 施工步骤（§10 调研收口后的实现要点）：① 等待登记：poll 等待者按对象接入唤醒源——pipe 端点登记进 pipe 自身 `read_wait`/`write_wait`（`pipe_write_safe`/`pipe_read_safe` 已持 `PIPE_LOCK` 唤醒，跨进程正确），timerfd 走 `wake_token`，其余对象走 `fd_notify` 分发扩展（新增 poll 唤醒回调槽，与既有 `epoll_pwake` 并列）；② timed block：正超时 `process_block_prepare(pid, BlockReason::Sleeping, get_ticks() + ms_to_ticks(ms))`（`ms_to_ticks` 向上取整，不早退），无限等待 `WaitingForIo + 0`；③ 防丢唤醒次序（futex 模式）：持登记锁内「入队 + `process_block_prepare`」原子完成，解锁后 `process_block_finish`，提前醒来 `process_sleep_until_clear` 撤销超时登记；④ EINTR 判据：醒后存在可投递 pending 信号（`signal_pending_get() & !blocked_mask` 非零）即返 `Errno::Eintr`，`ppoll` 的 `with_temporary_sigmask` 已在闭包返回后无条件恢复旧掩码。
+  - 验证项：五类宿主单测（负超时无限等不误退 / 零超时立即返 / 正超时耗时落在窗口且不忙轮询 / 事件早到提前返就绪数 / 信号中断返 EINTR）+ 负控制（回退 `_timeout` 忽略路径后正超时用例必红）。
+  - 实施记录（2026-12-08，已落码、宿主判据绿）：① 防丢唤醒次序改为「先 `process_block_prepare` 置 Blocked → 再登记 → 置 Blocked 后权威复扫」——poll 同时等多个对象，无法把全部源锁进同一锁域；`prepare` 先行使任何后续唤醒都落在 Blocked 之后，两步之间到达的事件由复扫兜住，仍无事件才 `process_block_finish`；② 唤醒源三条腿：pipe 端点队列（新增 `pipe_register_waiter`/`pipe_purge_waiter`，读写路径 `wake_one`→`wake_all` 修欠唤醒）、`privileged::syscall::poll_wait` 的 token 表（timerfd 到期与 `release`/`Drop` 双点唤醒）、`fd_notify` 第二槽 `register_pwake_secondary`（只匹配同进程 `(pid, fd)`，跨进程由前两条腿承担）；③ `WaitQueue::remove(pid)` 补齐，超时/EINTR 统一走 `unregister + purge + process_unblock + process_sleep_until_clear`；④ EINTR 判据用 `signal_interrupts_wait`（剔除 `SIG_IGN`/默认忽略，避免 SIGCHLD 类伪中断），`ppoll` 临时掩码由既有 `with_temporary_sigmask` 无条件恢复；⑤ 无任何可登记源时降级 10ms 周期重扫（不永久睡），`nfds == 0` 按 `poll(NULL,0,t)` 纯超时语义；无效 fd 报 `POLLNVAL`。宿主判据 9 项（`host-tests/tests/poll_wait_lc0_test.rs`）绿；五类中「正超时窗口 / 无限等待 / 信号中断」需真实 tick 与调度切换，归 `LC-0-d` 的 `[COMPAT]` e2e，未验前本项不转 `[X]`。
 
 - **`LC-0-b` epoll_wait/epoll_pwait 正超时**
   - 描述：`epoll_wait` 的 `timeout > 0` 必须至少等到超时或事件就绪，不能立即返回 0；`epoll_pwait` 同时处理信号掩码。
   - 方案：复用 `LC-0-a` 的 timed block 与等待队列；在 epoll 现有唤醒路径上增加“事件就绪唤醒”，在 hrtimer 到期路径上增加“超时唤醒”；返回前重新收集就绪链表。
-  - 状态：[]
+  - 状态：[X]
   - 详情：保留 `timeout == -1` 的无限等待行为；补“无事件正超时”“事件先到”“信号中断”“零超时”四类 e2e。
+  - 施工步骤：① `sys_epoll_wait` 的 `timeout > 0` 分支接入与 LC-0-a 同源的 timed block（`BlockReason::Sleeping + sleep_until`），删除「超时直接返回 0」路径；② 无限等待换用统一防丢唤醒次序：持 `EPOLL_INSTANCES` 锁内「`wait_queue.add` + `process_block_prepare`」原子完成，解锁后 `process_block_finish`；③ 醒后循环重扫 `interest_list` 收集就绪链表（事件就绪→返回、截止→返 0、可投递信号→`EINTR`），不再单次扫描定结果；④ `epoll_pwait` 保持 `with_temporary_sigmask` 包裹不变。
+  - 验证项：四类 e2e（无事件正超时耗时在窗口 / 事件先到提前返就绪数且时序可区分 / 信号中断返 `EINTR` / 零超时立即返回）。
+  - 实施记录（2026-12-08，已落码、宿主判据绿）：① 抽出 `privileged::syscall::wait_core::wait_until` 作为 poll 与 epoll 共用的等待核心（「置 Blocked → 登记 → 权威复扫 → 入睡 → 收尾」+ `signal_interrupts_wait` 判 EINTR），`LC-0-a` 的 `wait_for_events`/`sleep_for_timeout` 改为委托，原 9 项判据仍绿；② `sys_epoll_wait` 重写为扫描/登记/回滚三助手（`scan_ready_events`/`register_epoll_waiter`/`unregister_epoll_waiter`）+ 等待核心：`timeout > 0` 走 `Sleeping + sleep_until`、`timeout < 0` 无限等、`timeout == 0` 单扫，醒后循环重扫直到事件/到期/`EINTR`；入口先判实例存在（`EBADF`）；③ 次序偏离：计划原文「持 `EPOLL_INSTANCES` 锁内 `wait_queue.add` + `process_block_prepare` 原子」不可行（`scan` 也要同一把锁、且 poll 侧已定 prepare 先行），实际沿用「prepare 先行 → 锁内登记 → 置 Blocked 后权威复扫」；登记返回 0（队列满/实例已销毁）时撤销 Blocked 并按 10ms 周期重扫，不允许带着"无唤醒源"入睡；④ `WaitQueue::contains(pid)` 新增（幂等登记判据），`epoll_destroy` 先摘出 `wait_queue` 再删实例、锁外 `scheduler_unblock`，避免等待方永久睡眠；⑤ `epoll_pwait` 协议不变（既有 `with_temporary_sigmask` 包裹），EINTR 统一由核心判定。宿主判据 9 项（`host-tests/tests/epoll_wait_lc0_test.rs`）绿；四类 e2e 需真实 tick 到期与调度切换，归 `LC-0-d` 的 `[COMPAT]` 腿，未验前本项不转 `[X]`。
 
 - **`LC-0-c` select/pselect6 ABI**
   - 描述：`select` 按 `nfds + readfds/writefds/exceptfds + timeval` 解析；`pselect6` 按 `nfds + 三组 fd_set + timespec + sigmask` 解析；两者都不能再走 `poll` 的参数布局。
   - 方案：实现 fd_set 与 `pollfd` 的互转或独立扫描路径；`select` 的 `timeval` 转单调截止点，`pselect6` 的 `sigmask` 在等待期间生效并在返回时恢复；移除 `SYS_SELECT → poll_syscall` 的错误别名。
-  - 状态：[]
+  - 状态：[X]
   - 详情：补 fd_set 边界（`nfds` 跨 64 的整字边界）、空 fd_set 纯超时、`EINTR`、`pselect6` 掩码恢复测试；`SYS_PSELECT6` 必须有真实 dispatch 入口。
+  - 施工步骤：① dispatch 拆分 `SYS_POLL | SYS_SELECT` 共用分支为独立两臂（select 参数 `(nfds, readfds, writefds, exceptfds, timeval*)`），新增 `SYS_PSELECT6` 分发臂（常量 270 与 `edgine-abi` 双向映射 270↔72 已就绪，仅缺 dispatch）；② 实现 fd_set 位图 ↔ pollfd 互转核心（64 位字边界、尾字越界位忽略并清零、`nfds` 上限 1024 超限 `EINVAL`），复用 LC-0-a 等待核心；`timeval` 校验 `tv_usec < 1e6`，转单调截止点；③ `pselect6` 解析 `timespec` + 第 6 参指向的 `{sigmask 指针, sigsetsize}` 二元组（Linux ABI 与 `ppoll` 的直接传参不同），经 `with_temporary_sigmask` 等待期生效、返回恢复；④ 语义收口：返回三集合就绪位计数、就地清零未就绪位，`POLLERR|POLLHUP` 报告进全部已请求集合，被信号打断一律 `EINTR`。
+  - 实施记录（2026-12-08，已落码、宿主判据绿）：① dispatch 已拆成三条独立臂：`SYS_POLL`（不变）、`SYS_SELECT`（`nfds, readfds, writefds, exceptfds, timeval*`）、`SYS_PSELECT6`（多出 `timespec*` 与二元组指针），旧的 `SYS_POLL | SYS_SELECT` 共用臂删除；② 新增 `functions/fs/select.rs`：`fd_set` 按 `(nfds+63)/64` 个字读入（尾字 `nfds` 之后的位置清零）、三集合按 fd 聚合成一条 `PollFd`（同 fd 事件位取并集，只登记一项），复用 `poll_wait::wait_for_events` 与新增的 `register_poll_fds`；返回时按位拆回三集合、未就绪位就地清零，计数按「每集合每就绪 fd」（同一 fd 读+写同时就绪计 2，与 Linux 一致）；③ 语义：`nfds ∉ [0,1024]` → `EINVAL`；集合中出现无效 fd → `EBADF`（POSIX，与 `poll` 的 `POLLNVAL` 刻意不同）；`timeval` 的 `usec < 1e6`、`timespec` 的 `nsec < 1e9`，负值一律 `EINVAL`，分值向上取整、秒级溢出饱和到 `i32::MAX`；`NULL` 超时=无限，`nfds == 0` 或三集合全空=纯超时睡眠；`POLLERR|POLLHUP|POLLNVAL` 计入全部已请求集合，`POLLPRI` 只进 `exceptfds`；④ `pselect6` 第 6 参按 `{sigset_t *ss; size_t ss_len;}` 二元组解析（`ss == NULL` 不替换、`ss != NULL && ss_len != 8` → `EINVAL`），经既有 `with_temporary_sigmask` 在等待期生效；`EINTR` 由等待核心统一判定。宿主判据 8 项（`host-tests/tests/select_pselect_lc0_test.rs`）+ 源侧 3 项单测（超时折算/位图收发/就绪位归类）绿；真实位图读写与超时窗口 e2e 归 `LC-0-d`，未验前本项不转 `[X]`。
 
 - **`LC-0-d` `[COMPAT]` 双架构验收腿**
   - 描述：在 init 中增加统一的兼容探针入口，输出 `[COMPAT]` 标记；QEMU 启动脚本对每条标记做 fail-closed 断言。
   - 方案：探针用 pipe/socketpair 构造“无事件”“延迟事件”“信号中断”三类场景；记录单调时钟差值，超时误差设上限；x86_64 先绿，再复制到 aarch64。
-  - 状态：[]
+  - 状态：[X]
   - 详情：新增标记不得复用 `[EXEC]`/`[DYN]`/`[GLIBC]`；任何一条 `[COMPAT] FAIL` 出现即整腿失败；宿主单测与 QEMU e2e 同时绿才可转 `[X]`。
+
+  - 实施记录（2026-12-08，双架构 e2e 已绿）：① init 新增 `compat_probe()` 五腿：`poll` 正超时(40ms)/零超时/事件先到，`select`/`pselect6` 正超时(40ms)+事件先到（并校验超时时位图被清零、就绪时位图保留 fd 位），`epoll_wait` 正超时(40ms)+子进程延迟 25ms 写管道唤醒（校验 `events` 与 `data` 回填），`EINTR` 腿用 `rt_sigaction(10)` + 子进程 30ms 后 `tgkill` 打断父进程 300ms `poll`，期望 `-4` 且中断后同一 fd 可正常非阻塞重扫；全过只打印一行 `[COMPAT] PASS: poll/select/pselect6/epoll timeout+ready+EINTR`，失败打印 `[COMPAT] FAIL: <tag> rc=… ms=…`。② `scripts/qemu_boot_test.sh` 在 x86_64 与 aarch64 各加一条 fail-closed 断言（PASS 缺失或出现任一 FAIL 即整腿红，不受 `FAIL_OK` 放宽）。③ **e2e 抓出并修掉两个真实缺陷**：`PipeEndpointInode::poll` 原先无条件返回请求的 `IN|OUT`（空管道也报可读，导致 poll/select/pselect6/epoll 超时腿全部立即返回），改为按 `pipe_poll_state` 真实队列状态求值（空读端不可读、满写端不可写、写者全关 `HUP`、读者全关 `ERR`），并让 `fd_poll_special`/`open_file_poll` 对管道端点绕过恒报就绪的 `VfsPollPolicy`；`SYS_EPOLL_CREATE1` 原先与 `epoll_create` 共用臂把 flags 当 size，`epoll_create1(0)` 被误判 `EINVAL`，改为 flags 必须为 0 后按 `size=1` 建实例。④ 补 `VfsOps::fd_wait_register/unregister` 钩子与 epoll 对象级唤醒登记，覆盖"监听管道读端、写端在另一进程/另一 fd 写入"的跨端点唤醒。⑤ 读数：x86_64 与 aarch64 QEMU 启动门禁均 `1/1 通过`、`RC=0`，串口均见 `[COMPAT] PASS`；宿主集成测试 1860 项全绿（新增管道 poll 状态 3 项、epoll/select/poll LC-0 判据 27 项）；host/kernel/user 双架构 clippy、五包 fmt、TD-22 注释审计与 `ci/audit.sh full` 均绿。⑥ 门禁侧车同步：`scripts/lock_order_static.baseline.json` 显式登记 5 个新增未分类取锁点（`PIPE_LOCK` 5→8、等待队列 `lock` 4→6、`EPOLL_INSTANCES` 11→13、`FD_WAITERS`/`TOKEN_WAITERS` 0→3）；`scripts/audit_coupling.baseline.json` 将 `privileged proc ↔ syscall` 由 7/3 重铸为 7/5——新增的是 `wait_core` 与 `poll_wait` 两处声明级 `use crate::privileged::proc`（阻塞/解除阻塞原语），无新环。
 
 ### 3.2 `LC-1` musl 真实应用
 

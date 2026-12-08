@@ -237,6 +237,15 @@ impl WaitQueue {
         false
     }
 
+    /// 队列中是否已有该 pid 的等待项 (进程上下文; 只读判定, 供幂等登记).
+    #[must_use]
+    pub fn contains(&self, pid: u32) -> bool {
+        let _g = self.lock.lock();
+        self.items
+            .iter()
+            .any(|slot| slot.as_ref().is_some_and(|item| item.pid == pid))
+    }
+
     /// 中断上下文: 登记一次唤醒请求, 不触碰队列/调度器.
     /// 实际唤醒由后续进程上下文 `drain_pending` 完成 (B07-15 修复:
     /// 原实现仅清标志不唤醒, 中断上下文唤醒被静默丢弃).
@@ -274,6 +283,24 @@ impl WaitQueue {
             }
         }
         None
+    }
+
+    /// 出队指定 pid 的等待项 (超时 / 信号打断后清理陈旧登记).
+    ///
+    /// 返回 `true` 表示确有登记被移除. 不调用调度器: 调用方在返回前已完成
+    /// 唤醒判据, 这里只负责让队列不再指向一个已经回到用户态的 pid.
+    pub fn remove(&mut self, pid: u32) -> bool {
+        let _g = self.lock.lock();
+        for i in 0..4 {
+            if let Some(item) = self.items[i]
+                && item.pid == pid
+            {
+                self.items[i] = None;
+                self.count = self.count.saturating_sub(1);
+                return true;
+            }
+        }
+        false
     }
 }
 

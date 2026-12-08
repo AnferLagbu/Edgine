@@ -6,7 +6,7 @@
   },
   "totals": {
     "pairs": 4,
-    "refs": 18,
+    "refs": 20,
     "privileged": 3,
     "functions": 1
   },
@@ -37,7 +37,7 @@
       "proc",
       "syscall",
       7,
-      3
+      5
     ]
   ]
 }

@@ -60,11 +60,14 @@ pub mod overlayfs;
 pub mod path;
 /// 匿名管道端点 fd — 管道纳入 VFS fd 对象模型
 pub mod pipe_fd;
+/// poll/ppoll 等待语义 (LC-0-a: 超时 / 唤醒登记 / EINTR)
+pub mod poll_wait;
 pub mod procfs;
 pub mod procfs_core;
 pub mod ramfs;
 /// ramfs 核心实现 (RamFsData / RamFsFileSystem / ramfs_fs)
 pub mod ramfs_core;
+pub mod select;
 pub mod sendfile;
 /// 统一 fd 对象模型: signalfd 信号接收对象
 pub mod signalfd;
@@ -186,13 +189,23 @@ impl crate::privileged::fs::VfsOps for FunctionsVfsOps {
         let handle_id = vfs_get_fd_handle(crate::functions::intcast::usize_from_i32(fd))?;
         OPEN_FILE_TABLE
             .with_file(handle_id, |of| {
-                // inode 承载对象走 `fd_file_type` + VfsPollPolicy, 不在此处理
-                if of.as_inode().is_some() {
+                // inode 承载对象走 `fd_file_type` + VfsPollPolicy, 不在此处理;
+                // 管道端点例外: VfsPollPolicy 对常规对象恒报 IN|OUT, 而管道必须
+                // 按真实队列状态判定 (LC-0-d), 故走对象级 `File::poll`.
+                if of.as_inode().is_some() && of.pipe_endpoint().is_none() {
                     return None;
                 }
                 Some(special_poll_bits(of.file(), events))
             })
             .flatten()
+    }
+
+    fn fd_wait_register(&self, fd: i32, pid: u32) -> bool {
+        crate::functions::fs::poll_wait::register_fd_source(fd, pid)
+    }
+
+    fn fd_wait_unregister(&self, pid: u32) {
+        crate::functions::fs::poll_wait::unregister_poll_sources(pid);
     }
 
     fn fd_watch_token(&self, fd: i32) -> Option<(u32, u64)> {
@@ -203,7 +216,8 @@ impl crate::privileged::fs::VfsOps for FunctionsVfsOps {
     fn open_file_poll(&self, handle_id: u32, events: u32) -> Option<u32> {
         OPEN_FILE_TABLE
             .with_file(handle_id, |of| {
-                if of.as_inode().is_some() {
+                // 与 `fd_poll_special` 同口径: 管道端点按真实队列状态求值.
+                if of.as_inode().is_some() && of.pipe_endpoint().is_none() {
                     return None;
                 }
                 Some(special_poll_bits(of.file(), events))

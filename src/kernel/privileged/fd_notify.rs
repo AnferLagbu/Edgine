@@ -17,6 +17,9 @@ type PwakeFn = fn(i32);
 /// 全局回调函数指针. 初始为 null, epoll 初始化时注册.
 static PWAKE_FN: AtomicPtr<()> = AtomicPtr::new(core::ptr::null_mut());
 
+/// 第二唤醒槽 (poll 等待者). 与 `PWAKE_FN` 并列, 各自独立, 互不覆盖.
+static PWAKE_SECONDARY_FN: AtomicPtr<()> = AtomicPtr::new(core::ptr::null_mut());
+
 /// 注册 fd 关闭通知回调. 由 epoll 子系统在初始化时调用.
 ///
 /// # Safety
@@ -24,6 +27,18 @@ static PWAKE_FN: AtomicPtr<()> = AtomicPtr::new(core::ptr::null_mut());
 /// 调用方必须确保 `func` 是有效的函数指针, 且在内核运行期间始终有效.
 pub unsafe fn register_pwake(func: PwakeFn) {
     PWAKE_FN.store(func as *mut (), Ordering::Release);
+}
+
+/// 注册第二唤醒槽回调 (poll 等待者). 由 poll 子系统初始化时调用.
+///
+/// 与 [`register_pwake`] 并存: epoll 与 poll 各有独立的 fd 事件订阅者,
+/// 不应互相覆盖 (单槽实现下后注册者会静默吞掉先注册者的唤醒).
+///
+/// # Safety
+///
+/// 调用方必须确保 `func` 是有效的函数指针, 且在内核运行期间始终有效.
+pub unsafe fn register_pwake_secondary(func: PwakeFn) {
+    PWAKE_SECONDARY_FN.store(func as *mut (), Ordering::Release);
 }
 
 /// 通知 fd 关闭事件 (epoll 侧表现为 `EPOLLHUP|EPOLLERR`).
@@ -42,11 +57,17 @@ pub fn notify_fd_event(fd: i32) {
     dispatch(fd);
 }
 
-/// 调用已注册的 epoll 唤醒回调 (未注册则空操作).
+/// 调用已注册的唤醒回调 (未注册则空操作).
 fn dispatch(fd: i32) {
     let ptr = PWAKE_FN.load(Ordering::Acquire);
     if !ptr.is_null() {
         // SAFETY: ptr 由 register_pwake 注册, 是有效的 PwakeFn 函数指针.
+        let func: PwakeFn = unsafe { core::mem::transmute(ptr) };
+        func(fd);
+    }
+    let ptr = PWAKE_SECONDARY_FN.load(Ordering::Acquire);
+    if !ptr.is_null() {
+        // SAFETY: ptr 由 register_pwake_secondary 注册, 是有效的 PwakeFn 指针.
         let func: PwakeFn = unsafe { core::mem::transmute(ptr) };
         func(fd);
     }

@@ -822,6 +822,40 @@ pub fn signal_pick_next(proc: &super::process::Process) -> Option<u8> {
     super::signal_trait::current_signal_decision().pick_next_signal(deliverable)
 }
 
+/// 是否存在"会真正打断可中断睡眠"的待投递信号.
+///
+/// 与 [`signal_pick_next`] 的区别: 后者只按 `pending & !blocked` 选号, 被
+/// `SIG_IGN` 或默认动作即忽略的信号 (`SIGCHLD` / `SIGURG` / `SIGWINCH` 等)
+/// 也会被选中, 但这类信号在投递点直接丢弃 (见 `do_signal_deliver`), 不会让
+/// `poll`/`ppoll`/`epoll_wait` 返回 `EINTR`. Linux 的 `sig_ignored` 同义.
+///
+/// 供可中断等待入口判断"醒来是否必须报 EINTR".
+#[must_use]
+pub fn signal_interrupts_wait(proc: &super::process::Process) -> bool {
+    let deliverable = proc.signal_pending_get() & !proc.blocked_mask.load(Ordering::Acquire);
+    if deliverable == 0 {
+        return false;
+    }
+    let actions = proc.sigaction_table.lock();
+    for bit in 0..63u32 {
+        if deliverable & (1u64 << bit) == 0 {
+            continue;
+        }
+        let Ok(sig) = u8::try_from(bit + 1) else {
+            continue;
+        };
+        let action = actions[bit as usize];
+        if action == SIG_IGN {
+            continue;
+        }
+        if action == SIG_DFL && matches!(signal_default_action(sig), SignalDefaultAction::Ign) {
+            continue;
+        }
+        return true;
+    }
+    false
+}
+
 /// 执行信号的默认动作
 ///
 /// 在 `do_signal_deliver` 中, 当 sigaction 为 `SIG_DFL` 时调用.

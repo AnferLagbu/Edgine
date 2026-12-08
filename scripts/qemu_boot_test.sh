@@ -747,6 +747,15 @@ if [ "$ARCH" = "all" ] || [ "$ARCH" = "x86_64" ]; then
                 warn "[x86_64] 未观察到返回用户态信号投递断言 (A-10)"
                 [ "$FAIL_OK" = "0" ] && RESULT=1
             fi
+            # LC-0-d: 事件等待语义 [COMPAT] —— poll/select/pselect6/epoll 四入口的
+            # 正超时/事件先到/零超时/EINTR 四类. PASS 行缺失或任一 FAIL 即整腿红
+            # (fail-closed, 不受 FAIL_OK 放宽).
+            if grep -aq "\[COMPAT\] PASS:" "$X64_LOG" \
+                && ! grep -aq "\[COMPAT\] FAIL" "$X64_LOG"; then
+                ok "[x86_64] 事件等待 [COMPAT] 通过 (poll/select/pselect6/epoll)"
+            else
+                err "[x86_64] 事件等待 [COMPAT] 缺失或失败 (LC-0-d)"
+            fi
             # K-07b 批3: EEVDF 运行期观测导出 —— init 睡醒后经 SGEG syscall 触发
             # 内核逐核 + 逐线程组快照. 账目守恒判据 conserve=ok 必须在, conserve=BAD
             # 必须全日志缺席 (串口并发写会插入 NUL/交错, 故按全日志有无判定).
@@ -1055,6 +1064,13 @@ if [ "$ARCH" = "all" ] || [ "$ARCH" = "aarch64" ]; then
             else
                 warn "[aarch64] 未观察到返回用户态信号投递断言 (A-10)"
                 [ "$FAIL_OK" = "0" ] && RESULT=1
+            fi
+            # LC-0-d: 事件等待 [COMPAT] (与 x86_64 分支同断言, fail-closed).
+            if grep -aq "\[COMPAT\] PASS:" "$A64_LOG" \
+                && ! grep -aq "\[COMPAT\] FAIL" "$A64_LOG"; then
+                ok "[aarch64] 事件等待 [COMPAT] 通过 (poll/select/pselect6/epoll)"
+            else
+                err "[aarch64] 事件等待 [COMPAT] 缺失或失败 (LC-0-d)"
             fi
             # K-07b 批3: EEVDF 运行期观测导出 (与 x86_64 分支同断言).
             # aarch64 走同一 SGEG syscall 与内核快照导出; 账目守恒 conserve=ok

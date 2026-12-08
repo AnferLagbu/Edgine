@@ -94,6 +94,54 @@ pub fn pipe_create_safe(
     Ok((pipe.read_key, pipe.write_key))
 }
 
+/// poll(2) 就绪位: 读端有字节 (`POLLIN` 口径)
+pub const PIPE_POLL_READABLE: u8 = 1 << 0;
+/// poll(2) 就绪位: 写端可写 (`POLLOUT` 口径)
+pub const PIPE_POLL_WRITABLE: u8 = 1 << 1;
+/// poll(2) 就绪位: 写者全部关闭 (`POLLHUP` 口径)
+pub const PIPE_POLL_HUP: u8 = 1 << 2;
+/// poll(2) 就绪位: 读者全部关闭 (`POLLERR` 口径, 写端 EPIPE 条件)
+pub const PIPE_POLL_ERR: u8 = 1 << 3;
+
+/// 查询端点 key 的 poll(2) 就绪位.
+///
+/// 返回上述 `PIPE_POLL_*` 位的组合; `want_read` 必须与端点方向一致, key
+/// 不存在或方向不符时返回 `None` (调用方交给 fd 表先给出 `NVAL`).
+#[must_use]
+pub fn pipe_poll_state(namespace: &IpcNamespace, key: i32, want_read: bool) -> Option<u8> {
+    let _lock = PIPE_LOCK.lock();
+
+    let idx = pipe_find_by_key_index(namespace, key)?;
+    let pipe = &namespace.pipes[idx];
+
+    if want_read {
+        if key != pipe.read_key {
+            return None;
+        }
+        let mut bits = 0u8;
+        if pipe.count > 0 {
+            bits |= PIPE_POLL_READABLE;
+        }
+        if pipe.writers == 0 {
+            bits |= PIPE_POLL_HUP;
+        }
+        return Some(bits);
+    }
+    if key != pipe.write_key {
+        return None;
+    }
+    let mut bits = 0u8;
+    if pipe.readers > 0
+        && u64::from(pipe.count) < u64::try_from(PIPE_BUFFER_SIZE).unwrap_or(u64::MAX)
+    {
+        bits |= PIPE_POLL_WRITABLE;
+    }
+    if pipe.readers == 0 {
+        bits |= PIPE_POLL_ERR;
+    }
+    Some(bits)
+}
+
 /// 从管道读取数据到 `buf`.
 ///
 /// # Errors
@@ -143,7 +191,9 @@ pub fn pipe_read_safe(
         read_count += 1;
 
         if pipe.write_wait.count() > 0 {
-            super::scheduler_integration::wake_one_thread(&mut pipe.write_wait);
+            // poll/ppoll 与阻塞写共享同一队列: 单唤醒会漏掉其余等待者
+            // (LC-0-a 修欠唤醒, 关闭路径早已 wake-all).
+            super::scheduler_integration::wake_all_threads(&mut pipe.write_wait);
         }
     }
 
@@ -202,7 +252,8 @@ pub fn pipe_write_safe(
         written += 1;
 
         if pipe.read_wait.count() > 0 {
-            super::scheduler_integration::wake_one_thread(&mut pipe.read_wait);
+            // 同上: 一次写入可能同时满足多个 poll/阻塞读等待者.
+            super::scheduler_integration::wake_all_threads(&mut pipe.read_wait);
         }
     }
 
@@ -318,4 +369,58 @@ fn pipe_block_on(namespace: &mut IpcNamespace, key: i32, want_read: bool) -> boo
     drop(lock);
     scheduler_yield_ex();
     true
+}
+
+/// 把 poll/ppoll 等待者登记到端点队列 (只入队, 不置 Blocked).
+///
+/// 与 [`pipe_wait_readable`] 的区别: 入睡由 poll 策略统一负责 (可能同时在
+/// 多个对象上等待), 这里只完成"进入唤醒源"这一步. 调用方必须在
+/// `process_block_prepare` 之**后**调用, 否则落在"入队 → 置 Blocked"之间的
+/// 唤醒会被 `Scheduler::unblock` 的 Running 判据丢弃.
+///
+/// 返回 `false` = key 不是该端点的有效 key, 或队列已满 (4 槽).
+#[must_use]
+pub fn pipe_register_waiter(
+    namespace: &mut IpcNamespace,
+    key: i32,
+    want_read: bool,
+    pid: u32,
+) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    let _lock = PIPE_LOCK.lock();
+    let Some(idx) = pipe_find_by_key_index(namespace, key) else {
+        return false;
+    };
+    let pipe = &mut namespace.pipes[idx];
+    if want_read && key != pipe.read_key || !want_read && key != pipe.write_key {
+        return false;
+    }
+    let queue = if want_read {
+        &mut pipe.read_wait
+    } else {
+        &mut pipe.write_wait
+    };
+    queue.add(WaitQueueItem { pid })
+}
+
+/// 清除该 pid 在所有管道端点队列上的陈旧登记.
+///
+/// poll 等待超时 / 被信号打断 / 正常返回时调用: 等待项必须撤离, 否则队列会
+/// 指向一个已回到用户态的 pid (后续 `wake_one` 会对它做无意义投递, pid 复用
+/// 时更会错醒无关进程). 全部管道槽扫一遍, 与端点 key 无关 — 等待期间 fd 可能
+/// 已被关闭, 按 key 反查会漏掉.
+pub fn pipe_purge_waiter(namespace: &mut IpcNamespace, pid: u32) {
+    if pid == 0 {
+        return;
+    }
+    let _lock = PIPE_LOCK.lock();
+    for pipe in namespace.pipes.iter_mut().take(IPC_MAX_PIPES) {
+        if pipe.id == 0 {
+            continue;
+        }
+        let _ = pipe.read_wait.remove(pid);
+        let _ = pipe.write_wait.remove(pid);
+    }
 }

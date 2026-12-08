@@ -402,9 +402,9 @@ fn dispatch_fs_sync_fd(num: u64, args: [u64; 6]) -> Option<i64> {
 fn dispatch_fs_fileops(num: u64, args: [u64; 6]) -> Option<i64> {
     use crate::functions::syscall::types::{
         SYS_CHOWN, SYS_FALLOCATE, SYS_FLOCK, SYS_FTRUNCATE, SYS_GETDENTS, SYS_IOCTL, SYS_LSEEK,
-        SYS_POLL, SYS_PPOLL, SYS_SELECT, SYS_TRUNCATE,
+        SYS_POLL, SYS_PPOLL, SYS_PSELECT6, SYS_SELECT, SYS_TRUNCATE,
     };
-    let [a0, a1, a2, a3, a4, _a5] = args;
+    let [a0, a1, a2, a3, a4, a5] = args;
 
     Some(match num {
         // 文件操作
@@ -413,10 +413,27 @@ fn dispatch_fs_fileops(num: u64, args: [u64; 6]) -> Option<i64> {
             a1,
             a2,
         ),
-        SYS_POLL | SYS_SELECT => crate::functions::fs::file_ops::poll_syscall(
+        SYS_POLL => crate::functions::fs::file_ops::poll_syscall(
             a0,
             crate::functions::intcast::low_u32_from_u64(a1),
             crate::functions::intcast::low_i32_from_u64(a2),
+        ),
+        // select 分发: 描述符数量 + 三组集合 + 超时值指针
+        SYS_SELECT => crate::functions::fs::select::select_syscall(
+            crate::functions::intcast::low_i32_from_u64(a0),
+            a1,
+            a2,
+            a3,
+            a4,
+        ),
+        // pselect6 分发: select 布局 + 纳秒超时指针 + 掩码二元组指针
+        SYS_PSELECT6 => crate::functions::fs::select::pselect6_syscall(
+            crate::functions::intcast::low_i32_from_u64(a0),
+            a1,
+            a2,
+            a3,
+            a4,
+            a5,
         ),
         // ppoll (T1 G5 实装): poll + timespec 超时 + 临时信号屏蔽字
         SYS_PPOLL => crate::functions::fs::file_ops::ppoll_syscall(
@@ -1463,11 +1480,17 @@ fn dispatch_sync(num: u64, args: [u64; 6]) -> Option<i64> {
             }
         }
 
-        // epoll
-        SYS_EPOLL_CREATE | SYS_EPOLL_CREATE1 => {
-            as_ret(crate::functions::sync::epoll::epoll_create_syscall(
-                crate::functions::intcast::low_i32_from_u64(a0),
-            ))
+        // epoll: `epoll_create(size)` 的 size 仅需 > 0; `epoll_create1(flags)`
+        // 的 flags 目前只支持 0 (EPOLL_CLOEXEC 未接线), 不能拿 flags 当 size.
+        SYS_EPOLL_CREATE => as_ret(crate::functions::sync::epoll::epoll_create_syscall(
+            crate::functions::intcast::low_i32_from_u64(a0),
+        )),
+        SYS_EPOLL_CREATE1 => {
+            if crate::functions::intcast::low_i32_from_u64(a0) == 0 {
+                as_ret(crate::functions::sync::epoll::epoll_create_syscall(1))
+            } else {
+                Errno::Einval.as_ret()
+            }
         }
         SYS_EPOLL_CTL => as_ret(crate::functions::sync::epoll::epoll_ctl_syscall(
             a0.cast_signed(),

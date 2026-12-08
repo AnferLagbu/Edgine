@@ -11,7 +11,8 @@ use std::fs;
 use std::path::Path;
 
 use edgine::kernel::functions::ipc::pipe::{
-    pipe_close_safe, pipe_create_safe, pipe_find_by_key_index, pipe_read_safe, pipe_write_safe,
+    PIPE_POLL_ERR, PIPE_POLL_HUP, PIPE_POLL_READABLE, PIPE_POLL_WRITABLE, pipe_close_safe,
+    pipe_create_safe, pipe_find_by_key_index, pipe_poll_state, pipe_read_safe, pipe_write_safe,
 };
 use edgine::kernel::privileged::ipc::types::{IPC_MAX_PIPES, IpcNamespace, PIPE_BUFFER_SIZE};
 
@@ -445,5 +446,74 @@ fn init_pipe_probe_covers_create_read_write_close() {
     assert!(
         src.contains("fs_close(fds[0])") && src.contains("fs_close(fds[1])"),
         "init 探针必须覆盖两端关闭"
+    );
+}
+
+// ============================================================================
+// LC-0-d: poll(2) 真实就绪状态
+// ============================================================================
+
+#[test]
+fn pipe_poll_state_tracks_queue_and_peer_close() {
+    let mut ns = new_namespace();
+    let mut next_id = 1u32;
+    let (rk, wk) = pipe_create_safe(&mut ns, &mut next_id, 3).expect("创建管道");
+
+    let empty = pipe_poll_state(&ns, rk, true).expect("读端状态");
+    assert_eq!(empty & PIPE_POLL_READABLE, 0, "空管道读端不得报可读");
+    assert_eq!(empty & PIPE_POLL_HUP, 0, "写端仍在时不得报 HUP");
+    let writable = pipe_poll_state(&ns, wk, false).expect("写端状态");
+    assert_ne!(writable & PIPE_POLL_WRITABLE, 0, "空管道写端必须可写");
+    assert_eq!(writable & PIPE_POLL_ERR, 0, "读端仍在时不得报 ERR");
+    assert!(
+        pipe_poll_state(&ns, rk, false).is_none(),
+        "方向不符必须拒绝"
+    );
+    assert!(pipe_poll_state(&ns, wk, true).is_none(), "方向不符必须拒绝");
+
+    pipe_write_safe(&mut ns, wk, b"z", 1).expect("写入 1 字节");
+    assert_ne!(
+        pipe_poll_state(&ns, rk, true).expect("读端状态") & PIPE_POLL_READABLE,
+        0,
+        "有数据后读端必须可读"
+    );
+
+    pipe_close_safe(&mut ns, wk).expect("关闭写端");
+    // 队列仍有 1 字节: Linux 语义是 POLLIN|POLLHUP 并存.
+    let drained = pipe_poll_state(&ns, rk, true).expect("读端状态");
+    assert_ne!(drained & PIPE_POLL_READABLE, 0, "残余数据仍应可读");
+    assert_ne!(drained & PIPE_POLL_HUP, 0, "写者全关后读端必须报 HUP");
+    let mut sink = [0u8; 1];
+    assert_eq!(
+        pipe_read_safe(&mut ns, rk, &mut sink, 1).expect("读尽残余"),
+        1
+    );
+    let eof = pipe_poll_state(&ns, rk, true).expect("读端状态");
+    assert_ne!(eof & PIPE_POLL_HUP, 0, "写者全关后读端必须报 HUP");
+    assert_eq!(eof & PIPE_POLL_READABLE, 0, "队列已空时 HUP 不得附带可读");
+}
+
+#[test]
+fn pipe_poll_state_reports_err_after_readers_close() {
+    let mut ns = new_namespace();
+    let mut next_id = 1u32;
+    let (rk, wk) = pipe_create_safe(&mut ns, &mut next_id, 4).expect("创建管道");
+
+    pipe_close_safe(&mut ns, rk).expect("关闭读端");
+    let orphan = pipe_poll_state(&ns, wk, false).expect("写端状态");
+    assert_ne!(orphan & PIPE_POLL_ERR, 0, "读者全关后写端必须报 ERR");
+    assert_eq!(orphan & PIPE_POLL_WRITABLE, 0, "无读者时写端不得报可写");
+}
+
+#[test]
+fn pipe_endpoint_poll_delegates_to_queue_state() {
+    let src = read_src("src/kernel/functions/fs/pipe_fd.rs");
+    assert!(
+        src.contains("pipe_poll_state"),
+        "PipeEndpointInode::poll 必须查询真实队列状态"
+    );
+    assert!(
+        !src.contains("events & (PollEvents::IN | PollEvents::OUT)"),
+        "管道 poll 不得再无条件返回 IN|OUT"
     );
 }

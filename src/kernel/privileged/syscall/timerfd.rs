@@ -363,6 +363,8 @@ impl TimerFdContext {
             self.drain_waiters()
         };
         crate::privileged::syscall::epoll::epoll_forget_token(self.wake_token());
+        // poll 等待者: 对象销毁也要放人 (醒后重扫会看到 fd 失效, 不会被丢在队列里).
+        crate::privileged::syscall::poll_wait::wake_token(self.wake_token());
         for pid in &pids[..count] {
             scheduler_unblock(*pid);
         }
@@ -377,6 +379,7 @@ impl Drop for TimerFdContext {
         self.closed.store(true, Ordering::Release);
         let (pids, count) = self.drain_waiters();
         crate::privileged::syscall::epoll::epoll_forget_token(self.wake_token());
+        crate::privileged::syscall::poll_wait::wake_token(self.wake_token());
         for pid in &pids[..count] {
             scheduler_unblock(*pid);
         }
@@ -446,6 +449,8 @@ fn timerfd_callback(timer: &HrTimer, seq: u64) -> HrTimerRestart {
 
     let wake_token = ctx.wake_token();
     crate::privileged::syscall::epoll::epoll_pwake_token(wake_token);
+    // poll/ppoll 等待者按同一对象 token 登记, 与 epoll 兴趣并列唤醒.
+    crate::privileged::syscall::poll_wait::wake_token(wake_token);
 
     HrTimerRestart::OneShot
 }

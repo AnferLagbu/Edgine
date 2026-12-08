@@ -1857,6 +1857,125 @@ pub fn poll(fds: &mut [PollFd], timeout: i32) -> i32 {
 }
 
 // ============================================================
+// select / pselect6 / epoll — 事件等待封装 (LC-0-c/d)
+// ============================================================
+
+/// `select` 的 syscall 编号 (canonical x86_64; aarch64 门自动映射).
+pub const SYS_SELECT: u64 = 23;
+/// `pselect6` 的 syscall 编号.
+pub const SYS_PSELECT6: u64 = 270;
+/// `epoll_create1` 的 syscall 编号.
+pub const SYS_EPOLL_CREATE1: u64 = 291;
+/// `epoll_ctl` 的 syscall 编号.
+pub const SYS_EPOLL_CTL: u64 = 233;
+/// `epoll_wait` 的 syscall 编号.
+pub const SYS_EPOLL_WAIT: u64 = 232;
+
+/// `struct timeval` — `select` 超时 (LP64 两个 64 位字段).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Timeval {
+    /// 秒
+    pub tv_sec: i64,
+    /// 微秒 (`< 1_000_000`)
+    pub tv_usec: i64,
+}
+
+/// 一个 `fd_set` — 1024 位 = 128 字节 (与 `FD_SETSIZE` 同源).
+pub type FdSet = [u64; 16];
+
+/// `epoll_ctl` 的 `ADD` 操作码.
+pub const EPOLL_CTL_ADD: i32 = 1;
+/// `EPOLLIN` 事件位.
+pub const EPOLLIN: u32 = 1;
+
+/// `struct epoll_event` — Linux ABI 的 packed 12 字节 (`events@0`, `data@4`).
+///
+/// 不能用默认 `repr(C)`: 那样是 16 字节, 与外部 musl/glibc 的 12 字节步进
+/// 数组错位.
+#[repr(C, packed)]
+#[derive(Clone, Copy)]
+pub struct EpollEvent {
+    /// 事件掩码
+    pub events: u32,
+    /// 用户数据 (透传)
+    pub data: u64,
+}
+
+/// `select(nfds, readfds, NULL, NULL, timeval)` — 只关心读集合的封装.
+#[must_use]
+pub fn select_read(nfds: i32, read_set: &mut FdSet, timeout: &mut Timeval) -> i32 {
+    // SAFETY: T 类 — read_set 是 128 字节定长借用, timeout 是 16 字节 repr(C)
+    // 借用; 内核按 nfds ≤ 1024 只读写前 (nfds+63)/64 个字并就地写回位图.
+    unsafe {
+        ret_i32(sys5(
+            SYS_SELECT,
+            arg_bits(i64::from(nfds)),
+            read_set.as_mut_ptr() as u64,
+            0,
+            0,
+            core::ptr::from_mut(timeout).cast::<u8>() as u64,
+        ))
+    }
+}
+
+/// `pselect6(nfds, readfds, NULL, NULL, timespec, NULL)` — 无临时信号掩码.
+#[must_use]
+pub fn pselect6_read(nfds: i32, read_set: &mut FdSet, timeout: &Timespec) -> i32 {
+    // SAFETY: T 类 — 同 `select_read`; timespec 是 16 字节 repr(C) 借用,
+    // 第 6 参为 NULL 二元组 (不替换屏蔽字).
+    unsafe {
+        ret_i32(sys6(
+            SYS_PSELECT6,
+            arg_bits(i64::from(nfds)),
+            read_set.as_mut_ptr() as u64,
+            0,
+            0,
+            core::ptr::from_ref(timeout).cast::<u8>() as u64,
+            0,
+        ))
+    }
+}
+
+/// `epoll_create1(flags)` — 返回 epoll 实例 fd.
+#[must_use]
+pub fn epoll_create1(flags: i32) -> i32 {
+    // SAFETY: S 类 — 只有标志标量.
+    unsafe { ret_i32(sys1(SYS_EPOLL_CREATE1, arg_bits(i64::from(flags)))) }
+}
+
+/// `epoll_ctl(epfd, EPOLL_CTL_ADD, fd, event)` — 注册关注项.
+#[must_use]
+pub fn epoll_ctl_add(epfd: i32, fd: i32, event: &EpollEvent) -> i32 {
+    // SAFETY: T 类 — event 是 12 字节 packed repr(C) 借用, 内核按同布局读;
+    // 借用在 syscall 返回前一直存活.
+    unsafe {
+        ret_i32(sys4(
+            SYS_EPOLL_CTL,
+            arg_bits(i64::from(epfd)),
+            arg_bits(i64::from(EPOLL_CTL_ADD)),
+            arg_bits(i64::from(fd)),
+            core::ptr::from_ref(event).cast::<u8>() as u64,
+        ))
+    }
+}
+
+/// `epoll_wait(epfd, events, maxevents, timeout)` — `timeout` 毫秒.
+pub fn epoll_wait(epfd: i32, events: &mut [EpollEvent], timeout: i32) -> i32 {
+    // SAFETY: B 类 — 指针与元素数同取自 events 这一个活借用; 内核按 12 字节
+    // 步进逐项 write_struct_to_user 校验用户区间, 上界即借用长度.
+    unsafe {
+        ret_i32(sys4(
+            SYS_EPOLL_WAIT,
+            arg_bits(i64::from(epfd)),
+            events.as_mut_ptr().cast::<u8>() as u64,
+            events.len() as u64,
+            arg_bits(i64::from(timeout)),
+        ))
+    }
+}
+
+// ============================================================
 // 线程族 wrapper — clone / futex / exit_group / tgkill
 // ============================================================
 

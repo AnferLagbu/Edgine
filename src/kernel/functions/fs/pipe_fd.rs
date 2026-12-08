@@ -153,9 +153,31 @@ impl File for PipeEndpointInode {
     }
 
     fn poll(&self, events: PollEvents) -> PollEvents {
-        // 管道端点恒为有效对象: 就绪位与 VFS 常规对象同口径 (epoll 的
-        // 差异化映射走 VfsPollPolicy, 本方法服务 poll(2) 单次扫描).
-        events & (PollEvents::IN | PollEvents::OUT)
+        // LC-0-d: 真实队列状态 — 空管道读端不可读, 满管道写端不可写;
+        // 对端全关时附加 HUP/ERR (poll(2): ERR/HUP 不受 events 掩码过滤).
+        use crate::functions::ipc::pipe::{
+            PIPE_POLL_ERR, PIPE_POLL_HUP, PIPE_POLL_READABLE, PIPE_POLL_WRITABLE,
+        };
+        let bits = crate::functions::ipc::pipe::pipe_poll_state(
+            &crate::privileged::ipc::IPC_NAMESPACE.get_mut(),
+            self.key,
+            self.is_read,
+        )
+        .unwrap_or(0);
+        let mut ready = PollEvents::empty();
+        if bits & PIPE_POLL_READABLE != 0 {
+            ready |= PollEvents::IN;
+        }
+        if bits & PIPE_POLL_WRITABLE != 0 {
+            ready |= PollEvents::OUT;
+        }
+        if bits & PIPE_POLL_HUP != 0 {
+            ready |= PollEvents::HUP;
+        }
+        if bits & PIPE_POLL_ERR != 0 {
+            ready |= PollEvents::ERR;
+        }
+        (ready & events) | (ready & (PollEvents::ERR | PollEvents::HUP))
     }
 
     fn io_control(&self, _cmd: u32, _arg: usize) -> KernelResult<usize> {

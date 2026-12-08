@@ -5,7 +5,11 @@ pub mod dispatch_trait;
 pub mod epoll;
 pub mod futex;
 pub mod madvise_mlock;
+/// poll/ppoll 等待登记 — 对象级唤醒源共享表 (timerfd token / fd 事件)
+pub mod poll_wait;
 pub mod timerfd;
+/// 可中断等待的统一次序 (poll/ppoll 与 epoll_wait 共用)
+pub mod wait_core;
 
 /// Syscall 模块 — `Edgine` 原生系统调用分发
 ///
@@ -80,6 +84,13 @@ pub unsafe extern "C" fn syscall_init() {
     unsafe {
         crate::privileged::fd_notify::register_pwake(
             crate::privileged::syscall::epoll::epoll_pwake,
+        );
+    }
+    // 第二唤醒槽: poll 等待者 (同进程按 fd 匹配). 与 epoll 并列, 互不覆盖.
+    // SAFETY: poll_fd_event 是 'static 函数指针, 在内核运行期间始终有效.
+    unsafe {
+        crate::privileged::fd_notify::register_pwake_secondary(
+            crate::privileged::syscall::poll_wait::poll_fd_event,
         );
     }
 }

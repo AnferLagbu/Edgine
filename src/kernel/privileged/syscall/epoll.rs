@@ -77,9 +77,13 @@ pub const EPOLL_CTL_MOD: i32 = 3;
 // epoll 数据结构
 // ============================================================================
 
-/// `epoll_event` — 用户空间事件结构
+/// `epoll_event` — 用户空间事件结构 (Linux ABI: `packed`, 12 字节)
+///
+/// 内核原先把 `events: u32` 与 `data: u64` 按 8 字节对齐排布 (16 字节), 与真实
+/// Linux `<sys/epoll.h>` 的 packed 12 字节不一致: 外部 musl/glibc 程序的
+/// `struct epoll_event[]` 按 12 字节步进, 会被本内核写出数组尾并错位读取.
 #[derive(Debug, Clone, Copy)]
-#[repr(C)]
+#[repr(C, packed)]
 pub struct EpollEvent {
     /// 事件掩码 (EPOLLIN | EPOLLOUT | ...)
     pub events: u32,
@@ -298,89 +302,45 @@ fn epoll_ctl_impl(epfd: i64, op: i32, fd: i32, event: Option<EpollEvent>) -> i64
     0
 }
 
-/// `epoll_wait` — 等待事件
+/// `epoll_wait` — 等待事件 (真实阻塞语义)
 ///
 /// `maxevents` 必须大于 0.
 /// `timeout`: -1=无限等待, 0=非阻塞, >0=毫秒超时.
 /// `events` 为用户态 `struct epoll_event` 数组的地址.
 /// 返回就绪事件数, 或错误码.
+///
+/// 与 `poll` 共用 `privileged::syscall::wait_core::wait_until` 的入睡次序:
+/// 置 `Blocked` → 登记到实例 `wait_queue` → 权威复扫 → 才真正切走; 醒后
+/// 循环重扫, 直到事件 / 到期 / 未屏蔽信号 (`EINTR`). 旧实现只在
+/// `timeout == -1` 时睡一次且醒后单次重扫, `timeout > 0` 直接返回 0.
+#[must_use]
 pub fn sys_epoll_wait(epfd: i64, events: u64, maxevents: i32, timeout: i32) -> i64 {
     if epfd <= 0 || events == 0 || maxevents <= 0 {
         return Errno::Einval.as_ret();
     }
 
     let epfd_id = epfd.cast_unsigned();
-    let mut instances = EPOLL_INSTANCES.lock();
-
-    // 查找 epoll 实例
-    let Some(idx) = instances.iter().position(|i| i.id == epfd_id) else {
+    if !epoll_instance_exists(epfd_id) {
         return Errno::Ebadf.as_ret();
+    }
+
+    let ready = match crate::privileged::syscall::wait_core::wait_until(
+        timeout,
+        true,
+        || scan_ready_events(epfd_id, maxevents),
+        |pid| register_epoll_waiter(epfd_id, pid),
+        |pid| unregister_epoll_waiter(epfd_id, pid),
+        |ready: &Vec<EpollEvent>| !ready.is_empty(),
+    ) {
+        Ok(ready) => ready,
+        Err(errno) => return errno.as_ret(),
     };
 
-    // 扫描 interest_list, 检查哪些 fd 就绪 (完整 VFS poll)
-    let mut ready_events = Vec::new();
-
-    for item in &instances[idx].interest_list {
-        let revents = check_item_ready(item, item.events);
-
-        if revents != 0 {
-            ready_events.push(EpollEvent {
-                events: revents,
-                data: item.data,
-            });
-
-            // oneshot: 标记已就绪, 不再报告
-        }
-
-        if crate::privileged::glue::low_i32_from_usize(ready_events.len()) >= maxevents {
-            break;
-        }
-    }
-
-    // 如果没有就绪事件且 timeout != 0: 阻塞等待
-    if ready_events.is_empty() && timeout != 0 {
-        // 完整实现: 挂入 epfd 等待队列, 调度让出
-        // epoll_pwake 会在 fd 状态变化时唤醒
-        let current_pid = crate::privileged::proc::process_get_current_pid();
-
-        if current_pid != 0 && timeout == -1 {
-            // 1. 挂入 wait_queue (持锁, 避免与 epoll_pwake 竞态)
-            instances[idx]
-                .wait_queue
-                .add(WaitQueueItem { pid: current_pid });
-            // 2. 释放锁, 再阻塞 (与 futex 模式一致: unlock → block → schedule)
-            drop(instances);
-
-            // 3. 阻塞当前线程 + 触发调度
-            crate::privileged::proc::process_block(current_pid);
-
-            // 4. 被唤醒: 重新加锁扫描
-            let instances = EPOLL_INSTANCES.lock();
-            if let Some(idx) = instances.iter().position(|i| i.id == epfd_id) {
-                for item in &instances[idx].interest_list {
-                    let revents = check_item_ready(item, item.events);
-                    if revents != 0 {
-                        ready_events.push(EpollEvent {
-                            events: revents,
-                            data: item.data,
-                        });
-                    }
-                    if crate::privileged::glue::low_i32_from_usize(ready_events.len()) >= maxevents
-                    {
-                        break;
-                    }
-                }
-            }
-        }
-        // timeout > 0: 当前简化直接返回 0 (无事件)
-        // 完整 hrtimer 集成后实现精准定时唤醒
-    }
-
     // 复制到用户空间
-    let count = ready_events
+    let count = ready
         .len()
         .min(crate::privileged::glue::usize_from_i32(maxevents));
-    for (i, event) in ready_events[..count].iter().enumerate() {
+    for (i, event) in ready[..count].iter().enumerate() {
         // I4: 逐项经 privileged 安全代理写入用户态数组 (含地址范围校验).
         let dst = events + (i as u64) * core::mem::size_of::<EpollEvent>() as u64;
         if !crate::privileged::userptr::write_struct_to_user(dst, event) {
@@ -395,6 +355,85 @@ pub fn sys_epoll_wait(epfd: i64, events: u64, maxevents: i32, timeout: i32) -> i
         count
     );
     crate::privileged::glue::i64_from_usize(count)
+}
+
+/// 实例是否仍存在 (关闭/销毁后 `epoll_wait` 返回 `EBADF`, 不进入等待).
+fn epoll_instance_exists(epfd_id: u64) -> bool {
+    EPOLL_INSTANCES.lock().iter().any(|i| i.id == epfd_id)
+}
+
+/// 扫描实例的全部兴趣, 按 `maxevents` 截断后返回就绪事件快照.
+///
+/// 锁内只做求值 (不睡眠); 实例在等待期间被销毁时报 `EBADF`.
+fn scan_ready_events(epfd_id: u64, maxevents: i32) -> Result<Vec<EpollEvent>, Errno> {
+    let instances = EPOLL_INSTANCES.lock();
+    let Some(idx) = instances.iter().position(|i| i.id == epfd_id) else {
+        return Err(Errno::Ebadf);
+    };
+
+    let mut ready_events = Vec::new();
+    for item in &instances[idx].interest_list {
+        let revents = check_item_ready(item, item.events);
+        if revents != 0 {
+            ready_events.push(EpollEvent {
+                events: revents,
+                data: item.data,
+            });
+        }
+        if crate::privileged::glue::low_i32_from_usize(ready_events.len()) >= maxevents {
+            break;
+        }
+    }
+    Ok(ready_events)
+}
+
+/// 把当前 pid 挂入实例等待队列; 返回 1 = 已登记, 0 = 未登记 (队列满/实例已销毁).
+///
+/// 必须在 `process_block_prepare` 之后调用 (见 `wait_core` 的次序契约).
+/// 重复登记幂等 (实例销毁时排队项可能残留).
+fn register_epoll_waiter(epfd_id: u64, pid: u32) -> usize {
+    if pid == 0 {
+        return 0;
+    }
+    let mut instances = EPOLL_INSTANCES.lock();
+    let Some(instance) = instances.iter_mut().find(|i| i.id == epfd_id) else {
+        return 0;
+    };
+
+    // 除实例等待队列外, 还要按每个兴趣登记对象级唤醒源: 管道写端/对端 I/O 只
+    // 唤醒对象自己的等待队列, 按裸 fd 号匹配的 `epoll_pwake` 找不到跨端点监听方.
+    let mut registered = 0usize;
+    for item in instance.interest_list.iter().copied() {
+        if item.wake_token != 0 {
+            if crate::privileged::syscall::poll_wait::register_token(pid, item.wake_token) {
+                registered += 1;
+            }
+        } else if item.fd >= 0
+            && crate::privileged::fs::current_vfs_ops().fd_wait_register(item.fd, pid)
+        {
+            registered += 1;
+        }
+    }
+
+    if !instance.wait_queue.contains(pid) {
+        let _ = instance.wait_queue.add(WaitQueueItem { pid });
+        registered += 1;
+    }
+    usize::from(registered > 0)
+}
+
+/// 撤销该 pid 在实例等待队列中的登记 (不唤醒).
+fn unregister_epoll_waiter(epfd_id: u64, pid: u32) {
+    {
+        let mut instances = EPOLL_INSTANCES.lock();
+        if let Some(instance) = instances.iter_mut().find(|i| i.id == epfd_id) {
+            let _ = instance.wait_queue.remove(pid);
+        }
+    }
+    // 对象级登记 (token 表 / 管道队列 / fd 槽) 一并撤销; 锁外执行, 避免与
+    // VFS 侧锁序叠加.
+    crate::privileged::syscall::poll_wait::unregister(pid);
+    crate::privileged::fs::current_vfs_ops().fd_wait_unregister(pid);
 }
 
 // ============================================================================
@@ -632,7 +671,19 @@ fn check_fd_ready(fd: i32, events: u32) -> u32 {
 /// 销毁 epoll 实例
 pub fn epoll_destroy(epfd: u64) {
     let mut instances = EPOLL_INSTANCES.lock();
-    instances.retain(|i| i.id != epfd);
+    let Some(idx) = instances.iter().position(|i| i.id == epfd) else {
+        return;
+    };
+    // 先摘出等待者再删实例: 否则 epoll_wait 的等待方永远等不到唤醒.
+    let mut waiters = Vec::new();
+    while let Some(item) = instances[idx].wait_queue.wake_one() {
+        waiters.push(item.pid);
+    }
+    instances.remove(idx);
+    drop(instances);
+    for pid in waiters {
+        crate::privileged::proc::scheduler_unblock(pid);
+    }
     crate::klog_debug!(Sync, "[epoll] Destroyed instance id={}", epfd);
 }
 

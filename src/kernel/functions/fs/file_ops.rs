@@ -228,58 +228,67 @@ pub fn ioctl_syscall(fd: i32, request: u64, arg: u64) -> i64 {
 }
 
 /// poll(fds, nfds, timeout) 策略
+///
+/// LC-0-a 真实等待语义:
+/// - 先单次扫描, 有事件立即返回 (与旧行为一致);
+/// - 无事件时把 `(pid, 每个 fd)` 登记进对应唤醒源, 按 `timeout` 入睡
+///   (`< 0` 无限, `0` 只扫一遍);
+/// - fd 无效报 `POLLNVAL` (POSIX), 不再静默当"未就绪";
+/// - 被未屏蔽信号打断返回 `EINTR` (ppoll 的临时掩码由调用方负责恢复).
 #[must_use]
-pub fn poll_syscall(fds_ptr: u64, nfds: u32, _timeout: i32) -> i64 {
-    #[repr(C)]
-    #[derive(Copy, Clone)]
-    struct PollFd {
-        fd: i32,
-        events: i16,
-        revents: i16,
-    }
-    if fds_ptr == 0 || nfds == 0 {
-        return 0;
-    }
+pub fn poll_syscall(fds_ptr: u64, nfds: u32, timeout: i32) -> i64 {
+    use crate::functions::fs::poll_wait;
 
-    let mut ready: i32 = 0;
-    let pfd_size = core::mem::size_of::<PollFd>() as u64;
-
-    for i in 0..nfds as usize {
-        let offset = i as u64 * pfd_size;
-        let mut pfd = PollFd {
-            fd: -1,
-            events: 0,
-            revents: 0,
+    if nfds > poll_wait::MAX_POLL_FDS {
+        return Errno::Einval.as_ret();
+    }
+    if fds_ptr == 0 && nfds != 0 {
+        return Errno::Efault.as_ret();
+    }
+    if nfds == 0 {
+        // `poll(NULL, 0, t)` = 纯超时睡眠; 无 fd 可登记, 由等待核心降级轮询.
+        return match poll_wait::sleep_for_timeout(timeout) {
+            Ok(count) => i64::from(count),
+            Err(e) => e.as_ret(),
         };
-
-        if !crate::privileged::syscall::api::read_struct_from_user(fds_ptr + offset, &mut pfd) {
-            continue;
-        }
-
-        pfd.revents = 0;
-        if pfd.fd < 0 {
-            // 写回原位
-            let _ = crate::privileged::syscall::api::write_struct_to_user(fds_ptr + offset, &pfd);
-            continue;
-        }
-        // 统一对象分发 (fd → OpenFile → File::poll 快照), socket 亦经 SocketFile::poll.
-        // fd 有效性改由 per-process fd 表判定 (映射存在即有效, 不存在则不就绪);
-        // 每个 fd 至多计一次 ready (POSIX poll 返回有事件的 fd 数).
-        if let Some(handle_id) = crate::functions::fs::vfs_get_fd_handle(
-            crate::functions::intcast::usize_from_i32(pfd.fd),
-        ) {
-            let requested = crate::functions::fs::PollEvents::from_bits_truncate(pfd.events);
-            pfd.revents = crate::functions::fs::OPEN_FILE_TABLE
-                .with_file(handle_id, |of| of.file().poll(requested))
-                .map_or(0, |events| events.bits());
-            if pfd.revents != 0 {
-                ready += 1;
-            }
-        }
-
-        let _ = crate::privileged::syscall::api::write_struct_to_user(fds_ptr + offset, &pfd);
     }
-    i64::from(ready)
+
+    let mut scan = move || -> Result<i32, Errno> {
+        let mut ready = 0i32;
+        for index in 0..nfds {
+            let Some(mut pfd) = poll_wait::read_pollfd(fds_ptr, index) else {
+                return Err(Errno::Efault);
+            };
+            pfd.revents = 0;
+            if pfd.fd >= 0 {
+                // fd 有效性由 per-process fd 表判定 (映射存在即有效, 不存在报 NVAL)
+                if let Some(handle_id) = crate::functions::fs::vfs_get_fd_handle(
+                    crate::functions::intcast::usize_from_i32(pfd.fd),
+                ) {
+                    let requested =
+                        crate::functions::fs::PollEvents::from_bits_truncate(pfd.events);
+                    pfd.revents = crate::functions::fs::OPEN_FILE_TABLE
+                        .with_file(handle_id, |of| of.file().poll(requested))
+                        .map_or(0, |events| events.bits());
+                    if pfd.revents != 0 {
+                        ready += 1;
+                    }
+                } else {
+                    pfd.revents = crate::functions::fs::PollEvents::NVAL.bits();
+                    ready += 1;
+                }
+            }
+            let _ = poll_wait::write_pollfd(fds_ptr, index, pfd);
+        }
+        Ok(ready)
+    };
+
+    let has_source = poll_wait::count_wake_sources(fds_ptr, nfds) > 0;
+    let mut register = move |pid: u32| poll_wait::register_poll_sources(fds_ptr, nfds, pid);
+    match poll_wait::wait_for_events(timeout, has_source, &mut scan, &mut register) {
+        Ok(count) => i64::from(count),
+        Err(e) => e.as_ret(),
+    }
 }
 
 /// ppoll(fds, nfds, `tmo_p`, sigmask, sigsetsize) 策略 (T1 G5 实装)
@@ -289,11 +298,9 @@ pub fn poll_syscall(fds_ptr: u64, nfds: u32, _timeout: i32) -> i64 {
 /// - `sigmask != NULL` → 等待期间临时替换屏蔽字, 结束后恢复
 ///   (`functions::proc::signal::with_temporary_sigmask`)
 ///
-/// SIMPLIFIED: 超时未阻塞 — 复用 [`poll_syscall`] 的"单次扫描"语义 (既有 `SYS_POLL`
-/// 现状: 事件就绪即返回, 否则立即返回 0, timeout 不生效), 解析出的毫秒值仅作为
-/// 参数下传. 影响面: 无就绪事件时 ppoll 立即返回 0 而非等到超时/事件, 用户态
-/// 轮询式多路复用仍可用 (与 `epoll_wait` 的 timeout > 0 缺口一致). 何时需扩展:
-/// hrtimer 定时唤醒接入 poll 等待队列后, 由 `poll_syscall` 消费该 timeout 值.
+/// 超时值真正生效 (LC-0-a): 折算为毫秒后交给 [`poll_syscall`] 的等待核心,
+/// 到点返回 0; 等待期间被未屏蔽信号打断返回 `EINTR`, 掩码由
+/// `with_temporary_sigmask` 在闭包退出时无条件恢复.
 #[must_use]
 pub fn ppoll_syscall(
     fds_ptr: u64,
