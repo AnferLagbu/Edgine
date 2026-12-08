@@ -241,7 +241,7 @@ fn clone_registers_only_process_children_on_parent_group() {
         ),
         "K-04: 只有独立进程入父组 children, 线程不得成为可 wait 子进程"
     );
-    let insert_at = index_of(&register, "if !api::process_insert(");
+    let insert_at = index_of(&register, "if !child.insert() {");
     let add_at = index_of(&register, "p.group().add_child(child_pid);");
     assert!(insert_at < add_at, "K-04: 子组入账必须在进程表登记成功之后");
 }

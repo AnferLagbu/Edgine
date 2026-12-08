@@ -856,8 +856,10 @@ fn clone_refuses_group_join_during_exec() {
     let clone = code_only(&read_src(CLONE_SRC));
     let register = fn_body(&clone, "fn vm_child_register(");
     assert!(
-        has(&register, "if !child.join_thread_group(group) {")
-            && has(&register, "return Err(Errno::Eagain.as_ret());"),
+        has(
+            &register,
+            "if !child.with_process_mut(|child| child.join_thread_group(group)) {",
+        ) && has(&register, "return Err(Errno::Eagain.as_ret());"),
         "K-06: de_thread 期间入组失败必须回滚 PCB 并按 EAGAIN 返回"
     );
     assert!(
