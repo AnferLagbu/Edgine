@@ -383,7 +383,7 @@ impl GfxConsole {
     /// 输出单个字符 — 处理换行/回车/制表/退格, 采用 VT 延迟换行.
     ///
     /// 非 active 的后端没有显示权: 只更新 RAM 网格并置 `needs_repaint`,
-    /// 显存留给恢复时的整屏重绘 (见 [`Self::putchar_core`]).
+    /// 显存留给恢复时的整屏重绘 (见 `Self::putchar_core`).
     pub fn putchar(&mut self, fb: &mut Framebuffer, ch: char) {
         let allow_scroll = !PANIC_MODE.load(Ordering::Acquire);
         self.putchar_impl(fb, ch, allow_scroll);
@@ -392,7 +392,7 @@ impl GfxConsole {
     /// 向本后端写字节流 (active 时同时落显存).
     ///
     /// tty 语义是字节流而非 `&str`: 每个字节按 Latin-1 折成字符, 控制字符
-    /// 仍由 [`Self::putchar_core`] 解释. 字体只有 ASCII 字形, 高位字节落格
+    /// 仍由 `Self::putchar_core` 解释. 字体只有 ASCII 字形, 高位字节落格
     /// 但通常无字形可见 — 这是 VT 层当前的真实边界, 不在此假装支持 UTF-8.
     pub fn write_bytes(&mut self, fb: &mut Framebuffer, bytes: &[u8]) {
         let allow_scroll = !PANIC_MODE.load(Ordering::Acquire);
