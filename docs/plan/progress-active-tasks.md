@@ -98,9 +98,29 @@
 
 
 
+### R2-5 活跃任务总表重算（2026-12-09）
+
+> **口径**：`docs/plan/` 非归档 **49 份**；其中 **39 份**含行首状态字段；除本发布计划与总表自身外 **37 份**，A 口径合计 **564 项**：`[X]` **454** / `[]` **50** / `[~]` **59**。旧「23 份」与「36 份」口径均已过期；0.1 发布面以 [v0.1-release-closure.md](./v0.1-release-closure.md) 为准。
+>
+> **仍含 `[]` 的 9 份（历史开放项，均不在 0.1 新增阻塞面；R5-3 发布说明按各册边界列明）**：
+
+| 文档 | 字段数 | `[X]` | `[]` | `[~]` | 0.1 口径 |
+|---|---:|---:|---:|---:|---|
+| `aarch64-platform-memory.md` | 20 | 4 | 16 | 0 | 非 0.1 门槛，保留 |
+| `linux-compat-maintenance.md` | 20 | 8 | 12 | 0 | LC-0 已闭；LC-1/LC-2 保留 G1 最小腿；LC-3 后置 |
+| `numa-multinode.md` | 19 | 8 | 11 | 0 | 非 0.1 门槛，保留 |
+| `basic-display-handoff.md` | 26 | 22 | 4 | 0 | 非 0.1 门槛，保留 |
+| `console-tty-linux-semantics.md` | 3 | 0 | 3 | 0 | 非 0.1 门槛，保留 |
+| `block-scheduling-engineering.md` | 9 | 8 | 1 | 0 | 非 0.1 门槛，保留 |
+| `memory-adaptation.md` | 18 | 17 | 1 | 0 | 非 0.1 门槛，保留 |
+| `privileged-boundary-reaudit.md` | 44 | 43 | 1 | 0 | 历史审计项，保留 |
+| `stage-engineering-master.md` | 41 | 38 | 1 | 2 | 真实硬件后置；其余 `[~]` 随 R2-4 口径 |
+
+> `[~]` 59 项为按 R2-4 后置/休眠项，不再重复计入开放；历史表内「甲/乙」计数保留作快照，不再作为 0.1 权威计数。
+
 - **活跃 plan 文档与实装对齐总览**
   - 描述: 5 份文档 — ipv6-dual-stack 与源码完全对齐; test-compile-issues 已归档; clippy-pedantic-cleanup 已 DEPRECATED (被 stage-engineering-master.md 取代, 收敛至 0 警告); code-review-2026-08-01 8 项已落地; future-roadmap 远期未启动 (与实装吻合)
-  - 方案: 详见下表（A 视角初始基线；全量 33 份见工程计划 B §现状总览表）
+  - 方案: 详见下表（A 视角初始基线；全量 49 份见上文 R2-5 重算）
   - 状态: [X]
 
   | 文档 | 整体进度 | 一致性 | 关键差距 |
