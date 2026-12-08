@@ -15,6 +15,19 @@
 
 #![deny(missing_docs)]
 
+use core::sync::atomic::{AtomicU8, Ordering};
+
+/// 中断线注册失败原因。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IrqError {
+    /// 该句柄已经注册过 ISR; 一个 `IrqLine` 只允许一个 handler。
+    AlreadyRegistered,
+    /// 启动期已结束, 运行期不再接受新的 ISR 注册或注销。
+    RegistrationClosed,
+    /// 该句柄尚未注册 ISR。
+    NotRegistered,
+}
+
 /// 中断处理函数签名。
 ///
 /// # 约束
@@ -74,12 +87,50 @@ impl IrqLine {
     /// 5. 不睡眠 (sleep/yield)
     ///
     /// 若需延迟处理, 通过 `raise_softirq()` 提交到底半部执行。
-    pub fn on_interrupt(&mut self, handler: InterruptHandler) {
-        // SAFETY: 启动阶段单线程调用, 无竞争。
+    ///
+    /// # Errors
+    ///
+    /// - `IrqError::RegistrationClosed`: 启动期已结束, 运行期拒绝注册;
+    /// - `IrqError::AlreadyRegistered`: 该句柄已注册过 ISR.
+    pub fn on_interrupt(&mut self, handler: InterruptHandler) -> Result<(), IrqError> {
+        if !registration_open() {
+            return Err(IrqError::RegistrationClosed);
+        }
+        if self.registered {
+            return Err(IrqError::AlreadyRegistered);
+        }
+        // SAFETY: 阶段门保证仅启动单线程期写入, 无并发 dispatch;
+        // register_isr 自身以 `idx < MAX_ISR_VECTORS` 判界, 越界向量直接 no-op,
+        // 故本调用不会越界写 ISR_TABLE.
         unsafe {
             register_isr(self.vector, handler);
         }
         self.registered = true;
+        Ok(())
+    }
+
+    /// 注销该中断线的 ISR。
+    ///
+    /// 只在启动期允许; 运行期中断可能正在分发, 清空表项会与 `dispatch_irq`
+    /// 的无锁读构成竞争, 故阶段门关闭后返回 [`IrqError::RegistrationClosed`].
+    ///
+    /// # Errors
+    ///
+    /// - `IrqError::RegistrationClosed`: 运行期拒绝注销;
+    /// - `IrqError::NotRegistered`: 该句柄尚未注册 ISR.
+    pub fn off_interrupt(&mut self) -> Result<(), IrqError> {
+        if !registration_open() {
+            return Err(IrqError::RegistrationClosed);
+        }
+        if !self.registered {
+            return Err(IrqError::NotRegistered);
+        }
+        // SAFETY: 阶段门保证仅启动单线程期写入, 无并发 dispatch.
+        unsafe {
+            unregister_isr(self.vector);
+        }
+        self.registered = false;
+        Ok(())
     }
 
     /// 启用该中断线 (unmask)
@@ -116,6 +167,25 @@ impl IrqLine {
 
 const MAX_ISR_VECTORS: usize = 256;
 
+/// 注册阶段: 0 = 启动期 (单线程, 允许注册/注销), 1 = 运行期 (只读).
+const PHASE_EARLY: u8 = 0;
+const PHASE_RUNTIME: u8 = 1;
+static REGISTRATION_PHASE: AtomicU8 = AtomicU8::new(PHASE_EARLY);
+
+/// 关闭 ISR 注册窗口。
+///
+/// 必须在所有驱动完成 `on_interrupt`、且首个用户进程/调度器开始运行之前调用;
+/// 调用后任何注册或注销都返回 [`IrqError::RegistrationClosed`].
+pub fn close_registration() {
+    REGISTRATION_PHASE.store(PHASE_RUNTIME, Ordering::Release);
+}
+
+/// 返回 ISR 注册窗口是否仍开放 (启动期).
+#[must_use]
+pub fn registration_open() -> bool {
+    REGISTRATION_PHASE.load(Ordering::Acquire) == PHASE_EARLY
+}
+
 /// 全局 ISR 函数指针表, 由 idt handlers 分发调用。
 ///
 /// 启动期单线程注册 (见 `on_interrupt` / `register_isr` 约束), 运行期只读;
@@ -140,6 +210,18 @@ unsafe fn register_isr(vector: u8, handler: InterruptHandler) {
     if idx < MAX_ISR_VECTORS {
         // 启动期单线程调用 (无并发), 无锁写入; 运行期本表只读.
         ISR_TABLE.get_mut()[idx] = Some(handler);
+    }
+}
+
+/// 清空中断向量对应的 ISR 表项。
+///
+/// # SAFETY
+///
+/// 同 [`register_isr`]: 仅启动单线程阶段调用, 无并发 `dispatch_irq`.
+unsafe fn unregister_isr(vector: u8) {
+    let idx = vector as usize;
+    if idx < MAX_ISR_VECTORS {
+        ISR_TABLE.get_mut()[idx] = None;
     }
 }
 

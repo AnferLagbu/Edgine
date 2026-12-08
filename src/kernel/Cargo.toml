@@ -27,6 +27,9 @@ lto = false
 panic = "abort"
 lto = true
 opt-level = "z"
+# SEC-1: 显式开启溢出检查. release 默认关闭时整数回绕是静默的, 用户可控的
+# 长度/偏移运算一旦回绕会绕过边界校验; 溢出即 abort 优先于带病继续执行.
+overflow-checks = true
 
 # 调试专用 profile (与 edgine 原配置一致), 用于排查深水区问题.
 [profile.test-debug]

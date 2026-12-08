@@ -171,7 +171,9 @@ pub(crate) unsafe fn drain(sockets: &mut SocketSet<'_>, now_ns: u64, to_wake: &m
             let Some(handle) = entry.handle else {
                 continue;
             };
-            let socket = sockets.get_mut::<smoltcp_dns::Socket>(dns_handle);
+            let Some(socket) = raw::dns_socket_mut(sockets, dns_handle) else {
+                return 0;
+            };
             match socket.get_query_result(handle) {
                 Ok(addrs) => {
                     entry.state = DnsWaitState::Done;

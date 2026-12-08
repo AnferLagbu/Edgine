@@ -1199,6 +1199,9 @@ fn boot_syscall_and_launch() {
     );
     crate::klog_boot_info!("Boot stack canary verified (pre-Ring3)");
 
+    // 11.6. 关闭 ISR 注册窗口: 所有驱动已完成 on_interrupt, 运行期表只读.
+    crate::privileged::irqline::close_registration();
+
     // 12. Launch first user process
 
     report_lockdep_coverage();

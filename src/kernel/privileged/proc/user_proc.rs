@@ -2129,7 +2129,13 @@ impl UserProcManager {
         // `initial_rsp` 为最后一次 push 预留了 8 字节，故这里以 16 字节向下取整，
         // 而不是直接用 `stack_top - total`。glibc `_dl_start` 的 `movaps` 会
         // 在 8 模 16 的栈上以 #GP(0) 失败（G0 首个实测缺口）。
-        let stack_limit = stack_top - USER_STACK_TOP + USER_STACK_SIZE;
+        //
+        // `stack_top` 即 `initial_rsp` (映射顶 - 8), 其下可写到栈映射底共
+        // `USER_STACK_SIZE - 8` 字节; ASLR 只平移整个映射, 不改变可用深度.
+        // 不可写成 `stack_top` 减去 `USER_STACK_TOP` 再加 `USER_STACK_SIZE`:
+        // ASLR 偏移大于 `USER_STACK_SIZE - 8` 时该差值无符号下溢
+        // (release overflow-checks 在 aarch64 首启即命中, R1-5 SEC-1).
+        let stack_limit = USER_STACK_SIZE - 8;
         if total as u64 + 16 > stack_limit {
             return 0; // Stack overflow (含对齐余量)
         }

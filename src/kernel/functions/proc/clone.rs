@@ -201,8 +201,7 @@ fn clone_fork_path(
     // 如果指定了 child_stack, 修改子进程的 RSP
     if child_stack != 0 {
         let _ = api::process_with_mut(child_pid, |p| {
-            let mut ctx = p.context.lock();
-            ctx.rsp = child_stack;
+            p.with_context_mut(|ctx| ctx.rsp = child_stack);
         });
     }
 
@@ -412,7 +411,7 @@ fn vm_child_inherit(
 
     // 上下文初始化 (分架构: x86_64 的 cr3/rax/rsp 与 aarch64 的 x29/x25/x27 复用
     // 同一偏移, 见 `arch/aarch64/context.rs` 头注释, 故必须按架构分别写)
-    let Some(parent_ctx) = api::process_with(parent_pid, |p| *p.context.lock()) else {
+    let Some(parent_ctx) = api::process_with(parent_pid, Process::context_snapshot) else {
         crate::slog_err!(Kernel, "clone: 父进程 {} 在进程表中未找到", parent_pid);
         raw::drop_boxed_process(core::ptr::from_ref(child).cast_mut());
         return Err(Errno::Esrch.as_ret());
@@ -445,35 +444,36 @@ fn vm_child_init_context(
     child_stack: u64,
     tls: u64,
 ) {
-    let mut child_ctx = child.context.lock();
-    *child_ctx = *parent_ctx;
-    // aarch64 的页表根随上下文整体复制 (TTBR0 在 `*child_ctx = *parent_ctx` 中继承),
-    // 故该共享 CR3 入参仅在 x86_64 的显式 CR3 写入路径使用
-    #[cfg(not(target_arch = "x86_64"))]
-    let _ = parent_cr3;
-    #[cfg(target_arch = "x86_64")]
-    {
-        child_ctx.cr3 = parent_cr3; // 共享 CR3
-        child_ctx.rax = 0; // 子进程返回 0
-        // 如果指定了 child_stack, 修改 RSP
-        if child_stack != 0 {
-            child_ctx.rsp = child_stack;
+    child.with_context_mut(|child_ctx| {
+        *child_ctx = *parent_ctx;
+        // aarch64 的页表根随上下文整体复制 (TTBR0 在 `*child_ctx = *parent_ctx` 中继承),
+        // 故该共享 CR3 入参仅在 x86_64 的显式 CR3 写入路径使用
+        #[cfg(not(target_arch = "x86_64"))]
+        let _ = parent_cr3;
+        #[cfg(target_arch = "x86_64")]
+        {
+            child_ctx.cr3 = parent_cr3; // 共享 CR3
+            child_ctx.rax = 0; // 子进程返回 0
+            // 如果指定了 child_stack, 修改 RSP
+            if child_stack != 0 {
+                child_ctx.rsp = child_stack;
+            }
         }
-    }
-    #[cfg(target_arch = "aarch64")]
-    {
-        // KPTI-17: 子线程 x0 = 0 (clone 返回值); 用户栈指针在 @128 (SP_EL0).
-        child_ctx.extra_regs[0] = 0;
-        if child_stack != 0 {
-            child_ctx.ss = child_stack;
+        #[cfg(target_arch = "aarch64")]
+        {
+            // KPTI-17: 子线程 x0 = 0 (clone 返回值); 用户栈指针在 @128 (SP_EL0).
+            child_ctx.extra_regs[0] = 0;
+            if child_stack != 0 {
+                child_ctx.ss = child_stack;
+            }
+            // SP_EL1 (@96) 必须是子线程**自己的**内核栈顶: 沿用父线程的值会
+            // 让子线程首次陷入 EL1 时把异常帧压进父线程的栈页.
+            child_ctx.ds = child.kernel_stack.load(Ordering::SeqCst) & !0xF;
+            // `fpu_pad`(@136, EL0 的 TTBR0) 与 `es`(@104, EL1 视图根) 随 ctx
+            // 复制而来: 本路径恒共享父线程页表 (上文 cr3 = parent_cr3), 二者
+            // 对父子线程同值, 无需改写.
         }
-        // SP_EL1 (@96) 必须是子线程**自己的**内核栈顶: 沿用父线程的值会
-        // 让子线程首次陷入 EL1 时把异常帧压进父线程的栈页.
-        child_ctx.ds = child.kernel_stack.load(Ordering::SeqCst) & !0xF;
-        // `fpu_pad`(@136, EL0 的 TTBR0) 与 `es`(@104, EL1 视图根) 随 ctx
-        // 复制而来: 本路径恒共享父线程页表 (上文 cr3 = parent_cr3), 二者
-        // 对父子线程同值, 无需改写.
-    }
+    });
 
     // CLONE_SETTLS: 子线程显式指定的 TLS 基址覆盖上面继承自父线程的值.
     // 切换恢复已实装: x86_64 由 process_switch_asm 在装载 fs 段后写

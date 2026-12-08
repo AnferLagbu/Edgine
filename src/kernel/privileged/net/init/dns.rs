@@ -113,9 +113,9 @@ pub(crate) fn apply_dns_servers(
         return;
     };
     let (buf, n) = merge_dns_servers(&raw::dns6_servers(), leases);
-    sockets
-        .get_mut::<smoltcp_dns::Socket>(handle)
-        .update_servers(&buf[..n]);
+    if let Some(socket) = raw::dns_socket_mut(sockets, handle) {
+        socket.update_servers(&buf[..n]);
+    }
 }
 
 /// 合并 IPv6 + IPv4 DNS 服务器为 smoltcp 喂入列表 (纯函数, IPv6 优先, D3).
@@ -210,7 +210,7 @@ fn dns_query_net(name: &str, qtype: DnsQueryType) -> Option<IpAddr> {
         // SAFETY: 调用方持有 NET_STATE 锁; SOCKET_SET 在 init_sockets 后已
         // 初始化, 锁域内无并发可变借用 (同 process_dhcp_events 契约).
         let sockets = unsafe { &mut *raw::socket_set() };
-        let socket = sockets.get_mut::<smoltcp_dns::Socket>(handle);
+        let socket = raw::dns_socket_mut(sockets, handle)?;
         // smoltcp 0.14: start_query 的 cx 是 iface::Context (= InterfaceInner,
         // rand 源: txid/源端口), 经 Interface::context() 取, 非 core::task;
         // 查询类型公开路径为 wire::DnsQueryType (socket::dns 不再导出 Type).
@@ -299,7 +299,7 @@ fn dns_query_spin(query: smoltcp_dns::QueryHandle) -> Option<IpAddr> {
         let handle = raw::dns_handle()?;
         // SAFETY: 持 NET_STATE 锁; SOCKET_SET 已初始化 (NET_READY=true 契约).
         let sockets = unsafe { &mut *raw::socket_set() };
-        let socket = sockets.get_mut::<smoltcp_dns::Socket>(handle);
+        let socket = raw::dns_socket_mut(sockets, handle)?;
         match socket.get_query_result(query) {
             Ok(addrs) => {
                 return addrs
@@ -328,9 +328,9 @@ fn cancel_query_locked(query: smoltcp_dns::QueryHandle) {
     if let Some(handle) = raw::dns_handle() {
         // SAFETY: 调用方持 NET_STATE 锁; SOCKET_SET 已初始化 (NET_READY 契约).
         let sockets = unsafe { &mut *raw::socket_set() };
-        sockets
-            .get_mut::<smoltcp_dns::Socket>(handle)
-            .cancel_query(query);
+        if let Some(socket) = raw::dns_socket_mut(sockets, handle) {
+            socket.cancel_query(query);
+        }
     }
 }
 

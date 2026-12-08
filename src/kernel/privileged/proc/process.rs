@@ -179,7 +179,7 @@ pub struct Process {
     pub thread_group: Arc<ThreadGroup>,
 
     /// 保存/恢复的 CPU 上下文 (寄存器快照, 受锁保护).
-    pub context: Mutex<ProcessContext>,
+    pub(crate) context: Mutex<ProcessContext>,
     /// 用户页表根 (x86_64 `CR3` / aarch64 `TTBR0`); 0 表示未分配.
     pub cr3: AtomicU64,
     /// 进程地址空间描述符指针 ([`MmStruct`]); null 表示尚未挂载.
@@ -476,6 +476,26 @@ pub struct Process {
 // 4. 调度器在切换进程时通过 scheduler_lock 保护整个 ProcessTable
 //
 // 所有字段 (Mutex<T>, Atomic*, u32, u64, bool 等) 自动 Send+Sync.
+
+impl Process {
+    /// 读取当前保存的用户上下文快照.
+    ///
+    /// SEC-5: 上下文锁不再以 `pub` 字段向 functions 层暴露; functions 只能经本方法
+    /// 取只读快照, 修改走 [`Self::with_context_mut`], 不得持锁跨策略代码.
+    #[must_use]
+    pub fn context_snapshot(&self) -> ProcessContext {
+        *self.context.lock()
+    }
+
+    /// 在上下文锁内执行一次修改.
+    ///
+    /// SEC-5: 闭包执行期间持锁, 调用方不得在闭包内取进程表/调度器锁; 只用于
+    /// fork/clone 的子上下文初始化与调度器的寄存器保存.
+    pub fn with_context_mut<R>(&self, f: impl FnOnce(&mut ProcessContext) -> R) -> R {
+        let mut ctx = self.context.lock();
+        f(&mut ctx)
+    }
+}
 
 impl Process {
     /// 创建指定 PID、名称与父进程组的进程控制块, 其余字段取默认值.

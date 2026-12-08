@@ -11,6 +11,7 @@ use super::{
 };
 use crate::privileged::net::iface_trait::NetEndpoint;
 use crate::privileged::net::mcast::McError;
+use smoltcp::socket::Socket;
 use smoltcp::wire::IpAddress;
 
 /// 获取 `NetState` 可变引用 (调用方必须持有 `NET_STATE` 锁).
@@ -238,6 +239,104 @@ pub fn mc_addr_at(idx: usize) -> Option<IpAddress> {
 pub fn mc_force_leave(slot: usize, idx: usize) -> bool {
     // SAFETY: 调用方持有 NET_STATE 锁.
     unsafe { state().mcast.force_leave(slot, idx) }
+}
+
+/// 按句柄取 TCP socket 的可变引用; 句柄不存在或类型不符时返回 `None`.
+///
+/// SEC-3: `SocketSet::get_mut` 在句柄失效/类型错误时 panic. 本函数改走
+/// `iter_mut` 线性查找并显式匹配 `Socket::Tcp`, 不依赖 vendored 的 panic 语义;
+/// 调用方仍须持 `NET_STATE` 锁.
+pub fn tcp_socket_mut<'s, 'a>(
+    sockets: &'s mut SocketSet<'a>,
+    handle: SocketHandle,
+) -> Option<&'s mut smoltcp::socket::tcp::Socket<'a>> {
+    for (h, socket) in sockets.iter_mut() {
+        if h == handle {
+            return match socket {
+                Socket::Tcp(s) => Some(s),
+                _ => None,
+            };
+        }
+    }
+    None
+}
+
+/// 按句柄取 UDP socket 的可变引用; 句柄不存在或类型不符时返回 `None`.
+///
+/// SEC-3: 同 [`tcp_socket_mut`], 不调用会 panic 的 `get_mut`.
+pub fn udp_socket_mut<'s, 'a>(
+    sockets: &'s mut SocketSet<'a>,
+    handle: SocketHandle,
+) -> Option<&'s mut smoltcp::socket::udp::Socket<'a>> {
+    for (h, socket) in sockets.iter_mut() {
+        if h == handle {
+            return match socket {
+                Socket::Udp(s) => Some(s),
+                _ => None,
+            };
+        }
+    }
+    None
+}
+
+/// 按句柄取 `DHCPv4` socket 的可变引用 (句柄失效/类型不符返回 `None`).
+pub fn dhcpv4_socket_mut<'s, 'a>(
+    sockets: &'s mut SocketSet<'a>,
+    handle: SocketHandle,
+) -> Option<&'s mut smoltcp::socket::dhcpv4::Socket<'a>> {
+    for (h, socket) in sockets.iter_mut() {
+        if h == handle {
+            return match socket {
+                Socket::Dhcpv4(s) => Some(s),
+                _ => None,
+            };
+        }
+    }
+    None
+}
+
+/// 按句柄取 DNS socket 的可变引用 (句柄失效/类型不符返回 `None`).
+pub fn dns_socket_mut<'s, 'a>(
+    sockets: &'s mut SocketSet<'a>,
+    handle: SocketHandle,
+) -> Option<&'s mut smoltcp::socket::dns::Socket<'a>> {
+    for (h, socket) in sockets.iter_mut() {
+        if h == handle {
+            return match socket {
+                Socket::Dns(s) => Some(s),
+                _ => None,
+            };
+        }
+    }
+    None
+}
+
+/// 按句柄取 raw socket 的可变引用 (句柄失效/类型不符返回 `None`).
+pub fn raw_socket_mut<'s, 'a>(
+    sockets: &'s mut SocketSet<'a>,
+    handle: SocketHandle,
+) -> Option<&'s mut smoltcp::socket::raw::Socket<'a>> {
+    for (h, socket) in sockets.iter_mut() {
+        if h == handle {
+            return match socket {
+                Socket::Raw(s) => Some(s),
+                _ => None,
+            };
+        }
+    }
+    None
+}
+
+/// 按句柄移除 socket; 句柄不存在时返回 `None`, 不调用会 panic 的 `remove`.
+pub fn remove_socket(
+    sockets: &mut SocketSet<'static>,
+    handle: SocketHandle,
+) -> Option<Socket<'static>> {
+    if sockets.iter().any(|(h, _)| h == handle) {
+        Some(sockets.remove(handle))
+    } else {
+        None
+    }
 }
 
 /// 读取 socket handle
@@ -628,7 +727,9 @@ pub fn dhcp_state_stub(
         return DhcpState::Idle;
     };
 
-    let dhcp = sockets.get_mut::<dhcpv4::Socket>(handle);
+    let Some(dhcp) = dhcpv4_socket_mut(sockets, handle) else {
+        return DhcpState::Idle;
+    };
     match dhcp.poll() {
         None => {
             // 无新事件, 翻译 prev tag → DhcpState

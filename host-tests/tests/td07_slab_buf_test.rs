@@ -75,7 +75,8 @@ fn test_socket_close_uses_k_free() {
 
 #[test]
 fn test_buf_lifetime_safe_through_socket_remove() {
-    // TD-07: smoltcp socket 必须先 `sockets.remove(handle)` (drop), 才能 k_free 缓冲.
+    // TD-07: smoltcp socket 必须先经 checked 访问器移除 (drop), 才能 k_free 缓冲.
+    // R1-5/SEC-3 起 remove 走 `raw::remove_socket` (先验证句柄再 remove, 不 panic);
     // sm_close 已移至 sm_fi.rs
     let src = read(NET_SM_FI);
     let close_marker = "pub unsafe extern \"C\" fn sm_close(";
@@ -84,12 +85,12 @@ fn test_buf_lifetime_safe_through_socket_remove() {
     let window: String = src[start..].chars().take(5000).collect();
     let body = window.as_str();
     let remove_idx = body
-        .find("sockets.remove(handle);")
-        .expect("sockets.remove missing");
+        .find("raw::remove_socket(sockets, handle)")
+        .expect("raw::remove_socket missing");
     // 找 k_free 中最早一个的下标
     let first_kfree = body.find("k_free(").expect("k_free missing");
     assert!(
         remove_idx < first_kfree,
-        "TD-07: sockets.remove(handle) 必须在所有 k_free 之前 (借用释放顺序敏感)"
+        "TD-07: remove_socket 必须在所有 k_free 之前 (借用释放顺序敏感)"
     );
 }

@@ -622,7 +622,9 @@ unsafe fn sm_bind_locked(slot_id: i32, addr: *const u8, _addrlen: u32) -> i32 {
 
         match raw::fd_type(slot) {
             2 => {
-                let sock = sockets.get_mut::<udp::Socket>(handle);
+                let Some(sock) = raw::udp_socket_mut(sockets, handle) else {
+                    return -E_BADF;
+                };
                 // D1: 解析为 trait 端点, 便于写入本地端点表.
                 let Some(mut ep) = parse_endpoint_trait(addr) else {
                     return -E_INVAL;
@@ -740,7 +742,9 @@ unsafe fn sm_listen_locked(slot_id: i32, _backlog: i32) -> i32 {
 
         let local = endpoint_to_listen(local_ep);
         let sockets = &mut *socket_set();
-        let sock = sockets.get_mut::<tcp::Socket>(handle);
+        let Some(sock) = raw::tcp_socket_mut(sockets, handle) else {
+            return -E_BADF;
+        };
         match sock.listen(local) {
             Ok(()) => 0,
             Err(_) => -E_INVAL,
@@ -884,12 +888,10 @@ unsafe fn sm_accept_locked(slot_id: i32, addr: *mut u8, addrlen: *mut u32) -> i3
         // 步骤 4: 新 socket 立即进入 Listen, 交接前监听即就位 (消除监听槽空闲窗口).
         // listener_local.port != 0 (门控保证) 且新 socket 处于 Closed, listen 必然
         // 成功; Err 分支为防御性回滚 (自建内联清理, sm_close 自锁不可复用).
-        if sockets
-            .get_mut::<tcp::Socket>(new_handle)
-            .listen(endpoint_to_listen(listener_local))
-            .is_err()
-        {
-            sockets.remove(new_handle);
+        let listen_failed = raw::tcp_socket_mut(sockets, new_handle)
+            .is_none_or(|sock| sock.listen(endpoint_to_listen(listener_local)).is_err());
+        if listen_failed {
+            let _ = raw::remove_socket(sockets, new_handle);
             // 回滚: conn_slot 的两个 buffer 指针均来自 k_malloc 分配且尚未释放,
             // 此处归还后立即置 NULL (所在函数体已在 unsafe 块内).
             if !raw::tcp_rx_buf(conn_slot).is_null() {
@@ -1082,7 +1084,9 @@ unsafe fn sm_connect_locked(slot_id: i32, addr: *const u8, _addrlen: u32) -> i32
                 return -E_ADDRINUSE;
             };
             let sockets = &mut *socket_set();
-            let sock = sockets.get_mut::<udp::Socket>(handle);
+            let Some(sock) = raw::udp_socket_mut(sockets, handle) else {
+                return -E_BADF;
+            };
             return if let Ok(()) = sock.bind(IpListenEndpoint { addr: None, port }) {
                 raw::set_socket_local_endpoint(
                     slot,
@@ -1131,7 +1135,9 @@ unsafe fn sm_connect_locked(slot_id: i32, addr: *const u8, _addrlen: u32) -> i32
         };
 
         let sockets = &mut *socket_set();
-        let sock = sockets.get_mut::<tcp::Socket>(handle);
+        let Some(sock) = raw::tcp_socket_mut(sockets, handle) else {
+            return -E_BADF;
+        };
 
         match sock.connect(stack.iface.context(), endpoint, local) {
             Ok(()) => 0,
@@ -1190,7 +1196,9 @@ pub unsafe extern "C" fn sm_send(
             // 非阻塞 / 中断路径 / idle 保持旧 eager 语义 (不改变既有返回值).
             let done: Option<i32> = match raw::fd_type(slot) {
                 1 => {
-                    let sock = sockets.get_mut::<tcp::Socket>(handle);
+                    let Some(sock) = raw::tcp_socket_mut(sockets, handle) else {
+                        return -E_BADF;
+                    };
                     if !sock.is_open() {
                         Some(-E_CONNRESET)
                     } else if sock.can_send() || !(blocking && can_block) {
@@ -1210,7 +1218,9 @@ pub unsafe extern "C" fn sm_send(
                         addr: wire_to_smol(remote.addr),
                         port: remote.port,
                     };
-                    let sock = sockets.get_mut::<udp::Socket>(handle);
+                    let Some(sock) = raw::udp_socket_mut(sockets, handle) else {
+                        return -E_BADF;
+                    };
                     // UDP 数据报: 维持原语义, 不阻塞 (send 侧无"半包等待"概念).
                     Some(match sock.send_slice(data, smol) {
                         Ok(()) => len.cast_signed(),
@@ -1297,7 +1307,9 @@ pub unsafe extern "C" fn sm_recv(
             // Some(r) = 本次可完成; None = 未就绪且需阻塞. 非阻塞/中断路径保持旧 eager 语义.
             let done: Option<i32> = match raw::fd_type(slot) {
                 1 => {
-                    let sock = sockets.get_mut::<tcp::Socket>(handle);
+                    let Some(sock) = raw::tcp_socket_mut(sockets, handle) else {
+                        return -E_BADF;
+                    };
                     if sock.can_recv() {
                         Some(
                             sock.recv_slice(data)
@@ -1312,7 +1324,9 @@ pub unsafe extern "C" fn sm_recv(
                     }
                 }
                 2 => {
-                    let sock = sockets.get_mut::<udp::Socket>(handle);
+                    let Some(sock) = raw::udp_socket_mut(sockets, handle) else {
+                        return -E_BADF;
+                    };
                     if sock.can_recv() {
                         Some(sock.recv_slice(data).map_or(-E_AGAIN, |(n, _meta)| {
                             crate::privileged::glue::low_i32_from_usize(n)
@@ -1405,7 +1419,9 @@ pub unsafe extern "C" fn sm_sendto(
 
             let done: Option<i32> = match raw::fd_type(slot) {
                 2 => {
-                    let sock = sockets.get_mut::<udp::Socket>(handle);
+                    let Some(sock) = raw::udp_socket_mut(sockets, handle) else {
+                        return -E_BADF;
+                    };
                     // UDP sendto: 数据报 eager, 不阻塞.
                     Some(match sock.send_slice(data, endpoint) {
                         Ok(()) => len.cast_signed(),
@@ -1413,7 +1429,9 @@ pub unsafe extern "C" fn sm_sendto(
                     })
                 }
                 1 => {
-                    let sock = sockets.get_mut::<tcp::Socket>(handle);
+                    let Some(sock) = raw::tcp_socket_mut(sockets, handle) else {
+                        return -E_BADF;
+                    };
                     if !sock.is_open() {
                         Some(-E_CONNRESET)
                     } else if sock.can_send() || !(blocking && can_block) {
@@ -1504,7 +1522,9 @@ pub unsafe extern "C" fn sm_recvfrom(
 
             let done: Option<i32> = match raw::fd_type(slot) {
                 2 => {
-                    let sock = sockets.get_mut::<udp::Socket>(handle);
+                    let Some(sock) = raw::udp_socket_mut(sockets, handle) else {
+                        return -E_BADF;
+                    };
                     if sock.can_recv() {
                         Some(sock.recv_slice(data).map_or(-E_AGAIN, |(n, meta)| {
                             // 通过 endpoint_from_smol 将 smoltcp IpEndpoint 翻译为 NetEndpoint,
@@ -1520,7 +1540,9 @@ pub unsafe extern "C" fn sm_recvfrom(
                     }
                 }
                 1 => {
-                    let sock = sockets.get_mut::<tcp::Socket>(handle);
+                    let Some(sock) = raw::tcp_socket_mut(sockets, handle) else {
+                        return -E_BADF;
+                    };
                     if sock.can_recv() {
                         Some(
                             sock.recv_slice(data)
@@ -1827,7 +1849,7 @@ pub unsafe extern "C" fn sm_close(slot_id: i32) -> i32 {
             }
         }
         // 正常断开 (graceful close) 三步序: `close()` 发起 -> 排空 egress -> `remove()`.
-        // 顺序不可颠倒: `sockets.remove(handle)` 会当场销毁 smoltcp socket, 缓冲区里
+        // 顺序不可颠倒: `raw::remove_socket(sockets, handle)` 会当场销毁 smoltcp socket, 缓冲区里
         // 尚未发出的 payload 与 FIN 直接作废 —— 对端只能等自己的超时才察觉连接消失.
         // 中间的 `smoltcp_net_stack_poll()` 让本 socket 的尾包与 FIN 在销毁前确实上线.
         // 调用前提: 本函数已持 `NET_STATE`, 与 tick 的 `poll_network` 同口径且不重入锁.
@@ -1835,11 +1857,15 @@ pub unsafe extern "C" fn sm_close(slot_id: i32) -> i32 {
 
         match stype {
             1 => {
-                let sock = sockets.get_mut::<tcp::Socket>(handle);
+                let Some(sock) = raw::tcp_socket_mut(sockets, handle) else {
+                    return -E_BADF;
+                };
                 sock.close();
             }
             2 => {
-                let sock = sockets.get_mut::<udp::Socket>(handle);
+                let Some(sock) = raw::udp_socket_mut(sockets, handle) else {
+                    return -E_BADF;
+                };
                 sock.close();
             }
             _ => {}
@@ -1848,7 +1874,7 @@ pub unsafe extern "C" fn sm_close(slot_id: i32) -> i32 {
         raw::smoltcp_net_stack_poll();
         // `smoltcp_net_stack_poll` 内部重新借用了 socket 集, 此处按新临界区重新取.
         let sockets = &mut *socket_set();
-        sockets.remove(handle);
+        let _ = raw::remove_socket(sockets, handle);
         // TD-07: smoltcp socket 已 drop, buf 借用结束, 此时 k_free 安全.
         // 四个 buffer 指针均来自 k_malloc 分配且尚未释放, 归还后立即置 NULL
         // (所在函数体已在 unsafe 块内).
@@ -1935,8 +1961,16 @@ unsafe fn sm_shutdown_locked(slot_id: i32, how: i32) -> i32 {
         let stype = raw::fd_type(slot);
         let sockets = &mut *socket_set();
         match stype {
-            1 => sockets.get_mut::<tcp::Socket>(handle).close(),
-            2 => sockets.get_mut::<udp::Socket>(handle).close(),
+            1 => {
+                if let Some(sock) = raw::tcp_socket_mut(sockets, handle) {
+                    sock.close();
+                }
+            }
+            2 => {
+                if let Some(sock) = raw::udp_socket_mut(sockets, handle) {
+                    sock.close();
+                }
+            }
             _ => {}
         }
         0
@@ -2214,7 +2248,9 @@ pub unsafe extern "C" fn sm_setsockopt(
             return -E_BADF;
         };
         let sockets = &mut *socket_set();
-        let sock = sockets.get_mut::<tcp::Socket>(handle);
+        let Some(sock) = raw::tcp_socket_mut(sockets, handle) else {
+            return -E_BADF;
+        };
         if level == IPPROTO_TCP {
             // TCP_NODELAY: val != 0 关闭 Nagle.
             sock.set_nagle_enabled(val == 0);
@@ -2505,7 +2541,7 @@ pub unsafe extern "C" fn sm_poll_sockets() -> i32 {
                 continue;
             }
             if let Some(handle) = raw::socket_handle(i) {
-                let _sock = sockets.get_mut::<tcp::Socket>(handle);
+                let _sock = raw::tcp_socket_mut(sockets, handle);
             }
         }
         0

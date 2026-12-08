@@ -123,7 +123,7 @@ impl Dhcpv6PollCtx<'_> {
     ///
     /// 无报文可读时返回 `None`; 源地址非 IPv6 时地址置 `None` (`DHCPv6` 仅 IPv6).
     pub fn recv(&mut self, buf: &mut [u8]) -> Option<(usize, Option<[u8; 16]>)> {
-        let sock = self.sockets.get_mut::<udp::Socket>(self.udp_handle);
+        let sock = raw::udp_socket_mut(self.sockets, self.udp_handle)?;
         let (n, meta) = sock.recv_slice(buf).ok()?;
         let src = match meta.endpoint.addr {
             IpAddress::Ipv6(a) => Some(a.octets()),
@@ -139,7 +139,7 @@ impl Dhcpv6PollCtx<'_> {
     /// 捕获全部 `ICMPv6` (非 RA 报文由解析侧丢弃), 不影响 smoltcp 内部 SLAAC/ND.
     pub fn recv_ra(&mut self, buf: &mut [u8]) -> Option<usize> {
         let handle = self.ra_handle?;
-        let sock = self.sockets.get_mut::<raw_socket::Socket>(handle);
+        let sock = raw::raw_socket_mut(self.sockets, handle)?;
         sock.recv_slice(buf).ok()
     }
 
@@ -147,7 +147,9 @@ impl Dhcpv6PollCtx<'_> {
     ///
     /// 发送失败 (缓冲满) 时静默丢弃, 由客户端重传机制兜底.
     pub fn send(&mut self, data: &[u8], dest: [u8; 16]) {
-        let sock = self.sockets.get_mut::<udp::Socket>(self.udp_handle);
+        let Some(sock) = raw::udp_socket_mut(self.sockets, self.udp_handle) else {
+            return;
+        };
         let endpoint = IpEndpoint {
             addr: IpAddress::Ipv6(Ipv6Address::from_octets(dest)),
             port: DHCPV6_SERVER_PORT,
