@@ -140,7 +140,7 @@ Linux 的 stdio 是 fd，前提是 tty 有输入队列；无队列时 `read` 只
 
 - **双向归属**：终端侧 `VT_CT_SESSION[vt] = sid`（`compare_exchange(0, sid)`：同一会话幂等、别的会话 `EPERM`），会话侧 `terminal = vt`（存 **VT 编号**，不是 `dev_t` —— tty 层没有设备号）。只记会话侧时第二个会话能把同一块屏也认成自己的控制终端，"不抢占"就不成立（负控制实测变成 `rc=0`）。两侧在各自锁域用 CAS 落定，`release_controlling_terminal` 一起还，VT 槽回收时清 0。
 - `TIOCSCTTY`(0x540E) 接进 `ioctl_syscall`：**在 `arg == 0 → EINVAL` 的通用前置之前**分流 —— 它的参数是整数标志，`TIOCSCTTY(fd, 0)` 是合法调用。准入：fd 必须是终端（`ENOTTY`）→ 参数只接受 0/1（`EINVAL`）→ 调用者必须是会话 leader（`EPERM`）→ 终端已被别会话占用（`EPERM`）。`arg == 1` 的"抢占"不实现（没有 capability 模型），不假装成功。
-- `/dev/tty` open 先绑会话控制终端（`vt_open_at`），无控制终端或槽位已回收才回退 active。Linux 无控制终端时返回 `ENXIO`，本内核保留回退是因为 init 的引导期 stdio 就在这条路径上；偏差登记在此，不扩散。
+- `/dev/tty` open **只**绑会话控制终端（`vt_open_at`）；无控制终端或槽位已回收一律 `ENXIO`（`KernelError::NoSuchDeviceOrAddress`，Linux `tty_open` 同款）。C2b2 曾回退 active，C4 已撤销（见下节）。
 - `TIOCSPGRP` 与 `tcsetpgrp` 统一 `process_group_in_session(pgid, sid)`：目标组必须存在**且同会话**，否则 `ESRCH`。`sid == 0` 的引导期组之间按同会话处理，否则 init 与子组之间的合法移交会被判死。
 - `SIG_IGN` 与 blocked 同口径放行：被忽略的信号送出去不会有任何作用，再拦只会给调用方一个它无法处理的 `EINTR`。读闸门与改前台闸门都补。
 - 顺带修掉的既有缺陷：`open` 的 flags 转换丢了 `O_NONBLOCK`（`0o4000`）⇒ "非阻塞打开终端"会静默退化成 5 ms 轮询。现已保留该位，`[CT] ttin` 拿到 `EAGAIN` 就是它的端到端证据。
@@ -162,7 +162,7 @@ Linux 的 stdio 是 fd，前提是 tty 有输入队列；无队列时 `read` 只
 
 覆盖边界（诚实记录三条）：
 
-- `/dev/tty` 的"跟随控制终端"与"回退 active"在本机同屏（只有一个 VT 在用），`[CT] ttyfg` 只证明它能打开并读到真实前台组，**不区分**这两条路径；区分由 host 形状锁 `console_tty_session_test` 钉。
+- ~~`/dev/tty` 的"跟随控制终端"与"回退 active"不可区分~~ —— **已关闭（C4）**：回退已删除，`[CT] ttyfg` 走的就是控制终端路径，`[VT-USER]` 子进程也在 `TIOCSCTTY` 之后才开 `/dev/tty`；无控制终端的 `ENXIO` 另有 `[VT-USER] no-ct open=-6` 正判据。
 - `TIOCSCTTY(fd, 1)` 的抢占语义未实现（无 capability 模型），返回 `EPERM` 而非成功。
 - ~~会话 leader 退出时的 `SIGHUP`/`SIGCONT` 仍读 `session.foreground_pgid`~~ —— **已修（C3 收尾）**：改按 Linux `disassociate_ctty(on_exit=1)` 脱挂三步 —— 用具名终端（`get_controlling_terminal`）查 `VT_FG_PGRP` 得前台组 → 先 `SIGHUP` 再 `SIGCONT`（顺序不可反，被停止的组要先恢复才会处理挂断）→ 清该 VT 前台组（`vt_clear_fg_pgrp`）→ 还控制终端归属。旧形态的缺陷是判据表面成立却**永不发信号**（会话级字段恒 0）。回归锁 `console_tty_session_test::leader_exit_hangs_up_terminal_foreground_group` 钉形状。会话级 `foreground_pgid` 仍无写入方，`signal_foreground_pgid` 仍是空转，未接线。
 
@@ -180,6 +180,15 @@ Linux 的 stdio 是 fd，前提是 tty 有输入队列；无队列时 `read` 只
   实测：连续 6 轮门禁 RC=0，判据行逐行完整，无截断样本。
 
 同批订正（C2b1 的形状锁欠账）：C2b1 把 `unblock` 拆成两入口、`wait_reap` 增 `report`、事件扫描下沉 `scan_children`、SIGCONT/Stop 改走状态机，但收口时只跑了新增测试文件，没跑 host-tests 全量 —— 6 条旧形状锁仍锚在已消失的符号上。本批一并订正锚点（意图不变）：`smp_rq_migration` 的唤醒主体改指 `unblock_inner`；`reap_terminal_state` 的"不可重排集合"补 `Stopped`；`redispatch_diag` 的 §5 由"裸写必须保留"翻转为"裸写必须为 0、恢复必须经 `job_continue`/`set_state_safe(Stopped)`"；`thread_group_k04` 两处（`find_waitable_child` → `has_matching_child`/`pid_matches`、`sys_tiocsctty` → `bind_controlling_terminal`）与 `thread_group_k06` 的 `wait_reap` 签名/扫描位置同步更新。全量 `cargo test` 现为 1829 passed / 0 failed。
+
+**C4 `/dev/tty` 无控制终端对齐（已落地）**
+
+原状：C2b2 对"没有控制终端"的 `/dev/tty` 回退到 active VT，登记的理由写的是"init 的引导期 stdio 就在这条路径上"。C4 复核发现这条理由是错的 —— init 的 fd 0/1/2 装的是 `/dev/console`（`[STDIO] PASS` 那条腿），全树里无控制终端开 `/dev/tty` 的只有测试载荷 `vt_user_probe` 两处。回退的真实代价是把"随便哪块屏"当成控制终端：读会去抢 active 的输入环，写会落到别人的屏上，而且全程静默。
+
+- 内核：`DevFsInode::new_opened` 去掉 `.or_else(vt_open)`，`/dev/tty` 只走 `current_controlling_vt()` → `vt_open_at(vt)`；任一步为空即打开失败。`fs_open` 把它映射成新增的 `KernelError::NoSuchDeviceOrAddress` → `ENXIO(6)`（既有的 `NoDevice` 是 `ENODEV(19)`，不能借用）。`/dev/console` 不变 —— 控制台未安装时仍允许打开（Linux 引导期不会因为"没有屏"拒绝 console）。
+- 探针：`vt_user_probe` 重构为 fork + `setsid` + `open("/dev/console")`（绑 active VT2）+ `TIOCSCTTY`，再由子进程开 `/dev/tty` —— 这条腿现在证明的是**控制终端路径**本身，不再是回退的副作用。子进程 close 掉两份 VT2 引用后退出，顺带走一遍 leader 退出挂断（清前台组 + 释放控制终端）；父进程 `wait4` 收尸后在 fd 0（console 绑 VT1）上 `VT_ACTIVATE(2)` 取 `ENXIO`，证明槽位确实被回收。
+- 判据：新增 `[VT-USER] no-ct open=-6 (expect -6)`（init 无控制终端时的正判据），与既有的 `activate(1)=0` / `activate(2)=-6` 一起钉住；脚本按同行整行匹配。
+- 回归锁：`console_tty_session_test::dev_tty_requires_controlling_terminal` —— `/dev/tty` 分支不得出现 `or_else`、`fs_open` 必须映射 `NoSuchDeviceOrAddress`、`error.rs` 必须有 `Enxio` 映射。
 
 **C3 不做的三块 — 已登记为可执行条目，不排期**
 

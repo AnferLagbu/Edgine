@@ -908,56 +908,67 @@ fn js_probe(enabled: bool) {
     }
 }
 
-/// P1: 真实用户态 VT/tty 探针 (仅 x86_64, 仅测试载荷).
-///
-/// `/dev` 由生产路径 [`dev_mount`] 挂好, 探针自身**不再挂载/卸载** —— 门禁证明
-/// 的是产品启动下的 tty 可达性. 序列必须由 QEMU monitor 先按 `Ctrl+Alt+F2` 建出
-/// 并激活 VT2:
-/// 1. open `/dev/tty` —— `DevFS` 在 active VT2 上取一次 tty 引用;
-/// 2. `VT_ACTIVATE(1)` —— 真实用户态 ioctl 切回 VT1;
-/// 3. close —— 归还 VT2 引用, 触发非 active 槽位回收;
-/// 4. 在 VT1 上再 open, `VT_ACTIVATE(2)` 必须返回 `ENXIO` —— 证明确实回收了.
-///
-/// 若第 3 步没有回收, 第 4 步会成功切到 VT2 (rc=0), 探针 FAIL.
+/// VT/tty 用户态探针的常量与 `Winsize` 布局 (只被本文件的 x86_64 探针使用).
 #[cfg(target_arch = "x86_64")]
-fn vt_user_probe(enabled: bool) {
-    const VT_ACTIVATE: u64 = 0x5606;
-    const ENXIO: i32 = 6;
-    const PROBE_TTY: &[u8] = b"/dev/tty\0";
-    const PROBE_CONSOLE: &[u8] = b"/dev/console\0";
-    const CON_OUT: &[u8] = b"CONOUT-OK\n";
-    const TTY_BG: &[u8] = b"TTYBG-SECRET";
-    const TIOCGWINSZ: u64 = 0x5413;
+mod vt_user {
+    /// `VT_ACTIVATE`: 参数是目标 VT 编号 (整数, 不是用户指针).
+    pub(super) const VT_ACTIVATE: u64 = 0x5606;
+    /// `TIOCSCTTY`: 参数是整数标志, `0` 合法.
+    pub(super) const TIOCSCTTY: u64 = 0x540E;
+    /// `TIOCGWINSZ`.
+    pub(super) const TIOCGWINSZ: u64 = 0x5413;
+    /// `ENXIO` 的绝对值; 内核里是 `-ENXIO`.
+    pub(super) const ENXIO: i32 = 6;
+    pub(super) const PROBE_TTY: &[u8] = b"/dev/tty\0";
+    pub(super) const PROBE_CONSOLE: &[u8] = b"/dev/console\0";
+    pub(super) const CON_OUT: &[u8] = b"CONOUT-OK\n";
+    pub(super) const TTY_BG: &[u8] = b"TTYBG-SECRET";
 
     /// `TIOCGWINSZ` 的用户侧结构 (与内核 `file_ops` 的 `Winsize` 同布局).
     #[repr(C)]
-    struct Winsize {
-        row: u16,
-        col: u16,
-        xpixel: u16,
-        ypixel: u16,
+    pub(super) struct Winsize {
+        pub(super) row: u16,
+        pub(super) col: u16,
+        pub(super) xpixel: u16,
+        pub(super) ypixel: u16,
     }
+}
 
-    if !enabled {
-        return;
-    }
-
-    println("[VT-USER] ready");
-    // 等 host monitor 看到 ready 后送 Ctrl+Alt+F2. 4s 覆盖 monitor 连接/命令延迟;
-    // 只存在于测试 cpio, 普通启动不会走这里.
-    let req = Timespec {
-        tv_sec: 4,
-        tv_nsec: 0,
+/// `[VT-USER]` 的子进程半段: 认领 VT2 作控制终端, 再开 `/dev/tty` 走切换/写/close.
+///
+/// 返回退出码: `0` = 子段全部判据成立, 非 0 = 失败. 只由 [`vt_user_probe`] 在
+/// fork 出的子进程里调用 —— 父进程 (init) 没有控制终端, 开不了 `/dev/tty`.
+#[cfg(target_arch = "x86_64")]
+fn vt_child_probe() -> i32 {
+    use vt_user::{
+        CON_OUT, PROBE_CONSOLE, PROBE_TTY, TIOCGWINSZ, TIOCSCTTY, TTY_BG, VT_ACTIVATE, Winsize,
     };
-    let _ = nanosleep(&req);
 
-    // 此时 active 必须是 VT2 (由 monitor 刚切过去), 否则后续回收断言无意义.
+    let sid = setsid();
+    let ct = fs_open(PROBE_CONSOLE, O_RDWR, 0);
+    if sid <= 0 || ct < 0 {
+        print("[VT-USER] FAIL: child setsid=");
+        print_dec(sid);
+        print(" console=");
+        print_dec(i64::from(ct));
+        print_char(b'\n');
+        return 1;
+    }
+    let sct = ioctl(ct, TIOCSCTTY, 0);
+    if sct != 0 {
+        print("[VT-USER] FAIL: TIOCSCTTY rc=");
+        print_dec(i64::from(sct));
+        print_char(b'\n');
+        return 1;
+    }
+
+    // ── 2) `/dev/tty` 只绑控制终端 (此刻 active 也是 VT2, 但路径不同) ──
     let fd2 = fs_open(PROBE_TTY, O_RDWR, 0);
     if fd2 < 0 {
         print("[VT-USER] FAIL: open tty on VT2 rc=");
         print_dec(i64::from(fd2));
         print_char(b'\n');
-        return;
+        return 1;
     }
     print("[VT-USER] open vt2 fd=");
     print_dec(i64::from(fd2));
@@ -1005,19 +1016,104 @@ fn vt_user_probe(enabled: bool) {
     print_dec(i64::from(n_con));
     print_char(b'\n');
 
+    // ── 4) 归还 VT2 的两份引用: `/dev/tty` 一份, 当控制终端用的 console 一份 ──
     let close2 = fs_close(fd2);
-    print("[VT-USER] close vt2=");
-    print_dec(i64::from(close2));
-    print_char(b'\n');
+    line(|w| {
+        w.s("[VT-USER] close vt2=").d(i64::from(close2));
+    });
+    let close_ct = fs_close(ct);
+    line(|w| {
+        w.s("[VT-USER] close ct=").d(i64::from(close_ct));
+    });
 
-    let fd1 = fs_open(PROBE_TTY, O_RDWR, 0);
-    if fd1 < 0 {
-        print("[VT-USER] FAIL: open tty on VT1 rc=");
-        print_dec(i64::from(fd1));
-        print_char(b'\n');
+    let wr_ok = i64::from(n_tty) == i64::try_from(TTY_BG.len()).unwrap_or(-1)
+        && i64::from(n_con) == i64::try_from(CON_OUT.len()).unwrap_or(-1)
+        && geo == 0
+        && ws.col > 0
+        && ws.row > 0;
+    if wr_ok {
+        println("[VT-WR] PASS: tty->bound VT (no serial), console->serial+active VT");
+    } else {
+        println("[VT-WR] FAIL: bound write length mismatch");
+    }
+    if to_vt1 != 0 || close2 != 0 || close_ct != 0 {
+        println("[VT-USER] FAIL: child activate(1)/close mismatch");
+        return 1;
+    }
+    0
+}
+
+/// P1/C4: 真实用户态 VT/tty 探针 (仅 x86_64, 仅测试载荷).
+///
+/// `/dev` 由生产路径 [`dev_mount`] 挂好, 探针自身**不再挂载/卸载** —— 门禁证明
+/// 的是产品启动下的 tty 可达性. 序列必须由 QEMU monitor 先按 `Ctrl+Alt+F2` 建出
+/// 并激活 VT2:
+/// 0. init 自己**没有**控制终端 ⇒ `open("/dev/tty")` 必须 `ENXIO` (Linux
+///    `tty_open` 语义; C2b2 的"回退 active"在 C4 撤销);
+/// 1. fork 子进程, `setsid` 另立会话 → `open("/dev/console")` 绑 active VT2 →
+///    `TIOCSCTTY` 认作控制终端 ([`vt_child_probe`]);
+/// 2. 子进程 `open("/dev/tty")` 绑 VT2 —— 这次走的是控制终端路径, **不是**
+///    回退 active 的副作用;
+/// 3. `VT_ACTIVATE(1)` 切回 VT1, 对 fd2 的写只落 VT2 网格 (串口无泄漏);
+/// 4. close 归还 VT2 引用, 子进程退出 (leader 退出挂断: 清前台组 + 释放控制终端);
+///    引用归零且非 active ⇒ 槽位被回收;
+/// 5. 父进程在 fd 0 (console 绑 VT1) 上 `VT_ACTIVATE(2)` 必须返回 `ENXIO`.
+///
+/// 若第 4 步没有回收, 第 5 步会成功切到 VT2 (rc=0), 探针 FAIL.
+#[cfg(target_arch = "x86_64")]
+fn vt_user_probe(enabled: bool) {
+    use vt_user::{ENXIO, PROBE_TTY, VT_ACTIVATE};
+
+    if !enabled {
         return;
     }
-    let to_vt2 = ioctl(fd1, VT_ACTIVATE, 2);
+
+    // ── 0) 无控制终端: `/dev/tty` 必须 `ENXIO` ──
+    let no_ct = fs_open(PROBE_TTY, O_RDWR, 0);
+    line(|w| {
+        w.s("[VT-USER] no-ct open=")
+            .d(i64::from(no_ct))
+            .s(" (expect ")
+            .d(i64::from(-ENXIO))
+            .s(")");
+    });
+    if no_ct >= 0 {
+        // 内核若仍回退 active, 这个 fd 会替 init 占住 active 的引用; 关掉不留痕.
+        let _ = fs_close(no_ct);
+    }
+
+    println("[VT-USER] ready");
+    // 等 host monitor 看到 ready 后送 Ctrl+Alt+F2. 4s 覆盖 monitor 连接/命令延迟;
+    // 只存在于测试 cpio, 普通启动不会走这里.
+    let req = Timespec {
+        tv_sec: 4,
+        tv_nsec: 0,
+    };
+    let _ = nanosleep(&req);
+
+    // ── 1)~4) 子进程认领 VT2 作控制终端, 跑 open/切换/写/close 序列 ──
+    // 父进程 (init) 永远没有控制终端 —— 这正是第 5 步能在 fd 0 上测回收的前提.
+    let child = fork();
+    if child == 0 {
+        // 会话 leader 退出会走一遍挂断 (清前台组 + 释放控制终端), 也是被测路径.
+        exit_group(vt_child_probe());
+    }
+    let Ok(child_pid) = i32::try_from(child) else {
+        println("[VT-USER] FAIL: fork 返回值不是可用的 pid");
+        return;
+    };
+
+    let mut status: i32 = 0;
+    let reaped = wait_pid_status(child_pid, &mut status);
+    line(|w| {
+        w.s("[VT-USER] child reap=")
+            .d(reaped)
+            .s(" st=")
+            .d(i64::from(status));
+    });
+
+    // ── 5) 回收断言: 父进程无控制终端, 借 fd 0 (console 绑 VT1) 试切 VT2 ──
+    let to_vt2 = ioctl(0, VT_ACTIVATE, 2);
     line(|w| {
         w.s("[VT-USER] activate(2)=")
             .d(i64::from(to_vt2))
@@ -1025,21 +1121,12 @@ fn vt_user_probe(enabled: bool) {
             .d(i64::from(-ENXIO))
             .s(")");
     });
-    let _ = fs_close(fd1);
 
-    let wr_ok = i64::from(n_tty) == i64::try_from(TTY_BG.len()).unwrap_or(-1)
-        && i64::from(n_con) == i64::try_from(CON_OUT.len()).unwrap_or(-1)
-        && i64::from(geo) == 0
-        && ws.col > 0
-        && ws.row > 0;
-    if to_vt1 == 0 && close2 == 0 && to_vt2 == -ENXIO && wr_ok {
-        println("[VT-USER] PASS: tty open/VT_ACTIVATE/close-reap + bound write");
-        println("[VT-WR] PASS: tty->bound VT (no serial), console->serial+active VT");
-    } else if to_vt1 == 0 && close2 == 0 && to_vt2 == -ENXIO {
-        println("[VT-USER] PASS: tty open/VT_ACTIVATE/close-reap");
-        println("[VT-WR] FAIL: bound write length mismatch");
+    let ok = no_ct == -ENXIO && reaped == i64::from(child_pid) && status == 0 && to_vt2 == -ENXIO;
+    if ok {
+        println("[VT-USER] PASS: no-ct ENXIO + ct-bound tty + close-reap");
     } else {
-        println("[VT-USER] FAIL: VT_ACTIVATE(1) or close-reap mismatch");
+        println("[VT-USER] FAIL: no-ct ENXIO / child exit / close-reap mismatch");
     }
 }
 

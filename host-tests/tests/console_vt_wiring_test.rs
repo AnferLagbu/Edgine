@@ -293,13 +293,21 @@ fn tty_open_close_tracks_vt_refcount() {
     assert!(
         has(
             opened,
-            "Some(DevKind::Tty) => crate::privileged::proc::current_controlling_vt()"
-        ) && has(opened, ".or_else(crate::privileged::console::vt_open)")
+            "Some(DevKind::Tty) => { let vt = crate::privileged::proc::current_controlling_vt()?;"
+        ) && has(opened, "crate::privileged::console::vt_open_at(vt)?")
             && has(
                 opened,
                 "Some(DevKind::Console) => crate::privileged::console::vt_open()"
             ),
-        "C2b2: /dev/tty 先绑本会话控制终端、无主回退 active; /dev/console 只跟 active"
+        "/dev/tty 必须只走控制终端路径 (C4), /dev/console 只跟 active"
+    );
+    assert!(
+        !has(opened, "or_else"),
+        "/dev/tty 不得回退 active (C4 已撤销该偏差): {opened}"
+    );
+    assert!(
+        has(fs_open, "NoSuchDeviceOrAddress"),
+        "无控制终端时 fs_open 必须返回 ENXIO: {fs_open}"
     );
     let drop_impl = body_of(&devfs, "impl Drop for DevFsInode");
     assert!(

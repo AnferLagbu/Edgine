@@ -329,7 +329,8 @@ if [ "$USER_PROBE" = 1 ]; then
     fi
     if ! grep -q "\[VT-USER\] PASS" "$LOG" \
         || ! grep -q "\[VT-USER\] activate(1)=0" "$LOG" \
-        || ! grep -q "\[VT-USER\] activate(2)=-6" "$LOG"; then
+        || ! grep -q "\[VT-USER\] activate(2)=-6" "$LOG" \
+        || ! grep -q "\[VT-USER\] no-ct open=-6 (expect -6)" "$LOG"; then
         echo "VT 用户态 tty/ioctl 判据失败:" >&2
         grep -a "\[VT-USER\]" "$LOG" >&2 || true
         exit 1
@@ -352,7 +353,7 @@ if [ "$USER_PROBE" = 1 ]; then
         grep -a "\[VT-WR\]\|CONOUT-OK\|TTYBG-SECRET" "$LOG" >&2 || true
         exit 1
     fi
-    echo "✓ VT 用户态 tty/ioctl 通过: open VT2 → activate(1) → close-reap → activate(2)=ENXIO"
+    echo "✓ VT 用户态 tty/ioctl 通过: no-ct=ENXIO → TIOCSCTTY → open VT2 → activate(1) → close-reap → activate(2)=ENXIO"
     echo "✓ console/tty 写路径分流通过: console→串口+active VT, tty→绑定 VT (串口无泄漏)"
     echo "✓ 标准流与输入通过: fd 0/1/2 → /dev/console, sendkey h → read(0) 取到 'h'"
     echo "✓ 作业控制通过: 后台读 SIGTTIN→EINTR, 移交前台后 read(0) 取到 'j'"

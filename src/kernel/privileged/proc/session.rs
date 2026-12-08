@@ -554,9 +554,9 @@ pub fn bind_controlling_terminal(vt: u8, force: bool) -> i64 {
 
 /// 当前进程所在会话的控制终端 VT 编号; 无会话 / 尚未绑定 / 槽位编号越界返回 `None`.
 ///
-/// `/dev/tty` 的 open 用它决定绑定哪块屏: 有控制终端就开控制终端, 没有才回退
-/// active (回退是本内核相对 Linux `ENXIO` 的偏差, 见
-/// `docs/plan/console-tty-linux-semantics.md` C2b2 节).
+/// `/dev/tty` 的 open 用它决定绑定哪块屏: 只有控制终端这一条路. 返回 `None`
+/// 时调用方按 Linux `tty_open` 报 `ENXIO` —— C2b2 的"回退 active"已在 C4 撤销
+/// (`docs/plan/console-tty-linux-semantics.md`).
 #[must_use]
 pub fn current_controlling_vt() -> Option<u8> {
     let sid = current_session_id();

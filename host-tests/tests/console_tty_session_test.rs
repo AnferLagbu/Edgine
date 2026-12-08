@@ -9,7 +9,7 @@
 //! - 终端侧记控制会话 (`VT_CT_SESSION`), 用 CAS 认领, 是"不抢占"的真相源;
 //! - 会话侧记的是 VT 编号 (不是 `dev_t`), 释放时两侧一起还;
 //! - `TIOCSPGRP` 与 `tcsetpgrp` 都补上同会话校验;
-//! - `/dev/tty` open 先绑控制终端, 没有再回退 active;
+//! - `/dev/tty` open 只绑控制终端, 无控制终端一律 `ENXIO` (C4 撤销回退);
 //! - `SIG_IGN` 与 blocked 同口径放行 (读闸门 / 改前台闸门);
 //! - `O_NONBLOCK` 不再在 flags 转换里被丢掉 (非阻塞 tty 读能拿到 `EAGAIN`).
 
@@ -23,6 +23,7 @@ const VT: &str = "src/kernel/privileged/console/vt.rs";
 const DEVFS: &str = "src/kernel/functions/fs/devfs.rs";
 const IO: &str = "src/kernel/functions/fs/io.rs";
 const OPEN: &str = "src/kernel/functions/fs/open.rs";
+const ERROR_RS: &str = "src/kernel/privileged/error.rs";
 
 fn repo_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -137,14 +138,32 @@ fn tiocspgrp_and_tcsetpgrp_check_session() {
     assert!(has(&p, "process_group_in_session"));
 }
 
-/// `/dev/tty` 先绑会话控制终端, 没有再回退 active (偏差已在计划文档登记).
+/// `/dev/tty` 只绑会话控制终端, 没有控制终端一律 `ENXIO` (Linux `tty_open`).
+///
+/// C2b2 曾对无控制终端回退 active (为了 init 的引导期探针), C4 撤销: 回退等于
+/// 把"随便哪块屏"当控制终端 —— 读会抢 active 的输入环, 写会落到别人的屏上.
+/// 端到端由 `scripts/qemu_vt_test.sh` 的 `[VT-USER] no-ct open=-6` 与子进程
+/// 控制终端路径共同证明.
 #[test]
-fn dev_tty_prefers_controlling_terminal() {
+fn dev_tty_requires_controlling_terminal() {
     let d = code_only(&read_src(DEVFS));
     let body = slice_between(&d, "fn new_opened", "impl Drop for DevFsInode");
     assert!(has(body, "current_controlling_vt"));
     assert!(has(body, "vt_open_at"));
-    assert!(has(body, "or_else(crate::privileged::console::vt_open)"));
+    assert!(
+        !has(body, "or_else"),
+        "`/dev/tty` 不得回退 active (C4 已撤销): {body}"
+    );
+    let open = slice_between(&d, "fn fs_open", "fn fs_close");
+    assert!(
+        has(open, "NoSuchDeviceOrAddress"),
+        "无控制终端必须映射成 ENXIO: {open}"
+    );
+    let e = code_only(&read_src(ERROR_RS));
+    assert!(
+        has(&e, "NoSuchDeviceOrAddress => Errno::Enxio"),
+        "ENXIO 映射缺失: {e}"
+    );
 }
 
 /// 两个闸门都认 `SIG_IGN`, 与 blocked 同口径放行.

@@ -38,6 +38,8 @@ pub enum KernelError {
     Fault,
     /// 设备不存在 (ENODEV=19)
     NoDevice,
+    /// 设备节点无对应设备/无控制终端 (ENXIO=6)
+    NoSuchDeviceOrAddress,
     /// 无效参数 (EINVAL=22)
     InvalidArgument,
     /// 进程打开文件过多 (EMFILE=23)
@@ -101,6 +103,7 @@ impl core::fmt::Display for KernelError {
             Self::NoMemory => write!(f, "内存不足"),
             Self::Fault => write!(f, "错误地址"),
             Self::NoDevice => write!(f, "设备不存在"),
+            Self::NoSuchDeviceOrAddress => write!(f, "设备节点无对应设备或无控制终端"),
             Self::InvalidArgument => write!(f, "无效参数"),
             Self::ProcessFileLimit => write!(f, "进程打开文件过多"),
             Self::NotSupported => write!(f, "操作不支持"),
@@ -148,6 +151,7 @@ impl KernelError {
             39 => Self::NotEmpty,
             18 => Self::CrossDevice,
             19 => Self::NoDevice,
+            6 => Self::NoSuchDeviceOrAddress,
             20 => Self::NotADirectory,
             21 => Self::IsDirectory,
             22 => Self::InvalidArgument,
@@ -186,6 +190,7 @@ impl KernelError {
             Self::NotEmpty => Errno::Enotempty,
             Self::CrossDevice => Errno::Exdev,
             Self::NoDevice => Errno::Enodev,
+            Self::NoSuchDeviceOrAddress => Errno::Enxio,
             Self::NotADirectory => Errno::Enotdir,
             Self::IsDirectory => Errno::Eisdir,
             Self::InvalidArgument | Self::NotInitialized | Self::Overflow | Self::Other(_) => {

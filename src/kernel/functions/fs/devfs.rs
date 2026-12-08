@@ -702,19 +702,23 @@ impl DevFsInode {
 
     /// 构造已打开的 tty 设备 Inode: 锁定要绑定的 VT 并持有一次引用.
     ///
-    /// - `/dev/console`: 绑 active (系统控制台就是当前那块屏);
-    /// - `/dev/tty`: 优先绑**本会话的控制终端** — 有控制终端时它是一块具体的屏,
-    ///   不随 active 切换而改变; 没有控制终端 (或所在 VT 已回收) 才回退 active.
-    ///   Linux 在无控制终端时对 `/dev/tty` 返回 `ENXIO`, 本内核对 init 的引导期
-    ///   路径保留回退, 偏差已登记 (`docs/plan/console-tty-linux-semantics.md` C2b2).
+    /// - `/dev/console`: 绑 active (系统控制台就是当前那块屏), 控制台未安装时
+    ///   仍允许打开 (Linux 的 console 在引导期同样不因"没有屏"拒绝);
+    /// - `/dev/tty`: 只绑**本会话的控制终端** — 有控制终端时它是一块具体的屏,
+    ///   不随 active 切换而改变; 没有控制终端 (或所在 VT 已回收) 返回 `None`,
+    ///   调用方按 Linux `tty_open` 报 `ENXIO`.
+    ///   C2b2 曾对无控制终端回退 active (为了 init 的引导期探针), C4 起撤销 ——
+    ///   `/dev/tty` 在没有控制终端时返回一块"随便哪块屏"是语义撒谎: 读会抢
+    ///   走 active 的输入环, 写会落到别人的屏上.
     ///
     /// 只有 `fs_open` 调用本构造; `fs_resolve_inode` 等短生命周期查询走
     /// [`DevFsInode::new`], 否则会把元数据查询误记成 tty 打开.
-    fn new_opened(dev_type: u8, mount_idx: u32) -> Self {
+    fn new_opened(dev_type: u8, mount_idx: u32) -> Option<Self> {
         let vt_ref = match DevKind::from_u8(dev_type) {
-            Some(DevKind::Tty) => crate::privileged::proc::current_controlling_vt()
-                .and_then(crate::privileged::console::vt_open_at)
-                .or_else(crate::privileged::console::vt_open),
+            Some(DevKind::Tty) => {
+                let vt = crate::privileged::proc::current_controlling_vt()?;
+                Some(crate::privileged::console::vt_open_at(vt)?)
+            }
             Some(DevKind::Console) => crate::privileged::console::vt_open(),
             _ => None,
         };
@@ -727,11 +731,11 @@ impl DevFsInode {
                 crate::privileged::proc::current_pgid(),
             );
         }
-        Self {
+        Some(Self {
             dev_type,
             mount_idx,
             vt_ref,
-        }
+        })
     }
 }
 
@@ -850,7 +854,11 @@ impl FileSystem for DevfsData {
         _subject: SubjectId,
     ) -> KernelResult<Arc<dyn Inode>> {
         match self.open(rel_path) {
-            Some((_index, dev_type)) => Ok(Arc::new(DevFsInode::new_opened(dev_type, 0))),
+            // Linux `tty_open`: 没有控制终端 (或控制终端那块屏已被回收) 时,
+            // `/dev/tty` 一律 `ENXIO` —— 不换成"当前 active"这块屏.
+            Some((_index, dev_type)) => DevFsInode::new_opened(dev_type, 0)
+                .map(|inode| Arc::new(inode) as Arc<dyn Inode>)
+                .ok_or(KernelError::NoSuchDeviceOrAddress),
             None => Err(KernelError::FileNotFound),
         }
     }
