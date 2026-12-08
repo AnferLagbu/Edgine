@@ -1,6 +1,6 @@
 # 报告发现登记册（0.1 治理）
 
-> **用途**：把 `docs/report` 下 55 份报告从“写完就躺着”变成“有承接、有状态、有复核 HEAD”。本册只登记“报告 → 发现 → 计划条目 → 状态”，不复制报告正文，不改写报告。
+> **用途**：把 `docs/report` 下 61 份报告从“写完就躺着”变成“有承接、有状态、有复核 HEAD”。本册只登记“报告 → 发现 → 计划条目 → 状态”，不复制报告正文，不改写报告。
 >
 > **状态口径**：
 > - `0.1 输入`：报告含需要 0.1 收尾处理的发现，承接 `v0.1-release-closure.md` 的 R1–R3。
@@ -12,7 +12,7 @@
 >
 > **复核规则**：每行 `最后复核 HEAD` 必须随 0.1 候选版更新；超过一个发布节点未复核的报告标黄。报告中的路径/行号可能漂移，引用前先按 HEAD 复核。
 
-**登记册快照**：2026-12-03，HEAD `eb2503ad`。初判按标题与已读报告分类，R4-1 逐份复核后修正。
+**登记册快照**：2026-12-03，HEAD `eb2503ad`。初判按标题与已读报告分类，R4-1 逐份复核后修正。2026-12-08 补登记 6 份此前遗漏的报告（55 → 61），复核 HEAD `bc125225`；6 份均已在既有计划册中有承接，本次只补登记行与分诊归类，不改报告正文。
 
 | # | 报告 | 主题 | 类型 | 可执行发现 | 承接 | 0.1 处置 | 最后复核 HEAD |
 |---:|---|---|---|---|---|---|---|
@@ -71,22 +71,28 @@
 | 53 | `trouble-ble-host-adoption-roadmap.md` | Trouble BLE 路线 | 路线图 | 否 | 无 | 后置 | `eb2503ad` |
 | 54 | `usb-host-device-side-roadmap.md` | USB 主机/设备路线 | 路线图 | 否 | 无 | 后置 | `eb2503ad` |
 | 55 | `zero-ref-pub-fn-disposition-verdict.md` | 零引用公开面处置 | 债务裁决 | 是 | R3-2 | 债务 | `eb2503ad` |
+| 56 | `block-system-bench.md` | 块层/EGFS 系统基准 | 系统基准 | 是 | `block-scheduling-engineering.md` B-05 | 后置（QD 深队列与真机读数不在 0.1） | `bc125225` |
+| 57 | `framekernel-conformance-assessment.md` | 与 Asterinas 定义对照 | 架构评估 | 是 | `v0.1-claim-ledger.md` 第 14 条（表述层）；工程层 5 条架构成 `framekernel-paradigm-enforcement.md` 范围 | 0.1 输入（仅表述层） | `bc125225` |
+| 58 | `privileged-boundary-baseline.md` | 边界重审基线快照 | 基线快照 | 否 | `privileged-boundary-reaudit.md` P-01/P-02/P-03 | 债务 | `bc125225` |
+| 59 | `privileged-boundary-pilot-p05.md` | netfilter/route 下沉试点 | 试点报告 | 是 | `privileged-boundary-reaudit.md` P-05（TCB 57.9%，删 509 行） | 债务 | `bc125225` |
+| 60 | `privileged-boundary-pilot-p06.md` | e1000 边界试点 | 试点报告 | 否 | `privileged-boundary-reaudit.md` P-06（判 `SPLIT`，代码已符合、无需再改） | 债务 | `bc125225` |
+| 61 | `privileged-boundary-audit.md` | privileged 320 文件逐文件判决 | 边界评估 | 是 | `privileged-boundary-reaudit.md` P-08；承接 `DEFER` 8 / `SPLIT` 3 与 D 类字段级矩阵（计划唯一未完成项） | 债务 | `bc125225` |
 
 ---
 
 ## 分诊后的动作
 
-### A. 0.1 输入（8 份）
+### A. 0.1 输入（9 份）
 
-`kernel-0.1-milestone`、`subsystem-gap-deep-audit`、`fake-success-syscall-assessment`、`panic-reachability-assessment`、`phantom-mount-assessment`、`simplified-implementations-stability-assessment`、`mm-vmm-quality-assessment`、`brk-shrink-and-constant-only-surface-assessment`。
+`kernel-0.1-milestone`、`subsystem-gap-deep-audit`、`fake-success-syscall-assessment`、`panic-reachability-assessment`、`phantom-mount-assessment`、`simplified-implementations-stability-assessment`、`mm-vmm-quality-assessment`、`brk-shrink-and-constant-only-surface-assessment`、`framekernel-conformance-assessment`。
 
-这 8 份进入 R4-2，逐条提取为 R1 的施工条目；提取时必须写“报告锚点 + HEAD 复核结论”，不能直接抄报告标题当条目。
+这 9 份进入 R4-2，逐条提取为 R1 的施工条目；提取时必须写“报告锚点 + HEAD 复核结论”，不能直接抄报告标题当条目。`framekernel-conformance-assessment` 只取表述层（宣称口径），其工程层 5 条属架构级重构，不随 0.1 施工。
 
-### B. 债务（7 份）
+### B. 债务（11 份）
 
-`codebase-entropy-and-ai-maintenance-assessment`、`comment-promise-inventory`、`hardcoded-capacity-limits-assessment`、`subsystem-wiring-coverage-assessment`、`zero-ref-pub-fn-disposition-verdict`、`driver-subsystem-coverage-assessment`、`filesystem-subsystem-quality-assessment`。
+`codebase-entropy-and-ai-maintenance-assessment`、`comment-promise-inventory`、`hardcoded-capacity-limits-assessment`、`subsystem-wiring-coverage-assessment`、`zero-ref-pub-fn-disposition-verdict`、`driver-subsystem-coverage-assessment`、`filesystem-subsystem-quality-assessment`、`privileged-boundary-baseline`、`privileged-boundary-pilot-p05`、`privileged-boundary-pilot-p06`、`privileged-boundary-audit`。
 
-这 7 份进入 R3；其中驱动/FS 质量评估的发现若涉及 0.1 对外能力，先降级宣称，不在 0.1 内补全整个子系统。
+这 11 份进入 R3；其中驱动/FS 质量评估的发现若涉及 0.1 对外能力，先降级宣称，不在 0.1 内补全整个子系统。`privileged-boundary-*` 四份由 `privileged-boundary-reaudit.md` 直接承接，剩余工作是该计划唯一未完成项 —— D 类（Process / Namespace / Seccomp）字段级所有权矩阵。
 
 ### C. 已闭环（20 份）
 
