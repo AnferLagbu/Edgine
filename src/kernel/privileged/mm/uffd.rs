@@ -356,6 +356,7 @@ pub fn api_negotiate(
     inst.api_negotiated = true;
     // SIMPLIFIED: 未实装 WP/MINOR 与 fork/remap/remove, 请求特性一律忽略 (Linux 会清零
     // 不支持的位并要求调用方复核). 影响: 调用方拿到 features=0 即知内核只支持 MISSING.
+    // 触发条件 = 用户态 uffd 注册 WP/MINOR 或 fork/remap/remove 时.
     let _ = features;
     Ok(UffdIoApi {
         api: UFFD_API,

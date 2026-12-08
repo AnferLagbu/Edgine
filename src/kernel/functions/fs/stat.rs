@@ -357,11 +357,11 @@ impl Statx {
             mask: STATX_BASIC_STATS,
             blksize: 4096,
             attributes: 0,
-            // SIMPLIFIED: VFS 无 nlink 计数, 固定 1
+            // SIMPLIFIED: VFS 无 nlink 计数, 固定 1; 影响面 = statx 硬链接计数恒 1; 触发条件 = 用户态依赖硬链接计数或实现 link/unlink 计数时
             nlink: 1,
             uid: s.uid,
             gid: s.gid,
-            // SIMPLIFIED: 透传 VfsStat.mode (含类型/权限位, 语义随 VFS)
+            // SIMPLIFIED: 透传 VfsStat.mode (含类型/权限位, 语义随 VFS); 影响面 = 模式位随 VFS 透传; 触发条件 = VFS 模式语义变更时
             mode: s.mode,
             spare0: [0],
             ino: u64::from(s.node_id),

@@ -409,6 +409,7 @@ const AT_FDCWD: i32 = -100;
 /// 的 UID/GID→PWM 查表 + `vfs_chown_ext`); 非 `AT_FDCWD` 的目录 fd 相对路径
 /// 需 VFS 目录 fd 解析机制, 暂不支持. `flags` (`AT_SYMLINK_NOFOLLOW`) 忽略
 /// (`vfs_chown_ext` 不跟随 symlink).
+/// 触发条件 = 出现非 `AT_FDCWD` 目录 fd 相对路径需求时.
 #[must_use]
 pub fn fchownat_syscall(dirfd: i32, path_ptr: u64, uid: u32, gid: u32, _flags: i32) -> i64 {
     if dirfd != AT_FDCWD {
@@ -422,6 +423,7 @@ pub fn fchownat_syscall(dirfd: i32, path_ptr: u64, uid: u32, gid: u32, _flags: i
 /// SIMPLIFIED: 仅支持 `mode == 0` (分配并扩展文件大小到 `offset+len`,
 /// Linux fallocate 默认语义); 其他 mode 标志 (`KEEP_SIZE` 等) 暂不实现.
 /// 基于 `vfs_fstat_safe` + `vfs_truncate_internal` (仅扩展不缩小) 近似.
+/// 触发条件 = 用户态 fallocate 使用 `KEEP_SIZE` 等非零 mode 时.
 #[must_use]
 pub fn fallocate_syscall(fd: i32, mode: i32, offset: u64, len: u64) -> i64 {
     if mode != 0 {

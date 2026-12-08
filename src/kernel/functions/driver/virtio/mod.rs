@@ -64,6 +64,7 @@ pub(crate) fn virtio_net_registration() -> Option<crate::privileged::net::NetDev
         // SIMPLIFIED: QEMU virt 机型 virtio-mmio 槽位 i 的 SPI = 16+i, 故
         // GIC INTID = 48+i 硬编码; 影响面仅 aarch64 经 MMIO 传输的 virtio-net;
         // 若未来支持非 QEMU virt 平台 (SPI 号由 DT/ACPI 提供) 需改为设备树解析。
+        // 触发条件 = 移植到非 QEMU virt 平台时。
         #[cfg(target_arch = "aarch64")]
         {
             if let Err(e) = crate::privileged::net::net_register_intx_isr(48 + i) {

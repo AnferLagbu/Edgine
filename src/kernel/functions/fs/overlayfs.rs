@@ -269,7 +269,7 @@ impl OverlayFsData {
         let (parent_path, name) = split_parent_name(path);
         if self.upper_data.resolve_path(parent_path).is_none() {
             // SIMPLIFIED: 目录 copy_up 未实装 — upperdir 缺失父目录链时无法落盘;
-            //            影响面 = 嵌套于纯下层目录的文件暂不支持写打开.
+            //            影响面 = 嵌套于纯下层目录的文件暂不支持写打开; 触发条件 = 该类文件需要写打开时.
             return Err(KernelError::NotSupported);
         }
         let new_node = self

@@ -360,7 +360,7 @@ fn probe_nvme(
 /// 判断台账中的控制器是否仍存在于最新设备表中 (按 BDF 匹配)。
 ///
 /// SIMPLIFIED: 只比对 BDF, 不校验类码; 同一 BDF 被非存储设备复用的场景
-/// 在现实硬件上不会发生, 待出现多级 `PCIe` 交换机拓扑时再细化。
+/// 在现实硬件上不会发生, 待出现多级 `PCIe` 交换机拓扑时再细化; 触发条件 = 出现多级 `PCIe` 交换机拓扑时。
 #[cfg(target_arch = "x86_64")]
 fn is_present(
     devices: &[crate::privileged::pci::PciDevice],
@@ -786,7 +786,7 @@ fn nvme_msix03_selftest(ci: usize) {
 /// 同时向 privileged 注册热插拔重枚举回调 (`storage_reenum_hook`): 后续的
 /// 控制器插入/移除由 `storage_rescan` 增量维护, 无需重启。
 ///
-/// SIMPLIFIED: 错误降级为日志不传播 (`char_init` 同模式, 逻辑错误降级原则)。
+/// SIMPLIFIED: 错误降级为日志不传播 (`char_init` 同模式, 逻辑错误降级原则); 影响面 = 初始化错误只记录不传播; 触发条件 = 需要初始化失败向上传播时。
 #[cfg(target_arch = "x86_64")]
 pub fn storage_init() {
     use crate::privileged::driver::hotplug::{register_aux_poll, register_reenum_hook};

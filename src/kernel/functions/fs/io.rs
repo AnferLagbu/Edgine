@@ -846,7 +846,7 @@ pub fn writev_syscall(fd: i32, iov_ptr: u64, iovcnt: u64) -> Result<usize, Errno
 /// - `flags` 含未知位 → `EINVAL`
 /// - `flags` 为 `CLOSE_RANGE_UNSHARE`/`CLOSE_RANGE_CLOEXEC` → `ENOSYS`
 ///   (SIMPLIFIED: 仅支持直接关闭; UNSHARE (复制 fd 表后关) 与 CLOEXEC
-///   (置 close-on-exec) 超出本工程范围, 后续扩展)
+///   (置 close-on-exec) 超出本工程范围, 后续扩展; 触发条件 = 用户态 `close_range` 使用 UNSHARE/CLOEXEC 时)
 pub fn close_range_syscall(first: u32, last: u32, flags: u32) -> Result<usize, Errno> {
     const CLOSE_RANGE_UNSHARE: u32 = 1 << 1;
     const CLOSE_RANGE_CLOEXEC: u32 = 1 << 2;
