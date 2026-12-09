@@ -183,15 +183,15 @@
 
 | 编号 | 条目 | 类型 | 影响 |
 | --- | --- | --- | --- |
-| MM-01 | 匿名 `MAP_SHARED` 已转实装（0.1 功能闭） | 0.1 发布阻塞（待帧计数） | QEMU 父子写读 e2e 通过；退出帧计数留 R5-2；独立 `munmap` 归 `MM-02` |
+| MM-01 | 匿名 `MAP_SHARED` 已转实装（0.1 功能与帧计数均闭） | 0.1 发布阻塞（已闭） | QEMU 父子写读 e2e + 退出帧计数通过；独立 `munmap` 归 `MM-02` |
 | MM-02 | fork 后独立 `munmap` / VMA 描述符未分离 | 后置（M2 架构限制） | VMA 跨 fork 共享，任一侧 `munmap` 会影响双方；需 `dup_mm` |
 
 ### 匿名共享映射
 
 - **MM-01 匿名 `MAP_SHARED` 已转实装（0.1 范围）**
-  - 描述：**0.1 范围已闭**。用户已把既有“暂不实现”裁定覆盖为“0.1 转实装”，施工编排见 [v0.1-release-closure.md](./v0.1-release-closure.md) 的 R1-3 与 §4。当前 `mmap` 匿名分支对 `MAP_SHARED` 创建 `AnonShared` 对象并绑定到 VMA；缺页从对象取同一物理页；`fork` 页表克隆对共享区间只加 leaf 帧引用、跳过 COW；`munmap`/进程退出随 VMA 的 `Arc` 归零释放；`msync` 对匿名共享校验范围后 no-op。已通过：QEMU 30s 启动的父子写读 e2e（含 fork 前已触页与 fork 后子进程首次触页）、`MAP_PRIVATE` COW 隔离负测试、`msync` no-op 不破坏数据、两页共享映射解除；日志 `other/build/log/anon_shared_boot3.log` 打印 `[ANONSHARED] PASS`，无 panic。退出无泄漏尚未做帧计数专项读数，留 R5-2 门禁观测。M2 的 VMA 列表仍跨 fork 共享，独立 `munmap` 另立 `MM-02`，0.1 不宣称完整 Linux `munmap` 语义。
+  - 描述：**0.1 范围已闭**。用户已把既有“暂不实现”裁定覆盖为“0.1 转实装”，施工编排见 [v0.1-release-closure.md](./v0.1-release-closure.md) 的 R1-3 与 §4。当前 `mmap` 匿名分支对 `MAP_SHARED` 创建 `AnonShared` 对象并绑定到 VMA；缺页从对象取同一物理页；`fork` 页表克隆对共享区间只加 leaf 帧引用、跳过 COW；`munmap`/进程退出随 VMA 的 `Arc` 归零释放；`msync` 对匿名共享校验范围后 no-op。已通过：QEMU 30s 启动的父子写读 e2e（含 fork 前已触页与 fork 后子进程首次触页）、`MAP_PRIVATE` COW 隔离负测试、`msync` no-op 不破坏数据、两页共享映射解除；日志打印 `[ANONSHARED] PASS: ...+frames 471408/471420`，无 panic。退出帧计数以“共享映射仍在”为基线，munmap 后 `MemFree` 增加 12 KiB（两页共享数据 + 页表 leaf，≥ 两页门禁）；读数走 `sysinfo(2)` 的真实 PMM 字段，不再用硬编码内存数。M2 的 VMA 列表仍跨 fork 共享，独立 `munmap` 另立 `MM-02`，0.1 不宣称完整 Linux `munmap` 语义。
   - 方案：最小 shmem 对象 + 引用计数/生命周期 + `fork` 共享（跳过 COW）+ `munmap`/进程退出释放 + `msync` no-op。禁止静默降级为 `shared=false` 私有映射。**关闭验收** = 至少一个双进程（fork 后父子）写读可见的 e2e + 私有映射仍隔离的负测试 + `msync` 不破坏的负测试 + 文档契约同步；边界 = 无 swap、无文件后端、`mremap` 扩容显式 `ENOTSUP`、独立 `munmap` 归 `MM-02`。
-  - 状态：[~]（0.1 功能与 e2e 已闭；待 R5-2 退出帧计数；独立 `munmap` 由 `MM-02` 后置）
+  - 状态：[X]（0.1 功能、e2e 与退出帧计数均已闭；独立 `munmap` 由 `MM-02` 后置）
   - 详情：对象见 [src/kernel/privileged/mm/anon_shared.rs](../../src/kernel/privileged/mm/anon_shared.rs)；入口见 [src/kernel/functions/mm/mmap.rs](../../src/kernel/functions/mm/mmap.rs) 匿名分支；缺页见 [src/kernel/privileged/mm/page_fault.rs](../../src/kernel/privileged/mm/page_fault.rs)；fork 共享见 [src/kernel/privileged/mm/cow.rs](../../src/kernel/privileged/mm/cow.rs) 与 [src/kernel/privileged/proc/proc_ops.rs](../../src/kernel/privileged/proc/proc_ops.rs)；契约锁见 [host-tests/tests/mmap_msync_contract_test.rs](../../host-tests/tests/mmap_msync_contract_test.rs)；施工设计与验收矩阵见 [v0.1-release-closure.md](./v0.1-release-closure.md) §4。
 
 - **MM-02 fork 后独立 `munmap` / VMA 描述符未分离**

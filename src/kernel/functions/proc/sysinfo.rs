@@ -57,16 +57,22 @@ pub fn sysinfo_syscall(info_ptr: u64) -> i64 {
         freehigh: u64,
         mem_unit: u32,
     }
+    // 与用户态 `SysInfo` 同布局; 64 位 Linux UAPI 固定 112 B.
+    const _: () = assert!(core::mem::size_of::<SysInfo>() == 112);
     if info_ptr == 0 {
         return Errno::Einval.as_ret();
     }
 
     let ticks = crate::privileged::syscall::api::get_ticks();
+    // 内存字段直接读 PMM; 之前是硬编码 128MiB/97MiB, 会让用户态看到与真实
+    // 物理内存无关的假读数. `mem_unit=1` 时 Linux 语义为字节.
+    let totalram = crate::privileged::mm::pmm_get_total_pages().saturating_mul(4096);
+    let freeram = crate::privileged::mm::pmm_get_free_pages().saturating_mul(4096);
     let si = SysInfo {
         uptime: (ticks / 1000).cast_signed(),
         loads: [0, 0, 0],
-        totalram: 128 * 1024 * 1024,
-        freeram: 97 * 1024 * 1024,
+        totalram,
+        freeram,
         sharedram: 0,
         bufferram: 0,
         totalswap: 0,

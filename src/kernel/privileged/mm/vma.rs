@@ -217,6 +217,18 @@ pub struct FileBackedVma {
     pub mount_idx: Option<usize>,
 }
 
+/// 两个 VMA 是否指向同一个匿名共享对象.
+///
+/// `MAP_SHARED|MAP_ANONYMOUS` 的 VMA 必须绑定具体 `AnonShared` 对象; 两个不同
+/// 对象即使 kind/flags 相同也不能合并, 否则会丢掉其中一份映射的页后端.
+fn same_anon_backing(left: &Vma, right: &Vma) -> bool {
+    match (&left.anon_shared, &right.anon_shared) {
+        (None, None) => true,
+        (Some(a), Some(b)) => alloc::sync::Arc::ptr_eq(a, b),
+        _ => false,
+    }
+}
+
 impl Vma {
     /// 创建匿名 VMA (无文件后端、无特殊策略)
     #[must_use]
@@ -736,7 +748,11 @@ impl MmStruct {
 
         let incompatible = vmas.iter().find_map(|existing| {
             if merged.start < existing.end && merged.end > existing.start {
-                if existing.kind != merged.kind || existing.flags != merged.flags {
+                if existing.kind != merged.kind
+                    || existing.flags != merged.flags
+                    || existing.shared != merged.shared
+                    || !same_anon_backing(existing, &merged)
+                {
                     return Some("VMA overlap with incompatible mapping");
                 }
                 // 文件映射的页缓存身份不是 flags 能表达的: 即使类型/权限相同,
@@ -762,6 +778,8 @@ impl MmStruct {
             if merged.kind == VmaType::FileBacked
                 || existing.kind != merged.kind
                 || existing.flags != merged.flags
+                || existing.shared != merged.shared
+                || !same_anon_backing(existing, &merged)
                 || existing.file_pwm != merged.file_pwm
             {
                 i += 1;
@@ -1621,6 +1639,7 @@ pub unsafe extern "C" fn vma_find(mm_ptr: *const MmStruct, addr: u64) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mm::AnonShared;
 
     fn page_size() -> usize {
         crate::privileged::glue::usize_from_u64(PAGE_SIZE)
@@ -1688,6 +1707,50 @@ mod tests {
             got >= mm.mmap_base,
             "hint-less mmap 必须从 mmap_base 之上分配, 实际 {got:#x}"
         );
+    }
+
+    #[test]
+    fn adjacent_anon_shared_and_private_vmas_do_not_merge() {
+        let mm = MmStruct::new();
+        let page = page_size();
+        let base = 0x40_0000usize;
+        let flags = PageFlags::PRESENT | PageFlags::USER | PageFlags::WRITABLE;
+        let shared = Vma::anon_shared(
+            base,
+            base + page,
+            flags,
+            alloc::sync::Arc::new(AnonShared::new(page)),
+        );
+        mm.insert_vma(shared).expect("shared VMA insert");
+
+        // 同 flags 的相邻私有匿名 VMA 不得吞掉共享对象; 合并会让后一段缺页
+        // 走 COW, 父子写读立刻失去共享语义.
+        let private = Vma::new(base + page, base + (2 * page), flags, VmaType::Anonymous);
+        mm.insert_vma(private).expect("private VMA insert");
+
+        let vmas = mm.vmas.lock();
+        assert_eq!(vmas.len(), 2, "shared/private 相邻不得合并");
+        assert!(vmas[0].anon_shared.is_some(), "共享段必须保留对象");
+        assert!(vmas[1].anon_shared.is_none(), "私有段不得继承共享对象");
+    }
+
+    #[test]
+    fn adjacent_distinct_anon_shared_objects_do_not_merge() {
+        let mm = MmStruct::new();
+        let page = page_size();
+        let base = 0x80_0000usize;
+        let flags = PageFlags::PRESENT | PageFlags::USER | PageFlags::WRITABLE;
+        for start in [base, base + page] {
+            mm.insert_vma(Vma::anon_shared(
+                start,
+                start + page,
+                flags,
+                alloc::sync::Arc::new(AnonShared::new(page)),
+            ))
+            .expect("shared VMA insert");
+        }
+        let vmas = mm.vmas.lock();
+        assert_eq!(vmas.len(), 2, "不同共享对象相邻不得合并");
     }
 
     /// P-09.1: `RLIMIT_AS` 用量按 VMA 总量计，`MAP_FIXED` 增量要扣重叠区.

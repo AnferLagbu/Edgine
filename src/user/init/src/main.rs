@@ -28,6 +28,9 @@ use userlib::sys::{
 use userlib::sys::{MAP_ANONYMOUS, MAP_PRIVATE};
 // 生产 `/dev` 挂载双架构都用; tty ioctl 仅 x86_64 的 VT 用户态探针用.
 use userlib::sys::fs_mount;
+// 匿名共享帧计数探针是 x86_64 专属; 其余架构导入即 unused, 故按架构分列.
+#[cfg(target_arch = "x86_64")]
+use userlib::sys::{SysInfo, sysinfo};
 // 进程组读写只被 C2a 作业控制探针用, 而该探针是 x86_64 专属 ⇒ 按架构分列.
 #[cfg(target_arch = "x86_64")]
 use userlib::sys::ioctl;
@@ -3375,36 +3378,59 @@ const ANON_PRIVATE_PARENT: u64 = 0x5052_4956_0000_0001;
 #[cfg(target_arch = "x86_64")]
 const ANON_PRIVATE_CHILD: u64 = 0x5052_4956_0000_0002;
 
-/// 真实双进程验证匿名 `MAP_SHARED`：
-/// 父写 → fork → 子读可见 → 子写 → 父读可见；`MAP_PRIVATE` 同形负测试锁 COW 隔离；
-/// 最后验证匿名共享 `msync` 返回 0 且不破坏数据.
+/// 读 `sysinfo(2)` 的 `freeram` 并换算为 kB.
+///
+/// `freeram` 由内核 `pmm_get_free_pages()` 按页换算, 不再需要测试专用挂载
+/// `/proc`; 同时把 `sysinfo` 的硬编码内存读数改为真实 PMM 读数.
 #[cfg(target_arch = "x86_64")]
-fn anon_shared_probe() {
-    let shared = mmap(
+fn read_memfree_kb() -> Option<u64> {
+    let mut info = SysInfo::default();
+    if sysinfo(&mut info) != 0 {
+        return None;
+    }
+    Some(info.freeram / 1024)
+}
+
+/// 映射一页未触页的私有匿名 guard; 只占 VMA, 用于触发 `munmap` 的
+/// `release_tail` 排空延迟释放链.
+#[cfg(target_arch = "x86_64")]
+fn anon_probe_guard(label: &str) -> Option<u64> {
+    let guard = mmap(
         0,
-        ANON_SHARED_LEN,
+        ANON_SHARED_PAGE,
         PROT_READ | PROT_WRITE,
-        MAP_SHARED | MAP_ANONYMOUS,
+        MAP_PRIVATE | MAP_ANONYMOUS,
         -1,
         0,
     );
-    if shared <= 0 {
-        print("[ANONSHARED] FAIL: mmap shared rc=");
-        print_dec(shared);
+    if guard <= 0 {
+        print("[ANONSHARED] FAIL: mmap ");
+        print(label);
+        print(" rc=");
+        print_dec(guard);
         print_char(b'\n');
-        return;
+        return None;
     }
-    let Ok(shared_addr) = u64::try_from(shared) else {
-        print("[ANONSHARED] FAIL: mmap shared addr overflow\n");
-        return;
+    let Ok(addr) = u64::try_from(guard) else {
+        print("[ANONSHARED] FAIL: ");
+        print(label);
+        print(" addr overflow\n");
+        return None;
     };
-    // SAFETY: `shared_addr` 是刚由 mmap 返回的可读写页, 8 字节 u64 写入在页内且对齐;
+    Some(addr)
+}
+
+/// 共享映射的双进程读写腿: 父写 → 子读/写 → 父读, 覆盖 fork 前已触页与
+/// fork 后子进程首次触页两页.
+#[cfg(target_arch = "x86_64")]
+fn anon_shared_fork_ok(shared_addr: u64) -> bool {
+    // SAFETY: `shared_addr` 来自两页可读写 `mmap`, 8 字节 u64 写入在页内且对齐;
     // volatile 防止编译器把父子写读折叠成常量, 折叠后判据不再证明真实缺页/共享.
     unsafe { core::ptr::write_volatile(shared_addr as *mut u64, ANON_SHARED_PARENT) };
 
     let child = fork();
     if child == 0 {
-        // SAFETY: fork 后子进程持同一 VA 布局, `shared` 在子侧仍指向有效可读写页.
+        // SAFETY: fork 后子进程持同一 VA 布局, `shared_addr` 在子侧仍有效可读写.
         let seen = unsafe { core::ptr::read_volatile(shared_addr as *const u64) };
         // SAFETY: 同上; 这条写必须落在父进程同一物理页上, 父侧回读才可见.
         unsafe { core::ptr::write_volatile(shared_addr as *mut u64, ANON_SHARED_CHILD) };
@@ -3427,25 +3453,78 @@ fn anon_shared_probe() {
         );
     }
     let Ok(shared_pid) = i32::try_from(child) else {
-        print("[ANONSHARED] FAIL: fork pid overflow\n");
-        return;
+        print("[ANONSHARED] FAIL: fork rc=");
+        print_dec(child.cast_signed());
+        print_char(b'\n');
+        return false;
     };
     let mut status = 0i32;
     let reaped = wait_pid_status(shared_pid, &mut status);
-    // SAFETY: 子进程已收割, `shared` 仍是本进程有效映射; volatile 读见上.
+    // SAFETY: 子进程已收割, `shared_addr` 仍是本进程有效映射; volatile 读见上.
     let parent_sees = unsafe { core::ptr::read_volatile(shared_addr as *const u64) };
     // SAFETY: 第二页仍在 mmap 映射内; 父进程首次读该页, 应命中子进程创建的共享页.
     let parent_late =
         unsafe { core::ptr::read_volatile((shared_addr + ANON_SHARED_PAGE) as *const u64) };
-    let shared_ok = reaped == i64::from(shared_pid)
+    reaped == i64::from(shared_pid)
         && status == 0
         && parent_sees == ANON_SHARED_CHILD
-        && parent_late == ANON_SHARED_LATE;
+        && parent_late == ANON_SHARED_LATE
+}
+
+/// 真实双进程验证匿名 `MAP_SHARED`：
+/// 父写 → fork → 子读可见 → 子写 → 父读可见；`MAP_PRIVATE` 同形负测试锁 COW 隔离；
+/// 最后验证匿名共享 `msync` 返回 0 且不破坏数据.
+#[cfg(target_arch = "x86_64")]
+fn anon_shared_probe() {
+    // 两块未触页的私有映射只占 VMA、不占物理帧, 也不分配页表: 一块在私有负
+    // 测试后用来排空它留下的延迟释放帧, 另一块在共享映射解除后触发排空.
+    let Some(flush_guard_addr) = anon_probe_guard("flush guard") else {
+        return;
+    };
+    let Some(drain_guard_addr) = anon_probe_guard("drain guard") else {
+        return;
+    };
+    let shared = mmap(
+        0,
+        ANON_SHARED_LEN,
+        PROT_READ | PROT_WRITE,
+        MAP_SHARED | MAP_ANONYMOUS,
+        -1,
+        0,
+    );
+    if shared <= 0 {
+        print("[ANONSHARED] FAIL: mmap shared rc=");
+        print_dec(shared);
+        print_char(b'\n');
+        return;
+    }
+    let Ok(shared_addr) = u64::try_from(shared) else {
+        print("[ANONSHARED] FAIL: mmap shared addr overflow\n");
+        return;
+    };
+    let shared_ok = anon_shared_fork_ok(shared_addr);
 
     let private_ok = anon_private_isolation();
+    // 私有负测试自行 munmap 后仍有帧在延迟释放链上; 先等 TLB 代追平并解除
+    // flush guard 触发 release_tail, 把这段残留排空后再取基线, 否则之后的
+    // 增量会混入私有腿的帧, 无法证明共享两页确实归还.
+    let flush_nap = Timespec {
+        tv_sec: 0,
+        tv_nsec: 20_000_000,
+    };
+    let _ = nanosleep(&flush_nap);
+    if munmap(flush_guard_addr, ANON_SHARED_PAGE) != 0 {
+        print("[ANONSHARED] FAIL: flush guard munmap\n");
+        return;
+    }
+    // 共享映射仍持有两页, 且此刻的 MemFree 不再含私有腿的待释放帧; 解除共享
+    // 映射后的增量只可能来自共享对象帧与它自身的页表 leaf.
+    let Some(memfree_mapped) = read_memfree_kb() else {
+        print("[ANONSHARED] FAIL: sysinfo mapped\n");
+        return;
+    };
 
     let msync_ok = msync(shared_addr, ANON_SHARED_LEN, MS_SYNC) == 0;
-    // SAFETY: `shared` 仍是有效共享映射; msync 是 no-op, 数据必须保持子进程写入值.
     // SAFETY: `shared_addr` 仍是有效共享映射; msync 是 no-op, 数据必须保持子进程写入值.
     let msync_data_ok = unsafe { core::ptr::read_volatile(shared_addr as *const u64) }
         == ANON_SHARED_CHILD
@@ -3456,8 +3535,32 @@ fn anon_shared_probe() {
 
     let unmap_ok = munmap(shared_addr, ANON_SHARED_LEN) == 0 && private_ok;
 
-    if shared_ok && private_ok && msync_ok && unmap_ok {
-        print("[ANONSHARED] PASS: fork-shared-write+private-isolated+msync-noop\n");
+    // 给 remote TLB 代追平留一个调度窗口, 再解除未触页 guard: `munmap` 出口的
+    // release_tail 会机会式排空 pending 链, 把共享页帧真正归还 PMM.
+    let drain_nap = Timespec {
+        tv_sec: 0,
+        tv_nsec: 20_000_000,
+    };
+    let _ = nanosleep(&drain_nap);
+    let drain_ok = munmap(drain_guard_addr, ANON_SHARED_PAGE) == 0;
+
+    // 退出帧计数: 以“映射仍在”为基线, munmap 必须把两页共享帧还回 PMM. 不拿
+    // 开机基线比全量, 因为 fork 任务结构/内核堆缓存不会全部退回 PMM; 这里只判
+    // 共享映射自身是否归还至少 `ANON_SHARED_LEN` 的帧量 (2 × 4KiB).
+    let memfree_after = read_memfree_kb();
+    let frames_ok = memfree_after
+        .is_some_and(|after| after >= memfree_mapped.saturating_add(ANON_SHARED_LEN / 1024));
+    let after_kb = memfree_after
+        .and_then(|kb| i64::try_from(kb).ok())
+        .unwrap_or(-1);
+    let mapped_kb = i64::try_from(memfree_mapped).unwrap_or(-1);
+
+    if shared_ok && private_ok && msync_ok && unmap_ok && drain_ok && frames_ok {
+        print("[ANONSHARED] PASS: fork-shared-write+private-isolated+msync-noop+frames ");
+        print_dec(mapped_kb);
+        print_char(b'/');
+        print_dec(after_kb);
+        print_char(b'\n');
     } else {
         print("[ANONSHARED] FAIL: shared=");
         print_dec(i64::from(shared_ok));
@@ -3467,6 +3570,14 @@ fn anon_shared_probe() {
         print_dec(i64::from(msync_ok));
         print(" unmap=");
         print_dec(i64::from(unmap_ok));
+        print(" drain=");
+        print_dec(i64::from(drain_ok));
+        print(" frames=");
+        print_dec(i64::from(frames_ok));
+        print(" memfree=");
+        print_dec(mapped_kb);
+        print_char(b'/');
+        print_dec(after_kb);
         print_char(b'\n');
     }
 }

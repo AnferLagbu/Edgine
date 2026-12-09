@@ -196,10 +196,10 @@
   - 详情：legacy 32B 不是缺陷，是当前 ABI 面；不要为了“看起来新”而改结构布局。
 
 - **`LC-3-d` `MM-01` 匿名共享内存**
-  - 描述：匿名 `MAP_SHARED` 当前在 VMA 构造前显式 `ENOTSUP`；只有真实程序使用 `MAP_SHARED|MAP_ANONYMOUS`、`shm_open` 或 `memfd` 时才启动 shmem。
+  - 描述：匿名 `MAP_SHARED` 在 0.1 前曾于 VMA 构造前显式 `ENOTSUP`；R1-3 已按真实程序矩阵触发并转实装。
   - 方案：在程序矩阵中记录匿名共享映射命中；触发后按 `MM-01` 启动共享内存对象、COW/写回与生命周期语义；未触发时保持 fail-closed。
-  - 状态：[]
-  - 详情：`MM-01` 已登记在 `docs/plan/unimplemented-unwired-register.md`；本条目只负责触发与启动，不重复登记。
+  - 状态：[X]
+  - 详情：`MM-01` 功能、QEMU 父子 e2e 与退出帧计数已由 R1-3 收口，登记见 `docs/plan/unimplemented-unwired-register.md`；本条目只负责触发与启动，不重复登记。
 
 ## 4. 验收矩阵
 

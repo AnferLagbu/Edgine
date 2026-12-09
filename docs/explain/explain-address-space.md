@@ -29,7 +29,8 @@
 - **对象**：`AnonShared { len, pages: BTreeMap<页内偏移, PhysAddr> }`，按需分配零页；对象自身对每页持一份 PMM 引用，每个用户页表 leaf 另持一份。
 - **缺页**：按 `VMA.offset + (fault_va - VMA.start)` 取对象页；首次访问分配并清零，后续父子/多进程命中同一物理页；不复制、不标 COW。
 - **fork**：M2 仍共享 `MmStruct` 与 VMA 列表；页表克隆对匿名共享区间只 `frame_inc` 子 leaf，跳过 COW 只读化。父子写读可见依赖同一物理页，不依赖对象引用计数复制。
-- **释放**：`munmap`/进程退出移除 VMA，`Arc<AnonShared>` 归零时对象归还自身那份页引用；各页表 leaf 拆除时再各归还一份。
+- **释放**：`munmap`/进程退出移除 VMA，`Arc<AnonShared>` 归零时对象归还自身那份页引用；各页表 leaf 拆除时再各归还一份。QEMU 探针以 `sysinfo(2)` 的 `freeram`（真实 PMM 空闲帧）做前后计数，解除两页共享映射后读数回升 12 KiB（两页数据 + 页表 leaf）。
+- **合并**：相邻匿名 VMA 只有 `shared` 与 `anon_shared` 对象都一致才合并；同 flags 的私有段不得吞掉共享段，否则缺页会误走 COW。
 - **边界**：无 swap、无文件后端；`msync` 对匿名共享是合法 no-op（校验范围后返回 0）；`mremap` 扩容显式 `ENOTSUP`；独立 `munmap` 受 VMA 跨 fork 共享限制，见 `docs/plan/unimplemented-unwired-register.md` 的 `MM-02`。
 
 ## 边界（不在本层解决）

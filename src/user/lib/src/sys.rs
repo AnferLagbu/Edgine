@@ -70,6 +70,8 @@ pub const SYS_RENAME: u64 = 82;
 pub const SYS_MKDIR: u64 = 83;
 pub const SYS_RMDIR: u64 = 84;
 pub const SYS_UNLINK: u64 = 87;
+/// `SYS_SYSINFO` — 系统整体信息 (内存/uptime/进程数).
+pub const SYS_SYSINFO: u64 = 99;
 pub const SYS_GETUID: u64 = 102;
 pub const SYS_GETGID: u64 = 104;
 pub const SYS_GETEUID: u64 = 107;
@@ -142,6 +144,29 @@ pub struct UserDiskInfo {
     pub sectors: u32,
     pub model: [u8; 64],
 }
+
+/// Linux `sysinfo` 的用户态结构; 与内核 `functions::proc::sysinfo::SysInfo` 同布局.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct SysInfo {
+    pub uptime: i64,
+    pub loads: [u64; 3],
+    pub totalram: u64,
+    pub freeram: u64,
+    pub sharedram: u64,
+    pub bufferram: u64,
+    pub totalswap: u64,
+    pub freeswap: u64,
+    pub procs: u16,
+    pub pad: [u8; 6],
+    pub totalhigh: u64,
+    pub freehigh: u64,
+    pub mem_unit: u32,
+}
+
+// Linux `sysinfo` 的 UAPI 结构在 64 位下固定 112 B; 用户态与内核两侧各自锁定,
+// 任何字段增删都会在编译期暴露.
+const _: () = assert!(core::mem::size_of::<SysInfo>() == 112);
 
 // ============================================================
 // 系统调用门 — 双架构
@@ -655,6 +680,13 @@ pub fn fs_sync() {
     unsafe {
         sys0(SYS_SYNC);
     }
+}
+
+#[must_use]
+pub fn sysinfo(info: &mut SysInfo) -> i32 {
+    // SAFETY: T 类 — `SysInfo` 是 repr(C) 定长结构, 指针由 `from_mut` 从活借用
+    // 取得; 内核 `write_struct_to_user` 先校验整个用户区间再写, 调用期间借用存活.
+    unsafe { ret_i32(sys1(SYS_SYSINFO, core::ptr::from_mut(info) as u64)) }
 }
 
 #[must_use]
