@@ -10,6 +10,7 @@
 //! 注意: 本测试不依赖 `kernel_test` feature, 通过 `path` 引用 edgine
 //! 的 functions/net 公共 API, 验证 trait 设计契约.
 
+// R3-4 结构锁：本文件读取内核源码做形状/符号存在断言，不替代行为验证；行为面由内核单测、同文件运行时用例或 QEMU 集成测试承担。
 use std::fs;
 use std::path::Path;
 

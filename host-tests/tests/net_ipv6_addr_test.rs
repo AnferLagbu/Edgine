@@ -11,6 +11,7 @@
 //! 追踪: DECISION-032 (IPv4/IPv6 双栈)
 //! SPDX-License-Identifier: MPL-2.0
 
+// R3-4 结构锁：本文件读取内核源码做形状/符号存在断言，不替代行为验证；行为面由内核单测、同文件运行时用例或 QEMU 集成测试承担。
 use std::fs;
 
 const IFACE_TRAIT_RS: &str = "../src/kernel/privileged/net/iface_trait.rs";

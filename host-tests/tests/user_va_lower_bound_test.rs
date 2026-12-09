@@ -17,6 +17,7 @@
 //! - ELF `PT_LOAD` 低于下界仍装载 → 段错误用例返回的不是下界错误;
 //! - 下界之上的 ELF 段被误拒 → 控制用例返回下界错误.
 
+// R3-4 结构锁：本文件读取内核源码做形状/符号存在断言，不替代行为验证；行为面由内核单测、同文件运行时用例或 QEMU 集成测试承担。
 use edgine::kernel::functions::mm::mmap::{MAP_ANONYMOUS, MAP_PRIVATE, MmapRequest, mmap_syscall};
 use edgine::kernel::privileged::mm::{
     MmStruct, PAGE_SIZE, PageFlags, Vma, VmaType, user_va_lower_bound,

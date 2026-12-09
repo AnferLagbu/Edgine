@@ -13,6 +13,7 @@
 //! host-tests 不链接 edgine 静态库, 复刻诊断字符集常量, 验证:
 //! 1. 诊断字符集 (T/X/U/V/E/P/K/L/N/M/O/W/Y/Q/R/Z) 不再出现于 ASCII 控制字符输出
 //! 2. 0x3F8 串口地址不再被用于诊断 (保留 I/O 端口写入机制如 `SystemArch::outb`)
+// R3-4 结构锁：本文件读取内核源码做形状/符号存在断言，不替代行为验证；行为面由内核单测、同文件运行时用例或 QEMU 集成测试承担。
 /// 追踪 P3.A: 验证诊断字符集常量定义 + 字符集不再被批量写入.
 const DIAGNOSTIC_CHARS: &[u8] = b"TXUVEPKLNMOWYQRZ";
 const DIAGNOSTIC_CHARS_LEN: usize = 16;

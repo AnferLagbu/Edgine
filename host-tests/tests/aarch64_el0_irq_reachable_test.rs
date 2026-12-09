@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
+// R3-4 结构锁：本文件读取内核源码做形状/符号存在断言，不替代行为验证；行为面由内核单测、同文件运行时用例或 QEMU 集成测试承担。
 // ISSUE-RT-005 回归测试: aarch64 EL0 中断可达 (用户态可被抢占).
 //
 // 缺陷 (既有, 本轮修复): `enter_user` 把 `SPSR_EL1` 写成 `0x3C0` (EL0t + DAIF

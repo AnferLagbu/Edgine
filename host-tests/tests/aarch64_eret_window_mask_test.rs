@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
+// R3-4 结构锁：本文件读取内核源码做形状/符号存在断言，不替代行为验证；行为面由内核单测、同文件运行时用例或 QEMU 集成测试承担。
 // aarch64 异常返回序列 ERET-return-window 屏蔽回归测试 (P-32 flaky 死机根因).
 //
 // 根因 (取证闭环): `handle_el1h_irq` / `handle_el1h_sync` / `el0_return` 的出口

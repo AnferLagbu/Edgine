@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
+// R3-4 结构锁：本文件读取内核源码做形状/符号存在断言，不替代行为验证；行为面由内核单测、同文件运行时用例或 QEMU 集成测试承担。
 // TD-10: utime/stime 区分测试.
 //
 // 验收:
@@ -120,6 +121,20 @@ fn test_in_kern_toggle_round_trip() {
         ),
         "get 走 load"
     );
+}
+
+/// 行为用例（R3-4）：`proc_set_in_kern` / `proc_get_in_kern` 的原子标记必须真实往返。
+/// 结构锁只证明调用形态存在；本用例直接执行内核导出函数，防止“函数体被换空”。
+#[test]
+fn test_in_kern_toggle_round_trip_behavior() {
+    use edgine::kernel::privileged::proc::proc_ops::{proc_get_in_kern, proc_set_in_kern};
+
+    proc_set_in_kern(0);
+    assert_eq!(proc_get_in_kern(), 0, "set 0 后必须读回 0");
+    proc_set_in_kern(1);
+    assert_eq!(proc_get_in_kern(), 1, "set 1 后必须读回 1");
+    proc_set_in_kern(0);
+    assert_eq!(proc_get_in_kern(), 0, "恢复 0 后必须读回 0");
 }
 
 #[test]

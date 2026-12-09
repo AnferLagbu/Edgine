@@ -4,6 +4,7 @@
 //! NX 页并重试，形成逐页 TLB shootdown 风暴；正确语义是 SIGSEGV。
 //! 可执行 VMA 的 not-present 取指仍允许按需分配，不能一刀切。
 
+// R3-4 结构锁：本文件读取内核源码做形状/符号存在断言，不替代行为验证；行为面由内核单测、同文件运行时用例或 QEMU 集成测试承担。
 const PAGE_FAULT: &str = include_str!("../../src/kernel/privileged/mm/page_fault.rs");
 
 #[test]

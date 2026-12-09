@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
+// R3-4 结构锁：本文件读取内核源码做形状/符号存在断言，不替代行为验证；行为面由内核单测、同文件运行时用例或 QEMU 集成测试承担。
 // KPTI-19 / P-29 route C 回归测试: 线程级并行调度器不得重现.
 //
 // 历史缺陷 (KPTI-19): 进程级调度器 `Scheduler::schedule` 曾把进程号 `Pid` 写进

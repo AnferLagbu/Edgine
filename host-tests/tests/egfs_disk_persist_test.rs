@@ -34,6 +34,7 @@
 //! 内核侧 `EGFS_DATA` 为不可重置 `OnceCell`, 只有 VFS 用例触它, 且冷读断言另建
 //! 独立 SPA, 不依赖用例间的先后次序.
 
+// R3-4 结构锁：本文件读取内核源码做形状/符号存在断言，不替代行为验证；行为面由内核单测、同文件运行时用例或 QEMU 集成测试承担。
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier, Mutex, OnceLock};
 use std::time::Duration;

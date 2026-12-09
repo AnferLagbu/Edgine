@@ -5,6 +5,7 @@
 //! - 主映像与解释器分别装载，入口交给解释器；
 //! - 旧单映像 `proc_exec_replace` 只作为静态包装保留。
 
+// R3-4 结构锁：本文件读取内核源码做形状/符号存在断言，不替代行为验证；行为面由内核单测、同文件运行时用例或 QEMU 集成测试承担。
 const ELF_MOD: &str = include_str!("../../src/kernel/privileged/proc/elf/mod.rs");
 const USER_PROC: &str = include_str!("../../src/kernel/privileged/proc/user_proc.rs");
 const PROC_OPS: &str = include_str!("../../src/kernel/privileged/proc/proc_ops.rs");

@@ -10,6 +10,7 @@
 //! 7. `functions::net::socket` 全部操作以 `SocketHandle` 寻址
 //! 8. 句柄生命周期单元测试存在
 
+// R3-4 结构锁：本文件读取内核源码做形状/符号存在断言，不替代行为验证；行为面由内核单测、同文件运行时用例或 QEMU 集成测试承担。
 use std::fs;
 use std::path::PathBuf;
 

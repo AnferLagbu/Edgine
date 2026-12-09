@@ -8,6 +8,7 @@
 //! `BTreeMap` 是性能瓶颈前, 不应贸然重写 EEVDF 数据结构. 本测试作为基准,
 //! 后续若 perf 数据显示 hot path 慢, 再回到此基准做对比.
 
+// R3-4 结构锁：本文件读取内核源码做形状/符号存在断言，不替代行为验证；行为面由内核单测、同文件运行时用例或 QEMU 集成测试承担。
 use std::collections::BTreeMap;
 use std::time::Instant;
 

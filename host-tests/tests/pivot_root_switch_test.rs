@@ -14,6 +14,7 @@
 //! 纯关系校验 (`pivot_root_plan`) 的 6 个用例在 `kernel_tests/sys.rs`, 本文件不重复;
 //! 这里锁的是 syscall 面新增的挂载点判据、摘除次序与失败传播.
 
+// R3-4 结构锁：本文件读取内核源码做形状/符号存在断言，不替代行为验证；行为面由内核单测、同文件运行时用例或 QEMU 集成测试承担。
 use std::sync::Mutex;
 
 use edgine::kernel::functions::fs::egfs::entry::get_egfs;

@@ -21,6 +21,7 @@
 //! `HOTPLUG_MANAGER` / `PROBED` 均为进程内全局单例; 本文件为独立测试二进制,
 //! 不与其它测试共享全局状态。本文件内含 IO/探针的用例以 `MGR_LOCK` 串行执行。
 
+// R3-4 结构锁：本文件读取内核源码做形状/符号存在断言，不替代行为验证；行为面由内核单测、同文件运行时用例或 QEMU 集成测试承担。
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, Ordering};
 
