@@ -25,7 +25,7 @@ use crate::privileged::syscall::api;
 /// sgeg disk 域 = 4 (PWM domain 4 = storage 域)
 const PWM_DOMAIN_STORAGE: u16 = 4;
 
-/// 块设备信息写回结构 (4 个 `u32` + `[u8; 64]`, 共 80 字节; 与用户态 `lib/sys.rs` 的同名结构一致)
+/// 块设备信息写回结构 (4 个 `u32` + `[u8; 64]`, 共 80 字节; 与用户态 `src/user/lib/src/sys.rs` 的同名结构一致)
 #[repr(C)]
 #[derive(Copy, Clone)]
 pub struct UserDiskInfo {

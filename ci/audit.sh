@@ -8,7 +8,7 @@
 #
 # - quick: 步骤 0.5a–0.5n 审计腿群 + 1 双架构 check + 2/2b clippy (2 内核双架构 + 四树 pedantic
 #           扩围, 2b feature 维) + 2c rustfmt, 到 2c 后即退出
-# - full:  quick + 2d 内核测试 release 维 compile-only + 2e 存量审计腿群 (P-49) + 2f 性能指标测试腿 + 2g 文档路径/注释承诺/let _ 丢弃腿 + 3 Lockbud + 4 QEMU
+# - full:  quick + 2d 内核测试 release 维 compile-only + 2e 存量审计腿群 (P-49) + 2f 性能指标测试腿 + 2g 文档路径/注释承诺/let _ 丢弃/注释路径腿 + 3 Lockbud + 4 QEMU
 #
 # P-56 甲: 原「3 SAFETY 注释覆盖率统计」与「6 模块级 SAFETY 不变式」两条统计腿已删除 ——
 # 前者与 0.5 组的 audit_safety_coverage.py 同名不同尺 (实测 131% 的「覆盖率」), 后者统计
@@ -853,7 +853,7 @@ fi
 # 两处清单的 `scripts/<name>.py` 调用形态硬编码容不下它 (与 2f cargo 腿同理, 见上);
 # 也不匹配 P-69 对账的 `(?:audit|scan)_` 脚本名正则, 故 standalone 不触发反向对账.
 # 接线形状锁见 host-tests/tests/ci_entrypoint_unified_test.rs.
-step "2g/6 文档路径/注释承诺/let _ 丢弃腿"
+step "2g/7 文档路径/注释承诺/let _ 丢弃/注释路径腿"
 if command -v python3 >/dev/null 2>&1 && [ -f "$PROJECT_ROOT/tools/check_doc_paths.py" ]; then
     if (cd "$PROJECT_ROOT" && python3 "tools/check_doc_paths.py") 2>&1 | tail -25; then
         ok "文档路径新鲜度腿: 通过 (反引号 + markdown 链接两形态)"
@@ -884,6 +884,18 @@ if command -v python3 >/dev/null 2>&1 && [ -f "$PROJECT_ROOT/tools/check_let_und
     fi
 else
     audit_leg_missing "let_underscore" "$PROJECT_ROOT/tools/check_let_underscore.py"
+fi
+
+# R3-5: 源码注释中的当前态文件路径。报告 42 条陈旧引用中, 当前态部分已修;
+# 历史迁移注记（带“原/曾/迁”等词）由工具显式豁免, 不把历史事实当漂移。
+if command -v python3 >/dev/null 2>&1 && [ -f "$PROJECT_ROOT/tools/check_comment_paths.py" ]; then
+    if (cd "$PROJECT_ROOT" && python3 "tools/check_comment_paths.py" --strict) 2>&1 | tail -25; then
+        ok "注释路径腿: 通过 (当前态 0 漂移; 历史迁移注记豁免)"
+    else
+        err "注释路径腿失败 (tools/check_comment_paths.py --strict 非零退出)"
+    fi
+else
+    audit_leg_missing "comment_paths" "$PROJECT_ROOT/tools/check_comment_paths.py"
 fi
 
 # ── 3. Lockbud 死锁扫描 ───────────────────────────────────────

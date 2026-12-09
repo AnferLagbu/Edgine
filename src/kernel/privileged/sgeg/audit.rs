@@ -6,7 +6,7 @@
 //!
 //! 现版冻结 (用户 2026-11-17 裁定待重设计): 计数回绕后多核可能取到同一槽位, 该槽位
 //! 的无同步并发写属调用方违约面; 正确形态 (原子槽 + 回绕判据, 或全字段入锁) 记于
-//! `docs/plan/safety-gap-remediation.md` 批 R8, 由 SGEG 重设计工程一并处理。
+//! `docs/plan/archive/safety-gap-remediation.md` 批 R8, 由 SGEG 重设计工程一并处理。
 
 #![deny(missing_docs)]
 

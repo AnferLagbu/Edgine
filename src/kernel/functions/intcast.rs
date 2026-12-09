@@ -1,6 +1,6 @@
 //! 整数位级转换助手 (functions 层副本).
 //!
-//! 与 `privileged/lib/intcast.rs` 逐函数同构, 但**不跨层引用**: F2 禁止 functions
+//! 与 `privileged/glue/intcast.rs` 逐函数同构, 但**不跨层引用**: F2 禁止 functions
 //! 访问 `privileged::lib` 这类实现细节模块, 故本层按需各持一份最小的位级转换.
 //! 实现相同, 语义相同: 逐位等价于被替代的 `as` 表达式, 且不引入任何抑制属性.
 //!

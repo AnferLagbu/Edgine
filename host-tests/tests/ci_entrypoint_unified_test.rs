@@ -613,7 +613,7 @@ fn test_doc_paths_leg_is_wired_and_blocking() {
         .find("if [ \"$MODE\" = \"quick\" ]")
         .unwrap_or_else(|| panic!("ci/audit.sh 找不到 quick 早退分支 —— 档位语义已变"));
     let step_2g = sh
-        .find("step \"2g/6")
+        .find("step \"2g/7")
         .unwrap_or_else(|| panic!("ci/audit.sh 缺少步骤 2g (文档路径新鲜度腿)"));
     assert!(
         quick_exit < step_2g,
@@ -648,9 +648,32 @@ fn test_doc_paths_leg_is_wired_and_blocking() {
     );
 }
 
+/// R3-5 注释路径腿接线锁: 当前态路径检查被摘除 / 降级 / 脚本缺失都转红。
+#[test]
+fn test_comment_paths_leg_is_wired_and_blocking() {
+    let sh = read(AUDIT_SH);
+    let block = step_2g_block(&sh);
+    assert!(
+        block.contains("python3 \"tools/check_comment_paths.py\" --strict"),
+        "注释路径腿不再以 --strict 调起 —— 只报告不阻断, 等于没判"
+    );
+    assert!(
+        block.contains("err \"注释路径腿失败"),
+        "注释路径腿的非零出口消失 —— 判了退出码却不阻断"
+    );
+    assert!(
+        block.contains("audit_leg_missing \"comment_paths\""),
+        "注释路径腿缺 audit_leg_missing 出口 —— 脚本缺失时静默跳过"
+    );
+    assert!(
+        Path::new("../tools/check_comment_paths.py").exists(),
+        "2g 腿点名 tools/check_comment_paths.py 但文件不存在"
+    );
+}
+
 fn step_2g_block(sh: &str) -> &str {
     let start = sh
-        .find("step \"2g/6")
+        .find("step \"2g/7")
         .unwrap_or_else(|| panic!("ci/audit.sh 缺少步骤 2g (文档路径新鲜度腿)"));
     let block = &sh[start..];
     match block.find("\nstep \"") {
