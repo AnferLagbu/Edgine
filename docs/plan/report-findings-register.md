@@ -1,6 +1,6 @@
 # 报告发现登记册（0.1 治理）
 
-> **用途**：把 `docs/report` 下 64 份报告从“写完就躺着”变成“有承接、有状态、有复核 HEAD”。本册只登记“报告 → 发现 → 计划条目 → 状态”，不复制报告正文，不改写报告。
+> **用途**：把 `docs/report` 下 65 份报告从“写完就躺着”变成“有承接、有状态、有复核 HEAD”。本册只登记“报告 → 发现 → 计划条目 → 状态”，不复制报告正文，不改写报告。
 >
 > **状态口径**：
 > - `0.1 输入`：报告含需要 0.1 收尾处理的发现，承接 `v0.1-release-closure.md` 的 R1–R3。
@@ -12,7 +12,7 @@
 >
 > **复核规则**：每行 `最后复核 HEAD` 必须随 0.1 候选版更新；超过一个发布节点未复核的报告标黄。报告中的路径/行号可能漂移，引用前先按 HEAD 复核。
 
-**登记册快照**：2026-12-03，HEAD `eb2503ad`。初判按标题与已读报告分类，R4-1 逐份复核后修正。2026-12-08 补登记 6 份此前遗漏的报告（55 → 61），复核 HEAD `bc125225`；6 份均已在既有计划册中有承接，本次只补登记行与分诊归类，不改报告正文。2026-12-08 新增 G1 验收报告（61 → 62），复核 HEAD `b58242ac`；该报告只证明 G1 技术腿，R1-7 发布重跑仍待 R1-5。2026-12-08 新增 R1-6 门禁可信度复核报告（62 → 63），复核 HEAD `a2b26f47`；该报告收口「跳过即绿」通道，并给出发布证据模式。2026-12-08 新增 R1-5 panic 与安全边界复核报告（63 → 64），复核 HEAD `484a3ea6`；该报告给出 SEC-1/2/3/5/6 的施工与结构锁，并明确 F2 `privileged::proc::raw` 残余未封口，R1-5 记 `[~]`。2026-12-09 新增 G1 发布证据重跑报告（64 → 65），复核 HEAD `761353a9`；该报告把 R1-7 的发布证据重跑落到固定命令、探针哈希、镜像/串口日志与 QEMU 参数，G1 技术腿报告 62 仍保留。
+**登记册快照**：2026-12-03，HEAD `eb2503ad`。初判按标题与已读报告分类，R4-1 逐份复核后修正。2026-12-08 补登记 6 份此前遗漏的报告（55 → 61），复核 HEAD `bc125225`；6 份均已在既有计划册中有承接，本次只补登记行与分诊归类，不改报告正文。2026-12-08 新增 G1 验收报告（61 → 62），复核 HEAD `b58242ac`；该报告只证明 G1 技术腿，R1-7 发布重跑仍待 R1-5。2026-12-08 新增 R1-6 门禁可信度复核报告（62 → 63），复核 HEAD `a2b26f47`；该报告收口「跳过即绿」通道，并给出发布证据模式。2026-12-08 新增 R1-5 panic 与安全边界复核报告（63 → 64），复核 HEAD `484a3ea6`；该报告给出 SEC-1/2/3/5/6 的施工与结构锁，并明确 F2 `privileged::proc::raw` 残余未封口，R1-5 记 `[~]`。2026-12-09 新增 G1 发布证据重跑报告（64 → 65），复核 HEAD `761353a9`；该报告把 R1-7 的发布证据重跑落到固定命令、探针哈希、镜像/串口日志与 QEMU 参数，G1 技术腿报告 62 仍保留。 2026-12-09 补 R4-2 首批 10 份提取矩阵（§4），复核 HEAD `8498bc4c`；矩阵只提取发现与承接，不改报告正文。
 
 | # | 报告 | 主题 | 类型 | 可执行发现 | 承接 | 0.1 处置 | 最后复核 HEAD |
 |---:|---|---|---|---|---|---|---|
@@ -111,6 +111,29 @@ D7 系列 14 份 + `t7` + `k08` + `mm-m4` + `mm-frame-ownership` + `elf-load-rea
 驱动、EGFS、SMP、aarch64 覆盖、第三方库、USB/BLE、DIPI、in-kernel service 等；0.1 不实装，但发布说明必须写“未宣称”。
 
 ---
+
+## 4. R4-2 高优先级 findings 提取矩阵
+
+> 口径：只提取“可执行发现”，不复制报告正文；每行给出报告锚点 → 承接条目 → 0.1 处置。首批 10 份见下表，余下报告仍按第 1–3 节分诊。新增债务条目不阻塞 0.1，但必须有来源锚点与触发条件。
+
+| # | 报告与锚点 | 提取发现 | 承接 plan 条目 | 0.1 处置 |
+|---:|---|---|---|---|
+| 1 | `kernel-0.1-milestone.md` §一–§四 | G1/G2 判据、M0-1..M0-7 门槛、SEC-1..SEC-7、DLV-1..DLV-5 | `v0.1-v01-revalidation.md`（R1-1）、R1-4、R1-5、R1-6、R1-7 | 25 条 V01 已逐条复核（10 仍成立 / 7 部分成立 / 4 已失效 / 3 范围声明 / 1 未复核）；G1 发布证据已按 R1-7 重跑 |
+| 2 | `subsystem-gap-deep-audit.md` §二–§三 | 幻影挂载、UNKFS 目录项丢映射、五条假成功臂、brk/futex/route 边界与并发暗桩 | `v0.1-v01-revalidation.md`（R1-1）、R1-4 | V01-DLV/SEC 条目按复核表分流；幻影挂载与假成功臂在 R1-4 收口；UNKFS DLV-2 已失效（路径不存在）；aarch64 功能不对等归 R2-4 后置 |
+| 3 | `fake-success-syscall-assessment.md` §二 2.1–2.5、§三 | `select` 按 poll 语义、`newfstatat` 路径截成 fd、`getcpu` 不写出参、`get_mempolicy` 丢结果、`migrate_pages` 空操作 | R1-2、R1-4、N-0 | 2.1–2.3 已收口（select/pselect6 随 R1-2；newfstatat 在 D7 G0 已改为真实 stat；getcpu 已写 `*cpu`/`*node`）；2.4–2.5 按 N-0 fail-closed 返回 `ENOSYS`/`EINVAL` |
+| 4 | `panic-reachability-assessment.md` §三 3.1–3.3、§五 | 入向 IPv4 分片 `unwrap`、socket 句柄 `expect/panic`、用户出参 panic、无 panic 门禁 | R1-5；`R4-2-D3` | SEC-2 以结构锁钉住前置不变量、SEC-3 改非 panic 句柄路径、release 开 `overflow-checks`；全量 AST 棘轮不在 0.1，0.1 不宣称“无 panic” |
+| 5 | `phantom-mount-assessment.md` §二–§四、§八 | `mount(2)` 成功但未绑 `FileSystem`；Ext2/ExFAT 无注册点；devfs 挂载只在测试 | R1-4 | Ext2/ExFAT 已注册真实后端并走通用 `fs_mount`；无设备必须失败由 `phantom_mount_contract_test` 锁定；init 生产路径挂 devfs |
+| 6 | `comment-promise-inventory.md` §二、§三–§七 | 142 条 `SIMPLIFIED` 三段缺失；承诺/缺口注释无机器索引；清单 A–E | R3-1 | `check_comment_promises.py` 建索引；138 条 / 55 行缺口入册；10 处高风险补第三段；61 条未三段冻结为基线，新增即红 |
+| 7 | `codebase-entropy-and-ai-maintenance-assessment.md` §3.3、§4.2、§4.6 | 公开面零引用、模板化 SAFETY/陈旧路径、假装成功的错误处理 | R3-1、R3-2、R3-3、R3-5 | 零引用 INFO 395 项按 R3-2 保留/不删；注释索引与路径检查入 R3-1/R3-5；`let _ =` effectful 丢弃按 R3-3 基线冻结 |
+| 8 | `hardcoded-capacity-limits-assessment.md` §二–§四、§八 | A 类文件名 `.min()` 静默截断；B 类 fd/mount/`/dev`/socket 容量过紧；C 类 4 组同名常量多值 | `R4-2-D1` | 0.1 不做批量扩容或常量重命名；发布说明不宣称“无限容量”；真实应用撞上截断/容量失败时按 D1 触发 |
+| 9 | `simplified-implementations-stability-assessment.md` §二、§三、§五 | Page Cache 64 桶 × 16 条；Swap 4096 槽 + 256 项 LRU；无 DMA zone/IOMMU 前提 | R1-5；`R4-2-D2` | DMA/IOMMU 按 SEC-4 降级宣称；page cache/swap 容量不在 0.1 扩容、不宣称性能容量，按 D2 触发 |
+| 10 | `zero-ref-pub-fn-disposition-verdict.md` 读数基线、丙路线、裁定 | 442 项零引用 `pub fn` 是“已实现未接线”，不是可批量删除垃圾；降可见性不降 INFO，零引用 `pub(crate)` 触发 dead_code | R3-2 | 当前 INFO 395 / HIGH 0 / CRITICAL 0；四态结论为接线 0、保留 395、删除 0、降级 0；台账 446→395 且 matched 395 / stale 0 / missing 0 |
+
+### 4.1 新增承接条目（不阻塞 0.1）
+
+- **`R4-2-D1` 容量上限债务**：来源 `hardcoded-capacity-limits-assessment.md` §二 A 类 / §三 B 类 / §四 C 类。0.1 不做批量扩容、不统一重命名同名常量；验收只要求已宣称路径的容量失败闭合（`ENOSPC`/`EMFILE`/`ENAMETOOLONG` 不被静默吞掉）。触发：真实外部应用出现文件名静默截断、fd/挂载点/`/dev`/socket 容量失败，或 0.2 容量治理立项。 **状态**：债务（不阻塞 0.1，触发即立 0.2 条目）。
+- **`R4-2-D2` 简化实现容量债务**：来源 `simplified-implementations-stability-assessment.md` §二 Page Cache 64 × 16、§三 Swap 4096 槽 + 256 项 LRU。0.1 不扩容、不宣称 page cache/swap 的容量或性能；两者失败闭合语义保留。触发：编译/解压/大文件拷贝撞破 page cache，或 swap 压力测试出现可复现容量失败；届时按报告方案单独立项。 **状态**：债务（不阻塞 0.1，触发即立 0.2 条目）。
+- **`R4-2-D3` panic 全量棘轮债务**：来源 `panic-reachability-assessment.md` §三、§五。R1-5 只收口 0.1 对外承诺相关的已识别路径（SEC-2 结构锁、SEC-3 非 panic 句柄、release `overflow-checks`）；报告要求的全量 AST 棘轮与“新增 panic 源即红”未在 0.1 落地，0.1 不宣称“无 panic”。触发：0.2 立项或出现新的用户态可达 panic；落地时必须带阳性样本，避免再出现“检查从未可能触发”的假绿腿。 **状态**：债务（不阻塞 0.1，触发即立 0.2 条目）。
 
 ## 维护规则
 
