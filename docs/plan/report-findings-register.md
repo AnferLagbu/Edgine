@@ -83,7 +83,7 @@
 | 63 | `m0-gate-credibility-audit.md` | M0 门禁可信度复核 | 审计报告 | 是 | R1-6（`AUDIT_RELEASE` 发布证据模式、QEMU 退出码单源、冷构建口径） | 已闭环 | `46c97d13` |
 | 64 | `r1-5-panic-safety-boundary.md` | R1-5 panic 与安全边界复核 | 0.1 审计 | 是 | R1-5（SEC-1/2/3/5/6 收口；SEC-4 I6 降级；F2 raw 残余） | 0.1 输入（`[~]`） | `46c97d13` |
 | 65 | `g1-external-static-musl-release-evidence.md` | G1 发布证据重跑（x86_64） | 验收报告 | 否 | R1-7（发布证据重跑；技术腿见报告 62） | 已闭环 | `46c97d13` |
-| 66 | `v0.1-release-notes.md` | 0.1 发布说明与已知限制 | 发布说明 | 否 | R5-3 | 0.1 输出 | `46c97d13` |
+| 66 | `v0.1-release-notes.md` | Edgine 0.1 发布说明（`v0.1.0`） | 发布说明 | 否 | R5-3 | 0.1 输出 | `46c97d13` |
 
 ---
 
