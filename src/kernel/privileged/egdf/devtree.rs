@@ -26,6 +26,7 @@
 //! ```
 
 use super::{DeviceState, EGDFProto, egdf_register};
+use crate::privileged::mm::PAGE_SIZE;
 use crate::privileged::sync::IrqSpinLock as Mutex;
 use alloc::collections::BTreeMap;
 use alloc::vec;
@@ -122,6 +123,10 @@ pub struct EGDFNode {
     pub state: DeviceState,
     /// 已绑定该设备的用户进程 pid (`None` 表示未绑定).
     pub user_mapped: Option<u32>,
+    /// 该节点是否允许用户态驱动接管（默认否，仅显式标记的设备可 bind）.
+    pub user_driver_capable: bool,
+    /// 用户态驱动当前 MMIO 映射 `(virt_addr, size)`；`None` 表示未映射.
+    pub user_map: Option<(usize, usize)>,
     /// 随节点携带的固件 blob (如 ACPI/DTB 片段).
     pub firmware: Option<super::firmware::FirmwareBlob>,
 }
@@ -141,6 +146,8 @@ impl EGDFNode {
             device_id: None,
             state: DeviceState::Uninit,
             user_mapped: None,
+            user_driver_capable: false,
+            user_map: None,
             firmware: None,
         }
     }
@@ -192,6 +199,9 @@ pub(crate) static DEV_TREE: Mutex<DevTree> = Mutex::new(DevTree { nodes: Vec::ne
 
 fn devtree_init_impl() {
     let mut tree = DEV_TREE.lock();
+    if ROOT_NODE_ID.load(Ordering::Acquire) != 0 {
+        return;
+    }
     let root_id = NEXT_NODE_ID.fetch_add(1, Ordering::Relaxed);
     let mut root = EGDFNode::new(root_id, "platform", EGDFProto::Bus);
     root.set_compatible(vec!["simple-bus"]);
@@ -200,9 +210,146 @@ fn devtree_init_impl() {
     ROOT_NODE_ID.store(root_id, Ordering::Release);
 }
 
+/// 启动期安全入口：幂等创建设备树根节点（供 crate root 在驱动注册前调用）.
+pub fn devtree_init_boot() {
+    devtree_init_impl();
+}
+
 /// 返回设备树根节点的 id (未初始化时为 0).
 pub fn devtree_root_id() -> NodeId {
     ROOT_NODE_ID.load(Ordering::Acquire)
+}
+
+/// 为 EGDF 设备创建对应设备树节点（生产接线）.
+///
+/// 节点挂在 platform 根下，写入 `device_id`、`reg`、`size`、`interrupts` 属性；
+/// `size` 默认一页（驱动可用 [`devtree_set_mmio_size`] 在探测后修正）。
+/// 返回新节点 id；根未初始化或父节点缺失时返回 `None`。
+pub fn devtree_create_device_node(
+    name: &'static str,
+    proto: EGDFProto,
+    device_id: u32,
+    io_base: Option<u64>,
+    irq: Option<u8>,
+    state: DeviceState,
+) -> Option<NodeId> {
+    // `devtree_bind_device` 先建节点再调 `egdf_register`；自动补建路径必须
+    // 复用该 pending 节点（同名同协议、device_id 尚未回填），否则同一设备
+    // 会出现两个节点。
+    let pending = {
+        let tree = DEV_TREE.lock();
+        let root_id = ROOT_NODE_ID.load(Ordering::Acquire);
+        tree.nodes
+            .iter()
+            .find(|n| {
+                n.id != root_id && n.device_id.is_none() && n.name == name && n.proto == proto
+            })
+            .map(|n| n.id)
+    };
+    let node_id = match pending {
+        Some(id) => id,
+        None => devtree_create_node_impl(name, proto, None)?,
+    };
+    let mut tree = DEV_TREE.lock();
+    let node = tree.nodes.iter_mut().find(|n| n.id == node_id)?;
+    node.device_id = Some(device_id);
+    node.state = state;
+    if let Some(base) = io_base {
+        node.add_prop("reg", PropertyValue::U64(base));
+        node.add_prop("size", PropertyValue::U64(PAGE_SIZE));
+    }
+    if let Some(line) = irq {
+        node.add_prop("interrupts", PropertyValue::U32(u32::from(line)));
+    }
+    Some(node_id)
+}
+
+/// 按 EGDF 设备 id 查设备树节点.
+pub fn devtree_find_by_device_id(device_id: u32) -> Option<NodeId> {
+    let tree = DEV_TREE.lock();
+    tree.nodes
+        .iter()
+        .find(|n| n.device_id == Some(device_id))
+        .map(|n| n.id)
+}
+
+/// 按中断线查设备树节点（仅匹配节点的 `interrupts` 属性）.
+pub fn devtree_find_by_irq(irq: u8) -> Option<NodeId> {
+    let tree = DEV_TREE.lock();
+    tree.nodes
+        .iter()
+        .find(|n| n.get_prop("interrupts").and_then(PropertyValue::as_u32) == Some(u32::from(irq)))
+        .map(|n| n.id)
+}
+
+/// 修正节点的 MMIO 窗口大小.
+pub fn devtree_set_mmio_size(node_id: NodeId, size: u64) {
+    let mut tree = DEV_TREE.lock();
+    if let Some(node) = tree.nodes.iter_mut().find(|n| n.id == node_id) {
+        node.add_prop("size", PropertyValue::U64(size));
+    }
+}
+
+/// 标记节点允许用户态驱动接管（只能由内核驱动显式调用）.
+pub fn devtree_set_user_driver_capable(node_id: NodeId, capable: bool) {
+    let mut tree = DEV_TREE.lock();
+    if let Some(node) = tree.nodes.iter_mut().find(|n| n.id == node_id) {
+        node.user_driver_capable = capable;
+    }
+}
+
+/// 节点是否允许用户态驱动接管.
+#[must_use]
+pub fn devtree_user_driver_capable(node_id: NodeId) -> bool {
+    let tree = DEV_TREE.lock();
+    tree.nodes
+        .iter()
+        .find(|n| n.id == node_id)
+        .is_some_and(|n| n.user_driver_capable)
+}
+
+/// 用户态驱动可接管节点数量.
+#[must_use]
+pub fn devtree_user_driver_count() -> usize {
+    let tree = DEV_TREE.lock();
+    tree.nodes.iter().filter(|n| n.user_driver_capable).count()
+}
+
+/// 按序号取用户态驱动可接管节点 id.
+#[must_use]
+pub fn devtree_user_driver_node_at(index: usize) -> Option<NodeId> {
+    let tree = DEV_TREE.lock();
+    tree.nodes
+        .iter()
+        .filter(|n| n.user_driver_capable)
+        .nth(index)
+        .map(|n| n.id)
+}
+
+/// 记录节点当前用户态 MMIO 映射.
+pub fn devtree_set_user_map(node_id: NodeId, virt: usize, size: usize) {
+    let mut tree = DEV_TREE.lock();
+    if let Some(node) = tree.nodes.iter_mut().find(|n| n.id == node_id) {
+        node.user_map = Some((virt, size));
+    }
+}
+
+/// 读取节点当前用户态 MMIO 映射.
+#[must_use]
+pub fn devtree_get_user_map(node_id: NodeId) -> Option<(usize, usize)> {
+    let tree = DEV_TREE.lock();
+    tree.nodes
+        .iter()
+        .find(|n| n.id == node_id)
+        .and_then(|n| n.user_map)
+}
+
+/// 清除节点用户态 MMIO 映射记录.
+pub fn devtree_clear_user_map(node_id: NodeId) {
+    let mut tree = DEV_TREE.lock();
+    if let Some(node) = tree.nodes.iter_mut().find(|n| n.id == node_id) {
+        node.user_map = None;
+    }
 }
 
 /// 创建新的设备树节点
@@ -333,12 +480,21 @@ pub fn devtree_bind_device(
     irq: Option<u8>,
     driver_data: *mut u8,
 ) -> Option<u32> {
-    let mut tree = DEV_TREE.lock();
-    let node = tree.nodes.iter_mut().find(|n| n.id == node_id)?;
+    // 必须先释放设备树锁再调 `egdf_register`：注册路径会自动补建/回填
+    // 设备树节点并再次取 `DEV_TREE` 锁，持锁调用会自死锁。
+    let (name, proto) = {
+        let tree = DEV_TREE.lock();
+        let node = tree.nodes.iter().find(|n| n.id == node_id)?;
+        (node.name, node.proto)
+    };
 
-    let device_id = egdf_register(node.name, node.proto, io_base, irq, driver_data);
-    node.device_id = Some(device_id);
-    node.state = DeviceState::Ready;
+    let device_id = egdf_register(name, proto, io_base, irq, driver_data);
+
+    let mut tree = DEV_TREE.lock();
+    if let Some(node) = tree.nodes.iter_mut().find(|n| n.id == node_id) {
+        node.device_id.get_or_insert(device_id);
+        node.state = DeviceState::Ready;
+    }
 
     Some(device_id)
 }
@@ -498,5 +654,33 @@ mod tests {
 
         assert_eq!(devtree_read_addr(node), Some(0xF0000000));
         assert_eq!(devtree_read_irq(node), Some(42));
+    }
+
+    #[test]
+    fn test_device_node_user_driver_lifecycle() {
+        devtree_init();
+        let node = devtree_create_device_node(
+            "dp3_userdev",
+            EGDFProto::Other,
+            0xD0D0,
+            Some(0xFE000000),
+            Some(77),
+            DeviceState::Ready,
+        )
+        .unwrap();
+
+        assert_eq!(devtree_find_by_device_id(0xD0D0), Some(node));
+        assert_eq!(devtree_find_by_irq(77), Some(node));
+        assert!(!devtree_user_driver_capable(node));
+
+        devtree_set_user_driver_capable(node, true);
+        assert!(devtree_user_driver_capable(node));
+        assert!(devtree_user_driver_count() >= 1);
+        assert!(devtree_user_driver_node_at(0).is_some());
+
+        devtree_set_user_map(node, 0x4000_0000, 0x2000);
+        assert_eq!(devtree_get_user_map(node), Some((0x4000_0000, 0x2000)));
+        devtree_clear_user_map(node);
+        assert_eq!(devtree_get_user_map(node), None);
     }
 }

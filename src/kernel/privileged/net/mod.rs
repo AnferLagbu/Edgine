@@ -16,6 +16,8 @@ pub mod init;
 pub mod mcast;
 /// NetOps 安全桥 (批次 Z ④): functions 网络设备经 trait 接入 smoltcp。
 pub mod net_device_ops;
+/// DP-3: 网卡报文过滤回调槽 (functions netfilter 注册, 设备收/发路径调用).
+pub mod packet_filter;
 /// C5: 路由表 smoltcp 同步机制 (纯表操作已迁 functions)
 pub mod route;
 /// P2-I-44: 网络快照 (`net_save` / `net_restore` 完整实现)

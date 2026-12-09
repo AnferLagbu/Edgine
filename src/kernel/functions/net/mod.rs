@@ -186,6 +186,17 @@ pub fn init() {
     NET_STACK_INSTANCE.get_or_init(|slot| {
         slot.write(Mutex::new(SmoltcpNetStack::new()));
     });
+    // DP-3: 设备层 netfilter 判决槽注册。只注册一次；重复 init 不覆盖。
+    #[cfg(not(feature = "kernel_test"))]
+    {
+        if crate::privileged::net::packet_filter::register_packet_filter(
+            netfilter::packet_filter_fn(),
+        )
+        .is_err()
+        {
+            crate::privileged::klog_debug!(Net, "netfilter: packet filter already registered");
+        }
+    }
     fw_net_socket::eg_net_init();
 }
 

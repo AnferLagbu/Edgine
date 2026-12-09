@@ -25,6 +25,7 @@ use smoltcp::time::Instant;
 use smoltcp::wire::{EthernetAddress, HardwareAddress, IpCidr, Ipv6Cidr};
 
 use crate::privileged::egdf::NetOps;
+use crate::privileged::net::packet_filter::{self, PacketDirection, PacketVerdict};
 use crate::privileged::timer::get_uptime_ms;
 use crate::privileged::timer::hrtimer_clock_read;
 
@@ -117,22 +118,32 @@ impl Device for EGDFNetDevice {
         Self: 'a;
 
     fn receive(&mut self, _timestamp: Instant) -> Option<(Self::RxToken<'_>, Self::TxToken<'_>)> {
-        let n = self
-            .ops
-            .try_receive(self.driver_data.cast::<u8>(), &mut self.rx_buf);
-        if n <= 0 {
-            return None;
+        // DP-3: netfilter 入向判决在设备层、smoltcp 解析之前执行。被判丢弃的帧
+        // 直接轮询下一帧，不返回 RxToken；循环出口 = 驱动队列空（`n <= 0`），
+        // 不会因过滤规则而无限自旋。
+        loop {
+            let n = self
+                .ops
+                .try_receive(self.driver_data.cast::<u8>(), &mut self.rx_buf);
+            if n <= 0 {
+                return None;
+            }
+            self.rx_len = crate::privileged::glue::usize_from_i32(n);
+            if packet_filter::run(PacketDirection::Inbound, &self.rx_buf[..self.rx_len])
+                == PacketVerdict::Drop
+            {
+                continue;
+            }
+            let rx = EGDFRxToken {
+                buf: &self.rx_buf[..self.rx_len],
+            };
+            let tx = EGDFTxToken {
+                tx_buf: &mut self.tx_buf[..],
+                ops: self.ops,
+                driver_data: self.driver_data,
+            };
+            return Some((rx, tx));
         }
-        self.rx_len = crate::privileged::glue::usize_from_i32(n);
-        let rx = EGDFRxToken {
-            buf: &self.rx_buf[..self.rx_len],
-        };
-        let tx = EGDFTxToken {
-            tx_buf: &mut self.tx_buf[..],
-            ops: self.ops,
-            driver_data: self.driver_data,
-        };
-        Some((rx, tx))
     }
 
     fn transmit(&mut self, _timestamp: Instant) -> Option<Self::TxToken<'_>> {
@@ -167,6 +178,13 @@ impl TxToken for EGDFTxToken<'_> {
         F: FnOnce(&mut [u8]) -> R,
     {
         let result = f(&mut self.tx_buf[..len]);
+        // DP-3: netfilter 出向判决在驱动发送之前执行。被丢弃的帧不写网卡；
+        // Device trait 无失败回报通道，故对 smoltcp 仍是"已消费"语义（与
+        // 驱动 send 失败同一边界），丢弃计数由 packet_filter 模块持有。
+        if packet_filter::run(PacketDirection::Outbound, &self.tx_buf[..len]) == PacketVerdict::Drop
+        {
+            return result;
+        }
         // 驱动侧失败不改变对 smoltcp 的"已消费"语义 (Device trait 无失败回报通道),
         // 但必须留下可观测痕迹: 计数 + 限频告警, 见 `TX_DROPPED` 文档。
         if self

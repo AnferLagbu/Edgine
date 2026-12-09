@@ -401,9 +401,9 @@ pub fn rearm_local() {
 ///
 /// 装填后 `AUTO_CONTINUE` 置否: 该到期触发后不再自动续周期 tick, 直到退出
 /// tickless 时由 [`arm_local`] 重新起算。
-pub fn program_oneshot_ns(delta_ns: u64) {
+pub fn program_oneshot_ns(delta_ns: u64) -> bool {
     if !is_ready() {
-        return;
+        return false;
     }
     let counter_hz = COUNTER_HZ.load(Ordering::Acquire);
     let delta = tick::mul_div_saturating(delta_ns, counter_hz, 1_000_000_000);
@@ -412,6 +412,7 @@ pub fn program_oneshot_ns(delta_ns: u64) {
     EXPIRY[slot].store(next, Ordering::Release);
     AUTO_CONTINUE[slot].store(false, Ordering::Release);
     write_expiry(next);
+    true
 }
 
 /// 按 `hz` 恢复本核周期 tick (tickless 退出 / 频率调整)

@@ -1973,11 +1973,12 @@ fn ahci_diag_dispatch(num: u64, a0: u64) -> Option<i64> {
 /// 其他系统调用 (POSIX Timer, 熵源等)
 fn dispatch_other(num: u64, args: [u64; 6]) -> Option<i64> {
     use crate::functions::syscall::types::{
-        EG_CET, EG_FTRACE_DISABLE, EG_FTRACE_ENABLE, EG_FTRACE_READ, EG_FTRACE_STAT, EG_FW_DETACH,
-        EG_FW_GET, EG_FW_GET_INFO, EG_FW_LOAD, EG_GET_CANARY, EG_KGDB_ENTER, EG_TICKLESS,
-        EG_TIMESYNC, EG_UEFI, SYS_BPF, SYS_CLOCK_GETRES, SYS_FB_MMAP, SYS_FB_OPEN, SYS_FB_RELEASE,
-        SYS_GETRANDOM, SYS_IO_URING_ENTER, SYS_IO_URING_SETUP, SYS_KEXEC_LOAD, SYS_TIMER_CREATE,
-        SYS_TIMER_DELETE, SYS_TIMER_GETOVERRUN, SYS_TIMER_GETTIME, SYS_TIMER_SETTIME,
+        EG_CET, EG_EGDF_DRIVER, EG_FTRACE_DISABLE, EG_FTRACE_ENABLE, EG_FTRACE_READ,
+        EG_FTRACE_STAT, EG_FW_DETACH, EG_FW_GET, EG_FW_GET_INFO, EG_FW_LOAD, EG_GET_CANARY,
+        EG_KGDB_ENTER, EG_TICKLESS, EG_TIMESYNC, EG_UEFI, SYS_BPF, SYS_CLOCK_GETRES, SYS_FB_MMAP,
+        SYS_FB_OPEN, SYS_FB_RELEASE, SYS_GETRANDOM, SYS_IO_URING_ENTER, SYS_IO_URING_SETUP,
+        SYS_KEXEC_LOAD, SYS_TIMER_CREATE, SYS_TIMER_DELETE, SYS_TIMER_GETOVERRUN,
+        SYS_TIMER_GETTIME, SYS_TIMER_SETTIME,
     };
     let [a0, a1, a2, a3, _a4, _a5] = args;
 
@@ -2013,6 +2014,8 @@ fn dispatch_other(num: u64, args: [u64; 6]) -> Option<i64> {
         EG_TICKLESS => crate::functions::timer::tickless::tickless_syscall(a0, a1, a2),
         EG_TIMESYNC => crate::functions::timer::time_sync::timesync_syscall(a0, a1, a2),
         EG_UEFI => crate::functions::driver::uefi::uefi_syscall(a0, a1, a2),
+        // DP-3: 用户态设备驱动 ABI（节点枚举/绑定/MMIO 生命周期/IRQ 查询）
+        EG_EGDF_DRIVER => crate::functions::egdf::user_driver::egdf_driver_syscall(a0, a1, a2, a3),
 
         // 帧缓冲 (T2 批 5, syscall-followup): 委托 privileged 机制
         // (机制函数: sys_fb_open / sys_fb_mmap / sys_fb_release)

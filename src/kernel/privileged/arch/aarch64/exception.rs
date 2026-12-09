@@ -775,8 +775,10 @@ fn handle_irq_inner(from_el0: bool) -> bool {
 
     // Timer interrupt (PPI 30 = non-secure physical timer)
     if intid == 30 {
-        // 重新装载定时器 (ARM Generic Timer 是一次性的)
-        super::timer::reload(TIMER_INTERVAL_TICKS.load(Ordering::Relaxed));
+        // DP-3: 到期后是否续周期由 clockevent 每核状态决定。tickless 单次装填
+        // 置 AUTO_CONTINUE=false，本 ISR 不再 reload；退出 tickless 时
+        // arm_periodic 重新装填并置真。
+        crate::privileged::timer::clockevent::rearm_local();
 
         let tcount = TIMER_COUNT.fetch_add(1, Ordering::Relaxed) + 1;
         if tcount <= 5 {
@@ -820,7 +822,12 @@ fn handle_irq_inner(from_el0: bool) -> bool {
     }
 
     // 设备 SPI 分发 (须在 EOI 前: 电平触发中断需先完成设备侧 ack)
-    let _ = super::gic::dispatch_device_spi(intid);
+    let handled = super::gic::dispatch_device_spi(intid);
+    if !handled && let Ok(line) = u8::try_from(intid) {
+        // DP-3: 无内核 handler 的 SPI 回退给用户态驱动。`EGDFDevice.irq`
+        // 为 u8，intid > 255 的 SPI 当前无法寻址，明确不投递。
+        let _ = crate::privileged::egdf::user_driver::egdf_irq_notify(line);
+    }
 
     super::gic::end_of_interrupt(intid);
 

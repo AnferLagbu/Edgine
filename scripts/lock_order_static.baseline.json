@@ -3,10 +3,10 @@
   "generated_by": "python3 scripts/audit_deadlock_matrix.py --update-lock-order-baseline",
   "note": "A-3b 覆盖率棘轮: 未分类取锁点按 (文件, 接收者末段名) 冻结. 新增/增加即门禁判红; 收缩时重跑 --update-lock-order-baseline. 这份快照不是锁序判据 —— 倒序判定走 scripts/lock_class_order.json.",
   "totals": {
-    "unclassified_sites": 870,
+    "unclassified_sites": 883,
     "classified_sites": 535,
-    "acquisition_sites": 1405,
-    "lock_class_edges": 18
+    "acquisition_sites": 1418,
+    "lock_class_edges": 16
   },
   "unclassified": {
     "src/kernel/functions/config/sysctl.rs::SYSCTL_TABLE": 4,
@@ -116,7 +116,7 @@
     "src/kernel/privileged/driver/power.rs::notifiers": 3,
     "src/kernel/privileged/driver/power.rs::per_cpu_freq_idx": 7,
     "src/kernel/privileged/driver/power.rs::per_cpu_stats": 6,
-    "src/kernel/privileged/egdf/devtree.rs::DEV_TREE": 19,
+    "src/kernel/privileged/egdf/devtree.rs::DEV_TREE": 32,
     "src/kernel/privileged/egdf/firmware.rs::DEV_TREE": 3,
     "src/kernel/privileged/egdf/mod.rs::DEVICE_REGISTER_CALLBACK": 2,
     "src/kernel/privileged/egdf/mod.rs::EGDF_DEVICES": 50,

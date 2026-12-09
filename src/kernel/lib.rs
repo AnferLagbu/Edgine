@@ -1025,6 +1025,12 @@ fn boot_core_subsystems_init() {
 /// 驱动子系统: 绘图策略 → 驱动总初始化 → 字符/块/存储/USB/显示 → EGDF 统计.
 #[cfg(not(any(feature = "kernel_test", feature = "host-test")))]
 fn boot_driver_init() {
+    // DP-3: 设备树根必须在任何 EGDF 设备注册前建立，否则注册路径补建节点
+    // 会静默跳过（devtree_root_id == 0）。
+    crate::privileged::egdf::devtree::devtree_init_boot();
+    // DP-3: 注册用户态驱动进程退出清理（解绑 pid 标记），并初始化未初始化的
+    // EGDF 自持驱动。必须在任何用户进程可调用 `EG_EGDF_DRIVER` 之前完成。
+    crate::functions::egdf::init_all();
     // 10-10.6. Driver subsystem init
     // §6.3 绘图策略下沉: functions 侧帧缓冲绘图算法必须先于 driver init_all
     // 注册 —— 该链路内 display_init 会执行帧缓冲自检与 GfxConsole 初始化,

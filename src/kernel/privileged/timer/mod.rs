@@ -90,15 +90,17 @@ pub mod hardlockup;
 #[path = "hardlockup_stub.rs"]
 pub mod hardlockup;
 
-/// 每核周期 tick 设备 (clockevent): `x86_64` LAPIC 定时器装配与续期
+/// 每核周期 tick 设备 (clockevent): 双架构统一装配与续期
 ///
-/// 仅 `x86_64`: aarch64 的对应路径已由 `arch::aarch64::timer` 每核自装配 (Generic
-/// Timer 为 per-CPU 寄存器, 在 `ap_main` / BSP 各自装填), 无需再引入一层抽象。
-/// aarch64 下共享代码解析到观测占位 stub (`clockevent_stub.rs`)。
+/// `x86_64`: LAPIC 定时器 (deadline / count 两种模式);
+/// `aarch64`: Generic Timer (`CNTP_TVAL/CNTP_CTL`)，由
+/// `clockevent_aarch64.rs` 提供与 x86 同形的 `arm_periodic` /
+/// `program_oneshot_ns` 接口。共享策略层（tickless）只经本
+/// 模块访问硬件，不直接内联架构寄存器。
 #[cfg(target_arch = "x86_64")]
 pub mod clockevent;
 #[cfg(target_arch = "aarch64")]
-#[path = "clockevent_stub.rs"]
+#[path = "clockevent_aarch64.rs"]
 pub mod clockevent;
 
 /// TSC 频率校准 (PIT-based 高精度测量)

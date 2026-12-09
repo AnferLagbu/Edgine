@@ -599,6 +599,25 @@ fn notify_last_registered() {
     }
 }
 
+/// 为新注册设备补建设备树节点（DP-3 生产接线）.
+///
+/// 根未初始化时（早期探测或 `kernel_test` 未走启动编排）静默跳过；节点缺失
+/// 不应阻断设备注册本身。节点默认不允许用户态驱动接管，只有驱动显式
+/// `devtree_set_user_driver_capable` 后才可 bind。
+fn attach_devtree_node(
+    name: &'static str,
+    proto: EGDFProto,
+    device_id: u32,
+    io_base: Option<u64>,
+    irq: Option<u8>,
+    state: DeviceState,
+) {
+    if devtree::devtree_root_id() == 0 {
+        return;
+    }
+    let _ = devtree::devtree_create_device_node(name, proto, device_id, io_base, irq, state);
+}
+
 /// 全局设备注册表 (spinlock 保护, 按注册次序排列).
 pub static EGDF_DEVICES: Mutex<Vec<EGDFDevice>> = Mutex::new(Vec::new());
 
@@ -631,6 +650,7 @@ pub fn egdf_register(
     }
     // E6-9b: 通知 DevFS 创建设备节点 (从注册表获取引用)
     notify_last_registered();
+    attach_devtree_node(name, proto, id, io_base, irq, DeviceState::Ready);
     id
 }
 
@@ -663,6 +683,7 @@ pub fn egdf_register_with_ops(
         devices.push(dev);
     }
     notify_last_registered();
+    attach_devtree_node(name, proto, id, io_base, irq, DeviceState::Ready);
     id
 }
 
@@ -709,6 +730,7 @@ pub fn egdf_register_block_dev(
         devices.push(egdf_dev);
     }
     notify_last_registered();
+    attach_devtree_node(name, EGDFProto::Block, id, io_base, irq, DeviceState::Ready);
     idx
 }
 
@@ -1255,6 +1277,7 @@ pub fn egdf_register_driver(
         devices.push(dev);
     }
     notify_last_registered();
+    attach_devtree_node(name, proto, id, io_base, irq, state);
     id
 }
 
@@ -1295,6 +1318,7 @@ pub fn egdf_register_driver_with_ops(
         devices.push(dev);
     }
     notify_last_registered();
+    attach_devtree_node(name, proto, id, io_base, irq, state);
     id
 }
 

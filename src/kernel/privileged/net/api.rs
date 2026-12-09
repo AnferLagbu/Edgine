@@ -133,6 +133,20 @@ pub fn get_ipv4_address() -> Option<[u8; 4]> {
     super::init::get_ipv4_address()
 }
 
+/// 查询当前 IPv4 地址（内核测试构建下恒 `None`，供不按编译特性门控的
+/// 策略层统一调用）.
+#[must_use]
+pub fn current_ipv4_address() -> Option<[u8; 4]> {
+    #[cfg(feature = "kernel_test")]
+    {
+        None
+    }
+    #[cfg(not(feature = "kernel_test"))]
+    {
+        super::init::get_ipv4_address()
+    }
+}
+
 /// 查询默认网关 IPv4
 #[cfg(not(feature = "kernel_test"))]
 #[must_use]

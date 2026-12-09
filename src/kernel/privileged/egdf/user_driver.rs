@@ -2,8 +2,9 @@ use crate::klog_info;
 use crate::klog_warn;
 use crate::privileged::egdf::{DeviceState, EGDFProto};
 use crate::privileged::egdf::{
-    NodeId, PropertyValue, devtree_clear_user_mapped, devtree_clear_user_mapped_by_pid,
-    devtree_get_node, devtree_get_user_mapped, devtree_set_user_mapped,
+    NodeId, PropertyValue, devtree_clear_user_map, devtree_clear_user_mapped,
+    devtree_clear_user_mapped_by_pid, devtree_get_node, devtree_get_user_map,
+    devtree_get_user_mapped, devtree_set_user_map, devtree_set_user_mapped,
 };
 #[cfg(target_arch = "x86_64")]
 use crate::privileged::mm::get_vmm;
@@ -57,6 +58,44 @@ fn has_device_cap(pwm: u64, required: u64) -> bool {
     engine::check(pwm, CapDomain(CAP_DOMAIN_DEVICE), CapBits(required))
 }
 
+/// 校验节点 MMIO 资源，返回 `(phys_addr, size_bytes)`.
+fn node_mmio_resources(
+    node: &crate::privileged::egdf::EGDFNode,
+    node_id: NodeId,
+) -> Result<(u64, usize), UserDriverError> {
+    let phys_addr: u64 = match node.get_prop("reg") {
+        Some(PropertyValue::U64(addr)) => *addr,
+        Some(PropertyValue::U32(addr)) => u64::from(*addr),
+        _ => return Err(UserDriverError::new(ERR_NO_MMIO)),
+    };
+
+    let size: u64 = match node.get_prop("size") {
+        Some(PropertyValue::U64(sz)) => *sz,
+        Some(PropertyValue::U32(sz)) => u64::from(*sz),
+        _ => PAGE_SIZE,
+    };
+
+    if size == 0 || phys_addr == 0 {
+        return Err(UserDriverError::new(ERR_NO_MMIO));
+    }
+
+    let mmio_size = crate::privileged::glue::usize_from_u64(size);
+    if mmio_size > MAX_MMIO_SIZE {
+        klog_warn!(
+            Driver,
+            "EGDF: node {} MMIO size {} exceeds MAX_MMIO_SIZE {}",
+            node_id,
+            mmio_size,
+            MAX_MMIO_SIZE
+        );
+        return Err(UserDriverError::new(ERR_NO_MMIO));
+    }
+    if phys_addr.checked_add(size).is_none() {
+        return Err(UserDriverError::new(ERR_NO_MMIO));
+    }
+    Ok((phys_addr, mmio_size))
+}
+
 /// 将设备树节点绑定到指定用户进程, 使该进程获得该设备的独占访问权。
 /// # Errors
 /// PWM 缺少 `DEVICE_CAP_BIND` 权限、进程不存在、节点不存在、节点状态非法或节点已被其他进程占用时返回 Err。
@@ -89,6 +128,15 @@ pub fn devtree_bind_user_device(
 
     if node.proto == EGDFProto::Bus {
         return Err(UserDriverError::new(ERR_INVALID_STATE));
+    }
+
+    if !crate::privileged::egdf::devtree::devtree_user_driver_capable(node_id) {
+        klog_warn!(
+            Driver,
+            "EGDF: node {} is not marked user-driver capable; bind denied",
+            node_id
+        );
+        return Err(UserDriverError::new(ERR_NOT_AUTHORIZED));
     }
 
     if node.user_mapped.is_some() {
@@ -130,48 +178,41 @@ pub fn devtree_unbind_user_device(
         None => return Err(UserDriverError::new(ERR_INVALID_STATE)),
     }
 
-    let device_ranges: alloc::vec::Vec<(usize, usize)> = {
-        let vmas = mm.vmas.lock();
-        vmas.iter()
-            .filter(|v| v.kind == VmaType::Device)
-            .map(|v| (v.start, v.end))
-            .collect()
-    };
-
-    if !device_ranges.is_empty() {
+    // DP-3: 只卸载该节点记录的 MMIO 映射，不再清空进程地址空间里的全部
+    // Device VMA —— 否则多设备用户驱动会互相拆掉对方的映射。
+    let node_map = devtree_get_user_map(node_id);
+    if let Some((virt_addr, size)) = node_map {
+        let pages = size.div_ceil(crate::privileged::glue::usize_from_u64(PAGE_SIZE));
         let cr3 = {
             if !process_try_inc_ref(pid) {
-                devtree_clear_user_mapped(node_id);
                 return Err(UserDriverError::new(ERR_NOT_FOUND));
             }
-            if let Some(c) = process_get_cr3(pid) {
-                c
-            } else {
-                process_dec_ref(pid);
-                devtree_clear_user_mapped(node_id);
-                return Err(UserDriverError::new(ERR_NOT_FOUND));
+            match process_get_cr3(pid) {
+                Some(c) if c != 0 => c,
+                _ => {
+                    process_dec_ref(pid);
+                    return Err(UserDriverError::new(ERR_NOT_FOUND));
+                }
             }
         };
 
-        for (start, end) in &device_ranges {
-            let mut addr = *start;
-            while addr < *end {
-                #[cfg(target_arch = "x86_64")]
-                get_vmm().unmap_page_in_table(cr3, VirtAddr(addr as u64));
-                #[cfg(target_arch = "aarch64")]
-                crate::privileged::mm::vmm::Aarch64Vmm::unmap_page_in_table(
-                    cr3,
-                    VirtAddr(addr as u64),
-                );
-                addr += crate::privileged::glue::usize_from_u64(PAGE_SIZE);
-            }
+        for i in 0..pages {
+            let page_virt = VirtAddr(
+                (virt_addr + i * crate::privileged::glue::usize_from_u64(PAGE_SIZE)) as u64,
+            );
+            #[cfg(target_arch = "x86_64")]
+            get_vmm().unmap_page_in_table(cr3, page_virt);
+            #[cfg(target_arch = "aarch64")]
+            crate::privileged::mm::vmm::Aarch64Vmm::unmap_page_in_table(cr3, page_virt);
         }
 
+        mm.remove_range(
+            virt_addr,
+            virt_addr + pages * crate::privileged::glue::usize_from_u64(PAGE_SIZE),
+            cr3,
+        );
         process_dec_ref(pid);
-
-        for (start, end) in &device_ranges {
-            mm.remove_range(*start, *end, cr3);
-        }
+        devtree_clear_user_map(node_id);
     }
 
     devtree_clear_user_mapped(node_id);
@@ -201,31 +242,20 @@ pub fn devtree_map_user_device(
         None => return Err(UserDriverError::new(ERR_INVALID_STATE)),
     }
 
-    let phys_addr: u64 = match node.get_prop("reg") {
-        Some(PropertyValue::U64(addr)) => *addr,
-        Some(PropertyValue::U32(addr)) => u64::from(*addr),
-        _ => return Err(UserDriverError::new(ERR_NO_MMIO)),
-    };
-
-    let size: u64 = match node.get_prop("size") {
-        Some(PropertyValue::U64(sz)) => *sz,
-        Some(PropertyValue::U32(sz)) => u64::from(*sz),
-        _ => PAGE_SIZE,
-    };
-
-    if size == 0 || phys_addr == 0 {
-        return Err(UserDriverError::new(ERR_NO_MMIO));
+    if devtree_get_user_map(node_id).is_some() {
+        klog_warn!(
+            Driver,
+            "EGDF: node {} already has a user MMIO mapping; duplicate map denied",
+            node_id
+        );
+        return Err(UserDriverError::new(ERR_INVALID_STATE));
     }
 
-    let clamped_size = crate::privileged::glue::usize_from_u64(size).min(MAX_MMIO_SIZE);
-    if phys_addr.checked_add(clamped_size as u64).is_none() {
-        return Err(UserDriverError::new(ERR_NO_MMIO));
-    }
-    let pages = clamped_size.div_ceil(crate::privileged::glue::usize_from_u64(PAGE_SIZE));
+    let (phys_addr, mmio_size) = node_mmio_resources(&node, node_id)?;
+    let pages = mmio_size.div_ceil(crate::privileged::glue::usize_from_u64(PAGE_SIZE));
+    let map_len = pages * crate::privileged::glue::usize_from_u64(PAGE_SIZE);
 
-    let Some(map_base) =
-        mm.find_free_range(pages * crate::privileged::glue::usize_from_u64(PAGE_SIZE))
-    else {
+    let Some(map_base) = mm.find_free_range(map_len) else {
         return Err(UserDriverError::new(ERR_OOM));
     };
 
@@ -279,9 +309,10 @@ pub fn devtree_map_user_device(
         "EGDF: mapped MMIO for node {} (phys=0x{:X} size={}) → user VA=0x{:X}",
         node_id,
         phys_addr,
-        clamped_size,
+        mmio_size,
         map_base
     );
+    devtree_set_user_map(node_id, map_base, map_len);
     Ok(map_base)
 }
 
@@ -308,6 +339,22 @@ pub fn devtree_unmap_user_device(
         Some(mapped_pid) if mapped_pid == pid => {}
         Some(_) => return Err(UserDriverError::new(ERR_PID_MISMATCH)),
         None => return Err(UserDriverError::new(ERR_INVALID_STATE)),
+    }
+
+    let Some((mapped_virt, mapped_size)) = devtree_get_user_map(node_id) else {
+        return Err(UserDriverError::new(ERR_INVALID_STATE));
+    };
+    if virt_addr != mapped_virt || size != mapped_size {
+        klog_warn!(
+            Driver,
+            "EGDF: unmap range mismatch for node {} (requested 0x{:X}+{}, recorded 0x{:X}+{})",
+            node_id,
+            virt_addr,
+            size,
+            mapped_virt,
+            mapped_size
+        );
+        return Err(UserDriverError::new(ERR_INVALID_STATE));
     }
 
     if size == 0 {
@@ -347,11 +394,21 @@ pub fn devtree_unmap_user_device(
         cr3,
     );
 
-    devtree_clear_user_mapped(node_id);
+    devtree_clear_user_map(node_id);
 
     process_dec_ref(pid);
 
     Ok(())
+}
+
+/// 按硬件中断线转发 IRQ 给绑定该线的用户驱动.
+///
+/// 仅当设备树中存在 `interrupts == irq` 且该节点已绑定用户进程时返回 `true`。
+/// 调用方应为未注册内核 handler 的 IRQ 分发回退路径；内核已占用设备不应
+/// 再向用户态重复投递。
+#[must_use]
+pub fn egdf_irq_notify(irq: u8) -> bool {
+    crate::privileged::egdf::devtree::devtree_find_by_irq(irq).is_some_and(egdf_forward_irq)
 }
 
 /// 向绑定的用户进程投递 IRQ 信号 (SIGUSR1); 未绑定或缺少 IRQ 能力时返回 `false`.

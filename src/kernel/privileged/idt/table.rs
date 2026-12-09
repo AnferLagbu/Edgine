@@ -1111,6 +1111,10 @@ impl IdtManager {
 
             if let Some(handler) = handler_opt {
                 handler(frame);
+            } else {
+                // DP-3: 无内核 handler 的 legacy IRQ 交给已绑定该线的用户态
+                // 驱动；无匹配节点时 `egdf_irq_notify` 直接返回 false。
+                let _ = crate::privileged::egdf::user_driver::egdf_irq_notify(irq);
             }
 
             Self::send_eoi_legacy(irq);

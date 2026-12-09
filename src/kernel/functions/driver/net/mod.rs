@@ -41,5 +41,14 @@ pub fn net_init() {
         crate::privileged::net::init::dhcpv6::net_register_dhcpv6_poll_hook(
             crate::functions::net::dhcpv6::driver::poll_hook,
         );
+        // DP-3: netfilter 设备层判决槽注册。生产启动经本函数编排,
+        // 与 `functions::net::init` 的注册互为幂等（第二次返回 Err 即已注册）。
+        if crate::privileged::net::packet_filter::register_packet_filter(
+            crate::functions::net::netfilter::packet_filter_fn(),
+        )
+        .is_err()
+        {
+            crate::privileged::klog_debug!(Net, "netfilter: packet filter already registered");
+        }
     }
 }

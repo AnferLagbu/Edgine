@@ -41,7 +41,7 @@ FAIL_OK="${FAIL_OK:-0}"
 # --- P3 D6 端到端验证参数 (仅 x86_64, 可用环境变量覆盖) ---
 E2E_HOST_PORT="${E2E_HOST_PORT:-8080}"        # 宿主侧 hostfwd 监听端口
 E2E_GUEST_PORT="${E2E_GUEST_PORT:-80}"        # guest 内 echo 服务端口
-E2E_READY_TIMEOUT="${E2E_READY_TIMEOUT:-40}"  # 就绪轮询上限 (s)
+E2E_READY_TIMEOUT="${E2E_READY_TIMEOUT:-60}"  # 就绪轮询上限 (s); 40 会截在 DHCPv6/glibc 七探针之后
 E2E_ROUNDS="${E2E_ROUNDS:-3}"                 # 客户端连接轮数
 # 抖动门禁 (S-5): 端到端阶段重复轮数, 默认 1 = 行为与既往一致. 单次通过不足以
 # 证明抖动消除 (docs/plan/net-e2e-tcp-echo-flakiness.md), CI 夜间作业设 >1

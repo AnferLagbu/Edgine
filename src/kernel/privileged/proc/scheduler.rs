@@ -373,6 +373,34 @@ fn per_cpu_for(cpu_id: u32) -> &'static PerCpuSched {
     sched_for(cpu_id)
 }
 
+/// Per-CPU idle 阶段 — 由 functions tickless 注册的 idle 钩子使用.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IdlePhase {
+    /// 即将执行 `hlt` / `wfi`（tickless 在此停周期 tick、编程 one-shot）.
+    BeforeHalt,
+    /// 已从中断唤醒（tickless 在此恢复周期 tick）.
+    AfterHalt,
+}
+
+/// idle 钩子签名: `(cpu_id, phase)`，必须无捕获、不得阻塞、不得 panic.
+pub type IdleHook = fn(u32, IdlePhase);
+
+static IDLE_HOOK: OnceLock<IdleHook> = OnceLock::new();
+
+/// 注册 idle 钩子（启动期单次；重复注册返回 `Err`）.
+///
+/// # Errors
+///
+/// 槽位已被占用时返回传入的函数指针。
+pub fn register_idle_hook(hook: IdleHook) -> Result<(), IdleHook> {
+    IDLE_HOOK.set(hook)
+}
+
+#[inline]
+fn run_idle_hook(phase: IdlePhase) {
+    let _ = (phase, IDLE_HOOK.get());
+}
+
 /// 每 CPU idle 任务的入口: 无条件停机等待中断, 永不返回.
 ///
 /// 由 [`Scheduler::init_per_cpu_idle`] 作为 `context.rip` 写入 idle 任务的
@@ -387,6 +415,8 @@ fn per_cpu_for(cpu_id: u32) -> &'static PerCpuSched {
 #[cfg(target_arch = "x86_64")]
 pub extern "C" fn idle_entry() -> ! {
     loop {
+        // DP-3: tickless 在停机前停周期 tick 并编程 one-shot；唤醒后恢复。
+        run_idle_hook(IdlePhase::BeforeHalt);
         // 取证: 记录"即将停机"与"被唤醒"的次数. 二者恒差 1 即本核睡死后没再醒过 ——
         // 把"停摆"钉到 `hlt` 这一条指令上, 而不是停在"RIP 落在 idle 循环里".
         // 未武装看门狗时这三次调用只是一条 Relaxed 读.
@@ -397,6 +427,7 @@ pub extern "C" fn idle_entry() -> ! {
             core::arch::asm!("sti; hlt", options(nomem, nostack));
         }
         crate::privileged::timer::hardlockup::hlt_exit();
+        run_idle_hook(IdlePhase::AfterHalt);
     }
 }
 
@@ -407,11 +438,17 @@ pub extern "C" fn idle_entry() -> ! {
 #[cfg(target_arch = "aarch64")]
 pub extern "C" fn idle_entry() -> ! {
     loop {
-        // SAFETY: `wfi` 在 EL1 合法; 不读写内存也不修改栈,
+        // DP-3: 与 x86_64 同一 idle 钩子契约（进入停 tick / 唤醒恢复）。
+        run_idle_hook(IdlePhase::BeforeHalt);
+        // `wfi` 只保证"有唤醒事件即返回", 不保证 PSTATE.I 已解屏蔽；idle 上下文
+        // 可能继承调度切换时的关中断态，单发 `wfi` 会让 pending IRQ 停在
+        // GIC 而永不进入 EL1 向量。先 `daifclr #2` 解 IRQ 屏蔽，再停机。
+        // SAFETY: `daifclr`/`wfi` 在 EL1 合法; 不读写内存也不修改栈,
         // `options(nomem, nostack)` 与之一致; 循环保证本函数永不返回.
         unsafe {
-            core::arch::asm!("wfi", options(nomem, nostack));
+            core::arch::asm!("msr daifclr, #2", "wfi", options(nomem, nostack));
         }
+        run_idle_hook(IdlePhase::AfterHalt);
     }
 }
 
@@ -2905,6 +2942,28 @@ impl Scheduler {
         }
         let until = process.sleep_until.load(Ordering::SeqCst);
         (until > 0 && current_ticks >= until).then_some(process.pid.0)
+    }
+
+    /// 全表最早 tick 睡眠截止 (`0`/无 = 没有定时睡眠).
+    ///
+    /// tickless idle 在停周期 tick 前必须把本查询并入下一次唤醒点；只查
+    /// hrtimer 会漏掉基于 `sleep_until` 的 poll/select/nanosleep 超时，导致
+    /// 硬件 tick 停掉后永久睡死。回调只读原子字段，不取运行队列锁。
+    #[must_use]
+    pub fn earliest_sleep_tick() -> Option<u64> {
+        let mut earliest: Option<u64> = None;
+        PROCESS_TABLE.for_each(|proc| {
+            if proc.get_state() == ProcessState::Blocked
+                && proc.block_reason.load(Ordering::Relaxed) == BlockReason::Sleeping as u32
+            {
+                let until = proc.sleep_until.load(Ordering::SeqCst);
+                if until > 0 {
+                    earliest = Some(earliest.map_or(until, |cur| cur.min(until)));
+                }
+            }
+            true
+        });
+        earliest
     }
 
     /// tick 的睡眠唤醒扫描: **一次表锁**取到期快照, 到期的 `Sleeping` 任务批量唤醒
