@@ -671,6 +671,29 @@ fn test_comment_paths_leg_is_wired_and_blocking() {
     );
 }
 
+/// R4-3 报告—计划联动腿接线锁：摘掉 strict 调起、阻断出口或脚本缺失都转红。
+#[test]
+fn test_report_plan_links_leg_is_wired_and_blocking() {
+    let sh = read(AUDIT_SH);
+    let block = step_2g_block(&sh);
+    assert!(
+        block.contains("python3 \"tools/check_report_plan_links.py\" --strict"),
+        "报告—计划联动腿不再以 --strict 调起 —— 只 warning 不阻断，等于没判"
+    );
+    assert!(
+        block.contains("err \"报告—计划联动腿失败"),
+        "报告—计划联动腿的非零出口消失"
+    );
+    assert!(
+        block.contains("audit_leg_missing \"report_plan_links\""),
+        "报告—计划联动腿缺 audit_leg_missing 出口 —— 脚本缺失时静默跳过"
+    );
+    assert!(
+        Path::new("../tools/check_report_plan_links.py").exists(),
+        "2g 腿点名 tools/check_report_plan_links.py 但文件不存在"
+    );
+}
+
 fn step_2g_block(sh: &str) -> &str {
     let start = sh
         .find("step \"2g/7")
