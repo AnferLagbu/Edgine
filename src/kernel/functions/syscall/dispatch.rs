@@ -131,10 +131,10 @@ fn dispatch_fs(num: u64, args: [u64; 6]) -> Option<i64> {
 /// 文件 I/O 基础系统调用 (read/write 与向量 I/O)
 fn dispatch_fs_io(num: u64, args: [u64; 6]) -> Option<i64> {
     use crate::functions::syscall::types::{
-        SYS_CLOSE_RANGE, SYS_PREAD64, SYS_PREADV, SYS_PWRITEV, SYS_READ, SYS_READV, SYS_WRITE,
-        SYS_WRITEV,
+        SYS_CLOSE_RANGE, SYS_PREAD64, SYS_PREADV, SYS_PREADV2, SYS_PWRITE64, SYS_PWRITEV,
+        SYS_PWRITEV2, SYS_READ, SYS_READV, SYS_WRITE, SYS_WRITEV,
     };
-    let [a0, a1, a2, a3, _a4, _a5] = args;
+    let [a0, a1, a2, a3, a4, _a5] = args;
 
     #[cfg(feature = "ahci-wake")]
     if let Some(rc) = ahci_diag_dispatch(num, a0) {
@@ -178,6 +178,16 @@ fn dispatch_fs_io(num: u64, args: [u64; 6]) -> Option<i64> {
             )),
             Err(_) => Errno::Einval.as_ret(),
         },
+        // pwrite64 (DP-2): 与 pread64 同构的显式偏移写; 补齐 Linux ABI 第 18 号.
+        SYS_PWRITE64 => match i32::try_from(a0) {
+            Ok(fd) => as_ret(crate::functions::fs::io::pwrite64_syscall(
+                fd,
+                a1,
+                a2,
+                a3.cast_signed(),
+            )),
+            Err(_) => Errno::Einval.as_ret(),
+        },
         // preadv/pwritev (T1 G1 实装): 显式偏移向量 I/O (pos 为负时 -EINVAL)
         SYS_PREADV => match i32::try_from(a0) {
             Ok(fd) => as_ret(crate::functions::fs::io::preadv_syscall(
@@ -194,6 +204,27 @@ fn dispatch_fs_io(num: u64, args: [u64; 6]) -> Option<i64> {
                 a1,
                 a2,
                 a3.cast_signed(),
+            )),
+            Err(_) => Errno::Einval.as_ret(),
+        },
+        // preadv2/pwritev2 (DP-2): flags 未接线时返回 ENOTSUP, 不静默忽略.
+        SYS_PREADV2 => match i32::try_from(a0) {
+            Ok(fd) => as_ret(crate::functions::fs::io::preadv2_syscall(
+                fd,
+                a1,
+                a2,
+                a3.cast_signed(),
+                crate::functions::intcast::low_i32_from_u64(a4),
+            )),
+            Err(_) => Errno::Einval.as_ret(),
+        },
+        SYS_PWRITEV2 => match i32::try_from(a0) {
+            Ok(fd) => as_ret(crate::functions::fs::io::pwritev2_syscall(
+                fd,
+                a1,
+                a2,
+                a3.cast_signed(),
+                crate::functions::intcast::low_i32_from_u64(a4),
             )),
             Err(_) => Errno::Einval.as_ret(),
         },
@@ -291,8 +322,9 @@ fn dispatch_fs_fsops(num: u64, args: [u64; 6]) -> Option<i64> {
 /// `*at()` 系列与文件所有者相关系统调用
 fn dispatch_fs_at(num: u64, args: [u64; 6]) -> Option<i64> {
     use crate::functions::syscall::types::{
-        SYS_FACCESSAT, SYS_FCHMODAT, SYS_FCHOWN, SYS_FCHOWNAT, SYS_LINKAT, SYS_NEWFSTATAT,
-        SYS_OPENAT, SYS_READLINKAT, SYS_RENAMEAT, SYS_SYMLINKAT, SYS_UNLINKAT,
+        SYS_FACCESSAT, SYS_FACCESSAT2, SYS_FCHMODAT, SYS_FCHMODAT2, SYS_FCHOWN, SYS_FCHOWNAT,
+        SYS_LINKAT, SYS_NEWFSTATAT, SYS_OPENAT, SYS_OPENAT2, SYS_READLINKAT, SYS_RENAMEAT,
+        SYS_RENAMEAT2, SYS_SYMLINKAT, SYS_UNLINKAT,
     };
     let [a0, a1, a2, a3, a4, _a5] = args;
 
@@ -303,6 +335,12 @@ fn dispatch_fs_at(num: u64, args: [u64; 6]) -> Option<i64> {
             crate::functions::intcast::low_i32_from_u64(a2),
             crate::functions::intcast::low_i32_from_u64(a3),
         )),
+        SYS_OPENAT2 => as_ret(crate::functions::fs::open::openat2_syscall(
+            crate::functions::intcast::low_i32_from_u64(a0),
+            a1,
+            a2,
+            a3,
+        )),
         SYS_NEWFSTATAT => as_ret(crate::functions::fs::stat::newfstatat_syscall(
             crate::functions::intcast::low_i32_from_u64(a0),
             a1,
@@ -311,6 +349,13 @@ fn dispatch_fs_at(num: u64, args: [u64; 6]) -> Option<i64> {
         )),
         SYS_UNLINKAT => as_ret(crate::functions::fs::access::unlink_syscall(a1)),
         SYS_RENAMEAT => as_ret(crate::functions::fs::misc::rename_syscall(a1, a3)),
+        SYS_RENAMEAT2 => as_ret(crate::functions::fs::misc::renameat2_syscall(
+            crate::functions::intcast::low_i32_from_u64(a0),
+            a1,
+            crate::functions::intcast::low_i32_from_u64(a2),
+            a3,
+            crate::functions::intcast::low_i32_from_u64(a4),
+        )),
         SYS_LINKAT => as_ret(crate::functions::fs::link::link_syscall(a1, a3)),
         SYS_SYMLINKAT => as_ret(crate::functions::fs::link::symlink_syscall(a0, a2)),
         SYS_READLINKAT => as_ret(crate::functions::fs::link::readlink_syscall(a1, a2, a3)),
@@ -318,7 +363,19 @@ fn dispatch_fs_at(num: u64, args: [u64; 6]) -> Option<i64> {
             a1,
             crate::functions::intcast::low_u32_from_u64(a2),
         )),
+        SYS_FCHMODAT2 => as_ret(crate::functions::fs::mode::fchmodat2_syscall(
+            crate::functions::intcast::low_i32_from_u64(a0),
+            a1,
+            crate::functions::intcast::low_u32_from_u64(a2),
+            crate::functions::intcast::low_i32_from_u64(a3),
+        )),
         SYS_FACCESSAT => as_ret(crate::functions::fs::access::faccessat_syscall(
+            crate::functions::intcast::low_i32_from_u64(a0),
+            a1,
+            crate::functions::intcast::low_i32_from_u64(a2),
+            crate::functions::intcast::low_i32_from_u64(a3),
+        )),
+        SYS_FACCESSAT2 => as_ret(crate::functions::fs::access::faccessat2_syscall(
             crate::functions::intcast::low_i32_from_u64(a0),
             a1,
             crate::functions::intcast::low_i32_from_u64(a2),
@@ -1248,8 +1305,8 @@ fn dispatch_net_dhcpv6(num: u64, args: [u64; 6]) -> Option<i64> {
 /// 套接字创建/连接/单条消息收发系统调用
 fn dispatch_net_socket(num: u64, args: [u64; 6]) -> Option<i64> {
     use crate::functions::syscall::types::{
-        SYS_ACCEPT, SYS_BIND, SYS_CONNECT, SYS_LISTEN, SYS_RECVFROM, SYS_RECVMSG, SYS_SENDMSG,
-        SYS_SENDTO, SYS_SHUTDOWN, SYS_SOCKET,
+        SYS_ACCEPT, SYS_ACCEPT4, SYS_BIND, SYS_CONNECT, SYS_LISTEN, SYS_RECVFROM, SYS_RECVMSG,
+        SYS_SENDMSG, SYS_SENDTO, SYS_SHUTDOWN, SYS_SOCKET,
     };
     let [a0, a1, a2, a3, a4, a5] = args;
 
@@ -1268,6 +1325,12 @@ fn dispatch_net_socket(num: u64, args: [u64; 6]) -> Option<i64> {
             crate::functions::intcast::low_i32_from_u64(a0),
             a1,
             a2,
+        )),
+        SYS_ACCEPT4 => as_ret(crate::functions::net::syscall::accept4_syscall(
+            crate::functions::intcast::low_i32_from_u64(a0),
+            a1,
+            a2,
+            crate::functions::intcast::low_i32_from_u64(a3),
         )),
         SYS_SENDTO => as_ret(crate::functions::net::syscall::sendto_syscall(
             crate::functions::intcast::low_i32_from_u64(a0),
@@ -1452,9 +1515,9 @@ fn dispatch_mm(num: u64, args: [u64; 6]) -> Option<i64> {
 /// 同步原语相关系统调用
 fn dispatch_sync(num: u64, args: [u64; 6]) -> Option<i64> {
     use crate::functions::syscall::types::{
-        SYS_EPOLL_CREATE, SYS_EPOLL_CREATE1, SYS_EPOLL_CTL, SYS_EPOLL_PWAIT, SYS_EPOLL_WAIT,
-        SYS_EVENTFD, SYS_EVENTFD2, SYS_FUTEX, SYS_SIGNALFD, SYS_SIGNALFD4, SYS_TIMERFD_CREATE,
-        SYS_TIMERFD_GETTIME, SYS_TIMERFD_SETTIME,
+        SYS_EPOLL_CREATE, SYS_EPOLL_CREATE1, SYS_EPOLL_CTL, SYS_EPOLL_PWAIT, SYS_EPOLL_PWAIT2,
+        SYS_EPOLL_WAIT, SYS_EVENTFD, SYS_EVENTFD2, SYS_FUTEX, SYS_SIGNALFD, SYS_SIGNALFD4,
+        SYS_TIMERFD_CREATE, SYS_TIMERFD_GETTIME, SYS_TIMERFD_SETTIME,
     };
     let [a0, a1, a2, a3, a4, a5] = args;
 
@@ -1510,6 +1573,14 @@ fn dispatch_sync(num: u64, args: [u64; 6]) -> Option<i64> {
             a1,
             crate::functions::intcast::low_i32_from_u64(a2),
             crate::functions::intcast::low_i32_from_u64(a3),
+            a4,
+            a5,
+        )),
+        SYS_EPOLL_PWAIT2 => as_ret(crate::functions::sync::epoll::epoll_pwait2_syscall(
+            a0.cast_signed(),
+            a1,
+            crate::functions::intcast::low_i32_from_u64(a2),
+            a3,
             a4,
             a5,
         )),

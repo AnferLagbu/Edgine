@@ -238,6 +238,9 @@ pub fn listen_syscall(fd: i32, backlog: i32) -> Result<usize, Errno> {
     ret_to_result(fw::listen_syscall(obj.inet_slot()?, backlog))
 }
 
+/// `SOCK_CLOEXEC`（Linux `O_CLOEXEC`，accept4 的 flags 位）
+const SOCK_CLOEXEC: i32 = 0o2_000_000;
+
 /// accept(fd, addr, addrlen)
 ///
 /// 分流: UDS FD 走 `uds::accept`, smoltcp FD 走 `fw::accept`
@@ -247,21 +250,58 @@ pub fn listen_syscall(fd: i32, backlog: i32) -> Result<usize, Errno> {
 /// 当 `fd` 为负数时返回 `Err(Errno::Ebadf)`; fd 非 socket 时返回 `Err(Errno::Enotsock)`;
 /// 底层 accept 失败 (如无待处理连接) 时返回对应的 `Errno`。
 pub fn accept_syscall(fd: i32, addr_ptr: u64, addrlen_ptr: u64) -> Result<usize, Errno> {
+    accept_impl(fd, addr_ptr, addrlen_ptr, false, false)
+}
+
+/// accept4(fd, addr, addrlen, flags) — 带 `SOCK_NONBLOCK` / `SOCK_CLOEXEC` 的 accept.
+///
+/// SIMPLIFIED: 仅接受 `SOCK_NONBLOCK` 与 `SOCK_CLOEXEC`; 其他位明确返回 `EINVAL`;
+/// 需要接入更多 socket flag 时扩展本入口. 等待是否阻塞仍由监听 socket 自身属性决定.
+///
+/// # Errors
+/// - `flags` 含未知位 → `EINVAL`
+/// - 其余错误与 [`accept_syscall`] 相同.
+pub fn accept4_syscall(
+    fd: i32,
+    addr_ptr: u64,
+    addrlen_ptr: u64,
+    flags: i32,
+) -> Result<usize, Errno> {
+    let allowed = SOCK_NONBLOCK | SOCK_CLOEXEC;
+    if flags & !allowed != 0 {
+        return Err(Errno::Einval);
+    }
+    accept_impl(
+        fd,
+        addr_ptr,
+        addrlen_ptr,
+        flags & SOCK_NONBLOCK != 0,
+        flags & SOCK_CLOEXEC != 0,
+    )
+}
+
+fn accept_impl(
+    fd: i32,
+    addr_ptr: u64,
+    addrlen_ptr: u64,
+    nonblock: bool,
+    cloexec: bool,
+) -> Result<usize, Errno> {
     if fd < 0 {
         return Err(Errno::Ebadf);
     }
     let obj = SocketObject::resolve(fd)?;
     if let Some(idx) = obj.unix_idx() {
-        // 新连接 fd 不继承监听端的 O_NONBLOCK 与 CLOEXEC (POSIX accept 语义)
-        return UnixSocketFile::create_accepted(idx, false, false);
+        // 新连接 fd 默认不继承监听端 O_NONBLOCK / CLOEXEC; accept4 可显式设置.
+        return UnixSocketFile::create_accepted(idx, nonblock, cloexec);
     }
     let r = fw::accept_syscall(obj.inet_slot()?, addr_ptr, addrlen_ptr, !obj.nonblock());
     if r < 0 {
         return Err(Errno::from_ret(r));
     }
     let slot = i32::try_from(r).map_err(|_| Errno::Einval)?;
-    // 新连接 fd 不继承监听端的 O_NONBLOCK 与 CLOEXEC (POSIX accept 语义)
-    SocketFile::create(slot, false, false)
+    // 新连接 fd 默认不继承监听端 O_NONBLOCK / CLOEXEC; accept4 可显式设置.
+    SocketFile::create(slot, nonblock, cloexec)
 }
 
 /// connect(fd, addr, addrlen)
@@ -1279,7 +1319,7 @@ fn copy_out_to_entry_iov(iov_ptr: u64, data: &[u8]) -> Result<(), Errno> {
 
 #[cfg(all(test, not(feature = "kernel_test")))]
 mod iov_validation_tests {
-    use super::validate_iov_list;
+    use super::{accept4_syscall, validate_iov_list};
     use crate::privileged::syscall::Errno;
 
     /// ㉛ 回归: `iov_base` 指向内核地址时必须被拒, 不得进入 privileged 的裸搬运.
@@ -1314,5 +1354,20 @@ mod iov_validation_tests {
             validate_iov_list(iov.as_ptr() as u64, 2),
             Err(Errno::Efault)
         ));
+    }
+
+    /// accept4 的未知 flags 必须在解析 fd 之前失败.
+    #[test]
+    fn accept4_rejects_unknown_flags() {
+        assert!(matches!(
+            accept4_syscall(0, 0, 0, 0x100),
+            Err(Errno::Einval)
+        ));
+    }
+
+    /// 负 fd 仍是 EBADF.
+    #[test]
+    fn accept4_rejects_negative_fd() {
+        assert!(matches!(accept4_syscall(-1, 0, 0, 0), Err(Errno::Ebadf)));
     }
 }

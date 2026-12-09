@@ -51,6 +51,28 @@ pub fn rename_syscall(oldpath_ptr: u64, newpath_ptr: u64) -> Result<usize, Errno
     }
 }
 
+/// renameat2(olddirfd, oldpath, newdirfd, newpath, flags) — 带 flags 的 rename.
+///
+/// SIMPLIFIED: 仅支持 `flags == 0`（等价 renameat）; `RENAME_NOREPLACE` /
+/// `RENAME_EXCHANGE` / `RENAME_WHITEOUT` 未接线, 非零 flags 返回 `ENOTSUP`;
+/// `olddirfd/newdirfd` 暂不参与路径解析（与现有 `renameat` 同一限制）, 需要时扩展 VFS 入口.
+///
+/// # Errors
+/// - `flags != 0` → `ENOTSUP`
+/// - 其余错误与 [`rename_syscall`] 相同.
+pub fn renameat2_syscall(
+    _olddirfd: i32,
+    oldpath_ptr: u64,
+    _newdirfd: i32,
+    newpath_ptr: u64,
+    flags: i32,
+) -> Result<usize, Errno> {
+    if flags != 0 {
+        return Err(Errno::Enotsup);
+    }
+    rename_syscall(oldpath_ptr, newpath_ptr)
+}
+
 // ============================================================================
 // sync / fsync
 // ============================================================================
@@ -344,4 +366,19 @@ fn current_pwm() -> u64 {
 
 fn current_pid() -> u32 {
     proc_fw::process_get_current_pid()
+}
+
+#[cfg(test)]
+mod dp2_misc_tests {
+    use super::renameat2_syscall;
+    use crate::privileged::syscall::Errno;
+
+    /// renameat2 的非零 flags 不得静默退化为普通 rename.
+    #[test]
+    fn renameat2_rejects_unknown_flags() {
+        assert!(matches!(
+            renameat2_syscall(0, 0, 0, 0, 1),
+            Err(Errno::Enotsup)
+        ));
+    }
 }

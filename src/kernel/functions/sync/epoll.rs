@@ -135,13 +135,65 @@ pub fn epoll_pwait_syscall(
     })
 }
 
+/// `epoll_pwait2` 安全代理 — 纳秒超时的 `epoll_pwait`.
+///
+/// SIMPLIFIED: 底层等待仍以毫秒为粒度, 纳秒 timeout 向上取整到 1 ms;
+/// 亚毫秒精度不宣称; 需要真实亚毫秒精度时扩展底层等待入口.
+/// `timeout_ptr == 0` 表示无限等待, `tv_sec == -1 && tv_nsec == 0` 也按无限等待处理.
+///
+/// # Errors
+///
+/// - `tv_nsec` 不在 `0..1_000_000_000` → `EINVAL`
+/// - 负 `tv_sec`（除 -1 无限等待）→ `EINVAL`
+/// - `timeout_ptr` / `sigmask_ptr` 用户内存不可读 → `EFAULT`
+/// - 其余错误继承 [`epoll_pwait_syscall`].
+pub fn epoll_pwait2_syscall(
+    epfd: i64,
+    events: u64,
+    maxevents: i32,
+    timeout_ptr: u64,
+    sigmask_ptr: u64,
+    sigsetsize: u64,
+) -> Result<usize, Errno> {
+    let timeout_ms = if timeout_ptr == 0 {
+        -1
+    } else {
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct Timespec {
+            tv_sec: i64,
+            tv_nsec: i64,
+        }
+        let mut ts = Timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        if !crate::privileged::syscall::api::read_struct_from_user(timeout_ptr, &mut ts) {
+            return Err(Errno::Efault);
+        }
+        if ts.tv_sec == -1 && ts.tv_nsec == 0 {
+            -1
+        } else {
+            if ts.tv_sec < 0 || !(0..1_000_000_000).contains(&ts.tv_nsec) {
+                return Err(Errno::Einval);
+            }
+            let ms = ts
+                .tv_sec
+                .saturating_mul(1000)
+                .saturating_add((ts.tv_nsec + 999_999) / 1_000_000);
+            i32::try_from(ms).unwrap_or(i32::MAX)
+        }
+    };
+    epoll_pwait_syscall(epfd, events, maxevents, timeout_ms, sigmask_ptr, sigsetsize)
+}
+
 // ============================================================================
 // 单元测试 (DECISION-080 双轨: 纯逻辑测试归源侧 #[cfg(test)])
 // ============================================================================
 
 #[cfg(test)]
 mod tests {
-    use super::epoll_pwait_syscall;
+    use super::{epoll_pwait_syscall, epoll_pwait2_syscall};
     use crate::privileged::syscall::Errno;
 
     /// 越界用户指针 (`>= USER_ADDR_MAX`): 被 `check_user_buf` 拒绝而非解引用
@@ -164,6 +216,21 @@ mod tests {
         assert!(
             epoll_pwait_syscall(-1, 0x1000, 1, 0, BAD_USER_PTR, 8).is_err(),
             "非法 sigmask 指针应返回错误"
+        );
+    }
+
+    /// `epoll_pwait2`: NULL timeout 走无限等待委托; 不可读 timeout 必须 EFAULT.
+    #[test]
+    fn test_epoll_pwait2_validation() {
+        // maxevents=0 由 epoll_wait 先判 EINVAL.
+        match epoll_pwait2_syscall(-1, 0x1000, 0, 0, 0, 0) {
+            Err(Errno::Einval) => {}
+            _ => panic!("maxevents=0 应返回 EINVAL"),
+        }
+        // timeout 指针越界, 必须在读 timespec 前失败.
+        assert!(
+            epoll_pwait2_syscall(-1, 0x1000, 1, BAD_USER_PTR, 0, 0).is_err(),
+            "非法 timeout 指针应返回错误"
         );
     }
 }

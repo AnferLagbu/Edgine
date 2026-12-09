@@ -9,8 +9,8 @@ use core::sync::atomic::Ordering;
 use super::raw;
 use super::types::{
     EG_IO_URING_SUBMIT, EG_PM, EG_SECURE_BOOT, EG_TPM, Errno, SYS_ACCEPT, SYS_BIND, SYS_CONNECT,
-    SYS_GETPEERNAME, SYS_GETSOCKNAME, SYS_GETSOCKOPT, SYS_LISTEN, SYS_RECVFROM, SYS_RECVMSG,
-    SYS_SENDMSG, SYS_SENDTO, SYS_SETSOCKOPT, SYS_SHUTDOWN, SYS_SOCKET,
+    SYS_GETPEERNAME, SYS_GETSOCKNAME, SYS_GETSOCKOPT, SYS_IO_URING_REGISTER, SYS_LISTEN,
+    SYS_RECVFROM, SYS_RECVMSG, SYS_SENDMSG, SYS_SENDTO, SYS_SETSOCKOPT, SYS_SHUTDOWN, SYS_SOCKET,
 };
 // SYS_SGEG_DISK_INSTALL 分支已迁至 functions (T2 批 5), 编号常量仅在 types.rs 保留
 // (aarch64 生产构建不引用, 与迁移前 cfg 门控语义一致)
@@ -241,13 +241,20 @@ fn syscall_dispatch_impl(num: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, 
         // T2 批 3 (syscall-followup): SYS_IO_URING_SETUP / SYS_IO_URING_ENTER
         // 分支已迁至 functions (functions::io::iouring::io_uring_setup_syscall /
         // io_uring_enter_syscall).
-        // T3 (syscall-followup): SYS_IO_URING_REGISTER 分支已删除——原实现为恒
-        // ENOSYS 桩 (iouring.rs), 删除后落 `_ =>` 兜底 ENOSYS, 行为不变.
+        // T3 (syscall-followup) 曾删除恒 ENOSYS 桩并落 `_ =>` 兜底；DP-2 审计
+        // 暴露该编号无符号臂后，恢复专用 ENOSYS 臂（见下），不再依赖兜底.
         // 实装注册缓冲区/文件语义时在 functions 层接线 (T2 批 3).
         EG_IO_URING_SUBMIT => dispatch!(
             crate::privileged::io::iouring::sys_io_uring_submit_sqe(a0, a1, a2, a3, a4, a5),
             b"io_uring_submit\0"
         ),
+
+        // DP-2: 0.1 明确不实现 io_uring_register（缓冲区/文件注册）。保留 Linux
+        // 427 编号与专用 ENOSYS 臂，不再依赖 `_ =>` 兜底；将来实现注册语义时
+        // 替换本臂并补行为测试。
+        SYS_IO_URING_REGISTER => {
+            dispatch!(Errno::Enosys.as_ret(), b"io_uring_register_unsupported\0")
+        }
 
         // ==================== D1: Namespace ====================
         // T2 批 4 (syscall-followup): SYS_UNSHARE / SYS_SETNS 分支已迁至

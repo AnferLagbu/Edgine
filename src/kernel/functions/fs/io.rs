@@ -919,6 +919,61 @@ pub fn pread64_syscall(fd: i32, buf: u64, count: u64, pos: i64) -> Result<usize,
     Ok(crate::functions::intcast::usize_from_i32(n))
 }
 
+/// pwrite64(fd, buf, count, pos) — 显式偏移单缓冲写.
+///
+/// 不改变 fd 当前偏移；`pos` 为负返回 `EINVAL`。数据区先做用户范围校验，
+/// 再由 `vfs_pwrite` 从调用方地址空间读取。
+///
+/// # Errors
+/// - `buf == 0` 或用户范围非法 → `EFAULT`
+/// - `pos < 0` → `EINVAL`
+/// - 底层 `vfs_pwrite` 返回负值 → 对应 `Errno`
+pub fn pwrite64_syscall(fd: i32, buf: u64, count: u64, pos: i64) -> Result<usize, Errno> {
+    if buf == 0 {
+        return Err(Errno::Efault);
+    }
+    if pos < 0 {
+        return Err(Errno::Einval);
+    }
+    if count == 0 {
+        return Ok(0);
+    }
+    if !api::validate_user_buf(buf, count) {
+        return Err(Errno::Efault);
+    }
+    let n = crate::functions::fs::api::vfs_pwrite(
+        fd.cast_unsigned(),
+        buf as *const u8,
+        crate::functions::intcast::low_u32_from_u64(count),
+        pos.cast_unsigned(),
+    );
+    if n < 0 {
+        return Err(Errno::from_ret(i64::from(n)));
+    }
+    Ok(crate::functions::intcast::usize_from_i32(n))
+}
+
+/// preadv2(fd, iov, iovcnt, pos, flags) — 显式偏移向量读 (带 flags).
+///
+/// SIMPLIFIED: 仅支持 `flags == 0`; `RWF_*` 语义未接线, 非零 flags 返回
+/// `ENOTSUP`; 需要 `RWF_NOWAIT/RWF_DSYNC` 等语义时扩展本入口.
+///
+/// # Errors
+/// - `flags != 0` → `ENOTSUP`
+/// - 其余错误与 [`preadv_syscall`] 相同.
+pub fn preadv2_syscall(
+    fd: i32,
+    iov_ptr: u64,
+    iovcnt: u64,
+    pos: i64,
+    flags: i32,
+) -> Result<usize, Errno> {
+    if flags != 0 {
+        return Err(Errno::Enotsup);
+    }
+    preadv_syscall(fd, iov_ptr, iovcnt, pos)
+}
+
 /// preadv(fd, iov, iovcnt, pos) — 显式偏移向量读 (T1 G1 实装)
 ///
 /// 逐 iovec 段委托 privileged 机制 `vfs_pread` (显式 offset 读, 不更新 fd
@@ -965,6 +1020,26 @@ pub fn preadv_syscall(fd: i32, iov_ptr: u64, iovcnt: u64, pos: i64) -> Result<us
     Ok(total)
 }
 
+/// pwritev2(fd, iov, iovcnt, pos, flags) — 显式偏移向量写 (带 flags).
+///
+/// SIMPLIFIED: 仅支持 `flags == 0`; `RWF_*` 语义未接线, 非零 flags 返回
+/// `ENOTSUP`; 需要 `RWF_NOWAIT/RWF_DSYNC` 等语义时扩展本入口.
+///
+/// # Errors
+/// - `flags != 0` → `ENOTSUP`
+/// - 其余错误与 [`pwritev_syscall`] 相同.
+pub fn pwritev2_syscall(
+    fd: i32,
+    iov_ptr: u64,
+    iovcnt: u64,
+    pos: i64,
+    flags: i32,
+) -> Result<usize, Errno> {
+    if flags != 0 {
+        return Err(Errno::Enotsup);
+    }
+    pwritev_syscall(fd, iov_ptr, iovcnt, pos)
+}
 /// pwritev(fd, iov, iovcnt, pos) — 显式偏移向量写 (T1 G1 实装)
 ///
 /// 逐 iovec 段委托 privileged 机制 `vfs_pwrite` (显式 offset 写, 不更新 fd
@@ -1009,4 +1084,34 @@ pub fn pwritev_syscall(fd: i32, iov_ptr: u64, iovcnt: u64, pos: i64) -> Result<u
         }
     }
     Ok(total)
+}
+
+#[cfg(test)]
+mod dp2_io_tests {
+    use super::{preadv2_syscall, pwrite64_syscall, pwritev2_syscall};
+    use crate::privileged::syscall::Errno;
+
+    /// pwrite64: 空缓冲 / 负偏移必须 fail-closed; 零长写直接成功.
+    #[test]
+    fn pwrite64_rejects_invalid_args() {
+        assert!(matches!(pwrite64_syscall(0, 0, 1, 0), Err(Errno::Efault)));
+        assert!(matches!(
+            pwrite64_syscall(0, 0x1000, 1, -1),
+            Err(Errno::Einval)
+        ));
+        assert!(matches!(pwrite64_syscall(0, 0x1000, 0, 0), Ok(0)));
+    }
+
+    /// preadv2/pwritev2: 非零 flags 不得静默忽略.
+    #[test]
+    fn v2_flags_fail_closed() {
+        assert!(matches!(
+            preadv2_syscall(0, 0, 0, 0, 1),
+            Err(Errno::Enotsup)
+        ));
+        assert!(matches!(
+            pwritev2_syscall(0, 0, 0, 0, 1),
+            Err(Errno::Enotsup)
+        ));
+    }
 }

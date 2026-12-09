@@ -444,11 +444,12 @@ fi
 # (实测 13 分钟不收敛), 现已改为单遍切词建索引 → O(全仓字节 + 待查名).
 if command -v python3 >/dev/null 2>&1 && [ -f "$PROJECT_ROOT/scripts/audit_unwired_pub_fn.py" ]; then
     mark_leg "unwired_pub_fn"
-    step "0.5m/6 未接线公共 API audit (P-13, --strict)"
-    if python3 "$PROJECT_ROOT/scripts/audit_unwired_pub_fn.py" --strict 2>&1 | tail -24; then
-        ok "audit_unwired: 无未接线 syscall 编号, 且无未分类零引用 pub fn"
+    step "0.5m/6 未接线公共 API audit (P-13, --selftest + --strict)"
+    if python3 "$PROJECT_ROOT/scripts/audit_unwired_pub_fn.py" --selftest 2>&1 | tail -2 &&
+        python3 "$PROJECT_ROOT/scripts/audit_unwired_pub_fn.py" --strict 2>&1 | tail -24; then
+        ok "audit_unwired: 自测通过, 无未接线 syscall 编号, 且无未分类零引用 pub fn"
     else
-        err "audit_unwired: R2 未分发 syscall 编号 (CRITICAL), 或未分类零引用 pub fn / 零引用 pub mod (--strict 阻断)"
+        err "audit_unwired: 自测失败, 或 R2 未分发 syscall 编号 (CRITICAL), 或未分类零引用 pub fn / 零引用 pub mod (--strict 阻断)"
     fi
 else
     audit_leg_missing "unwired_pub_fn" "$PROJECT_ROOT/scripts/audit_unwired_pub_fn.py"

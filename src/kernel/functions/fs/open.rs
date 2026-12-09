@@ -163,6 +163,51 @@ pub fn open_syscall(path_ptr: u64, flags: i32, mode: i32) -> Result<usize, Errno
     }
 }
 
+/// `struct open_how` (Linux `openat2` ABI, `OPEN_HOW_SIZE_VER0 = 24`).
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct OpenHow {
+    flags: u64,
+    mode: u64,
+    resolve: u64,
+}
+
+/// openat2(dirfd, path, how, size) — 可扩展参数的 openat.
+///
+/// SIMPLIFIED: 0.1 仅支持 `OPEN_HOW_SIZE_VER0`（24 字节）与 `resolve == 0`;
+/// `RESOLVE_*` 路径解析约束、扩展结构体字段均未接线, 分别返回 `ENOTSUP` / `EINVAL`;
+/// 需要路径解析约束或扩展字段时扩展本入口. `dirfd` 暂不参与相对解析.
+///
+/// # Errors
+/// - `size != 24` → `EINVAL`
+/// - `resolve != 0` → `ENOTSUP`
+/// - `flags` 超出 `i32` 可表示范围 → `ENOTSUP`; `mode` 超出 `i32` → `EINVAL`
+/// - 用户 `open_how` 不可读 → `EFAULT`; 其余错误与 [`open_syscall`] 相同.
+pub fn openat2_syscall(
+    _dirfd: i32,
+    path_ptr: u64,
+    how_ptr: u64,
+    size: u64,
+) -> Result<usize, Errno> {
+    if size != core::mem::size_of::<OpenHow>() as u64 {
+        return Err(Errno::Einval);
+    }
+    let mut how = OpenHow {
+        flags: 0,
+        mode: 0,
+        resolve: 0,
+    };
+    if !api::read_struct_from_user(how_ptr, &mut how) {
+        return Err(Errno::Efault);
+    }
+    if how.resolve != 0 {
+        return Err(Errno::Enotsup);
+    }
+    let flags = i32::try_from(how.flags).map_err(|_| Errno::Enotsup)?;
+    let mode = i32::try_from(how.mode).map_err(|_| Errno::Einval)?;
+    open_syscall(path_ptr, flags, mode)
+}
+
 // ============================================================================
 // creat
 // ============================================================================
@@ -253,5 +298,12 @@ mod tests {
         let base = linux_o_flags_to_vfs(O_RDONLY);
         let with_extras = linux_o_flags_to_vfs(O_RDONLY | O_EXCL | O_DIRECTORY | O_NOFOLLOW);
         assert_eq!(with_extras, base);
+    }
+
+    /// openat2: 非 VER0 结构体尺寸与不可读 open_how 都必须 fail-closed.
+    #[test]
+    fn openat2_rejects_bad_size_and_unreadable_how() {
+        assert!(matches!(openat2_syscall(0, 0, 0, 0), Err(Errno::Einval)));
+        assert!(matches!(openat2_syscall(0, 0, 0, 24), Err(Errno::Efault)));
     }
 }

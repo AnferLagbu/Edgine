@@ -103,6 +103,26 @@ pub fn faccessat_syscall(
     access_syscall(path_ptr, mode)
 }
 
+/// faccessat2(dirfd, path, mode, flags) — 相对目录 fd 的 access (带 flags).
+///
+/// SIMPLIFIED: 仅支持 `flags == 0`; `AT_EACCESS` / `AT_SYMLINK_NOFOLLOW` 未接线,
+/// 非零 flags 返回 `ENOTSUP`; 需要额外凭证或符号链接语义时扩展本入口.
+///
+/// # Errors
+/// - `flags != 0` → `ENOTSUP`
+/// - 其余错误与 [`faccessat_syscall`] 相同.
+pub fn faccessat2_syscall(
+    dirfd: i32,
+    path_ptr: u64,
+    mode: i32,
+    flags: i32,
+) -> Result<usize, Errno> {
+    if flags != 0 {
+        return Err(Errno::Enotsup);
+    }
+    faccessat_syscall(dirfd, path_ptr, mode, 0)
+}
+
 // ============================================================================
 // unlink
 // ============================================================================
@@ -138,4 +158,19 @@ pub fn unlink_syscall(path_ptr: u64) -> Result<usize, Errno> {
 /// 取当前进程凭证 (历史硬编码 `TEST_PWM` 路径已弃用)。
 fn current_pwm() -> u64 {
     subject::current_raw()
+}
+
+#[cfg(test)]
+mod dp2_access_tests {
+    use super::faccessat2_syscall;
+    use crate::privileged::syscall::Errno;
+
+    /// faccessat2 的未知 flags 必须明确 ENOTSUP, 不静默退化为 faccessat.
+    #[test]
+    fn faccessat2_rejects_unknown_flags() {
+        assert!(matches!(
+            faccessat2_syscall(0, 0, 0, 1),
+            Err(Errno::Enotsup)
+        ));
+    }
 }

@@ -126,6 +126,26 @@ pub fn chmod_syscall(path_ptr: u64, mode: u32) -> Result<usize, Errno> {
     }
 }
 
+/// fchmodat2(dirfd, path, mode, flags) — 相对目录 fd 的 chmod (带 flags).
+///
+/// SIMPLIFIED: 仅支持 `flags == 0`; `AT_SYMLINK_NOFOLLOW` / `AT_EMPTY_PATH`
+/// 未接线, 非零 flags 返回 `ENOTSUP`; 需要符号链接或空路径语义时扩展本入口.
+///
+/// # Errors
+/// - `flags != 0` → `ENOTSUP`
+/// - 其余错误与 [`chmod_syscall`] 相同.
+pub fn fchmodat2_syscall(
+    _dirfd: i32,
+    path_ptr: u64,
+    mode: u32,
+    flags: i32,
+) -> Result<usize, Errno> {
+    if flags != 0 {
+        return Err(Errno::Enotsup);
+    }
+    chmod_syscall(path_ptr, mode)
+}
+
 // ============================================================================
 // fchmod
 // ============================================================================
@@ -160,4 +180,16 @@ pub fn fchmod_syscall(fd: i32, mode: u32) -> Result<usize, Errno> {
 /// 取当前进程凭证 (历史硬编码 `TEST_PWM` 路径已弃用)。
 fn current_pwm() -> u64 {
     subject::current_raw()
+}
+
+#[cfg(test)]
+mod dp2_mode_tests {
+    use super::fchmodat2_syscall;
+    use crate::privileged::syscall::Errno;
+
+    /// fchmodat2 的未知 flags 必须明确 ENOTSUP.
+    #[test]
+    fn fchmodat2_rejects_unknown_flags() {
+        assert!(matches!(fchmodat2_syscall(0, 0, 0, 1), Err(Errno::Enotsup)));
+    }
 }

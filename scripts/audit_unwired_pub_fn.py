@@ -11,7 +11,8 @@ audit_unwired_pub_fn.py — 检测「已实现但未接线」的 pub fn / pub co
 检测项:
   R1 (HIGH):  pub fn 全仓库零调用 (除声明文件自身) 且**未被 T5 甄别分类**
   R1 (INFO):  同上但**已在台账「已分类清单」区块中** (降噪, 零引用事实保留)
-  R2 (CRITICAL): pub const SYS_*/EG_* 在 syscall/types.rs 声明但 dispatch.rs 未分发
+  R2 (CRITICAL): pub const SYS_*/EG_* 在 syscall/types.rs 声明但 dispatch.rs 无符号臂 /
+                 数字臂 / 前置相等特判 (仅 import 或注释不算接线)
   R3 (WARN):  pub mod 子模块 0 引用
   R4 (INFO):  pub struct/enum 全仓库零引用 (核心类型)
 
@@ -243,7 +244,60 @@ def collect_pub_fns(path: Path) -> list[dict]:
     return results
 
 
-def collect_pub_consts_syscall(path: Path) -> list[tuple[str, int]]:
+# syscall 常量名允许大写、数字与下划线; 旧正则 `SYS_[a-z_]+` 只匹配小写,
+# 导致 `types.rs` 的 267 条 `SYS_*` 一条也没有进入 R2, `EG_[A-Z_]+` 又漏掉
+# `EG_DHCPV6_*` 这类带数字的名字. 这里统一为 `[A-Z0-9_]+`.
+SYSCALL_CONST_RE = re.compile(
+    r"^\s*pub\s+const\s+((?:SYS|EG)_[A-Z0-9_]+)\s*:\s*u64\s*=\s*(.*?)\s*;\s*$"
+)
+SYSCALL_NAME_RE = re.compile(r"\b(?:SYS_[A-Z0-9_]+|EG_[A-Z0-9_]+)\b")
+PRIVATE_BASE = 0x4000_0000
+PRIVATE_LEGACY_BASE = PRIVATE_BASE + 0x1000
+
+
+def parse_u64_value(expr: str) -> int | None:
+    """解析常量右侧的简单整数表达式; 无法静态求值则返回 None.
+
+    只覆盖 `0` / `0x...` / `PRIVATE_BASE + N` / `PRIVATE_LEGACY_BASE + N`
+    这类可在源码中静态确定的形态. 私有 ABI 中以 crate 路径引用的常量
+    （如 `edgine_abi::net::EG_*`）不在数字分发臂的可判范围, 返回 None 后
+    仅按符号臂判定, 不伪造读数.
+    """
+    text = expr.strip()
+    if not text:
+        return None
+    m = re.fullmatch(r"(0x[0-9A-Fa-f_]+|\d[\d_]*)", text)
+    if m:
+        return int(m.group(1).replace("_", ""), 0)
+    m = re.fullmatch(
+        r"(?:edgine_abi::linux_syscall::)?(PRIVATE_BASE|PRIVATE_LEGACY_BASE)"
+        r"\s*([+-])\s*(0x[0-9A-Fa-f_]+|\d[\d_]*)",
+        text,
+    )
+    if m:
+        base = PRIVATE_BASE if m.group(1) == "PRIVATE_BASE" else PRIVATE_LEGACY_BASE
+        delta = int(m.group(3).replace("_", ""), 0)
+        return base + delta if m.group(2) == "+" else base - delta
+    return None
+
+
+def parse_syscall_consts(content: str) -> list[dict]:
+    """从 `syscall/types.rs` 文本中解析全部 `pub const SYS_*/EG_*` 声明."""
+    results = []
+    for i, line in enumerate(content.split("\n")):
+        # 常量声明允许行尾注释（如 `PRIVATE_BASE + 597; // EG 私有`）。
+        line = _LINE_COMMENT_RE.sub("", line)
+        m = SYSCALL_CONST_RE.match(line)
+        if m:
+            results.append({
+                "name": m.group(1),
+                "line": i + 1,
+                "value": parse_u64_value(m.group(2)),
+            })
+    return results
+
+
+def collect_pub_consts_syscall(path: Path) -> list[dict]:
     """仅在 syscall/types.rs 中收集 pub const SYS_*/EG_* 声明"""
     if path.name != "types.rs" or "syscall" not in path.parts:
         return []
@@ -251,12 +305,7 @@ def collect_pub_consts_syscall(path: Path) -> list[tuple[str, int]]:
         content = path.read_text(encoding="utf-8", errors="replace")
     except OSError:
         return []
-    results = []
-    for i, line in enumerate(content.split("\n")):
-        m = re.match(r"^\s*pub\s+const\s+(SYS_[a-z_]+|EG_[A-Z_]+)\s*:\s*u64\s*=", line)
-        if m:
-            results.append((m.group(1), i + 1))
-    return results
+    return parse_syscall_consts(content)
 
 
 def collect_pub_mods(path: Path) -> list[tuple[str, int]]:
@@ -430,29 +479,174 @@ def _count_refs_python(name: str, decl_file: Path) -> dict:
     }
 
 
-def is_in_dispatch(name: str, syscall_types_path: Path) -> bool:
-    """检查 SYS_*/EG_* 名称是否被 dispatch 处理
+_BLOCK_COMMENT_RE = re.compile(r"/\*.*?\*/", re.S)
+_LINE_COMMENT_RE = re.compile(r"//[^\n]*")
+_ATTR_RE = re.compile(r"#\[[^\]]*\]", re.S)
+_ARM_GUARD_RE = re.compile(r"\bif\b")
 
-    检查两个 dispatch:
-      - functions/syscall/dispatch.rs (T5-1 迁移后)
-      - privileged/syscall/dispatch.rs (fallback 回退处理)
+
+def strip_rust_comments(text: str) -> str:
+    """去掉 Rust 注释, 保留换行数, 使行号与解析结果仍可对齐.
+
+    R2 的旧实现用 `re.search(name, dispatch_content)` 判接线, 注释里的
+    `SYS_X => ...` 也会被当成分发臂 —— 这正是 `SYS_IO_URING_REGISTER`
+    被“已删除分支”注释掩盖的原因. 解析前必须先去掉注释.
     """
-    # functions dispatch (新派发架构)
-    functions_dispatch = FUNCTIONS_DIR / "syscall" / "dispatch.rs"
-    # privileged dispatch (fallback 回退处理)
-    privileged_dispatch = PRIVILEGED_DIR / "syscall" / "dispatch.rs"
+    text = _BLOCK_COMMENT_RE.sub(lambda m: "\n" * m.group(0).count("\n"), text)
+    return _LINE_COMMENT_RE.sub("", text)
 
-    for dispatch_path in (functions_dispatch, privileged_dispatch):
+
+def _is_pattern_line(line: str) -> bool:
+    """判断某行是否可能是 match 臂 pattern 的续行.
+
+    只放行标识符 / `::` / `|` / 数字 / 下划线 / 括号等 pattern 字符,
+    遇到语句、花括号、赋值号即停止向上回溯, 避免把上一条臂的函数体
+    误并进当前 pattern.
+    """
+    text = line.strip()
+    if not text:
+        return False
+    while text.startswith("#["):
+        end = text.find("]")
+        if end < 0:
+            return False
+        text = text[end + 1:].strip()
+    if not text:
+        return True
+    if "=>" in text:
+        text = text.split("=>", 1)[0].strip()
+    text = text.rstrip("{").strip()
+    if any(ch in text for ch in ";=}{"):
+        return False
+    if re.search(r"\b(?:let|if|else|match|return|Some|Ok|Err)\b", text):
+        return False
+    return bool(re.fullmatch(r"[A-Za-z0-9_:|&#\.\s\(\)\[\],\*\-]+", text))
+
+
+def _pattern_before_arrow(lines: list[str], idx: int) -> str:
+    """提取 `=>` 所在臂的 pattern, 支持 `SYS_A | SYS_B` 跨行折行."""
+    parts = [lines[idx].split("=>", 1)[0]]
+    j = idx - 1
+    while j >= 0 and "=>" not in lines[j] and _is_pattern_line(lines[j]):
+        parts.insert(0, lines[j])
+        j -= 1
+    return "\n".join(parts)
+
+
+def _syscall_match_line_ranges(text: str) -> list[tuple[int, int]]:
+    """返回 `match num { ... }` 的行号范围, 用于只数字臂识别.
+
+    不能把全仓所有 `0 =>` 都当 syscall 分发臂: `privileged/syscall/dispatch.rs`
+    的进程分支里有 `0 => Errno::Esrch...` 这种 pid 匹配; 若把 `0` 也计入,
+    `SYS_READ`（编号 0）就会被假接线. 因此数字臂只认被 `match num` /
+    `match syscall_num` 包住的块.
+    """
+    ranges = []
+    for m in re.finditer(r"\bmatch\b", text):
+        brace = text.find("{", m.end())
+        if brace < 0:
+            continue
+        expr = text[m.end():brace].strip()
+        if not re.fullmatch(r"(?:Some\()?\s*(?:num|syscall_num|nr|syscall_number)\s*\)?", expr):
+            continue
+        depth = 0
+        end = None
+        for p in range(brace, len(text)):
+            if text[p] == "{":
+                depth += 1
+            elif text[p] == "}":
+                depth -= 1
+                if depth == 0:
+                    end = p
+                    break
+        if end is not None:
+            start_line = text.count("\n", 0, m.start()) + 1
+            end_line = text.count("\n", 0, end) + 1
+            ranges.append((start_line, end_line))
+    return ranges
+
+
+def _numeric_arm_values(pattern: str) -> set[int]:
+    """从纯数字 pattern 中提取编号; 含符号/守卫的 pattern 不计数字臂."""
+    text = _ATTR_RE.sub(" ", pattern)
+    text = _ARM_GUARD_RE.split(text, maxsplit=1)[0].strip()
+    if not re.fullmatch(
+        r"(?:0x[0-9A-Fa-f_]+|\d[\d_]*)(?:\s*\|\s*(?:0x[0-9A-Fa-f_]+|\d[\d_]*))*",
+        text,
+    ):
+        return set()
+    return {
+        int(tok.replace("_", ""), 0)
+        for tok in re.findall(r"0x[0-9A-Fa-f_]+|\d[\d_]*", text)
+    }
+
+
+def parse_dispatch_surface(text: str) -> dict:
+    """解析分发文件中的三类接线证据.
+
+    - `symbols`: `SYS_READ => ...` / `SYS_A | SYS_B => ...` 的符号臂;
+    - `numbers`: `match num { 42 => ... }` 的数字臂;
+    - `equality`: `syscall_num == SYS_RT_SIGRETURN` 这类前置特判.
+
+    仅 import / 注释 / 日志文本不算接线; 这是旧实现 `re.search` 的假阳性面.
+    """
+    cleaned = strip_rust_comments(text)
+    lines = cleaned.split("\n")
+    ranges = _syscall_match_line_ranges(cleaned)
+    surface = {"symbols": set(), "numbers": set(), "equality": set()}
+
+    for idx, line in enumerate(lines):
+        if "=>" not in line:
+            continue
+        pattern = _pattern_before_arrow(lines, idx)
+        pattern = _ATTR_RE.sub(" ", pattern)
+        pattern = _ARM_GUARD_RE.split(pattern, maxsplit=1)[0]
+        names = set(SYSCALL_NAME_RE.findall(pattern))
+        if names:
+            surface["symbols"].update(names)
+            continue
+        if any(start <= idx + 1 <= end for start, end in ranges):
+            surface["numbers"].update(_numeric_arm_values(pattern))
+
+    for m in re.finditer(
+        r"\b(?:num|syscall_num|nr|syscall_number)\s*==\s*"
+        r"(?:[A-Za-z_][\w:]*::)?((?:SYS|EG)_[A-Z0-9_]+)",
+        cleaned,
+    ):
+        surface["equality"].add(m.group(1))
+    for m in re.finditer(
+        r"((?:SYS|EG)_[A-Z0-9_]+)\s*==\s*"
+        r"(?:[A-Za-z_][\w:]*::)?(?:num|syscall_num|nr|syscall_number)\b",
+        cleaned,
+    ):
+        surface["equality"].add(m.group(1))
+    return surface
+
+
+def collect_dispatch_surface() -> dict:
+    """读取两侧 dispatch 文件并合并接线证据."""
+    surface = {"symbols": set(), "numbers": set(), "equality": set()}
+    for dispatch_path in (
+        FUNCTIONS_DIR / "syscall" / "dispatch.rs",
+        PRIVILEGED_DIR / "syscall" / "dispatch.rs",
+    ):
         if not dispatch_path.exists():
             continue
         try:
             content = dispatch_path.read_text(encoding="utf-8", errors="replace")
         except OSError:
             continue
-        # 名称必须出现 (use 导入 或 match arm)
-        if re.search(rf"\b{name}\b", content):
-            return True
-    return False
+        parsed = parse_dispatch_surface(content)
+        for key in surface:
+            surface[key].update(parsed[key])
+    return surface
+
+
+def is_in_dispatch(name: str, value: int | None, surface: dict) -> bool:
+    """检查 `SYS_*/EG_*` 是否有符号臂、数字臂或前置相等特判."""
+    if name in surface["symbols"] or name in surface["equality"]:
+        return True
+    return value is not None and value in surface["numbers"]
 
 
 # ────────────────────────────────────────────────────────────────────────
@@ -492,6 +686,12 @@ def scan_tree() -> dict:
     # 裁定五 / B09-21: 「已分类清单」数据源 (fail-closed ⇒ 失败即空集)
     classified_set, classified_status = load_classified_set()
     stats["r1_classified_downgraded"] = 0
+
+    # R2 的分发面只解析一次: 符号臂 / 数字臂 / 前置相等特判.
+    dispatch_surface = collect_dispatch_surface()
+    stats["dispatch_symbols"] = len(dispatch_surface["symbols"])
+    stats["dispatch_numbers"] = len(dispatch_surface["numbers"])
+    stats["dispatch_equalities"] = len(dispatch_surface["equality"])
 
     if not KERNEL_DIR.exists():
         return {
@@ -552,14 +752,15 @@ def scan_tree() -> dict:
                     })
 
             # R2: SYS_*/EG_* 未接线检测
-            for name, line_no in collect_pub_consts_syscall(path):
+            for const in collect_pub_consts_syscall(path):
                 stats["syscall_consts_scanned"] += 1
-                if not is_in_dispatch(name, path):
+                if not is_in_dispatch(const["name"], const["value"], dispatch_surface):
                     issues["R2_unwired_syscall"].append({
                         "severity": "CRITICAL",
-                        "name": name,
+                        "name": const["name"],
+                        "value": const["value"],
                         "file": str(path.relative_to(ROOT)),
-                        "line": line_no,
+                        "line": const["line"],
                     })
                 else:
                     stats["syscall_consts_dispatched"] += 1
@@ -691,12 +892,83 @@ def format_report(result: dict) -> str:
     return "\n".join(lines)
 
 
+def _selftest() -> int:
+    """内置夹具自测: 覆盖符号臂、数字臂、相等特判与三类假阳性.
+
+    负控制必须能抓住“声明但无臂”：
+      - `SYS_READ` 只在 `match pid { 0 => ... }` 中出现, 不能被当数字臂;
+      - `SYS_PWRITE64` 只被 import, 不能算接线;
+      - `SYS_ACCEPT4` 只在注释里出现, 不能算接线.
+    """
+    types_fixture = """
+pub const SYS_READ: u64 = 0;
+pub const SYS_WRITE: u64 = 1;
+pub const SYS_PWRITE64: u64 = 18;
+pub const SYS_RT_SIGRETURN: u64 = 15;
+pub const SYS_OPENAT2: u64 = 437;
+pub const SYS_FUTEX: u64 = 202;
+pub const EG_DHCPV6_GET_POLICY: u64 = edgine_abi::dhcpv6::EG_DHCPV6_GET_POLICY;
+pub const SYS_ACCEPT4: u64 = 288;
+"""
+    dispatch_fixture = """
+use crate::types::{SYS_READ, SYS_PWRITE64};
+
+fn dispatch(num: u64, pid: u64, syscall_num: u64) {
+    match pid {
+        0 => 0,
+        _ => 1,
+    }
+    match num {
+        SYS_WRITE
+            | SYS_OPENAT2
+            | EG_DHCPV6_GET_POLICY => 1,
+        202 => 2,
+        _ => 3,
+    }
+    let _ = syscall_num == crate::types::SYS_RT_SIGRETURN;
+    // SYS_ACCEPT4 => 0,
+}
+"""
+    consts = parse_syscall_consts(types_fixture)
+    surface = parse_dispatch_surface(dispatch_fixture)
+    missing = {
+        c["name"] for c in consts
+        if not is_in_dispatch(c["name"], c["value"], surface)
+    }
+    checks = [
+        ("常量采集覆盖大写与数字名字", len(consts) == 8,
+         f"实测 {len(consts)} 条"),
+        ("符号臂多行折行", "SYS_WRITE" not in missing and "SYS_OPENAT2" not in missing,
+         f"missing={sorted(missing)}"),
+        ("EG_ 数字后缀", "EG_DHCPV6_GET_POLICY" not in missing,
+         f"missing={sorted(missing)}"),
+        ("match num 数字臂", "SYS_FUTEX" not in missing, f"missing={sorted(missing)}"),
+        ("相等前置特判", "SYS_RT_SIGRETURN" not in missing, f"missing={sorted(missing)}"),
+        ("match pid 的 0 不冒充 SYS_READ", "SYS_READ" in missing,
+         f"missing={sorted(missing)}"),
+        ("仅 import 不算接线", "SYS_PWRITE64" in missing,
+         f"missing={sorted(missing)}"),
+        ("注释里的臂不算接线", "SYS_ACCEPT4" in missing,
+         f"missing={sorted(missing)}"),
+    ]
+    ok = True
+    for label, cond, detail in checks:
+        print(f"  [{'OK' if cond else 'FAIL'}] {label} ({detail})")
+        ok = ok and cond
+    print(f"自测: {sum(1 for _, c, _ in checks if c)}/{len(checks)} 通过")
+    return 0 if ok else 1
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Edgine 死代码 / 未接线审计")
     parser.add_argument("--strict", action="store_true",
                         help="HIGH/WARN 也退出 1 (默认仅 CRITICAL 退出 1)")
     parser.add_argument("--json", action="store_true", help="输出 JSON 报告")
+    parser.add_argument("--selftest", action="store_true", help="运行内置夹具自测后退出")
     args = parser.parse_args()
+
+    if args.selftest:
+        return _selftest()
 
     result = scan_tree()
 
