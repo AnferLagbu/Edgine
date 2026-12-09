@@ -268,7 +268,7 @@ BIOS 与 UEFI 是两条不同的固件交付路径，故 [uefi_boot_test.sh](../
 | 仅 PL011 UART | 串口必须是 `arm,pl011`（ARM PrimeCell）；其他 IP（如 8250 / `snps,dw-apb-uart`）需另写驱动 | [uart.rs](../../src/kernel/privileged/arch/aarch64/uart.rs) |
 | DRAM 基址固定 `0x40000000` | 装载地址 `0x40080000` 是 `text_offset` 与 DRAM 基址的组合产物；基址不同需改链接脚本、引导页表与装载地址 | [aarch64.ld](../../src/kernel/privileged/link/aarch64.ld) |
 | DRAM 窗口上限 512 MiB | 引导页表只映射 `[0x4000_0000, 0x8000_0000)`，更大内存需扩表 | [mmu.rs](../../src/kernel/privileged/arch/aarch64/mmu.rs) |
-| 多核依赖 PSCI 与 EL1 入场 | SMP 已实现（PSCI `CPU_ON` 逐核上线）；但 AP 入口只接受 EL1，若固件把 AP 投递到 EL2 则会被判为非法异常级而放弃该核 | [smp_init.rs](../../src/kernel/privileged/arch/aarch64/smp_init.rs) / [start.S](../../src/kernel/privileged/boot/aarch64/start.S) |
+| 多核依赖 PSCI 与 EL1 入场 | QEMU SMP 已通（PSCI `CPU_ON` 逐核上线）；真机与 RT-002 偶发挂起未关闭；AP 入口只接受 EL1，若固件把 AP 投递到 EL2 则会被判为非法异常级而放弃该核 | [smp_init.rs](../../src/kernel/privileged/arch/aarch64/smp_init.rs) / [start.S](../../src/kernel/privileged/boot/aarch64/start.S) |
 | 需具备 distro boot 能力的 U-Boot | 介质依赖 `sysboot` / `booti`；无 U-Boot 的裸板需自备装载器并保证经 `x0` 传入合规 DTB | [make_boot_medium.sh](../../scripts/make_boot_medium.sh) |
 
 x86_64 侧无 DTB 契约，由 GRUB2 经 multiboot2 装载，真机仅需目标机支持 BIOS/UEFI 从 USB 或光驱引导。

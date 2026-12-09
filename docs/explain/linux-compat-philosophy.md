@@ -4,16 +4,16 @@
 
 ## 一、三层策略
 
-### 1. 对外接口层 — 保持 Linux 兼容
+### 1. 对外接口层 — 保持 Linux 兼容（目标口径）
 
-对外暴露给用户态的接口遵循 Linux/POSIX 标准，确保生态兼容性：
+对外暴露给用户态的接口以 Linux/POSIX 标准为目标；**0.1 只宣称证据链覆盖的子集**，完整语义与覆盖边界见 `docs/plan/v0.1-claim-ledger.md`：
 
 - **syscall 编号**：Linux 标准调用直接使用 Linux x86_64 原始编号（0-299 起，实测延伸至该区间之外的真实 Linux 号，如 `name_to_handle_at=303`、`setns=308`）；**≥400 全为 Edgine 私有**，并按功能分区预留扩展空间。分区表的**唯一事实源**是 `src/kernel/privileged/syscall/types.rs` 的段注释，本文**不复抄**段表（复抄即制造第二个会漂移的事实源）
-- **文件系统接口**：/proc、/sys、/dev 遵循 Linux 标准格式，用户态工具（free/top/ps）可直接运行
-- **ELF 格式**：支持 Linux ELF 二进制，PT_INTERP 检测并改写动态链接器路径
-- **信号语义**：与 POSIX/Linux 一致（kill/sigaction/sigaltstack）
-- **socket 接口**：AF_INET/AF_UNIX/AF_INET6 遵循 POSIX 标准
-- **文件锁**：flock/POSIX record locks 遵循标准语义
+- **文件系统接口**：procfs/devfs 已有实现；`free/top/ps` 等用户态工具的直接运行未在 0.1 证据链中验证
+- **ELF 格式**：支持 Linux ELF 二进制，PT_INTERP 检测并加载动态链接器；已验证 glibc/musl hello、pthread、dlopen 定向探针
+- **信号语义**：核心路径已实现（kill/sigaction/sigaltstack）；完整 POSIX 语义矩阵未验证
+- **socket 接口**：AF_INET 基本路径已通；AF_UNIX/AF_INET6 与边界语义未完整验证
+- **文件锁**：flock/POSIX record locks 部分实现；完整锁语义未在 0.1 证据链中验收，0.1 不宣称完整一致
 
 **理由**：ABI 兼容是获得生态的最低成本路径。syscall 编号是 ABI 约定，不是内核实现细节。
 
@@ -64,7 +64,7 @@ Linux 验证过的成熟算法和设计模式可以在 Edgine 中使用：
 
 | 类型 | 决策 | 示例 |
 |------|------|------|
-| 已实现的 Linux 功能 | ✅ 保留 | EEVDF、epoll、futex、namespace |
+| 已实现的 Linux 功能 | ✅ 保留 | EEVDF、futex；epoll 基本路径与超时（R1-2）；namespace 未验证 |
 | 定义但未实现的标志位 | ❌ 移除 | MADV_COLD、MADV_SOFT_OFFLINE、MADV_MERGEABLE |
 | 定义但未实现的接口 | ❌ 移除或返回 EINVAL | MADV_DONTFORK、MADV_POPULATE_READ/WRITE |
 

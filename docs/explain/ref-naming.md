@@ -8,7 +8,7 @@
 
 edgine 工程哲学的 3 个核心信条：(1) 不盲从任何 OS，包括 Linux，必要才参考业界惯例；(2) 直接实现 Linux ABI 以获得最大兼容性，内核内部实现保持 Rust 纯净；(3) 务实而非教条，工具链用现成（GCC/LLVM），libc 复用 glibc/musl，不重造轮子。
 
-edgine 内核 100% Rust（privileged unsafe + functions safe），但 ABI 层面直接兼容 Linux。学 Asterinas 路线：内核实现与 ABI 兼容性不冲突，syscall 编号是 ABI 约定而非内核实现细节。
+edgine 自有内核代码 100% Rust（privileged unsafe + functions safe），ABI 层面直接采用 Linux syscall 编号。学 Asterinas 路线：内核实现与 ABI 兼容性不冲突，syscall 编号是 ABI 约定而非内核实现细节。**0.1 不宣称完整 ABI 兼容**，证据边界见 §七与 `docs/plan/v0.1-claim-ledger.md`。
 
 ## 二、命名规则（NetBSD 风格中性）
 
@@ -75,7 +75,7 @@ pub const EG_FW_LOAD: u64 = 730;
 
 ### 关键认知
 
-3 个关键认知澄清：(1) Asterinas 已验证"内核 100% Rust + ABI 完全兼容 Linux"可行；(2) syscall 编号是 ABI 约定，不影响内核内部 Rust 实现；(3) 直接 ABI 比翻译层更简单、更可靠。
+3 个关键认知澄清：(1) Asterinas 展示了“内核 100% Rust + 直接 Linux ABI”的路线可行性，不等于 Edgine 已证明完整兼容；(2) syscall 编号是 ABI 约定，不影响内核内部 Rust 实现；(3) 直接 ABI 比翻译层更简单、更可靠。
 
 业界对照：Asterinas 直接使用 Linux 编号（240+ syscall）/ Redox 使用自有编号但生态有限 / FreeBSD linuxulator 需要翻译层。
 
@@ -95,13 +95,13 @@ pub const EG_FW_LOAD: u64 = 730;
 
 直接使用 glibc 或 musl，不派生。Linux 二进制自带 glibc 依赖，直接提供 glibc 运行时；Edgine 原生程序可用 musl 静态编译；不需要 edgine_libc 派生。
 
-直接 ABI 兼容意味着不需要自定义 libc。Linux 的 glibc/musl 在 Edgine 上直接运行，因为 syscall 编号一致。
+直接 ABI 兼容的机制是不需要自定义 libc：已接入的 glibc/musl 探针按 Linux 编号直接运行；全量应用覆盖见 §七证据边界。
 
 ## 六、Linux 应用兼容（直接 ABI）
 
 ### 设计（学 Asterinas）
 
-直接 ABI 兼容，无需翻译层。(1) 实现 Linux syscall 接口（编号一致）；(2) 提供 Linux 标准文件系统（ext2/procfs/devfs）；(3) 支持 Linux ELF 格式（PT_INTERP 直接加载 ld-linux.so）。
+直接 ABI 兼容（syscall 编号与 ELF 装载直连，无翻译层；覆盖边界见 §七）。(1) 实现 Linux syscall 接口（编号一致）；(2) **procfs/devfs 已验证**；ext2 后端已注册，但 0.1 证据链未覆盖真实挂载/读写；(3) 支持 Linux ELF 格式（PT_INTERP 检测并加载 ld-linux.so，已验证 hello/pthread/dlopen 定向探针）。
 
 ### 关键设计点
 
@@ -115,7 +115,7 @@ pub const EG_FW_LOAD: u64 = 730;
 
 ### 直接 ABI 兼容性
 
-直接 Linux ABI 的预期兼容性。Linux 静态二进制（glibc）~95% / Linux 静态二进制（musl）~98% / Linux 动态二进制（glibc）~90% / Linux 动态二进制（musl）~95% / POSIX 软件 100% / macOS 二进制 0% / BSD 二进制 ~30-50%。
+**0.1 不提供兼容性百分比。** 证据链只覆盖：G1 外部静态 musl 单线程程序（x86_64/QEMU，`docs/report/g1-external-static-musl-release-evidence.md`）；T7 静态/动态 musl hello；D7 glibc 定向探针（hello/pthread/dlopen）。静态 glibc 全量、动态 musl 全量、POSIX 软件 100%、python3/nginx/coreutils/bash 等应用矩阵均**未验证**，不得作为发布宣称；完整 Linux 应用兼容是目标，不是已证实结论。
 
 ### 永久不兼容的
 
@@ -147,19 +147,19 @@ Phase D 任务优先序（直接 ABI 路径）。D1 网络栈收尾（已完成�
 
 ### 一句话定位
 
-edgine 工程定位：edgine = 100% Rust 内核 + 直接 Linux ABI + 中性命名。内核内部实现保持 Rust 纯净，ABI 层面完全兼容 Linux，实现 Asterinas 级别的应用兼容性。
+edgine 工程定位：edgine = 自有内核代码 100% Rust + 直接 Linux syscall 编号 + 中性命名。0.1 只宣称证据链覆盖的子集（G1/T7/D7）；完整 Linux 应用兼容与 Asterinas 级别兼容性是目标，不是已证实结论。
 
 ## 附录 A: 业界对照表（修订）
 
 ### 业界 12 个 OS 对照
 
-业界 OS 在 syscall 编号/命名/libc/跑 Linux 二进制 4 维度对照：Linux/自己一套/ld-linux-*.so.2/glibc/99%；Asterinas/直接 Linux ABI/ld-linux-*.so.2/glibc/95%+；macOS/错开/dyld/libSystem/0%；FreeBSD/BSD 标准/ld-elf.so.1/BSD libc/~30%；NetBSD/BSD 标准/ld.elf_so/BSD libc/0%；OpenBSD/BSD 标准/ld.so/BSD libc/0%；Android/自有/linker64/Bionic/0%；Fuchsia/自有/fd.vmo/libmoneta/0%；Redox/自有/relibc/relibc/0%；edgine/直接 Linux ABI/ld-linux-*.so.2/glibc/90%+。
+业界 OS 在 syscall 编号/命名/libc/跑 Linux 二进制 4 维度对照（外部数据，未在本仓复跑，仅作路线参考）：Linux/自己一套/ld-linux-*.so.2/glibc/99%；Asterinas/直接 Linux ABI/ld-linux-*.so.2/glibc/95%+；macOS/错开/dyld/libSystem/0%；FreeBSD/BSD 标准/ld-elf.so.1/BSD libc/~30%；NetBSD/BSD 标准/ld.elf_so/BSD libc/0%；OpenBSD/BSD 标准/ld.so/BSD libc/0%；Android/自有/linker64/Bionic/0%；Fuchsia/自有/fd.vmo/libmoneta/0%；Redox/自有/relibc/relibc/0%；edgine/直接 Linux ABI/ld-linux-*.so.2/glibc/未验证（不提供百分比）。
 
 ## 附录 B: 兼容性测试用例（修订）
 
 ### 直接 ABI 测试用例
 
-直接 ABI 兼容性测试。Linux 静态 coreutils ls/cat/ls 100% / Linux 静态 bash 100% / Linux 动态 python3 90% / Linux 动态 nginx 95% / Alpine 静态 busybox 100%。
+直接 ABI 兼容性测试（0.1 证据链）：G1 静态 musl 单线程（x86_64/QEMU）通过；T7 静态/动态 musl hello 通过；D7 glibc hello/pthread/dlopen 定向探针通过。coreutils/bash/python3/nginx/busybox 的百分比读数未在 0.1 证据链中复跑，已删除；需要时按固定镜像/命令另立验收。
 
 ## 维护规则
 
