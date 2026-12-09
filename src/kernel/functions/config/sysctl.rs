@@ -191,7 +191,7 @@ pub fn sysctl_register(
     let mut entry = SysctlEntry::empty();
     entry.name = name;
     entry.kind = kind;
-    let _ = entry.write(initial);
+    entry.write(initial)?;
     for slot in guard.iter_mut() {
         if slot.is_none() {
             *slot = Some(entry);

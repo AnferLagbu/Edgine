@@ -526,14 +526,18 @@ impl Scheduler {
 
     /// 初始化调度器: 建立 0 号核运行队列与 idle 任务, 并创建 init 进程
     pub fn init(&self) {
-        let _ = init_per_cpu_sched(0);
+        if !init_per_cpu_sched(0) {
+            crate::klog_err!(Process, "scheduler: per-CPU runqueue init failed");
+        }
 
         self.initialized.store(true, Ordering::SeqCst);
 
         // 先建立本核 idle 任务, 再建立 init: idle 是 `schedule()` 在本地无候选
         // 任务时的最后兜底, 必须在任何其它任务可能被调度之前就绪.
         // (创建失败时本核 idle 缺席, `schedule()` 在无候选任务时仍会返回 None.)
-        let _ = self.init_per_cpu_idle(0);
+        if self.init_per_cpu_idle(0).is_none() {
+            crate::klog_warn!(Process, "scheduler: per-CPU idle task creation failed");
+        }
 
         let init_pid = self.create_process("init", None, 0);
         if let Some(pid) = init_pid {

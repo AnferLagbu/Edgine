@@ -347,6 +347,7 @@ mod e1000_impl {
     /// 校验 BAR0 为 MMIO → 使能 `MEMORY_SPACE` / `BUS_MASTER` → 映射 MMIO →
     /// 读 MAC → 初始化硬件 → 注册.
     pub(crate) fn e1000_net_registration() -> Option<NetDeviceRegistration> {
+        // 忽略理由：pci::init 返回已枚举设备数（usize），0 是合法“无设备”，无错误通道。
         let _ = pci::init();
         let devices = pci::scan_all_buses();
         let dev = devices

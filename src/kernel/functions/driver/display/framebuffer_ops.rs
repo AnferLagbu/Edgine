@@ -104,9 +104,14 @@ impl FramebufferOps for StandardFramebufferOps {
 /// 注册帧缓冲绘图策略到 privileged (crate root 编排调用)
 ///
 /// 时序硬约束: 必须早于 `privileged::driver::init_all()` (见模块文档).
-/// 重复注册返回 `Err`, 启动期只应调用一次, 故忽略返回值.
+/// 重复注册返回 `Err`; 启动期只应调用一次, 失败仅记录告警不阻断启动.
 pub fn init_render_policy() {
-    let _ = crate::privileged::driver::register_framebuffer_ops(&STANDARD_FRAMEBUFFER_OPS);
+    if crate::privileged::driver::register_framebuffer_ops(&STANDARD_FRAMEBUFFER_OPS).is_err() {
+        crate::privileged::klog_warn!(
+            Driver,
+            "framebuffer ops registration failed (already registered)"
+        );
+    }
 }
 
 // ============================================================================

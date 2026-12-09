@@ -92,7 +92,10 @@ pub extern "C" fn vfs_mount_internal(path: *const u8, fs_name: *const u8) -> i32
             KernelError::NotInitialized.as_i32()
         };
     };
-    let _ = fs.fs_init();
+    if fs.fs_init().is_err() {
+        crate::privileged::klog_warn!(FS, "filesystem '{}' init failed; mount refused", fs_name);
+        return KernelError::Io.as_i32();
+    }
     if fs.fs_mount(path).is_err() {
         return KernelError::Io.as_i32();
     }

@@ -756,11 +756,14 @@ pub fn sendmsg_syscall(fd: i32, msg_ptr: u64, flags: i32) -> Result<usize, Errno
             let pid: u64 = u64::from(crate::privileged::proc::process_get_current_pid());
             let uid: u64 = u64::from(crate::privileged::sgeg::get_current_uid());
             let gid: u64 = u64::from(crate::privileged::sgeg::get_current_gid());
-            let _ = api::write_u64_to_user(msg_control_ptr, 28u64);
-            let _ = api::write_u64_to_user(msg_control_ptr + 8, (2u64 << 32) | 1u64);
-            let _ = api::write_u64_to_user(msg_control_ptr + 16, (pid << 32) | uid);
-            let _ = api::write_u64_to_user(msg_control_ptr + 24, gid);
-            let _ = api::write_u64_to_user(msg_ptr + 40, 28u64);
+            if !api::write_u64_to_user(msg_control_ptr, 28u64)
+                || !api::write_u64_to_user(msg_control_ptr + 8, (2u64 << 32) | 1u64)
+                || !api::write_u64_to_user(msg_control_ptr + 16, (pid << 32) | uid)
+                || !api::write_u64_to_user(msg_control_ptr + 24, gid)
+                || !api::write_u64_to_user(msg_ptr + 40, 28u64)
+            {
+                return Err(Errno::Efault);
+            }
         }
         // 解析 cmsg 头序列处理 SCM_RIGHTS
         let mut coff = 0;
@@ -852,14 +855,17 @@ pub fn recvmsg_syscall(fd: i32, msg_ptr: u64, flags: i32) -> Result<usize, Errno
         && let Some(cred) = uds::uds_peer_creds(idx)
     {
         // 写回 SCM_CREDENTIALS cmsghdr + 12 字节凭据 (与 send 路径相同编码)
-        let _ = api::write_u64_to_user(msg_control_ptr, 28u64);
-        let _ = api::write_u64_to_user(msg_control_ptr + 8, (2u64 << 32) | 1u64);
-        let _ = api::write_u64_to_user(
-            msg_control_ptr + 16,
-            (u64::from(cred.pid) << 32) | u64::from(cred.uid),
-        );
-        let _ = api::write_u64_to_user(msg_control_ptr + 24, u64::from(cred.gid));
-        let _ = api::write_u64_to_user(msg_ptr + 40, 28u64);
+        if !api::write_u64_to_user(msg_control_ptr, 28u64)
+            || !api::write_u64_to_user(msg_control_ptr + 8, (2u64 << 32) | 1u64)
+            || !api::write_u64_to_user(
+                msg_control_ptr + 16,
+                (u64::from(cred.pid) << 32) | u64::from(cred.uid),
+            )
+            || !api::write_u64_to_user(msg_control_ptr + 24, u64::from(cred.gid))
+            || !api::write_u64_to_user(msg_ptr + 40, 28u64)
+        {
+            return Err(Errno::Efault);
+        }
     }
     if let Some(idx) = unix_idx {
         let st = uds::uds_sock_type(idx).map_err(uds_errno)?;

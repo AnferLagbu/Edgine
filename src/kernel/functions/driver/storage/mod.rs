@@ -463,6 +463,7 @@ fn remove_stale_controllers(devices: &[crate::privileged::pci::PciDevice]) {
             continue;
         }
         for &drive in &r.drives {
+            // 忽略理由：热插拔注销按设备号幂等，已注销时返回 false 无副作用。
             let _ = unregister_block(drive);
         }
         r.installed = false;
@@ -647,6 +648,7 @@ fn ahci_port_poll() {
 
         let mut to_clear: Vec<usize> = Vec::new();
         for (pi, port_num, drive) in changes.removed {
+            // 忽略理由：热插拔注销按设备号幂等，已注销时返回 false 无副作用。
             let _ = unregister_block(drive);
             let location = DeviceLocation {
                 bus_type: BusType::Sata,
@@ -801,14 +803,21 @@ pub fn storage_init() {
     // MSI-X 分发契约注册 (DECISION-K 模式): privileged ISR handler 排空
     // privileged 注册表后转发 functions 注册表。先于任何 enable_msix 调用,
     // 保证中断投递时分发回调已就位 (OnceLock set-once, 重复注册 fail-quiet)。
-    let _ = crate::privileged::driver::storage::nvme_register_functions_msix_dispatch(
-        nvme_msix_dispatch,
-    );
+    if crate::privileged::driver::storage::nvme_register_functions_msix_dispatch(nvme_msix_dispatch)
+        .is_err()
+    {
+        slog_warn!(
+            Driver,
+            "storage_init: NVMe MSI-X dispatch already registered"
+        );
+    }
 
     // Step 2: 注册热插拔重枚举回调 (DECISION-K 模式)。privileged 在分发每个
     // 热插拔事件给监听器之前调用它, 触发 `storage_rescan` 增量重扫总线,
     // 保证监听器看到的 EGDF 块设备表与最新总线状态一致。
-    let _ = register_reenum_hook(storage_reenum_hook);
+    if register_reenum_hook(storage_reenum_hook).is_err() {
+        slog_warn!(Driver, "storage_init: reenum hook already registered");
+    }
 
     // Step 2b: 注册 AHCI 端口级热插拔轮询回调 (DECISION-K 模式)。SATA 端口
     // 插拔不产生 PCIe 热插拔事件, 由 functions 读 PxSSTS 周期检测。

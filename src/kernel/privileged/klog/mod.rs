@@ -532,6 +532,7 @@ pub fn klog_broadcast_bytes(b: &[u8]) {
 /// (顺序不可互换: 首条 `klog_output` 写出前必须已有 sink).
 pub fn klog_register_defaults() {
     static SERIAL: SerialSink = SerialSink;
+    // 忽略理由：默认 sink 仅注册一次；失败时日志系统尚无 sink，无法再以日志报告。
     // SAFETY: SERIAL 是 'static.
     let _ = unsafe { klog_register_sink(&SERIAL) };
 }

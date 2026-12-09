@@ -989,10 +989,13 @@ pub fn sys_boot_install(disk_id: u32) -> i64 {
     write_le32(&mut cfg, 4, BOOT_PART_SECTORS);
     cfg[510] = 0x55;
     cfg[511] = 0xAA;
-    let _ = crate::privileged::driver::hdd_write_sector(
+    if crate::privileged::driver::hdd_write_sector(
         crate::privileged::glue::low_u8_from_u32(disk_id),
         2046,
         &cfg,
-    );
+    ) < 0
+    {
+        return Errno::Eio.as_ret();
+    }
     0
 }

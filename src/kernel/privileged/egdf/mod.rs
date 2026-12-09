@@ -1227,7 +1227,13 @@ pub fn egdf_register_driver(
     irq: Option<u8>,
     mut driver: Box<dyn Driver>,
 ) -> u32 {
-    let _ = driver.init();
+    let state = match driver.init() {
+        Ok(()) => DeviceState::Ready,
+        Err(e) => {
+            crate::klog_warn!(Driver, "EGDF driver '{}' init failed: {}", name, e);
+            DeviceState::Failed
+        }
+    };
     let raw = Box::into_raw(driver);
     let obj = Box::new(DriverObject { ptr: raw });
     let obj_ptr = Box::into_raw(obj).cast::<u8>();
@@ -1236,7 +1242,7 @@ pub fn egdf_register_driver(
         id,
         name,
         proto,
-        state: DeviceState::Ready,
+        state,
         io_base,
         irq,
         driver_data: obj_ptr,
@@ -1261,7 +1267,13 @@ pub fn egdf_register_driver_with_ops(
     mut driver: Box<dyn Driver>,
     ops: EGDFOps,
 ) -> u32 {
-    let _ = driver.init();
+    let state = match driver.init() {
+        Ok(()) => DeviceState::Ready,
+        Err(e) => {
+            crate::klog_warn!(Driver, "EGDF driver '{}' init failed: {}", name, e);
+            DeviceState::Failed
+        }
+    };
     let raw = Box::into_raw(driver);
     let obj = Box::new(DriverObject { ptr: raw });
     let obj_ptr = Box::into_raw(obj).cast::<u8>();
@@ -1270,7 +1282,7 @@ pub fn egdf_register_driver_with_ops(
         id,
         name,
         proto,
-        state: DeviceState::Ready,
+        state,
         io_base,
         irq,
         driver_data: obj_ptr,
@@ -1309,9 +1321,15 @@ pub fn egdf_init_all() {
     let mut devices = EGDF_DEVICES.lock();
     for dev in devices.iter_mut() {
         if dev.state == DeviceState::Uninit && dev.driver_owned && !dev.driver_data.is_null() {
+            let name = dev.name;
             let driver = driver_from_obj(dev.driver_data);
-            let _ = driver.init();
-            dev.state = DeviceState::Ready;
+            match driver.init() {
+                Ok(()) => dev.state = DeviceState::Ready,
+                Err(e) => {
+                    crate::klog_warn!(Driver, "EGDF driver '{}' init failed: {}", name, e);
+                    dev.state = DeviceState::Failed;
+                }
+            }
         }
     }
 }

@@ -182,8 +182,11 @@ pub fn sys_sendfile(out_fd: i32, in_fd: i32, offset_ptr: u64, count: usize) -> i
     }
 
     // 更新用户空间 offset (若提供); 经 privileged 安全 API, 先校验后写入
-    if offset_ptr != 0 && total_sent > 0 {
-        let _ = crate::privileged::syscall::api::write_u64_to_user(offset_ptr, offset);
+    if offset_ptr != 0
+        && total_sent > 0
+        && !crate::privileged::syscall::api::write_u64_to_user(offset_ptr, offset)
+    {
+        return Errno::Efault.as_ret();
     }
 
     if total_sent == 0 && count > 0 {

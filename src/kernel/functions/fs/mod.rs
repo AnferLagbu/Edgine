@@ -297,7 +297,9 @@ fn install_filesystem_registry() {
 /// - `VfsOps` 契约实现 (`register_vfs_ops`, 阶段 4b: privileged 消费点回呼入口)
 pub fn init() {
     static POLICY: FunctionsFsBackend = FunctionsFsBackend;
-    let _ = register_fs_backend(&POLICY);
+    if register_fs_backend(&POLICY).is_err() {
+        crate::privileged::klog_warn!(FS, "FS backend registration failed (already registered)");
+    }
     install_filesystem_registry();
     // DevFS 标准设备 (null/zero/console/tty/sgeg) 必须先注册: 生产 init 在根定下来
     // 之后才把 devfs 挂到 `/dev`, P1 的 tty 引用计数要求挂载后的 `/dev/tty` 能解析
@@ -305,10 +307,19 @@ pub fn init() {
     // 得到空目录.
     crate::functions::fs::devfs::init_global();
     crate::functions::fs::devfs::init();
-    let _ = crate::functions::fs::vfs_poll_policy::register_default_vfs_poll_policy();
-    let _ = register_egfs_fs(crate::functions::fs::egfs::entry::get_egfs());
+    if crate::functions::fs::vfs_poll_policy::register_default_vfs_poll_policy().is_err() {
+        crate::privileged::klog_warn!(
+            FS,
+            "VFS poll policy registration failed (already registered)"
+        );
+    }
+    if register_egfs_fs(crate::functions::fs::egfs::entry::get_egfs()).is_err() {
+        crate::privileged::klog_warn!(FS, "EGFS backend registration failed (already registered)");
+    }
     crate::functions::fs::egfs::entry::egfs_hotplug_register();
-    let _ = crate::privileged::fs::register_vfs_ops(&VFS_OPS_IMPL);
+    if crate::privileged::fs::register_vfs_ops(&VFS_OPS_IMPL).is_err() {
+        crate::privileged::klog_warn!(FS, "VFS ops registration failed (already registered)");
+    }
 }
 
 // ============================================================================

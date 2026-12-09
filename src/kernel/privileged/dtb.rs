@@ -299,6 +299,7 @@ static INITRD_REGION: OnceLock<(u64, u64)> = OnceLock::new();
 
 /// 保存启动阶段探测到的 initrd 物理区 (仅引导阶段写入一次, 重复写入被忽略)
 pub fn set_initrd_region(base: u64, size: u64) {
+    // 忽略理由：启动期一次性写入；重复调用保留首个引导协议值。
     let _ = INITRD_REGION.set((base, size));
 }
 

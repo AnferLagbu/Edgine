@@ -278,7 +278,9 @@ pub fn poll_syscall(fds_ptr: u64, nfds: u32, timeout: i32) -> i64 {
                     ready += 1;
                 }
             }
-            let _ = poll_wait::write_pollfd(fds_ptr, index, pfd);
+            if !poll_wait::write_pollfd(fds_ptr, index, pfd) {
+                return Err(Errno::Efault);
+            }
         }
         Ok(ready)
     };

@@ -431,6 +431,7 @@ pub fn try_boot_info() -> Option<&'static BootInfo> {
 /// 由 `boot_memory_init` 在 PMM 位图建立后调用 —— 此时早期预留表里的 base 已是
 /// 与内核映像 / 固定堆窗 / 元数据六区互斥的最终地址.
 pub fn set_initrd_carrier(base: u64, size: u64) {
+    // 忽略理由：启动期一次性写入；重复调用保留首个引导协议值。
     let _ = INITRD_CARRIER.set((base, size));
 }
 

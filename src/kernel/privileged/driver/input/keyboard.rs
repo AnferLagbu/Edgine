@@ -725,7 +725,10 @@ fn register_keyboard_irq() {
 #[unsafe(no_mangle)]
 pub extern "C" fn keyboard_init() {
     let mut driver = Box::new(KeyboardDriver::new());
-    let _ = driver.init();
+    if let Err(e) = driver.init() {
+        crate::klog_warn!(Driver, "keyboard: driver init failed: {}", e);
+        return;
+    }
     #[cfg(target_arch = "x86_64")]
     register_keyboard_irq();
 

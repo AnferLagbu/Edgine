@@ -156,6 +156,7 @@ pub fn exit_cleanup(pid: u32) {
     })
     .unwrap_or(0);
     if ptr != 0 {
+        // 忽略理由：进程退出清理路径，旧用户地址空间可能已不可写；清除内核侧状态优先。
         let _ = write_struct_to_user(ptr + RSEQ_CS_OFFSET, &0u64);
     }
 }

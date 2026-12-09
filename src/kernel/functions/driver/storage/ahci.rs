@@ -705,6 +705,7 @@ impl AhciPort {
 
         // 轮询 PxSSTS.DET==3 (设备在位 + 通信建立); 超时按设备缺位
         // 处理, 由调用方 detect_device 最终判定
+        // 忽略理由：超时等价于设备缺位，后续 detect_device 会按 PxSSTS 重判。
         let _ =
             crate::privileged::timer::poll_until_ms(AHCI_LINK_TIMEOUT_MS, AHCI_POLL_ITERS, || {
                 SataStatus::from_register(self.port_read32(hba, PX_SSTS)).is_connected()

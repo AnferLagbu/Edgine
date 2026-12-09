@@ -623,6 +623,7 @@ pub extern "C" fn eg_net_init() {
 
     // SAFETY: 网络初始化由启动流程串行调用, 无并发访问全局状态。
     let Some(mut nic) = (unsafe { probe::nic_probe_all() }) else {
+        // 忽略理由：无 NIC 是合法终态（无网运行）；状态机若已迁移则迁移失败无副作用。
         let _ = transition_state(InitState::HardwareProbed, InitState::FullyInitialized);
         raw::klog_msg("No NIC found, running without network");
         raw::klog_init("--- Network Subsystem Ready (No Network) ---");

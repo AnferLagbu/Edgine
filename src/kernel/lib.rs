@@ -613,7 +613,9 @@ fn kernel_init_test_arch() {
     #[cfg(target_arch = "x86_64")]
     {
         crate::privileged::cpu::cpu_init();
-        let _ = crate::privileged::arch::x86_64::gdt::gdt_init();
+        if crate::privileged::arch::x86_64::gdt::gdt_init() < 0 {
+            crate::klog_err!(Boot, "GDT/TSS init failed in test mode");
+        }
     }
 
     <crate::privileged::arch::CurrentArch as crate::privileged::arch::Arch>::interrupt_early_init();
@@ -906,7 +908,9 @@ fn boot_interrupt_timer_init() {
         Ok(_freq) => {
             crate::klog_boot_info!("Timer configured");
             #[cfg(target_arch = "x86_64")]
-            let _ = crate::privileged::timer::irq::register_timer_irq();
+            if let Err(msg) = crate::privileged::timer::irq::register_timer_irq() {
+                crate::klog_warn!(Timer, "timer IRQ registration failed: {}", msg);
+            }
         }
         Err(msg) => {
             // TD-13: 定时器初始化失败必须记录, 不允许静默丢弃. 原载体

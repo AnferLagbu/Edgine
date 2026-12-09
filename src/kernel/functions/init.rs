@@ -141,7 +141,10 @@ pub fn install_disk_root() {
             return;
         }
     };
-    let _ = crate::functions::fs::api::vfs_sync();
+    let sync_rc = crate::functions::fs::api::vfs_sync();
+    if sync_rc != 0 {
+        crate::privileged::klog_warn!(FS, "disk-root sync failed before readback: {}", sync_rc);
+    }
     // 写路径曾静默丢数据 (#345/#348): 只数解压条目证不了字节真落盘, 必须回读.
     let readback = crate::functions::fs::api::read_file_kernel(
         "/disk/init",

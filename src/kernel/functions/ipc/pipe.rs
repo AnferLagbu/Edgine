@@ -420,6 +420,7 @@ pub fn pipe_purge_waiter(namespace: &mut IpcNamespace, pid: u32) {
         if pipe.id == 0 {
             continue;
         }
+        // 忽略理由：进程退出清理，等待队列按 pid 幂等移除；不存在时无副作用。
         let _ = pipe.read_wait.remove(pid);
         let _ = pipe.write_wait.remove(pid);
     }

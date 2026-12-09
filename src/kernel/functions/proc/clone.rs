@@ -207,6 +207,8 @@ fn clone_fork_path(
     // CLONE_PARENT_SETTID: 写 TID 到 parent_tidptr
     if flags & CLONE_PARENT_SETTID != 0 && parent_tidptr != 0 {
         let tid: i32 = child_pid.cast_signed();
+        // 忽略理由：子进程已创建，parent_tid 写失败不撤销 clone（Linux 同语义），
+        // 用户仍拿到 child pid，后续可通过 wait 回收。
         let _ = crate::privileged::syscall::api::write_struct_to_user(parent_tidptr, &tid);
     }
 
@@ -214,6 +216,8 @@ fn clone_fork_path(
     // fork 路径不处理 CLONE_CHILD_SETTID (父上下文写入会落在父地址空间,
     // 子进程 COW 后不可见; Linux 同样仅在子上下文/共享地址空间写).
     if flags & CLONE_CHILD_CLEARTID != 0 && child_tidptr != 0 {
+        // 忽略理由：子进程可能在登记前已退出；clear_child_tid 仅影响退出时清零，
+        // 进程不存在时无地址可清，不影响 clone 返回的 pid。
         let _ = api::process_with_mut(child_pid, |p| {
             p.clear_child_tid
                 .store(child_tidptr, core::sync::atomic::Ordering::Release);

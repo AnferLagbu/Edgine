@@ -683,6 +683,7 @@ mod tests {
     #[test]
     fn test_mmap_respects_as_limit() {
         let _lock = crate::functions::fs::FS_GLOBAL_TEST_LOCK.lock();
+        // 忽略理由：测试夹具重复初始化，生产 boot::init 幂等。
         let _ = crate::privileged::boot::init();
         with_temp_process("mmap-as-limit", || {
             let page = crate::privileged::glue::usize_from_u64(PAGE_SIZE);
@@ -743,6 +744,7 @@ mod tests {
 
     #[test]
     fn test_anonymous_map_shared_binds_object() {
+        // 忽略理由：测试夹具重复初始化，生产 boot::init 幂等。
         let _ = crate::privileged::boot::init();
         let mm = MmStruct::new();
         let page = crate::privileged::glue::usize_from_u64(PAGE_SIZE);
@@ -769,6 +771,7 @@ mod tests {
 
     #[test]
     fn test_msync_rejects_bad_arguments() {
+        // 忽略理由：测试夹具重复初始化，生产 boot::init 幂等。
         let _ = crate::privileged::boot::init();
         let mm = MmStruct::new();
         let base = 0x60_0000u64;
@@ -801,6 +804,7 @@ mod tests {
 
     #[test]
     fn test_msync_shared_mapping_without_cache_page_is_noop() {
+        // 忽略理由：测试夹具重复初始化，生产 boot::init 幂等。
         let _ = crate::privileged::boot::init();
         let mm = MmStruct::new();
         let page = crate::functions::intcast::usize_from_u64(PAGE_SIZE);
@@ -835,6 +839,7 @@ mod tests {
 
     #[test]
     fn test_fixed_mapping_replaces_overlapping_vma() {
+        // 忽略理由：测试夹具重复初始化，生产 boot::init 幂等。
         let _ = crate::privileged::boot::init();
         let mm = MmStruct::new();
         let base: usize = 0x50_0000;

@@ -100,7 +100,9 @@ fn ioapic_write_on(base: u64, reg: u32, value: u32) {
 /// 每次从 ACPI MADT 枚举到 IOAPIC 时调用此函数.
 /// 多次调用会依次注册多个控制器.
 pub fn init(base_addr: u64) {
-    let _ = init_one(base_addr);
+    if init_one(base_addr) == 0 {
+        crate::klog_warn!(Acpi, "IOAPIC init failed at 0x{:X}", base_addr);
+    }
 }
 
 /// 注册单个 IOAPIC 控制器, 返回其重定向表条目数 (`IOAPICVER` bit`[23:16]` + 1).

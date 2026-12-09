@@ -37,16 +37,47 @@ pub use memory_pressure::{PressureAwareAllocPolicy, register_pressure_aware_poli
 /// 在 `privileged::mm` 初始化完成后调用一次.
 pub fn init() {
     // T-02: 注册 functions 层分配决策策略
-    let _ = memory_pressure::register_pressure_aware_policy();
+    if memory_pressure::register_pressure_aware_policy().is_err() {
+        crate::privileged::klog_warn!(
+            Memory,
+            "alloc decision policy registration failed (already registered)"
+        );
+    }
     // DECISION-O ②: 注册内存压力分级策略 (算法在 functions, 状态在 privileged)
-    let _ = memory_pressure::register_pressure_classifier();
+    if memory_pressure::register_pressure_classifier().is_err() {
+        crate::privileged::klog_warn!(
+            Memory,
+            "pressure classifier registration failed (already registered)"
+        );
+    }
     // T2-2: 注册 functions 层 PMM 策略
-    let _ = pmm_policy::register_default_pmm_policy();
+    if pmm_policy::register_default_pmm_policy().is_err() {
+        crate::privileged::klog_warn!(
+            Memory,
+            "PMM policy registration failed (already registered)"
+        );
+    }
     // T2-3: 注册 functions 层 Slab 策略
-    let _ = slab_policy::register_default_slab_policy();
+    if slab_policy::register_default_slab_policy().is_err() {
+        crate::privileged::klog_warn!(
+            Memory,
+            "slab policy registration failed (already registered)"
+        );
+    }
     // T2-4: 注册 functions 层 Swap 策略
-    let _ = swap_policy::register_default_swap_policy();
+    if swap_policy::register_default_swap_policy().is_err() {
+        crate::privileged::klog_warn!(
+            Memory,
+            "swap policy registration failed (already registered)"
+        );
+    }
     // M1: 注册用户栈扩展策略 (#PF 机制在 privileged, 阈值决策在 functions)
-    let _ =
-        crate::privileged::mm::register_page_fault_policy(&page_fault_policy::STACK_GROWTH_POLICY);
+    if crate::privileged::mm::register_page_fault_policy(&page_fault_policy::STACK_GROWTH_POLICY)
+        .is_err()
+    {
+        crate::privileged::klog_warn!(
+            Memory,
+            "page-fault policy registration failed (already registered)"
+        );
+    }
 }

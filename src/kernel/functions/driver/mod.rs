@@ -97,5 +97,10 @@ impl IrqDecision for DriverIrqDecision {
 pub fn init() {
     // T-04: 注册驱动层中断处理决策策略
     static POLICY: DriverIrqDecision = DriverIrqDecision;
-    let _ = register_irq_decision(&POLICY);
+    if register_irq_decision(&POLICY).is_err() {
+        crate::privileged::klog_warn!(
+            Driver,
+            "IRQ decision policy registration failed (already registered)"
+        );
+    }
 }

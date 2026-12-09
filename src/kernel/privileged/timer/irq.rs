@@ -142,6 +142,7 @@ pub fn register_timer_irq_tests() {
     /// `register_timer_irq()` 依赖 IDT 就绪 (host 不可用), 仅 `kernel_test` (QEMU 裸机) 执行.
     fn register_interface() -> TestResult {
         // 可能因 IDT 状态返回 Err, 但不应 panic
+        // 忽略理由：接口测试只验证不 panic，IDT 未就绪时允许返回 Err。
         let _ = register_timer_irq();
         TestResult::Pass
     }

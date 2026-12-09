@@ -442,6 +442,7 @@ fn write_note_header(fd: u32, descsz: u32, note_type: u32, offset: &mut u64) {
         note_type,
     };
     write_struct(fd, &note, offset);
+    // 忽略理由：coredump 是尽力快照，写失败只会截断 core，调用方可按文件大小判定。
     let _ = vfs_write_safe(fd, &NOTE_NAME_PADDED);
     *offset += NOTE_NAME_ALIGNED;
 }
@@ -488,6 +489,7 @@ fn write_segment_data(fd: u32, cr3: u64, seg: &CoreSegment, offset: &mut u64, co
         if read < n {
             buf[read..n].fill(0);
         }
+        // 忽略理由：coredump 是尽力快照，写失败只会截断 core，调用方可按文件大小判定。
         let _ = vfs_write_safe(fd, &buf[..n]);
 
         written += chunk;
@@ -501,6 +503,7 @@ fn pad_zeros(fd: u32, mut n: u64) {
     const ZEROS: [u8; 16] = [0u8; 16];
     while n > 0 {
         let chunk = n.min(16) as usize;
+        // 忽略理由：coredump 是尽力快照，写失败只会截断 core，调用方可按文件大小判定。
         let _ = vfs_write_safe(fd, &ZEROS[..chunk]);
         n -= chunk as u64;
     }

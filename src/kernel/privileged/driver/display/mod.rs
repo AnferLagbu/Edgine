@@ -800,6 +800,7 @@ pub fn display_init() -> infra::Result<()> {
     let font = font::default_font();
     let self_test_failures = GLOBAL_FRAMEBUFFER.with_mut(|opt| {
         let mut framebuffer = Framebuffer::new(fb_iomem, fb.width, fb.height, fb.pitch, fb.format);
+        // 忽略理由：Framebuffer::init 当前恒返回 Ok，硬件可写性由紧随的自检覆盖。
         let _ = framebuffer.init();
         let failures = self_test::framebuffer_self_test(&mut framebuffer, font);
         *opt = Some(framebuffer);

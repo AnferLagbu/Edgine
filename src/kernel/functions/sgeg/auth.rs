@@ -191,6 +191,7 @@ fn cap_read_header(header: u64) -> Result<LinuxCapHeader, i64> {
             version: LINUX_CAPABILITY_VERSION_3,
             pid: hdr.pid,
         };
+        // 忽略理由：随后固定返回 EINVAL；写版本头失败不应改变错误语义。
         let _ = crate::privileged::syscall::api::write_struct_to_user(header, &fixed);
         return Err(Errno::Einval.as_ret());
     }

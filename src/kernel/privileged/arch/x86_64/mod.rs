@@ -257,7 +257,12 @@ impl InterruptArch for X8664 {
         // kpti_init 依赖 has_invpcid() → get_cpu_info() → cpu_init
         crate::privileged::cpu::cpu_init();
 
-        let _ = crate::privileged::arch::x86_64::gdt::gdt_init();
+        if crate::privileged::arch::x86_64::gdt::gdt_init() < 0 {
+            crate::klog_err!(
+                Boot,
+                "GDT/TSS init failed; interrupt setup continues at risk"
+            );
+        }
 
         // 配置 SYSCALL/SYSRET 指令
         // 设置 EFER.SCE, STAR, LSTAR (高半部分地址), SFMASK

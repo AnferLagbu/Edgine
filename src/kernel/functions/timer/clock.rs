@@ -284,6 +284,7 @@ fn apply_wall_clock_ns(ns: u64) -> Result<usize, Errno> {
     }
     // D7 T1: 尽力把新墙钟回写 RTC, 使下次启动从同一时间线开始.
     // RTC 不可用/写入失败不回滚已成功的系统时间设置 (Linux settimeofday 同语义).
+    // 忽略理由：RTC 是尽力持久化，失败不影响本次 settimeofday 的成功语义。
     let _ = crate::privileged::timer::rtc::write_unix_seconds(ns / NS_PER_SEC);
     Ok(0)
 }
@@ -517,7 +518,9 @@ pub fn apply_adjtimex(
         } else {
             wall_clock_ns().saturating_sub(delta_ns.unsigned_abs())
         };
-        let _ = crate::functions::timer::time_sync::TimeSyncSubsystem::set_time(target);
+        if !crate::functions::timer::time_sync::TimeSyncSubsystem::set_time(target) {
+            crate::privileged::klog_warn!(Timer, "adjtimex: set_time rejected");
+        }
     }
 
     // ADJ_OFFSET: 渐进调整 (由 tick 中断按斜率消耗)
@@ -527,14 +530,18 @@ pub fn apply_adjtimex(
         } else {
             offset * NS_PER_USEC.cast_signed()
         };
-        let _ = crate::functions::timer::time_sync::TimeSyncSubsystem::adj_time(offset_ns);
+        if !crate::functions::timer::time_sync::TimeSyncSubsystem::adj_time(offset_ns) {
+            crate::privileged::klog_warn!(Timer, "adjtimex: adj_time rejected");
+        }
     }
 
     // ADJ_FREQUENCY: freq 单位 2^-16 ppm → ppb
-    if modes & ADJ_FREQUENCY != 0 {
-        let _ = crate::functions::timer::time_sync::TimeSyncSubsystem::adj_freq(
+    if modes & ADJ_FREQUENCY != 0
+        && !crate::functions::timer::time_sync::TimeSyncSubsystem::adj_freq(
             freq * 1_000 / FREQ_SCALE,
-        );
+        )
+    {
+        crate::privileged::klog_warn!(Timer, "adjtimex: adj_freq rejected");
     }
 
     Ok(TIME_OK)

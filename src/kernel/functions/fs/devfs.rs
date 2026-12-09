@@ -483,6 +483,7 @@ fn on_egdf_device_registered(dev: &crate::privileged::egdf::EGDFDevice) {
     };
     // I-20: register_device 现在返回 KernelResult<()>, 失败仅记录
     // (设备可能已存在, EGDF 重启场景), 不阻断 egdf 回调链.
+    // 忽略理由：重复注册在 EGDF 重枚举场景是常态，失败不应阻断回调链。
     let _ = DEVFS_DATA.register_device(dev.name, kind as u8);
 }
 
@@ -667,11 +668,22 @@ pub const fn max_name_len() -> usize {
 
 /// 注册所有标准设备 (null/zero/console/tty/sgeg)
 pub fn register_standard() {
-    let _ = register("null", DevKind::Null);
-    let _ = register("zero", DevKind::Zero);
-    let _ = register("console", DevKind::Console);
-    let _ = register("tty", DevKind::Tty);
-    let _ = register("sgeg", DevKind::Sgeg);
+    for (name, kind) in [
+        ("null", DevKind::Null),
+        ("zero", DevKind::Zero),
+        ("console", DevKind::Console),
+        ("tty", DevKind::Tty),
+        ("sgeg", DevKind::Sgeg),
+    ] {
+        if let Err(e) = register(name, kind) {
+            crate::privileged::klog_warn!(
+                FS,
+                "devfs: standard device '{}' registration failed: {}",
+                name,
+                e
+            );
+        }
+    }
 }
 
 // ============================================================================
@@ -1083,6 +1095,7 @@ mod tests {
     #[test]
     fn test_devfs_unregister_device() {
         let devfs = DevfsData::new();
+        // 忽略理由：测试直接驱动注册路径，断言行随后覆盖注册结果。
         let _ = devfs.register_device("tempdev", 20);
         let count_before = devfs.device_count();
         let result = devfs.unregister_device("tempdev");

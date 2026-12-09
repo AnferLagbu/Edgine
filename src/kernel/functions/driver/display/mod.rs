@@ -47,7 +47,12 @@ pub use framebuffer_ops::init_render_policy;
 /// 真实硬件 MMIO 接入 (厂商 PHY/DPLL 差异, Intel/AMD/Synopsys) 待按 DECISION-K
 /// 在 functions 侧重立后再补探测路径.
 pub fn display_init() {
-    let _ = crate::privileged::driver::register_display_controller_factory(enroll_controllers);
+    if crate::privileged::driver::register_display_controller_factory(enroll_controllers).is_err() {
+        crate::privileged::klog_warn!(
+            Driver,
+            "display controller factory registration failed (already registered)"
+        );
+    }
 }
 
 /// 显示控制器工厂回调 (无捕获函数指针, DECISION-K)

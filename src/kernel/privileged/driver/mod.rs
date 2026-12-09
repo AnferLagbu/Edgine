@@ -161,13 +161,17 @@ pub fn init_all() {
     {
         // §6.4 直接方案 B: x86_64 字符设备 (vga/serial) 由 functions::driver::char::char_init
         // 注册 (crate root lib.rs 编排), 此处不再调用 privileged char_init.
-        let _ = bus::bus_init();
+        if let Err(e) = bus::bus_init() {
+            crate::klog_warn!(Driver, "bus init failed: {}", e);
+        }
         input::input_init();
     }
     // MIG-003: aarch64 字符设备 (pl011) 亦已下沉 functions::driver::char::char_init,
     // 由 crate root lib.rs 统一编排; privileged 侧不再持有 char_init.
 
-    let _ = display::display_init();
+    if let Err(e) = display::display_init() {
+        crate::klog_warn!(Driver, "display init failed: {}", e);
+    }
     // 2-D USB 整体下沉: USB (xHCI/枚举/类驱动) 权威实装已迁 functions::driver::usb,
     // 探测/注册由 crate root lib.rs 调用 functions usb_init 接管, privileged 侧无 usb 模块。
 

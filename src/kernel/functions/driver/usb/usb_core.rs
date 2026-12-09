@@ -671,7 +671,7 @@ impl UsbCore {
         controller.submit_urb(&urb)?;
 
         // 设备 DMA 写入后同步回 CPU, 再拷贝到栈上描述符
-        let _ = dma.sync_for_cpu();
+        dma.sync_for_cpu().map_err(|_| DriverError::HardwareError)?;
         let mut descriptor = DeviceDescriptor::default();
         crate::privileged::driver::storage::nvme_copy_from_dma(
             core::ptr::addr_of_mut!(descriptor).cast::<u8>() as u64,
