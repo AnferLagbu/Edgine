@@ -899,11 +899,11 @@ else
 fi
 
 # R4-3: 报告—计划联动检查。docs/report 每份报告都必须在
-# docs/plan/report-findings-register.md 有登记行；当前 65/65 已登记，strict 基线稳定。
+# docs/plan/report-findings-register.md 有登记行；当前 67/67 已登记，strict 基线稳定。
 # 默认模式只 warning（新增报告当批观察）；full 用 --strict，新增未登记报告即阻断。
 if command -v python3 >/dev/null 2>&1 && [ -f "$PROJECT_ROOT/tools/check_report_plan_links.py" ]; then
     if (cd "$PROJECT_ROOT" && python3 "tools/check_report_plan_links.py" --strict) 2>&1 | tail -25; then
-        ok "报告—计划联动腿: 通过 (报告 65/65 已登记, 无悬空/重复)"
+        ok "报告—计划联动腿: 通过 (报告 67/67 已登记, 无悬空/重复)"
     else
         err "报告—计划联动腿失败 (tools/check_report_plan_links.py --strict 非零退出)"
     fi
