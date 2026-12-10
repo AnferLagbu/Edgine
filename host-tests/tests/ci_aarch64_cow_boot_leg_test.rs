@@ -57,8 +57,12 @@ fn test_boot_markers_are_derived_from_init_probe() {
         );
     }
     // 探针本身必须是 aarch64 专属 (否则第 4 条"拒绝 x86_64"的口径失效).
+    // G6 丙 起调用点外包了 probe_if_selftest! 门控, 但 `#[cfg(target_arch)]` 必须
+    // 仍然直接贴在调用语句上 —— 架构门控与自测标记门控是两个正交维度.
     assert!(
-        probe.contains("#[cfg(target_arch = \"aarch64\")]\n    cow_probe();"),
+        probe.contains(
+            "#[cfg(target_arch = \"aarch64\")]\n    probe_if_selftest!(selftest, cow_probe(););"
+        ),
         "cow_probe 调用点的架构门控被撤 ⇒ x86_64 上本腿会跑在无判据对象的路径上"
     );
 }
