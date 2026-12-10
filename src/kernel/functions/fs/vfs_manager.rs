@@ -339,6 +339,22 @@ impl VfsManager {
         fs_name: &str,
         fs: &'static dyn FileSystem,
     ) -> Result<(), KernelError> {
+        self.mount_with_fs_idx(path, fs_name, fs).map(|_| ())
+    }
+
+    /// 同 [`VfsManager::mount_with_fs`], 但返回实际占用的挂载槽位.
+    ///
+    /// 文件系统在生成 inode 时需要携带真实 `mount_idx`（`RamFS` 的
+    /// `fs_open`/`fs_create` 曾硬编码 0）; 仅返回 `()` 会让调用方拿不到槽位.
+    ///
+    /// # Errors
+    /// 当该路径已挂载时返回 `AlreadyExists`; 当挂载表已满时返回 `NoSpace`.
+    pub fn mount_with_fs_idx(
+        &self,
+        path: &str,
+        fs_name: &str,
+        fs: &'static dyn FileSystem,
+    ) -> Result<usize, KernelError> {
         let mut mounts = self.mounts.lock();
 
         for mount in mounts.iter() {
@@ -347,14 +363,14 @@ impl VfsManager {
             }
         }
 
-        for mount in mounts.iter_mut() {
+        for (idx, mount) in mounts.iter_mut().enumerate() {
             if !mount.used {
                 mount.set_path(path);
                 mount.set_fs_type(fs_name);
                 mount.set_fs(fs);
                 mount.used = true;
 
-                return Ok(());
+                return Ok(idx);
             }
         }
 
@@ -715,6 +731,21 @@ mod tests {
 
         let not_found = mgr.find_mount("/");
         assert!(not_found.is_none(), "should not find / after unmount");
+    }
+
+    /// RamFS 生成 inode 时需要真实挂载槽位；0 号槽被占用后必须是 1.
+    ///
+    /// 回归: `fs_open` 曾硬编码 `mount_idx=0`，根切换后 0 号槽可能已是别的
+    /// 文件系统，mmap 写回会解析到错误后端并静默写 0 字节.
+    #[test]
+    fn test_mount_with_fs_idx_returns_real_slot() {
+        let mgr = VfsManager::new();
+        let ramfs = crate::functions::fs::ramfs_core::ramfs_fs();
+        assert!(mgr.mount_with_fs("/", "ramfs", ramfs).is_ok());
+        let idx = mgr
+            .mount_with_fs_idx("/data", "ramfs", ramfs)
+            .expect("第二个挂载应成功");
+        assert_eq!(idx, 1, "0 号槽已占用时第二个挂载应落在 1 号槽");
     }
 
     #[test]

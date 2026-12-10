@@ -455,6 +455,12 @@ pub fn vfs_writeback_inode(
     let Some(fs) = fs_for_mount(Some(mount_idx)) else {
         return -1;
     };
+    // EGFS 的 `fs_resolve_inode` 仍把数字当 fd、相对路径为空；按 node id 写回
+    // 会命中错误对象并返回 0 字节。EGFS 提供真正的按对象 id 寻址前 fail-closed，
+    // 不允许 msync 把“写错对象”当成功.
+    if fs.name() == "egfs" {
+        return -1;
+    }
     let Some(inode) = fs.fs_resolve_inode(node_id, mount_idx_u32) else {
         return -1;
     };

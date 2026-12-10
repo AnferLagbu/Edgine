@@ -35,6 +35,11 @@ pub struct RamFsData {
     /// `SafeRamFs` / `TmpFsData`) 根 inode 同为 1、节点号重叠, 独立的 `fs_id`
     /// 使共享的全局 dcache/icache 不会跨实例污染.
     pub fs_id: u32,
+    /// 该实例在 `VFS_MANAGER.mounts` 中的实际挂载槽位.
+    ///
+    /// `fs_open` / `fs_create` 生成 inode 时必须携带真实槽位；不能硬编码 0,
+    /// 否则根切换后 0 号槽可能已是另一个文件系统，mmap 写回会按错误挂载解析.
+    pub mount_idx: u32,
     /// 节点表 — 惰性堆置 (见 [`RamFsData::allocate`]), 避免 BSS 常驻大数组
     pub nodes: Vec<RamFsNode>,
     /// 文件数据区 — 惰性页池 (每块 4KB, 首次写入时按需向 PMM 申请物理页)
@@ -89,6 +94,7 @@ impl RamFsData {
     pub const fn new() -> Self {
         Self {
             fs_id: 0,
+            mount_idx: 0,
             nodes: Vec::new(),
             data_area: LazyPageArena::new(),
             node_bitmap: Vec::new(),

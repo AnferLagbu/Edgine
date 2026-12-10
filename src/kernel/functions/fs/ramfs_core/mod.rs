@@ -112,8 +112,8 @@ impl FileSystem for RamFsFileSystem {
         subject: SubjectId,
     ) -> KernelResult<alloc::sync::Arc<dyn Inode>> {
         let pwm = subject.raw();
-        let mount_idx = 0; // RamFs 默认挂载索引
         let mut ramfs = RAMFS_DATA.lock();
+        let mount_idx = ramfs.mount_idx;
         let fs_id = ramfs.fs_id;
         match ramfs.open(rel_path, flags, pwm) {
             Some((node_id, _offset, _file_type)) => {
@@ -470,8 +470,8 @@ impl FileSystem for RamFsFileSystem {
         subject: SubjectId,
     ) -> KernelResult<alloc::sync::Arc<dyn Inode>> {
         let pwm = subject.raw();
-        let mount_idx = 0;
         let mut ramfs = RAMFS_DATA.lock();
+        let mount_idx = ramfs.mount_idx;
         let fs_id = ramfs.fs_id;
         ramfs
             .create_file(parent_path, name, pwm)

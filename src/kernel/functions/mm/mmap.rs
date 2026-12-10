@@ -511,7 +511,10 @@ pub fn msync_syscall(mm: &MmStruct, addr: u64, length: u64, flags: i32) -> Resul
                     &page_buf,
                     vma.file_pwm,
                 );
-                if written < 0 {
+                // 脏页写回 0 字节 = 文件大小/挂载解析与 VMA 不一致（历史缺陷：
+                // RamFS inode 硬编码 mount_idx=0，根切换后解析到别的文件系统）。
+                // msync 绝不能把“什么都没写”当成功，否则门禁会假绿.
+                if written <= 0 {
                     return Err(Errno::Eio);
                 }
             }

@@ -83,7 +83,7 @@ EG 现在同时有固定 LMA、内核侧 initrd 搬移、boot 时连续 swap、�
 
 ## 阶段
 
-1. **L0**：把 `[MSYNC] PASS` 纳入带盘门禁，先暴露纯净 HEAD 已有的 `readback rc=32`。
+1. **L0**：把 `[MSYNC] PASS` 纳入带盘门禁，并修掉被假绿掩盖的隐藏写回 bug：RamFS inode 携带真实挂载槽位，`msync` 不再把“写回 0 字节”当成功。
 2. **L1**：PMM 早期分配只从固件 usable 区间取页；元数据 bottom-up，initrd/swap top-down。
 3. **L2**：x86_64/aarch64 可重定位内核与运行时物理基址。
 4. **L3**：KASLR（物理/虚拟偏移），带负控制与布局扫描。

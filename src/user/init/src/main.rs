@@ -13,10 +13,10 @@ use userlib::sys::{
     ahci_qd_race, ahci_qd_wake, arch_prctl, bind, clock_gettime, clone_thread, close_socket,
     dup2_fd, env_chdir, env_chroot, env_pivot_root, exit_group, fork, fs_close, fs_mkdir, fs_open,
     fs_read, fs_unlink, fs_write, ftruncate, futex_wait, futex_wait_bitset, futex_wake, getpid,
-    getsockopt, gettid, kill, listen, mmap, msync, munmap, nanosleep, pipe_create, poll, proc_exec,
-    proc_exit, recv, rt_sigaction, sched_snapshot, sched_yield, send, set_tid_address, setsockopt,
-    shutdown, socket, tgkill, timerfd_create, timerfd_settime, wait_pid, wait_pid_status,
-    wait_pid_status_nohang,
+    getsockopt, gettid, kill, listen, lseek, mmap, msync, munmap, nanosleep, pipe_create, poll,
+    proc_exec, proc_exit, recv, rt_sigaction, sched_snapshot, sched_yield, send, set_tid_address,
+    setsockopt, shutdown, socket, tgkill, timerfd_create, timerfd_settime, wait_pid,
+    wait_pid_status, wait_pid_status_nohang,
 };
 // LC-0-d: 事件等待 `[COMPAT]` 探针用的 select/pselect6/epoll 封装.
 use userlib::sys::{
@@ -1279,6 +1279,14 @@ fn msync_probe_full_page(page_len: u64) -> bool {
         let _ = fs_close(fd);
         return false;
     }
+    // ftruncate 后确认 fd 看到的大小确实是整页；若这里不是，后面的 msync
+    // 写回会因 inode 大小为 0 而静默写 0 字节.
+    let truncated = lseek(fd, 0, 2);
+    if truncated != page_len_i64 {
+        msync_fail("lseek-size", truncated);
+        let _ = fs_close(fd);
+        return false;
+    }
     let addr = mmap(0, page_len, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
     if addr <= 0 {
         msync_fail("mmap", addr);
@@ -1300,6 +1308,19 @@ fn msync_probe_full_page(page_len: u64) -> bool {
             MSYNC_PROBE_PATTERN.len(),
         );
     }
+    // 共享映射必须与页缓存同帧: 写入后立刻从用户 VA 读回，若这里就不匹配，
+    // 说明缺页/映射别名出错，后面的 msync 写回只是把错误页抄进文件。
+    let mut mapped_readback = [0u8; 32];
+    // SAFETY: `base` 是成功的 `MAP_SHARED` 可写映射，读 32 字节不越过映射区.
+    unsafe {
+        core::ptr::copy_nonoverlapping(base as *const u8, mapped_readback.as_mut_ptr(), 32);
+    }
+    if mapped_readback != MSYNC_PROBE_PATTERN {
+        msync_fail("map-readback", 0);
+        let _ = munmap(addr.cast_unsigned(), page_len);
+        let _ = fs_close(fd);
+        return false;
+    }
     let zero_rc = msync(addr.cast_unsigned(), 0, MS_SYNC);
     if zero_rc != 0 {
         msync_fail("msync-zero-length", zero_rc);
@@ -1308,10 +1329,34 @@ fn msync_probe_full_page(page_len: u64) -> bool {
         return false;
     }
     let sync_rc = msync(addr.cast_unsigned(), page_len, MS_SYNC);
+    if sync_rc != 0 {
+        msync_fail("full-sync", sync_rc);
+        let _ = munmap(addr.cast_unsigned(), page_len);
+        let _ = fs_close(fd);
+        return false;
+    }
+    // msync 返回后立刻用独立 fd 从文件读: 若这里就错，写回路径本身有问题；
+    // 若这里对、close/munmap 后重开才错，问题在缓存失效/关闭路径而不是 msync.
+    let check_fd = fs_open(MSYNC_PROBE_PATH, O_RDONLY, 0);
+    if check_fd < 0 {
+        msync_fail("post-sync-open", i64::from(check_fd));
+        let _ = munmap(addr.cast_unsigned(), page_len);
+        let _ = fs_close(fd);
+        return false;
+    }
+    let mut post_sync = [0u8; 32];
+    let post_n = fs_read(check_fd, &mut post_sync);
+    let post_close = fs_close(check_fd);
+    if post_n != 32 || post_sync != MSYNC_PROBE_PATTERN || post_close != 0 {
+        msync_fail("post-sync-readback", i64::from(post_n));
+        let _ = munmap(addr.cast_unsigned(), page_len);
+        let _ = fs_close(fd);
+        return false;
+    }
     let unmap_rc = munmap(addr.cast_unsigned(), page_len);
     let close_rc = fs_close(fd);
-    if sync_rc != 0 || unmap_rc != 0 || close_rc != 0 {
-        msync_fail("full-sync", sync_rc + unmap_rc + i64::from(close_rc));
+    if unmap_rc != 0 || close_rc != 0 {
+        msync_fail("unmap-close", unmap_rc + i64::from(close_rc));
         return false;
     }
 

@@ -215,16 +215,18 @@ if [ "$MODE" = "devmnt" ]; then
         'No valid uberblock found, formatting first drive' \
         'FORMAT: Complete' \
         'EGFS mounted at /disk' \
+        '\[MSYNC\] PASS' \
         '\[SWROOT\] PASS' \
         '\[DEVMNT\] PASS'
-    forbid "$LOG1" '\[SWROOT\] FAIL' '\[DEVMNT\] FAIL' 'kernel panic'
+    forbid "$LOG1" '\[MSYNC\] FAIL' '\[SWROOT\] FAIL' '\[DEVMNT\] FAIL' 'kernel panic'
     LOG2="$(run_until remount '\[DEVMNT\] (PASS|FAIL)')"
     need "$LOG2" \
         'Valid uberblock found' \
         'EGFS mounted at /disk' \
+        '\[MSYNC\] PASS' \
         '\[SWROOT\] PASS' \
         '\[DEVMNT\] PASS'
-    forbid "$LOG2" '\[SWROOT\] FAIL' '\[DEVMNT\] FAIL' 'kernel panic'
+    forbid "$LOG2" '\[MSYNC\] FAIL' '\[SWROOT\] FAIL' '\[DEVMNT\] FAIL' 'kernel panic'
     echo "[ahci-qd:${MODE}] PASS"
     echo "  format:  $LOG1"
     echo "  remount: $LOG2"

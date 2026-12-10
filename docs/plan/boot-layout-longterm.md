@@ -9,7 +9,12 @@
 - **纯净 HEAD 已有 MSYNC 红**
   - 描述：`devmnt` 的纯净 HEAD 日志已有 `[MSYNC] FAIL: readback rc=32`，但脚本只要求 `[SWROOT] PASS`，审计因此是假绿。
   - 方案：先把 `[MSYNC] PASS` 纳入带盘门禁，再定位 ramfs 页缓存/映射别名或写回语义问题。
-  - 状态：[]
+  - 状态：[X]
+
+- **根因：RamFS inode 硬编码 mount_idx=0**
+  - 描述：探针 `/msync-probe` 的 fd 在 RamFS 上，`ftruncate` 后 `lseek(SEEK_END)` 确认 inode 大小为 4096；但 `msync` 写回按 VMA 的 `mount_idx=0` 调 `vfs_writeback_inode`，此时 0 号挂载槽已是 **EGFS**。`fs_resolve_inode(32, 0)` 在 EGFS 上解析到 `size=0`，写回 0 字节；旧 `msync_syscall` 只把 `written < 0` 当 EIO，于是返回成功，独立 fd 读回 `rc=32` 但内容错。
+  - 方案：RamFS `fs_open`/`fs_create` 不再硬编码 0，改带 `RamFsData.mount_idx`；`vfs_mount_internal` 通过新增的 `VfsManager::mount_with_fs_idx` 记录真实槽位；`msync` 对脏页 `written <= 0` 一律返回 EIO，禁止“什么都没写”当成功。EGFS 的 `fs_resolve_inode` 仍是 fd/路径绑定，按数字 id 无法正确写回，故在 EGFS 提供对象 id 寻址前对 `vfs_writeback_inode` fail-closed.
+  - 状态：[X]
 
 - **b7 同地址仍 FAIL**
   - 描述：b7 与 b4 的 `kernel_end`、initrd 目标、swap 基址完全相同，仅改 AHCI 单命令扇区数，仍然 `[MSYNC] full-sync rc=-5` / `[SWROOT] SKIP`。
@@ -21,19 +26,20 @@
 - **门禁不再掩盖 MSYNC**
   - 描述：`devmnt` 同时要求 `[MSYNC] PASS`、`[SWROOT] PASS`、`[DEVMNT] PASS`。
   - 方案：`scripts/x86_64_ahci_qd_boot_test.sh` 增加 need/forbid 判据；先在纯净 HEAD 上确认会红。
-  - 状态：[]
+  - 状态：[X]
 
 ### 方案
 
 - **定位 readback 内容错误**
   - 描述：探针写入 `[0xA5;32]` 后 `msync`/`munmap`/`close`/重开读回；`rc=32` 表示长度对、内容不匹配。
   - 方案：在 `msync_syscall` 与 `pcache_read_to_slice` 之间加诊断计数/校验和，确认用户 PTE 实际映射的物理页是否就是 pcache 帧；若 PTE 是另一页，修 `pcache_acquire_for_va`/缺页映射的别名；若 pcache 内容错，修填充路径。
-  - 状态：[]
+  - 结果：PTE、pcache 帧、`page_buf` 三者内容一致（`0xA5`），排除了映射别名与 pcache 内容错；真正断点是按 `mount_idx=0` 解析到了 EGFS。
+  - 状态：[X]
 
 - **对齐 Linux msync 语义**
   - 描述：Linux `MAP_SHARED` 映射的就是 page cache，`msync` 只 flush 脏页；ramfs 没有后端，`msync` 基本是 no-op。EG 的 `vfs_writeback_inode` 用 `inode.write` 再抄一遍，不是主流语义。
   - 方案：明确 page cache 与 inode 数据谁是真源；对 ramfs 优先让 page cache 成为唯一真源，`msync` 不再走 `inode.write` 重复写；对磁盘后端保留 writeback。
-  - 状态：[]
+  - 状态：[]（L0 只修寻址与门禁，语义重构留到后续）
 
 ## 工程计划 L1: 可用区间感知的早期分配器与 top-down initrd/swap
 

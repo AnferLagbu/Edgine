@@ -62,7 +62,16 @@ pub extern "C" fn vfs_mount_internal(path: *const u8, fs_name: *const u8) -> i32
                     }
                 } // 显式 drop ramfs 释放锁
             }
-            return VFS_MANAGER.mount_with_fs(path, fs_name, fs).as_i32();
+            return match VFS_MANAGER.mount_with_fs_idx(path, fs_name, fs) {
+                Ok(mount_idx) => {
+                    // RamFS 生成 inode 时按真实挂载槽位登记；0 号槽在根切换后
+                    // 可能属于另一个文件系统，硬编码会让 mmap 写回解析错文件系统.
+                    RAMFS_DATA.lock().mount_idx =
+                        crate::functions::intcast::low_u32_from_usize(mount_idx);
+                    0
+                }
+                Err(e) => e.as_i32(),
+            };
         }
         // DevFS: 设备注册由 init()/init_with_egdf_bridge() 完成, 此处只登记挂载点
         FsType::DevFs => {
