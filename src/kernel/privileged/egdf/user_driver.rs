@@ -190,9 +190,30 @@ fn irq_route_claim(node_id: NodeId, irq: u32) -> Result<(), UserDriverError> {
         return Err(UserDriverError::new(ERR_INVALID_STATE));
     }
 
-    // 只重置序号；masked/pending 由 release 清空，claim 期间若已有中断到达
-    // 必须保留 pending，否则 bind 完成后的 `irq_route_kick` 会丢首条通知。
-    routes.seq[irq as usize].store(0, Ordering::Release);
+    // 首次占用必须打开平台线：x86 IOAPIC 启动期把所有重定向项置为 masked，
+    // 无内核 handler 的线不会在注册阶段被解屏蔽；若这里不解屏蔽，用户态永远
+    // 收不到第一条 IRQ。先屏蔽再重置状态，避免旧路由残留的硬中断在重置窗口
+    // 里抢先把 `masked/pending` 置位；最后先发布未屏蔽、再真正解屏蔽。
+    #[cfg(not(feature = "host-test"))]
+    {
+        if !egdf_irq_mask(irq) {
+            routes.node[irq as usize].store(0, Ordering::Release);
+            return Err(UserDriverError::new(ERR_INVALID_STATE));
+        }
+        routes.seq[irq as usize].store(0, Ordering::Release);
+        routes.pending[irq as usize].store(false, Ordering::Release);
+        routes.masked[irq as usize].store(false, Ordering::Release);
+        if !egdf_irq_unmask(irq) {
+            routes.masked[irq as usize].store(true, Ordering::Release);
+            routes.node[irq as usize].store(0, Ordering::Release);
+            return Err(UserDriverError::new(ERR_INVALID_STATE));
+        }
+    }
+    #[cfg(feature = "host-test")]
+    {
+        routes.seq[irq as usize].store(0, Ordering::Release);
+        routes.pending[irq as usize].store(false, Ordering::Release);
+    }
     Ok(())
 }
 
