@@ -148,11 +148,15 @@ command -v qemu-system-x86_64 >/dev/null 2>&1 || {
 }
 
 # ── 构建 + 组 ISO + 架构自检 ────────────────────────────────────────────────
-info "[uefi] boot-module 构建 (出货默认核) + OVMF=$OVMF_CODE"
-if ! boot_module_build x86_64 >"$BUILD_LOG" 2>&1; then
+info "[uefi] boot-module 构建 (kernel_selftest 面) + OVMF=$OVMF_CODE"
+# 本腿硬断言 `[SMP] TLB probe PASS` —— 该探针按 kernel_selftest 编入 (G3)，默认面
+# 不再有它。门禁腿断言探针就必须显式构建自测面；跑完复原默认面（init 标记口径由
+# 脚本头 export 的 SELFTEST_PAYLOAD 保持），不把 feature 产物留给后续腿。
+if ! make ARCH=x86_64 KERNEL_FEATURES=kernel_selftest all >"$BUILD_LOG" 2>&1; then
     err "[uefi] 构建失败 (日志: $BUILD_LOG)"
     exit 1
 fi
+trap 'make ARCH=x86_64 all >/dev/null 2>&1 || true' EXIT
 if ! boot_module_iso_x86; then
     err "[uefi] GRUB module2 ISO 组包失败 (需 grub2-mkrescue)"
     exit 1
