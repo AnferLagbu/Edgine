@@ -11,8 +11,9 @@
 #       本腿断言九条判据 (缺一即红):
 #         1. `[INITRAMFS] Unpacked N files` 且 N >= 7 —— 归档被解析且真落盘
 #            (数量下限把"只有根目录/只有 /init 落盘"的嵌套目录回归钉住);
-#         2. `init from /init` —— PID 1 的镜像来自 VFS 读取 (回退路径打印的是
-#            `Entering Ring 3 (init pid=...)`, 不含该串);
+#         2. `init from /bin/init-test` —— PID 1 由 rdinit 从 VFS 读出 (生产默认
+#            `/init` 不参与; 回退路径打印的是 `Entering Ring 3 (init pid=...)`,
+#            不含该串);
 #         3. `[TIMERFD] PASS` —— 载体 init 真跑 timerfd 阻塞 read 与非阻塞 EAGAIN;
 #         4. `[UACCESS] PASS` —— clone 的 TID 指向 `.text` 只读页时返回 EFAULT,
 #            核态不进入裸 store/不停机 (U-1 根因回归锁);
@@ -56,6 +57,7 @@ cd "$PROJECT_ROOT"
 ARCH="${1:-all}"
 TIMEOUT="${INITRAMFS_BOOT_TIMEOUT:-40}"
 SMP="${INITRAMFS_BOOT_SMP:-2}"
+RDINIT='rdinit=/bin/init-test'
 LOG_DIR="other/build/log"
 mkdir -p "$LOG_DIR"
 
@@ -101,7 +103,7 @@ prepare_x86_grub_iso() {
     rm -rf "$idir"; mkdir -p "$idir/boot/grub"
     cp other/build/x86_64/kernel.bin "$idir/boot/kernel.bin" || return 1
     cp other/build/x86_64/user/initramfs.cpio "$idir/boot/initramfs.cpio" || return 1
-    cat > "$idir/boot/grub/grub.cfg" <<'GEOF'
+    cat > "$idir/boot/grub/grub.cfg" <<GEOF
 set timeout=0
 set default=0
 insmod all_video
@@ -110,7 +112,7 @@ set gfxmode=auto
 terminal_output gfxterm
 menuentry "Edgine" {
     set gfxpayload=keep
-    multiboot2 /boot/kernel.bin
+    multiboot2 /boot/kernel.bin ${RDINIT}
     module2 /boot/initramfs.cpio initramfs
 }
 GEOF
@@ -123,7 +125,7 @@ qemu_args_of() {
     if [ "$arch" = "x86_64" ]; then
         echo "-M q35 -m 512 -smp $SMP -cdrom other/build/x86_64/initramfs.iso"
     else
-        echo "-M virt,gic-version=3 -cpu max -m 512 -smp $SMP -kernel other/build/aarch64/kernel-aarch64.img -initrd other/build/aarch64/user/initramfs.cpio"
+        echo "-M virt,gic-version=3 -cpu max -m 512 -smp $SMP -kernel other/build/aarch64/kernel-aarch64.img -initrd other/build/aarch64/user/initramfs.cpio -append $RDINIT"
     fi
 }
 
@@ -150,7 +152,7 @@ boot_and_check() {
     local qpid=$!
 
     local marker_unpack="\[INITRAMFS\] Unpacked"
-    local marker_carrier="init from /init"
+    local marker_carrier="init from /bin/init-test"
     local marker_timerfd="\[TIMERFD\] PASS"
     local marker_uaccess="\[UACCESS\] PASS"
     local marker_thread="\[THREAD\] PASS"

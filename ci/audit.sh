@@ -1089,8 +1089,8 @@ if [ "$MODE" = "full" ]; then
         # D4 严格零嵌入后内嵌 init.bin 路径已删除, 载体链 (boot-module cpio → ramfs →
         # VFS 读 /init → ELF 装载) 就是**出货启动形态**; D4-e 起 `initramfs` feature
         # 退役 (解包无条件执行), 本腿构建默认镜像 (lockdep 常开), 不切 KERNEL_FEATURES.
-        # 仍单列一腿: 它断言载体链五条里程碑 (解包条目数 / init from /init / THREAD /
-        # EXEC / SCHED 守恒), 比默认启动腿的判据更细.
+        # 仍单列一腿: 它断言载体链五条里程碑 (解包条目数 / rdinit 选中的 init-test /
+        # THREAD / EXEC / SCHED 守恒), 比默认启动腿的判据更细.
         # 依赖 python3 (verify_image_arch.py), 与上一子腿同样已在 QEMU 可用分支内.
         CPIO_EVIDENCE="$EVIDENCE_DIR/audit_initramfs_boot.log"
         set +e
@@ -1101,7 +1101,7 @@ if [ "$MODE" = "full" ]; then
         printf '%s\n' "$CPIO_OUT" | tail -8
         printf '   全量输出: %s\n' "$CPIO_EVIDENCE"
         if [ "$CPIO_RC" -eq 0 ]; then
-            ok "initramfs 载体双架构启动: PID 1 由 /init 加载并通过 (K-07b 批1)"
+            ok "initramfs 载体双架构启动: PID 1 由 rdinit 选中的 init-test 加载并通过 (K-07b 批1)"
         else
             err "initramfs 载体启动失败 (exit=$CPIO_RC, 全量输出见 $CPIO_EVIDENCE)"
         fi

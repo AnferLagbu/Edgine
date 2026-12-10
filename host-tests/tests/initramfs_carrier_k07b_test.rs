@@ -380,18 +380,18 @@ fn test_init_loads_init_from_filesystem_on_both_arms() {
     // read_file_kernel 的调用被 rustfmt 折成多行, 空白归一后再比对
     let flat = norm(&code);
     assert_eq!(
-        count_needle(&code, "let pid = load_init_from_initramfs();"),
+        count_needle(&code, "load_init_from_initramfs(init_path)"),
         2,
-        "x86_64 与 aarch64 两条 boot 分支都必须先试载体"
+        "x86_64 与 aarch64 两条 boot 分支都必须按 rdinit 路径试载体"
     );
     assert_contains(
         &flat,
-        "crate::functions::proc::elf::read_elf_prefix_kernel(\"/init\", 0)",
+        "crate::functions::proc::elf::read_elf_prefix_kernel(path, 0)",
         "PID 1 的镜像必须从 VFS 读可加载前缀 (无 fd 路径)",
     );
     assert_contains(
         &flat,
-        "read_elf_prefix_kernel(path, 0)",
+        "read_elf_prefix_kernel(interp_path, 0)",
         "PT_INTERP 也必须读可加载前缀，而不是整文件",
     );
     assert_absent(
@@ -405,9 +405,9 @@ fn test_init_loads_init_from_filesystem_on_both_arms() {
         "D4 零嵌入: init 只来自 boot-module, 不得保留内嵌 init.bin 回退",
     );
     assert_eq!(
-        count_needle(&code, "init from /init"),
+        count_needle(&code, "(init from {}"),
         2,
-        "两架构的成功里程碑各一条 (载体腿与 headline 腿按该串断言)"
+        "两架构的成功里程碑各一条 (rdinit 动态路径; 默认值仍打印 init from /init)"
     );
 }
 
@@ -513,7 +513,11 @@ fn test_carrier_boot_script_asserts_milestones() {
         "启动前先做镜像架构自检 (S-6 防线③)",
     );
     assert_contains(&sh, "MIN_UNPACKED", "条目数下限把嵌套目录未落盘的回归钉住");
-    assert_contains(&sh, "init from /init", "PID 1 必须来自文件系统装载");
+    assert_contains(
+        &sh,
+        "init from /bin/init-test",
+        "PID 1 必须由 rdinit 从文件系统装载",
+    );
     assert_contains(
         &sh,
         "THREAD\\] PASS",

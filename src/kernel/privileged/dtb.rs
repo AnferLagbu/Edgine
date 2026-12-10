@@ -17,6 +17,7 @@
 //!   仅满足启动阶段硬件探测, 无法支撑通用驱动树枚举; 何时需扩展: 引入多 SoC
 //!   驱动发现或需解析时钟/电源等依赖关系时.
 
+use crate::privileged::boot::InitPath;
 use crate::privileged::sync::OnceLock;
 
 /// FDT 头部幻数 ("d00dfeed", 大端)
@@ -158,6 +159,8 @@ pub struct DtbInfo {
     /// 引导器给出的墙钟 epoch 提示 (`edgine,rtc-epoch` 或
     /// `bootargs` 中的 `edgine.rtc_epoch=SECONDS`); 用于 RTC 未初始化平台
     pub rtc_epoch_hint: Option<u64>,
+    /// 引导器 `bootargs` 中的 `rdinit=` PID 1 路径; 无该键时为 `None`
+    pub init_path: Option<InitPath>,
     /// CPU 拓扑 (`/cpus` 节点); 无该节点或解析失败时为 `None`
     pub cpus: Option<CpuTopology>,
     /// PSCI conduit (`/psci` 节点 `method` 属性); 无该节点或无法识别时为 `None`
@@ -262,6 +265,23 @@ pub fn set_rtc_epoch_hint(epoch: u64) {
 #[must_use]
 pub fn rtc_epoch_hint() -> Option<u64> {
     RTC_EPOCH_HINT.get().copied()
+}
+
+/// 引导器 `bootargs` 中的 `rdinit=` 路径 (启动期写一次)
+static INIT_PATH: OnceLock<InitPath> = OnceLock::new();
+
+/// 持久化 `bootargs` 解析出的 `rdinit=` 路径; 未提供时保持空
+pub fn set_init_path(path: Option<InitPath>) {
+    if let Some(path) = path {
+        // 忽略理由：启动期一次性写入；重复写入保留首个引导器值。
+        let _ = INIT_PATH.set(path);
+    }
+}
+
+/// 读取 `rdinit=` 路径; 未提供时返回 `None`
+#[must_use]
+pub fn init_path() -> Option<InitPath> {
+    INIT_PATH.get().copied()
 }
 
 /// 从 `bootargs` 中解析 `edgine.rtc_epoch=SECONDS`
@@ -443,6 +463,7 @@ impl<'a> Parser<'a> {
                 gic_redist_base: None,
                 rtc_base: None,
                 rtc_epoch_hint: None,
+                init_path: None,
                 cpus: None,
                 psci_method: None,
                 initrd_start: None,
@@ -621,6 +642,7 @@ impl<'a> Parser<'a> {
                 if let Some(epoch) = parse_epoch_hint(value) {
                     self.info.rtc_epoch_hint = Some(epoch);
                 }
+                self.info.init_path = InitPath::parse_cmdline(value);
                 return Some(());
             }
         }
@@ -975,7 +997,7 @@ mod tests {
         b.begin_node("chosen");
         b.prop(
             "bootargs",
-            b"console=ttyAMA0 edgine.rtc_epoch=1795700000 quiet\0",
+            b"console=ttyAMA0 edgine.rtc_epoch=1795700000 rdinit=/bin/init-test quiet\0",
         );
         b.end_node();
 
@@ -993,6 +1015,8 @@ mod tests {
         assert_eq!(info.gic_redist_base, Some(0x080A_0000));
         assert_eq!(info.rtc_base, Some(0x0901_0000));
         assert_eq!(info.rtc_epoch_hint, Some(1_795_700_000));
+        let init_path = info.init_path.expect("rdinit path");
+        assert_eq!(init_path.as_str(), "/bin/init-test");
         assert_eq!(info.psci_method, Some(PsciMethod::Hvc));
     }
 

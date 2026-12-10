@@ -103,7 +103,7 @@ boot_and_check() {
     local qpid=$!
 
     local marker_start="P3 start argc="
-    local marker_carrier="init from /init"
+    local marker_carrier="init from /bin/init-test"
     local marker_done="P3 done fails=0"
     local marker_exit="\[WASMI-P3\] exit=0"
     local rc=1

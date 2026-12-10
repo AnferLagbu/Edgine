@@ -8,7 +8,7 @@
 #       UEFI 下暴露** —— BIOS 腿全绿也证不了它们, 故单列本腿.
 #
 #       判据 (缺一即红):
-#         1. 真启动到用户态 + 载体链: `Entering Ring 3` / `init from /init` /
+#         1. 真启动到用户态 + 载体链: `Entering Ring 3` / `init from /bin/init-test` /
 #            `[INITRAMFS] Unpacked N` 且 N >= 7;
 #         2. ACPI 经 MB2 拿到 (D4-i 甲): `RSDP found via Multiboot2` +
 #            `Table scan complete: MADT=true FADT=true HPET=true` + FADT/HPET 读数行;
@@ -231,7 +231,7 @@ count_of() {
 
 # 1. 真启动到用户态 + 载体链
 need "Entering Ring 3" "OVMF 真启动到 Ring 3"
-need "init from /init" "PID 1 由 boot-module 载体加载"
+need "init from /bin/init-test" "PID 1 由 rdinit 选中的测试载荷加载"
 if ! UNPACKED=$(grep -ao "Unpacked [0-9]\+" "$BOOT_LOG" | tail -1 | cut -d' ' -f2); then
     UNPACKED=""
 fi

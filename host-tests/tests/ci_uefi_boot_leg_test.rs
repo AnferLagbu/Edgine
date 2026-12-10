@@ -134,7 +134,11 @@ const MARKER_PAIRS: &[(&str, &str, &str)] = &[
         "[INITRAMFS] Unpacked {} files",
         "Unpacked [0-9]\\+",
     ),
-    (FUNCTIONS_INIT, "init from /init", "init from /init"),
+    (
+        FUNCTIONS_INIT,
+        "[USER] Entering Ring 3 (init from {}",
+        "init from /bin/init-test",
+    ),
     (SCHED, "[SCHED] SNAP END", "[SCHED] SNAP END"),
     (
         SCHED,

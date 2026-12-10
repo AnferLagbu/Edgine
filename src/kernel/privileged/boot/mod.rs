@@ -30,6 +30,8 @@ pub const MULTIBOOT2_MAGIC: u32 = 0x36D7_6289;
 
 /// Multiboot1 信息结构标志位: 基本内存信息 (`mem_lower` / `mem_upper`) 有效
 pub const MBOOT1_FLAG_MEM: u32 = 1 << 0;
+/// Multiboot1 信息结构标志位: 内核命令行 (`cmdline`) 有效
+pub const MBOOT1_FLAG_CMDLINE: u32 = 1 << 2;
 /// Multiboot1 信息结构标志位: 内存映射 (`mmap_length` / `mmap_addr`) 有效
 pub const MBOOT1_FLAG_MMAP: u32 = 1 << 6;
 /// Multiboot1 信息结构标志位: 引导模块 (`mods_count` / `mods_addr`) 有效
@@ -248,6 +250,96 @@ impl Default for UsableRegions {
     }
 }
 
+/// `rdinit=` 路径容量: 63 字节路径 + 1 字节 NUL 预留.
+const INIT_PATH_MAX: usize = 64;
+
+/// Linux 兼容的默认 init 路径.
+const DEFAULT_INIT_PATH: &[u8] = b"/init";
+
+/// PID 1 路径 (`rdinit=` 选择结果).
+///
+/// 定长存储, 不持有引导器内存的引用: 引导信息块在启动后仍被 ACPI 等消费者读取,
+/// 但本类型只复制路径本身, 生命周期与 `BootInfo` 一致.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InitPath {
+    bytes: [u8; INIT_PATH_MAX],
+    len: u8,
+}
+
+impl InitPath {
+    /// 默认路径 `/init`.
+    pub const DEFAULT: Self = Self::from_static(DEFAULT_INIT_PATH);
+
+    /// 从静态字节串构造; 仅用于编译期默认值.
+    const fn from_static(bytes: &[u8]) -> Self {
+        let mut out = [0u8; INIT_PATH_MAX];
+        let mut len = 0u8;
+        while (len as usize) < bytes.len() {
+            out[len as usize] = bytes[len as usize];
+            len += 1;
+        }
+        Self { bytes: out, len }
+    }
+
+    /// 从命令行 token 的路径值构造; 空值 / 超长 / 含 NUL 返回 `None`.
+    #[must_use]
+    pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
+        if bytes.is_empty() || bytes.len() >= INIT_PATH_MAX || bytes.contains(&0) {
+            return None;
+        }
+        let len = u8::try_from(bytes.len()).ok()?;
+        let mut out = [0u8; INIT_PATH_MAX];
+        out[..bytes.len()].copy_from_slice(bytes);
+        Some(Self { bytes: out, len })
+    }
+
+    /// 从空格分隔的内核命令行中取首个合法 `rdinit=` 值.
+    #[must_use]
+    pub fn parse_cmdline(cmdline: &[u8]) -> Option<Self> {
+        let mut idx = 0;
+        while idx < cmdline.len() {
+            while idx < cmdline.len() && is_cmdline_sep(cmdline[idx]) {
+                idx += 1;
+            }
+            let start = idx;
+            while idx < cmdline.len() && !is_cmdline_sep(cmdline[idx]) {
+                idx += 1;
+            }
+            if let Some(value) = cmdline[start..idx].strip_prefix(b"rdinit=")
+                && let Some(path) = Self::from_bytes(value)
+            {
+                return Some(path);
+            }
+        }
+        None
+    }
+
+    /// 有效路径字节.
+    #[must_use]
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.bytes[..self.len as usize]
+    }
+
+    /// 有效路径字符串; 非 UTF-8 回退 `/init`.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        // SIMPLIFIED: 非 UTF-8 路径回退 `/init`; 影响面: 非法字节序列不会被尝试;
+        // 何时扩展: 需要非 UTF-8 路径时改为字节路径 API.
+        core::str::from_utf8(self.as_bytes()).unwrap_or("/init")
+    }
+}
+
+impl Default for InitPath {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}
+
+/// 内核命令行分隔符: 空格 / 制表 / NUL.
+fn is_cmdline_sep(byte: u8) -> bool {
+    matches!(byte, b' ' | b'\t' | b'\0')
+}
+
 /// 引导阶段汇总的启动信息 (可用内存大小 / 内核结束地址 / 内存映射条目数)
 #[derive(Debug, Clone, Copy)]
 pub struct BootInfo {
@@ -263,6 +355,8 @@ pub struct BootInfo {
     pub initrd_size: u64,
     /// 固件报告的可用 RAM 区间 (已排序合并); 空表表示固件未提供内存图
     pub usable: UsableRegions,
+    /// 引导器通过 `rdinit=` 选择的 PID 1 路径; 未指定时为 `/init`.
+    pub init_path: InitPath,
 }
 
 impl Default for BootInfo {
@@ -272,7 +366,7 @@ impl Default for BootInfo {
 }
 
 impl BootInfo {
-    /// 构造全零初值 (尚未解析引导信息时的占位)
+    /// 构造默认初值 (尚未解析引导信息时的占位; init 路径为 `/init`)
     #[must_use]
     pub const fn new() -> Self {
         Self {
@@ -282,6 +376,7 @@ impl BootInfo {
             initrd_base: 0,
             initrd_size: 0,
             usable: UsableRegions::new(),
+            init_path: InitPath::DEFAULT,
         }
     }
 
@@ -531,6 +626,95 @@ pub fn firmware_regions() -> &'static [FirmwareRegion] {
 pub extern "C" fn boot_set_multiboot_info(magic: u32, ptr: *const u8) {
     *MULTIBOOT_MAGIC.lock() = magic;
     *MULTIBOOT_INFO_PTR.lock() = MultibootPtr(ptr);
+}
+
+/// 内核命令行读取上限: 只用于找 `rdinit=` token, 512 字节足够覆盖正常启动参数.
+#[cfg(target_arch = "x86_64")]
+const CMDLINE_READ_MAX: usize = 512;
+
+/// 从 MB1 的物理 cmdline 指针读取 NUL 结尾字符串并解析 `rdinit=`.
+#[cfg(target_arch = "x86_64")]
+fn multiboot1_init_path(ptr: *const u8) -> InitPath {
+    let ptr = boot_phys_ptr(ptr as u64);
+    // SAFETY: `ptr` 是 `boot_set_multiboot_info` 保存的 MB1 信息块指针 (GRUB 置于
+    // 4 GiB 以下); 经 `boot_phys_ptr` 高半区直射区别名读取头部, 只读且不构造引用.
+    let mbi = unsafe { ptr.cast::<Multiboot1Info>().read_unaligned() };
+    if mbi.flags & MBOOT1_FLAG_CMDLINE == 0 || mbi.cmdline == 0 {
+        return InitPath::DEFAULT;
+    }
+    let cmdline = boot_phys_ptr(u64::from(mbi.cmdline));
+    let mut buf = [0u8; CMDLINE_READ_MAX];
+    let mut len = 0;
+    while len < CMDLINE_READ_MAX {
+        // SAFETY: `cmdline` 由引导器保证指向 NUL 结尾的物理字符串; 本循环最多读
+        // `CMDLINE_READ_MAX` 字节, 读到 NUL 即停, 只读不写.
+        let byte = unsafe { cmdline.add(len).read() };
+        if byte == 0 {
+            break;
+        }
+        buf[len] = byte;
+        len += 1;
+    }
+    InitPath::parse_cmdline(&buf[..len]).unwrap_or(InitPath::DEFAULT)
+}
+
+/// 从 MB2 tag 1 (cmdline) 读取并解析 `rdinit=`.
+#[cfg(target_arch = "x86_64")]
+fn multiboot2_init_path(ptr: *const u8) -> InitPath {
+    let ptr = boot_phys_ptr(ptr as u64);
+    // SAFETY: `ptr` 指向 MB2 信息块起始; 首 4 字节按协议是 total_size. 只读,
+    // 且信息块位于 4 GiB 以下, 落在高半区直射区覆盖范围.
+    let total_size = unsafe { ptr.cast::<u32>().read_unaligned() } as usize;
+    let mut offset = 8usize;
+    while offset + 8 <= total_size {
+        // SAFETY: `offset + 8 <= total_size`, 故标签头 8 字节在信息块内; 标签表
+        // 启动期只读, 无别名写.
+        let tag_ptr = unsafe { ptr.add(offset) };
+        // SAFETY: 同上, 标签头 type/size 均位于已证明的 8 字节内.
+        let tag_type = unsafe { tag_ptr.cast::<u32>().read_unaligned() };
+        // SAFETY: 同上, `size` 字段位于标签头第 4..8 字节, 已在 8 字节内.
+        let tag_size = unsafe { tag_ptr.add(4).cast::<u32>().read_unaligned() } as usize;
+        if tag_type == 0 || tag_size < 8 {
+            break;
+        }
+        let Some(tag_end) = offset.checked_add(tag_size) else {
+            break;
+        };
+        if tag_end > total_size {
+            break;
+        }
+        if tag_type == 1 && tag_size > 8 {
+            let payload_len = (tag_size - 8).min(CMDLINE_READ_MAX);
+            let mut buf = [0u8; CMDLINE_READ_MAX];
+            let mut len = 0;
+            while len < payload_len {
+                // SAFETY: `tag_end <= total_size` 且 `payload_len <= tag_size - 8`,
+                // 故 `tag_ptr + 8 + len` 在本标签且在本信息块内; 只读.
+                let byte = unsafe { tag_ptr.add(8 + len).read() };
+                if byte == 0 {
+                    break;
+                }
+                buf[len] = byte;
+                len += 1;
+            }
+            if let Some(path) = InitPath::parse_cmdline(&buf[..len]) {
+                return path;
+            }
+        }
+        offset = tag_end;
+        offset = (offset + 7) & !7;
+    }
+    InitPath::DEFAULT
+}
+
+/// 按引导器魔数选择 MB1 / MB2 的 cmdline 解析器.
+#[cfg(target_arch = "x86_64")]
+fn multiboot_init_path(ptr: *const u8, magic: u32) -> InitPath {
+    match magic {
+        MULTIBOOT1_MAGIC => multiboot1_init_path(ptr),
+        MULTIBOOT2_MAGIC => multiboot2_init_path(ptr),
+        _ => InitPath::DEFAULT,
+    }
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -835,7 +1019,7 @@ pub fn init() -> BootInfo {
     // 历史判据见 docs/plan/decision-d-kview-retirement.md.
 
     #[cfg(target_arch = "x86_64")]
-    let (mem_size, mmap_entries, initrd, usable) = {
+    let (mem_size, mmap_entries, initrd, usable, init_path) = {
         let magic = *MULTIBOOT_MAGIC.lock();
         let ptr = MULTIBOOT_INFO_PTR.lock().0;
         crate::klog_boot_info!("Multiboot: magic=0x{:X} info=0x{:X}", magic, ptr as usize);
@@ -880,11 +1064,16 @@ pub fn init() -> BootInfo {
         FIRMWARE_REGIONS.get_or_init(|slot| {
             slot.write(firmware);
         });
-        (ms, me, initrd, usable)
+        let init_path = if ptr.is_null() {
+            InitPath::DEFAULT
+        } else {
+            multiboot_init_path(ptr, magic)
+        };
+        (ms, me, initrd, usable, init_path)
     };
 
     #[cfg(target_arch = "aarch64")]
-    let (mem_size, mmap_entries, initrd, usable) = {
+    let (mem_size, mmap_entries, initrd, usable, init_path) = {
         // aarch64 不使用 Multiboot 协议, 但需读取字段以消除 dead_code 警告
         let _ = MULTIBOOT_INFO_PTR.lock().0;
         // QEMU virt 平台默认 512MB.
@@ -906,8 +1095,10 @@ pub fn init() -> BootInfo {
         };
         // initrd 位置由 aarch64 entry 的 DTB /chosen 解析后经 dtb::initrd_region 交出.
         let initrd = crate::privileged::dtb::initrd_region().unwrap_or((0, 0));
+        // `rdinit=` 由 DTB `/chosen/bootargs` 解析后经 dtb 持久化.
+        let init_path = crate::privileged::dtb::init_path().unwrap_or(InitPath::DEFAULT);
         usable.normalize();
-        (ms, 0, initrd, usable)
+        (ms, 0, initrd, usable, init_path)
     };
 
     let info = BootInfo {
@@ -917,7 +1108,10 @@ pub fn init() -> BootInfo {
         initrd_base: initrd.0,
         initrd_size: initrd.1,
         usable,
+        init_path,
     };
+
+    crate::klog_boot_info!("PID 1 path: {}", info.init_path.as_str());
 
     if info.initrd_size > 0 {
         crate::klog_boot_info!(
@@ -950,7 +1144,55 @@ pub extern "C" fn boot_get_kernel_end() -> u64 {
 
 #[cfg(all(test, target_arch = "x86_64"))]
 mod tests {
-    use super::parse_multiboot2;
+    use super::{InitPath, multiboot2_init_path, parse_multiboot2};
+
+    #[test]
+    fn init_path_parses_rdinit_token() {
+        let path = InitPath::parse_cmdline(b"console=ttyS0 rdinit=/bin/init-test quiet\0")
+            .expect("rdinit token");
+        assert_eq!(path.as_str(), "/bin/init-test");
+        assert_eq!(path.as_bytes(), b"/bin/init-test");
+    }
+
+    #[test]
+    fn init_path_ignores_other_tokens_and_bad_values() {
+        assert!(InitPath::parse_cmdline(b"console=ttyS0 quiet\0").is_none());
+        assert!(InitPath::parse_cmdline(b"rdinit=\0").is_none());
+        assert!(InitPath::parse_cmdline(b"xrdinit=/bin/init\0").is_none());
+        let long = [b'a'; 64];
+        let mut cmdline = b"rdinit=".to_vec();
+        cmdline.extend_from_slice(&long);
+        assert!(InitPath::parse_cmdline(&cmdline).is_none());
+    }
+
+    #[test]
+    fn init_path_default_is_init() {
+        assert_eq!(InitPath::DEFAULT.as_str(), "/init");
+    }
+
+    /// tag 1 = 内核命令行 (NUL 结尾字符串).
+    fn tag1(cmdline: &str) -> Vec<u8> {
+        let size = u32::try_from(8 + cmdline.len() + 1).expect("cmdline 标签长度溢出 u32");
+        let mut t = 1u32.to_le_bytes().to_vec();
+        t.extend_from_slice(&size.to_le_bytes());
+        t.extend_from_slice(cmdline.as_bytes());
+        t.push(0);
+        t
+    }
+
+    #[test]
+    fn mb2_cmdline_selects_rdinit_path() {
+        let blob = build_mb2(&[tag1("console=ttyS0 rdinit=/bin/init-test")]);
+        let path = multiboot2_init_path(blob.as_ptr());
+        assert_eq!(path.as_str(), "/bin/init-test");
+    }
+
+    #[test]
+    fn mb2_cmdline_without_rdinit_keeps_default() {
+        let blob = build_mb2(&[tag1("console=ttyS0 quiet")]);
+        let path = multiboot2_init_path(blob.as_ptr());
+        assert_eq!(path.as_str(), "/init");
+    }
 
     /// 拼装 MB2 标签表: 8 字节头 + 各标签 (逐个补到 8 字节对齐) + 终止标签.
     fn build_mb2(tags: &[Vec<u8>]) -> Vec<u8> {

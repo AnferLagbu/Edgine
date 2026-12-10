@@ -25,16 +25,26 @@ boot_module_build_nolockdep() {
     make ARCH="$arch" KERNEL_NO_DEFAULT=1 all
 }
 
+# 测试载荷的 PID 1 路径: `SELFTEST_PAYLOAD=1` 时由引导器传 `rdinit=` 直接选中
+# `bin/init-test`; 默认构建返回空串, 内核走 `/init` 生产入口.
+boot_module_rdinit_arg() {
+    if [ "${SELFTEST_PAYLOAD:-0}" = 1 ]; then
+        printf '%s' 'rdinit=/bin/init-test'
+    fi
+}
+
 # x86_64: 组 GRUB module2 ISO (multiboot2 kernel.bin + module2 cpio),
 # 产出 other/build/x86_64/boot_module.iso。
 # 可选参数 $1 = 输出路径 (测试腿用独立 ISO, 避免覆盖共享 boot_module.iso).
 boot_module_iso_x86() {
     local out="${1:-other/build/x86_64/boot_module.iso}"
     local idir="other/build/boot_module_isodir"
+    local rdinit
+    rdinit="$(boot_module_rdinit_arg)"
     rm -rf "$idir"; mkdir -p "$idir/boot/grub"
     cp other/build/x86_64/kernel.bin "$idir/boot/kernel.bin" || return 1
     cp other/build/x86_64/user/initramfs.cpio "$idir/boot/initramfs.cpio" || return 1
-    cat > "$idir/boot/grub/grub.cfg" <<'GEOF'
+    cat > "$idir/boot/grub/grub.cfg" <<GEOF
 set timeout=0
 set default=0
 insmod all_video
@@ -43,7 +53,7 @@ set gfxmode=auto
 terminal_output gfxterm
 menuentry "Edgine" {
     set gfxpayload=keep
-    multiboot2 /boot/kernel.bin
+    multiboot2 /boot/kernel.bin ${rdinit}
     module2 /boot/initramfs.cpio initramfs
 }
 GEOF
@@ -63,8 +73,12 @@ boot_module_image() {
 # QEMU 内核启动片段 (仅引导载体; -m / -smp / 设备由调用腿自行追加)。
 boot_module_carrier_args() {
     local arch="$1"
+    local rdinit
+    rdinit="$(boot_module_rdinit_arg)"
     if [ "$arch" = "x86_64" ]; then
         echo "-cdrom $(boot_module_image x86_64)"
+    elif [ -n "$rdinit" ]; then
+        echo "-kernel $(boot_module_image aarch64) -initrd other/build/aarch64/user/initramfs.cpio -append $rdinit"
     else
         echo "-kernel $(boot_module_image aarch64) -initrd other/build/aarch64/user/initramfs.cpio"
     fi

@@ -80,10 +80,16 @@
 - 负控制（交棒失败回退）：测试归档保留 `bin/selftest`、删 `bin/init-test` 后真启动，
   串口依次出现 `[INIT] FAIL: exec /bin/init-test` → `[DEVMNT] PASS` →
   `[STDIO] PASS`，无停机、无 `[tcp] Listening`，回退路径成立。
+  （G7 起交棒钩子已删除，该负控制改由内核 `rdinit` 回退承担，见
+  `docs/plan/init-rdinit.md`；上述为 D3 乙历史读数。）
 - 终态门禁：`AUDIT_RELEASE=1 bash ci/audit.sh full` → `AUDIT_RC=0`；`make test-host`、
   `make test-kernel-host`、`make -f Makefile.ci ci-rustdoc` 均 `RC=0`。
 
 ## G7 风险
+
+> G7 收口：本册的“测试钩子留在生产 init”已由后续
+> `docs/plan/init-rdinit.md`（G7 `rdinit=`）解决；生产 init 现为零测试符号，
+> 测试载荷由引导器 `rdinit=/bin/init-test` 直接选中。以下保留拆分当时的风险记录。
 
 - **测试钩子留在生产 init**：三行 `file_present` + `proc_exec`。它只在引导载荷
   自带标记时生效，信任域与内核镜像相同；若将来要求生产 init 零测试符号，可把

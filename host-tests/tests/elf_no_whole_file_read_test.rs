@@ -134,7 +134,12 @@ fn execve_reads_only_prefix_not_whole_file() {
 #[test]
 fn init_reads_prefix_and_only_disk_readback_is_whole_file() {
     let code = code_only(&read_src(INIT_RS));
-    let loader = fn_body(&code, "fn load_init_from_initramfs() -> i32");
+    let wrapper = fn_body(
+        &code,
+        "fn load_init_from_initramfs(init_path: &str) -> (i32, bool)",
+    );
+    let loader = fn_body(&code, "fn load_init_elf(path: &str) -> i32");
+    let wrapper_flat = norm(&wrapper);
     let flat = norm(&loader);
 
     for banned in [
@@ -142,21 +147,37 @@ fn init_reads_prefix_and_only_disk_readback_is_whole_file() {
         "read_file_kernel(",
         "read_file_prefix_kernel(",
     ] {
-        assert_absent(&flat, banned, "/init 装载链不得整文件读");
+        assert_absent(&flat, banned, "PID 1 装载链不得整文件读");
+        assert_absent(&wrapper_flat, banned, "rdinit 选择/回退层不得读文件");
     }
     assert_absent(
         &flat,
         "ELF_MAX_SIZE",
-        "/init 装载链不得以 ELF_MAX_SIZE 读取",
+        "PID 1 装载链不得以 ELF_MAX_SIZE 读取",
     );
     assert_contains(
-        &flat,
-        "read_elf_prefix_kernel(\"/init\", 0)",
-        "PID 1 主映像必须走可加载前缀读",
+        &wrapper_flat,
+        "load_init_elf(init_path)",
+        "rdinit 选择层必须把路径交给 ELF 装载器",
+    );
+    assert_contains(
+        &wrapper_flat,
+        "load_init_elf(\"/init\")",
+        "rdinit 装载失败必须回退 /init",
+    );
+    assert_contains(
+        &wrapper_flat,
+        "falling back to /init",
+        "回退路径必须有显式日志",
     );
     assert_contains(
         &flat,
         "read_elf_prefix_kernel(path, 0)",
+        "PID 1 主映像必须走可加载前缀读",
+    );
+    assert_contains(
+        &flat,
+        "read_elf_prefix_kernel(interp_path, 0)",
         "PID 1 的 PT_INTERP 必须走可加载前缀读",
     );
     assert_eq!(

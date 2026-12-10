@@ -31,6 +31,7 @@ mkdir -p "$LOG_DIR"
 source scripts/boot_module.sh
 
 ARCH="${1:-all}"
+RDINIT='rdinit=/bin/init-test'
 TIMEOUT_QEMU="${TIMEOUT_QEMU:-60}"
 # 60s 是 D7 A1 后的实测冷启动余量: 40s 会在 x86_64 的 `[dhcpv6-policy] PASS`
 # 之前截断 (A1 的 glibc 七探针 + DHCPv6 策略五腿把 x86 串口推到 40s 之后;
@@ -554,6 +555,7 @@ a64_e2e_observe() {
         -serial "file:${log}" -display none -no-reboot \
         -M virt,gic-version=3 -cpu max -m 512 -smp 2 \
         -kernel other/build/aarch64/kernel-aarch64.img -initrd other/build/aarch64/user/initramfs.cpio \
+        -append "$RDINIT" \
         -device virtio-net-device,netdev=n0 \
         -netdev "user,id=n0,hostfwd=tcp::${A64_E2E_HOST_PORT}-:${E2E_GUEST_PORT}" \
         >/dev/null 2>&1 &
@@ -968,7 +970,7 @@ if [ "$ARCH" = "all" ] || [ "$ARCH" = "aarch64" ]; then
         # SMP-09 (DECISION-082): 以 -smp 2 启动双核, 使 AP 上线路径进入 CI 门禁.
         if boot_and_check "aarch64" "$A64_LOG" "$TIMEOUT_QEMU" "VFS ready" \
             -M virt,gic-version=3 -cpu max -m 512 -smp 2 -kernel other/build/aarch64/kernel-aarch64.img -initrd other/build/aarch64/user/initramfs.cpio \
-            -append "edgine.rtc_epoch=$(date +%s)" \
+            -append "edgine.rtc_epoch=$(date +%s) $RDINIT" \
             -device virtio-net-device,netdev=n0 \
             -netdev "user,id=n0,hostfwd=tcp::${A64_E2E_HOST_PORT}-:${E2E_GUEST_PORT}"; then
             # A-127d: lockdep 覆盖面读数行 + 四项硬零 (与 x86_64 分支同判据).

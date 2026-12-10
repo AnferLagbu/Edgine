@@ -1,7 +1,7 @@
 //! Edgine Init-Test — 用户态启动期探针载体 (`print_char`)
 //!
-//! 只在 `SELFTEST_PAYLOAD=1` 的测试载荷中作为 `bin/init-test` 交付; 生产
-//! `/init` 见到 `bin/selftest` 标记后 execve 到本程序, PID 1 身份不变.
+//! 只在 `SELFTEST_PAYLOAD=1` 的测试载荷中作为 `bin/init-test` 交付; 内核按
+//! `rdinit=/bin/init-test` 直接把它装成 PID 1, 生产 `/init` 不参与.
 
 #![no_std]
 #![no_main]

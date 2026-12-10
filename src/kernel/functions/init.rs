@@ -54,62 +54,84 @@ pub fn is_init_running() -> bool {
 // initramfs cpio 不再编译期嵌入 (用户裁定 D3 严格零嵌入): 由引导器作为 boot-module
 // 交付内存, 经 `privileged::boot::initrd_blob()` 取用 (见下方 `load_init_from_initramfs`).
 
-/// 解压 initramfs 并把归档里的 `/init` 载入为 PID 1, 返回其 pid.
+/// 解压 initramfs 并把 `init_path` 指定的 ELF 载入为 PID 1, 返回 `(pid, 是否回退)`.
 ///
-/// 返回 `<= 0` 表示载体不可用 (归档为空 / 解压失败 / 读不到 `/init` / ELF 装载
-/// 失败). 严格零嵌入 (D4): 无内嵌 `init.bin` 回退, 调用方按失败处理 (报错 + 停机 /
+/// 返回 `pid <= 0` 表示载体不可用 (归档为空 / 解压失败 / 读不到目标 / ELF 装载
+/// 失败). `init_path` 由引导器 `rdinit=` 选择; 缺省 `/init`. 路径装载失败且
+/// 不是 `/init` 时回退 `/init` 一次 (测试载荷路径写错不升级成停机), 第二项为
+/// `true` 时调用方的成功日志必须按实际路径 `/init` 记录.
+/// 严格零嵌入 (D4): 无内嵌 `init.bin` 回退, 调用方按失败处理 (报错 + 停机 /
 /// `qemu_exit`). 本函数**不**切入用户态: 进入方式与失败兜底按架构不同, 由调用方决定.
 ///
 /// 取镜像链路: PID 1 经 VFS 读出 → 读 `PT_INTERP` 并读入解释器 → 纯机制双映像
 /// 装载, 即 `execve` 同款路径, 是 K-07b 用户态运行射程的入口.
-fn load_init_from_initramfs() -> i32 {
+fn load_init_from_initramfs(init_path: &str) -> (i32, bool) {
     // 严格零嵌入 (裁定 A): cpio 只来自引导器 boot-module; 无模块无 cpio → -1 (上层按失败停机).
     let Some(blob) = crate::privileged::boot::initrd_blob() else {
         crate::klog_boot_info!("[USER] no boot-module initrd (cpio must come from bootloader)");
-        return -1;
+        return (-1, false);
     };
     crate::klog_boot_info!("[USER] initramfs from boot module ({} bytes)", blob.len());
     let count = match crate::functions::fs::initramfs::unpack(blob, "/", 0) {
         Ok(count) => count,
         Err(e) => {
             crate::klog_boot_info!("[USER] initramfs unpack failed: {}", e);
-            return -2;
+            return (-2, false);
         }
     };
     crate::klog_boot_info!("[USER] initramfs: {} files unpacked", count);
+    crate::klog_boot_info!("[USER] init path: {}", init_path);
     crate::privileged::proc::set_init_status(INIT_STATUS_LOADING);
 
-    // E-2: `/init` 与其 PT_INTERP 只读可加载前缀；`/disk/init` 回读仍走整文件 API.
-    let Ok(elf) = crate::functions::proc::elf::read_elf_prefix_kernel("/init", 0) else {
-        return -3;
-    };
-    let interp = match crate::privileged::proc::elf::interp_path(&elf) {
-        Ok(Some(path)) => {
-            let Ok(bytes) = crate::functions::proc::elf::read_elf_prefix_kernel(path, 0) else {
-                return -4;
-            };
-            Some(bytes)
-        }
-        Ok(None) => None,
-        // /init 自带畸形 PT_INTERP 时按 ENOEXEC 拒绝启动，不得静态装载后跳进坏入口.
-        Err(_) => return -5,
-    };
-    let (interp_ptr, interp_len) = interp.as_ref().map_or((core::ptr::null(), 0), |bytes| {
-        (bytes.as_ptr(), bytes.len() as u64)
-    });
-    let pid = crate::privileged::proc::mechanism::user_proc_load_elf_from_memory_with_interp(
-        elf.as_ptr(),
-        elf.len() as u64,
-        interp_ptr,
-        interp_len,
-        0,
-    );
+    let mut fell_back = false;
+    let mut pid = load_init_elf(init_path);
+    if pid <= 0 && init_path != "/init" {
+        crate::klog_err!(
+            Boot,
+            "[USER] rdinit {} failed ({}); falling back to /init",
+            init_path,
+            pid
+        );
+        pid = load_init_elf("/init");
+        fell_back = pid > 0;
+    }
     if pid > 0 {
         // PID 1 没有 execve 参数；仍必须建立带 auxv 的 Linux 初始栈，
         // 否则动态解释器拿不到 AT_PHDR/AT_BASE/AT_ENTRY.
         let _ = crate::privileged::proc::mechanism::user_proc_setup_empty_argv(pid.cast_unsigned());
     }
-    pid
+    (pid, fell_back)
+}
+
+/// 从已解包的 initramfs 装载一个 ELF 及其 `PT_INTERP`, 返回 pid 或负错误码.
+///
+/// 调用方须先完成 cpio 解包; 本函数只做只读前缀读取与双映像装载, 不切用户态.
+fn load_init_elf(path: &str) -> i32 {
+    let Ok(elf) = crate::functions::proc::elf::read_elf_prefix_kernel(path, 0) else {
+        return -3;
+    };
+    let interp = match crate::privileged::proc::elf::interp_path(&elf) {
+        Ok(Some(interp_path)) => {
+            let Ok(bytes) = crate::functions::proc::elf::read_elf_prefix_kernel(interp_path, 0)
+            else {
+                return -4;
+            };
+            Some(bytes)
+        }
+        Ok(None) => None,
+        // 目标自带畸形 PT_INTERP 时按 ENOEXEC 拒绝启动，不得静态装载后跳进坏入口.
+        Err(_) => return -5,
+    };
+    let (interp_ptr, interp_len) = interp.as_ref().map_or((core::ptr::null(), 0), |bytes| {
+        (bytes.as_ptr(), bytes.len() as u64)
+    });
+    crate::privileged::proc::mechanism::user_proc_load_elf_from_memory_with_interp(
+        elf.as_ptr(),
+        elf.len() as u64,
+        interp_ptr,
+        interp_len,
+        0,
+    )
 }
 
 // ============================================================================
@@ -187,16 +209,22 @@ pub fn launch_first_user_process() -> ! {
         crate::klog_boot_info!("[USER] Warning: ramfs mount on / failed ({})", mount_result);
     }
 
-    // 2. 解压 boot-module initramfs 并从 ramfs 加载 /init (双架构同形)
+    // 2. 解压 boot-module initramfs 并从 ramfs 加载 rdinit 选中的 PID 1 (缺省 /init)
     crate::privileged::proc::set_init_status(INIT_STATUS_UNPACKING);
+    let init_path = crate::privileged::boot::get_boot_info().init_path.as_str();
 
     #[cfg(target_arch = "x86_64")]
     {
         // 严格零嵌入 (D4): init 只来自引导器 boot-module (initramfs cpio); 无内嵌 init.bin 回退.
-        let pid = load_init_from_initramfs();
+        let (pid, fell_back) = load_init_from_initramfs(init_path);
         if pid > 0 {
             crate::privileged::proc::set_init_status(INIT_STATUS_RUNNING);
-            crate::klog_boot_info!("[USER] Entering Ring 3 (init from /init, pid={})...", pid);
+            let loaded_path = if fell_back { "/init" } else { init_path };
+            crate::klog_boot_info!(
+                "[USER] Entering Ring 3 (init from {}, pid={})...",
+                loaded_path,
+                pid
+            );
             crate::privileged::proc::mechanism::enter_user_process(pid.cast_unsigned());
         }
         crate::klog_err!(
@@ -217,10 +245,15 @@ pub fn launch_first_user_process() -> ! {
 
         // 严格零嵌入 (D4): init 只来自 boot-module (DTB /chosen initrd); 无内嵌 init.bin 回退;
         // 无 module /init ⇒ 落到下方 halt 循环 (不再回退 init.bin).
-        let pid = load_init_from_initramfs();
+        let (pid, fell_back) = load_init_from_initramfs(init_path);
         if pid > 0 {
             crate::privileged::proc::set_init_status(INIT_STATUS_RUNNING);
-            crate::klog_boot_info!("[USER] Entering EL0 (init from /init, pid={})...", pid);
+            let loaded_path = if fell_back { "/init" } else { init_path };
+            crate::klog_boot_info!(
+                "[USER] Entering EL0 (init from {}, pid={})...",
+                loaded_path,
+                pid
+            );
             crate::privileged::proc::mechanism::enter_user_process(pid.cast_unsigned());
         }
         crate::klog_err!(
