@@ -1058,6 +1058,9 @@ fn boot_driver_init() {
     // 单向拉取触发 EGDF 注册 (DECISION-K 单向注册契约)。
     crate::functions::driver::display::display_init();
     crate::privileged::driver::display_probe_controllers();
+    // EGDF 用户态驱动 E2E 专项腿：把 QEMU edu 注册为可接管节点。
+    #[cfg(all(feature = "egdf-testdev", target_arch = "x86_64"))]
+    crate::privileged::egdf::testdev::init();
     crate::klog_boot_info!("Driver subsystem initialized");
     {
         let egdf_count = crate::privileged::egdf::egdf_count() as u64;

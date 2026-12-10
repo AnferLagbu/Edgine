@@ -6,7 +6,7 @@
 
 **基线**：`0d83543a`（DP-3 netfilter/EGDF/opt-in tickless 已本地提交，未推送）。
 
-**出口定义**：B1–B3 全部 `[X]`；双架构构建、full 审计、host-tests、kernel-host、rustdoc、QEMU 全绿；`EGDF_DRIVER_IRQ_ACK` 真实接线；路由独占、释放、进程退出清理与 ACK 负控制由 host 单测覆盖；共享线与内核占用线在 bind 阶段明确拒绝。**真实 IRQ 线注入**尚无 test-only 设备，mask → notify → ack → unmask 的 QEMU 端到端不在本册出口内，只以路由/状态机单测与平台构建覆盖。
+**出口定义**：B1–B3 全部 `[X]`；双架构构建、full 审计、host-tests、kernel-host、rustdoc、QEMU 全绿；`EGDF_DRIVER_IRQ_ACK` 真实接线；路由独占、释放、进程退出清理与 ACK 负控制由 host 单测覆盖；共享线与内核占用线在 bind 阶段明确拒绝。**真实 IRQ 线注入**由后续 `docs/plan/egdf-user-driver-e2e.md` 的 QEMU edu 测试设备补上：`mask → notify → ack → unmask` 已在 x86_64 真线端到端通过，本册不把该 E2E 的证明面重复计入自身出口。
 
 ---
 
@@ -15,7 +15,7 @@
 - **描述**：把“按 `devtree_find_by_irq` 查节点”改成“按 IRQ 查路由表”，避免硬中断里取 `DEV_TREE` 锁；同一条线只允许一个用户节点持有。
 - **方案**：新增 `MAX_EGDF_IRQ = 1024` 的 `IrqRoutes`（`node` / `seq` / `masked` / `pending` 四个原子数组），整块用 `alloc_zeroed` 从内核堆分配并由 `AtomicPtr` 发布一次，不释放；路由表延迟到首个 `bind` 才分配，避免启动期堆分配改变 initrd/磁盘缓冲落位（QEMU 带盘腿对该布局敏感，已用对照实验确认）。`bind` 时校验节点 `interrupts`、`DEVICE_CAP_IRQ`、内核 handler 占用与第二用户节点占用，成功后 `compare_exchange(0, node_id)` 占线；`unbind` 与进程退出按 `node_id` CAS 释放并在必要时解屏蔽。`pid` 不单独建表，softirq 通过 `devtree_get_user_mapped(node_id)` 解析，避免 bind 与首条中断的发布竞态。x86 只接受 legacy `<16`；aarch64 接受合法 SPI。
 - **状态**：[X]
-- **详情**：已落地。`kernel_irq_owned` 在 x86 走 `IdtManager::irq_has_handler`（`irq >= 128` fail-closed，`>=16` 直接按已占用拒绝），aarch64 走 `gic::device_spi_has_handler`；`egdf_irq_maskable` x86 仅 `<16`，aarch64 要求合法 SPI。`irq_route_claim` 用 `ensure_irq_routes` 懒分配，只重置 `seq`，保留 `masked/pending`；`irq_route_kick` 在 `user_mapped` 发布后补抬首条中断的 pending。`irq_route_release` 只在 `masked.swap(false)` 为真时 `unmask`，避免未通知的路由触碰平台控制器；`irq_route_release_by_pid` 供进程退出清理。路由表为堆上单次发布、永不释放，未初始化时硬中断/查询安全返回 `false` / `None`。`IrqRoutes` 三个“未初始化”路径（alloc 失败、并发发布落败、未 claim）均有显式分支。**边界**：`devtree_create_device_node` 的生产签名仍是 `irq: Option<u8>`，aarch64 SPI>255 的生产节点尚未真正打开；x86 仍只做 legacy `<16`。
+- **详情**：已落地。`kernel_irq_owned` 在 x86 走 `IdtManager::irq_has_handler`（`irq >= 128` fail-closed，`>=16` 直接按已占用拒绝），aarch64 走 `gic::device_spi_has_handler`；`egdf_irq_maskable` x86 仅 `<16`，aarch64 要求合法 SPI。`irq_route_claim` 用 `ensure_irq_routes` 懒分配，CAS 占线成功后先 `egdf_irq_mask` 静默旧线，再清 `seq/pending/masked`，最后先发布 `masked=false`、再 `egdf_irq_unmask` 打开平台线（x86 IOAPIC 启动期全 masked，未解屏蔽会丢首条 IRQ）；任一步失败回滚 `node` 槽并返回 `ERR_INVALID_STATE`。先屏蔽再重置避免旧路由残留硬中断抢置状态位，先发布未屏蔽再解屏蔽避免“物理已开、逻辑说已屏蔽”的窗口。`host-test` feature 下跳过硬件访问，路由单测仍可在无中断控制器环境运行。`irq_route_kick` 在 `user_mapped` 发布后补抬首条中断的 pending。`irq_route_release` 只在 `masked.swap(false)` 为真时 `unmask`，避免未通知的路由触碰平台控制器；`irq_route_release_by_pid` 供进程退出清理。路由表为堆上单次发布、永不释放，未初始化时硬中断/查询安全返回 `false` / `None`。`IrqRoutes` 三个“未初始化”路径（alloc 失败、并发发布落败、未 claim）均有显式分支。**边界**：`devtree_create_device_node` 的生产签名仍是 `irq: Option<u8>`，aarch64 SPI>255 的生产节点尚未真正打开；x86 仍只做 legacy `<16`。
 
 ## B2 mask/ack 与软中断延迟投递
 
@@ -29,7 +29,7 @@
 - **描述**：给用户驱动一个明确的 ACK 入口与可观测状态，避免“收到信号却不知道是否还该处理下一条”。
 - **方案**：新增 `EGDF_DRIVER_IRQ_ACK`（`a0 = irq`）；`EgdfDriverInfo.flags` 增加 bit3=`irq masked`、bit4=`irq pending`，`reserved[0]` 暴露 `irq_seq`；补路由表单测（独占、释放、进程退出清理）、ACK 负控制（非 owner / 无路由 / 无 IRQ 能力）；QEMU 双架构回归。
 - **状态**：[X]
-- **详情**：`EGDF_DRIVER_IRQ_ACK = 7`，`a0 = irq`，走 `current_pid()/current_pwm()` 进 `egdf_irq_ack`。`EgdfDriverInfo` 仍 64 字节：`reserved` 改为 `irq_seq` + `reserved`，偏移 56..60 为 `irq_seq`、60..64 保留；flags 增加 bit3 masked、bit4 pending。新增 host 单测 `irq_route_is_exclusive_and_releasable`、`irq_route_released_on_process_cleanup`、`irq_ack_without_device_cap_is_denied`（负控制改用非占线 pid，因为 `pwm=0` 在 host 测试里等价全能力）。布局单测断言 `irq_seq=9`、保留字段为 0。**限制**：当前没有 test-only 平台 IRQ 注入设备，mask→notify→ack→unmask 的真实 QEMU 端到端尚未证明；当前证据是路由/ACK 语义的 host 单测与双架构构建、QEMU 回归，不把源码形状当作行为证明。
+- **详情**：`EGDF_DRIVER_IRQ_ACK = 7`，`a0 = irq`，走 `current_pid()/current_pwm()` 进 `egdf_irq_ack`。`EgdfDriverInfo` 仍 64 字节：`reserved` 改为 `irq_seq` + `reserved`，偏移 56..60 为 `irq_seq`、60..64 保留；flags 增加 bit3 masked、bit4 pending。新增 host 单测 `irq_route_is_exclusive_and_releasable`、`irq_route_released_on_process_cleanup`、`irq_ack_without_device_cap_is_denied`（负控制改用非占线 pid，因为 `pwm=0` 在 host 测试里等价全能力）。布局单测断言 `irq_seq=9`、保留字段为 0。**真实 IRQ 端到端**已由 `docs/plan/egdf-user-driver-e2e.md` 的 QEMU edu 腿补上：用户态读 ID/ALIVE、写 `IRQ_RAISE` 触发 INTx、收到 SIGUSR1、读 `IRQ_STATUS`、写设备 ACK、`IRQ_ACK` 解屏蔽，首轮 `[EGDF-USER] PASS`、`irq=11 seq=1`。该腿同时暴露并修复了 `irq_route_claim` 未解屏蔽 IOAPIC 线导致首条 IRQ 丢失的缺口。
 
 ## 验证与布局约束
 
@@ -42,7 +42,7 @@
 - **full 审计**：`AUDIT_RELEASE=1 bash ci/audit.sh full` → exit 0；25 个 `✓` 腿全过，含双架构 QEMU 2/2、thread-stress 6/6、UEFI、带盘 devmnt、aarch64 EGFS 三相、R2、Lockbud、rustdoc。此前第一版静态路由表版本的唯一失败项就是带盘腿，现已修复。
 - **host-tests**：`make test-host` exit 0。
 - **rustdoc**：`make -f Makefile.ci ci-rustdoc` exit 0，x86_64 / aarch64 两腿均 `0 源码级 link 错误 + 0 私有项链接`。
-- **真实 IRQ 端到端**：未做；无 test-only IRQ 注入设备，不能把 host 路由单测说成 QEMU 真线验证。
+- **真实 IRQ 端到端**：已做，见 `docs/plan/egdf-user-driver-e2e.md`；QEMU edu `1234:11e8` 的 INTx 11 经 `IRQ_RAISE` 触发，用户态收到 SIGUSR1 后读 `IRQ_STATUS`、写设备 ACK、`EGDF_DRIVER_IRQ_ACK` 解屏蔽；首轮 `[EGDF-USER] PASS`，`node=10 irq=11 seq=1`。无 edu 负控制打印 `[EGDF-USER] SKIP`。
 
 ## 明确不做
 

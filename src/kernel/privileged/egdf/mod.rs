@@ -80,6 +80,10 @@ pub mod proto_net;
 /// 用户态设备驱动接口: 设备节点绑定/解绑与 MMIO 映射/解除.
 pub mod user_driver;
 
+/// EGDF 用户态驱动 E2E 测试设备（仅 `egdf-testdev` feature + x86_64）.
+#[cfg(all(feature = "egdf-testdev", target_arch = "x86_64"))]
+pub mod testdev;
+
 // composite 公共接口 re-export — 避免跨子系统直接访问 egdf::composite 内部
 pub use composite::devtree_probe_composites;
 

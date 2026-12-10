@@ -52,6 +52,28 @@ use userlib::line;
 // DHCPv6 运行时策略配置面 (#298): 纯配置 syscall, 不依赖网络/NIC, 双架构通用.
 use userlib::sys::{EgDhcpv6Policy, dhcpv6_get_policy, dhcpv6_set_policy};
 
+// EGDF 用户态驱动 E2E 探针（仅 x86_64 + egdf-testdev feature 构建时有节点）.
+#[cfg(target_arch = "x86_64")]
+use userlib::sys::{
+    EGDF_DRIVER_BIND, EGDF_DRIVER_COUNT, EGDF_DRIVER_INFO, EGDF_DRIVER_IRQ_ACK, EGDF_DRIVER_MAP,
+    EGDF_DRIVER_NODE_AT, EGDF_DRIVER_UNBIND, EGDF_DRIVER_UNMAP, EGDF_INFO_FLAG_BOUND,
+    EGDF_INFO_FLAG_CAPABLE, EGDF_INFO_FLAG_IRQ_MASKED, EGDF_INFO_FLAG_MAPPED, EgdfDriverInfo,
+    egdf_driver,
+};
+
+/// EGDF 用户态驱动 IRQ 通知信号（与内核 `EGDF_IRQ_SIGNAL` 一致）.
+#[cfg(target_arch = "x86_64")]
+const EGDF_IRQ_SIGNAL: i32 = 10;
+/// 单次 IRQ 等待上限；真实 IRQ 路径不应接近该值.
+#[cfg(target_arch = "x86_64")]
+const EGDF_IRQ_TIMEOUT_MS: u64 = 3_000;
+/// 测试探针的 QEMU edu MMIO 窗口.
+#[cfg(target_arch = "x86_64")]
+const EGDF_TEST_MMIO_SIZE: u64 = 4_096;
+/// 已收到的 EGDF IRQ 信号次数.
+#[cfg(target_arch = "x86_64")]
+static EGDF_IRQ_HITS: AtomicU32 = AtomicU32::new(0);
+
 #[cfg(target_arch = "x86_64")]
 mod bench;
 
@@ -88,6 +110,8 @@ pub extern "C" fn _start() -> ! {
     // 覆盖真实用户态 mmap(MAP_SHARED) → 写入 → msync → munmap/close → 重开读回;
     // 另用 5 字节短文件验证末页写回按 stat.size 截断, 不把文件扩到整页.
     msync_probe();
+    // EGDF 用户态驱动 E2E（仅 x86_64；普通构建下无 capable 节点则打印 SKIP）.
+    egdf_user_driver_probe();
     // MM-01 匿名共享 e2e: 父写 → fork → 子读可见 → 子写 → 父读可见;
     // 同时用 MAP_PRIVATE 负测试锁 COW 隔离. 须在 switch_root 前完成, 不依赖文件.
     #[cfg(target_arch = "x86_64")]
@@ -1223,6 +1247,240 @@ fn ahci_wake_probe() {
     print("[AHCI-WAKE] child rc=");
     print_dec(status);
     print_char(b'\n');
+}
+
+// ============================================================
+// EGDF 用户态驱动 E2E 探针（x86_64 + QEMU edu）
+// ============================================================
+
+#[cfg(target_arch = "x86_64")]
+extern "C" fn egdf_irq_handler(_signum: i32) {
+    EGDF_IRQ_HITS.fetch_add(1, Ordering::AcqRel);
+}
+
+#[cfg(target_arch = "x86_64")]
+fn egdf_fail(stage: &str, rc: i64) {
+    print("[EGDF-USER] FAIL: ");
+    print(stage);
+    print(" rc=");
+    print_dec(rc);
+    print_char(b'\n');
+}
+
+#[cfg(target_arch = "x86_64")]
+fn egdf_read_info(node: u32) -> Option<EgdfDriverInfo> {
+    let mut info = EgdfDriverInfo::default();
+    let rc = egdf_driver(
+        EGDF_DRIVER_INFO,
+        u64::from(node),
+        core::ptr::from_mut(&mut info) as u64,
+        0,
+    );
+    if rc != 0 {
+        egdf_fail("info", rc);
+        return None;
+    }
+    Some(info)
+}
+
+#[cfg(target_arch = "x86_64")]
+fn egdf_wait_irq() -> bool {
+    let Some(start) = monotonic_ms() else {
+        return false;
+    };
+    let deadline = start.saturating_add(EGDF_IRQ_TIMEOUT_MS);
+    while EGDF_IRQ_HITS.load(Ordering::Acquire) == 0 {
+        if monotonic_ms().is_some_and(|now| now >= deadline) {
+            return false;
+        }
+        let nap = Timespec {
+            tv_sec: 0,
+            tv_nsec: 1_000_000,
+        };
+        let _ = nanosleep(&nap);
+    }
+    true
+}
+
+/// 证明链：枚举 capable 节点 → BIND → MAP → 读 edu ID → ALIVE 写读反码 →
+/// 写 `IRQ_RAISE` → 等 SIGUSR1 → 读 `IRQ_STATUS` → 写 `IRQ_ACK` 清设备 → 系统调用
+/// ACK 解屏蔽 → UNMAP → UNBIND。普通构建（无 feature）在第一步打印 SKIP.
+#[cfg(target_arch = "x86_64")]
+fn egdf_user_driver_probe() {
+    let count = egdf_driver(EGDF_DRIVER_COUNT, 0, 0, 0);
+    if count == 0 {
+        println("[EGDF-USER] SKIP: no user-driver capable node");
+        return;
+    }
+    if count < 0 {
+        egdf_fail("count", count);
+        return;
+    }
+
+    let node_rc = egdf_driver(EGDF_DRIVER_NODE_AT, 0, 0, 0);
+    if node_rc < 0 {
+        egdf_fail("node-at", node_rc);
+        return;
+    }
+    let node = u32::try_from(node_rc).expect("EGDF node id 超出 u32");
+
+    let Some(info) = egdf_read_info(node) else {
+        return;
+    };
+    if info.flags & EGDF_INFO_FLAG_CAPABLE == 0
+        || info.mmio_base == 0
+        || info.mmio_size != EGDF_TEST_MMIO_SIZE
+        || info.irq >= 16
+    {
+        egdf_fail("info-fields", i64::from(info.flags));
+        return;
+    }
+
+    let bind_rc = egdf_driver(EGDF_DRIVER_BIND, u64::from(node), 0, 0);
+    if bind_rc != 0 {
+        egdf_fail("bind", bind_rc);
+        return;
+    }
+    // 负控制：同一进程重复 bind 必须被 EBUSY 拒绝.
+    let bind_twice_rc = egdf_driver(EGDF_DRIVER_BIND, u64::from(node), 0, 0);
+    if bind_twice_rc >= 0 {
+        egdf_fail("bind-twice", bind_twice_rc);
+        return;
+    }
+
+    let map_rc = egdf_driver(EGDF_DRIVER_MAP, u64::from(node), 0, 0);
+    if map_rc <= 0 {
+        egdf_fail("map", map_rc);
+        return;
+    }
+    let va = usize::try_from(map_rc).expect("EGDF map VA 超出 usize");
+
+    let Some(seq) = egdf_mmio_irq_stage(node, va, info.irq) else {
+        return;
+    };
+    if !egdf_unmap_unbind_stage(node, va) {
+        return;
+    }
+
+    println("[EGDF-USER] PASS: bind/map/irq/ack/unbind");
+    print("[EGDF-USER]   node=");
+    print_dec(i64::from(node));
+    print(" irq=");
+    print_dec(i64::from(info.irq));
+    print(" seq=");
+    print_dec(i64::from(seq));
+    print_char(b'\n');
+}
+
+/// x86_64 之外没有 EGDF edu 测试设备；保留同名空函数使 `_start` 调用点两架构同形.
+#[cfg(not(target_arch = "x86_64"))]
+fn egdf_user_driver_probe() {}
+
+/// `MMIO`/真实 IRQ 阶段：edu ID、ALIVE、SIGUSR1、`IRQ_STATUS`、设备 ACK、系统调用 ACK.
+/// 成功返回 `irq_seq`；任一断言失败打印 `[EGDF-USER] FAIL` 并返回 `None`.
+#[cfg(target_arch = "x86_64")]
+fn egdf_mmio_irq_stage(node: u32, va: usize, irq: u32) -> Option<u32> {
+    // edu 0x00 = identification, 固定 0x010000ED.
+    // SAFETY: `va` 来自内核 `EGDF_DRIVER_MAP` 的 4 KiB MMIO 映射，0x00 落在窗口内；
+    // 只做一次 u32 volatile 读，不构造引用、不越界.
+    let id = unsafe { core::ptr::read_volatile(va as *const u32) };
+    if id != 0x0100_00ED {
+        egdf_fail("edu-id", i64::from(id));
+        return None;
+    }
+
+    // edu 0x04 = liveness, 读回写入值的按位反码.
+    let pattern = 0x1234_5678u32;
+    // SAFETY: 0x04 在 4 KiB 映射内；写 `u32` 以触发 edu liveness 回读，不构造引用.
+    unsafe {
+        core::ptr::write_volatile((va + 0x04) as *mut u32, pattern);
+    }
+    // SAFETY: 同窗口 0x04 的 volatile 读；值由设备按位取反，不能缓存.
+    let alive = unsafe { core::ptr::read_volatile((va + 0x04) as *const u32) };
+    if alive != !pattern {
+        egdf_fail("edu-alive", i64::from(alive));
+        return None;
+    }
+
+    if rt_sigaction(EGDF_IRQ_SIGNAL, egdf_irq_handler as *const () as u64) != 0 {
+        egdf_fail("sigaction", -1);
+        return None;
+    }
+    EGDF_IRQ_HITS.store(0, Ordering::Release);
+
+    // edu 0x60 = IRQ raise, 写 1 抬起 INTx.
+    // SAFETY: 0x60 在 4 KiB 映射内；写入单次 u32 触发设备中断，不构造引用.
+    unsafe {
+        core::ptr::write_volatile((va + 0x60) as *mut u32, 1);
+    }
+    if !egdf_wait_irq() {
+        egdf_fail(
+            "irq-timeout",
+            i64::from(EGDF_IRQ_HITS.load(Ordering::Acquire)),
+        );
+        return None;
+    }
+
+    // 设备侧状态必须先看到 bit0，再写 0x64 清中断源.
+    // SAFETY: 0x24 在 4 KiB 映射内；volatile 读设备状态，不构造引用.
+    let irq_status = unsafe { core::ptr::read_volatile((va + 0x24) as *const u32) };
+    if irq_status & 1 == 0 {
+        egdf_fail("irq-status", i64::from(irq_status));
+        return None;
+    }
+    // SAFETY: 0x64 在 4 KiB 映射内；写入读到的状态值清设备中断源，不构造引用.
+    unsafe {
+        core::ptr::write_volatile((va + 0x64) as *mut u32, irq_status);
+    }
+
+    let masked_info = egdf_read_info(node)?;
+    if masked_info.irq_seq < 1 || masked_info.flags & EGDF_INFO_FLAG_IRQ_MASKED == 0 {
+        egdf_fail("irq-masked", i64::from(masked_info.flags));
+        return None;
+    }
+
+    let ack_rc = egdf_driver(EGDF_DRIVER_IRQ_ACK, u64::from(irq), 0, 0);
+    if ack_rc != 0 {
+        egdf_fail("irq-ack", ack_rc);
+        return None;
+    }
+    let acked_info = egdf_read_info(node)?;
+    if acked_info.flags & EGDF_INFO_FLAG_IRQ_MASKED != 0 {
+        egdf_fail("irq-unmask", i64::from(acked_info.flags));
+        return None;
+    }
+
+    Some(masked_info.irq_seq)
+}
+
+/// 收尾阶段：UNMAP → UNBIND → 最终 INFO 不得再报告 `BOUND` / `MAPPED`.
+#[cfg(target_arch = "x86_64")]
+fn egdf_unmap_unbind_stage(node: u32, va: usize) -> bool {
+    let unmap_rc = egdf_driver(
+        EGDF_DRIVER_UNMAP,
+        u64::from(node),
+        u64::try_from(va).expect("EGDF map VA 超出 u64"),
+        EGDF_TEST_MMIO_SIZE,
+    );
+    if unmap_rc != 0 {
+        egdf_fail("unmap", unmap_rc);
+        return false;
+    }
+    let unbind_rc = egdf_driver(EGDF_DRIVER_UNBIND, u64::from(node), 0, 0);
+    if unbind_rc != 0 {
+        egdf_fail("unbind", unbind_rc);
+        return false;
+    }
+
+    let Some(final_info) = egdf_read_info(node) else {
+        return false;
+    };
+    if final_info.flags & EGDF_INFO_FLAG_BOUND != 0 || final_info.flags & EGDF_INFO_FLAG_MAPPED != 0
+    {
+        egdf_fail("final-flags", i64::from(final_info.flags));
+        return false;
+    }
+    true
 }
 
 // ============================================================

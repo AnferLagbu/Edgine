@@ -65,7 +65,7 @@ DHCPv4 与 DHCPv6 的迁移成本不对称：v4 是 smoltcp vendored 内置 sock
 - **raw socket 面**（AF_PACKET 等价）：DHCP / DNS 守护在配地址前收发报文所需。当前 raw 捕获仅内核内部使用（如 RA 捕获），无用户态面。
 - **地址配置面**（rtnetlink 等价）：增删地址 / 路由。路由 EG_ROUTE_* 已有部分，地址配置面待补。
 - **内核客户端关闭开关**：避免内核客户端与用户态守护双客户端打架。DHCPv6 运行时策略面的 `enabled` 字段是第一个钩子。
-- **EGDF syscall 接线**：[user_driver.rs:63](src/kernel/privileged/egdf/user_driver.rs) 的 bind / map / forward_irq 已建并有 C ABI 导出，但无 syscall 入口、无生产消费者（[api.rs:16](src/kernel/privileged/syscall/api.rs) 仅文档提及）。这是用户态驱动的前提，框架已造好、差最后一公里接线。
+- **EGDF syscall 接线**：`src/kernel/functions/egdf/user_driver.rs` 的 bind / map / irq_ack 已接到 `EG_EGDF_DRIVER`（`PRIVATE_BASE + 885`）syscall 入口，ABI 单源在 `src/rust/edgine-abi/src/egdf.rs`；默认生产路径仍无 capable 节点，QEMU edu 用户态 E2E 仅由 `egdf-testdev` 测试腿注册（`docs/plan/egdf-user-driver-e2e.md`）。这是用户态驱动的前提，框架与入口已接通，真实“内核未占用、可移交用户驱动”的设备发现/准入策略仍待补。
 - **FUSE 通道**：用户态文件系统前提。当前 [virtiofs.rs](src/kernel/functions/fs/virtiofs.rs) 仅客户协议，无 FUSE（Filesystem in Userspace，用户态文件系统）通道。
 
 **次序主张**（立场，非施工清单）：先补前提面（raw socket + 地址配置 + 关闭开关），再迁服务客户端（DHCP / DNS / NTP）；系统服务（hotplug / 固件 / SGEG v2 捆绑服务）按各自设计册推进。**不做大爆炸迁移**。可执行分解归 `plan/`，本文只立主张。

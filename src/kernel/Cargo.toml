@@ -100,6 +100,9 @@ kaslr = ["kernel-privileged/kaslr"]
 freg = ["kernel-privileged/freg"]
 # syscall 入口诊断串口输出 (仅调试)
 debug_syscall = ["kernel-privileged/debug_syscall"]
+# EGDF 用户态驱动 E2E 测试设备：把 QEMU edu PCI 设备注册为可接管节点.
+# 仅专项 QEMU 腿通过 KERNEL_FEATURES=egdf-testdev 点亮，日常构建不含.
+egdf-testdev = ["kernel-privileged/egdf-testdev"]
 
 [workspace]
 # P-71: src/kernel 由「单 crate」变为「glue + privileged + functions」工作区.
