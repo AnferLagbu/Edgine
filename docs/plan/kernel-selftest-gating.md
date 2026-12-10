@@ -2,7 +2,7 @@
 
 > **定位**：真机启动会连带执行内核自测，最显眼的是 `display_init()` 无条件绘制的帧缓冲自检图案（色条/灰度/RGB 渐变/矩形/直线/圆/Wu 反走样）。本册把“测试是否进入出货镜像”从当前四套各自为政的控制面，收敛为一条**构建期政策**加一条**正负门禁断言**。
 >
-> **边界**：只处理启动期自测与用户态 init 探针的**门控形态**；不改探针本体、不改 `kernel_test` 整机单测路径、不把运行期总开关当默认机制。
+> **边界**：只处理启动期自测与用户态 init 探针的**门控形态**；不改探针本体、不改 `kernel_test` 整机单测路径、不把运行期总开关当默认机制、不引入 Kconfig 一类第二套构建配置语言（G2.5 以清单加对账替代）。
 
 **基线**：`c564ba67`（`docs(agents): 记录用户授予的常设推送授权`）。
 
@@ -52,6 +52,21 @@
   - 与 `kernel_test` 正交：后者是整机单测启动路径，前者只决定探针是否编入正常启动路径。
 - **状态**：[]
 - **详情**：这是 Linux `CONFIG_KUNIT_ALL_TESTS` / `CONFIG_DRM_I915_SELFTEST` 的同构物——默认 n，测试腿显式开。`cargo build` 绕过 Makefile 时默认面仍然关闭，门不在 Makefile。
+
+## G2.5 开关总账：`config/features.toml` + 机器对账
+
+- **描述**：给构建期开关一份单源清单。三个 crate 的 `[features]` 现有 52 条（kernel 24 含 `default`、privileged 18、functions 10），散在 `Cargo.toml` 里，没有一处能回答“有哪些开关、默认开哪些、谁负责、哪些只该出现在测试腿”。
+- **方案**：
+  - 新增 `config/features.toml`，每条记 `name` / `crate` / `default`（bool）/ `kind`（`prod` | `debug` | `test`）/ `owner` / `summary` / `in_p62`（bool，是否已进 P-62 能力维）。
+  - 新增 `scripts/audit_features.py`（纯文本解析，不需编译）：与三个 `Cargo.toml` 的 `[features]` 双向对账——Cargo 有而清单无 ⇒ 红（未登记）；清单有而 Cargo 无 ⇒ 红（陈旧条目）；`default` 数组与清单 `default = true` 的集合不一致 ⇒ 红；`kind = "test"` 出现在 `default` ⇒ 红。
+  - 新增 `make config-help`：读同一份 toml 打表（name / crate / default / kind / 摘要），作为唯一的可视入口。
+  - 对账腿接入 `ci/audit.sh` 的 quick 档早退分支之前（纯文本、秒级，不新增构建维度）。
+- **状态**：[]
+- **详情**：
+  - **不引 Kconfig**。Kconfig 是 kbuild 的前端，产物是 `autoconf.h` 的 `CONFIG_*` 宏；Cargo 工程的执行器是 feature，Kconfig 只能当第二套真源再投影成 feature 列表，两套 `depends on` 一旦不一致就没有裁判。EG 全历史没有 Kconfig（`git log --all -- '*Kconfig*'` 为空），仓库里唯一的 `Kconfig` 在参考树 `other/reference/Uinxed-Kernel-0.4.0/`。将来真要菜单，加一层读同一份 toml 的 TUI，不引第二种语法。
+  - `kernel_selftest` 是清单的第一个用户：`kind = "test"`、`default = false`、`in_p62 = false`。G5 的负向腿管“默认镜像里没有探针串”，本册这条对账腿管“测试 feature 不进默认面”，两者判据不同，不互相替代。
+  - **范围只到构建期**：`privileged/config/` 与 `functions/config/` 是运行期配置中心（常量集中、能力位、`/proc/sys/config`、sysctl），回答“当前内核是什么配置”，不并入本清单。
+  - 清单只描述、不生成构建参数：`Cargo.toml` 仍是唯一生效源，脚本只做一致性裁判，避免造出“改了清单却没进编译”的假绿。
 
 ## G3 机制：四处探针按 feature 编入
 
@@ -130,11 +145,14 @@
 | 默认启动负向 | `scripts/qemu_boot_test.sh x86_64` | 日志无 `[DISPLAY] self-test` |
 | 测试构建正向 | `KERNEL_FEATURES=kernel_selftest` 构建 + QEMU | `[DISPLAY] self-test: ALL PASSED` 与 `[SMP] TLB probe` 同时出现 |
 | 缺陷注入 | 删 G3 的 `#[cfg]` 后重跑默认构建负向 | 计数变 `1`，腿红 |
+| 开关对账 | `python3 scripts/audit_features.py`（quick 档内） | 三个 `Cargo.toml` 与 `config/features.toml` 双向一致；`kind = "test"` 不在 `default` |
 | 七门槛 | AGENTS §2.3 全部 | 全绿 |
 
 ## 风险
 
 - **失去全屏读回**：用 D1 的静默写读补偿；若裁决不做，把“真机帧缓冲格式错误”的发现责任明确交给控制台可视检查。
 - **测试腿漏开**：G5 正负双向断言兜底；缺席判红，不读成“全绿”。
-- **feature 组合膨胀**：只增加一个，且不进 P-62 能力维；构建矩阵不新增维度。
+- **feature 组合膨胀**：只增加一个，且不进 P-62 能力维；构建矩阵不新增维度。清单的 `in_p62` 字段是这条的机器凭据。
+- **清单漂移**：对账脚本双向判红（未登记 / 陈旧 / `default` 不一致），并接在 quick 档，不靠人记。
+- **清单变成第二真源**：只描述不生成；`Cargo.toml` 仍是唯一生效源，脚本只当裁判。
 - **init 拆分面大**：G6 独立成册，不与 G2/G3 同批。
