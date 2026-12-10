@@ -39,6 +39,14 @@
 //!   内核侧按长度校验用户区间后才访问.
 use core::arch::asm;
 
+// EGDF 用户态驱动 ABI — 与内核共用 edgine-abi 单源。
+pub use edgine_abi::egdf::{
+    EG_EGDF_DRIVER, EGDF_DRIVER_BIND, EGDF_DRIVER_COUNT, EGDF_DRIVER_INFO, EGDF_DRIVER_INFO_SIZE,
+    EGDF_DRIVER_IRQ_ACK, EGDF_DRIVER_MAP, EGDF_DRIVER_NODE_AT, EGDF_DRIVER_UNBIND,
+    EGDF_DRIVER_UNMAP, EGDF_INFO_FLAG_BOUND, EGDF_INFO_FLAG_CAPABLE, EGDF_INFO_FLAG_IRQ_MASKED,
+    EGDF_INFO_FLAG_IRQ_PENDING, EGDF_INFO_FLAG_MAPPED, EgdfDriverInfo,
+};
+
 // ============================================================
 // POSIX syscall 编号 — 与内核 syscall/types.rs 对应
 // ============================================================
@@ -687,6 +695,16 @@ pub fn sysinfo(info: &mut SysInfo) -> i32 {
     // SAFETY: T 类 — `SysInfo` 是 repr(C) 定长结构, 指针由 `from_mut` 从活借用
     // 取得; 内核 `write_struct_to_user` 先校验整个用户区间再写, 调用期间借用存活.
     unsafe { ret_i32(sys1(SYS_SYSINFO, core::ptr::from_mut(info) as u64)) }
+}
+
+/// `EG_EGDF_DRIVER` 统一入口：`cmd` 为子命令，`a0..a2` 为子命令参数。
+///
+/// 返回 `0`/正数表示成功，负数表示 `-errno`。
+#[must_use]
+pub fn egdf_driver(cmd: u64, a0: u64, a1: u64, a2: u64) -> i64 {
+    // SAFETY: S 类 — 四个标量值；`a1` 若为 INFO 的用户缓冲区指针，其有效性由
+    // 调用方按 T 类结构借用保证，内核 copy_to_user 先校验用户区间。
+    unsafe { sys4(EG_EGDF_DRIVER, cmd, a0, a1, a2) }
 }
 
 #[must_use]

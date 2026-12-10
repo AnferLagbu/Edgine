@@ -938,7 +938,7 @@ pub const EG_TIMESYNC: u64 = edgine_abi::linux_syscall::PRIVATE_BASE + 882;
 pub const EG_UEFI: u64 = edgine_abi::linux_syscall::PRIVATE_BASE + 884;
 
 /// `egdf_driver` — 用户态设备驱动 ABI 系统调用（DP-3）
-pub const EG_EGDF_DRIVER: u64 = edgine_abi::linux_syscall::PRIVATE_BASE + 885;
+pub const EG_EGDF_DRIVER: u64 = edgine_abi::egdf::EG_EGDF_DRIVER;
 
 // ==================== D12: 扩展属性 (xattr) ====================
 

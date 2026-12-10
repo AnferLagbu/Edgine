@@ -159,58 +159,10 @@ pub fn irq_ack(irq: u32, pid: u32, pwm: u64) -> UserDriverResult<()> {
 // DP-3 驱动 syscall ABI
 // ============================================================================
 
-/// `EG_EGDF_DRIVER` 子命令：可用户驱动接管的设备节点数量.
-pub const EGDF_DRIVER_COUNT: u64 = 0;
-/// `EG_EGDF_DRIVER` 子命令：按序号取节点 id（`arg0` = index）.
-pub const EGDF_DRIVER_NODE_AT: u64 = 1;
-/// `EG_EGDF_DRIVER` 子命令：绑定当前进程到节点（`arg0` = node id）.
-pub const EGDF_DRIVER_BIND: u64 = 2;
-/// `EG_EGDF_DRIVER` 子命令：解绑并卸载该节点映射（`arg0` = node id）.
-pub const EGDF_DRIVER_UNBIND: u64 = 3;
-/// `EG_EGDF_DRIVER` 子命令：映射节点 MMIO（`arg0` = node id），返回用户 VA.
-pub const EGDF_DRIVER_MAP: u64 = 4;
-/// `EG_EGDF_DRIVER` 子命令：解除节点 MMIO（`arg0` = node, `arg1` = VA, `arg2` = size）.
-pub const EGDF_DRIVER_UNMAP: u64 = 5;
-/// `EG_EGDF_DRIVER` 子命令：查询节点信息（`arg0` = node, `arg1` = 用户缓冲区）.
-pub const EGDF_DRIVER_INFO: u64 = 6;
-/// `EG_EGDF_DRIVER` 子命令：确认 IRQ 已处理并解屏蔽（`arg0` = irq）.
-pub const EGDF_DRIVER_IRQ_ACK: u64 = 7;
-
-/// 用户态驱动节点信息（`EG_EGDF_DRIVER_INFO` 输出布局，64 字节）.
-#[repr(C)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct EgdfDriverInfo {
-    /// 设备树节点 id.
-    pub node_id: u32,
-    /// EGDF 设备 id（`0xFFFF_FFFF` 表示未关联）.
-    pub device_id: u32,
-    /// 协议类别（0=block, 1=char, 2=net, 3=input, 4=bus, 5=other）.
-    pub proto: u32,
-    /// 设备状态（0=uninit, 1=probing, 2=ready, 3=failed, 4=removed）.
-    pub state: u32,
-    /// 中断线（`0xFF` 表示无）.
-    pub irq: u32,
-    /// 标志位：bit0=user-driver capable，bit1=已绑定，bit2=已映射，
-    /// bit3=IRQ 已屏蔽（等待 ACK），bit4=IRQ 待 softirq 投递.
-    pub flags: u32,
-    /// MMIO 物理基址（无则 0）.
-    pub mmio_base: u64,
-    /// MMIO 窗口大小（无则 0）.
-    pub mmio_size: u64,
-    /// 用户态映射 VA（未映射则 0）.
-    pub user_map: u64,
-    /// 用户态映射大小（未映射则 0）.
-    pub user_map_size: u64,
-    /// IRQ 到达序号（无 IRQ 时为 0）；信号会合并，但序号不丢.
-    pub irq_seq: u32,
-    /// 保留字段，必须为 0.
-    pub reserved: u32,
-}
-
-const EGDF_INFO_DEVICE_NONE: u32 = u32::MAX;
-
-/// 用户态驱动节点信息的线缆大小（64 字节）.
-pub const EGDF_DRIVER_INFO_SIZE: usize = 64;
+use edgine_abi::egdf::{
+    EGDF_DRIVER_INFO_SIZE, EGDF_INFO_DEVICE_NONE, EGDF_INFO_FLAG_BOUND, EGDF_INFO_FLAG_CAPABLE,
+    EGDF_INFO_FLAG_IRQ_MASKED, EGDF_INFO_FLAG_IRQ_PENDING, EGDF_INFO_FLAG_MAPPED, EgdfDriverInfo,
+};
 
 fn encode_driver_info(info: &EgdfDriverInfo) -> [u8; EGDF_DRIVER_INFO_SIZE] {
     let mut out = [0u8; EGDF_DRIVER_INFO_SIZE];
@@ -289,19 +241,19 @@ fn driver_info(node_id: u32, uaddr: u64) -> Result<i64, Errno> {
         crate::privileged::egdf::devtree::devtree_get_user_map(node_id).unwrap_or((0, 0));
     let mut flags = 0u32;
     if node.user_driver_capable {
-        flags |= 1;
+        flags |= EGDF_INFO_FLAG_CAPABLE;
     }
     if node.user_mapped.is_some() {
-        flags |= 2;
+        flags |= EGDF_INFO_FLAG_BOUND;
     }
     if user_map != 0 {
-        flags |= 4;
+        flags |= EGDF_INFO_FLAG_MAPPED;
     }
     if irq_state.1 {
-        flags |= 8;
+        flags |= EGDF_INFO_FLAG_IRQ_MASKED;
     }
     if irq_state.2 {
-        flags |= 16;
+        flags |= EGDF_INFO_FLAG_IRQ_PENDING;
     }
     let info = EgdfDriverInfo {
         node_id,
@@ -332,19 +284,19 @@ pub fn egdf_driver_syscall(cmd: u64, a0: u64, a1: u64, a2: u64) -> i64 {
     let node_id = u32::try_from(a0).unwrap_or(u32::MAX);
 
     let result = match cmd {
-        EGDF_DRIVER_COUNT => Ok(i64::try_from(
+        edgine_abi::egdf::EGDF_DRIVER_COUNT => Ok(i64::try_from(
             crate::privileged::egdf::devtree::devtree_user_driver_count(),
         )
         .unwrap_or(i64::MAX)),
-        EGDF_DRIVER_NODE_AT => {
+        edgine_abi::egdf::EGDF_DRIVER_NODE_AT => {
             let index = usize::try_from(a0).unwrap_or(usize::MAX);
             crate::privileged::egdf::devtree::devtree_user_driver_node_at(index)
                 .map_or_else(|| Err(Errno::Enoent), |id| Ok(i64::from(id)))
         }
-        EGDF_DRIVER_BIND => bind(node_id, current_pid(), current_pwm())
+        edgine_abi::egdf::EGDF_DRIVER_BIND => bind(node_id, current_pid(), current_pwm())
             .map(|()| 0)
             .map_err(UserDriverError::to_errno),
-        EGDF_DRIVER_UNBIND => {
+        edgine_abi::egdf::EGDF_DRIVER_UNBIND => {
             let Some(mm) = crate::privileged::mm::vma_get_current_mm() else {
                 return Errno::Enomem.as_ret();
             };
@@ -352,7 +304,7 @@ pub fn egdf_driver_syscall(cmd: u64, a0: u64, a1: u64, a2: u64) -> i64 {
                 .map(|()| 0)
                 .map_err(UserDriverError::to_errno)
         }
-        EGDF_DRIVER_MAP => {
+        edgine_abi::egdf::EGDF_DRIVER_MAP => {
             let Some(mm) = crate::privileged::mm::vma_get_current_mm() else {
                 return Errno::Enomem.as_ret();
             };
@@ -360,7 +312,7 @@ pub fn egdf_driver_syscall(cmd: u64, a0: u64, a1: u64, a2: u64) -> i64 {
                 .map(|base| i64::try_from(base).unwrap_or(i64::MAX))
                 .map_err(UserDriverError::to_errno)
         }
-        EGDF_DRIVER_UNMAP => {
+        edgine_abi::egdf::EGDF_DRIVER_UNMAP => {
             let Some(mm) = crate::privileged::mm::vma_get_current_mm() else {
                 return Errno::Enomem.as_ret();
             };
@@ -370,8 +322,8 @@ pub fn egdf_driver_syscall(cmd: u64, a0: u64, a1: u64, a2: u64) -> i64 {
                 .map(|()| 0)
                 .map_err(UserDriverError::to_errno)
         }
-        EGDF_DRIVER_INFO => driver_info(node_id, a1),
-        EGDF_DRIVER_IRQ_ACK => {
+        edgine_abi::egdf::EGDF_DRIVER_INFO => driver_info(node_id, a1),
+        edgine_abi::egdf::EGDF_DRIVER_IRQ_ACK => {
             let irq = u32::try_from(a0).unwrap_or(u32::MAX);
             irq_ack(irq, current_pid(), current_pwm())
                 .map(|()| 0)
