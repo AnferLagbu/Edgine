@@ -37,8 +37,8 @@
 - **x86 clippy pedantic**：`cargo clippy ... -- -D warnings -D clippy::pedantic -D clippy::undocumented_unsafe_blocks` 通过。
 - **aarch64 clippy pedantic**：同上，目标 `aarch64-unknown-none-softfloat`，通过。
 - **内核 host 单测**：`make test-kernel-host` → `766 passed; 0 failed`；三条 IRQ 单测均执行并通过。
-- **带盘腿**：`scripts/x86_64_ahci_qd_boot_test.sh devmnt` → PASS；`[SWROOT] PASS`（`read /init bytes=64`）。此前 `[MSYNC] full-sync rc=-5` / `[SWROOT] SKIP` 的失败已定位为**引导期内存布局敏感**，不是 IRQ mask/ack 语义：纯净 HEAD PASS；HEAD 仅加 4KB BSS 或 `.data` 即 FAIL；完整代码把 `MAX_EGDF_IRQ` 缩到 8 又 PASS。最终把路由表改为堆分配，并**延迟到首个 bind** 才分配，避免启动期堆分配改变 initrd/磁盘缓冲落位；同时精简 `irq_route_claim` 的两条日志，使 x86 内核 `_kernel_end` 保持 `0x364000`，带盘腿恢复 PASS。
-- **布局余量**：当前 x86 `_kernel_end = 0x364000`，`__bss_end = 0x363ba8`，距 4KB 页边界仅约 `0x458`。任何新增代码/静态数据都可能把 `.ltext`/`.rodata` 推过页边界并再次触发带盘布局敏感失败；后续改动必须重跑 `devmnt`，不能只看单测。
+- **带盘腿**：`scripts/x86_64_ahci_qd_boot_test.sh devmnt` → PASS；`[SWROOT] PASS`（`read /init bytes=64`）。此前 `[MSYNC] full-sync rc=-5` / `[SWROOT] SKIP` 的失败曾按**引导期内存布局敏感**收敛：纯净 HEAD PASS；HEAD 仅加 4KB BSS 或 `.data` 即 FAIL；完整代码把 `MAX_EGDF_IRQ` 缩到 8 又 PASS。最终把路由表改为堆分配，并**延迟到首个 bind** 才分配，避免启动期堆分配改变 initrd/磁盘缓冲落位；同时精简 `irq_route_claim` 的两条日志，使带盘腿恢复 PASS。**后续复核修正**：b7 与 b4 的 initrd/swap 同地址仍 FAIL，且纯净 HEAD 日志已有 `[MSYNC] readback rc=32`，说明布局只是触发器，不是唯一根因；长期解耦与 MSYNC 门禁见 `docs/plan/boot-layout-longterm.md`。
+- **布局余量**：DP-3b 完成时 x86 `_kernel_end = 0x364000`，`__bss_end = 0x363ba8`，距 4KB 页边界仅约 `0x458`；任何新增代码/静态数据都可能把 `.ltext`/`.rodata` 推过页边界。L1 解耦后 `_kernel_end` 已到 `0x365000`，initrd/swap 改为顶部落位，`devmnt` 仍 PASS；后续改动仍必须重跑 `devmnt`，不能只看单测。
 - **full 审计**：`AUDIT_RELEASE=1 bash ci/audit.sh full` → exit 0；25 个 `✓` 腿全过，含双架构 QEMU 2/2、thread-stress 6/6、UEFI、带盘 devmnt、aarch64 EGFS 三相、R2、Lockbud、rustdoc。此前第一版静态路由表版本的唯一失败项就是带盘腿，现已修复。
 - **host-tests**：`make test-host` exit 0。
 - **rustdoc**：`make -f Makefile.ci ci-rustdoc` exit 0，x86_64 / aarch64 两腿均 `0 源码级 link 错误 + 0 私有项链接`。

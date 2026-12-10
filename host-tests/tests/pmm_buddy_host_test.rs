@@ -360,6 +360,26 @@ fn pmm_find_contig_range_scan_and_reject() {
 }
 
 #[test]
+fn pmm_find_contig_range_top_prefers_high_address() {
+    let pmm = setup_pmm(0);
+    let size = 2 * 1024 * 1024;
+    let low = pmm.find_contig_range(size).expect("低地址应有 2MB 连续区");
+    let high = pmm
+        .find_contig_range_top(size)
+        .expect("高地址应有 2MB 连续区");
+    assert!(
+        high.0 > low.0,
+        "top-down 应优先返回高地址: high=0x{:X} low=0x{:X}",
+        high.0,
+        low.0
+    );
+    assert!(
+        high.0 + u64::try_from(size).expect("测试值必须能无损收窄") <= MEM_SIZE,
+        "top-down 结果不得越过物理内存上界"
+    );
+}
+
+#[test]
 fn pmm_reserve_range_rejects_overlap_and_misuse() {
     let pmm = setup_pmm(0);
     let size = 2 * 1024 * 1024;

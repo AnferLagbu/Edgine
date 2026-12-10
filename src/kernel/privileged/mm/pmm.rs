@@ -1442,11 +1442,13 @@ impl PhysicalMemoryManager {
             }
             let bytes = region.size.div_ceil(PAGE_SIZE) * PAGE_SIZE;
             let src = region.base;
-            let dst = self.early_alloc_run(bytes, region.label);
-            self.early_current.store(dst + bytes, Ordering::Relaxed);
+            // 大对象从可用内存顶部向下放: initrd 目标地址不再由 kernel_end /
+            // 元数据六区的低地址游标决定. 搬移后不推进 early_current —— 顶部区
+            // 由早期预留表保护, 低地址的小对象分配会按表避开它.
+            let dst = self.early_alloc_run_top(bytes, region.label);
             assert!(
                 dst.is_multiple_of(PAGE_SIZE),
-                "[PMM] early_current not page-aligned: 0x{dst:X}"
+                "[PMM] early top-down target not page-aligned: 0x{dst:X}"
             );
             // 载荷复制经 MetaStore 载体 (与元数据六区同法): 生产走 phys_to_virt
             // 裸指针, host 测试走 Vec 影子, 搬移算法本身仅一份代码.
@@ -1515,33 +1517,137 @@ impl PhysicalMemoryManager {
     /// 而不是先按估算落位、再指望事后避让。扫描面含 `relocate == false` 的固件区
     /// (mb2-info / ACPI / DTB / framebuffer): 那些区不搬移, 更禁不起覆写。
     ///
+    /// 候选区间只从固件 `usable` 表取: `mem_size` 是上界, 不代表整段 `[RAM_BASE,
+    /// RAM_BASE + mem_size)` 都是 RAM。没有 `BootInfo` 的 host 单测退化为旧的平坦
+    /// 窗口，仅供测试构造使用。
+    ///
     /// # Panics
     /// 装不下时停机 — 元数据放到 RAM 之外或压到载荷上都是静默腐败, 早停更诚实。
     fn early_alloc_run(&self, bytes: u64, what: &str) -> u64 {
-        let limit = RAM_BASE.saturating_add(self.read_mem_size());
-        let count = self.early_region_count.load(Ordering::Acquire);
-        let mut cand = self.early_current.load(Ordering::Relaxed);
-        loop {
-            let mut blocked_end = 0u64;
-            for idx in 0..count {
-                // SAFETY: idx < count ≤ MAX_EARLY_REGIONS (push 侧上界检查), 启动期单写者.
-                let region = unsafe { (*self.early_regions.get())[idx] };
-                if ranges_overlap(region.base, region.size, cand, bytes) {
-                    blocked_end = blocked_end.max(region.base.saturating_add(region.size));
-                }
+        assert!(bytes > 0, "[PMM] early_alloc_run '{what}' with zero size");
+        if let Some(info) = crate::privileged::boot::try_boot_info() {
+            let ranges = info.usable_ranges();
+            if !ranges.is_empty() {
+                return self.early_alloc_bottom_up_in(ranges, bytes, what);
             }
-            if blocked_end == 0 {
-                break;
-            }
-            // 冲突区必有 base + size > cand (size > 0 且相交), 故游标严格单调前进,
-            // 循环至多推进 count + 1 次.
-            cand = (blocked_end + PAGE_SIZE - 1) & !(PAGE_SIZE - 1);
         }
+        // host-test / 无 BootInfo: 保持调用方构造的平坦窗口语义.
+        let fallback = [crate::privileged::boot::MemRange {
+            base: RAM_BASE,
+            size: self.read_mem_size(),
+        }];
+        self.early_alloc_bottom_up_in(&fallback, bytes, what)
+    }
+
+    /// 从可用内存顶部向下为一整段连续区间找落点.
+    ///
+    /// 与 [`Self::early_alloc_run`] 方向相反: 用于 initrd 这类大对象, 使其地址
+    /// 不再随内核映像/元数据增长而移动. 候选同样只取固件 `usable` 区间, 并避开
+    /// 早期预留表中的所有区 (含固件保留区与已搬移的 initrd).
+    ///
+    /// # Panics
+    /// 装不下时停机; 不静默压到内核或堆上。
+    fn early_alloc_run_top(&self, bytes: u64, what: &str) -> u64 {
         assert!(
-            cand.saturating_add(bytes) <= limit,
-            "[PMM] {what} 放不下: 需 {bytes} B, 起点 0x{cand:X}, RAM 上界 0x{limit:X}"
+            bytes > 0,
+            "[PMM] early_alloc_run_top '{what}' with zero size"
         );
-        cand
+        if let Some(info) = crate::privileged::boot::try_boot_info() {
+            let ranges = info.usable_ranges();
+            if !ranges.is_empty() {
+                return self.early_alloc_top_down_in(ranges, bytes, what);
+            }
+        }
+        let fallback = [crate::privileged::boot::MemRange {
+            base: RAM_BASE,
+            size: self.read_mem_size(),
+        }];
+        self.early_alloc_top_down_in(&fallback, bytes, what)
+    }
+
+    /// [`Self::early_alloc_run`] 的可用区间版: 低地址向上首次适配.
+    fn early_alloc_bottom_up_in(
+        &self,
+        ranges: &[crate::privileged::boot::MemRange],
+        bytes: u64,
+        what: &str,
+    ) -> u64 {
+        let limit = RAM_BASE.saturating_add(self.read_mem_size());
+        let floor = self.early_current.load(Ordering::Relaxed);
+        let count = self.early_region_count.load(Ordering::Acquire);
+        for range in ranges {
+            let start = range.base.max(floor);
+            let end = range.end().min(limit);
+            if start >= end {
+                continue;
+            }
+            let mut cand = align_up_region(start, 0, PAGE_SIZE);
+            while cand.saturating_add(bytes) <= end {
+                let mut blocked_end = 0u64;
+                for idx in 0..count {
+                    // SAFETY: idx < count ≤ MAX_EARLY_REGIONS (push 侧上界检查),
+                    // 启动期单写者; 读取为拷贝出, 无别名写.
+                    let region = unsafe { (*self.early_regions.get())[idx] };
+                    if ranges_overlap(cand, bytes, region.base, region.size) {
+                        blocked_end = blocked_end.max(region.base.saturating_add(region.size));
+                    }
+                }
+                if blocked_end == 0 {
+                    return cand;
+                }
+                // 冲突区必有 base + size > cand (size > 0 且相交), 故游标严格前进.
+                let next = align_up_region(blocked_end, 0, PAGE_SIZE);
+                if next <= cand {
+                    break;
+                }
+                cand = next;
+            }
+        }
+        panic!("[PMM] {what} 放不下 (bottom-up): 需 {bytes} B, 低地址窗 0x{floor:X}..0x{limit:X}");
+    }
+
+    /// [`Self::early_alloc_run_top`] 的可用区间版: 高地址向下首次适配.
+    fn early_alloc_top_down_in(
+        &self,
+        ranges: &[crate::privileged::boot::MemRange],
+        bytes: u64,
+        what: &str,
+    ) -> u64 {
+        let limit = RAM_BASE.saturating_add(self.read_mem_size());
+        let floor = self.early_current.load(Ordering::Relaxed);
+        let count = self.early_region_count.load(Ordering::Acquire);
+        for range in ranges.iter().rev() {
+            let start = range.base.max(floor);
+            let end = range.end().min(limit);
+            if start >= end {
+                continue;
+            }
+            let mut cand = align_down_region(end.saturating_sub(bytes), PAGE_SIZE);
+            while cand >= start && cand.saturating_add(bytes) <= end {
+                let mut blocked_base = u64::MAX;
+                for idx in 0..count {
+                    // SAFETY: 同 `early_alloc_bottom_up_in`; 只读拷贝.
+                    let region = unsafe { (*self.early_regions.get())[idx] };
+                    if ranges_overlap(cand, bytes, region.base, region.size) {
+                        blocked_base = blocked_base.min(region.base);
+                    }
+                }
+                if blocked_base == u64::MAX {
+                    return cand;
+                }
+                // 要避开 [blocked_base, blocked_base + size), 新候选必须整体落在
+                // blocked_base 之前. 若 blocked_base 已到/低于区间起点, 本区间无解.
+                if blocked_base <= start {
+                    break;
+                }
+                let next = align_down_region(blocked_base.saturating_sub(bytes), PAGE_SIZE);
+                if next < start || next >= cand {
+                    break;
+                }
+                cand = next;
+            }
+        }
+        panic!("[PMM] {what} 放不下 (top-down): 需 {bytes} B, 可用窗 0x{floor:X}..0x{limit:X}");
     }
 
     /// 布局落位后的硬校验: 六区整段落在 RAM 内, 且与任何已登记预留区零交集.
@@ -2659,6 +2765,54 @@ impl PhysicalMemoryManager {
                 if run_len >= npages {
                     return Some(PhysAddr(page_to_phys(run_start as u64)));
                 }
+            }
+            None
+        })();
+        self.release_lock(flags);
+        result
+    }
+
+    /// 从物理内存顶部向下扫描连续 `size` 字节的空闲范围.
+    ///
+    /// 与 [`Self::find_contig_range`] 的契约相同 (size 页对齐、返回未簿记、调用方
+    /// 须立即 `reserve_range`), 唯一区别是扫描方向: 用于 swap 这类大对象, 使其
+    /// 基址不再由低地址首次适配决定, 从而不随内核映像/initrd 的落位移动.
+    ///
+    /// # Returns
+    /// `Some(PhysAddr)` 找到连续范围, 基址页对齐; `None` 无足够连续内存.
+    #[must_use]
+    pub fn find_contig_range_top(&self, size: usize) -> Option<PhysAddr> {
+        if size == 0 || !size.is_multiple_of(crate::privileged::glue::usize_from_u64(PAGE_SIZE)) {
+            return None;
+        }
+
+        let flags = self.acquire_lock();
+        let result = (|| -> Option<PhysAddr> {
+            let total_pages = crate::privileged::glue::usize_from_u64(self.info.get().total_pages);
+            let npages = size / crate::privileged::glue::usize_from_u64(PAGE_SIZE);
+            if npages == 0 || npages > total_pages {
+                return None;
+            }
+
+            let mut pfn = total_pages;
+            while pfn >= npages {
+                // 从顶部找第一个空闲页.
+                if self.test_bit(pfn - 1) {
+                    pfn -= 1;
+                    continue;
+                }
+                // 以 pfn 为开区间上界向下扩展空闲 run.
+                let mut run_start = pfn;
+                let mut run_len = 0usize;
+                while run_start > 0 && run_len < npages && !self.test_bit(run_start - 1) {
+                    run_start -= 1;
+                    run_len += 1;
+                }
+                if run_len >= npages {
+                    return Some(PhysAddr(page_to_phys(run_start as u64)));
+                }
+                // run 不够长: 跳过这段空闲区, 继续向下扫.
+                pfn = run_start;
             }
             None
         })();

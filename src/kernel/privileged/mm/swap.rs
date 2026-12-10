@@ -160,10 +160,14 @@ impl SwapArea {
         // 走 PMM "reserved 独占" 语义, 不走 alloc_page 簿记 (避免永久泄漏).
         // swap slot_addr 假设物理连续 (storage_virt + slot * PAGE_SIZE),
         // 因此必须保证基址连续范围.
+        //
+        // 落位方向取 top-down: swap 是 16 MB 大对象, 不应由低地址首次适配决定;
+        // 否则内核映像/initrd 移动一页就可能把 swap 基址推走 (D4-h 余量问题的
+        // 同源耦合). 顶部落位后, 映像增长只影响低地址小对象.
         let pmm_inst = pmm::get_pmm();
         let swap_bytes = SWAP_MAX_SLOTS * crate::privileged::glue::usize_from_u64(PAGE_SIZE);
 
-        let Some(phys_base) = pmm_inst.find_contig_range(swap_bytes) else {
+        let Some(phys_base) = pmm_inst.find_contig_range_top(swap_bytes) else {
             crate::klog_warn!(
                 Swap,
                 "[SWAP] init: no {} MB contig range (degraded mode)",
