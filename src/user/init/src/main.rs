@@ -92,6 +92,19 @@ const KERNEL_IMAGE_ALIAS: u64 = 0xFFFF_8000_0000_0000 + 0x10_0000;
 #[cfg(target_arch = "aarch64")]
 const KERNEL_IMAGE_ALIAS: u64 = 0xFFFF_0000_0000_0000 + 0x4008_0000;
 
+/// 探针门控: 仅当全局自测标记存在时执行 `$body`.
+///
+/// 标记由引导根 `/bin/selftest` 承载, 只由测试打包注入 (make_initramfs_cpio.py
+/// `--selftest-payload`); 默认打包不带 ⇒ 生产启动不跑任何探针. 用宏而非 `if`
+/// 包裹, 是为了让启动序列四百行的缩进与探针本体的可读性保持不变.
+macro_rules! probe_if_selftest {
+    ($enabled:expr, $($body:tt)*) => {
+        if $enabled {
+            $($body)*
+        }
+    };
+}
+
 #[panic_handler]
 fn panic(_info: &core::panic::PanicInfo) -> ! {
     proc_exit(1);
@@ -106,16 +119,20 @@ fn panic(_info: &core::panic::PanicInfo) -> ! {
 pub extern "C" fn _start() -> ! {
     print_char(b'X');
     print_char(b'\n');
+    // G6 丙: 全局自测标记. 必须在 switch_root 之前取 (同 vt_probe_enabled 的理由:
+    // 切根后 /bin 指向磁盘根, 同名的生产文件会误开探针). 标记缺失 ⇒ 下方的
+    // probe_if_selftest! 全部跳过, 只剩 switch_root / dev_mount / stdio 三件生产事.
+    let selftest = file_present(b"/bin/selftest\0");
     // ── P8: msync 端到端 (须在 switch_root 前, 固定落引导根 ramfs) ─────────
     // 覆盖真实用户态 mmap(MAP_SHARED) → 写入 → msync → munmap/close → 重开读回;
     // 另用 5 字节短文件验证末页写回按 stat.size 截断, 不把文件扩到整页.
-    msync_probe();
+    probe_if_selftest!(selftest, msync_probe(););
     // EGDF 用户态驱动 E2E（仅 x86_64；普通构建下无 capable 节点则打印 SKIP）.
-    egdf_user_driver_probe();
+    probe_if_selftest!(selftest, egdf_user_driver_probe(););
     // MM-01 匿名共享 e2e: 父写 → fork → 子读可见 → 子写 → 父读可见;
     // 同时用 MAP_PRIVATE 负测试锁 COW 隔离. 须在 switch_root 前完成, 不依赖文件.
     #[cfg(target_arch = "x86_64")]
-    anon_shared_probe();
+    probe_if_selftest!(selftest, anon_shared_probe(););
     // P1: 真实用户态 tty/VT_ACTIVATE 探针标记。标记只在 qemu_vt_test.sh 重打
     // cpio 时注入，且只存在于引导根；切根后 `/bin` 指向磁盘根，故必须在切根前
     // 取标记，探针本体放到 `dev_mount()` 之后跑（那时 `/dev` 已由生产路径挂好）。
@@ -133,139 +150,141 @@ pub extern "C" fn _start() -> ! {
     install_stdio();
     // 档 B: 键盘 → active VT 输入环 → read(0) 的端到端探针 (仅测试载荷).
     #[cfg(target_arch = "x86_64")]
-    kbd_read_probe(file_present(b"/bin/kbd-in\0"));
+    probe_if_selftest!(selftest, kbd_read_probe(file_present(b"/bin/kbd-in\0")););
     // C2a: tty 作业控制 (前台进程组 / SIGTTIN / SIGTTOU) 端到端探针.
     #[cfg(target_arch = "x86_64")]
-    jc_probe(file_present(b"/bin/jc\0"));
+    probe_if_selftest!(selftest, jc_probe(file_present(b"/bin/jc\0")););
     // C2b1: 真停止态 + WUNTRACED/WCONTINUED 端到端探针 (自带 /proc 挂载).
     #[cfg(target_arch = "x86_64")]
-    js_probe(file_present(b"/bin/js\0"));
+    probe_if_selftest!(selftest, js_probe(file_present(b"/bin/js\0")););
     // C2b2: 会话↔终端绑定 (TIOCSCTTY) + SIG_IGN 放行端到端探针.
     #[cfg(target_arch = "x86_64")]
-    ct_probe(file_present(b"/bin/ct\0"));
+    probe_if_selftest!(selftest, ct_probe(file_present(b"/bin/ct\0")););
     // P1 真实用户态 tty 探针: 依赖上面 dev_mount() 生产出的 `/dev`, 自身不再挂载.
     #[cfg(target_arch = "x86_64")]
-    vt_user_probe(vt_probe_enabled);
+    probe_if_selftest!(selftest, vt_user_probe(vt_probe_enabled););
     // IPC 机制探针: 覆盖 `kernel_init` 的 `ipc_init()` 接线 (未接线时首次
     // `pipe()` 会按 0..IPC_MAX_PIPES 索引空 Vec 而越界 panic). 须在 fork 前
     // 同步完成, 避免与 echo 子进程的 fd 分配交错.
-    pipe_probe();
+    probe_if_selftest!(selftest, pipe_probe(););
     // timerfd 阻塞 read e2e: 真 syscall 路径走 wait_for_ticks → 调度器阻塞 →
     // hrtimer 回调唤醒; host 单测覆盖队列语义, 此处覆盖真实睡眠与唤醒.
-    timerfd_probe();
+    probe_if_selftest!(selftest, timerfd_probe(););
     // uaccess 只读指针回归: clone 的 TID 回写目标若在 .text 只读页, 必须返回 EFAULT,
     // 不能把核态写保护故障升级成 panic/停机 (UEFI CR0.WP=1 下的 U-1 根因回归锁).
-    uaccess_probe();
+    probe_if_selftest!(selftest, uaccess_probe(););
     // LC-0-d: 事件等待语义 `[COMPAT]` 端到端腿 (双架构同一入口).
-    compat_probe();
+    probe_if_selftest!(selftest, compat_probe(););
     // 第一次 fork：子进程立即退出，父进程 wait4 收割 —— 收割路径 `remove_and_free`
     // 使 `Process::drop` 运行并销毁其地址空间 (走 destroy_page_table)，该批待释放帧
     // 必然滞留 pending 链（远程核尚未追平代），父进程继续执行
-    let child1 = fork();
-    if child1 == 0 {
-        proc_exit(0);
-    }
-    let _ = wait_pid(i32::try_from(child1).expect("fork 返回的 pid 超出 i32"));
-    print_char(b'Y');
-    print_char(b'\n');
-    // 第二次 fork：子进程退出时再次结算 release_lock，出口排空上一次滞留的 pending 帧，
-    // 帧真正归还 PMM，使延迟释放路径被完整执行
-    let child2 = fork();
-    if child2 == 0 {
-        proc_exit(0);
-    }
-    let _ = wait_pid(i32::try_from(child2).expect("fork 返回的 pid 超出 i32"));
-    // KPTI-09: 探针子进程以 EL0 读取内核镜像高半区别名 —— 预期内核
-    // (x86_64 #PF / aarch64 同步异常) 终止该子进程, 故该读取**不会返回值**。
-    // 父进程以退出码判定: 非 0 ⇒ 隔离生效; 读到值 ⇒ 子进程打印 FAIL 并以 0 退出。
-    let probe = fork();
-    if probe == 0 {
-        // SAFETY: 故意以用户态解引用内核高半区别名。该地址不在用户视图内,
-        // 预期触发异常并由内核终止本进程; 此处**不**假设任何可读内容。
-        let byte = unsafe { core::ptr::read_volatile(KERNEL_IMAGE_ALIAS as *const u8) };
-        // 执行到此 ⇒ 内核高半区可被用户态读取, 隔离失效。
-        print("[KPTI] FAIL: kernel high-half readable from EL0, byte=");
-        print_dec(i64::from(byte));
+    probe_if_selftest!(selftest, {
+        let child1 = fork();
+        if child1 == 0 {
+            proc_exit(0);
+        }
+        let _ = wait_pid(i32::try_from(child1).expect("fork 返回的 pid 超出 i32"));
+        print_char(b'Y');
         print_char(b'\n');
-        proc_exit(0);
-    }
-    let probe_pid = i32::try_from(probe).expect("fork 返回的 pid 超出 i32");
-    if wait_pid(probe_pid) != 0 {
-        print("[KPTI] EL0 kernel high-half access denied (pid=");
-        print_dec(i64::from(probe_pid));
-        println(")");
-    } else {
-        print("[KPTI] FAIL: EL0 kernel high-half access was NOT denied (pid=");
-        print_dec(i64::from(probe_pid));
-        println(")");
-    }
+        // 第二次 fork：子进程退出时再次结算 release_lock，出口排空上一次滞留的 pending 帧，
+        // 帧真正归还 PMM，使延迟释放路径被完整执行
+        let child2 = fork();
+        if child2 == 0 {
+            proc_exit(0);
+        }
+        let _ = wait_pid(i32::try_from(child2).expect("fork 返回的 pid 超出 i32"));
+        // KPTI-09: 探针子进程以 EL0 读取内核镜像高半区别名 —— 预期内核
+        // (x86_64 #PF / aarch64 同步异常) 终止该子进程, 故该读取**不会返回值**。
+        // 父进程以退出码判定: 非 0 ⇒ 隔离生效; 读到值 ⇒ 子进程打印 FAIL 并以 0 退出。
+        let probe = fork();
+        if probe == 0 {
+            // SAFETY: 故意以用户态解引用内核高半区别名。该地址不在用户视图内,
+            // 预期触发异常并由内核终止本进程; 此处**不**假设任何可读内容。
+            let byte = unsafe { core::ptr::read_volatile(KERNEL_IMAGE_ALIAS as *const u8) };
+            // 执行到此 ⇒ 内核高半区可被用户态读取, 隔离失效。
+            print("[KPTI] FAIL: kernel high-half readable from EL0, byte=");
+            print_dec(i64::from(byte));
+            print_char(b'\n');
+            proc_exit(0);
+        }
+        let probe_pid = i32::try_from(probe).expect("fork 返回的 pid 超出 i32");
+        if wait_pid(probe_pid) != 0 {
+            print("[KPTI] EL0 kernel high-half access denied (pid=");
+            print_dec(i64::from(probe_pid));
+            println(")");
+        } else {
+            print("[KPTI] FAIL: EL0 kernel high-half access was NOT denied (pid=");
+            print_dec(i64::from(probe_pid));
+            println(")");
+        }
+    });
 
     // ── B-04.2: 用户进程块完成唤醒探针 ────────────────────────────────
     // 载荷只在 `x86_64_ahci_qd_boot_test.sh wake` 的 cpio 中出现；普通启动腿
     // 直接跳过。放在 KPTI 探针之后，保证子进程 pid > AHCI_BOOT_POLL_PID_MAX，
     // 走 `process_block_prepare` 睡眠等待而非启动期轮询。
-    ahci_wake_probe();
+    probe_if_selftest!(selftest, ahci_wake_probe(););
     #[cfg(target_arch = "x86_64")]
-    bench::run();
+    probe_if_selftest!(selftest, bench::run(););
 
     // ── K-00: 用户态 TLS 基址随切换恢复 ─────────────────────────────────
     // 必须在 busy 忙等子进程 fork 之前同步完成: 本探针依赖父子进程交替让出
     // CPU 观察切换恢复, 忙等子进程独占次核会降低交替机会.
-    tls_probe();
+    probe_if_selftest!(selftest, tls_probe(););
 
     // ── K-07a: 线程组运行时探针 ────────────────────────────────────────
     // 同样必须在 busy 忙等子进程 fork 之前同步完成: 线程腿依赖"父线程睡下 →
     // 子线程上核 → 子线程睡下 → 父线程上核"的交替推进, 忙等子进程独占一个核
     // 会拖慢该交替直至撞上重试上界.
-    thread_probe();
+    probe_if_selftest!(selftest, thread_probe(););
 
     // ── D7 S1: set_tid_address 退出清理集成腿 ───────────────────────────
     // 线程组仍存活时, 线程经 set_tid_address 登记的用户字必须在退出时清零并
     // 唤醒等待者; 登记只读 .text 时必须静默跳过, 不能在退出路径触发内核 #PF.
-    tidclear_probe();
+    probe_if_selftest!(selftest, tidclear_probe(););
 
     // ── A-10: 返回用户态信号投递探针 ────────────────────────────────────
     // 必须在 busy 忙等子进程 fork 之前同步完成: IRQ 腿依赖目标线程在次核上
     // 纯用户自旋, 忙等子进程会抢占该核并掩盖定时器中断的投递窗口.
-    sig_probe();
+    probe_if_selftest!(selftest, sig_probe(););
 
     // ── K-07b 批2: execve 运行时探针 ────────────────────────────────────
     // 载荷 `/bin/exectest` 只来自 boot-module cpio; 载体缺失时自检打印 SKIP
     // (A-14 三态), 载荷在而腿失败才打印 FAIL, 与网络探针"无宿主服务即 FAIL
     // 并继续"同口径.
     // 必须在 busy 忙等子进程 fork 之前同步完成: 探针靠父进程 wait4 收割.
-    exec_probe();
-    dyn_probe();
-    dyn_negative_probe();
-    dyn_badfmt_probe();
-    glibc_probe();
+    probe_if_selftest!(selftest, exec_probe(););
+    probe_if_selftest!(selftest, dyn_probe(););
+    probe_if_selftest!(selftest, dyn_negative_probe(););
+    probe_if_selftest!(selftest, dyn_badfmt_probe(););
+    probe_if_selftest!(selftest, glibc_probe(););
 
     // ── W-7/P4: 进程级 wasm 载体探针 ─────────────────────────────────────
     // cpio 载荷 `/bin/hello.wasm` → fork → execve 该路径 (命中 `\0asm` 分派,
     // 装载用户态 wasmi 运行时 /bin/wasmrun, 由其解释执行) → 父进程按
     // wstatus == 0 判定 (模块 `_start` 正常返回). 载体缺失时自检打印 SKIP;
     // 失败打印 `[WASM] FAIL` 并继续.
-    wasm_probe();
+    probe_if_selftest!(selftest, wasm_probe(););
 
     // ── P1: 用户态 wasmi stdio demo 探针 ─────────────────────────────────
     // wasi-sdk 真产物 hello_wasi.wasm (最小 WASI: fd_write + proc_exit) → fork →
     // execve (命中 `\0asm` 分派). 内核装载用户态 wasmi 运行时 wasmrun, stdio
     // 输出 "hello from wasmi" 且退出码 0. 事实报告退出码 (不判 PASS/FAIL),
     // 由专项 QEMU 腿消费.
-    wasmi_probe();
+    probe_if_selftest!(selftest, wasmi_probe(););
 
     // ── P3: WASI 覆盖探针 ───────────────────────────────────────────────
     // wasi-sdk 真产物 wasi_p3.wasm → fork → execve. 专打 P2 未在真机载荷覆盖
     // 的 fd_allocate/fd_advise/fd_renumber/fd_dup/path_filestat_set_times/
     // fd_prestat_* 与错误分支. 事实报告 `[WASMI-P3] exit=N`, 由
     // scripts/wasmi_wasi_test.sh 消费 `P3 done fails=0` + exit=0.
-    wasi_p3_probe();
+    probe_if_selftest!(selftest, wasi_p3_probe(););
 
     // ── #108 丙: aarch64 缺页 / COW 恢复路径真链探针 ─────────────────────
     // 必须在 busy 忙等子进程 fork 之前同步完成: 三腿都靠父进程 wait4 收割子进程,
     // 且 `reuse` 腿要求子进程页表**已拆除** (持有计数回到 1) 才成立.
     #[cfg(target_arch = "aarch64")]
-    cow_probe();
+    probe_if_selftest!(selftest, cow_probe(););
 
     // ── APS-05: 双核并发 EL0 验证 ─────────────────────────────────────────
     // fork 一个**不 yield** 的忙等子进程: 父子各自长期占用一核并停留在 EL0
@@ -273,53 +292,55 @@ pub extern "C" fn _start() -> ! {
     // syscall (print_char), 供内核每核有界诊断 `[SMP] EL0 pid=N cpu=M` 锚定
     // "本核确有 EL0 任务在执行" —— syscall 只能由 EL0 任务发起. 内核侧上限
     // 4 行/核, 故此处打印 8 次足以覆盖; 之后静默自增 (仍不 yield, 两核不空闲).
-    let busy = fork();
-    if busy == 0 {
-        busy_wait(b'.');
-    }
+    probe_if_selftest!(selftest, {
+        let busy = fork();
+        if busy == 0 {
+            busy_wait(b'.');
+        }
 
-    // ── K-07b 批3: EEVDF 运行期观测导出 ─────────────────────────────────
-    // 先睡 200ms 再醒来, 使本进程在 EEVDF 运行队列留下一次真实的睡眠→唤醒
-    // 等待样本 (唤醒入队记时间戳, 被拣出时计入等待时延); busy 子进程同时
-    // 占住次核, 使逐核账目与线程组 lag 汇总都有可观测的可运行任务.
-    // 快照只读调度账目, 输出走内核串口 (procfs 未接 VFS), 返回值 = 上报
-    // 的在线 CPU 数.
-    delay_ms(200);
-    let snap_cpus = sched_snapshot();
-    print("[SCHED-USER] snapshot cpus=");
-    print_dec(snap_cpus);
-    print_char(b'\n');
+        // ── K-07b 批3: EEVDF 运行期观测导出 ─────────────────────────────────
+        // 先睡 200ms 再醒来, 使本进程在 EEVDF 运行队列留下一次真实的睡眠→唤醒
+        // 等待样本 (唤醒入队记时间戳, 被拣出时计入等待时延); busy 子进程同时
+        // 占住次核, 使逐核账目与线程组 lag 汇总都有可观测的可运行任务.
+        // 快照只读调度账目, 输出走内核串口 (procfs 未接 VFS), 返回值 = 上报
+        // 的在线 CPU 数.
+        delay_ms(200);
+        let snap_cpus = sched_snapshot();
+        print("[SCHED-USER] snapshot cpus=");
+        print_dec(snap_cpus);
+        print_char(b'\n');
 
-    // P6a SLAAC 联调: 用户态 IPv6 UDP 收发探针 (仅 x86_64 — 联调在 x86_64
-    // tap + 宿主 dnsmasq RA 下进行; aarch64 无对应 NIC/RA 环境, 不探).
-    // 探针占用并释放一个 smoltcp fd; smoltcp FD 位图全局共享, 若与 echo
-    // 子进程 accept 并发会扰动其 fd 取值 (FD 回收断言失去确定性), 故须在
-    // echo fork **之前**同步完成.
-    #[cfg(target_arch = "x86_64")]
-    ipv6_udp_probe();
-    // P4 D9 端到端验证: UDP 连接态探针 (connect/getpeername/getsockname, 纯本地
-    // 状态确定性强). 同 ipv6 探针约束 —— 须在 echo fork 前同步完成并释放 fd.
-    #[cfg(target_arch = "x86_64")]
-    udp_connect_probe();
-    // D11 端到端验证: IPv4 组播成员管理 + 组播报文接收 (仅 x86_64). 依赖宿主
-    // 注入器 (scripts/qemu_mcast_test.sh) 持续送帧; 无注入时有界重试后 FAIL 并继续.
-    // 同 ipv6 探针约束 —— 须在 echo fork 前同步完成并释放 fd.
-    #[cfg(target_arch = "x86_64")]
-    mcast_probe();
-    // P4 D9 recvfrom 活体对端回填腿: 经已连接 UDP 实际收发 + 校验 src 回填.
-    // 依赖宿主回显服务 (qemu_boot_test.sh e2e 阶段起), 无应答者时有界重试后 FAIL
-    // 并继续 (与 ipv6_udp_probe 同款容错). 须在 echo fork 前同步完成并释放 fd.
-    #[cfg(target_arch = "x86_64")]
-    udp_echo_probe();
-    // DHCPv6 运行时策略配置面 (#298): set/get 往返 + enabled 开关 + 非法拒收.
-    // 纯配置 syscall, 不依赖网络/NIC, 双架构通用; 末尾恢复基线不扰动后续探针.
-    dhcpv6_policy_probe();
-    // DNS 双栈 E1 端到端验证: 经 EG_GETADDRINFO 解析 AAAA 记录 (仅 x86_64).
-    // 依赖宿主 dnsmasq 经 DHCPv6 选项 23 下发 IPv6 DNS + 本地 AAAA 记录
-    // (qemu_slaac_test.sh dhcpv6 模式); SLAAC 模式无 DNS, 有界重试后 FAIL 并继续.
-    // 不占用户 fd (DNS 查询槽为内核内部), 但仍须在 echo fork 前同步完成.
-    #[cfg(target_arch = "x86_64")]
-    dns_getaddrinfo_probe();
+        // P6a SLAAC 联调: 用户态 IPv6 UDP 收发探针 (仅 x86_64 — 联调在 x86_64
+        // tap + 宿主 dnsmasq RA 下进行; aarch64 无对应 NIC/RA 环境, 不探).
+        // 探针占用并释放一个 smoltcp fd; smoltcp FD 位图全局共享, 若与 echo
+        // 子进程 accept 并发会扰动其 fd 取值 (FD 回收断言失去确定性), 故须在
+        // echo fork **之前**同步完成.
+        #[cfg(target_arch = "x86_64")]
+        ipv6_udp_probe();
+        // P4 D9 端到端验证: UDP 连接态探针 (connect/getpeername/getsockname, 纯本地
+        // 状态确定性强). 同 ipv6 探针约束 —— 须在 echo fork 前同步完成并释放 fd.
+        #[cfg(target_arch = "x86_64")]
+        udp_connect_probe();
+        // D11 端到端验证: IPv4 组播成员管理 + 组播报文接收 (仅 x86_64). 依赖宿主
+        // 注入器 (scripts/qemu_mcast_test.sh) 持续送帧; 无注入时有界重试后 FAIL 并继续.
+        // 同 ipv6 探针约束 —— 须在 echo fork 前同步完成并释放 fd.
+        #[cfg(target_arch = "x86_64")]
+        mcast_probe();
+        // P4 D9 recvfrom 活体对端回填腿: 经已连接 UDP 实际收发 + 校验 src 回填.
+        // 依赖宿主回显服务 (qemu_boot_test.sh e2e 阶段起), 无应答者时有界重试后 FAIL
+        // 并继续 (与 ipv6_udp_probe 同款容错). 须在 echo fork 前同步完成并释放 fd.
+        #[cfg(target_arch = "x86_64")]
+        udp_echo_probe();
+        // DHCPv6 运行时策略配置面 (#298): set/get 往返 + enabled 开关 + 非法拒收.
+        // 纯配置 syscall, 不依赖网络/NIC, 双架构通用; 末尾恢复基线不扰动后续探针.
+        dhcpv6_policy_probe();
+        // DNS 双栈 E1 端到端验证: 经 EG_GETADDRINFO 解析 AAAA 记录 (仅 x86_64).
+        // 依赖宿主 dnsmasq 经 DHCPv6 选项 23 下发 IPv6 DNS + 本地 AAAA 记录
+        // (qemu_slaac_test.sh dhcpv6 模式); SLAAC 模式无 DNS, 有界重试后 FAIL 并继续.
+        // 不占用户 fd (DNS 查询槽为内核内部), 但仍须在 echo fork 前同步完成.
+        #[cfg(target_arch = "x86_64")]
+        dns_getaddrinfo_probe();
+    });
     // P3 D6 端到端验证: 常驻 TCP echo 服务端 (双架构). 由
     // scripts/qemu_boot_test.sh 的端到端阶段经 hostfwd 入站连接驱动
     // (accept -> recv -> send 回显), 验证 D6 "先建后换" 交接语义.
