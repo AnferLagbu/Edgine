@@ -94,16 +94,17 @@
   - 负向（默认构建）：`strings other/build/x86_64/kernel.flat | grep -c "Framebuffer Self-Test"` 必须为 `0`；默认 QEMU 日志不得出现 `[DISPLAY] self-test`。
   - 缺陷注入：临时删掉 G3 的 `#[cfg]`，默认构建的 strings 计数变 `1`，负向腿必须红；恢复实现后同一命令真绿，读数记入提交说明。
 - **状态**：[]
-- **详情**：**决策点 D2**——正向腿挂在哪：沿用 `scripts/egdf_user_driver_test.sh` 的专项脚本形态（推荐，不增加 P-62 能力维），还是并入 `qemu_boot_test.sh` 默认腿（每次 QEMU 都多一次 feature 构建）。
+- **详情**：**D2 已裁甲**——新建 `scripts/kernel_selftest_test.sh`（模板 `scripts/egdf_user_driver_test.sh`，80 行），腿内三件事：默认构建 `strings` 计数断言 `0`、`KERNEL_FEATURES=kernel_selftest` 构建并断言日志、跑完复原默认构建。接入 `ci/audit.sh` full 档步骤 4，形态同 #108 丙（独立脚本腿，不改 `qemu_boot_test.sh` 既有判据）。不并入 P-62 能力维：`kernel_selftest` 不是能力位，`feature_caps_boot` 的 capabilities 行断言不适用。
 
-## G6 第二期：init 拆生产 / 测试两个入口
+## G6 init：先行为门控，终态拆分
 
 - **描述**：内核关掉后，用户态 init 仍会跑二十多个探针；根因是 `init` 本身就是测试程序。
-- **方案（二选一，决策点 D3）**：
-  - 甲：`src/user/init` 增加 `init-test` feature，同一 crate 编出两个 bin；生产 bin 只保留 `switch_root` / `dev_mount` / `install_stdio` / TCP echo，测试 bin 保留全部探针。
-  - 乙：新建 `src/user/init-test` crate，生产 `init` 彻底瘦身；测试腿改用 `init-test` 作 boot-module。
+- **方案（D3 已裁丙）**：
+  - 丙（本期）：不拆代码，把二十多个探针的**调用**统一挂在一个全局标记后面，测试打包才注入该标记。标记在 `switch_root` 之前取（同 `vt_probe_enabled` 的理由：切根后 `/bin` 指向磁盘根，会被同名文件误触发）。`scripts/make_initramfs_cpio.py` 已有“包内路径 → 源文件”表，加一行加一个测试开关即可，**不得**进默认打包。
+  - 乙（终态，另册）：拆成“启动原语 lib + `init` bin + `init-test` bin”。牵动 15 个文件、40 处 `init.bin` 引用，单独立册施工。
+  - 甲（不做）：Rust 的 bin 各自独立编译，共享代码仍要先抽 lib，重构量与乙相当却没有边界收益，被乙支配。
 - **状态**：[]
-- **详情**：Linux 的对应物是 `init=` 与 `tools/testing/selftests` 分离。倾向乙（边界干净），但它牵动 Makefile、所有 cpio 打包脚本与 QEMU 腿，建议独立成册施工，不与 G2/G3 同批。
+- **详情**：Linux 的对应物是 `init=` 与 `tools/testing/selftests` 分离。丙是**行为门控**而非构建门控，与本册主政策不同构：它让生产启动不再跑探针（含 fork 忙等子进程占核），但探针代码仍随镜像。本期取丙，是因为 G6 属第二期、`init/main.rs` 已有 4939 行，用 5000 行重构换几十 KB 不划算；乙登记为终态，等独立施工窗口。
 
 ## G7 可先后门：`edgine.selftest=0/1`
 
@@ -120,24 +121,25 @@
   - 不改 `kernel_test` 语义与 `make test-unit` 路径。
   - 不删探针本体，只改门控。
   - 不做生产期像素读回校验（D1 裁乙）；`probe_framebuffer_write` 保持原样（只测 TSC，不读回）。
+  - 本期不拆 init crate（D3 裁丙，乙 另册）。
   - 不动 `lockdep` 默认常开（它是诊断，不是自测）。
   - 不把 PS/2 键盘的 `ps2_self_test` 纳入（`privileged/driver/input/keyboard.rs:336`，那是控制器 bring-up 复位，Linux 同样在 probe 里做）。
 - **状态**：[X]
 
-## 待裁决策
+## 决策记录（已裁）
 
 - **D1 显示静默校验**（已裁）
   - 描述：默认构建是否保留一次不上屏的单像素写读校验。
   - 方案：甲 保留 1 像素写读；乙 **采用**——完全不做，只依赖控制台日志与人眼可视检查。
   - 状态：[X] 裁乙。依据：自洽回读只证内存可写，抓不到 pitch / format；业界生产 probe 一致不做。
-- **D2 正向腿位置**
+- **D2 正向腿位置**（已裁）
   - 描述：`kernel_selftest` 构建的断言放在哪条脚本。
-  - 方案：甲（推荐）新建 `scripts/kernel_selftest_test.sh`，形态对齐 `egdf_user_driver_test.sh`；乙 并入 `qemu_boot_test.sh`。
-  - 状态：[]
-- **D3 init 拆分形态**
+  - 方案：甲 **采用**——新建 `scripts/kernel_selftest_test.sh`，形态对齐 `egdf_user_driver_test.sh`，接 `ci/audit.sh` full 档步骤 4；乙 并入 `qemu_boot_test.sh`。
+  - 状态：[X] 裁甲。依据：`qemu_boot_test.sh` 的 feature 维只断言 capabilities 行，`kernel_selftest` 不是能力位；#108 丙已立“独立脚本腿接 full 档”的先例。
+- **D3 init 拆分形态**（已裁）
   - 描述：生产 init 与测试 init 如何分家。
-  - 方案：甲 同 crate 双 bin；乙（倾向）独立 `init-test` crate。
-  - 状态：[]
+  - 方案：甲 同 crate 双 bin（不做）；乙 独立 crate（终态，另册）；丙 **采用**——全局标记门控探针调用，本期止血。
+  - 状态：[X] 裁丙。依据：`init/main.rs` 4939 行、约 30 个探针函数、`init.bin` 40 处引用；丙约 20–30 行即可让生产启动不跑探针。
 
 ## 验收
 
@@ -145,15 +147,17 @@
 |---|---|---|
 | 默认构建负向 | `./ci/build.sh x86_64` + `strings other/build/x86_64/kernel.flat \| grep -c "Framebuffer Self-Test"` | `0` |
 | 默认启动负向 | `scripts/qemu_boot_test.sh x86_64` | 日志无 `[DISPLAY] self-test` |
-| 测试构建正向 | `KERNEL_FEATURES=kernel_selftest` 构建 + QEMU | `[DISPLAY] self-test: ALL PASSED` 与 `[SMP] TLB probe` 同时出现 |
+| 测试构建正向 | `scripts/kernel_selftest_test.sh`（内含 feature 构建 + QEMU） | `[DISPLAY] self-test: ALL PASSED` 与 `[SMP] TLB probe` 同时出现 |
 | 缺陷注入 | 删 G3 的 `#[cfg]` 后重跑默认构建负向 | 计数变 `1`，腿红 |
 | 开关对账 | `python3 scripts/audit_features.py`（quick 档内） | 三个 `Cargo.toml` 与 `config/features.toml` 双向一致；`kind = "test"` 不在 `default` |
+| init 行为门控（G6 丙） | 默认构建 QEMU 启动日志 | 无 `[MSYNC]` / `[TIMERFD]` / `[UACCESS]` / `[COMPAT]` 等探针行；测试打包腿仍全量 |
 | 七门槛 | AGENTS §2.3 全部 | 全绿 |
 
 ## 风险
 
 - **失去全屏读回**（D1 裁乙的代价）：真机 pitch / format 错误只能靠 `[DISPLAY] OK` 日志与人眼点屏发现；自动验证留给将来的用户态帧缓冲回归腿，不在内核 probe 里补。
 - **测试腿漏开**：G5 正负双向断言兜底；缺席判红，不读成“全绿”。
+- **标记泄漏**（G6 丙的风险）：默认打包若误带 `/bin/selftest`，生产启动会跑全量探针；用默认打包清单断言加默认 QEMU 日志探针行负向兜底。
 - **feature 组合膨胀**：只增加一个，且不进 P-62 能力维；构建矩阵不新增维度。清单的 `in_p62` 字段是这条的机器凭据。
 - **清单漂移**：对账脚本双向判红（未登记 / 陈旧 / `default` 不一致），并接在 quick 档，不靠人记。
 - **清单变成第二真源**：只描述不生成；`Cargo.toml` 仍是唯一生效源，脚本只当裁判。
