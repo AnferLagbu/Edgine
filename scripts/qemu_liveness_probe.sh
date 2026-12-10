@@ -11,7 +11,9 @@
 #       在采样窗内不前进 (delta <= 0);
 #   (2) 该 tick 值两次采样完全相同 (排除读数抖动);
 #   (3) bt 里没有任一核处于 [halted]/idle (排除"全核在用户态忙"的假冻).
-#   任一不满足 → ALIVE. 另交叉记录 tcp echo 成功数作为业务面 liveness 旁证.
+#   任一不满足 → ALIVE. 另交叉记录 tcp echo 成功数作为业务面 liveness 旁证;
+#   echo 服务自 G6 收口起只在自测载荷 (SELFTEST_PAYLOAD=1) 中启动, 默认镜像
+#   的 echo_ok 恒为 0, 不参与判冻 (就绪信号改用生产启动必打的 `[DEVMNT] PASS`).
 #
 # KPTI 读数伪影: TICK_ADDR 是内核 .bss 虚拟地址, gdb `x/1xg` 走被附加 CPU 的
 #   当前 CR3; 该 CPU 在用户态时读回的是用户指针垃圾 (>= TICK_SANITY_MAX), 而非
@@ -115,8 +117,10 @@ for b in $(seq 1 "$BOOTS"); do
         -serial "file:${LOG}" -display none -no-reboot >/dev/null 2>&1 &
     QPID=$!
     w=0; ready=0
+    # 就绪判据: 生产启动必打 `[DEVMNT] PASS`; `[tcp] Listening` 只在自测载荷
+    # 镜像出现, 保留为兼容形态. 默认镜像不再等 echo, 避免空等 30 秒.
     while [ "$w" -lt 30 ]; do
-        grep -aqF "[tcp] Listening" "$LOG" 2>/dev/null && { ready=1; break; }
+        grep -aqE "\[DEVMNT\] PASS|\[tcp\] Listening" "$LOG" 2>/dev/null && { ready=1; break; }
         kill -0 "$QPID" 2>/dev/null || break; sleep 1; w=$((w+1))
     done
 

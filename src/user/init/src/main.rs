@@ -111,7 +111,7 @@ fn panic(_info: &core::panic::PanicInfo) -> ! {
     proc_exit(1);
 }
 
-/// init 入口: 依次跑 IPC / KPTI / 网络探针, 再 fork 常驻 TCP echo 与忙等子进程.
+/// init 入口: 依次跑 IPC / KPTI / 网络探针 (仅自测载荷), 最后进入阻塞回收.
 ///
 /// # Panics
 ///
@@ -254,19 +254,18 @@ pub extern "C" fn _start() -> ! {
     // 4 行/核, 故此处打印 8 次足以覆盖; 之后静默自增 (仍不 yield, 两核不空闲).
     runtime_probes(selftest);
 
-    // P3 D6 端到端验证: 常驻 TCP echo 服务端 (双架构). 由
-    // scripts/qemu_boot_test.sh 的端到端阶段经 hostfwd 入站连接驱动
-    // (accept -> recv -> send 回显), 验证 D6 "先建后换" 交接语义.
-    // aarch64 腿自 P-32 放行 (数据面已随 P-31 翻绿, 旧门禁的"无 NIC 环境"
-    // 前提失效), 由档位2 软观测腿 (hostfwd tcp::8081) 驱动.
+    // P3 D6 端到端验证: 常驻 TCP echo 服务端 (双架构), 只在自测载荷下起.
+    // 由 scripts/qemu_boot_test.sh 的端到端阶段经 hostfwd 入站连接驱动
+    // (accept -> recv -> send 回显), 验证 D6 "先建后换" 交接语义; 该脚本已在
+    // 头部 export SELFTEST_PAYLOAD=1, 行为不变. 生产启动不监听任何端口.
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-    {
+    probe_if_selftest!(selftest, {
         let echo = fork();
         if echo == 0 {
             tcp_echo_server();
         }
-    }
-    busy_wait(b'+');
+    });
+    idle_reap();
 }
 
 /// 进程/地址空间生命周期探针: 两次 fork+wait 的延迟释放、KPTI 高半区隔离.
@@ -4856,7 +4855,7 @@ fn tcp_echo_conn(conn: i32, poll_ms: i64, max_recv_tries: u32) {
     println("[tcp] Connection closed");
 }
 
-/// 用户态 TCP echo 服务端 (P3 D6 端到端验证, 仅 `x86_64`).
+/// 用户态 TCP echo 服务端 (P3 D6 端到端验证, 仅自测载荷启动).
 ///
 /// 常驻子进程: 监听 `0.0.0.0:80`, 循环 `accept` 已建立连接并原样回显.
 /// 用途是端到端验证 D6 "先建后换" 交接语义 ——
@@ -4961,8 +4960,20 @@ fn delay_ms(ms: i64) {
     let _ = nanosleep(&ts);
 }
 
-/// 不 yield 的忙等 (APS-05): 仅低频发 syscall (打印 `mark`, 上限 8 次), 之后
-/// 静默自增 —— 目的是让本核长期持有可运行用户任务并停留在 EL0.
+/// PID1 终态: 阻塞收割任意子进程; 无子进程时睡下, 不占核.
+///
+/// `wait4(-1)` 在内核侧走 `scheduler_block(WaitingForChild)` 真阻塞, 不是轮询;
+/// 没有子进程时返回 `-ECHILD`, 用 `nanosleep` 让出 CPU. 旧实现是
+/// `busy_wait(b'+')` 的 EL0 纯自旋, 真机上白烧一个核.
+fn idle_reap() -> ! {
+    loop {
+        let _ = wait_pid(-1);
+        delay_ms(1_000);
+    }
+}
+
+/// 不 yield 的忙等 (APS-05 / echo 失败驻留): 仅低频发 syscall (打印 `mark`,
+/// 上限 8 次), 之后静默自增 —— 目的是让本核长期持有可运行用户任务并停留在 EL0.
 fn busy_wait(mark: u8) -> ! {
     let mut i: u64 = 0;
     let mut printed: u32 = 0;
