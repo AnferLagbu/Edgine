@@ -4,7 +4,7 @@
 //! 封装 privileged `egdf::user_driver::*`, 向 functions 提供强类型 safe API:
 //! - 设备绑定 — `bind` / `unbind`
 //! - MMIO 映射 — `map` / `unmap`
-//! - 中断转发 — `forward_irq`
+//! - 中断应答 — `irq_ack`（mask → 通知 → ACK → unmask）
 //!
 //! ## 迁移方法
 //!
@@ -142,16 +142,17 @@ pub fn unmap(
 }
 
 // ============================================================================
-// 中断转发
+// 中断转发与应答
 // ============================================================================
 
-/// 向绑定到该节点的用户进程转发中断 (设置 `SIGUSR1`)。
+/// 用户态 ACK：确认设备中断源已处理，解屏蔽该 IRQ 线。
 ///
-/// 返回 `true` 表示已成功递送信号; `false` 表示节点未绑定用户进程、进程不存在
-/// 或 PWM 缺少 `DEVICE_CAP_IRQ` 能力。
-#[must_use]
-pub fn forward_irq(node_id: NodeId) -> bool {
-    fw::egdf_forward_irq(node_id)
+/// `pid` 必须是当前占线进程；未占线、pid 不匹配或缺少 `DEVICE_CAP_IRQ`
+/// 时返回错误。
+/// # Errors
+/// 线路未占用、pid 不匹配、缺少 IRQ 能力或平台解屏蔽失败时返回 `Err`.
+pub fn irq_ack(irq: u32, pid: u32, pwm: u64) -> UserDriverResult<()> {
+    fw::egdf_irq_ack(irq, pid, pwm).map_err(|e| UserDriverError::from_code(e.code()))
 }
 
 // ============================================================================
@@ -172,6 +173,8 @@ pub const EGDF_DRIVER_MAP: u64 = 4;
 pub const EGDF_DRIVER_UNMAP: u64 = 5;
 /// `EG_EGDF_DRIVER` 子命令：查询节点信息（`arg0` = node, `arg1` = 用户缓冲区）.
 pub const EGDF_DRIVER_INFO: u64 = 6;
+/// `EG_EGDF_DRIVER` 子命令：确认 IRQ 已处理并解屏蔽（`arg0` = irq）.
+pub const EGDF_DRIVER_IRQ_ACK: u64 = 7;
 
 /// 用户态驱动节点信息（`EG_EGDF_DRIVER_INFO` 输出布局，64 字节）.
 #[repr(C)]
@@ -187,7 +190,8 @@ pub struct EgdfDriverInfo {
     pub state: u32,
     /// 中断线（`0xFF` 表示无）.
     pub irq: u32,
-    /// 标志位：bit0=user-driver capable，bit1=已绑定，bit2=已映射.
+    /// 标志位：bit0=user-driver capable，bit1=已绑定，bit2=已映射，
+    /// bit3=IRQ 已屏蔽（等待 ACK），bit4=IRQ 待 softirq 投递.
     pub flags: u32,
     /// MMIO 物理基址（无则 0）.
     pub mmio_base: u64,
@@ -197,8 +201,10 @@ pub struct EgdfDriverInfo {
     pub user_map: u64,
     /// 用户态映射大小（未映射则 0）.
     pub user_map_size: u64,
+    /// IRQ 到达序号（无 IRQ 时为 0）；信号会合并，但序号不丢.
+    pub irq_seq: u32,
     /// 保留字段，必须为 0.
-    pub reserved: [u32; 2],
+    pub reserved: u32,
 }
 
 const EGDF_INFO_DEVICE_NONE: u32 = u32::MAX;
@@ -218,8 +224,8 @@ fn encode_driver_info(info: &EgdfDriverInfo) -> [u8; EGDF_DRIVER_INFO_SIZE] {
     out[32..40].copy_from_slice(&info.mmio_size.to_le_bytes());
     out[40..48].copy_from_slice(&info.user_map.to_le_bytes());
     out[48..56].copy_from_slice(&info.user_map_size.to_le_bytes());
-    out[56..60].copy_from_slice(&info.reserved[0].to_le_bytes());
-    out[60..64].copy_from_slice(&info.reserved[1].to_le_bytes());
+    out[56..60].copy_from_slice(&info.irq_seq.to_le_bytes());
+    out[60..64].copy_from_slice(&info.reserved.to_le_bytes());
     out
 }
 
@@ -252,6 +258,69 @@ fn current_pid() -> u32 {
 
 fn current_pwm() -> u64 {
     crate::functions::fs::subject::current_raw()
+}
+
+/// 填充并回写 `EGDF_DRIVER_INFO` 的 64 字节节点信息.
+fn driver_info(node_id: u32, uaddr: u64) -> Result<i64, Errno> {
+    let Some(node) = crate::privileged::egdf::devtree::devtree_get_node(node_id) else {
+        return Err(Errno::Enoent);
+    };
+    if !node.user_driver_capable {
+        // 只暴露显式标记为可接管的节点，避免把内核占用设备的 MMIO
+        // 物理地址变成普通进程可枚举信息。
+        return Err(Errno::Eperm);
+    }
+    let mmio_base = match node.get_prop("reg") {
+        Some(crate::privileged::egdf::PropertyValue::U64(v)) => *v,
+        Some(crate::privileged::egdf::PropertyValue::U32(v)) => u64::from(*v),
+        _ => 0,
+    };
+    let mmio_size = match node.get_prop("size") {
+        Some(crate::privileged::egdf::PropertyValue::U64(v)) => *v,
+        Some(crate::privileged::egdf::PropertyValue::U32(v)) => u64::from(*v),
+        _ => 0,
+    };
+    let irq = node
+        .get_prop("interrupts")
+        .and_then(crate::privileged::egdf::PropertyValue::as_u32)
+        .unwrap_or(0xFF);
+    let irq_state = fw::egdf_irq_info(irq).unwrap_or((0, false, false));
+    let (user_map, user_map_size) =
+        crate::privileged::egdf::devtree::devtree_get_user_map(node_id).unwrap_or((0, 0));
+    let mut flags = 0u32;
+    if node.user_driver_capable {
+        flags |= 1;
+    }
+    if node.user_mapped.is_some() {
+        flags |= 2;
+    }
+    if user_map != 0 {
+        flags |= 4;
+    }
+    if irq_state.1 {
+        flags |= 8;
+    }
+    if irq_state.2 {
+        flags |= 16;
+    }
+    let info = EgdfDriverInfo {
+        node_id,
+        device_id: node.device_id.unwrap_or(EGDF_INFO_DEVICE_NONE),
+        proto: proto_code(node.proto),
+        state: state_code(node.state),
+        irq,
+        flags,
+        mmio_base,
+        mmio_size,
+        user_map: u64::try_from(user_map).unwrap_or(u64::MAX),
+        user_map_size: u64::try_from(user_map_size).unwrap_or(u64::MAX),
+        irq_seq: irq_state.0,
+        reserved: 0,
+    };
+    let bytes = encode_driver_info(&info);
+    crate::privileged::mm::copy_user::copy_to_user(uaddr, &bytes, EGDF_DRIVER_INFO_SIZE)
+        .map(|_| 0)
+        .map_err(|_| Errno::Efault)
 }
 
 /// `EG_EGDF_DRIVER` 统一入口.
@@ -301,58 +370,12 @@ pub fn egdf_driver_syscall(cmd: u64, a0: u64, a1: u64, a2: u64) -> i64 {
                 .map(|()| 0)
                 .map_err(UserDriverError::to_errno)
         }
-        EGDF_DRIVER_INFO => {
-            let Some(node) = crate::privileged::egdf::devtree::devtree_get_node(node_id) else {
-                return Errno::Enoent.as_ret();
-            };
-            if !node.user_driver_capable {
-                // 只暴露显式标记为可接管的节点，避免把内核占用设备的 MMIO
-                // 物理地址变成普通进程可枚举信息。
-                return Errno::Eperm.as_ret();
-            }
-            let mmio_base = match node.get_prop("reg") {
-                Some(crate::privileged::egdf::PropertyValue::U64(v)) => *v,
-                Some(crate::privileged::egdf::PropertyValue::U32(v)) => u64::from(*v),
-                _ => 0,
-            };
-            let mmio_size = match node.get_prop("size") {
-                Some(crate::privileged::egdf::PropertyValue::U64(v)) => *v,
-                Some(crate::privileged::egdf::PropertyValue::U32(v)) => u64::from(*v),
-                _ => 0,
-            };
-            let irq = node
-                .get_prop("interrupts")
-                .and_then(crate::privileged::egdf::PropertyValue::as_u32)
-                .unwrap_or(0xFF);
-            let (user_map, user_map_size) =
-                crate::privileged::egdf::devtree::devtree_get_user_map(node_id).unwrap_or((0, 0));
-            let mut flags = 0u32;
-            if node.user_driver_capable {
-                flags |= 1;
-            }
-            if node.user_mapped.is_some() {
-                flags |= 2;
-            }
-            if user_map != 0 {
-                flags |= 4;
-            }
-            let info = EgdfDriverInfo {
-                node_id,
-                device_id: node.device_id.unwrap_or(EGDF_INFO_DEVICE_NONE),
-                proto: proto_code(node.proto),
-                state: state_code(node.state),
-                irq,
-                flags,
-                mmio_base,
-                mmio_size,
-                user_map: u64::try_from(user_map).unwrap_or(u64::MAX),
-                user_map_size: u64::try_from(user_map_size).unwrap_or(u64::MAX),
-                reserved: [0; 2],
-            };
-            let bytes = encode_driver_info(&info);
-            crate::privileged::mm::copy_user::copy_to_user(a1, &bytes, EGDF_DRIVER_INFO_SIZE)
-                .map(|_| 0)
-                .map_err(|_| Errno::Efault)
+        EGDF_DRIVER_INFO => driver_info(node_id, a1),
+        EGDF_DRIVER_IRQ_ACK => {
+            let irq = u32::try_from(a0).unwrap_or(u32::MAX);
+            irq_ack(irq, current_pid(), current_pwm())
+                .map(|()| 0)
+                .map_err(UserDriverError::to_errno)
         }
         _ => Err(Errno::Enosys),
     };
@@ -377,7 +400,8 @@ mod dp3_tests {
             mmio_size: 0x2000,
             user_map: 0x4000_0000,
             user_map_size: 0x2000,
-            reserved: [0; 2],
+            irq_seq: 9,
+            reserved: 0,
         };
         let bytes = encode_driver_info(&info);
         assert_eq!(bytes.len(), EGDF_DRIVER_INFO_SIZE);
@@ -399,6 +423,7 @@ mod dp3_tests {
             ]),
             0x4000_0000
         );
-        assert_eq!(&bytes[56..64], &[0u8; 8]);
+        assert_eq!(&bytes[56..60], &9u32.to_le_bytes()[..]);
+        assert_eq!(&bytes[60..64], &[0u8; 4]);
     }
 }

@@ -1334,6 +1334,10 @@ fn driver_from_obj<'a>(ptr: *mut u8) -> &'a mut dyn Driver {
 
 /// 初始化所有未初始化且由 EGDF 自持的驱动设备, 并注册进程退出清理回调.
 pub fn egdf_init_all() {
+    // DP-3b: 注册 EGDF IRQ softirq 投递处理器。必须在任何用户态驱动 bind
+    // 之前完成；即使提前到达的中断只会留下 pending 位，也不会误投递。
+    crate::privileged::egdf::user_driver::egdf_irq_init();
+
     // 注册进程退出清理回调, 解耦 proc→egdf 依赖
     // SAFETY: egdf_process_cleanup 是 'static 函数指针, 在内核运行期间始终有效.
     unsafe {

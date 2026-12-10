@@ -823,10 +823,10 @@ fn handle_irq_inner(from_el0: bool) -> bool {
 
     // 设备 SPI 分发 (须在 EOI 前: 电平触发中断需先完成设备侧 ack)
     let handled = super::gic::dispatch_device_spi(intid);
-    if !handled && let Ok(line) = u8::try_from(intid) {
-        // DP-3: 无内核 handler 的 SPI 回退给用户态驱动。`EGDFDevice.irq`
-        // 为 u8，intid > 255 的 SPI 当前无法寻址，明确不投递。
-        let _ = crate::privileged::egdf::user_driver::egdf_irq_notify(line);
+    if !handled {
+        // DP-3b: 无内核 handler 的 SPI 在返回前先由 EGDF 屏蔽该线并排队
+        // 投递；`intid` 直接按 u32 传入，不再受 u8 截断。无路由时返回 false。
+        let _ = crate::privileged::egdf::user_driver::egdf_irq_notify(intid);
     }
 
     super::gic::end_of_interrupt(intid);

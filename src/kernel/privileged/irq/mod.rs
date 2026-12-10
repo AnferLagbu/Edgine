@@ -57,8 +57,10 @@ pub enum SoftirqVec {
     Hotplug = 8,
     /// Console: VT 切换 / 控制台延后绘制 (键盘 IRQ 只置 pending)
     Console = 9,
+    /// EGDF: 用户态驱动 IRQ 的延后投递 (硬中断只 mask + 记数 + 抬本向量)
+    EgdfIrq = 10,
     /// 软中断向量总数（哨兵值）。
-    Count = 10,
+    Count = 11,
 }
 
 impl SoftirqVec {
@@ -84,6 +86,7 @@ impl SoftirqVec {
             7 => Some(Self::Kswapd),
             8 => Some(Self::Hotplug),
             9 => Some(Self::Console),
+            10 => Some(Self::EgdfIrq),
             _ => None,
         }
     }

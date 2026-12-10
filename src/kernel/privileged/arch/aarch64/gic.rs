@@ -912,6 +912,24 @@ pub fn register_device_spi(intid: u32, handler: fn()) -> Result<(), &'static str
     Ok(())
 }
 
+/// 查询指定 SPI 是否已注册内核 handler.
+///
+/// EGDF bind 的独占线准入使用：返回 `true` 表示该线归内核驱动，不得再交给
+/// 用户态。`intid` 超出固定分发表时返回 `false`——这类线没有内核 handler，
+/// 仍可走 EGDF 回退（mask/unmask 由 GICD 原语直接完成）。
+#[must_use]
+pub fn device_spi_has_handler(intid: u32) -> bool {
+    if !is_spi(intid) {
+        return false;
+    }
+    let idx = (intid - SPI_BASE) as usize;
+    if idx >= DEVICE_IRQ_TABLE_LEN {
+        return false;
+    }
+    // 启动期注册完成后分发表不再写入；此处与 dispatch_device_spi 同为只读。
+    DEVICE_IRQ_HANDLERS.map(|table| table[idx].is_some())
+}
+
 /// 分发设备 SPI 中断到已注册 handler
 ///
 /// 由 aarch64 IRQ 异常路径在 ACK 之后、EOI 之前调用

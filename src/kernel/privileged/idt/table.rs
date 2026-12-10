@@ -635,6 +635,20 @@ impl IdtManager {
         Err("Handler not found")
     }
 
+    /// 返回指定 IRQ 是否已注册内核 handler.
+    ///
+    /// 用于 EGDF 用户驱动 bind 时的独占线准入：内核已占用的线不得再交给
+    /// 用户态，否则同一线上的设备会互相遮蔽。`irq >= 128` 超出描述符表，
+    /// 按“已占用”处理（fail-closed）。
+    #[must_use]
+    pub fn irq_has_handler(irq: u8) -> bool {
+        let state = Self::instance().state.lock();
+        state
+            .irq_descriptors
+            .get(irq as usize)
+            .is_some_and(|desc| desc.handler.is_some())
+    }
+
     /// 启用指定 IRQ
     pub fn enable_irq(irq: u8) {
         // 使用 GSI 路由, 不再限制 irq < 16
@@ -1112,9 +1126,10 @@ impl IdtManager {
             if let Some(handler) = handler_opt {
                 handler(frame);
             } else {
-                // DP-3: 无内核 handler 的 legacy IRQ 交给已绑定该线的用户态
-                // 驱动；无匹配节点时 `egdf_irq_notify` 直接返回 false。
-                let _ = crate::privileged::egdf::user_driver::egdf_irq_notify(irq);
+                // DP-3b: 无内核 handler 的 legacy IRQ 交给已绑定该线的用户态
+                // 驱动；`egdf_irq_notify` 在投递前先屏蔽该线，避免 EOI 后
+                // 电平设备仍拉高造成中断风暴。无匹配路由时返回 false。
+                let _ = crate::privileged::egdf::user_driver::egdf_irq_notify(u32::from(irq));
             }
 
             Self::send_eoi_legacy(irq);
