@@ -1,0 +1,140 @@
+# 内核启动期自测的闸门
+
+> **定位**：真机启动会连带执行内核自测，最显眼的是 `display_init()` 无条件绘制的帧缓冲自检图案（色条/灰度/RGB 渐变/矩形/直线/圆/Wu 反走样）。本册把“测试是否进入出货镜像”从当前四套各自为政的控制面，收敛为一条**构建期政策**加一条**正负门禁断言**。
+>
+> **边界**：只处理启动期自测与用户态 init 探针的**门控形态**；不改探针本体、不改 `kernel_test` 整机单测路径、不把运行期总开关当默认机制。
+
+**基线**：`c564ba67`（`docs(agents): 记录用户授予的常设推送授权`）。
+
+**出口定义**：
+
+- 默认构建（`./ci/build.sh all`）的镜像里**不存在**四处启动期探针的代码；真机与 QEMU 默认腿都不再画自检图案。
+- `KERNEL_FEATURES=kernel_selftest` 构建还原全部探针与读数，专项 QEMU 腿断言标记存在。
+- 默认构建反向断言“标记不存在”，防止探针被重新无条件编入。
+
+---
+
+## G0 现状盘点（调研结论）
+
+- **描述**：回答“当前有没有统一开关”。
+- **方案**：不做代码改动；以源码为准列出四条控制面。
+- **状态**：[X]
+- **详情**：
+  - **编译期**：`kernel_test`（整机单测镜像，跑完 `qemu_exit`，`src/kernel/lib.rs:505,516`）、`host-test`，以及 `egdf-testdev` / `dns-selftest` / `ahci-qd-probe` / `smp` / `preempt` / `kaslr` / `freg` 等诊断 feature。默认 features 只有 `lockdep`。
+  - **内核启动期无条件探针（四处）**：
+    1. `display_init()` → `framebuffer_self_test()`（`privileged/driver/display/mod.rs:801-807`）：纯色条、256 级灰度、对角 RGB 渐变、矩形/直线/圆/填充圆/Wu 反走样直线、调试文本，并做 `get_pixel` 读回校验。
+    2. 帧缓冲 WC 写探针（同文件 `:120-175`）：`setup_framebuffer_wc()` 前后各写屏底 8 行（QEMU 800×600 实测 19,200 B）并打 TSC，结果只进日志。
+    3. 跨核 TLB 探针 `tlb_probe_selftest()`（`src/kernel/lib.rs:1187`，位于 `boot_rootfs_and_probes`）：SMP 多核时分配两页、真打 IPI。
+    4. NVMe MSIX-03 自测（`functions/driver/storage/mod.rs:350`）：`storage_scan_with(&devices, true)`（同文件 `:828`）启动期硬传 `true`，有 IRQ 时提交读命令并等 5 s。
+  - **用户态 init**：`src/user/init/src/main.rs` 的文档注释是“fork / KPTI 隔离测试”；`_start` 顺序执行二十多个探针（`:112-160`、`:207-322`），只有 5 个用 `file_present(b"/bin/…")` 做载荷标记门控（`:136-148`，kbd / jc / js / ct / vt-ioctl）。
+  - **图案为何留在屏上**：`gfx_console_init` 的 `resume` 在初始态只置位不重绘，注释明说“不会擦掉显示自检图案”（`privileged/console/mod.rs:68`）；后续只重绘脏行，图案长期留在背景。
+  - **没有的东西**：内核没有启动命令行解析。`Multiboot1Info.cmdline` 字段存在（`privileged/boot/mod.rs:51`）但无消费者；MB2 tag 1 只在测试夹具里出现过（`arch/x86_64/acpi.rs:1771`）。今天无法用引导参数关任何探针。
+  - **结论**：没有统一开关；四个面各自为政，图形自测是硬编码，且没有任何门禁消费 `[DISPLAY] self-test` 读数。
+
+## G1 业界参照（Linux）
+
+- **描述**：同类问题在 Linux 的成熟形态，作为本册取舍依据。
+- **方案**：只吸收其结构，不照搬实现。
+- **状态**：[X]
+- **详情**：
+  - **构建期分家是主机制**。KUnit 每条测试一个 `*_KUNIT_TEST`，可编成模块：不 `modprobe` 就永远不跑；只有内建才在启动时自动执行。`CONFIG_KUNIT_ALL_TESTS` 是唯一的“一键全开”，默认 n；文档明确写 `CONFIG_KUNIT` 不该进生产（会关掉 KASLR）。GPU 驱动同理：`CONFIG_DRM_I915_SELFTEST` 默认 n，还要再传 `i915.selftest=1` 才跑，帮助文本是“Recommended for driver developers only”。
+  - **运行期参数只是后门**。`kunit.enable=0`、`cryptomgr.notests`、`lockdep=0`、`debug_locks=0`、`rcupdate.rcu_self_test=1` 共用一套 `__setup` / `early_param` / `module_param` 解析，落到 `/proc/cmdline`；默认值在编译期定死，参数只做覆盖。
+  - **probe 路径不许有可见副作用**。显示只由 fbcon 输出文字；固件画面默认原样保留（deferred takeover），`fbcon=nodefer` 才立刻接管。屏幕上唯一的图像是开机 logo，`logo.nologo` 或 `fbcon=logo-count:0` 关掉。要画测试图案的是用户态工具（modetest、kmscube、Plymouth），不是内核 probe；驱动自测跑在私有缓冲或 debugfs 里，不上屏。
+  - **测试与出货走不同入口**。`init=` / `rdinit=` 选用户态；发行版 init 是生产程序，kselftest 放在 `tools/testing/selftests` 单独跑。
+  - **结论**：Linux 也没有一个运行期 `selftest=0` 总开关。它的“统一”是三件事：一个解析器、一套命名、一条构建期政策。
+
+## G2 政策：`kernel_selftest` feature，默认关
+
+- **描述**：把“测试代码进不进镜像”收到一个编译期总开关。
+- **方案**：
+  - `src/kernel/Cargo.toml` 新增 `kernel_selftest = ["kernel-privileged/kernel_selftest", "kernel-functions/kernel_selftest"]`，**不加入** `default`。
+  - `kernel-privileged` / `kernel-functions` 各自声明同名 feature（转发惯例同 `egdf-testdev`）。
+  - 与 `kernel_test` 正交：后者是整机单测启动路径，前者只决定探针是否编入正常启动路径。
+- **状态**：[]
+- **详情**：这是 Linux `CONFIG_KUNIT_ALL_TESTS` / `CONFIG_DRM_I915_SELFTEST` 的同构物——默认 n，测试腿显式开。`cargo build` 绕过 Makefile 时默认面仍然关闭，门不在 Makefile。
+
+## G3 机制：四处探针按 feature 编入
+
+- **描述**：默认构建**不编入**，而不是运行期 `if` 跳过。
+- **方案**：
+  - 显示两处：`display_init()` 内把 `framebuffer_self_test()` 调用包 `#[cfg(feature = "kernel_selftest")]`；`setup_framebuffer_wc()` 的 MTRR 设置本体保留（性能策略），只把前后两次 `probe_framebuffer_write()` 包进 feature。
+  - TLB：`boot_rootfs_and_probes` 里的 `if !tlb_probe_selftest()` 段包 `#[cfg(all(feature = "kernel_selftest", target_arch = "x86_64"))]`。
+  - NVMe：`storage_scan_with(&devices, true)` 的实参改为 `cfg!(feature = "kernel_selftest")`；`probe_nvme` 的 `run_selftest` 形参保留（热插拔重枚举仍传 `false`，`storage/mod.rs:488`）。
+- **状态**：[]
+- **详情**：**决策点 D1**——生产构建失去的“整屏写读校验”要不要用**静默写读校验**补偿：保存左上角 1 个像素 → 写入已知色 → 读回比对 → 恢复原值，全程不上屏，失败只 `klog_drv_warn!`。推荐做（4 次像素访问，代价可忽略），否则真机帧缓冲格式错误只能靠控制台颜色异常发现。
+
+## G4 入口：Makefile 传参，戳记防陈旧
+
+- **描述**：Makefile 只做入口与产物一致性，不当唯一防线。
+- **方案**：沿用现有 `KERNEL_FEATURES` 与 `.kernel_features` 戳记；测试脚本显式 `KERNEL_FEATURES=kernel_selftest`。不新增 Makefile 目标，不改戳记逻辑。
+- **状态**：[X]
+- **详情**：戳记已根治“切 feature 后静默复用旧库”（`Makefile:101-127`）。本册只增加一个 feature 名；现有 `KERNEL_FEATURES_STAMP` 的内容比较会自动让新旧构建互不命中。
+
+## G5 防假绿：正负断言
+
+- **描述**：默认构建断言“没有”，测试构建断言“有”。
+- **方案**：
+  - 正向（`KERNEL_FEATURES=kernel_selftest` 的 QEMU 腿）：日志必须含 `[DISPLAY] self-test: ALL PASSED`（失败形态 `[DISPLAY] self-test: N FAILURES` 也算探针真跑）、`[SMP] TLB probe`，有 NVMe 时含 `[MSIX-03]`。
+  - 负向（默认构建）：`strings other/build/x86_64/kernel.flat | grep -c "Framebuffer Self-Test"` 必须为 `0`；默认 QEMU 日志不得出现 `[DISPLAY] self-test`。
+  - 缺陷注入：临时删掉 G3 的 `#[cfg]`，默认构建的 strings 计数变 `1`，负向腿必须红；恢复实现后同一命令真绿，读数记入提交说明。
+- **状态**：[]
+- **详情**：**决策点 D2**——正向腿挂在哪：沿用 `scripts/egdf_user_driver_test.sh` 的专项脚本形态（推荐，不增加 P-62 能力维），还是并入 `qemu_boot_test.sh` 默认腿（每次 QEMU 都多一次 feature 构建）。
+
+## G6 第二期：init 拆生产 / 测试两个入口
+
+- **描述**：内核关掉后，用户态 init 仍会跑二十多个探针；根因是 `init` 本身就是测试程序。
+- **方案（二选一，决策点 D3）**：
+  - 甲：`src/user/init` 增加 `init-test` feature，同一 crate 编出两个 bin；生产 bin 只保留 `switch_root` / `dev_mount` / `install_stdio` / TCP echo，测试 bin 保留全部探针。
+  - 乙：新建 `src/user/init-test` crate，生产 `init` 彻底瘦身；测试腿改用 `init-test` 作 boot-module。
+- **状态**：[]
+- **详情**：Linux 的对应物是 `init=` 与 `tools/testing/selftests` 分离。倾向乙（边界干净），但它牵动 Makefile、所有 cpio 打包脚本与 QEMU 腿，建议独立成册施工，不与 G2/G3 同批。
+
+## G7 可先后门：`edgine.selftest=0/1`
+
+- **描述**：运行期单点开关，只在确有现场排障需求时做。
+- **方案**：MB2 tag 1 与 DTB `/chosen/bootargs` 两路解析，落到一个 `selftest::enabled(Kind)`；**默认值仍由 G2 的编译期政策决定**，参数只能覆盖。
+- **状态**：[]
+- **详情**：明确不作为默认机制。没有 G2 的默认关，这个参数只是给“已经全编进去”的镜像补救。
+
+## G8 不做什么
+
+- **描述**：本册明确排除的形态，避免施工时顺手扩大。
+- **方案**：
+  - 不把运行期总开关当默认机制（G7 只是后门）。
+  - 不改 `kernel_test` 语义与 `make test-unit` 路径。
+  - 不删探针本体，只改门控。
+  - 不动 `lockdep` 默认常开（它是诊断，不是自测）。
+  - 不把 PS/2 键盘的 `ps2_self_test` 纳入（`privileged/driver/input/keyboard.rs:336`，那是控制器 bring-up 复位，Linux 同样在 probe 里做）。
+- **状态**：[X]
+
+## 待裁决策
+
+- **D1 显示静默校验**
+  - 描述：默认构建是否保留一次不上屏的单像素写读校验。
+  - 方案：甲（推荐）保留 1 像素写读；乙 完全不做，只依赖控制台可视检查。
+  - 状态：[]
+- **D2 正向腿位置**
+  - 描述：`kernel_selftest` 构建的断言放在哪条脚本。
+  - 方案：甲（推荐）新建 `scripts/kernel_selftest_test.sh`，形态对齐 `egdf_user_driver_test.sh`；乙 并入 `qemu_boot_test.sh`。
+  - 状态：[]
+- **D3 init 拆分形态**
+  - 描述：生产 init 与测试 init 如何分家。
+  - 方案：甲 同 crate 双 bin；乙（倾向）独立 `init-test` crate。
+  - 状态：[]
+
+## 验收
+
+| 腿 | 命令 | 判据 |
+|---|---|---|
+| 默认构建负向 | `./ci/build.sh x86_64` + `strings other/build/x86_64/kernel.flat \| grep -c "Framebuffer Self-Test"` | `0` |
+| 默认启动负向 | `scripts/qemu_boot_test.sh x86_64` | 日志无 `[DISPLAY] self-test` |
+| 测试构建正向 | `KERNEL_FEATURES=kernel_selftest` 构建 + QEMU | `[DISPLAY] self-test: ALL PASSED` 与 `[SMP] TLB probe` 同时出现 |
+| 缺陷注入 | 删 G3 的 `#[cfg]` 后重跑默认构建负向 | 计数变 `1`，腿红 |
+| 七门槛 | AGENTS §2.3 全部 | 全绿 |
+
+## 风险
+
+- **失去全屏读回**：用 D1 的静默写读补偿；若裁决不做，把“真机帧缓冲格式错误”的发现责任明确交给控制台可视检查。
+- **测试腿漏开**：G5 正负双向断言兜底；缺席判红，不读成“全绿”。
+- **feature 组合膨胀**：只增加一个，且不进 P-62 能力维；构建矩阵不新增维度。
+- **init 拆分面大**：G6 独立成册，不与 G2/G3 同批。
