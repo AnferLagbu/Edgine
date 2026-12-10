@@ -107,7 +107,8 @@
   - 甲（不做）：Rust 的 bin 各自独立编译，共享代码仍要先抽 lib，重构量与乙相当却没有边界收益，被乙支配。
 - **状态**：[X]
 - **详情**：Linux 的对应物是 `init=` 与 `tools/testing/selftests` 分离。丙是**行为门控**而非构建门控，与本册主政策不同构：它让生产启动不再跑探针（含 fork 忙等子进程占核），但探针代码仍随镜像。本期取丙，是因为 G6 属第二期、`init/main.rs` 已有 4939 行，用 5000 行重构换几十 KB 不划算；乙登记为终态，等独立施工窗口。
-  - **落地形态**：`probe_if_selftest!(selftest, …)` 宏逐条挂门控（宏体内 `if`，探针本体与启动序列缩进不动）；两段 fork/KPTI/忙等/EEVDF/网络簇整段抽成 `vm_lifecycle_probes` / `runtime_probes`，门控在函数入口（`_start` 因宏包裹涨到 105 行、越过 clippy pedantic 百行上限，本仓禁用 allow 抑制，故以抽函数守线）。`switch_root_probe` / `dev_mount` / `install_stdio`、TCP echo 服务与末尾 `busy_wait` 保持无条件——它们是本轮之前就存在的生产/服务路径，拆 init 时随乙一并处理。
+  - **落地形态**：`probe_if_selftest!(selftest, …)` 宏逐条挂门控（宏体内 `if`，探针本体与启动序列缩进不动）；两段 fork/KPTI/忙等/EEVDF/网络簇整段抽成 `vm_lifecycle_probes` / `runtime_probes`，门控在函数入口（`_start` 因宏包裹涨到 105 行、越过 clippy pedantic 百行上限，本仓禁用 allow 抑制，故以抽函数守线）。`switch_root_probe` / `dev_mount` / `install_stdio` 保持无条件——它们是生产启动原语，不属于探针。
+  - **收尾补丁（本批追加）**：G6 首版把 TCP echo 服务与 `_start` 末尾 `busy_wait(b'+')` 留在无条件面。二者都不是生产语义：echo 只是 `qemu_boot_test.sh` 的 hostfwd 端到端靶子（该脚本头部已 `export SELFTEST_PAYLOAD=1`），忙等是 EL0 纯自旋、真机白烧一核。现改为 ① echo 的 fork 段整段进 `probe_if_selftest!`，生产启动不监听任何端口；② 末尾改 `idle_reap()`：`wait_pid(-1)` 走内核 `scheduler_block(WaitingForChild)` 真阻塞收割，无子进程时 `nanosleep(1s)` 让出 CPU。`busy_wait` 本体保留，仅由探针（APS-05 忙等子进程 / echo 失败驻留）使用。`scripts/qemu_liveness_probe.sh` 的就绪判据随之从 `[tcp] Listening` 改为生产必打的 `[DEVMNT] PASS`（兼容保留 echo 行），否则默认镜像每 boot 空等 30 秒；`echo_ok` 在默认镜像恒为 0，FROZEN 判据本就不依赖它。
   - **打包开关**：`make_initramfs_cpio.py --selftest-payload` 追加零字节 `bin/selftest`（不做成源文件，默认打包无从误带）；Makefile 新增 `SELFTEST_PAYLOAD`（默认 `0`）与 `.selftest-payload` 戳记（值变即让 cpio 失效，防切开关后回放旧载荷）。12 条断言 init 探针的 QEMU 腿在脚本头 `export SELFTEST_PAYLOAD=1`，`ci/audit.sh` full 档步骤 4 再统一 export 兜底；`qemu_vt_test.sh` / `x86_64_ahci_qd_boot_test.sh` 的自行重打处显式带 `--selftest-payload`。
   - **复原口径**：`qemu_vt_test.sh` / `x86_64_ahci_qd_boot_test.sh` 退出时重打 cpio，按当前 `SELFTEST_PAYLOAD` 决定是否带 `--selftest-payload`——测试链保留标记，否则会把后续腿需要的探针一起洗掉；出货构建（变量未开）复原的仍是无标记载荷。
   - **负向读数**：`scripts/kernel_selftest_test.sh` 两条腿都显式 `SELFTEST_PAYLOAD=0`，默认启动日志无 `[MSYNC]` / `[TIMERFD]` / `[COMPAT]`，但 `[DEVMNT]` 在 ⇒ init 走的是生产路径而非没启动。正向由 `scripts/initramfs_boot_test.sh x86_64` 验证：带标记后 `[TIMERFD]` / `[UACCESS]` / `[MSYNC]` / `[THREAD]` / `[EXEC]` 全量复现。
@@ -153,6 +154,7 @@
 - **G2.5**：`config/features.toml` 52 条（kernel 24 / privileged 18 / functions 10），`scripts/audit_features.py` 双向 PASSED；负控制（临时删 `kernel-functions` 的 `kernel_selftest` 登记）报「Cargo 有但清单未登记 -> ['kernel_selftest']」并 rc=1，恢复后复跑 PASSED。`make config-help` 打表正常，`ci/audit.sh` quick 档早退前插 2c2 腿。
 - **G5**：`scripts/kernel_selftest_test.sh` 双侧真跑通过（读数见 G5 详情）；接入 full 档步骤 4，排在 lockdep feature 腿之后、#108 丙 COW 腿之前，退出时复原默认镜像。
 - **G6**：默认打包 31 条目、无 `bin/selftest`；`SELFTEST_PAYLOAD=1` 重打后 31 条目、含零字节 `bin/selftest`（归档 5134168 → 5134296 字节）。负向 QEMU 见 G6 详情；正向 `initramfs_boot_test.sh x86_64` 全绿。
+- **G6 收尾（echo/终态）**：默认镜像启动日志 `[tcp] Listening` 计数 `0`，`[DEVMNT] PASS` / `[STDIO] PASS` 正常，心跳持续；`SELFTEST_PAYLOAD=1` 的 `initramfs_boot_test.sh x86_64` 全绿（timerfd / uaccess / msync / thread / exec / wasm 全量复现）。`kernel_selftest_test.sh` 双侧仍绿，生产路径到 `[DEVMNT]` 后无探针行。
 - **七门槛**：本轮施工后统一跑 `AUDIT_RELEASE=1 bash ci/audit.sh full`，读数记入提交说明。
 
 ## 验收
@@ -165,6 +167,7 @@
 | 缺陷注入 | 删 G3 的 `#[cfg]` 后重跑默认构建负向 | 计数变 `1`，腿红 |
 | 开关对账 | `python3 scripts/audit_features.py`（quick 档内） | 三个 `Cargo.toml` 与 `config/features.toml` 双向一致；`kind = "test"` 不在 `default` |
 | init 行为门控（G6 丙） | 默认构建 QEMU 启动日志 | 无 `[MSYNC]` / `[TIMERFD]` / `[UACCESS]` / `[COMPAT]` 等探针行；测试打包腿仍全量 |
+| init 收尾（echo/忙等） | 默认构建启动日志 + `initramfs_boot_test.sh x86_64` | 默认无 `[tcp] Listening`、无忙等；测试打包腿 echo 端到端仍由 `qemu_boot_test.sh` 覆盖 |
 | 七门槛 | AGENTS §2.3 全部 | 全绿 |
 
 ## 风险
