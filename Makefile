@@ -214,6 +214,19 @@ USER_WASMRUN_ELF = $(RUST_USER_TARGET)/wasmrun
 # 归档恒生成, 使全部启动腿共用同一条依赖链, 不会出现"起跑才发现归档缺失".
 USER_CPIO = $(USER_BUILD_DIR)/initramfs.cpio
 MK_CPIO_PY = scripts/make_initramfs_cpio.py
+
+# G6 丙: init 启动期探针载荷开关 (docs/plan/kernel-selftest-gating.md).
+#   SELFTEST_PAYLOAD=1 ⇒ 归档追加零字节标记 bin/selftest, init 才跑二十多个探针;
+#   默认 0 ⇒ 生产启动只剩 switch_root / dev_mount / stdio. 只有测试腿显式打开
+#   (ci/audit.sh 步骤 4 统一 export), 出货构建路径不带.
+# 戳记与 KERNEL_FEATURES_STAMP 同构: 值变化即让 cpio 失效, 避免开关切换后
+# make 认为归档"已是最新"而回放上一形态 (测试腿会因此读到无标记载荷).
+SELFTEST_PAYLOAD ?= 0
+SELFTEST_STAMP = $(USER_BUILD_DIR)/.selftest-payload
+
+$(SELFTEST_STAMP): FORCE
+	@mkdir -p $(USER_BUILD_DIR)
+	@printf '%s' '$(SELFTEST_PAYLOAD)' | cmp -s - $@ || printf '%s' '$(SELFTEST_PAYLOAD)' > $@
 # D5/D6 动态 musl 验收 fixture: 两架构各一份真实上游解释器与 libc.
 # 主载荷按架构取: x86_64 用自建动态 hello；aarch64 暂用 Alpine busybox 作为
 # 外部程序证明腿 (argv 见 init 的 dyn_probe).
@@ -560,9 +573,11 @@ $(USER_CPIO): $(USER_BUILD_DIR)/init.bin $(USER_BUILD_DIR)/eash.bin $(USER_BUILD
               $(USER_BUILD_DIR)/proctest.bin $(USER_BUILD_DIR)/exectest.bin \
               $(USER_BUILD_DIR)/wasmrun.bin \
               $(USER_BUILD_DIR)/reboottest.bin \
-              $(USER_PROBE_WASM) $(USER_WASI_DEMO) $(USER_WASI_P3) $(DYN_CPIO_DEPS) $(GLIBC_CPIO_DEPS) $(MK_CPIO_PY)
+              $(USER_PROBE_WASM) $(USER_WASI_DEMO) $(USER_WASI_P3) $(DYN_CPIO_DEPS) $(GLIBC_CPIO_DEPS) $(MK_CPIO_PY) \
+              $(SELFTEST_STAMP)
 	@mkdir -p $(USER_BUILD_DIR)
-	@python3 $(MK_CPIO_PY) --arch $(ARCH) --src $(USER_BUILD_DIR) --out $@
+	@python3 $(MK_CPIO_PY) --arch $(ARCH) --src $(USER_BUILD_DIR) --out $@ \
+	    $(if $(filter 1,$(SELFTEST_PAYLOAD)),--selftest-payload)
 
 
 # RUST_LIB_TEST 需源文件前置依赖 (kernel 源码经 #[path="../../kernel"] 引入, 须一并搜索):
@@ -1126,6 +1141,13 @@ driver-test: all $(ARCH_BUILD_DIR)/kernel.flat
 # ============================================================================
 
 .PHONY: help-drivers
+
+# 构建期开关总账（docs/plan/kernel-selftest-gating.md G2.5）:
+# 只读展示 config/features.toml；生效源仍是三个 Cargo.toml，
+# 一致性由 scripts/audit_features.py 在 ci/audit.sh quick 档对账。
+.PHONY: config-help
+config-help:
+	@python3 scripts/audit_features.py --table
 
 help-drivers:
 	@echo ""

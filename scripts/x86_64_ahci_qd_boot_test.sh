@@ -15,6 +15,9 @@
 #
 # 仅诊断用: 构建时点亮 ahci-qd-probe (+ ahci-ncq-off), 日常镜像不含.
 set -euo pipefail
+# G6 丙: init 探针门控 — 测试腿显式要求打包注入 /bin/selftest 标记;
+# 出货构建路径不带该变量, 生产启动不跑探针 (docs/plan/kernel-selftest-gating.md).
+export SELFTEST_PAYLOAD=1
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
@@ -69,7 +72,7 @@ make ARCH=x86_64 KERNEL_FEATURES="$FEATURES" all >"$BUILD_LOG" 2>&1
 if [ "$MODE" = "wake" ] || [ "$MODE" = "wake-fault" ]; then
     : >"$WAKE_MARKER"
     trap restore_normal_cpio EXIT
-    python3 scripts/make_initramfs_cpio.py --arch x86_64 \
+    python3 scripts/make_initramfs_cpio.py --arch x86_64 --selftest-payload \
         --out other/build/x86_64/user/initramfs.cpio >>"$BUILD_LOG" 2>&1
 fi
 
@@ -79,7 +82,7 @@ if [ "$MODE" = "bench" ]; then
     : >"$BENCH_MARKER"
     dd if=/dev/zero of="$BENCH_DATA" bs=1M count=4 status=none
     trap restore_normal_cpio EXIT
-    python3 scripts/make_initramfs_cpio.py --arch x86_64 \
+    python3 scripts/make_initramfs_cpio.py --arch x86_64 --selftest-payload \
         --out other/build/x86_64/user/initramfs.cpio >>"$BUILD_LOG" 2>&1
 fi
 

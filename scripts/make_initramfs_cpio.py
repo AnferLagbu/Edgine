@@ -226,8 +226,15 @@ def iter_entries(blob: bytes) -> list[tuple[str, int, bytes]]:
     return entries
 
 
-def collect_entries(src_dir: Path, arch: str = "x86_64") -> list[tuple[str, int, bytes]]:
-    """按固定布局读产物; `init.bin` 缺失即报错, 其余缺失即跳过."""
+def collect_entries(
+    src_dir: Path, arch: str = "x86_64", selftest_payload: bool = False
+) -> list[tuple[str, int, bytes]]:
+    """按固定布局读产物; `init.bin` 缺失即报错, 其余缺失即跳过.
+
+    `selftest_payload=True` 时追加零字节标记 `bin/selftest` —— init 以它的存在
+    作为"跑全部启动期探针"的全局开关 (docs/plan/kernel-selftest-gating.md G6 丙).
+    标记刻意不做成源文件: 是否注入只由打包命令决定, 默认 `make` 永远不会带上它.
+    """
     entries: list[tuple[str, int, bytes]] = []
     skipped: list[str] = []
     other_arch_paths = {
@@ -249,14 +256,18 @@ def collect_entries(src_dir: Path, arch: str = "x86_64") -> list[tuple[str, int,
             skipped.append(name)
             continue
         entries.append((name, S_IFREG | PERM_EXEC, path.read_bytes()))
+    if selftest_payload:
+        entries.append(("bin/selftest", S_IFREG | PERM_EXEC, b""))
     for name in skipped:
         print(f"[cpio] 跳过缺失产物: {name}")
     return entries
 
 
-def write_cpio(src_dir: Path, out_path: Path, arch: str = "x86_64") -> int:
+def write_cpio(
+    src_dir: Path, out_path: Path, arch: str = "x86_64", selftest_payload: bool = False
+) -> int:
     """生成归档并落盘, 返回写出的条目数."""
-    blob = build_archive(collect_entries(src_dir, arch))
+    blob = build_archive(collect_entries(src_dir, arch, selftest_payload))
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_bytes(blob)
     print(f"[cpio] 写出 {out_path}: {len(blob)} 字节 (源目录 {src_dir})")
@@ -335,6 +346,11 @@ def main(argv: list[str]) -> int:
     parser.add_argument("--src", default="", help="用户态产物目录 (默认 other/build/<arch>/user)")
     parser.add_argument("--out", default="", help="输出路径 (默认 <src>/initramfs.cpio)")
     parser.add_argument("--self-test", action="store_true", help="跑生成器自测并退出")
+    parser.add_argument(
+        "--selftest-payload",
+        action="store_true",
+        help="注入 init 自测标记 bin/selftest (默认不注入; 仅测试打包使用)",
+    )
     args = parser.parse_args(argv)
 
     if args.self_test:
@@ -343,7 +359,7 @@ def main(argv: list[str]) -> int:
     src_dir = Path(args.src) if args.src else PROJECT_ROOT / "other/build" / args.arch / "user"
     out_path = Path(args.out) if args.out else src_dir / "initramfs.cpio"
     try:
-        write_cpio(src_dir, out_path, args.arch)
+        write_cpio(src_dir, out_path, args.arch, args.selftest_payload)
     except FileNotFoundError as e:
         print(f"[cpio] 错误: {e}", file=sys.stderr)
         return 1

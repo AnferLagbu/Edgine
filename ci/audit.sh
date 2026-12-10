@@ -691,6 +691,21 @@ for FMT_MANIFEST in host-tests/Cargo.toml src/rust/Cargo.toml src/user/Cargo.tom
     fi
 done
 
+# ── 2c2. 构建期开关总账对账 (G2.5) ──────────────────────────────
+# 纯文本解析, 秒级, 不编译; 位置在 quick 早退之前 ⇒ quick 与 full 两档都判.
+# 四类不一致都红: 未登记 / 陈旧条目 / default 集合漂移 / 测试开关进默认面.
+if command -v python3 >/dev/null 2>&1 && [ -f "$PROJECT_ROOT/scripts/audit_features.py" ]; then
+    mark_leg "features"
+    step "2c2/6 构建期开关总账 (config/features.toml 双向对账)"
+    if "$PROJECT_ROOT/scripts/audit_features.py" 2>&1 | tail -8; then
+        ok "开关总账: 清单与三个 Cargo.toml 一致, 无测试开关进默认面"
+    else
+        err "开关总账不一致! 见上方输出 (scripts/audit_features.py)"
+    fi
+else
+    audit_leg_missing "features" "$PROJECT_ROOT/scripts/audit_features.py"
+fi
+
 if [ "$MODE" = "quick" ]; then
     report_unexecuted_legs
     report_mode_boundary
@@ -1003,6 +1018,12 @@ popd > /dev/null
 step "4/6 QEMU 双架构真实启动测试"
 if [ "$MODE" = "full" ]; then
     if command -v qemu-system-x86_64 >/dev/null 2>&1 && command -v qemu-system-aarch64 >/dev/null 2>&1; then
+        # G6 丙: full 档全部 QEMU 腿都要带 init 探针标记 (/bin/selftest). 统一在此
+        # export, 覆盖各腿内部的 `make ARCH=... all` 与 feature 腿跑完后的"复原
+        # 默认构建" —— 任一条腿漏带都会让后续腿读到无标记载荷, 断言集体变红.
+        # 出货构建不经过本分支, 故默认打包仍不带标记; 负向判据由
+        # scripts/kernel_selftest_test.sh 显式 SELFTEST_PAYLOAD=0 承担.
+        export SELFTEST_PAYLOAD=1
         # B01-16 修复: 设置 FAIL_OK=0 让 QEMU 测试失败立即阻断.
         # 原脚本默认 FAIL_OK=1, 启动失败时仍返 0 (虚假通过).
         # 捕获式退出码 (B01-25 惯用法, P-55 ②): `if cmd | tail` 在 pipefail 下失败即走
@@ -1144,6 +1165,27 @@ if [ "$MODE" = "full" ]; then
             ok "lockdep 构建面探针: 双架构正向/默认两侧符合 (P-62 #125)"
         else
             err "lockdep 构建面探针失败 (exit=$LOCKDEP_RC, 全量输出见 $LOCKDEP_EVIDENCE)"
+        fi
+
+        # kernel-selftest G5 (D2 裁甲): 启动期自测闸门双侧腿 (scripts/kernel_selftest_test.sh).
+        # 判据两侧: 默认构建 strings 无自检页眉串、启动日志无 `[DISPLAY] self-test` 与
+        # `[SMP] TLB probe`（且必须见 `Edgine initialized`, 防「没启动所以没自检行」假绿）;
+        # 自测构建 strings 页眉串 >=1、`-smp 2` 下 `[DISPLAY] self-test: ALL PASSED` 与
+        # `[SMP] TLB probe PASS` 同现. 分工: host 侧形状锁只钉 cfg 形态, 本腿证 feature
+        # 转发链真编进镜像且探针真跑. 排在 feature 腿之后: 脚本自带默认/自测两次构建,
+        # 退出时复原默认镜像, 不把 feature 产物留给后续腿.
+        SELFTEST_EVIDENCE="$EVIDENCE_DIR/audit_kernel_selftest.log"
+        set +e
+        SELFTEST_OUT=$("$PROJECT_ROOT/scripts/kernel_selftest_test.sh" 2>&1)
+        SELFTEST_RC=$?
+        set -e
+        printf '%s\n' "$SELFTEST_OUT" > "$SELFTEST_EVIDENCE"
+        printf '%s\n' "$SELFTEST_OUT" | tail -6
+        printf '   全量输出: %s\n' "$SELFTEST_EVIDENCE"
+        if [ "$SELFTEST_RC" -eq 0 ]; then
+            ok "内核启动期自测闸门: 默认面零痕迹 / 自测面探针真跑 (kernel-selftest G5)"
+        else
+            err "内核启动期自测闸门失败 (exit=$SELFTEST_RC, 全量输出见 $SELFTEST_EVIDENCE)"
         fi
 
         # #108 丙: aarch64 缺页 / COW 恢复路径真跑腿 (专项脚本 scripts/aarch64_cow_boot_test.sh).

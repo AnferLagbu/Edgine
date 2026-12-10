@@ -1,0 +1,71 @@
+# 构建期开关总账（docs/plan/kernel-selftest-gating.md G2.5）
+#
+# 这是**描述**，不是生效源：三个 Cargo.toml 的 [features] 仍是唯一决定编译的
+# 地方，本文件只登记每个开关的语义、默认面、归属与用途，由
+# scripts/audit_features.py 双向对账（缺登记 / 陈旧条目 / default 不一致 /
+# 测试开关进默认面，四类都判红）。
+#
+# 字段：
+#   kind    prod = 出货能力；debug = 诊断；test = 仅测试腿点亮
+#   default 是否出现在该 crate 的 [features].default 里
+#   owner   负责的子系统（不填人名，人会轮换）
+#   in_p62  是否已进 P-62 能力维（AGENTS §2.3 第 5 条）
+schema = 1
+
+[crates.kernel]
+e1000-real-hw = { kind = "prod", owner = "net/e1000", default = false, in_p62 = false, summary = "e1000 真实 EEPROM 读取路径；关闭时走 QEMU 兼容路径" }
+dns-selftest = { kind = "debug", owner = "net", default = false, in_p62 = false, summary = "启动完成后发一次真实 DNS 查询并打印结果（实机验证钩子）" }
+ahci-qd-probe = { kind = "test", owner = "storage", default = false, in_p62 = false, summary = "AHCI QD32 启动探针，仅专项 QEMU 腿点亮" }
+ahci-wake = { kind = "test", owner = "storage", default = false, in_p62 = false, summary = "用户进程块 I/O 唤醒诊断，不编译启动 QD 探针" }
+ahci-wake-fault = { kind = "test", owner = "storage", default = false, in_p62 = false, summary = "AHCI 完成中断唤醒的故障注入负控制" }
+ahci-ncq-off = { kind = "test", owner = "storage", default = false, in_p62 = false, summary = "AHCI NCQ 强制关闭，仅与 ahci-qd-probe 同用于 QEMU 腿" }
+host-test = { kind = "test", owner = "build", default = false, in_p62 = false, summary = "剥离裸机专属顶层约束，供 host-tests 引用真实源码" }
+kernel_test = { kind = "test", owner = "build", default = false, in_p62 = false, summary = "整机单测镜像：kernel_init 直接进测试运行器并 qemu_exit" }
+fault_injection = { kind = "test", owner = "sched", default = false, in_p62 = false, summary = "故障注入（chaos）构建" }
+smp = { kind = "prod", owner = "sched", default = false, in_p62 = true, summary = "多核启动与跨核调度" }
+net = { kind = "prod", owner = "net", default = false, in_p62 = false, summary = "网络栈（smoltcp 与 socket 层）" }
+alloc = { kind = "prod", owner = "mm", default = false, in_p62 = false, summary = "堆分配器" }
+async = { kind = "prod", owner = "async", default = false, in_p62 = false, summary = "异步运行时" }
+debug_mutex = { kind = "debug", owner = "sync", default = false, in_p62 = false, summary = "互斥锁调试统计" }
+lockdep = { kind = "debug", owner = "sync", default = true, in_p62 = false, summary = "锁依赖检测（AB-BA / IRQ 取睡眠锁 / 递归 / 释放未持有）；A-1 起默认常开" }
+wasm_userspace = { kind = "debug", owner = "userspace", default = false, in_p62 = false, summary = "wasmi 专项腿诊断输出（[MM] 打印 mmap 返回值）" }
+log = { kind = "prod", owner = "log", default = false, in_p62 = false, summary = "日志子系统" }
+json_export = { kind = "debug", owner = "log", default = false, in_p62 = false, summary = "结构化 JSON 日志导出" }
+preempt = { kind = "prod", owner = "sched", default = false, in_p62 = true, summary = "内核抢占" }
+kaslr = { kind = "prod", owner = "mm", default = false, in_p62 = true, summary = "内核地址随机化" }
+freg = { kind = "prod", owner = "arch", default = false, in_p62 = true, summary = "浮点 / SIMD 寄存器上下文保存" }
+debug_syscall = { kind = "debug", owner = "syscall", default = false, in_p62 = false, summary = "syscall 入口串口诊断输出" }
+egdf-testdev = { kind = "test", owner = "egdf", default = false, in_p62 = false, summary = "把 QEMU edu PCI 设备注册为 EGDF 可接管节点（用户驱动 E2E）" }
+kernel_selftest = { kind = "test", owner = "display", default = false, in_p62 = false, summary = "启动期自测总开关：显示整屏自检、帧缓冲写探针、跨核 TLB 探针、NVMe MSIX-03" }
+
+[crates.kernel-privileged]
+ahci-qd-probe = { kind = "test", owner = "storage", default = false, in_p62 = false, summary = "privileged 侧：AHCI QD32 启动探针开关" }
+alloc = { kind = "prod", owner = "mm", default = false, in_p62 = false, summary = "privileged 侧：堆分配器开关" }
+debug_mutex = { kind = "debug", owner = "sync", default = false, in_p62 = false, summary = "privileged 侧：互斥锁调试统计" }
+debug_syscall = { kind = "debug", owner = "syscall", default = false, in_p62 = false, summary = "privileged 侧：syscall 入口诊断输出" }
+dns-selftest = { kind = "debug", owner = "net", default = false, in_p62 = false, summary = "privileged 侧：DNS 实机验证钩子" }
+egdf-testdev = { kind = "test", owner = "egdf", default = false, in_p62 = false, summary = "privileged 侧：EGDF 测试节点注册" }
+fault_injection = { kind = "test", owner = "sched", default = false, in_p62 = false, summary = "privileged 侧：故障注入点" }
+freg = { kind = "prod", owner = "arch", default = false, in_p62 = true, summary = "privileged 侧：浮点寄存器上下文保存" }
+host-test = { kind = "test", owner = "build", default = false, in_p62 = false, summary = "privileged 侧：host-tests 顶层约束剥离" }
+json_export = { kind = "debug", owner = "log", default = false, in_p62 = false, summary = "privileged 侧：JSON 日志导出" }
+kaslr = { kind = "prod", owner = "mm", default = false, in_p62 = true, summary = "privileged 侧：内核地址随机化" }
+kernel_test = { kind = "test", owner = "build", default = false, in_p62 = false, summary = "privileged 侧：整机单测镜像" }
+lockdep = { kind = "debug", owner = "sync", default = false, in_p62 = false, summary = "privileged 侧：锁依赖检测" }
+log = { kind = "prod", owner = "log", default = false, in_p62 = false, summary = "privileged 侧：日志子系统" }
+net = { kind = "prod", owner = "net", default = false, in_p62 = false, summary = "privileged 侧：网络栈" }
+preempt = { kind = "prod", owner = "sched", default = false, in_p62 = true, summary = "privileged 侧：内核抢占" }
+smp = { kind = "prod", owner = "sched", default = false, in_p62 = true, summary = "privileged 侧：多核启动" }
+kernel_selftest = { kind = "test", owner = "display", default = false, in_p62 = false, summary = "privileged 侧：启动期自测（显示自检 / 写探针 / TLB 探针）" }
+
+[crates.kernel-functions]
+ahci-qd-probe = { kind = "test", owner = "storage", default = false, in_p62 = false, summary = "functions 侧：AHCI QD32 启动探针开关" }
+ahci-wake = { kind = "test", owner = "storage", default = false, in_p62 = false, summary = "functions 侧：块 I/O 完成中断唤醒诊断" }
+ahci-wake-fault = { kind = "test", owner = "storage", default = false, in_p62 = false, summary = "functions 侧：唤醒故障注入负控制（依赖 ahci-wake）" }
+ahci-ncq-off = { kind = "test", owner = "storage", default = false, in_p62 = false, summary = "functions 侧：AHCI NCQ 强制关闭" }
+async = { kind = "prod", owner = "async", default = false, in_p62 = false, summary = "functions 侧：异步运行时" }
+e1000-real-hw = { kind = "prod", owner = "net/e1000", default = false, in_p62 = false, summary = "functions 侧：e1000 真实 EEPROM 路径" }
+host-test = { kind = "test", owner = "build", default = false, in_p62 = false, summary = "functions 侧：host-tests 顶层约束剥离" }
+kernel_test = { kind = "test", owner = "build", default = false, in_p62 = false, summary = "functions 侧：整机单测镜像" }
+wasm_userspace = { kind = "debug", owner = "userspace", default = false, in_p62 = false, summary = "functions 侧：wasmi 专项腿诊断输出" }
+kernel_selftest = { kind = "test", owner = "storage", default = false, in_p62 = false, summary = "functions 侧：NVMe MSIX-03 自测开关" }

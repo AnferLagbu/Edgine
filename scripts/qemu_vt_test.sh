@@ -17,6 +17,9 @@
 # ============================================================================
 
 set -euo pipefail
+# G6 丙: init 探针门控 — 测试腿显式要求打包注入 /bin/selftest 标记;
+# 出货构建路径不带该变量, 生产启动不跑探针 (docs/plan/kernel-selftest-gating.md).
+export SELFTEST_PAYLOAD=1
 
 PROJECT_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$PROJECT_ROOT"
@@ -71,7 +74,7 @@ if [ "$USER_PROBE" = 1 ]; then
     : > "$FLAG_JS"
     : > "$FLAG_CT"
     CPIO_DIRTY=1
-    if ! python3 scripts/make_initramfs_cpio.py --arch x86_64 \
+    if ! python3 scripts/make_initramfs_cpio.py --arch x86_64 --selftest-payload \
         --src other/build/x86_64/user --out "$CPIO" >/tmp/edgine_vt_cpio.log 2>&1; then
         echo "重打 cpio 失败; 见 /tmp/edgine_vt_cpio.log" >&2
         exit 1
