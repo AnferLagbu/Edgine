@@ -51,7 +51,7 @@
   - `src/kernel/Cargo.toml` 新增 `kernel_selftest = ["kernel-privileged/kernel_selftest", "kernel-functions/kernel_selftest"]`，**不加入** `default`。
   - `kernel-privileged` / `kernel-functions` 各自声明同名 feature（转发惯例同 `egdf-testdev`）。
   - 与 `kernel_test` 正交：后者是整机单测启动路径，前者只决定探针是否编入正常启动路径。
-- **状态**：[]
+- **状态**：[X]
 - **详情**：这是 Linux `CONFIG_KUNIT_ALL_TESTS` / `CONFIG_DRM_I915_SELFTEST` 的同构物——默认 n，测试腿显式开。`cargo build` 绕过 Makefile 时默认面仍然关闭，门不在 Makefile。
 
 ## G2.5 开关总账：`config/features.toml` + 机器对账
@@ -62,7 +62,7 @@
   - 新增 `scripts/audit_features.py`（纯文本解析，不需编译）：与三个 `Cargo.toml` 的 `[features]` 双向对账——Cargo 有而清单无 ⇒ 红（未登记）；清单有而 Cargo 无 ⇒ 红（陈旧条目）；`default` 数组与清单 `default = true` 的集合不一致 ⇒ 红；`kind = "test"` 出现在 `default` ⇒ 红。
   - 新增 `make config-help`：读同一份 toml 打表（name / crate / default / kind / 摘要），作为唯一的可视入口。
   - 对账腿接入 `ci/audit.sh` 的 quick 档早退分支之前（纯文本、秒级，不新增构建维度）。
-- **状态**：[]
+- **状态**：[X]
 - **详情**：
   - **不引 Kconfig**。Kconfig 是 kbuild 的前端，产物是 `autoconf.h` 的 `CONFIG_*` 宏；Cargo 工程的执行器是 feature，Kconfig 只能当第二套真源再投影成 feature 列表，两套 `depends on` 一旦不一致就没有裁判。EG 全历史没有 Kconfig（`git log --all -- '*Kconfig*'` 为空），仓库里唯一的 `Kconfig` 在参考树 `other/reference/Uinxed-Kernel-0.4.0/`。将来真要菜单，加一层读同一份 toml 的 TUI，不引第二种语法。
   - `kernel_selftest` 是清单的第一个用户：`kind = "test"`、`default = false`、`in_p62 = false`。G5 的负向腿管“默认镜像里没有探针串”，本册这条对账腿管“测试 feature 不进默认面”，两者判据不同，不互相替代。
@@ -76,7 +76,7 @@
   - 显示两处：`display_init()` 内把 `framebuffer_self_test()` 调用包 `#[cfg(feature = "kernel_selftest")]`；`setup_framebuffer_wc()` 的 MTRR 设置本体保留（性能策略），只把前后两次 `probe_framebuffer_write()` 包进 feature。
   - TLB：`boot_rootfs_and_probes` 里的 `if !tlb_probe_selftest()` 段包 `#[cfg(all(feature = "kernel_selftest", target_arch = "x86_64"))]`。
   - NVMe：`storage_scan_with(&devices, true)` 的实参改为 `cfg!(feature = "kernel_selftest")`；`probe_nvme` 的 `run_selftest` 形参保留（热插拔重枚举仍传 `false`，`storage/mod.rs:488`）。
-- **状态**：[]
+- **状态**：[X]
 - **详情**：**D1 已裁乙**——默认构建不保留任何静默写读校验，`display_init` 里只留 `[DISPLAY] OK: WxHxBpp @ addr` 一行日志。理由两条：① `set_pixel` / `get_pixel` 共用同一个 `pixel_offset` 与同一套 `PixelFormat` 编解码（`framebuffer.rs:353-430`），写回读在 pitch 或 format 标错时**依然自洽通过**，只能证“这段内存可写可读”，补不了几何与格式这两个真正的花屏来源；② Linux fbdev/DRM、U-Boot、barebox 的生产 probe 都不做像素读回，写图案读回只出现在 POST / 产线 / 单测（G1 已列）。真机格式错由这行日志加人眼点屏发现；将来要自动验，走用户态读 `/dev/fb0` 比对基准，不进内核 probe。
 
 ## G4 入口：Makefile 传参，戳记防陈旧
@@ -93,8 +93,9 @@
   - 正向（`KERNEL_FEATURES=kernel_selftest` 的 QEMU 腿）：日志必须含 `[DISPLAY] self-test: ALL PASSED`（失败形态 `[DISPLAY] self-test: N FAILURES` 也算探针真跑）、`[SMP] TLB probe`，有 NVMe 时含 `[MSIX-03]`。
   - 负向（默认构建）：`strings other/build/x86_64/kernel.flat | grep -c "Framebuffer Self-Test"` 必须为 `0`；默认 QEMU 日志不得出现 `[DISPLAY] self-test`。
   - 缺陷注入：临时删掉 G3 的 `#[cfg]`，默认构建的 strings 计数变 `1`，负向腿必须红；恢复实现后同一命令真绿，读数记入提交说明。
-- **状态**：[]
+- **状态**：[X]
 - **详情**：**D2 已裁甲**——新建 `scripts/kernel_selftest_test.sh`（模板 `scripts/egdf_user_driver_test.sh`，80 行），腿内三件事：默认构建 `strings` 计数断言 `0`、`KERNEL_FEATURES=kernel_selftest` 构建并断言日志、跑完复原默认构建。接入 `ci/audit.sh` full 档步骤 4，形态同 #108 丙（独立脚本腿，不改 `qemu_boot_test.sh` 既有判据）。不并入 P-62 能力维：`kernel_selftest` 不是能力位，`feature_caps_boot` 的 capabilities 行断言不适用。
+  - **落地读数**：默认面与 `--features kernel_selftest` 两面 x86_64 `cargo check --release` 均 0 error / 0 warning（仅 core/sha2 既有 future-incompat 提示）。`scripts/kernel_selftest_test.sh` 双侧真跑：默认 strings 计数 `0`、自测面 `1`；默认启动无 `[DISPLAY] self-test` / 无 `[SMP] TLB probe`，自测面 `-smp 2` 下 `ALL PASSED` 与 `TLB probe PASS` 同现。缺陷注入（拆掉模块 cfg 与调用/结论两对 cfg）后默认 strings 由 `0` 变 `1`，负向腿以「默认镜像仍含自检串（计数 1）」判红，恢复后真绿。
 
 ## G6 init：先行为门控，终态拆分
 
@@ -103,8 +104,11 @@
   - 丙（本期）：不拆代码，把二十多个探针的**调用**统一挂在一个全局标记后面，测试打包才注入该标记。标记在 `switch_root` 之前取（同 `vt_probe_enabled` 的理由：切根后 `/bin` 指向磁盘根，会被同名文件误触发）。`scripts/make_initramfs_cpio.py` 已有“包内路径 → 源文件”表，加一行加一个测试开关即可，**不得**进默认打包。
   - 乙（终态，另册）：拆成“启动原语 lib + `init` bin + `init-test` bin”。牵动 15 个文件、40 处 `init.bin` 引用，单独立册施工。
   - 甲（不做）：Rust 的 bin 各自独立编译，共享代码仍要先抽 lib，重构量与乙相当却没有边界收益，被乙支配。
-- **状态**：[]
+- **状态**：[X]
 - **详情**：Linux 的对应物是 `init=` 与 `tools/testing/selftests` 分离。丙是**行为门控**而非构建门控，与本册主政策不同构：它让生产启动不再跑探针（含 fork 忙等子进程占核），但探针代码仍随镜像。本期取丙，是因为 G6 属第二期、`init/main.rs` 已有 4939 行，用 5000 行重构换几十 KB 不划算；乙登记为终态，等独立施工窗口。
+  - **落地形态**：`probe_if_selftest!(selftest, …)` 宏逐条挂门控（宏体内 `if`，探针本体与启动序列缩进不动）；两段 fork/KPTI/忙等/EEVDF/网络簇用块形态整段包裹。`switch_root_probe` / `dev_mount` / `install_stdio`、TCP echo 服务与末尾 `busy_wait` 保持无条件——它们是本轮之前就存在的生产/服务路径，拆 init 时随乙一并处理。
+  - **打包开关**：`make_initramfs_cpio.py --selftest-payload` 追加零字节 `bin/selftest`（不做成源文件，默认打包无从误带）；Makefile 新增 `SELFTEST_PAYLOAD`（默认 `0`）与 `.selftest-payload` 戳记（值变即让 cpio 失效，防切开关后回放旧载荷）。12 条断言 init 探针的 QEMU 腿在脚本头 `export SELFTEST_PAYLOAD=1`，`ci/audit.sh` full 档步骤 4 再统一 export 兜底；`qemu_vt_test.sh` / `x86_64_ahci_qd_boot_test.sh` 的自行重打处显式带 `--selftest-payload`。
+  - **负向读数**：`scripts/kernel_selftest_test.sh` 两条腿都显式 `SELFTEST_PAYLOAD=0`，默认启动日志无 `[MSYNC]` / `[TIMERFD]` / `[COMPAT]`，但 `[DEVMNT]` 在 ⇒ init 走的是生产路径而非没启动。正向由 `scripts/initramfs_boot_test.sh x86_64` 验证：带标记后 `[TIMERFD]` / `[UACCESS]` / `[MSYNC]` / `[THREAD]` / `[EXEC]` 全量复现。
 
 ## G7 可先后门：`edgine.selftest=0/1`
 
@@ -141,12 +145,20 @@
   - 方案：甲 同 crate 双 bin（不做）；乙 独立 crate（终态，另册）；丙 **采用**——全局标记门控探针调用，本期止血。
   - 状态：[X] 裁丙。依据：`init/main.rs` 4939 行、约 30 个探针函数、`init.bin` 40 处引用；丙约 20–30 行即可让生产启动不跑探针。
 
+## 施工记录（读数）
+
+- **G2/G3**：三处 `Cargo.toml` 登记（`kernel_selftest` 不进 `default`）；显示两处、TLB、NVMe 四处探针按 `#[cfg]` 编入，默认面调用点保留成对空实现（日志仍在帧缓冲锁外）。x86_64 双面 `cargo check --release` 0 error / 0 warning。
+- **G2.5**：`config/features.toml` 52 条（kernel 24 / privileged 18 / functions 10），`scripts/audit_features.py` 双向 PASSED；负控制（临时删 `kernel-functions` 的 `kernel_selftest` 登记）报「Cargo 有但清单未登记 -> ['kernel_selftest']」并 rc=1，恢复后复跑 PASSED。`make config-help` 打表正常，`ci/audit.sh` quick 档早退前插 2c2 腿。
+- **G5**：`scripts/kernel_selftest_test.sh` 双侧真跑通过（读数见 G5 详情）；接入 full 档步骤 4，排在 lockdep feature 腿之后、#108 丙 COW 腿之前，退出时复原默认镜像。
+- **G6**：默认打包 31 条目、无 `bin/selftest`；`SELFTEST_PAYLOAD=1` 重打后 31 条目、含零字节 `bin/selftest`（归档 5134168 → 5134296 字节）。负向 QEMU 见 G6 详情；正向 `initramfs_boot_test.sh x86_64` 全绿。
+- **七门槛**：本轮施工后统一跑 `AUDIT_RELEASE=1 bash ci/audit.sh full`，读数记入提交说明。
+
 ## 验收
 
 | 腿 | 命令 | 判据 |
 |---|---|---|
-| 默认构建负向 | `./ci/build.sh x86_64` + `strings other/build/x86_64/kernel.flat \| grep -c "Framebuffer Self-Test"` | `0` |
-| 默认启动负向 | `scripts/qemu_boot_test.sh x86_64` | 日志无 `[DISPLAY] self-test` |
+| 默认构建负向 | `SELFTEST_PAYLOAD=0 make ARCH=x86_64 all` + `strings other/build/x86_64/kernel.flat \| grep -c "Framebuffer Self-Test"` | `0` |
+| 默认启动负向 | `SELFTEST_PAYLOAD=0 scripts/kernel_selftest_test.sh` | 日志无 `[DISPLAY] self-test` / `[SMP] TLB probe`；无 `[MSYNC]`/`[TIMERFD]`/`[COMPAT]`，`[DEVMNT]` 在 |
 | 测试构建正向 | `scripts/kernel_selftest_test.sh`（内含 feature 构建 + QEMU） | `[DISPLAY] self-test: ALL PASSED` 与 `[SMP] TLB probe` 同时出现 |
 | 缺陷注入 | 删 G3 的 `#[cfg]` 后重跑默认构建负向 | 计数变 `1`，腿红 |
 | 开关对账 | `python3 scripts/audit_features.py`（quick 档内） | 三个 `Cargo.toml` 与 `config/features.toml` 双向一致；`kind = "test"` 不在 `default` |
@@ -157,7 +169,8 @@
 
 - **失去全屏读回**（D1 裁乙的代价）：真机 pitch / format 错误只能靠 `[DISPLAY] OK` 日志与人眼点屏发现；自动验证留给将来的用户态帧缓冲回归腿，不在内核 probe 里补。
 - **测试腿漏开**：G5 正负双向断言兜底；缺席判红，不读成“全绿”。
-- **标记泄漏**（G6 丙的风险）：默认打包若误带 `/bin/selftest`，生产启动会跑全量探针；用默认打包清单断言加默认 QEMU 日志探针行负向兜底。
+- **标记泄漏**（G6 丙的风险）：默认打包若误带 `/bin/selftest`，生产启动会跑全量探针。现状：标记不做成源文件，只能由 `--selftest-payload` 注入；`SELFTEST_PAYLOAD` 戳记保证开关切换必重打；负向 QEMU 腿断言探针行缺席，误带即红。
+- **测试腿漏带标记**：任一条腿内部重建镜像却漏 `SELFTEST_PAYLOAD=1`，会把无标记载荷留给后续腿。现状：12 条腿脚本头显式 export，full 档步骤 4 再统一 export 兜底；漏带表现为断言「探针行缺失」直接红，不会被读成通过。
 - **feature 组合膨胀**：只增加一个，且不进 P-62 能力维；构建矩阵不新增维度。清单的 `in_p62` 字段是这条的机器凭据。
 - **清单漂移**：对账脚本双向判红（未登记 / 陈旧 / `default` 不一致），并接在 quick 档，不靠人记。
 - **清单变成第二真源**：只描述不生成；`Cargo.toml` 仍是唯一生效源，脚本只当裁判。
