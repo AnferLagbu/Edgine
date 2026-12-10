@@ -207,6 +207,8 @@ Q1: 该功能必须 unsafe 吗（直接碰硬件/页表/裸内存）？
 - 假设远程默认分支是 `main`（可能是 `master` / `develop` 等）
 - 假设 remote 名称（可能是 `origin` / `upstream` / 其他）
 
+**常设授权（用户 2026-12-10 授予）**：本项目 `main` 的常规提交**无需逐次征询**即可推送。授权范围仅限"已通过 §2.3 七门槛、提交信息用中文 `type(scope): 描述`、`main` 与上游保持 fast-forward"的普通推送；以下操作仍须用户明确同意：`--force` / `--force-with-lease` 等历史重写、`--no-verify` 绕过 pre-push 门禁、删除或改写远端分支与标签、修改 remote 配置。前置状态查询（本节前四条）与门禁失败的如实报告义务不因授权而免除。
+
 **push 触发 pre-push 门禁（预期行为）**：`git push` 会先执行 `scripts/git-hooks/pre-push` 的双架构构建门禁（详见 §2.1），耗时增加属正常；被拒绝时按 hook 输出读 `other/build/log/prepush_*.log` 定位，**不得**以 `--no-verify` 绕过了事（绕过须用户知情同意）。
 
 **示例**（流程而非命令模板）：
