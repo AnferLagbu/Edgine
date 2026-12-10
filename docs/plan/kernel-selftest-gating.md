@@ -41,6 +41,7 @@
   - **运行期参数只是后门**。`kunit.enable=0`、`cryptomgr.notests`、`lockdep=0`、`debug_locks=0`、`rcupdate.rcu_self_test=1` 共用一套 `__setup` / `early_param` / `module_param` 解析，落到 `/proc/cmdline`；默认值在编译期定死，参数只做覆盖。
   - **probe 路径不许有可见副作用**。显示只由 fbcon 输出文字；固件画面默认原样保留（deferred takeover），`fbcon=nodefer` 才立刻接管。屏幕上唯一的图像是开机 logo，`logo.nologo` 或 `fbcon=logo-count:0` 关掉。要画测试图案的是用户态工具（modetest、kmscube、Plymouth），不是内核 probe；驱动自测跑在私有缓冲或 debugfs 里，不上屏。
   - **测试与出货走不同入口**。`init=` / `rdinit=` 选用户态；发行版 init 是生产程序，kselftest 放在 `tools/testing/selftests` 单独跑。
+  - **显示路径的横向对照**（D1 裁定依据）：Linux fbdev/DRM 的 probe 只做格式匹配与模式设置（格式靠 firmware/DT/EDID 描述符，错了修描述符，不读回像素）；U-Boot 只在 sandbox 单测 `test/dm/video.c` 里比对软件缓冲，`video_sync` 只做同步；barebox 的 `fbtest` 是手动命令，其 selftest 框架明确不进正常 config（理由是撑大体积）；udlfb 在模式设置成功后画一块绿屏做人眼确认。四家的生产路径都没有像素读回。
   - **结论**：Linux 也没有一个运行期 `selftest=0` 总开关。它的“统一”是三件事：一个解析器、一套命名、一条构建期政策。
 
 ## G2 政策：`kernel_selftest` feature，默认关
@@ -76,7 +77,7 @@
   - TLB：`boot_rootfs_and_probes` 里的 `if !tlb_probe_selftest()` 段包 `#[cfg(all(feature = "kernel_selftest", target_arch = "x86_64"))]`。
   - NVMe：`storage_scan_with(&devices, true)` 的实参改为 `cfg!(feature = "kernel_selftest")`；`probe_nvme` 的 `run_selftest` 形参保留（热插拔重枚举仍传 `false`，`storage/mod.rs:488`）。
 - **状态**：[]
-- **详情**：**决策点 D1**——生产构建失去的“整屏写读校验”要不要用**静默写读校验**补偿：保存左上角 1 个像素 → 写入已知色 → 读回比对 → 恢复原值，全程不上屏，失败只 `klog_drv_warn!`。推荐做（4 次像素访问，代价可忽略），否则真机帧缓冲格式错误只能靠控制台颜色异常发现。
+- **详情**：**D1 已裁乙**——默认构建不保留任何静默写读校验，`display_init` 里只留 `[DISPLAY] OK: WxHxBpp @ addr` 一行日志。理由两条：① `set_pixel` / `get_pixel` 共用同一个 `pixel_offset` 与同一套 `PixelFormat` 编解码（`framebuffer.rs:353-430`），写回读在 pitch 或 format 标错时**依然自洽通过**，只能证“这段内存可写可读”，补不了几何与格式这两个真正的花屏来源；② Linux fbdev/DRM、U-Boot、barebox 的生产 probe 都不做像素读回，写图案读回只出现在 POST / 产线 / 单测（G1 已列）。真机格式错由这行日志加人眼点屏发现；将来要自动验，走用户态读 `/dev/fb0` 比对基准，不进内核 probe。
 
 ## G4 入口：Makefile 传参，戳记防陈旧
 
@@ -118,16 +119,17 @@
   - 不把运行期总开关当默认机制（G7 只是后门）。
   - 不改 `kernel_test` 语义与 `make test-unit` 路径。
   - 不删探针本体，只改门控。
+  - 不做生产期像素读回校验（D1 裁乙）；`probe_framebuffer_write` 保持原样（只测 TSC，不读回）。
   - 不动 `lockdep` 默认常开（它是诊断，不是自测）。
   - 不把 PS/2 键盘的 `ps2_self_test` 纳入（`privileged/driver/input/keyboard.rs:336`，那是控制器 bring-up 复位，Linux 同样在 probe 里做）。
 - **状态**：[X]
 
 ## 待裁决策
 
-- **D1 显示静默校验**
+- **D1 显示静默校验**（已裁）
   - 描述：默认构建是否保留一次不上屏的单像素写读校验。
-  - 方案：甲（推荐）保留 1 像素写读；乙 完全不做，只依赖控制台可视检查。
-  - 状态：[]
+  - 方案：甲 保留 1 像素写读；乙 **采用**——完全不做，只依赖控制台日志与人眼可视检查。
+  - 状态：[X] 裁乙。依据：自洽回读只证内存可写，抓不到 pitch / format；业界生产 probe 一致不做。
 - **D2 正向腿位置**
   - 描述：`kernel_selftest` 构建的断言放在哪条脚本。
   - 方案：甲（推荐）新建 `scripts/kernel_selftest_test.sh`，形态对齐 `egdf_user_driver_test.sh`；乙 并入 `qemu_boot_test.sh`。
@@ -150,7 +152,7 @@
 
 ## 风险
 
-- **失去全屏读回**：用 D1 的静默写读补偿；若裁决不做，把“真机帧缓冲格式错误”的发现责任明确交给控制台可视检查。
+- **失去全屏读回**（D1 裁乙的代价）：真机 pitch / format 错误只能靠 `[DISPLAY] OK` 日志与人眼点屏发现；自动验证留给将来的用户态帧缓冲回归腿，不在内核 probe 里补。
 - **测试腿漏开**：G5 正负双向断言兜底；缺席判红，不读成“全绿”。
 - **feature 组合膨胀**：只增加一个，且不进 P-62 能力维；构建矩阵不新增维度。清单的 `in_p62` 字段是这条的机器凭据。
 - **清单漂移**：对账脚本双向判红（未登记 / 陈旧 / `default` 不一致），并接在 quick 档，不靠人记。
