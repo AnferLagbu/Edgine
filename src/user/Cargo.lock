@@ -44,6 +44,22 @@ dependencies = [
 name = "init"
 version = "0.1.0"
 dependencies = [
+ "init-common",
+ "userlib",
+]
+
+[[package]]
+name = "init-common"
+version = "0.1.0"
+dependencies = [
+ "userlib",
+]
+
+[[package]]
+name = "init-test"
+version = "0.1.0"
+dependencies = [
+ "init-common",
  "userlib",
 ]
 

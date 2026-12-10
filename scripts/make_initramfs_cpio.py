@@ -83,6 +83,9 @@ ARCHIVE_LAYOUT: tuple[tuple[str, str, str], ...] = (
     # 把基准载体误判成安装失败。
     ("bench.dat", "file", "bench.dat"),
     ("bin", "dir", ""),
+    # D3 乙: 测试 init 独立 crate; 只有 `--selftest-payload` 打包才收录, 生产镜像
+    # 不带测试二进制. 生产 `/init` 见到 `bin/selftest` 时 execve 到本条目.
+    ("bin/init-test", "file", "init-test.bin"),
     # B-04.2: 完成中断唤醒探针标记。只有 `x86_64_ahci_qd_boot_test.sh wake`
     # 在重打 cpio 前创建该零字节文件；普通构建缺失即跳过，init 的 file_present
     # 守卫保证不执行。放在归档前部，避开大文件落盘回归对尾段的干扰。
@@ -232,7 +235,9 @@ def collect_entries(
     """按固定布局读产物; `init.bin` 缺失即报错, 其余缺失即跳过.
 
     `selftest_payload=True` 时追加零字节标记 `bin/selftest` —— init 以它的存在
-    作为"跑全部启动期探针"的全局开关 (docs/plan/kernel-selftest-gating.md G6 丙).
+    作为"交棒给 init-test / 跑全部启动期探针"的全局开关
+    (docs/plan/kernel-selftest-gating.md G6 丙、docs/plan/init-test-split.md)。
+    `bin/init-test` 只在 `selftest_payload=True` 时收录, 生产镜像不带测试二进制.
     标记刻意不做成源文件: 是否注入只由打包命令决定, 默认 `make` 永远不会带上它.
     """
     entries: list[tuple[str, int, bytes]] = []
@@ -243,6 +248,9 @@ def collect_entries(
     }
     for name, kind, src in ARCHIVE_LAYOUT:
         if name in other_arch_paths.get(arch, set()):
+            continue
+        # 测试 init 是载荷专属条目: 源产物虽恒构建, 默认打包必须跳过它.
+        if name == "bin/init-test" and not selftest_payload:
             continue
         if kind == "dir":
             entries.append((name, S_IFDIR | PERM_DIR, b""))
@@ -329,6 +337,18 @@ def self_test() -> int:
         names = [n for n, _, _ in collect_entries(empty)]
         check(names[0] == "." and names[1] == "init", f"根目录条目先于 init: {names}")
         check("bin" in names and "bin/eash" not in names, "嵌套目录条目在、缺失产物跳过")
+        check("bin/init-test" not in names, "默认打包不含测试 init")
+        # 测试 init 即使源产物在场, 也只有 --selftest-payload 才收录.
+        (empty / "init-test.bin").write_bytes(b"\x7fELF init-test")
+        check(
+            "bin/init-test" not in [n for n, _, _ in collect_entries(empty)],
+            "源产物在场但默认打包仍跳过测试 init",
+        )
+        test_names = [n for n, _, _ in collect_entries(empty, selftest_payload=True)]
+        check(
+            "bin/init-test" in test_names and "bin/selftest" in test_names,
+            "测试打包收录 init-test 与 selftest 标记",
+        )
         rt = dict((n, d) for n, _, d in iter_entries(build_archive(collect_entries(empty))))
         check(rt.get("init") == b"\x7fELF init", "产物字节经归档写-读往返一致")
 

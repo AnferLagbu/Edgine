@@ -398,7 +398,7 @@ fn sched_snapshot_plumbing_is_wired_end_to_end() {
         "userlib 编号必须取自 edgine-abi 单源"
     );
 
-    let init = read("../src/user/init/src/main.rs");
+    let init = read("../src/user/init-test/src/main.rs");
     assert!(
         init.contains("sched_snapshot()"),
         "init 未在运行期触发观测导出"

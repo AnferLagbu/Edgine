@@ -196,6 +196,8 @@ USER_SRCS := $(shell find $(RUST_USER_DIR) -name '*.rs' -not -path '*/target/*' 
              $(RUST_USER_DIR)/Cargo.toml $(RUST_USER_DIR)/link.x $(RUST_USER_DIR)/link_aarch64.x
 
 USER_INIT_ELF = $(RUST_USER_TARGET)/init
+# D3 乙: 测试 init 独立成 crate; 生产 init 只含启动原语 + handoff.
+USER_INIT_TEST_ELF = $(RUST_USER_TARGET)/init-test
 USER_SHELL_ELF = $(RUST_USER_TARGET)/eash
 USER_INSTALL_ELF = $(RUST_USER_TARGET)/install
 USER_FBTERM_ELF = $(RUST_USER_TARGET)/fbterm
@@ -352,18 +354,25 @@ $(shell mkdir -p $(LOG_DIR) $(ARCH_BUILD_DIR))
 ifeq ($(ARCH),x86_64)
 # `user` 的产物拷贝由下方 $(USER_BUILD_DIR)/%.bin 文件规则承担 (原 phony recipe 内联
 # cp 无法被 make 排序: cpio 需按 .bin 产物建依赖, 内联 cp 会让归档静默少产物).
-user: $(USER_BUILD_DIR)/init.bin $(USER_BUILD_DIR)/eash.bin $(USER_BUILD_DIR)/install.bin \
+user: $(USER_BUILD_DIR)/init.bin $(USER_BUILD_DIR)/init-test.bin \
+      $(USER_BUILD_DIR)/eash.bin $(USER_BUILD_DIR)/install.bin \
       $(USER_BUILD_DIR)/fbterm.bin $(USER_BUILD_DIR)/httpsrv.bin \
       $(USER_BUILD_DIR)/proctest.bin $(USER_BUILD_DIR)/exectest.bin \
       $(USER_BUILD_DIR)/wasmrun.bin \
       $(USER_BUILD_DIR)/reboottest.bin $(USER_PROBE_WASM) $(USER_CPIO)
 	@echo "User programs built successfully (Rust)"
 
-$(USER_INIT_ELF) $(USER_SHELL_ELF) $(USER_INSTALL_ELF) $(USER_FBTERM_ELF) $(USER_HTTPSRV_ELF) $(USER_TEST_ELF) $(USER_EXECTEST_ELF) $(USER_WASMRUN_ELF) $(USER_REBOOTTEST_ELF): $(USER_SRCS)
+$(USER_INIT_ELF) $(USER_INIT_TEST_ELF) $(USER_SHELL_ELF) $(USER_INSTALL_ELF) \
+$(USER_FBTERM_ELF) $(USER_HTTPSRV_ELF) $(USER_TEST_ELF) $(USER_EXECTEST_ELF) \
+$(USER_WASMRUN_ELF) $(USER_REBOOTTEST_ELF): $(USER_SRCS)
 	@echo "Building Rust user programs..."
 	cd $(RUST_USER_DIR) && RUSTFLAGS="-C link-arg=-T$$(pwd)/link.x -C link-arg=-nostdlib -C link-arg=-no-pie" cargo build --release --target $(RUST_TARGET)
 
 $(USER_BUILD_DIR)/init.bin: $(USER_INIT_ELF)
+	@mkdir -p $(USER_BUILD_DIR)
+	@$(OBJCOPY) --strip-all $< $@
+
+$(USER_BUILD_DIR)/init-test.bin: $(USER_INIT_TEST_ELF)
 	@mkdir -p $(USER_BUILD_DIR)
 	@$(OBJCOPY) --strip-all $< $@
 
@@ -424,18 +433,25 @@ endif
 ifeq ($(ARCH),aarch64)
 # 与 x86_64 侧同形: 产物拷贝走 $(USER_BUILD_DIR)/%.bin 文件规则, 便于 cpio 建依赖.
 # aarch64 也产出 proctest.bin —— 两架构的 initramfs 载体内容集需一致.
-user: $(USER_BUILD_DIR)/init.bin $(USER_BUILD_DIR)/eash.bin $(USER_BUILD_DIR)/install.bin \
+user: $(USER_BUILD_DIR)/init.bin $(USER_BUILD_DIR)/init-test.bin \
+      $(USER_BUILD_DIR)/eash.bin $(USER_BUILD_DIR)/install.bin \
       $(USER_BUILD_DIR)/fbterm.bin $(USER_BUILD_DIR)/httpsrv.bin \
       $(USER_BUILD_DIR)/proctest.bin $(USER_BUILD_DIR)/exectest.bin \
       $(USER_BUILD_DIR)/wasmrun.bin \
       $(USER_BUILD_DIR)/reboottest.bin $(USER_PROBE_WASM) $(USER_CPIO)
 	@echo "User programs built (Rust aarch64)"
 
-$(USER_INIT_ELF) $(USER_SHELL_ELF) $(USER_INSTALL_ELF) $(USER_FBTERM_ELF) $(USER_HTTPSRV_ELF) $(USER_TEST_ELF) $(USER_EXECTEST_ELF) $(USER_WASMRUN_ELF) $(USER_REBOOTTEST_ELF): $(USER_SRCS)
+$(USER_INIT_ELF) $(USER_INIT_TEST_ELF) $(USER_SHELL_ELF) $(USER_INSTALL_ELF) \
+$(USER_FBTERM_ELF) $(USER_HTTPSRV_ELF) $(USER_TEST_ELF) $(USER_EXECTEST_ELF) \
+$(USER_WASMRUN_ELF) $(USER_REBOOTTEST_ELF): $(USER_SRCS)
 	@echo "Building Rust user programs (aarch64)..."
 	cd $(RUST_USER_DIR) && RUSTFLAGS="-C link-arg=-T$$(pwd)/link_aarch64.x -C link-arg=-nostdlib" cargo build --release --target $(RUST_TARGET)
 
 $(USER_BUILD_DIR)/init.bin: $(USER_INIT_ELF)
+	@mkdir -p $(USER_BUILD_DIR)
+	@$(OBJCOPY) --strip-all $< $@
+
+$(USER_BUILD_DIR)/init-test.bin: $(USER_INIT_TEST_ELF)
 	@mkdir -p $(USER_BUILD_DIR)
 	@$(OBJCOPY) --strip-all $< $@
 
@@ -568,7 +584,8 @@ $(USER_GLIBC_LIBC): $(GLIBC_FIXTURE_DIR)/libc.so.6
 	@cp $< $@
 endif
 
-$(USER_CPIO): $(USER_BUILD_DIR)/init.bin $(USER_BUILD_DIR)/eash.bin $(USER_BUILD_DIR)/install.bin \
+$(USER_CPIO): $(USER_BUILD_DIR)/init.bin $(USER_BUILD_DIR)/init-test.bin \
+              $(USER_BUILD_DIR)/eash.bin $(USER_BUILD_DIR)/install.bin \
               $(USER_BUILD_DIR)/fbterm.bin $(USER_BUILD_DIR)/httpsrv.bin \
               $(USER_BUILD_DIR)/proctest.bin $(USER_BUILD_DIR)/exectest.bin \
               $(USER_BUILD_DIR)/wasmrun.bin \

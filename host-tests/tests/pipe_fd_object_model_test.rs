@@ -434,7 +434,7 @@ fn sendfile_uses_kernel_buffers_and_pipe_marker() {
 
 #[test]
 fn init_pipe_probe_covers_create_read_write_close() {
-    let src = read_src("src/user/init/src/main.rs");
+    let src = read_src("src/user/init-test/src/main.rs");
     assert!(
         src.contains("pipe_create(&mut fds)"),
         "init 探针必须覆盖 pipe() 创建"

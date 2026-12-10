@@ -16,7 +16,8 @@ const KEYBOARD: &str = "src/kernel/privileged/driver/input/keyboard.rs";
 const VT: &str = "src/kernel/privileged/console/vt.rs";
 const DEVFS: &str = "src/kernel/functions/fs/devfs.rs";
 const IO: &str = "src/kernel/functions/fs/io.rs";
-const INIT: &str = "src/user/init/src/main.rs";
+const INIT: &str = "src/user/init-test/src/main.rs";
+const STARTUP: &str = "src/user/init-common/src/lib.rs";
 
 fn repo_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -194,8 +195,13 @@ fn syscall_layer_has_no_stdio_bypass() {
 #[test]
 fn init_installs_stdio_as_real_fds() {
     let init = code_only(&read_src(INIT));
+    let startup = code_only(&read_src(STARTUP));
 
-    let install = slice_between(&init, "fn install_stdio()", "fn kbd_read_probe");
+    // install_stdio 已下沉到启动原语 lib; 探针与 _start 次序仍在 init-test.
+    let install_at = startup
+        .find("fn install_stdio()")
+        .unwrap_or_else(|| panic!("找不到 install_stdio: {STARTUP}"));
+    let install = &startup[install_at..];
     assert!(has(install, "b\"/dev/console\\0\""));
     assert!(has(install, "let fd = fs_open(PROBE_CONSOLE, O_RDWR, 0);"));
     assert!(

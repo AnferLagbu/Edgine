@@ -54,7 +54,7 @@ const DISK_ROOT_SKIP: &str = "/disk/init present (skip disk-root install)";
 /// 引导根形态针 (D5-e): 挂 "/" 的必须是 ramfs, EGFS 不得抢占引导根.
 const BOOT_ROOT_RAMFS: &str = "vfs_mount_safe(\"/\", \"ramfs\")";
 /// D5-h 切根终态串 (产出方 = 用户态 init 的 `switch_root_probe`, 非内核).
-const USER_INIT: &str = "../src/user/init/src/main.rs";
+const USER_INIT: &str = "../src/user/init-common/src/lib.rs";
 const SWROOT_PASS: &str = "[SWROOT] PASS: pivot to /disk";
 const SWROOT_SKIP: &str = "[SWROOT] SKIP: no disk root";
 const SWROOT_FAIL: &str = "[SWROOT] FAIL";

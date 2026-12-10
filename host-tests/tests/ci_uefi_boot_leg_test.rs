@@ -31,7 +31,7 @@ use std::fs;
 const BOOT_SCRIPT: &str = "../scripts/uefi_boot_test.sh";
 const AUDIT_SCRIPT: &str = "../ci/audit.sh";
 const REGISTER_DOC: &str = "../docs/plan/uefi-thread-exit-hang.md";
-const INIT_PROBE: &str = "../src/user/init/src/main.rs";
+const INIT_PROBE: &str = "../src/user/init-test/src/main.rs";
 const ACPI: &str = "../src/kernel/privileged/arch/x86_64/acpi.rs";
 const BOOT_MOD: &str = "../src/kernel/privileged/boot/mod.rs";
 const PMM: &str = "../src/kernel/privileged/mm/pmm.rs";

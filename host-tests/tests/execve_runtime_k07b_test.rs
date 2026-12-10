@@ -29,7 +29,9 @@ const PROC_OPS_RS: &str = "src/kernel/privileged/proc/proc_ops.rs";
 const USER_PROC_RS: &str = "src/kernel/privileged/proc/user_proc.rs";
 const INITRAMFS_RS: &str = "src/kernel/functions/fs/initramfs.rs";
 const SYS_RS: &str = "src/user/lib/src/sys.rs";
-const INIT_MAIN_RS: &str = "src/user/init/src/main.rs";
+const INIT_MAIN_RS: &str = "src/user/init-test/src/main.rs";
+// D3 乙: file_present 已下沉到启动原语 lib, 探针侧只保留调用.
+const STARTUP_LIB: &str = "src/user/init-common/src/lib.rs";
 const EXECTEST_RS: &str = "src/user/exectest/src/main.rs";
 const EXECTEST_CARGO: &str = "src/user/exectest/Cargo.toml";
 const USER_CARGO: &str = "src/user/Cargo.toml";
@@ -558,7 +560,8 @@ fn test_init_exec_probe_runs_both_path_resolution_legs() {
         "file_present(b\"/bin/exectest\\0\")",
         "载体自检走统一 file_present (open 路径解析, 非 stat)",
     );
-    let present = fn_body(&code, "fn file_present(path: &[u8]) -> bool");
+    let startup = code_only(&read_src(STARTUP_LIB));
+    let present = fn_body(&startup, "fn file_present(path: &[u8]) -> bool");
     assert_contains(
         &present,
         "fs_open(path, O_RDONLY, 0)",

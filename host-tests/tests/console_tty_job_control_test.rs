@@ -19,7 +19,7 @@ const FILE_OPS: &str = "src/kernel/functions/fs/file_ops.rs";
 const IO: &str = "src/kernel/functions/fs/io.rs";
 const DEVFS: &str = "src/kernel/functions/fs/devfs.rs";
 const SESSION: &str = "src/kernel/functions/proc/session.rs";
-const INIT: &str = "src/user/init/src/main.rs";
+const INIT: &str = "src/user/init-test/src/main.rs";
 const USERLIB: &str = "src/user/lib/src/sys.rs";
 const KERNEL_TYPES: &str = "src/kernel/privileged/syscall/types.rs";
 

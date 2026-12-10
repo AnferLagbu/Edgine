@@ -4,4 +4,5 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
+init-common = { path = "../init-common" }
 userlib = { path = "../lib" }

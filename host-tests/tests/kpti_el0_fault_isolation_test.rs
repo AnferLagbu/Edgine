@@ -21,7 +21,7 @@
 
 use std::fs;
 
-const INIT: &str = "../src/user/init/src/main.rs";
+const INIT: &str = "../src/user/init-test/src/main.rs";
 const A64_EXCEPTION: &str = "../src/kernel/privileged/arch/aarch64/exception.rs";
 const X64_HANDLERS: &str = "../src/kernel/privileged/idt/handlers.rs";
 const QEMU_SCRIPT: &str = "../scripts/qemu_boot_test.sh";

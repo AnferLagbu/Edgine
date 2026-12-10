@@ -23,7 +23,7 @@ use std::fs;
 
 const BOOT_SCRIPT: &str = "../scripts/aarch64_cow_boot_test.sh";
 const AUDIT_SCRIPT: &str = "../ci/audit.sh";
-const INIT_PROBE: &str = "../src/user/init/src/main.rs";
+const INIT_PROBE: &str = "../src/user/init-test/src/main.rs";
 const PAGE_FAULT: &str = "../src/kernel/privileged/mm/page_fault.rs";
 
 /// 判据串: 与 init 探针的打印文案逐字同源 (脚本侧为字面量匹配, 无正则元字符风险).
