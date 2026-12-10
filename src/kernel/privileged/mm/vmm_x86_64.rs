@@ -2426,6 +2426,8 @@ pub fn get_current_pml4() -> u64 {
 /// 探针随即失去判别力 (字节比对恒为旧值).
 ///
 /// 返回 `true` = 通过 (含单核 / SMP 未启用下的跳过); `false` = 判别性失败.
+/// 仅 `kernel_selftest` 构建编入（docs/plan/kernel-selftest-gating.md G3）.
+#[cfg(feature = "kernel_selftest")]
 #[must_use]
 pub fn tlb_probe_selftest() -> bool {
     use crate::privileged::smp;

@@ -26,7 +26,8 @@ pub mod framebuffer_ops;
 /// 帧缓冲 MTRR/Write-Combining 策略 (x86_64)
 #[cfg(target_arch = "x86_64")]
 pub mod mtrr;
-/// 帧缓冲自检: 初始化后校验绘制、滚动与像素读写的基本功能
+/// 帧缓冲自检: 初始化后校验绘制、滚动与像素读写的基本功能（仅自测构建编入）
+#[cfg(feature = "kernel_selftest")]
 pub mod self_test;
 
 // 导出Framebuffer类型
@@ -102,7 +103,7 @@ pub fn try_get_framebuffer()
 // ============================================================================
 
 /// 读 TSC (以 `lfence` 保证不越过前面的存储).
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(feature = "kernel_selftest", target_arch = "x86_64"))]
 fn read_tsc() -> u64 {
     let (low, high): (u32, u32);
     // SAFETY: `rdtsc` 只读时间戳计数器, 无操作数; `lfence` 是顺序屏障.
@@ -115,8 +116,9 @@ fn read_tsc() -> u64 {
 /// 用 `write_row_raw` 写屏底 8 行, 返回 `(耗时 TSC 周期, 写入字节数)`.
 ///
 /// MTRR 改成 WC 前后各测一次, 用周期比值判断带宽是否真的提升. 这里直接
-/// 走控制台热路径的同一个写函数, 测的就是真实重绘代价.
-#[cfg(target_arch = "x86_64")]
+/// 走控制台热路径的同一个写函数, 测的就是真实重绘代价. 仅 `kernel_selftest`
+/// 构建编入: 默认镜像不做写探针, 也不再加 WC 前后的额外写屏.
+#[cfg(all(feature = "kernel_selftest", target_arch = "x86_64"))]
 fn probe_framebuffer_write() -> Option<(u64, u64)> {
     /// 探针源数据: 全零, 只关心写带宽.
     static ROW: [u8; 8192] = [0; 8192];
@@ -148,8 +150,10 @@ fn probe_framebuffer_write() -> Option<(u64, u64)> {
 #[cfg(target_arch = "x86_64")]
 fn setup_framebuffer_wc(phys: u64, size: u64) {
     mtrr::log_state();
+    #[cfg(feature = "kernel_selftest")]
     let before = probe_framebuffer_write();
     let outcome = mtrr::enable_wc_for_framebuffer(phys, size);
+    #[cfg(feature = "kernel_selftest")]
     let after = probe_framebuffer_write();
 
     crate::klog_info!(
@@ -160,6 +164,7 @@ fn setup_framebuffer_wc(phys: u64, size: u64) {
         outcome.cover.0,
         outcome.cover.1
     );
+    #[cfg(feature = "kernel_selftest")]
     match (before, after) {
         (Some((pre_cycles, pre_bytes)), Some((post_cycles, _))) => {
             let permille = post_cycles.saturating_mul(1000) / pre_cycles.max(1);
@@ -755,6 +760,32 @@ fn probe_boot_framebuffer() -> Option<BootFb> {
     fb
 }
 
+/// 跑帧缓冲整屏自检（仅 `kernel_selftest` 构建编入）
+#[cfg(feature = "kernel_selftest")]
+fn run_framebuffer_self_test(framebuffer: &mut Framebuffer, font: &font::Font) -> usize {
+    self_test::framebuffer_self_test(framebuffer, font)
+}
+
+/// 默认构建不做整屏自检: 恒定返回 0, 调用点与后续流程保持一致
+#[cfg(not(feature = "kernel_selftest"))]
+fn run_framebuffer_self_test(_framebuffer: &mut Framebuffer, _font: &font::Font) -> usize {
+    0
+}
+
+/// 输出自检结论（须在帧缓冲锁外调用, 避免 klog 重入自旋锁）
+#[cfg(feature = "kernel_selftest")]
+fn report_framebuffer_self_test(failures: usize) {
+    if failures == 0 {
+        crate::klog_info!(Driver, "[DISPLAY] self-test: ALL PASSED");
+    } else {
+        crate::klog_drv_warn!("[DISPLAY] self-test: {} FAILURES", failures);
+    }
+}
+
+/// 默认构建无自检结论可报
+#[cfg(not(feature = "kernel_selftest"))]
+fn report_framebuffer_self_test(_failures: usize) {}
+
 /// 初始化显示子系统
 ///
 /// 按以下优先级消费引导器已经设置好的线性帧缓冲:
@@ -802,7 +833,7 @@ pub fn display_init() -> infra::Result<()> {
         let mut framebuffer = Framebuffer::new(fb_iomem, fb.width, fb.height, fb.pitch, fb.format);
         // 忽略理由：Framebuffer::init 当前恒返回 Ok，硬件可写性由紧随的自检覆盖。
         let _ = framebuffer.init();
-        let failures = self_test::framebuffer_self_test(&mut framebuffer, font);
+        let failures = run_framebuffer_self_test(&mut framebuffer, font);
         *opt = Some(framebuffer);
         failures
     });
@@ -815,11 +846,7 @@ pub fn display_init() -> infra::Result<()> {
         fb.bpp,
         fb.addr
     );
-    if self_test_failures == 0 {
-        crate::klog_info!(Driver, "[DISPLAY] self-test: ALL PASSED");
-    } else {
-        crate::klog_drv_warn!("[DISPLAY] self-test: {} FAILURES", self_test_failures);
-    }
+    report_framebuffer_self_test(self_test_failures);
 
     // 自检完成后再改 MTRR: 自检保持原有 UC 语义, 随后的控制台回放才吃 WC 带宽.
     #[cfg(target_arch = "x86_64")]

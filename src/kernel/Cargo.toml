@@ -103,6 +103,11 @@ debug_syscall = ["kernel-privileged/debug_syscall"]
 # EGDF 用户态驱动 E2E 测试设备：把 QEMU edu PCI 设备注册为可接管节点.
 # 仅专项 QEMU 腿通过 KERNEL_FEATURES=egdf-testdev 点亮，日常构建不含.
 egdf-testdev = ["kernel-privileged/egdf-testdev"]
+# 启动期自测总开关（docs/plan/kernel-selftest-gating.md）: 控制显示整屏自检、
+# 帧缓冲写探针、跨核 TLB 探针、NVMe MSIX-03 自测是否编入正常启动路径.
+# 默认关，与 kernel_test（整机单测镜像）正交；仅专项 QEMU 腿经
+# KERNEL_FEATURES=kernel_selftest 点亮，日常构建与出货镜像不含探针代码.
+kernel_selftest = ["kernel-privileged/kernel_selftest", "kernel-functions/kernel_selftest"]
 
 [workspace]
 # P-71: src/kernel 由「单 crate」变为「glue + privileged + functions」工作区.

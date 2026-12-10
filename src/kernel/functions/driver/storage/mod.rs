@@ -823,9 +823,9 @@ pub fn storage_init() {
     // 插拔不产生 PCIe 热插拔事件, 由 functions 读 PxSSTS 周期检测。
     register_aux_poll(ahci_port_poll);
 
-    // Step 3: 全量扫描 PCI 总线寻找存储控制器 (首次扫描附 NVMe MSIX-03 自测)
+    // Step 3: 全量扫描 PCI 总线寻找存储控制器 (NVMe MSIX-03 自测仅 kernel_selftest 构建)
     let devices = pci::scan_all_buses();
-    let (ahci_found, nvme_found) = storage_scan_with(&devices, true);
+    let (ahci_found, nvme_found) = storage_scan_with(&devices, cfg!(feature = "kernel_selftest"));
 
     // Step 4: 探测传统 ATA PIO 通道 (非热插拔总线, 仅启动期一次)
     let ata_found = probe_ata();

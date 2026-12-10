@@ -49,6 +49,8 @@ async = []
 e1000-real-hw = []
 host-test = []
 kernel_test = []
+# 启动期 NVMe MSIX-03 自测是否点亮（由 glue 的 kernel_selftest 转发）.
+kernel_selftest = []
 # wasmi 专项腿诊断输出 (mmap 用户 VA 打印); P4 后 exec 恒读 /bin/wasmrun,
 # 本 feature 不再选桩.
 wasm_userspace = []
