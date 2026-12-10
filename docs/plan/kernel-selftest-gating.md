@@ -95,6 +95,7 @@
   - 缺陷注入：临时删掉 G3 的 `#[cfg]`，默认构建的 strings 计数变 `1`，负向腿必须红；恢复实现后同一命令真绿，读数记入提交说明。
 - **状态**：[X]
 - **详情**：**D2 已裁甲**——新建 `scripts/kernel_selftest_test.sh`（模板 `scripts/egdf_user_driver_test.sh`，80 行），腿内三件事：默认构建 `strings` 计数断言 `0`、`KERNEL_FEATURES=kernel_selftest` 构建并断言日志、跑完复原默认构建。接入 `ci/audit.sh` full 档步骤 4，形态同 #108 丙（独立脚本腿，不改 `qemu_boot_test.sh` 既有判据）。不并入 P-62 能力维：`kernel_selftest` 不是能力位，`feature_caps_boot` 的 capabilities 行断言不适用。
+  - **既有腿适配**：`scripts/uefi_boot_test.sh` 硬断言 `[SMP] TLB probe PASS`，腿内构建改为显式 `KERNEL_FEATURES=kernel_selftest`，跑完 trap 复原默认面——断言探针的腿必须自己构建含探针的面，不能靠上一条腿留下的镜像。
   - **落地读数**：默认面与 `--features kernel_selftest` 两面 x86_64 `cargo check --release` 均 0 error / 0 warning（仅 core/sha2 既有 future-incompat 提示）。`scripts/kernel_selftest_test.sh` 双侧真跑：默认 strings 计数 `0`、自测面 `1`；默认启动无 `[DISPLAY] self-test` / 无 `[SMP] TLB probe`，自测面 `-smp 2` 下 `ALL PASSED` 与 `TLB probe PASS` 同现。缺陷注入（拆掉模块 cfg 与调用/结论两对 cfg）后默认 strings 由 `0` 变 `1`，负向腿以「默认镜像仍含自检串（计数 1）」判红，恢复后真绿。
 
 ## G6 init：先行为门控，终态拆分
@@ -106,8 +107,9 @@
   - 甲（不做）：Rust 的 bin 各自独立编译，共享代码仍要先抽 lib，重构量与乙相当却没有边界收益，被乙支配。
 - **状态**：[X]
 - **详情**：Linux 的对应物是 `init=` 与 `tools/testing/selftests` 分离。丙是**行为门控**而非构建门控，与本册主政策不同构：它让生产启动不再跑探针（含 fork 忙等子进程占核），但探针代码仍随镜像。本期取丙，是因为 G6 属第二期、`init/main.rs` 已有 4939 行，用 5000 行重构换几十 KB 不划算；乙登记为终态，等独立施工窗口。
-  - **落地形态**：`probe_if_selftest!(selftest, …)` 宏逐条挂门控（宏体内 `if`，探针本体与启动序列缩进不动）；两段 fork/KPTI/忙等/EEVDF/网络簇用块形态整段包裹。`switch_root_probe` / `dev_mount` / `install_stdio`、TCP echo 服务与末尾 `busy_wait` 保持无条件——它们是本轮之前就存在的生产/服务路径，拆 init 时随乙一并处理。
+  - **落地形态**：`probe_if_selftest!(selftest, …)` 宏逐条挂门控（宏体内 `if`，探针本体与启动序列缩进不动）；两段 fork/KPTI/忙等/EEVDF/网络簇整段抽成 `vm_lifecycle_probes` / `runtime_probes`，门控在函数入口（`_start` 因宏包裹涨到 105 行、越过 clippy pedantic 百行上限，本仓禁用 allow 抑制，故以抽函数守线）。`switch_root_probe` / `dev_mount` / `install_stdio`、TCP echo 服务与末尾 `busy_wait` 保持无条件——它们是本轮之前就存在的生产/服务路径，拆 init 时随乙一并处理。
   - **打包开关**：`make_initramfs_cpio.py --selftest-payload` 追加零字节 `bin/selftest`（不做成源文件，默认打包无从误带）；Makefile 新增 `SELFTEST_PAYLOAD`（默认 `0`）与 `.selftest-payload` 戳记（值变即让 cpio 失效，防切开关后回放旧载荷）。12 条断言 init 探针的 QEMU 腿在脚本头 `export SELFTEST_PAYLOAD=1`，`ci/audit.sh` full 档步骤 4 再统一 export 兜底；`qemu_vt_test.sh` / `x86_64_ahci_qd_boot_test.sh` 的自行重打处显式带 `--selftest-payload`。
+  - **复原口径**：`qemu_vt_test.sh` / `x86_64_ahci_qd_boot_test.sh` 退出时重打 cpio，按当前 `SELFTEST_PAYLOAD` 决定是否带 `--selftest-payload`——测试链保留标记，否则会把后续腿需要的探针一起洗掉；出货构建（变量未开）复原的仍是无标记载荷。
   - **负向读数**：`scripts/kernel_selftest_test.sh` 两条腿都显式 `SELFTEST_PAYLOAD=0`，默认启动日志无 `[MSYNC]` / `[TIMERFD]` / `[COMPAT]`，但 `[DEVMNT]` 在 ⇒ init 走的是生产路径而非没启动。正向由 `scripts/initramfs_boot_test.sh x86_64` 验证：带标记后 `[TIMERFD]` / `[UACCESS]` / `[MSYNC]` / `[THREAD]` / `[EXEC]` 全量复现。
 
 ## G7 可先后门：`edgine.selftest=0/1`
