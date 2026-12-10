@@ -60,7 +60,11 @@ mkdir -p "$LOG_DIR"
 
 restore_normal_cpio() {
     rm -f "$WAKE_MARKER" "$BENCH_MARKER" "$BENCH_DATA"
-    python3 scripts/make_initramfs_cpio.py --arch x86_64 \
+    # 与 qemu_vt_test 同口径: 测试链里复原也要保留 SELFTEST_PAYLOAD 开关形态,
+    # 否则本腿退出会把后续腿需要的 init 探针标记一起洗掉.
+    local st_flag=""
+    [ "${SELFTEST_PAYLOAD:-0}" = 1 ] && st_flag="--selftest-payload"
+    python3 scripts/make_initramfs_cpio.py --arch x86_64 $st_flag \
         --out other/build/x86_64/user/initramfs.cpio >/dev/null 2>&1 || true
 }
 

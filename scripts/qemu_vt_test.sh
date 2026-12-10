@@ -42,8 +42,12 @@ CPIO_DIRTY=0
 restore_cpio() {
     if [ "$CPIO_DIRTY" = 1 ]; then
         rm -f "$FLAG" "$FLAG_KBD" "$FLAG_JC" "$FLAG_JS" "$FLAG_CT"
+        # 复原时保留本腿的全局自测标记口径: 测试链里后续腿仍需要 init 探针;
+        # 出货构建（SELFTEST_PAYLOAD 未开）复原出来的自然是不带标记的载荷.
+        local st_flag=""
+        [ "${SELFTEST_PAYLOAD:-0}" = 1 ] && st_flag="--selftest-payload"
         python3 scripts/make_initramfs_cpio.py --arch x86_64 \
-            --src other/build/x86_64/user --out "$CPIO" >/dev/null 2>&1 || true
+            --src other/build/x86_64/user --out "$CPIO" $st_flag >/dev/null 2>&1 || true
         CPIO_DIRTY=0
     fi
 }
