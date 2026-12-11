@@ -539,11 +539,6 @@ pub fn tpm_subsystem() -> &'static TpmSubsystem {
     &TPM
 }
 
-/// 安全启动是否已初始化
-pub fn secure_boot_is_initialized() -> bool {
-    SECURE_BOOT.initialized.load(Ordering::Acquire)
-}
-
 /// TPM 是否已初始化
 pub fn tpm_is_initialized() -> bool {
     TPM.initialized.load(Ordering::Acquire)

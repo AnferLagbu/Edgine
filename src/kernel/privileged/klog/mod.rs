@@ -953,24 +953,9 @@ pub fn log_info(cat: LogCategory, args: core::fmt::Arguments<'_>) {
     log(LogLevel::Info, cat, args);
 }
 
-/// Safe 便捷函数: Warn 级别
-pub fn log_warn(cat: LogCategory, args: core::fmt::Arguments<'_>) {
-    log(LogLevel::Warn, cat, args);
-}
-
 /// Safe 便捷函数: Error 级别
 pub fn log_err(cat: LogCategory, args: core::fmt::Arguments<'_>) {
     log(LogLevel::Error, cat, args);
-}
-
-/// Safe 便捷函数: Debug 级别
-pub fn log_debug(cat: LogCategory, args: core::fmt::Arguments<'_>) {
-    log(LogLevel::Debug, cat, args);
-}
-
-/// Safe 便捷函数: Crit 级别
-pub fn log_crit(cat: LogCategory, args: core::fmt::Arguments<'_>) {
-    log(LogLevel::Crit, cat, args);
 }
 
 /// 设置日志最低输出级别 (低于该级别的日志被丢弃).

@@ -105,10 +105,10 @@ pub struct UserProcInfo {
 // 才能被 `static USER_PROC_MANAGER` 使用。
 pub(crate) mod raw {
     use super::{
-        AtomicU32, AtomicU64, MmStruct, NonNull, Ordering, PAGE_SIZE, PageFlags, Process,
-        ProcessId, ProcessState, USER_KSTACK_SIZE, UserProcess, kmalloc, memcpy, memset,
-        pmm_alloc_page_phys, pmm_alloc_pages_phys, raw, vmm_create_user_page_table,
-        vmm_destroy_page_table, vmm_get_physical_in_table, vmm_map_page_in_table,
+        AtomicU32, AtomicU64, MmStruct, NonNull, Ordering, PAGE_SIZE, Process, ProcessId,
+        ProcessState, USER_KSTACK_SIZE, UserProcess, kmalloc, memcpy, memset, pmm_alloc_page_phys,
+        pmm_alloc_pages_phys, raw, vmm_create_user_page_table, vmm_destroy_page_table,
+        vmm_get_physical_in_table, vmm_map_page_in_table,
     };
 
     // Linux auxv 类型（D3 初始栈）
@@ -606,34 +606,6 @@ pub(crate) mod raw {
                 crate::privileged::glue::usize_from_u64(chunk),
             );
         }
-    }
-
-    /// 映射单个物理页到用户页表 (用于代码段加载)。
-    pub fn map_code_page(cr3: u64, vaddr: u64, page_phys: u64) {
-        // SAFETY: 物理页已分配, flags = R|X 简化形式。
-        let flags = (PageFlags::PRESENT | PageFlags::USER).bits();
-        // SAFETY: cr3 已建立, page_phys 来自 pmm_alloc_page。
-        unsafe {
-            vmm_map_page_in_table(cr3, vaddr, page_phys, flags);
-        }
-    }
-
-    /// 用户进程代码页分配 + 清零。
-    pub fn alloc_code_page() -> *mut u8 {
-        let page = raw::alloc_phys_page();
-        if !page.is_null() {
-            // 同 `alloc_zeroed_user_page`: 裸机物理地址经内核高半区别名写入
-            // (aarch64 KPTI EL1 视图无 DRAM 恒等块).
-            // SAFETY: page 来自 alloc_phys_page, 别名映射对整页可写.
-            unsafe {
-                memset(
-                    raw::phys_to_kern_mut(page as u64, 0).cast::<core::ffi::c_void>(),
-                    0,
-                    crate::privileged::glue::usize_from_u64(PAGE_SIZE),
-                );
-            }
-        }
-        page
     }
 
     /// 物理页 → 内核可写指针 (用于代码段 chunk 复制)。
@@ -2709,58 +2681,6 @@ impl UserProcManager {
             return None;
         }
         Some(max_vaddr)
-    }
-
-    /// 从扁平二进制映像创建用户进程, 返回新 pid (失败为负值)
-    ///
-    /// # Safety
-    ///
-    /// `code` 必须指向可读的内核内存, `[code, code + code_size)` 区间有效.
-    pub unsafe fn create_from_binary(&self, code: *const u8, code_size: u64, pwm: u64) -> i32 {
-        let info = UserProcInfo {
-            entry: USER_CODE_BASE,
-            name: [0; 64],
-            code_size,
-            code_data: code,
-        };
-
-        let Some(proc) = self.create(&info, pwm) else {
-            return -1;
-        };
-
-        // SAFETY: proc 由 create 返回, 生命周期由 UserProcManager 管理。
-        let proc_ref = unsafe { UserProcRef::new_unchecked(proc) };
-        let cr3 = proc_ref.load_cr3();
-        let num_code_pages = code_size.div_ceil(PAGE_SIZE);
-
-        for i in 0..num_code_pages {
-            let page = raw::alloc_code_page();
-            if page.is_null() {
-                return -1;
-            }
-
-            let copy_size = if code_size - i * PAGE_SIZE > PAGE_SIZE {
-                PAGE_SIZE
-            } else {
-                code_size - i * PAGE_SIZE
-            };
-
-            // SAFETY: page 来自 pmm_alloc_page, 经内核高半区别名整页可写
-            // (aarch64 KPTI EL1 视图无 DRAM 恒等块); code 区间内可读.
-            unsafe {
-                memcpy(
-                    raw::phys_to_kern_mut(page as u64, 0).cast::<core::ffi::c_void>(),
-                    code.add(crate::privileged::glue::usize_from_u64(i * PAGE_SIZE))
-                        .cast::<core::ffi::c_void>(),
-                    crate::privileged::glue::usize_from_u64(copy_size),
-                );
-            }
-
-            let vaddr = USER_CODE_BASE + i * PAGE_SIZE;
-            raw::map_code_page(cr3, vaddr, page as u64);
-        }
-
-        proc_ref.pid().cast_signed()
     }
 
     /// 返回当前正在运行的 `UserProcess` 裸指针 (未设置时为 `None`)

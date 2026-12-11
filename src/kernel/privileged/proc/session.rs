@@ -231,11 +231,6 @@ impl SessionManager {
         (0..MAX_SESSIONS).find(|&i| table[i].sid.load(Ordering::SeqCst) == session_id)
     }
 
-    /// 按 SID 查找会话槽位索引
-    pub fn get_session(&self, session_id: u64) -> Option<usize> {
-        self.find_session(session_id)
-    }
-
     /// 绑定会话的控制终端; 已绑定**同一个**终端视为成功 (幂等).
     ///
     /// `dev` 在本内核是 **VT 编号** (不是 Linux 的 `dev_t` —— tty 层没有设备号);

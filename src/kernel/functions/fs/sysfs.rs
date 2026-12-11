@@ -168,18 +168,6 @@ fn format_u64(mut n: u64) -> [u8; 20] {
 // safe 安装 API
 // ============================================================================
 
-/// 把 sysfs 挂到 /sys
-///
-/// # Errors
-/// 当节点表为空、无法挂载时返回 `EINVAL`.
-pub fn mount_sysfs() -> Result<(), Errno> {
-    // 真实实现: vfs_mount("/sys", "sysfs")
-    // 简化: 计数 + 验证节点表
-    if EDGINE_NODES.is_empty() {
-        return Err(Errno::Einval);
-    }
-    Ok(())
-}
-
-/// 卸载 /sys
-pub fn umount_sysfs() {}
+// sysfs 在 0.1 没有挂载点，`mount_sysfs` / `umount_sysfs` 既未真正调用
+// `vfs_mount`，也无任何调用者；按 DP-4 零引用公开面处置删除，待 sysfs 进入
+// 根文件系统时从 VFS 挂载编排重新接线。

@@ -27,7 +27,6 @@ pub use crate::privileged::proc::fd_table::{FdTable, MAX_FDS_PER_PROCESS};
 // SAFETY: C ABI 互操作，函数签名与外部代码约定一致
 unsafe extern "C" {
     fn pmm_alloc_pages(count: u64) -> *mut u8;
-    fn vmm_create_user_page_table() -> u64;
     fn vmm_destroy_page_table(cr3: u64);
 }
 
@@ -716,21 +715,6 @@ impl Process {
         ctx.es = cr3; // TTBR0_EL1
         ctx.fs = 0x5; // SPSR_EL1: EL1h + 中断使能
         ctx.gs = entry; // ELR_EL1
-    }
-
-    /// 创建本进程独立的用户页表并记入 `cr3`; 创建失败返回 false.
-    pub fn allocate_user_space(&self) -> bool {
-        // SAFETY: `vmm_create_user_page_table` 为本进程分配并清零一张新用户页表,
-        // 返回 0 表示分配失败 (下方判); 其返回的 PML4 物理地址只写入本进程 `cr3`,
-        // 不触碰当前活动页表.
-        unsafe {
-            let cr3 = vmm_create_user_page_table();
-            if cr3 == 0 {
-                return false;
-            }
-            self.cr3.store(cr3, Ordering::SeqCst);
-            true
-        }
     }
 
     /// 读取当前进程状态.

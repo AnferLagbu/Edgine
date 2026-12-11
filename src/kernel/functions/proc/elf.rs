@@ -288,14 +288,3 @@ pub fn machine(elf_data: &[u8]) -> u16 {
 pub fn is_64bit(elf_data: &[u8]) -> bool {
     elf_data.len() >= 5 && elf_data[4] == 2
 }
-
-/// 是否为可执行文件 (`e_type` == 2: `ET_EXEC`)
-#[inline]
-#[must_use]
-pub fn is_executable(elf_data: &[u8]) -> bool {
-    if elf_data.len() < 16 {
-        return false;
-    }
-    let e_type = u16::from_le_bytes([elf_data[16], elf_data[17]]);
-    e_type == 2
-}

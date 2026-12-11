@@ -129,45 +129,6 @@ pub fn any_identity_exists() -> bool {
 // 生命周期
 // ============================================================================
 
-/// 创世 (第一次身份创建, 工厂: 第一个管理员)
-///
-/// # Errors
-/// 当 `password` 为空时返回 `Err(PwmError::WeakPassword)`;
-/// 当底层 `pwm_try_genesis` 返回非正数错误码时, 返回由该错误码转换得到的 `Err(PwmError)`.
-pub fn try_genesis(password: &[u8]) -> PwmResult<PwmId> {
-    if password.is_empty() {
-        return Err(PwmError::WeakPassword);
-    }
-    let rc = sgeg_pwm::pwm_try_genesis(password.as_ptr());
-    if rc > 0 {
-        Ok(PwmId(rc.cast_unsigned()))
-    } else {
-        Err(PwmError::from_i32(
-            crate::functions::intcast::low_i32_from_i64(rc),
-        ))
-    }
-}
-
-/// 创世 + 创建 root 身份
-///
-/// # Errors
-/// 当 `password` 为空时返回 `Err(PwmError::WeakPassword)`;
-/// 当底层 `pwm_create_first_identity` 返回非正数错误码时, 返回由该错误码
-/// 转换得到的 `Err(PwmError)`.
-pub fn create_first_identity(password: &[u8]) -> PwmResult<PwmId> {
-    if password.is_empty() {
-        return Err(PwmError::WeakPassword);
-    }
-    let rc = sgeg_pwm::pwm_create_first_identity(password.as_ptr());
-    if rc > 0 {
-        Ok(PwmId(rc.cast_unsigned()))
-    } else {
-        Err(PwmError::from_i32(
-            crate::functions::intcast::low_i32_from_i64(rc),
-        ))
-    }
-}
-
 /// 创建新身份 (需要 creator 拥有对应权限)
 ///
 /// # Errors

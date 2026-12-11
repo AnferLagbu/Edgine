@@ -33,8 +33,6 @@ pub mod identity;
 /// 持久化存储编排 — PWM 数据库 save/load/remove (原 privileged/sgeg/storage.rs 下沉)
 pub mod persist;
 pub mod policy;
-/// D6: 安全启动 + TPM 安全封装
-pub mod secure_boot;
 pub mod sessions;
 /// T6-8: SHA-256 哈希实现 (原 privileged/sgeg/sha256.rs)
 pub mod sha256;

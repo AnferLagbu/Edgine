@@ -219,20 +219,6 @@ pub fn ct_eq_hash(a: Sha256Hash, b: Sha256Hash) -> bool {
     ct_eq(&a.0, &b.0)
 }
 
-/// 常数时间比较盐
-#[inline]
-#[must_use]
-pub fn ct_eq_salt(a: Salt, b: Salt) -> bool {
-    ct_eq(&a.0, &b.0)
-}
-
-/// 常数时间比较密码哈希
-#[inline]
-#[must_use]
-pub fn ct_eq_password(a: PasswordHash, b: PasswordHash) -> bool {
-    ct_eq(&a.full, &b.full)
-}
-
 // ============================================================================
 // 持久化错误
 // ============================================================================
