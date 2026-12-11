@@ -1,6 +1,6 @@
 # DP-4 零引用公开面逐项处置（分批）
 
-> 状态：**进行中**。2026-12-11 完成台账对账、首批删除、高风险 50 项裁定、`functions/fs` 余量批次、`functions/driver` 余量批次、`privileged/arch` 余量批次、`privileged/driver` 余量批次、`privileged/mm` + `privileged/proc` 余量批次与 `privileged/freg` 余量定档；当前 `INFO=350`：高风险 35 项 R、`functions/fs` 71 项 R、`functions/driver` 69 项 R、`privileged/arch` 38 项 R、`privileged/driver` 17 项 R、`privileged/mm` 16 项 R、`privileged/proc` 14 项 R（另删 1 项）、`privileged/freg` 14 项 R、其他模块 76 项待逐项处置；DP-4 仍为 `[ ]`。
+> 状态：**进行中**。2026-12-11 完成台账对账、首批删除、高风险 50 项裁定、`functions/fs` 余量批次、`functions/driver` 余量批次、`privileged/arch` 余量批次、`privileged/driver` 余量批次、`privileged/mm` + `privileged/proc` 余量批次、`privileged/freg` 余量定档与 `functions/ipc` + `privileged/sync` + `privileged/idt` 余量定档；当前 `INFO=350`：高风险 35 项 R、`functions/fs` 71 项 R、`functions/driver` 69 项 R、`privileged/arch` 38 项 R、`privileged/driver` 17 项 R、`privileged/mm` 16 项 R、`privileged/proc` 14 项 R（另删 1 项）、`privileged/freg` 14 项 R、`functions/ipc` 12 项 R、`privileged/sync` 12 项 R、`privileged/idt` 11 项 R、其他模块 41 项待逐项处置；DP-4 仍为 `[ ]`。
 
 ## 1. 读数对账
 
@@ -71,6 +71,16 @@ R3-2 收口时台账记 `INFO=395`，本轮以 `python3 scripts/audit_unwired_pu
 - 余量：**76 项**（= 350 − 高风险 35 − FS R 71 − driver R 69 − arch R 38 − privileged/driver R 17 − mm R 16 − proc R 14 − freg R 14），尚未逐项处置。
 
 freg 这批的“零引用”有三类不同成因，不能合并成一句“未使用”：配额簇是已裁定保留的完整性与未来策略面；`lock_fast` 是免检查点的设计决策面；`snapshot.rs` 的 3 个 `test_*` 位于 `#[cfg(feature = "kernel_test")]` 模块，审计声明侧不感知 cfg，属构造性零引用。三类分别落表，不用同一个触发条件糊过去。
+
+### 1.7 `functions/ipc` + `privileged/sync` + `privileged/idt` 批后读数
+
+三块审计面共 35 项（IPC 12、sync 12、idt 11），逐项定档后全部为 R，不删代码。本批没有改变零引用集合：
+
+- `INFO`：维持 **350**；`pub_fns_scanned`：维持 **6440**。
+- B-6 区块：维持 **350** 行，`matched=350 / stale=0 / missing=0`。
+- 余量：**41 项**（= 350 − 高风险 35 − FS R 71 − driver R 69 − arch R 38 − privileged/driver R 17 − mm R 16 − proc R 14 − freg R 14 − ipc R 12 − sync R 12 − idt R 11），尚未逐项处置。
+
+这三块都没有“可删”的共同理由：IPC 是待用户态接线的 API/FFI 面，sync 是同步原语族完整性面，idt 是中断/异常入口与诊断面。把它们按“零引用”直接删掉，会分别打断用户态 ABI、锁原语族和异常处理入口。
 
 ## 2. 判据与边界
 
@@ -360,13 +370,53 @@ R1 声明正则 `pub(?:\([^)]+\))?` 本就把 `pub(crate)` 计入；降级不改
 
 计数校验：`privileged/freg` 14 项 = 4 + 1 + 1 + 4 + 3 + 1，14/14 均落入 10.2；本批 0 删除，`INFO` 维持 350。
 
-## 11. 余量与下一批
+## 11. `functions/ipc` + `privileged/sync` + `privileged/idt` 余量处置（35 项）
 
-- 当前 350 项 = 高风险剩余 35 项（第 4 节 `R`）+ `functions/fs` 剩余 71 项（第 5.2 节）+ `functions/driver` 剩余 69 项（第 6.2 节）+ `privileged/arch` 剩余 38 项（第 7.2 节）+ `privileged/driver` 剩余 17 项（第 8.2 节）+ `privileged/mm` 剩余 16 项（第 9.2 节）+ `privileged/proc` 剩余 14 项（第 9.3 节）+ `privileged/freg` 剩余 14 项（第 10.2 节）+ 其他模块 76 项。
-- 76 项按模块集中面继续推进，优先 `functions/ipc`（12 项）、`privileged/sync`（12 项）、`privileged/idt`（11 项）、`privileged/pci`（8 项）；其余 `functions/sgeg`、`privileged/cpu`、`privileged/dma`、`functions/net`、`privileged/sgeg` 等按最新审计 JSON 的模块分布排序。
+### 11.1 本批删除（0 项）
+
+本批不删代码。三块都属于“入口/原语族”而不是“重复包装”：IPC 的 `ipc_*` 是待用户态接线的另一组入口，sync 的 manual unlock/IRQ-save 是锁原语族的另一半，idt 的注册/诊断/屏障函数直接对应异常入口。没有出现三合一删除条件。
+
+### 11.2 `functions/ipc` 保留 R（12 项）
+
+| # | 模块 / 条目 | 数量 | 触发条件与责任面 |
+|---:|---|---:|---|
+| 1 | `async_ipc.rs::{with_buffer,filter_by_type,wait_for_condition}` | 3 | 触发：用户态异步 IPC / 非阻塞管道与消息队列接线；`with_buffer` 与 `filter_by_type` 是 `AsyncPipeReader` / `AsyncMsgReceiver` 的 builder 面，`wait_for_condition` 是通用条件等待 helper。当前整个 async 层没有生产调用者，属待接线的 API 面。责任：functions/ipc + syscall |
+| 2 | `sem.rs::{ipc_sem_create,ipc_sem_wait,ipc_sem_post,ipc_sem_destroy}` | 4 | 触发：POSIX 信号量 syscall ABI 接线；四个函数是 `sem_*_safe` 的 C 风格入口，`IpcNamespaceRef::{sem_create,sem_wait,sem_post,sem_destroy}` 已有同能力安全封装，当前没有生产调用者。保留作为用户态接线候选，不把两套入口合并。责任：functions/ipc + syscall |
+| 3 | `signal.rs::{ipc_signal_send,ipc_signal_register,ipc_signal_block,ipc_signal_unblock,ipc_signal_dispatch}` | 5 | 触发：IPC 信号 ABI 接线；前四个是 `signal_*_safe` 的 C 风格入口，`ipc_signal_dispatch` 转发到 `signal_dispatch_safe`。注意 `signal_dispatch_safe` 当前是空壳（只列了 1–5 步注释，没有 pending 位图与 action 分派），接线前必须先实现真实分发，不能把空壳直接挂到 syscall 返回路径。责任：functions/ipc + proc/signal |
+
+计数校验：IPC 12 项 = 3 + 4 + 5；全部为 R，`INFO` 不变。
+
+### 11.3 `privileged/sync` 保留 R（12 项）
+
+| # | 模块 / 条目 | 数量 | 触发条件与责任面 |
+|---:|---|---:|---|
+| 1 | `mutex.rs::wait_timeout` | 1 | 触发：条件变量需要真正的超时等待；当前实现是 `timer_sleep_busy` 忙睡后恒返回 `true`，不具备“被 signal 提前唤醒”的语义，保留是为了让 CondVar API 族完整，接线时必须改成定时器队列实现。责任：sync/mutex + timer |
+| 2 | `pi_mutex.rs::{set_ceiling,get_ceiling,get_protocol}` | 3 | 触发：PI mutex 的 PCP 天花板协议落地；`ceiling` 当前只有 setter/getter、锁路径不读，`protocol` 恒为 `Pi`。B-6 已按“同步原语族完整性（PI 协议查询属规范形态）”保留，删除会抹掉 PCP 的配置面。责任：sync/pi_mutex + scheduler |
+| 3 | `rwlock.rs::{raw_read_unlock,raw_write_unlock,read_irqsave,write_irqsave,pending_writer_count}` | 5 | 触发：需要手动释放读写锁、在关中断上下文取读写锁、诊断等待写者数量；guard 的 `Drop` 走内部 raw 路径，这五个是公开的手动控制/IRQ-save/诊断面，不是 guard 的重复包装。责任：sync/rwlock |
+| 4 | `seqlock.rs::{current_sequence,get_valid}` | 2 | 触发：读者重试循环读取当前序号、判断快照是否仍然有效；两者是 seqlock 读侧协议的一部分，当前无生产读者。责任：sync/seqlock |
+| 5 | `spinlock.rs::lock_irq` | 1 | 触发：关中断后获取自旋锁的 `lock_irq` 变体；与 `lock()` / `lock_irqsave()` 构成中断安全锁族，不能按“零引用”单独删除。责任：sync/spinlock + arch |
+
+计数校验：sync 12 项 = 1 + 3 + 5 + 2 + 1；全部为 R，`INFO` 不变。
+
+### 11.4 `privileged/idt` 保留 R（11 项）
+
+| # | 模块 / 条目 | 数量 | 触发条件与责任面 |
+|---:|---|---:|---|
+| 1 | `handlers.rs::category_count` | 1 | 触发：异常分类统计导出 / 诊断命令；函数只读统计聚合，不参与异常分派。责任：idt/handlers |
+| 2 | `safety.rs::{memory_fence,store_fence,rdtsc_fence,save_frame_pointer}` | 4 | 触发：异常/中断路径的内存屏障、序列化与栈帧捕获；前三个是 `mfence`/`sfence`/`rdtsc` 序列化原语，`save_frame_pointer` 是栈展开/诊断的 frame pointer 读取面。责任：idt/safety + arch |
+| 3 | `statistics.rs::get_recent_events` | 1 | 触发：异常/中断最近事件环形缓冲的诊断导出；当前只有写入侧，读侧留给 panic/诊断命令。责任：idt/statistics |
+| 4 | `types.rs::{error_code_flags,dump_registers,set_handler}` | 3 | 触发：异常错误码位域解析、异常帧寄存器 dump、动态 IDT 门更新；高风险 50 项已裁定 R（第 4 节第 35–37 行），其中 `dump_registers` 属 panic/fault 诊断路径。责任：idt/types |
+| 5 | `table.rs::{spurious_irq_count,set_exception_handler}` | 2 | 触发：procfs 中断统计、可加载异常处理器/诊断注入；高风险 50 项已裁定 R（第 4 节第 33–34 行），`set_exception_handler` 是动态异常注册面，`spurious_irq_count` 是 x86_64 伪中断诊断。责任：idt/table |
+
+计数校验：idt 11 项 = 1 + 4 + 1 + 3 + 2；全部为 R，`INFO` 不变。三块合计 12 + 12 + 11 = 35，与审计面一致。
+
+## 12. 余量与下一批
+
+- 当前 350 项 = 高风险剩余 35 项（第 4 节 `R`）+ `functions/fs` 剩余 71 项（第 5.2 节）+ `functions/driver` 剩余 69 项（第 6.2 节）+ `privileged/arch` 剩余 38 项（第 7.2 节）+ `privileged/driver` 剩余 17 项（第 8.2 节）+ `privileged/mm` 剩余 16 项（第 9.2 节）+ `privileged/proc` 剩余 14 项（第 9.3 节）+ `privileged/freg` 剩余 14 项（第 10.2 节）+ `functions/ipc` 剩余 12 项（第 11.2 节）+ `privileged/sync` 剩余 12 项（第 11.3 节）+ `privileged/idt` 剩余 11 项（第 11.4 节）+ 其他模块 41 项。
+- 41 项按模块集中面继续推进，优先 `privileged/pci`（8 项）、`functions/sgeg`（7 项）、`privileged/cpu`（6 项）、`privileged/dma`（6 项）；其余 `functions/net` 5、`privileged/sgeg` 5 等按最新审计 JSON 的模块分布排序。
 - 每个条目仍按 `W/D/R` 三态落表；`V` 不再作为候选。删除前必须逐项过 `rg -w` + `#[no_mangle]` / trait / re-export 三查。
 
-## 12. 验证
+## 13. 验证
 
 - `python3 scripts/audit_unwired_pub_fn.py --json`：`INFO=350`，台账 `matched=350 / stale=0 / missing=0`；`HIGH=0`，`pub_fns_scanned=6440`。
 - `./ci/build.sh all`：`BUILD_ALL_RC=0`，双架构链接与 host 门禁通过。
@@ -376,6 +426,7 @@ R1 声明正则 `pub(?:\([^)]+\))?` 本就把 `pub(crate)` 计入；降级不改
 - `bash ci/audit.sh full`：`AUDIT_RC=0`，full 档全部腿通过（含双架构 check、clippy/fmt、核心审计、Lockbud、QEMU/P-62 与 D5 EGFS 磁盘腿）。
 - `privileged/mm` + `privileged/proc` 批七门槛全绿：`cargo fmt --manifest-path src/kernel/Cargo.toml --check` 通过、`./ci/build.sh all` `Passed: 6 Failed: 0`、`make test-host` 1875 passed / 0 failed（254 套；内核套件 `ALL 180 TESTS PASSED (49 skipped)`）、`make test-kernel-host` 12 + 826 + 771 passed / 0 failed、`make -f Makefile.ci ci-rustdoc` 双架构 0 源码级 link 错误、`bash ci/audit.sh full` `AUDIT_RC=0`。日志：`/tmp/dp4_mmproc_build_all.log`、`/tmp/dp4_mmproc_test_host.log`、`/tmp/dp4_mmproc_test_kernel_host.log`、`/tmp/dp4_mmproc_rustdoc.log`、`/tmp/dp4_mmproc_audit_full.log`。
 - `privileged/freg` 批为文档定档，未改代码；`python3 scripts/audit_unwired_pub_fn.py --json` 维持 `INFO=350`、`matched=350 / stale=0 / missing=0`、`pub_fns_scanned=6440`，`python3 tools/check_doc_paths.py` 无漂移，七门槛读数沿用 `acd1bcda` 的同一代码树结果。
+- `functions/ipc` + `privileged/sync` + `privileged/idt` 批为文档定档，未改代码；审计维持 `INFO=350`、`matched=350 / stale=0 / missing=0`、`pub_fns_scanned=6440`，文档路径无漂移，七门槛沿用 `acd1bcda` 的同一代码树结果。
 - arch 批复跑七门槛全绿：`./ci/build.sh all` `Passed: 6 Failed: 0`、`make test-host` 1875 passed / 0 failed（254 套；内核套件 `ALL 180 TESTS PASSED (49 skipped)`）、`make test-kernel-host` 12 + 826 + 771 passed / 0 failed、`make -f Makefile.ci ci-rustdoc` 双架构 0 源码级 link 错误、`bash ci/audit.sh full` `AUDIT_RC=0`。首跑 full audit 在 `2c/6 rustfmt` 转红：删除 `tss_64bit` 后 `GdtEntryFlags` 尾部多留一个空行；清空行后 `cargo fmt --check` 通过，复跑 full audit 全绿。日志：`/tmp/dp4_arch_build_all.log`、`/tmp/dp4_arch_test_host.log`、`/tmp/dp4_arch_test_kernel_host.log`、`/tmp/dp4_arch_rustdoc.log`、`/tmp/dp4_arch_audit_full.log`（首跑 fmt 红）、`/tmp/dp4_arch_audit_full2.log`（复跑绿）。
 - privileged/driver 批复跑七门槛全绿：`./ci/build.sh all` `Passed: 6 Failed: 0`、`make test-host` 1875 passed / 0 failed、`make test-kernel-host` 12 + 826 + 771 passed / 0 failed、`make -f Makefile.ci ci-rustdoc` 双架构 0 源码级 link 错误、`bash ci/audit.sh full` `AUDIT_RC=0`。首跑 full audit 在 `0.5k/6 deadlock_matrix` 转红：删除 `UEFI.memory_map` 字段后，`scripts/lock_class_order.json` 与 `docs/explain/ref-lock-order.md` 仍登记该锁类，序表对账报「已无注册点」；同步删除两处条目后 `python3 scripts/audit_deadlock_matrix.py` 为 `违规 0 项`，复跑 full audit 全绿。日志：`/tmp/dp4_pdriver_build_all.log`、`/tmp/dp4_pdriver_test_host.log`、`/tmp/dp4_pdriver_test_kernel_host.log`、`/tmp/dp4_pdriver_rustdoc.log`、`/tmp/dp4_pdriver_audit_full.log`（首跑锁类对账红）、`/tmp/dp4_pdriver_audit_full2.log`（复跑绿）。
 - driver 批复跑七门槛全绿：`./ci/build.sh all` `Passed: 6 Failed: 0`、`make test-host` 1106 passed / 0 failed（141 套）、`make test-kernel-host` 12 + 826 + 771 passed / 0 failed、`make -f Makefile.ci ci-rustdoc` 双架构 0 源码级 link 错误、`bash ci/audit.sh full` `AUDIT_RC=0`；本轮未复现 FS 批的 clippy 与 EGFS 腿抖动。日志：`/tmp/dp4_driver_build_all.log`、`/tmp/dp4_driver_test_host.log`、`/tmp/dp4_driver_test_kernel_host.log`、`/tmp/dp4_driver_rustdoc.log`、`/tmp/dp4_driver_audit_full.log`。
