@@ -13,6 +13,8 @@
 
 use std::fs;
 
+use edgine::kernel::privileged::net::types::{FALLBACK_GATEWAY, FALLBACK_IPV4, FALLBACK_PREFIX};
+
 const TYPES_RS: &str = "../src/kernel/privileged/net/types.rs";
 const INIT_RS: &str = "../src/kernel/privileged/net/init.rs";
 
@@ -21,41 +23,16 @@ fn read(path: &str) -> String {
 }
 
 #[test]
-fn test_fallback_ipv4_constant_exported() {
-    let src = read(TYPES_RS);
-    assert!(
-        src.contains("pub const FALLBACK_IPV4"),
-        "FALLBACK_IPV4 未在 types.rs 导出"
-    );
-    assert!(
-        src.contains("pub const FALLBACK_PREFIX"),
-        "FALLBACK_PREFIX 未导出"
-    );
-    assert!(
-        src.contains("pub const FALLBACK_GATEWAY"),
-        "FALLBACK_GATEWAY 未导出"
-    );
-}
-
-#[test]
 fn test_fallback_values_match_qemu_default() {
-    let src = read(TYPES_RS);
-    // QEMU user-mode 默认 10.0.2.0/24, 客户端 10.0.2.15, 网关 10.0.2.2
-    assert!(
-        src.contains("FALLBACK_IPV4: [u8; 4] = [10, 0, 2, 15]"),
-        "FALLBACK_IPV4 值与 QEMU 默认不符: {}",
-        src.lines()
-            .find(|l| l.contains("FALLBACK_IPV4"))
-            .unwrap_or("")
-    );
-    assert!(
-        src.contains("FALLBACK_PREFIX: u8 = 24"),
-        "FALLBACK_PREFIX 不是 24"
-    );
-    assert!(
-        src.contains("FALLBACK_GATEWAY: [u8; 4] = [10, 0, 2, 2]"),
-        "FALLBACK_GATEWAY 值与 QEMU 默认不符"
-    );
+    // 行为面：直接读取导出的常量值，而不是在源码文本里匹配声明行。
+    // QEMU user-mode 默认 10.0.2.0/24，客户端 10.0.2.15，网关 10.0.2.2。
+    assert_eq!(FALLBACK_IPV4, [10, 0, 2, 15]);
+    assert_eq!(FALLBACK_PREFIX, 24);
+    assert_eq!(FALLBACK_GATEWAY, [10, 0, 2, 2]);
+
+    // 负控制：客户端地址不得等于网关，前缀不得落到 /32。
+    assert_ne!(FALLBACK_IPV4, FALLBACK_GATEWAY);
+    assert_ne!(FALLBACK_PREFIX, 32);
 }
 
 #[test]

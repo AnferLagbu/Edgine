@@ -16,6 +16,9 @@
 
 use std::fs;
 
+use edgine::kernel::privileged::config::MAX_OPEN_FILES;
+use edgine::kernel::privileged::proc::fd_table::{FIRST_USER_FD, FdTable, MAX_FDS_PER_PROCESS};
+
 fn privileged_fd_table_rs() -> String {
     let path = format!(
         "{}/../src/kernel/privileged/proc/fd_table.rs",
@@ -110,34 +113,94 @@ fn functions_fd_table_is_pure_reexport_shell() {
 }
 
 #[test]
-fn fd_table_alloc_uses_first_fit_strategy() {
-    // P1-I-01 验收: 分配策略是 first-fit 线性扫描 (0/1/2 保留给标准流)
-    let src = privileged_fd_table_rs();
-    assert!(
-        src.contains("for i in FIRST_USER_FD..MAX_FDS_PER_PROCESS"),
-        "P1-I-01: alloc_fd 必须 first-fit 线性扫描 (O(MAX_FDS_PER_PROCESS))"
+fn fd_table_alloc_first_fit_and_close_behavior() {
+    // 行为面：从 FIRST_USER_FD 起 first-fit；close 清槽；再分配复用最小空槽。
+    let table = FdTable::new();
+    assert_eq!(table.used_count(), 0);
+    assert_eq!(table.alloc_fd(100, false), Some(FIRST_USER_FD));
+    assert_eq!(table.alloc_fd(101, true), Some(FIRST_USER_FD + 1));
+    assert_eq!(table.used_count(), 2);
+
+    assert_eq!(table.get_handle_id(FIRST_USER_FD), Some(100));
+    assert_eq!(
+        table.get_entry(FIRST_USER_FD + 1),
+        Some((101, true)),
+        "get_entry 必须同时返回 handle_id 与 cloexec"
     );
-    // 新实现使用 u32::MAX 表示空闲 (OpenFile handle_id)
-    assert!(
-        src.contains("u32::MAX") || src.contains("== -1"),
-        "P1-I-01: alloc_fd 必检查 slot 空闲"
+    assert!(!table.is_cloexec(FIRST_USER_FD));
+    assert!(table.is_cloexec(FIRST_USER_FD + 1));
+
+    assert_eq!(table.close_fd(FIRST_USER_FD), Some(100));
+    assert_eq!(table.get_handle_id(FIRST_USER_FD), None);
+    assert_eq!(
+        table.close_fd(FIRST_USER_FD),
+        None,
+        "重复 close 必须返回 None"
     );
+    assert_eq!(table.used_count(), 1);
+
+    // first-fit：释放出的最小槽必须优先复用。
+    assert_eq!(table.alloc_fd(102, false), Some(FIRST_USER_FD));
+    assert_eq!(table.get_handle_id(FIRST_USER_FD), Some(102));
 }
 
 #[test]
-fn fd_table_close_zeros_slot() {
-    // P1-I-01 验收: close_fd 必清空 slot
-    let src = privileged_fd_table_rs();
-    let close_fn = src.find("pub fn close_fd").expect("close_fd not found");
-    let body_start = src[close_fn..].find('{').unwrap() + close_fn;
-    let body = &src[body_start..];
-    // 新实现使用 u32::MAX 表示空闲
-    assert!(
-        body.contains("u32::MAX") || body.contains("= -1"),
-        "P1-I-01: close_fd 必清空 slot"
+fn fd_table_alloc_is_bounded_by_nofile_limit() {
+    // 行为面：RLIMIT_NOFILE 默认 MAX_OPEN_FILES，分配不得越过该上界。
+    let table = FdTable::new();
+    for i in 0..(MAX_OPEN_FILES - FIRST_USER_FD) {
+        let handle = u32::try_from(i).expect("fd 序号必须适配 u32");
+        assert_eq!(
+            table.alloc_fd(handle, false),
+            Some(FIRST_USER_FD + i),
+            "第 {i} 个 fd 应按顺序分配"
+        );
+    }
+    assert_eq!(table.used_count(), MAX_OPEN_FILES - FIRST_USER_FD);
+    assert_eq!(
+        table.alloc_fd(9999, false),
+        None,
+        "达到 NOFILE 上限必须拒绝"
     );
-    assert!(
-        body.contains("local_fd >= MAX_FDS_PER_PROCESS"),
-        "P1-I-01: close_fd 必检查 local_fd 越界"
-    );
+    const {
+        assert!(
+            MAX_OPEN_FILES < MAX_FDS_PER_PROCESS,
+            "本用例依赖 NOFILE 小于表容量，若配置变更需同步调整断言"
+        );
+    }
+}
+
+#[test]
+fn fd_table_set_copy_and_init_behavior() {
+    // 行为面：set_fd_at 覆盖语义、copy_from 逐句柄回调、init 清空。
+    let src = FdTable::new();
+    assert_eq!(src.alloc_fd(7, false), Some(FIRST_USER_FD));
+    assert_eq!(src.alloc_fd(8, true), Some(FIRST_USER_FD + 1));
+
+    let dst = FdTable::new();
+    let mut seen = Vec::new();
+    dst.copy_from(&src, |handle| seen.push(handle));
+    assert_eq!(seen, vec![7, 8], "copy_from 必须对每个已占用句柄回调一次");
+    assert_eq!(dst.get_entry(FIRST_USER_FD), Some((7, false)));
+    assert_eq!(dst.get_entry(FIRST_USER_FD + 1), Some((8, true)));
+
+    // set_fd_at：空槽返回 None；已占用槽返回旧 handle_id。
+    assert_eq!(dst.set_fd_at(10, 42, false), None);
+    assert_eq!(dst.get_entry(10), Some((42, false)));
+    assert_eq!(dst.set_fd_at(10, 43, true), Some(42));
+    assert_eq!(dst.get_entry(10), Some((43, true)));
+    assert_eq!(dst.set_fd_at(MAX_FDS_PER_PROCESS, 1, false), None);
+
+    dst.init();
+    assert_eq!(dst.used_count(), 0);
+    assert_eq!(dst.get_all_fds(), Vec::new());
+}
+
+#[test]
+fn fd_table_user_count_lifecycle_behavior() {
+    // 行为面：CLONE_FILES 共享计数，最后一个持有者释放时返回 true。
+    let table = FdTable::new(); // 构造方是首个用户
+    table.add_user();
+    assert!(!table.release_user(), "仍有第二个用户时不得报告最后释放");
+    assert!(table.release_user(), "计数归零必须报告最后释放");
 }

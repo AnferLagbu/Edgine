@@ -14,6 +14,11 @@
 use std::fs;
 use std::path::PathBuf;
 
+use edgine::kernel::privileged::net::save::{
+    NET_SNAPSHOT_MAGIC, NET_SNAPSHOT_VERSION, NetSnapshot, SNAPSHOT_DNS_COUNT, SNAPSHOT_FD_COUNT,
+    clear, load, save,
+};
+
 fn repo_root() -> PathBuf {
     let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     manifest.parent().unwrap().to_path_buf()
@@ -40,73 +45,133 @@ fn save_module_exists() {
 }
 
 #[test]
-fn snapshot_fields_complete() {
-    let src = read_src("src/kernel/privileged/net/save.rs");
-    let required = [
-        "magic: u32",
-        "version: u32",
-        "mac: [u8; 6]",
-        "ip: [u8; 4]",
-        "prefix_len: u8",
-        "gateway: [u8; 4]",
-        "dns:",
-        "fd_types:",
-        "fd_handles:",
-        "net_ready: bool",
-        "net_configured: bool",
-        "sockets_initialized: bool",
-        "init_state: u8",
-        "checksum: u32",
-    ];
-    for f in required {
-        assert!(src.contains(f), "P2-I-44: NetSnapshot 缺少字段 `{f}`");
-    }
+fn snapshot_empty_defaults_and_layout_behavior() {
+    // 行为面：empty() 的全零/无效默认值，字段容量与公开常量一致。
+    let s = NetSnapshot::empty();
+    assert_eq!(s.magic, 0);
+    assert_eq!(s.version, 0);
+    assert_eq!(s.mac, [0u8; 6]);
+    assert_eq!(s.ip, [0u8; 4]);
+    assert_eq!(s.prefix_len, 0);
+    assert_eq!(s.gateway, [0u8; 4]);
+    assert_eq!(s.dns.len(), SNAPSHOT_DNS_COUNT);
+    assert_eq!(s.fd_types.len(), SNAPSHOT_FD_COUNT);
+    assert_eq!(s.fd_handles.len(), SNAPSHOT_FD_COUNT);
+    assert!(!s.net_ready);
+    assert!(!s.net_configured);
+    assert!(!s.sockets_initialized);
+    assert_eq!(s.init_state, 0);
+    assert_eq!(s.checksum, 0);
+    assert!(!s.is_valid(), "未 seal 的空快照不得通过校验");
 }
 
 #[test]
-fn snapshot_has_magic_and_version() {
-    let src = read_src("src/kernel/privileged/net/save.rs");
-    assert!(
-        src.contains("NET_SNAPSHOT_MAGIC") && src.contains("NET_SNAPSHOT_VERSION"),
-        "P2-I-44: 必须定义魔数与版本常量"
-    );
+fn seal_sets_magic_version_and_validates() {
+    // 行为面：seal 写入魔数/版本并刷新 checksum，is_valid 必须接受。
+    let mut s = NetSnapshot::empty();
+    s.mac = [0x52, 0x54, 0x00, 0x12, 0x34, 0x56];
+    s.ip = [10, 0, 2, 15];
+    s.prefix_len = 24;
+    s.gateway = [10, 0, 2, 2];
+    s.dns[0] = [8, 8, 8, 8];
+    s.fd_types[3] = 1;
+    s.fd_handles[3] = 77;
+    s.net_ready = true;
+    s.net_configured = true;
+    s.sockets_initialized = true;
+    s.init_state = 3;
+    s.seal();
+
+    assert_eq!(s.magic, NET_SNAPSHOT_MAGIC);
+    assert_eq!(s.version, NET_SNAPSHOT_VERSION);
+    assert_eq!(s.checksum, s.compute_checksum());
+    assert!(s.is_valid(), "seal 后的快照必须通过校验");
 }
 
 #[test]
-fn is_valid_distinguishes_sealed_vs_empty() {
-    let src = read_src("src/kernel/privileged/net/save.rs");
-    assert!(
-        src.contains("pub fn is_valid(&self) -> bool"),
-        "P2-I-44: NetSnapshot 必须有 is_valid 方法"
-    );
-    assert!(
-        src.contains("pub fn seal(&mut self)"),
-        "P2-I-44: NetSnapshot 必须有 seal 入口"
-    );
+fn checksum_detects_each_field_group_tampering() {
+    // 行为面：逐组篡改都必须被 is_valid 拒绝，恢复后重新通过。
+    let mut s = NetSnapshot::empty();
+    s.mac = [1, 2, 3, 4, 5, 6];
+    s.ip = [192, 168, 0, 1];
+    s.prefix_len = 24;
+    s.gateway = [192, 168, 0, 254];
+    s.dns[0] = [1, 1, 1, 1];
+    s.fd_types[3] = 1;
+    s.fd_handles[3] = 9;
+    s.net_ready = true;
+    s.init_state = 2;
+    s.seal();
+    assert!(s.is_valid());
+
+    s.mac[0] ^= 0xff;
+    assert!(!s.is_valid(), "MAC 篡改必须被发现");
+    s.mac[0] ^= 0xff;
+    assert!(s.is_valid());
+
+    s.ip[3] ^= 0xff;
+    assert!(!s.is_valid(), "IP 篡改必须被发现");
+    s.ip[3] ^= 0xff;
+
+    s.prefix_len ^= 0xff;
+    assert!(!s.is_valid(), "prefix_len 篡改必须被发现");
+    s.prefix_len ^= 0xff;
+
+    s.gateway[0] ^= 0xff;
+    assert!(!s.is_valid(), "gateway 篡改必须被发现");
+    s.gateway[0] ^= 0xff;
+
+    s.dns[0][0] ^= 0xff;
+    assert!(!s.is_valid(), "DNS 篡改必须被发现");
+    s.dns[0][0] ^= 0xff;
+
+    s.fd_types[3] ^= 0xff;
+    assert!(!s.is_valid(), "fd_types 篡改必须被发现");
+    s.fd_types[3] ^= 0xff;
+
+    s.fd_handles[3] ^= 0xffff_ffff;
+    assert!(!s.is_valid(), "fd_handles 篡改必须被发现");
+    s.fd_handles[3] ^= 0xffff_ffff;
+
+    s.net_ready = !s.net_ready;
+    assert!(!s.is_valid(), "net_ready 篡改必须被发现");
+    s.net_ready = !s.net_ready;
+
+    s.init_state ^= 0xff;
+    assert!(!s.is_valid(), "init_state 篡改必须被发现");
+    s.init_state ^= 0xff;
+
+    assert!(s.is_valid(), "全部字段恢复后必须重新通过");
 }
 
 #[test]
-fn checksum_catches_tampering() {
-    let src = read_src("src/kernel/privileged/net/save.rs");
-    assert!(
-        src.contains("compute_checksum"),
-        "P2-I-44: 必须实现 compute_checksum 用于篡改检测"
-    );
-    let test_block = src.rsplit_once("#[cfg(test)]").map_or("", |(_, b)| b);
-    assert!(
-        test_block.contains("fn tampering_breaks_checksum"),
-        "P2-I-44: 必须有 tampering_breaks_checksum 单元测试"
-    );
-}
+fn save_load_clear_roundtrip_behavior() {
+    // 行为面：全局快照经 save→load→clear 闭环；clear 后必须回到无效空态。
+    clear();
+    assert!(!load().is_valid(), "clear 后必须是无效空快照");
 
-#[test]
-fn save_load_roundtrip_unit() {
-    let src = read_src("src/kernel/privileged/net/save.rs");
-    let test_block = src.rsplit_once("#[cfg(test)]").map_or("", |(_, b)| b);
-    assert!(
-        test_block.contains("fn save_load_roundtrip"),
-        "P2-I-44: 必须有 save_load_roundtrip 单元测试"
-    );
+    save(|s| {
+        s.mac = [0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF];
+        s.ip = [172, 16, 0, 1];
+        s.prefix_len = 12;
+        s.gateway = [172, 16, 0, 254];
+        s.fd_types[5] = 2;
+        s.fd_handles[5] = 1234;
+        s.net_ready = true;
+    });
+
+    let got = load();
+    assert!(got.is_valid(), "save 必须写入已 seal 的快照");
+    assert_eq!(got.mac, [0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF]);
+    assert_eq!(got.ip, [172, 16, 0, 1]);
+    assert_eq!(got.prefix_len, 12);
+    assert_eq!(got.gateway, [172, 16, 0, 254]);
+    assert_eq!(got.fd_types[5], 2);
+    assert_eq!(got.fd_handles[5], 1234);
+    assert!(got.net_ready);
+
+    clear();
+    assert!(!load().is_valid(), "clear 必须复位全局快照");
 }
 
 #[test]
@@ -204,16 +269,6 @@ fn save_module_registered() {
     assert!(
         src.contains("pub mod save"),
         "P2-I-44: net/mod.rs 必须 pub mod save"
-    );
-}
-
-#[test]
-fn unit_tests_count() {
-    let src = read_src("src/kernel/privileged/net/save.rs");
-    let count = src.matches("#[test]").count();
-    assert!(
-        count >= 5,
-        "P2-I-44: save.rs 内置至少 5 个 #[test] 单元测试, 实测 {count}"
     );
 }
 

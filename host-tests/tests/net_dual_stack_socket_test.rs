@@ -14,8 +14,9 @@
 // R3-4 结构锁：本文件读取内核源码做形状/符号存在断言，不替代行为验证；行为面由内核单测、同文件运行时用例或 QEMU 集成测试承担。
 use std::fs;
 
+use edgine::kernel::privileged::net::socket_types::{Domain, SockType};
+
 const SM_FI_RS: &str = "../src/kernel/privileged/net/init/sm_fi.rs";
-const SOCKET_RS: &str = "../src/kernel/privileged/net/socket_types.rs";
 const SVC_SYSCALL_RS: &str = "../src/kernel/functions/net/syscall.rs";
 const FW_SYSCALL_RS: &str = "../src/kernel/privileged/net/syscall.rs";
 const SMOLTCP_IMPL_RS: &str = "../src/kernel/functions/net/smoltcp_impl.rs";
@@ -36,15 +37,23 @@ fn test_sm_socket_accepts_af_inet6() {
 
 #[test]
 fn test_domain_enum_has_inet6() {
-    let src = read(SOCKET_RS);
-    assert!(
-        src.contains("Inet6 = 10"),
-        "Domain 枚举缺 Inet6 = 10 (AF_INET6)"
-    );
-    assert!(
-        src.contains("10 => Some(Self::Inet6)"),
-        "Domain::from_i32 未映射 10 → Inet6"
-    );
+    // 行为面：AF_INET6=10 的枚举判别值与 from_i32 映射必须一致；
+    // 同时覆盖 AF_UNIX/AF_INET 与未知值负控制。
+    assert_eq!(Domain::Unix as i32, 1);
+    assert_eq!(Domain::Inet as i32, 2);
+    assert_eq!(Domain::Inet6 as i32, 10);
+    assert_eq!(Domain::from_i32(1), Some(Domain::Unix));
+    assert_eq!(Domain::from_i32(2), Some(Domain::Inet));
+    assert_eq!(Domain::from_i32(10), Some(Domain::Inet6));
+    assert_eq!(Domain::from_i32(0), None);
+    assert_eq!(Domain::from_i32(3), None);
+
+    // socket 类型判别值同样按 Linux ABI 固定，避免双栈改动误移位。
+    assert_eq!(SockType::Stream as i32, 1);
+    assert_eq!(SockType::Dgram as i32, 2);
+    assert_eq!(SockType::from_i32(1), Some(SockType::Stream));
+    assert_eq!(SockType::from_i32(2), Some(SockType::Dgram));
+    assert_eq!(SockType::from_i32(3), None);
 }
 
 #[test]

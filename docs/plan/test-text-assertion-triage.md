@@ -1,12 +1,12 @@
 # R3-4 测试文本断言分诊
 日期：2026-12-09
 ## 口径
-本表只统计 **host-tests 直接读取 `src/kernel` 源码** 的断言点：`read_to_string` / `include_str!` 调用点前后窗口内出现 `src/kernel`、`../../src` 或 `../src/kernel`。CI/构建脚本源码读取另属门禁结构锁，不在本表。按此口径当前为 **80 文件 / 139 处**；里程碑报告中的 91/146 含更宽的文件面（脚本、构建与用户态源码），二者不是同一集合。
-- 总文件：**80**，总读取点：**139**
-- 混合（同文件另有 `edgine::` 运行时行为用例）：**19**
-- 纯结构锁（无运行时内核调用，靠源码形状/符号存在）：**61**
+本表只统计 **host-tests 直接读取 `src/kernel` 源码** 的断言点：`read_to_string` / `include_str!` 调用点前后窗口内出现 `src/kernel`、`../../src` 或 `../src/kernel`。CI/构建脚本源码读取另属门禁结构锁，不在本表。按此口径当前为 **79 文件 / 138 处**（DP-5 首批行为化后；原 80/139 见下方“DP-5 首批行为化”）；里程碑报告中的 91/146 含更宽的文件面（脚本、构建与用户态源码），二者不是同一集合。
+- 总文件：**79**，总读取点：**138**
+- 混合（同文件另有 `edgine::` 运行时行为用例）：**24**
+- 纯结构锁（无运行时内核调用，靠源码形状/符号存在）：**55**
 - 本轮补 `R3-4 结构锁` 用途标记：**35** 个此前未在头部说明用途的文件；其余 45 个已有“结构锁/静态契约/源码文本”等等价说明。
-- 本轮补行为用例：**1** 个（`td10_utime_stime_test::test_in_kern_toggle_round_trip_behavior` 直接调用 `proc_set_in_kern` / `proc_get_in_kern` 验证标记往返）。
+- DP-5 首批行为化：**6** 个文件，**22** 条行为用例；保留 **37** 条结构锁（用途与替代证据见下节）。
 ## 判据
 - **结构锁保留**：防实现被悄悄删除、改名或接线被拆；断言对象是源码形状，不承担逻辑正确性。
 - **混合文件**：结构锁之外另有调用真实内核 API 的行为用例，结构锁只补“接线未断”。
@@ -40,7 +40,7 @@
 | `test_runner_init_test.rs` | 4 | 4 | 结构锁 |
 | `arch_isr_debug_removed_test.rs` | 3 | 8 | 结构锁 |
 | `egfs_trait_abstract_test.rs` | 3 | 3 | 结构锁 |
-| `fd_table_extraction_test.rs` | 3 | 7 | 结构锁 |
+| `fd_table_extraction_test.rs` | 3 | 9 | 混合（结构锁+行为） |
 | `page_fault_vma_flags_test.rs` | 3 | 3 | 结构锁 |
 | `feature_attr_minimal_test.rs` | 2 | 3 | 结构锁 |
 | `lockdep_low_overhead_test.rs` | 2 | 8 | 结构锁 |
@@ -59,7 +59,7 @@
 | `aarch64_low_identity_split_test.rs` | 1 | 3 | 结构锁 |
 | `aarch64_pa_va_conversion_unify_test.rs` | 1 | 7 | 结构锁 |
 | `ci_uefi_boot_leg_test.rs` | 1 | 6 | 结构锁 |
-| `dhcp_fallback_const_test.rs` | 1 | 5 | 结构锁 |
+| `dhcp_fallback_const_test.rs` | 1 | 4 | 混合（结构锁+行为） |
 | `dhcp_policy_test.rs` | 1 | 14 | 结构锁 |
 | `dns_dual_stack_test.rs` | 1 | 5 | 结构锁 |
 | `eevdf_btreemap_bench_test.rs` | 1 | 3 | 结构锁 |
@@ -68,9 +68,8 @@
 | `kpti_x86_user_table_test.rs` | 1 | 13 | 结构锁 |
 | `mm_refcount_lifecycle_test.rs` | 1 | 7 | 结构锁 |
 | `mmap_no_mm_fail_closed_test.rs` | 1 | 2 | 结构锁 |
-| `net_dual_stack_socket_test.rs` | 1 | 6 | 结构锁 |
-| `net_ipv6_addr_test.rs` | 1 | 7 | 结构锁 |
-| `net_snapshot_test.rs` | 1 | 15 | 结构锁 |
+| `net_dual_stack_socket_test.rs` | 1 | 6 | 混合（结构锁+行为） |
+| `net_snapshot_test.rs` | 1 | 11 | 混合（结构锁+行为） |
 | `net_sockaddr_in6_test.rs` | 1 | 6 | 结构锁 |
 | `net_tx_drop_observability_test.rs` | 1 | 4 | 结构锁 |
 | `numa_alloc_wiring_test.rs` | 1 | 3 | 结构锁 |
@@ -86,7 +85,7 @@
 | `smoltcp_integration_runtime_test.rs` | 1 | 9 | 结构锁 |
 | `smoltcp_vendored_test.rs` | 1 | 3 | 结构锁 |
 | `socket_multicast_membership_test.rs` | 1 | 13 | 结构锁 |
-| `socket_wait_queue_test.rs` | 1 | 24 | 结构锁 |
+| `socket_wait_queue_test.rs` | 1 | 23 | 混合（结构锁+行为） |
 | `td09_log_sink_test.rs` | 1 | 11 | 结构锁 |
 | `td11_12_13_klog_cleanup_test.rs` | 1 | 7 | 结构锁 |
 | `td15_fd_numeric_space_retired_test.rs` | 1 | 3 | 结构锁 |
@@ -95,10 +94,25 @@
 | `userptr_copy_contract_test.rs` | 1 | 7 | 结构锁 |
 | `virtio_net_arch_unify_test.rs` | 1 | 2 | 结构锁 |
 
+## DP-5 首批行为化（2026-12-11）
+
+首批复核推翻了“未发现 host 可执行高价值遗漏”的旧结论：以下 6 个文件的结构锁可直接调用真实内核 API，不需要块设备、裸机异常入口或 QEMU 时序。已改为行为断言，共 **22 条行为用例 / 37 条保留结构锁**。
+
+| 文件 | 行为化前 | 行为化后 | 保留结构锁的用途与替代证据 |
+|---|---|---|---|
+| `net_ipv6_addr_test.rs` | 7 条纯源码断言 | 6 条行为用例，读取点 1→0 | 无保留；类型存在由编译期导入保证，构造/判定/CIDR/端点均由行为覆盖 |
+| `socket_wait_queue_test.rs` | 22 条中 4 条纯源码行为契约 | 23 条，6 条行为 / 17 条结构锁 | 保留：模块注册、`poll_network` 的 `try_wake` 与锁内 collect/锁外 unblock 顺序、`sm_fi` 阻塞循环、deadline sweep、sockopt ABI；替代证据：`wait_queue.rs` 内联单测 + QEMU 网络 e2e |
+| `net_snapshot_test.rs` | 13 条纯源码 | 11 条，4 条行为 / 7 条结构锁 | 保留：`save` 模块注册、`net_save`/`net_restore` 接线、`NET_SNAPSHOT_LOCK` 独立锁、`SNAPSHOT_FD_COUNT` 与 `MAX_SM_FD` 单一来源；替代证据：QEMU 快照/恢复集成路径 |
+| `fd_table_extraction_test.rs` | 7 条纯源码 | 9 条，4 条行为 / 5 条结构锁 | 保留：`FdTable` 归属 privileged、`#![deny(unsafe_code)]`、functions 纯 re-export、process 本地引用、IrqSpinLock 依赖；替代证据：编译期模块边界 + `ci/audit.sh full` 的 0 unsafe 检查 |
+| `dhcp_fallback_const_test.rs` | 5 条纯源码 | 4 条，1 条行为 / 3 条结构锁 | 保留：`net/init.rs` fallback 分支引用常量、旧硬编码已消失、常量注释标注 QEMU 来源；替代证据：QEMU user-mode 网络默认 10.0.2.0/24 启动路径 |
+| `net_dual_stack_socket_test.rs` | 6 条纯源码 | 6 条，1 条行为 / 5 条结构锁 | 保留：`sm_socket` 接受 AF_INET6、functions bind/connect family 分流、`raw_read_sockaddr_in6` 28 字节、`smoltcp_impl` sockaddr 转换与接收缓冲；替代证据：QEMU 双栈 socket e2e + 内核内联单测 |
+
+行为化判据：断言对象是**可观察的返回值/状态迁移/负控制**，不是“源码里出现了某个字符串”。例如 `FdTable` 的 first-fit、close 清槽、NOFILE 上界、`copy_from` 逐句柄回调均直接执行；`NetSnapshot` 的 `seal`/篡改检测/`save→load→clear` 均直接调用真实入口。保留的结构锁只承担“接线未被拆/归属未被搬走”，不承担逻辑正确性。
+
 ## 高风险候选复核
 - `dhcp_policy_test.rs`：13 个用例全为源码文本，但 `src/kernel/functions/net/dhcp_policy.rs` 的 `#[cfg(test)]` 已覆盖 Idle/Discovering/Requesting/Bound T1/T2/Failed 全分支与默认配置；host 侧保留接线锁，不重复造策略镜像。
 - `page_fault_vma_flags_test.rs`：3 个用例全为源码文本；`handle_page_fault` 依赖 `MmStruct`、用户页表与裸机异常入口，host 不可直接调用；I-27 行为由 QEMU 缺页路径承担。本文件继续锁“先查 VMA、不得硬编码 RWX”的形状。
 - `ext2_test.rs`：已有 `Ext2SuperBlock::from_bytes` 真实解析行为用例；`utimensat` 落盘路径因无块设备 mock 只能锁源码接线，完整挂载读写由 QEMU 集成测试承担。报告“ext2 无行为测试”的旧结论已被该解析用例部分推翻，剩余缺口登记为已知限制。
 
 ## 结论
-分诊完成：80 个文件全部有明确分类与用途标记；19 个混合文件的行为面已在同一文件内，61 个纯结构锁依赖内核单测或 QEMU 行为证据。未发现需要“把结构锁改成行为断言”且 host 可执行的高价值遗漏；`ext2/exfat` 的挂载级行为缺口保留为已知限制，不在本轮用文本断言冒充行为验证。
+分诊完成：79 个文件全部有明确分类与用途标记；24 个混合文件的行为面已在同一文件内，55 个纯结构锁依赖内核单测或 QEMU 行为证据。**原结论“未发现需要把结构锁改成行为断言且 host 可执行的高价值遗漏”已被 DP-5 首批推翻**：`net_ipv6_addr`、`socket_wait_queue`、`net_snapshot`、`fd_table_extraction`、`dhcp_fallback_const`、`net_dual_stack_socket` 均可直接行为化，已补 22 条行为用例。剩余 55 个纯结构锁不能沿用旧结论直接收口，下一步须按“host 可调用性”逐文件二次复核；`ext2/exfat` 的挂载级行为缺口仍保留为已知限制。

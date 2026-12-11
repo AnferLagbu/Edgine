@@ -11,6 +11,12 @@
 use std::fs;
 use std::path::PathBuf;
 
+use edgine::kernel::privileged::net::slots::MAX_SLOTS;
+use edgine::kernel::privileged::net::wait_queue::{
+    SOCKET_WAIT_QUEUES, SocketWaitQueue, WAITER_ACCEPT, WAITER_CONNECT, WAITER_READ, WAITER_SLOTS,
+    WAITER_WRITE, WakeReason,
+};
+
 fn repo_root() -> PathBuf {
     let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     manifest.parent().unwrap().to_path_buf()
@@ -51,11 +57,20 @@ fn socket_wait_queue_exposes_required_api() {
 }
 
 #[test]
-fn wake_reason_distinguishes_three_states() {
-    let src = read_src("src/kernel/privileged/net/wait_queue.rs");
-    let variants = ["Readable", "Writable", "Closed"];
-    for v in variants {
-        assert!(src.contains(v), "P2-I-41: WakeReason 缺少变体 {v}");
+fn wake_reason_roundtrip_covers_all_states() {
+    // 行为面：五种 WakeReason 经 try_wake/last_reason 往返，覆盖 READ/WRITE
+    // 之外的 ACCEPT/CONNECT 新方向，避免只靠源码变体名存在。
+    let q = SocketWaitQueue::new();
+    for reason in [
+        WakeReason::Readable,
+        WakeReason::Writable,
+        WakeReason::Closed,
+        WakeReason::AcceptReady,
+        WakeReason::ConnectDone,
+    ] {
+        assert!(q.mark_waiting(), "每次唤醒前必须重新标记 pending");
+        assert!(q.try_wake(reason), "pending 状态下 try_wake 必须成功");
+        assert_eq!(q.last_reason(), Some(reason), "唤醒原因必须原样保留");
     }
 }
 
@@ -122,6 +137,15 @@ fn socket_wait_queue_table_sized_by_max_sm_fd() {
         src.contains("self.queues.get(fd)"),
         "P5a/D10: get() 应基于切片自动判界"
     );
+}
+
+#[test]
+fn wait_queue_table_lookup_bounds_behavior() {
+    // 行为面：全局表按 MAX_SLOTS 定长，首/末槽可取，越界与 usize::MAX 返回 None。
+    assert!(SOCKET_WAIT_QUEUES.get(0).is_some());
+    assert!(SOCKET_WAIT_QUEUES.get(MAX_SLOTS - 1).is_some());
+    assert!(SOCKET_WAIT_QUEUES.get(MAX_SLOTS).is_none());
+    assert!(SOCKET_WAIT_QUEUES.get(usize::MAX).is_none());
 }
 
 #[test]
@@ -204,28 +228,38 @@ fn wait_queue_uses_irqspinlock_not_spin() {
 }
 
 #[test]
-fn unit_tests_inside_wait_queue_module() {
-    let src = read_src("src/kernel/privileged/net/wait_queue.rs");
-    let test_count = src.matches("#[test]").count();
-    assert!(
-        test_count >= 4,
-        "P2-I-41: wait_queue.rs 内置至少 4 个 #[test] 单元测试, 实测 {test_count}"
-    );
+fn deadline_collect_expired_behavior() {
+    // 行为面：死线到点采集与方向无关；无死线 (0) 不采；remove 清死线。
+    let q = SocketWaitQueue::new();
+    let mut out = [0u32; WAITER_SLOTS];
+    assert!(q.add_waiter(20, WAITER_READ, 1_000));
+    assert!(q.add_waiter(21, WAITER_WRITE, 2_000));
+    assert!(q.add_waiter(22, WAITER_ACCEPT, 0));
+
+    assert_eq!(q.collect_expired(999, &mut out), 0, "未到点不得唤醒");
+    assert_eq!(q.collect_expired(1_000, &mut out), 1, "到点含等号");
+    assert_eq!(out[0], 20);
+    assert_eq!(q.collect_expired(2_500, &mut out), 2, "多等待者同时到点");
+    assert_eq!(q.collect_expired(2_500, &mut out), 2, "采集必须非破坏");
+
+    q.remove_waiter(20);
+    assert_eq!(q.collect_expired(2_500, &mut out), 1, "摘除后死线必须清空");
+    assert_eq!(out[0], 21);
 }
 
 #[test]
 fn wake_without_pending_does_not_count() {
-    let src = read_src("src/kernel/privileged/net/wait_queue.rs");
-    // 行为契约: try_wake 无人等待时 wake_count 不递增
-    let test_block = src.rsplit_once("#[cfg(test)]").map_or("", |(_, b)| b);
-    assert!(
-        test_block.contains("fn wake_without_waiter_is_noop"),
-        "P2-I-41: 必须存在 'wake_without_waiter_is_noop' 单元测试"
-    );
-    assert!(
-        test_block.contains("fn multiple_wake_increments_count"),
-        "P2-I-41: 必须存在 'multiple_wake_increments_count' 单元测试"
-    );
+    // 行为面负控制：无人等待时 try_wake 不计数、不写 reason；
+    // mark_waiting 后才计数。原用例只检查内核模块内测试名存在，未验证行为。
+    let q = SocketWaitQueue::new();
+    assert!(!q.try_wake(WakeReason::Writable), "无等待者必须返回 false");
+    assert_eq!(q.wake_count(), 0, "无等待者不得累计 wake");
+    assert_eq!(q.last_reason(), None, "无等待者不得写入 reason");
+
+    assert!(q.mark_waiting());
+    assert!(q.try_wake(WakeReason::Writable));
+    assert_eq!(q.wake_count(), 1);
+    assert_eq!(q.last_reason(), Some(WakeReason::Writable));
 }
 
 // ============================================================================
@@ -233,53 +267,54 @@ fn wake_without_pending_does_not_count() {
 // ============================================================================
 
 #[test]
-fn wait_queue_exposes_multi_waiter_api() {
-    let src = read_src("src/kernel/privileged/net/wait_queue.rs");
-    for sig in [
-        "pub fn add_waiter",
-        "pub fn remove_waiter",
-        "pub fn collect_waiters",
-    ] {
-        assert!(
-            src.contains(sig),
-            "P5b: SocketWaitQueue 缺少多等待者 API `{sig}`"
-        );
-    }
-    // 定长多槽 + 方向位 (取代 P5a 的单 waiter_pid).
-    for marker in [
-        "pub const WAITER_SLOTS",
-        "pub const WAITER_READ",
-        "pub const WAITER_WRITE",
-        "waiter_pid: [AtomicU32; WAITER_SLOTS]",
-        "waiter_want: [AtomicU8; WAITER_SLOTS]",
-    ] {
-        assert!(
-            src.contains(marker),
-            "P5b: wait_queue 缺少多等待者建模 `{marker}`"
-        );
-    }
+fn multi_waiter_api_behavior() {
+    // 行为面：多等待者按方向过滤、同 pid 幂等更新、remove 后清槽。
+    let q = SocketWaitQueue::new();
+    let mut out = [0u32; WAITER_SLOTS];
+    assert!(q.add_waiter(41, WAITER_READ, 0));
+    assert!(q.add_waiter(42, WAITER_WRITE, 0));
+
+    assert_eq!(q.collect_waiters(WAITER_READ, &mut out), 1);
+    assert_eq!(out[0], 41);
+    assert_eq!(q.collect_waiters(WAITER_WRITE, &mut out), 1);
+    assert_eq!(out[0], 42);
+
+    // 非破坏采集：连续两次采集都返回同一等待者。
+    assert_eq!(q.collect_waiters(WAITER_WRITE, &mut out), 1);
+    assert_eq!(q.collect_waiters(WAITER_WRITE, &mut out), 1);
+
+    // 同 pid 幂等更新方向，不重复占槽。
+    assert!(q.add_waiter(41, WAITER_WRITE, 0));
+    assert_eq!(q.collect_waiters(WAITER_READ, &mut out), 0);
+    assert_eq!(q.collect_waiters(WAITER_WRITE, &mut out), 2);
+
+    q.remove_waiter(41);
+    assert_eq!(q.collect_waiters(WAITER_WRITE, &mut out), 1);
+    assert_eq!(out[0], 42);
 }
 
 #[test]
-fn collect_waiters_is_non_destructive() {
-    // 丢失唤醒自愈的根基: collect_waiters 只读 (load), 不清槽; 等待者由消费者
-    // 成功返回时自行 remove_waiter 自摘. 若 collect 误用 swap 清槽会被电平重扫漏唤醒.
-    let src = read_src("src/kernel/privileged/net/wait_queue.rs");
-    let start = src
-        .find("pub fn collect_waiters")
-        .expect("P5b: 缺 collect_waiters");
-    let end = src[start..]
-        .find("pub fn collect_expired")
-        .map_or(src.len(), |i| start + i);
-    let body = &src[start..end];
+fn waiter_capacity_and_accept_connect_directions() {
+    // 行为面：ACCEPT/CONNECT 与 READ/WRITE 同构；槽满后新 pid 拒绝。
+    let q = SocketWaitQueue::new();
+    let mut out = [0u32; WAITER_SLOTS];
+    let slot_count = u32::try_from(WAITER_SLOTS).expect("WAITER_SLOTS 必须适配 u32");
+    for i in 0..slot_count {
+        assert!(q.add_waiter(i + 1, WAITER_READ, 0), "第 {i} 个等待者应入槽");
+    }
     assert!(
-        body.contains(".load("),
-        "P5b: collect_waiters 应基于只读 load 采集"
+        !q.add_waiter(1_000, WAITER_READ, 0),
+        "超过 WAITER_SLOTS 必须拒绝"
     );
-    assert!(
-        !body.contains(".swap("),
-        "P5b: collect_waiters 必须非破坏 (不得 swap 清槽), 否则丢唤醒无法自愈"
-    );
+
+    let q2 = SocketWaitQueue::new();
+    assert!(q2.add_waiter(11, WAITER_ACCEPT, 0));
+    assert!(q2.add_waiter(12, WAITER_CONNECT, 0));
+    assert_eq!(q2.collect_waiters(WAITER_ACCEPT, &mut out), 1);
+    assert_eq!(out[0], 11);
+    assert_eq!(q2.collect_waiters(WAITER_CONNECT, &mut out), 1);
+    assert_eq!(out[0], 12);
+    assert_eq!(q2.collect_waiters(WAITER_READ, &mut out), 0);
 }
 
 #[test]
