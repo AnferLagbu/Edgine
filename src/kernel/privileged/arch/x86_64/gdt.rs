@@ -195,13 +195,6 @@ impl Granularity {
     pub const fn data_32bit() -> Self {
         Self(Self::PAGE_GRANULARITY | Self::SIZE_32BIT)
     }
-
-    /// 创建 TSS 粒度 (字节粒度, 64-bit)
-    #[inline]
-    #[must_use]
-    pub const fn tss_64bit() -> Self {
-        Self(Self::LONG_MODE)
-    }
 }
 
 // ============================================================================

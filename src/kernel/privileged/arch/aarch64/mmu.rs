@@ -28,7 +28,6 @@ const PT_AF: u64 = 1 << 10; // Access Flag
 const PT_ATTR_NORMAL: u64 = (0b0100 << 2) | (0b0100 << 8); // 普通内存, 内/外 WBWA 缓存策略
 const PT_ATTR_DEVICE: u64 = 0; // Device-nGnRnE memory (AttrIndx=0, MAIR[0]=0x44)
 const PT_AP_EL1_RW: u64 = 0 << 6; // EL1 read/write
-const PT_AP_ALL_RW: u64 = 1 << 6; // EL1+EL0 read/write
 
 const L2_BLOCK_SIZE: u64 = 0x20_0000; // 2MB (4KB 粒度下的 L2 块)
 
@@ -800,24 +799,6 @@ pub fn describe_ap(descriptor: u64) -> &'static str {
         0b11 => "EL1 RO, EL0 RO",
         _ => "unknown",
     }
-}
-
-/// 创建用户态可读写的页表条目 (使用 `PT_AP_ALL_RW`)
-#[must_use]
-pub fn make_user_rw_entry(phys_addr: u64, attr: u64) -> u64 {
-    phys_addr | PT_TYPE_BLOCK | PT_AF | attr | PT_AP_ALL_RW
-}
-
-/// 创建内核态可读写的页表条目 (使用 `PT_AP_EL1_RW`)
-#[must_use]
-pub fn make_kernel_rw_entry(phys_addr: u64, attr: u64) -> u64 {
-    phys_addr | PT_TYPE_BLOCK | PT_AF | attr | PT_AP_EL1_RW
-}
-
-/// 创建用户态只读的页表条目
-#[must_use]
-pub fn make_user_ro_entry(phys_addr: u64, attr: u64) -> u64 {
-    phys_addr | PT_TYPE_BLOCK | PT_AF | attr | 0x3 << 6 // AP_EL1_RO | AP_EL0_RO
 }
 
 /// 诊断页表条目权限

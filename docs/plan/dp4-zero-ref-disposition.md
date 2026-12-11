@@ -1,6 +1,6 @@
 # DP-4 零引用公开面逐项处置（分批）
 
-> 状态：**进行中**。2026-12-11 完成台账对账、首批删除、高风险 50 项裁定、`functions/fs` 余量批次与 `functions/driver` 余量批次；当前 `INFO=362`：高风险 35 项 R、`functions/fs` 71 项 R、`functions/driver` 69 项 R、其他模块 187 项待逐项处置；DP-4 仍为 `[ ]`。
+> 状态：**进行中**。2026-12-11 完成台账对账、首批删除、高风险 50 项裁定、`functions/fs` 余量批次、`functions/driver` 余量批次与 `privileged/arch` 余量批次；当前 `INFO=356`：高风险 35 项 R、`functions/fs` 71 项 R、`functions/driver` 69 项 R、`privileged/arch` 38 项 R、其他模块 143 项待逐项处置；DP-4 仍为 `[ ]`。
 
 ## 1. 读数对账
 
@@ -32,6 +32,15 @@ R3-2 收口时台账记 `INFO=395`，本轮以 `python3 scripts/audit_unwired_pu
 - `INFO`：366 → **362**；`pub_fns_scanned`：6456 → 6452。
 - B-6 区块：366 → **362** 行（移除 4 条），`matched=362 / stale=0 / missing=0`。
 - 余量：**187 项**（= 362 − 高风险 35 − FS R 71 − driver R 69），尚未逐项处置。
+
+### 1.3 `privileged/arch` 批后读数
+
+`privileged/arch` 原审计面 44 项。本批删除 6 项（`aarch64/mmu.rs` 3 项纯算术构造器、`x86_64/apic.rs` 2 项重复 LINT 包装、`x86_64/gdt.rs` 1 项与 TSS 语义不符的构造器），余 38 项全部定档为 R。删除前后读数：
+
+- `INFO`：362 → **356**；`pub_fns_scanned`：6452 → **6446**。
+- arch 审计面：44 → **38**（`shadow_stack` 3、`aarch64/mmu` 5、`aarch64/timer` 2、`aarch64/gic` 4、`x86_64/gdt` 1、`x86_64/apic` 15、`x86_64/acpi` 2、`x86_64/ioapic` 6）。
+- B-6 区块：362 → **356** 行（移除 6 条），`matched=356 / stale=0 / missing=0`。
+- 余量：**143 项**（= 356 − 高风险 35 − FS R 71 − driver R 69 − arch R 38），尚未逐项处置。
 
 ## 2. 判据与边界
 
@@ -211,20 +220,48 @@ R1 声明正则 `pub(?:\([^)]+\))?` 本就把 `pub(crate)` 计入；降级不改
 
 计数校验：以旧基线 `/tmp/dp4_fs_audit2.json` 的 driver 73 项逐名对照，73/73 均落入 6.1/6.2，无遗漏；6.1 的 4 项 + 6.2 的 69 项 = 73 项。69 项全部为 R，未使用「未来预留」笼统表述，每项均给出触发条件与责任模块。
 
-## 7. 余量与下一批
+## 7. `privileged/arch` 余量处置（44 项）
 
-- 当前 362 项 = 高风险剩余 35 项（第 4 节 `R`）+ `functions/fs` 剩余 71 项（第 5.2 节）+ `functions/driver` 剩余 69 项（第 6.2 节）+ 其他模块 187 项。
-- 187 项按模块集中面继续推进，优先 `privileged/arch`（44 项）、`privileged/driver`（22 项）、`privileged/mm`（16 项）、`privileged/proc`（15 项）、`privileged/freg`（14 项）；具体以最新审计 JSON 的模块分布为准。
+### 7.1 本批删除（6 项）
+
+| # | 条目 | 数量 | 判据 | 级联 / 说明 |
+|---:|---|---:|---|---|
+| 1 | `aarch64/mmu.rs::{make_user_rw_entry,make_kernel_rw_entry,make_user_ro_entry}` | 3 | 纯算术页表条目构造器，仓内零调用；真实映射路径由 `MmuArch` / 静态页表按 descriptor 位直接拼装，三个函数没有形成独立抽象 | 删除后私有常量 `PT_AP_ALL_RW` 失去唯一读者，一并删除；`PT_AP_EL1_RW` 仍被内核静态映射使用 |
+| 2 | `x86_64/apic.rs::{configure_lint0,configure_lint1}` | 2 | 与 `unmask_lint0` / `unmask_lint1` 函数体逐字相同（仅文档不同），属重复包装；LINT0/LINT1 初始化在 `init()` 中直接写 LVT，仓内零调用 | 只删重复入口，保留 `mask_lint0/1` 与 `unmask_lint0/1` 一对读写面 |
+| 3 | `x86_64/gdt.rs::tss_64bit` | 1 | `Granularity::tss_64bit` 零调用；TSS 描述符由 `GdtEntry::tss_low` 构造，且该函数明确把 `granularity_limit_high` 置 0（TSS 不使用粒度位），本构造器与 TSS 语义不符 | 删除避免误导；`Granularity::{code_64bit,data_32bit}` 仍在使用 |
+
+删除前逐项 `rg -w` 复核，均非 `#[no_mangle]`、非 trait impl、非顶层 `pub use` 导出；删除后 `cargo check` 暴露的 `PT_AP_ALL_RW` 失去读者属本批级联，已同步清除；`INFO` 由 362 降至 **356**，`pub_fns_scanned` 由 6452 降至 **6446**，arch 审计面 44 → 38，`HIGH=0`。
+
+### 7.2 保留 R（38 项）
+
+| # | 模块 / 条目 | 数量 | 触发条件与责任面 |
+|---:|---|---:|---|
+| 1 | `shadow_stack.rs::{set_ssp,is_ssp_valid,alloc_kernel_shadow_stack}` | 3 | 触发：CET/SSP 影子栈启用、影子栈有效性校验与内核影子栈分配；高风险 50 项已裁定 R，CET 路线图（ISSUE-SRC-001 / ISSUE-SRC-018）未收敛，删除会让安全面入口消失。责任：arch/shadow_stack + mm |
+| 2 | `aarch64/mmu.rs::{write_ttbr0,tlbi_vaae1,tlbi_vmalle1,allows_el0_access,diagnose_permission}` | 5 | 触发：KPTI/用户页表切换、TLB shootdown、缺页权限诊断；前三个是 TTBR0 写入与 VA/VMALL 失效的硬件原语，后两个是页表描述符权限诊断面。责任：arch/aarch64 mmu |
+| 3 | `aarch64/timer.rs::{set_compare,set_timeout_ms}` | 2 | 触发：hrtimer/oneshot deadline；`set_compare` 是 `CNTP_CVAL_EL0` 绝对比较值原语，`set_timeout_ms` 是 `set_timer + enable` 的毫秒封装。责任：arch/aarch64 timer + clockevent |
+| 4 | `aarch64/gic.rs::{is_ppi,set_spi_pending,configure_spi_edge,is_spi_pending}` | 4 | 触发：设备 SPI 诊断、SPI 电平/边沿配置、EGDF IRQ 路由；`is_ppi` 是 PPI 范围谓词，`is_spi_pending` 读 GICD 状态，`set_spi_pending` / `configure_spi_edge` 已在高风险 50 项裁定 R。责任：arch/aarch64 gic + egdf |
+| 5 | `x86_64/gdt.rs::get_gdt_table` | 1 | 触发：GDT dump / 调试器读取；函数注释自述调试用途，属 unsafe 调试访问器，不是生产路径的空壳。责任：arch/x86_64 gdt |
+| 6 | `x86_64/apic.rs::{get_version,selftest_nmi_self,mask_lint0,mask_lint1,unmask_lint0,unmask_lint1,apic_read_isr,apic_read_tmr,apic_read_irr,apic_is_in_isr,apic_is_level_triggered,send_ipi_level,broadcast_ipi_level,icr_level,icr_broadcast}` | 15 | 触发：NMI/LINT 路由、APIC 状态诊断、level-triggered IPI；`get_version` 是版本探针，`selftest_nmi_self` 已在风险表裁定 R，LINT mask/unmask 是运行时重配置面，ISR/TMR/IRR 读与 ISR/触发模式查询是中断诊断面，`send_ipi_level` / `broadcast_ipi_level` / `icr_*` 是 level IPI 与 ICR 常量面。责任：arch/x86_64 apic + timer |
+| 7 | `x86_64/acpi.rs::{get_ap,get_dmar_host_addr_width}` | 2 | 触发：AP 启动信息查询、IOMMU/VT-d DMA 地址宽度；`get_ap` 属 AP 信息访问器族（`get_ap_list` / `get_ap_count` 在用），`get_dmar_host_addr_width` 属已解析 DMAR 数据的消费面。责任：arch/x86_64 acpi + pci/dma |
+| 8 | `x86_64/ioapic.rs::{get_max_irq,set_irq_level,set_id,get_arbitration_id,delivery_lowest,delivery_init}` | 6 | 触发：多 IOAPIC 路由与诊断、legacy 单 IOAPIC API、APIC 投递模式；`get_max_irq` 是多 IOAPIC 跨度诊断，`set_irq_level` / `set_id` / `get_arbitration_id` 是单 IOAPIC 兼容面（GSI 主路径与 `*_on` 面仍在），`delivery_lowest` / `delivery_init` 是投递模式常量。责任：arch/x86_64 ioapic + acpi |
+
+计数校验：以 arch 44 项清单逐名对照，44/44 均落入 7.1/7.2，无遗漏；7.1 的 6 项 + 7.2 的 38 项 = 44 项。38 项全部为 R，每项均给出触发条件与责任模块；未使用「未来预留」笼统表述。
+
+## 8. 余量与下一批
+
+- 当前 356 项 = 高风险剩余 35 项（第 4 节 `R`）+ `functions/fs` 剩余 71 项（第 5.2 节）+ `functions/driver` 剩余 69 项（第 6.2 节）+ `privileged/arch` 剩余 38 项（第 7.2 节）+ 其他模块 143 项。
+- 143 项按模块集中面继续推进，优先 `privileged/driver`（22 项）、`privileged/mm`（16 项）、`privileged/proc`（15 项）、`privileged/freg`（14 项）；其余 `functions/ipc`、`privileged/sync`、`privileged/idt`、`privileged/pci`、`functions/sgeg`、`privileged/cpu`、`privileged/dma`、`functions/net`、`privileged/sgeg` 等按最新审计 JSON 的模块分布排序。
 - 每个条目仍按 `W/D/R` 三态落表；`V` 不再作为候选。删除前必须逐项过 `rg -w` + `#[no_mangle]` / trait / re-export 三查。
 
-## 8. 验证
+## 9. 验证
 
-- `python3 scripts/audit_unwired_pub_fn.py --json`：`INFO=362`，台账 `matched=362 / stale=0 / missing=0`；`HIGH=0`。
+- `python3 scripts/audit_unwired_pub_fn.py --json`：`INFO=356`，台账 `matched=356 / stale=0 / missing=0`；`HIGH=0`，`pub_fns_scanned=6446`。
 - `./ci/build.sh all`：`BUILD_ALL_RC=0`，双架构链接与 host 门禁通过。
 - `make test-host`：`TEST_HOST_RC=0`，0 warning / 0 error，内核测试套件 `ALL 180 TESTS PASSED (49 skipped)`。
 - `make test-kernel-host`：`TEST_KERNEL_HOST_RC=0`，12 + 826 + 771 项全通过。
 - `make -f Makefile.ci ci-rustdoc`：`RUSTDOC_RC=0`，双架构 0 源码级 link 错误 / 0 私有项链接。
 - `bash ci/audit.sh full`：`AUDIT_RC=0`，full 档全部腿通过（含双架构 check、clippy/fmt、核心审计、Lockbud、QEMU/P-62 与 D5 EGFS 磁盘腿）。
+- arch 批复跑七门槛全绿：`./ci/build.sh all` `Passed: 6 Failed: 0`、`make test-host` 1875 passed / 0 failed（254 套；内核套件 `ALL 180 TESTS PASSED (49 skipped)`）、`make test-kernel-host` 12 + 826 + 771 passed / 0 failed、`make -f Makefile.ci ci-rustdoc` 双架构 0 源码级 link 错误、`bash ci/audit.sh full` `AUDIT_RC=0`。首跑 full audit 在 `2c/6 rustfmt` 转红：删除 `tss_64bit` 后 `GdtEntryFlags` 尾部多留一个空行；清空行后 `cargo fmt --check` 通过，复跑 full audit 全绿。日志：`/tmp/dp4_arch_build_all.log`、`/tmp/dp4_arch_test_host.log`、`/tmp/dp4_arch_test_kernel_host.log`、`/tmp/dp4_arch_rustdoc.log`、`/tmp/dp4_arch_audit_full.log`（首跑 fmt 红）、`/tmp/dp4_arch_audit_full2.log`（复跑绿）。
 - driver 批复跑七门槛全绿：`./ci/build.sh all` `Passed: 6 Failed: 0`、`make test-host` 1106 passed / 0 failed（141 套）、`make test-kernel-host` 12 + 826 + 771 passed / 0 failed、`make -f Makefile.ci ci-rustdoc` 双架构 0 源码级 link 错误、`bash ci/audit.sh full` `AUDIT_RC=0`；本轮未复现 FS 批的 clippy 与 EGFS 腿抖动。日志：`/tmp/dp4_driver_build_all.log`、`/tmp/dp4_driver_test_host.log`、`/tmp/dp4_driver_test_kernel_host.log`、`/tmp/dp4_driver_rustdoc.log`、`/tmp/dp4_driver_audit_full.log`。
 - FS 批首跑 full audit 在 `2/6 clippy pedantic` 转红：删除 `FLOCK_OPS` 计数副作用后，`sys_flock` 被 `must_use_candidate` 点名；补 `#[must_use]` 后单跑 x86_64 clippy `CLIPPY_RC=0`，复跑 full audit `AUDIT_RC=0`。日志：`/tmp/dp4_fs_audit_full.log`（首跑红）、`/tmp/dp4_fs_audit_full2.log`（复跑绿）。
 - 首轮 full audit 在 D5 aarch64 EGFS 二启腿偶发红：`scripts/aarch64_egfs_disk_boot_test.sh` 的 `boot_once` 只等到 `[SWROOT] PASS` 就杀 QEMU，而 `dev_mount()` 在其后才打印 `[DEVMNT] PASS`，读数依赖串口刷新时序。已把三相终态改为 `[DEVMNT] PASS`，并把 `[DEVMNT] FAIL` 纳入提前失败收尾；同步更新 `host-tests/tests/ci_aarch64_egfs_disk_leg_test.rs` 的形状锁。连续 3 次单独复跑均 `RC=0`，随后 full audit `AUDIT_RC=0`。

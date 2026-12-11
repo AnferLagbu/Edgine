@@ -451,20 +451,6 @@ pub extern "C" fn apic_broadcast_ipi(vector: u8) {
 // LVT 配置 API
 // ============================================================================
 
-/// 配置 LVT LINT0 为指定投递模式
-pub fn configure_lint0(mode: u32) {
-    if is_initialized() {
-        apic_write(APIC_LVT_LINT0, mode);
-    }
-}
-
-/// 配置 LVT LINT1 为指定投递模式
-pub fn configure_lint1(mode: u32) {
-    if is_initialized() {
-        apic_write(APIC_LVT_LINT1, mode);
-    }
-}
-
 /// 获取 Fixed 投递模式常量
 #[must_use]
 pub fn delivery_fixed() -> u32 {
