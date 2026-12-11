@@ -14,6 +14,7 @@
 //!
 //! 判定口径: fail-closed —— 源文件缺失、形状不匹配一律 panic.
 
+use edgine::kernel::privileged::userptr::{UserReadPtr, UserRefMut, UserWritePtr};
 use std::fs;
 
 const USERPTR_RS: &str = "../src/kernel/privileged/userptr.rs";
@@ -67,6 +68,25 @@ fn test_no_user_va_slice_in_userptr() {
         src.contains("copy_from_user") && src.contains("copy_to_user"),
         "userptr.rs 跨页形态必须经 copy_*_user 拷入/拷出"
     );
+}
+
+/// 构造入口必须 fail-closed: NULL、回绕、超界、typed 未对齐都不得产出窗口.
+#[test]
+fn checked_windows_fail_closed_on_invalid_ranges() {
+    assert!(UserReadPtr::checked_new(core::ptr::null(), 1).is_none());
+    assert!(UserWritePtr::checked_new(core::ptr::null_mut(), 1).is_none());
+    assert!(UserReadPtr::checked_new(0x1000 as *const u8, usize::MAX).is_none());
+    assert!(UserWritePtr::checked_new(0x1000 as *mut u8, usize::MAX).is_none());
+    assert!(UserRefMut::<u64>::checked_new(core::ptr::null_mut()).is_none());
+    assert!(UserRefMut::<u64>::checked_new(0x1001 as *mut u64).is_none());
+
+    // 零长度 window 只在非 NULL 时成立; commit(0) 必须成功且不触碰用户内存.
+    let read = UserReadPtr::checked_new(0x1000 as *const u8, 0).expect("零长度合法指针");
+    assert!(read.is_empty());
+    assert_eq!(read.len(), 0);
+    assert!(!read.is_null());
+    let write = UserWritePtr::checked_new(0x1000 as *mut u8, 0).expect("零长度合法指针");
+    assert!(write.commit(0));
 }
 
 /// 单页快路径必须先行: 页内判据 + pin 先于暂存分配 (`try_reserve_exact`).

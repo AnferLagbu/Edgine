@@ -9,6 +9,10 @@
 const SIGNAL: &str = include_str!("../../src/kernel/privileged/proc/signal.rs");
 const USER_PROC: &str = include_str!("../../src/kernel/privileged/proc/user_proc.rs");
 
+use edgine::kernel::privileged::proc::signal::{
+    SIGRETURN_TRAMPOLINE, SIGRETURN_TRAMPOLINE_ADDR, SIGRETURN_TRAMPOLINE_SIZE,
+};
+
 #[test]
 fn sigreturn_trampoline_has_fixed_executable_page() {
     assert!(
@@ -26,6 +30,25 @@ fn sigreturn_trampoline_has_fixed_executable_page() {
     assert!(
         !USER_PROC.contains("PageFlags::PRESENT | PageFlags::USER | PageFlags::WRITABLE"),
         "跳板页不得映射为可写"
+    );
+}
+
+#[test]
+fn trampoline_code_matches_syscall_abi() {
+    // 跳板不是“有个固定地址”就算数: 机器码必须是真的 rt_sigreturn 序列.
+    assert_eq!(SIGRETURN_TRAMPOLINE_ADDR, 0x0050_0000);
+    assert_eq!(SIGRETURN_TRAMPOLINE_SIZE, SIGRETURN_TRAMPOLINE.len());
+    #[cfg(target_arch = "x86_64")]
+    assert_eq!(
+        SIGRETURN_TRAMPOLINE,
+        [0xB8, 0x0F, 0x00, 0x00, 0x00, 0x0F, 0x05],
+        "x86_64 跳板必须是 mov eax,15; syscall"
+    );
+    #[cfg(target_arch = "aarch64")]
+    assert_eq!(
+        SIGRETURN_TRAMPOLINE,
+        [0x68, 0x11, 0x80, 0xD2, 0x01, 0x00, 0x00, 0xD4],
+        "aarch64 跳板必须是 movz x8,#139; svc #0"
     );
 }
 

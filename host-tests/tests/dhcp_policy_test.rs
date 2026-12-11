@@ -10,7 +10,12 @@
 //! 注意: 本测试不依赖 `kernel_test` feature, 通过 `path` 引用 edgine
 //! 的 functions/net 公共 API, 验证 trait 设计契约.
 
-// R3-4 结构锁：本文件读取内核源码做形状/符号存在断言，不替代行为验证；行为面由内核单测、同文件运行时用例或 QEMU 集成测试承担。
+// R3-4 混合：结构锁只锁 trait/接线/内部状态形状；策略决策与默认配置由真实
+// `DefaultDhcpPolicy` API 行为覆盖。
+use edgine::kernel::functions::net::dhcp_policy::{
+    DefaultDhcpPolicy, DhcpAction, DhcpPolicy, DhcpPolicyConfig,
+};
+use edgine::kernel::privileged::net::iface_trait::{DhcpState, Ipv4Addr, NetConfig};
 use std::fs;
 use std::path::Path;
 
@@ -79,15 +84,81 @@ fn test_dhcp_policy_decide_signature() {
 
 #[test]
 fn test_default_policy_config_matches_rfc_2131() {
-    // 验证默认配置符合 RFC 2131 §4.4.5: T1=50%, T2=87.5%
-    let content = read(POLICY_RS);
-    assert!(content.contains("max_retries: 4"), "默认 max_retries = 4");
-    assert!(content.contains("renew_t1_ratio: 5000"), "默认 T1 = 50%");
-    assert!(content.contains("renew_t2_ratio: 8750"), "默认 T2 = 87.5%");
-    assert!(
-        content.contains("fallback_to_static: true"),
-        "默认 fallback 开启"
+    // 直接读真实默认配置: 4 次重试 + RFC 2131 §4.4.5 的 T1=50% / T2=87.5%.
+    let cfg = DhcpPolicyConfig::default();
+    assert_eq!(cfg.max_retries, 4, "默认 max_retries = 4");
+    assert_eq!(cfg.renew_t1_ratio, 5000, "默认 T1 = 50%");
+    assert_eq!(cfg.renew_t2_ratio, 8750, "默认 T2 = 87.5%");
+    assert!(cfg.fallback_to_static, "默认 fallback 开启");
+}
+
+#[test]
+fn test_default_policy_decisions_match_rfc_2131() {
+    let policy = DefaultDhcpPolicy;
+    let cfg = DhcpPolicyConfig::default();
+    let net = NetConfig::empty();
+
+    // Idle / 重试未耗尽 / 重试耗尽且无静态地址.
+    assert_eq!(
+        policy.decide(DhcpState::Idle, &net, cfg, 0, 0, 0),
+        DhcpAction::Continue
     );
+    assert_eq!(
+        policy.decide(DhcpState::Discovering, &net, cfg, 3, 0, 0),
+        DhcpAction::Continue
+    );
+    assert_eq!(
+        policy.decide(DhcpState::Discovering, &net, cfg, 4, 0, 0),
+        DhcpAction::GiveUp
+    );
+
+    // 失败且配置了静态地址 -> 回退到该地址.
+    let mut with_static = NetConfig::empty();
+    with_static.static_ipv4 = Some([10, 0, 2, 15]);
+    assert_eq!(
+        policy.decide(DhcpState::Failed, &with_static, cfg, 0, 0, 0),
+        DhcpAction::FallbackToStatic(Ipv4Addr::from_octets([10, 0, 2, 15]))
+    );
+
+    // Bound: T1 前 Continue, T1..T2 与 T2 后都触发 Renew, 租期未知不续约.
+    let bound = DhcpState::Bound {
+        ipv4: [10, 0, 2, 15],
+        lease_expires_at: 0,
+    };
+    assert_eq!(
+        policy.decide(bound, &net, cfg, 0, 4_999, 10_000),
+        DhcpAction::Continue
+    );
+    assert_eq!(
+        policy.decide(bound, &net, cfg, 0, 5_000, 10_000),
+        DhcpAction::Renew
+    );
+    assert_eq!(
+        policy.decide(bound, &net, cfg, 0, 9_000, 10_000),
+        DhcpAction::Renew
+    );
+    assert_eq!(
+        policy.decide(bound, &net, cfg, 0, u64::MAX, 0),
+        DhcpAction::Continue
+    );
+    assert_eq!(
+        policy.decide(
+            DhcpState::Renewing {
+                ipv4: [10, 0, 2, 15]
+            },
+            &net,
+            cfg,
+            0,
+            0,
+            10_000
+        ),
+        DhcpAction::Continue
+    );
+
+    // 纯函数: 相同输入重复调用得到相同结果.
+    let first = policy.decide(bound, &with_static, cfg, 0, 6_000, 10_000);
+    let second = policy.decide(bound, &with_static, cfg, 0, 6_000, 10_000);
+    assert_eq!(first, second);
 }
 
 #[test]
