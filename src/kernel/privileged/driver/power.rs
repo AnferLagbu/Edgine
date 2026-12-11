@@ -69,28 +69,6 @@ impl CpuIdleState {
             _ => Self::C0Running,
         }
     }
-
-    /// 进入该 C-state 的预期延迟 (微秒)
-    #[must_use]
-    pub fn latency_us(self) -> u32 {
-        match self {
-            Self::C0Running => 0,
-            Self::C1Halt => 1,
-            Self::C2DeepHalt => 50,
-            Self::C3Sleep => 500,
-        }
-    }
-
-    /// 该 C-state 的功耗节省比例 (0-100)
-    #[must_use]
-    pub fn power_saving(self) -> u32 {
-        match self {
-            Self::C0Running => 0,
-            Self::C1Halt => 40,
-            Self::C2DeepHalt => 70,
-            Self::C3Sleep => 90,
-        }
-    }
 }
 
 /// Per-CPU 空闲统计

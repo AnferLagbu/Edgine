@@ -1,6 +1,6 @@
 # DP-4 零引用公开面逐项处置（分批）
 
-> 状态：**进行中**。2026-12-11 完成台账对账、首批删除、高风险 50 项裁定、`functions/fs` 余量批次、`functions/driver` 余量批次与 `privileged/arch` 余量批次；当前 `INFO=356`：高风险 35 项 R、`functions/fs` 71 项 R、`functions/driver` 69 项 R、`privileged/arch` 38 项 R、其他模块 143 项待逐项处置；DP-4 仍为 `[ ]`。
+> 状态：**进行中**。2026-12-11 完成台账对账、首批删除、高风险 50 项裁定、`functions/fs` 余量批次、`functions/driver` 余量批次、`privileged/arch` 余量批次与 `privileged/driver` 余量批次；当前 `INFO=351`：高风险 35 项 R、`functions/fs` 71 项 R、`functions/driver` 69 项 R、`privileged/arch` 38 项 R、`privileged/driver` 17 项 R、其他模块 121 项待逐项处置；DP-4 仍为 `[ ]`。
 
 ## 1. 读数对账
 
@@ -41,6 +41,15 @@ R3-2 收口时台账记 `INFO=395`，本轮以 `python3 scripts/audit_unwired_pu
 - arch 审计面：44 → **38**（`shadow_stack` 3、`aarch64/mmu` 5、`aarch64/timer` 2、`aarch64/gic` 4、`x86_64/gdt` 1、`x86_64/apic` 15、`x86_64/acpi` 2、`x86_64/ioapic` 6）。
 - B-6 区块：362 → **356** 行（移除 6 条），`matched=356 / stale=0 / missing=0`。
 - 余量：**143 项**（= 356 − 高风险 35 − FS R 71 − driver R 69 − arch R 38），尚未逐项处置。
+
+### 1.4 `privileged/driver` 批后读数
+
+`privileged/driver` 原审计面 22 项。本批删除 5 项（`power.rs` 2 项 C-state 元数据查表、`uefi.rs` 3 项空状态/重复便利入口），余 17 项全部定档为 R。删除前后读数：
+
+- `INFO`：356 → **351**；`pub_fns_scanned`：6446 → **6441**。
+- `privileged/driver` 审计面：22 → **17**。
+- B-6 区块：356 → **351** 行（移除 5 条），`matched=351 / stale=0 / missing=0`。
+- 余量：**121 项**（= 351 − 高风险 35 − FS R 71 − driver R 69 − arch R 38 − privileged/driver R 17），尚未逐项处置。
 
 ## 2. 判据与边界
 
@@ -247,21 +256,50 @@ R1 声明正则 `pub(?:\([^)]+\))?` 本就把 `pub(crate)` 计入；降级不改
 
 计数校验：以 arch 44 项清单逐名对照，44/44 均落入 7.1/7.2，无遗漏；7.1 的 6 项 + 7.2 的 38 项 = 44 项。38 项全部为 R，每项均给出触发条件与责任模块；未使用「未来预留」笼统表述。
 
-## 8. 余量与下一批
+## 8. `privileged/driver` 余量处置（22 项）
 
-- 当前 356 项 = 高风险剩余 35 项（第 4 节 `R`）+ `functions/fs` 剩余 71 项（第 5.2 节）+ `functions/driver` 剩余 69 项（第 6.2 节）+ `privileged/arch` 剩余 38 项（第 7.2 节）+ 其他模块 143 项。
-- 143 项按模块集中面继续推进，优先 `privileged/driver`（22 项）、`privileged/mm`（16 项）、`privileged/proc`（15 项）、`privileged/freg`（14 项）；其余 `functions/ipc`、`privileged/sync`、`privileged/idt`、`privileged/pci`、`functions/sgeg`、`privileged/cpu`、`privileged/dma`、`functions/net`、`privileged/sgeg` 等按最新审计 JSON 的模块分布排序。
+### 8.1 本批删除（5 项）
+
+| # | 条目 | 数量 | 判据 | 级联 / 说明 |
+|---:|---|---:|---|---|
+| 1 | `power.rs::{latency_us,power_saving}` | 2 | `CpuIdleState` 的纯元数据查表，仓内零调用；C-state 选择主路径走 `from_u32` / `select_cstate`，两个方法与硬件操作、策略判定均无耦合 | 只删两个查表方法；`CpuIdleState` 枚举与选择逻辑保留 |
+| 2 | `uefi.rs::{set_memory_map,get_memory_map}` | 2 | 内存映射字段无写入方也无读取方：`memory_map` 只在构造时初始化为空，两个访问器零调用，属空状态对 | 删除两个访问器与私有 `memory_map` 字段/初始化行；同步删除 `scripts/lock_class_order.json` 与 `docs/explain/ref-lock-order.md` 的 `UEFI.memory_map` 锁类；`EfiMemoryDescriptor` 类型仍在，供 functions 层 re-export 与后续 UEFI ABI 使用 |
+| 3 | `uefi.rs::variable_count` | 1 | 仓内零调用；与 `list_variables().len()` 等价，是重复便利入口 | 删除；变量枚举仍走 `list_variables()` |
+
+删除前逐项 `rg -w` 复核，均非 `#[no_mangle]`、非 trait impl、非顶层 `pub use` 导出；`uefi.rs` 的字段级联删除后双架构构建 0 源码 warning；`INFO` 由 356 降至 **351**，`pub_fns_scanned` 由 6446 降至 **6441**，privileged/driver 审计面 22 → 17，`HIGH=0`。
+
+### 8.2 保留 R（17 项）
+
+| # | 模块 / 条目 | 数量 | 触发条件与责任面 |
+|---:|---|---:|---|
+| 1 | `bus/pci.rs::pci_scan` | 1 | 触发：PCI 总线重扫描/热插拔诊断；函数遍历 `scan_all_buses()` 并逐设备打日志，是枚举结果的诊断导出面，不替代 `pci::init()` 主路径。历史 B-6 已登记为潜在删候选但未获授权，本批不翻案。责任：driver/bus + privileged/pci |
+| 2 | `display/framebuffer.rs::scroll_rows_up` | 1 | 触发：需要原地搬移像素行的显示路径；该原语是读+写 MMIO 搬移，真机 UC 显存上很慢，图形控制台已改用 RAM 文本网格 + 写-only 重绘，历史 B-6 明确「只登记不删」。责任：driver/display + framebuffer |
+| 3 | `infra.rs::{inw,outw}` | 2 | 触发：x86 PIO 设备的 16 位端口读写；两者是 `in`/`out` 指令原语，仓内没有 Arch trait 等价方法，属硬件规范完整性面。责任：driver/infra |
+| 4 | `mod.rs::list_devices` | 1 | 触发：EGDF 设备注册表 dump / 诊断命令；函数只做分类格式化，不参与 probe 或数据路径。责任：driver 核心 + EGDF |
+| 5 | `net/e1000_io.rs::{ims,tx_head,rx_ctl,tx_ctl}` | 4 | 触发：e1000 中断掩码、TX 头指针、RX/TX 控制寄存器诊断；历史 B-6 已按「寄存器读探针 / 硬件规范完整性面」保留、待接诊断导出。责任：driver/net + e1000 |
+| 6 | `power.rs::{ondemand_check,register_notifier,pm_subsystem,pm_is_initialized}` | 4 | 触发：ondemand governor 的调度 tick 钩子、挂起通知器注册、PM 全局状态查询；`ondemand_check` 注释已写明应由调度器 tick 调用但尚未接线，`suspend_prepare` 已有通知器消费面。责任：driver/power + scheduler |
+| 7 | `storage/mod.rs::xhci_read_trb` | 1 | 触发：xHCI Transfer Ring 的 TRB 回读/错误恢复；与在用的 `xhci_write_trb` 成对，当前传输提交只需写面，回读留给恢复与诊断。责任：driver/storage + xhci |
+| 8 | `uefi.rs::set_gop_mode` | 1 | 触发：引导交接把 GOP 模式写入 UEFI 子系统；`get_gop_mode()` 已被 `uefi_syscall` 消费，但生产写入方尚未接线，删 setter 会让该读取路径永久为空。责任：driver/uefi + 引导交接 |
+| 9 | `virtio/mod.rs::{set_status,read_config64}` | 2 | 触发：virtio MMIO 原始状态写入与 64 位设备配置读取；状态机主路径走 `ack`/`features_ok`/`driver_ok`/`reset`，`read_config32` 已用于 net/blk，`set_status` 与 `read_config64` 是规范完整性面。责任：driver/virtio |
+
+计数校验：以 privileged/driver 22 项清单逐名对照，22/22 均落入 8.1/8.2，无遗漏；8.1 的 5 项 + 8.2 的 17 项 = 22 项。17 项全部为 R，每项均给出触发条件与责任模块。
+
+## 9. 余量与下一批
+
+- 当前 351 项 = 高风险剩余 35 项（第 4 节 `R`）+ `functions/fs` 剩余 71 项（第 5.2 节）+ `functions/driver` 剩余 69 项（第 6.2 节）+ `privileged/arch` 剩余 38 项（第 7.2 节）+ `privileged/driver` 剩余 17 项（第 8.2 节）+ 其他模块 121 项。
+- 121 项按模块集中面继续推进，优先 `privileged/mm`（16 项）、`privileged/proc`（15 项）、`privileged/freg`（14 项）；其余 `functions/ipc`、`privileged/sync`、`privileged/idt`、`privileged/pci`、`functions/sgeg`、`privileged/cpu`、`privileged/dma`、`functions/net`、`privileged/sgeg` 等按最新审计 JSON 的模块分布排序。
 - 每个条目仍按 `W/D/R` 三态落表；`V` 不再作为候选。删除前必须逐项过 `rg -w` + `#[no_mangle]` / trait / re-export 三查。
 
-## 9. 验证
+## 10. 验证
 
-- `python3 scripts/audit_unwired_pub_fn.py --json`：`INFO=356`，台账 `matched=356 / stale=0 / missing=0`；`HIGH=0`，`pub_fns_scanned=6446`。
+- `python3 scripts/audit_unwired_pub_fn.py --json`：`INFO=351`，台账 `matched=351 / stale=0 / missing=0`；`HIGH=0`，`pub_fns_scanned=6441`。
 - `./ci/build.sh all`：`BUILD_ALL_RC=0`，双架构链接与 host 门禁通过。
-- `make test-host`：`TEST_HOST_RC=0`，0 warning / 0 error，内核测试套件 `ALL 180 TESTS PASSED (49 skipped)`。
+- `make test-host`：`TEST_HOST_RC=0`，1875 passed / 0 failed（254 套），内核测试套件 `ALL 180 TESTS PASSED (49 skipped)`。
 - `make test-kernel-host`：`TEST_KERNEL_HOST_RC=0`，12 + 826 + 771 项全通过。
 - `make -f Makefile.ci ci-rustdoc`：`RUSTDOC_RC=0`，双架构 0 源码级 link 错误 / 0 私有项链接。
 - `bash ci/audit.sh full`：`AUDIT_RC=0`，full 档全部腿通过（含双架构 check、clippy/fmt、核心审计、Lockbud、QEMU/P-62 与 D5 EGFS 磁盘腿）。
 - arch 批复跑七门槛全绿：`./ci/build.sh all` `Passed: 6 Failed: 0`、`make test-host` 1875 passed / 0 failed（254 套；内核套件 `ALL 180 TESTS PASSED (49 skipped)`）、`make test-kernel-host` 12 + 826 + 771 passed / 0 failed、`make -f Makefile.ci ci-rustdoc` 双架构 0 源码级 link 错误、`bash ci/audit.sh full` `AUDIT_RC=0`。首跑 full audit 在 `2c/6 rustfmt` 转红：删除 `tss_64bit` 后 `GdtEntryFlags` 尾部多留一个空行；清空行后 `cargo fmt --check` 通过，复跑 full audit 全绿。日志：`/tmp/dp4_arch_build_all.log`、`/tmp/dp4_arch_test_host.log`、`/tmp/dp4_arch_test_kernel_host.log`、`/tmp/dp4_arch_rustdoc.log`、`/tmp/dp4_arch_audit_full.log`（首跑 fmt 红）、`/tmp/dp4_arch_audit_full2.log`（复跑绿）。
+- privileged/driver 批复跑七门槛全绿：`./ci/build.sh all` `Passed: 6 Failed: 0`、`make test-host` 1875 passed / 0 failed、`make test-kernel-host` 12 + 826 + 771 passed / 0 failed、`make -f Makefile.ci ci-rustdoc` 双架构 0 源码级 link 错误、`bash ci/audit.sh full` `AUDIT_RC=0`。首跑 full audit 在 `0.5k/6 deadlock_matrix` 转红：删除 `UEFI.memory_map` 字段后，`scripts/lock_class_order.json` 与 `docs/explain/ref-lock-order.md` 仍登记该锁类，序表对账报「已无注册点」；同步删除两处条目后 `python3 scripts/audit_deadlock_matrix.py` 为 `违规 0 项`，复跑 full audit 全绿。日志：`/tmp/dp4_pdriver_build_all.log`、`/tmp/dp4_pdriver_test_host.log`、`/tmp/dp4_pdriver_test_kernel_host.log`、`/tmp/dp4_pdriver_rustdoc.log`、`/tmp/dp4_pdriver_audit_full.log`（首跑锁类对账红）、`/tmp/dp4_pdriver_audit_full2.log`（复跑绿）。
 - driver 批复跑七门槛全绿：`./ci/build.sh all` `Passed: 6 Failed: 0`、`make test-host` 1106 passed / 0 failed（141 套）、`make test-kernel-host` 12 + 826 + 771 passed / 0 failed、`make -f Makefile.ci ci-rustdoc` 双架构 0 源码级 link 错误、`bash ci/audit.sh full` `AUDIT_RC=0`；本轮未复现 FS 批的 clippy 与 EGFS 腿抖动。日志：`/tmp/dp4_driver_build_all.log`、`/tmp/dp4_driver_test_host.log`、`/tmp/dp4_driver_test_kernel_host.log`、`/tmp/dp4_driver_rustdoc.log`、`/tmp/dp4_driver_audit_full.log`。
 - FS 批首跑 full audit 在 `2/6 clippy pedantic` 转红：删除 `FLOCK_OPS` 计数副作用后，`sys_flock` 被 `must_use_candidate` 点名；补 `#[must_use]` 后单跑 x86_64 clippy `CLIPPY_RC=0`，复跑 full audit `AUDIT_RC=0`。日志：`/tmp/dp4_fs_audit_full.log`（首跑红）、`/tmp/dp4_fs_audit_full2.log`（复跑绿）。
 - 首轮 full audit 在 D5 aarch64 EGFS 二启腿偶发红：`scripts/aarch64_egfs_disk_boot_test.sh` 的 `boot_once` 只等到 `[SWROOT] PASS` 就杀 QEMU，而 `dev_mount()` 在其后才打印 `[DEVMNT] PASS`，读数依赖串口刷新时序。已把三相终态改为 `[DEVMNT] PASS`，并把 `[DEVMNT] FAIL` 纳入提前失败收尾；同步更新 `host-tests/tests/ci_aarch64_egfs_disk_leg_test.rs` 的形状锁。连续 3 次单独复跑均 `RC=0`，随后 full audit `AUDIT_RC=0`。

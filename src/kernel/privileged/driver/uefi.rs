@@ -339,8 +339,6 @@ pub struct UefiSubsystem {
     gop_mode: IrqSpinLock<Option<EfiGopModeInfo>>,
     /// UEFI 变量存储 (软件模拟)
     variables: IrqSpinLock<Vec<EfiVariable>>,
-    /// 内存映射
-    memory_map: IrqSpinLock<Vec<EfiMemoryDescriptor>>,
     /// 是否已初始化
     initialized: AtomicBool,
     /// 是否有 UEFI 固件
@@ -370,7 +368,6 @@ impl UefiSubsystem {
             // 可被 ICF 折叠同址使该标签不可单独尽信; 命名后由 lockdep 按真名消除歧义; 非 lockdep 构建零成本).
             gop_mode: IrqSpinLock::named_lazy("UEFI.gop_mode", None),
             variables: IrqSpinLock::named_lazy("UEFI.variables", Vec::new()),
-            memory_map: IrqSpinLock::named_lazy("UEFI.memory_map", Vec::new()),
             initialized: AtomicBool::new(false),
             has_uefi: AtomicBool::new(false),
         }
@@ -626,16 +623,6 @@ impl UefiSubsystem {
         *self.gop_mode.lock()
     }
 
-    /// 设置内存映射
-    pub fn set_memory_map(&self, map: Vec<EfiMemoryDescriptor>) {
-        *self.memory_map.lock() = map;
-    }
-
-    /// 获取内存映射
-    pub fn get_memory_map(&self) -> Vec<EfiMemoryDescriptor> {
-        self.memory_map.lock().clone()
-    }
-
     /// 是否有 UEFI 固件
     pub fn has_uefi(&self) -> bool {
         self.has_uefi.load(Ordering::Acquire)
@@ -644,11 +631,6 @@ impl UefiSubsystem {
     /// 是否已初始化
     pub fn is_initialized(&self) -> bool {
         self.initialized.load(Ordering::Acquire)
-    }
-
-    /// 获取变量数量
-    pub fn variable_count(&self) -> usize {
-        self.variables.lock().len()
     }
 }
 
