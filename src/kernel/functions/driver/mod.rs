@@ -40,7 +40,6 @@
 /// ACPI 电源管理安全代理 (x86_64; aarch64 走 FDT)
 pub mod acpi;
 pub mod char;
-pub mod firmware;
 /// T24: E1000 网卡驱动 (functions 层安全逻辑)
 pub mod net;
 /// D5: 电源管理安全封装

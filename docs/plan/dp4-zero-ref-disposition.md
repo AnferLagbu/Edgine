@@ -1,6 +1,6 @@
 # DP-4 零引用公开面逐项处置（分批）
 
-> 状态：**进行中**。2026-12-11 完成台账对账、首批删除、高风险 50 项裁定与 `functions/fs` 余量批次；当前 `INFO=366`：高风险 35 项 R、`functions/fs` 71 项 R、其他模块 260 项待逐项处置；DP-4 仍为 `[ ]`。
+> 状态：**进行中**。2026-12-11 完成台账对账、首批删除、高风险 50 项裁定、`functions/fs` 余量批次与 `functions/driver` 余量批次；当前 `INFO=362`：高风险 35 项 R、`functions/fs` 71 项 R、`functions/driver` 69 项 R、其他模块 187 项待逐项处置；DP-4 仍为 `[ ]`。
 
 ## 1. 读数对账
 
@@ -24,6 +24,14 @@ R3-2 收口时台账记 `INFO=395`，本轮以 `python3 scripts/audit_unwired_pu
 - `INFO`：371 → **366**；`pub_fns_scanned`：6457 → 6456。
 - B-6 区块：371 → **366** 行（移除 5 条；3 项非区块条目不入行数），`matched=366 / stale=0 / missing=0`。
 - 余量：**260 项**（= 366 − 高风险 35 − FS R 71），尚未逐项处置。
+
+### 1.2 `functions/driver` 批后读数
+
+`functions/driver` 原审计面 73 项。本批删除 4 项（整模块 `firmware.rs` 2 项 + `display/controller.rs` 2 项统计读面），余 69 项全部定档为 R。删除前后读数：
+
+- `INFO`：366 → **362**；`pub_fns_scanned`：6456 → 6452。
+- B-6 区块：366 → **362** 行（移除 4 条），`matched=362 / stale=0 / missing=0`。
+- 余量：**187 项**（= 362 − 高风险 35 − FS R 71 − driver R 69），尚未逐项处置。
 
 ## 2. 判据与边界
 
@@ -172,20 +180,52 @@ R1 声明正则 `pub(?:\([^)]+\))?` 本就把 `pub(crate)` 计入；降级不改
 
 计数校验：以旧基线 `/tmp/dp4_audit_371.json` 的 76 项逐名对照，76/76 均落入 5.1/5.2，无遗漏；5.1 的 5 项审计面 + 5.2 的 71 项 = 76 项。另有 4 项不在原审计面：`dcache::get_ref_count`（私有级联）、`flock::reset_stats`、`dcache::reset_stats`、`egfs/dataset::get_ref_count`（同名遮蔽解除后暴露）。71 项全部为 R，未使用「未来预留」笼统表述，每项均给出触发条件与责任模块。
 
-## 6. 余量与下一批
+## 6. `functions/driver` 余量处置（73 项）
 
-- 当前 366 项 = 高风险剩余 35 项（第 4 节 `R`）+ `functions/fs` 剩余 71 项（第 5.2 节）+ 其他模块 260 项。
-- 260 项按模块集中面继续推进，优先 `functions/driver`（73 项）、`privileged/arch`（44 项）、`privileged/driver`（22 项）、`privileged/mm`（16 项）、`privileged/proc`（15 项）；具体以最新审计 JSON 的模块分布为准。
+### 6.1 本批删除（4 项）
+
+| # | 条目 | 数量 | 判据 | 级联 / 说明 |
+|---:|---|---:|---|---|
+| 1 | `functions/driver/firmware.rs` 整模块（`firmware_request`、`firmware_name_hash` 及 6 项类型/错误码 re-export） | 2 | 只是 `privileged::egdf::{devtree_get_firmware,fnv1a_32}` 的重复包装；真实消费者 `functions/syscall/firmware.rs` 直接调 privileged；全仓无 `driver::firmware` 路径引用，re-export 面零消费者 | `git rm` 整文件并删 `driver/mod.rs` 的 `pub mod firmware;`；固件存取仍由 privileged `egdf/firmware.rs` 承担 |
+| 2 | `functions/driver/display/controller.rs::{connected_count,enabled_count}` | 2 | 仅遍历 `monitors` 做 `connected` / `enabled` 计数的诊断读面，仓内零调用；`monitor_count` / `get_monitor` 仍保留 | 只删两个方法；`connected` / `enabled` 字段仍被 `enable_monitor` / `disable_monitor` / `detect_all` 使用，不删字段 |
+
+删除前逐项 `rg -w` 复核，均非 `#[no_mangle]`、非 trait impl、非顶层 `pub use` 导出；`cargo check --release --lib` 0 诊断；`python3 scripts/audit_unwired_pub_fn.py` 由 `INFO=366` 降至 **362**，`HIGH=0`，driver 面 73 → 69。
+
+### 6.2 保留 R（69 项）
+
+| # | 模块 / 条目 | 数量 | 触发条件与责任面 |
+|---:|---|---:|---|
+| 1 | `acpi.rs::{ioapic_addr,ioapic_gsib,ioapic_list,ioapic_count,hpet_info,rsdp_found,madt_parsed,fadt_parsed,hpet_parsed,dmar_parsed}` | 10 | 触发：x86 中断路由（IOAPIC/HPET/DMAR）与 sysfs/sysinfo 的 ACPI 表状态导出；历史 B-6 已明确 `driver/acpi.rs` 的 `get_*` / `hpet_info` 属 functions 的 privileged 安全代理壳，零调用 ≠ 无用。责任：driver/acpi + privileged ACPI |
+| 2 | `char/serial.rs::{send_str,read_from_buffer,available_bytes,clear_buffer,clear_tx_buffer,enqueue_tx,tx_available}` | 7 | 触发：中断驱动串口 console 或 EGDF char 读路径接入缓冲收发；当前 console 写出走 privileged 串口，缓冲 API 尚无消费者。历史 B-6 已按安全代理壳保留。责任：driver/char + privileged UART |
+| 3 | `char/vga.rs::{with_blink,read_cell,scroll_up,clear_row,write_string_at}` | 5 | 触发：functions VGA 文本迁移或回退控制台启用；实际文本控制台在 `privileged/console/vga_text.rs`，本模块整体无外部消费者。历史 B-6 明确 `scroll_up` 为 VGA 文本硬件原语「只登记不删」，本批不翻案；同族读写/滚动原语一并保留。责任：driver/char + privileged console |
+| 4 | `display/controller.rs::{remove_monitor,get_monitor_mut,set_active_monitor,get_active_monitor,set_primary_monitor,get_primary_monitor,disable_monitor,set_display_mode,get_best_mode}` | 9 | 触发：`DisplayManager` 作为 EGDF 显示设备被真实显示策略消费；当前 QEMU 无 HDMI/DP 硬件，factory 只注册 fallback 控制器，管理器方法无消费者。责任：driver/display |
+| 5 | `display/dp.rs::{from_iomem,read16,has_mst,has_tps3}` | 4 | 触发：DisplayPort AUX/DPCD 链路训练与 MST/TPS3 能力判定；`from_iomem` 供 privileged 构造函数复用，`read16` 是 MMIO 宽度访问器族的完整成员，`has_*` 是 DPCD 能力位读面。0.1 无真实 DP 硬件。责任：driver/display + privileged display |
+| 6 | `display/hdmi.rs::{with_interlaced,with_double_scan,with_vsync_positive,interlaced,double_scan}` | 5 | 触发：HDMI 隔行/双扫描/正极性同步模式启用；当前模式表只使用逐行时序与 hsync/vsync 极性位，隔行/双扫描未启用。标志构造器与读取器成对保留，避免 `VideoModeFlags` 只写不读。责任：driver/display |
+| 7 | `storage/ahci.rs::{cmd_list_base,fis_base,implemented_ports}` | 3 | 触发：AHCI 端口命令表/FIS 基址回读与已实现端口枚举（热插拔重扫描/诊断）；`cmd_list_base` / `fis_base` 与既有 `set_*` 成对，`implemented_ports` 从 `ports_implemented()` 派生。责任：driver/storage + privileged AHCI |
+| 8 | `storage/nvme.rs::{set_admin_cq_phase,ring_admin_sq,ring_cq_head}` | 3 | 触发：NVMe Admin 队列初始化/错误恢复的 CQ phase 重设与 SQ/CQ doorbell 写入；phase 字段已由提交路径直接推进，公开 setter 与 doorbell 写面保留给恢复路径。责任：driver/storage + privileged NVMe |
+| 9 | `usb/xhci.rs::{hci_version,hcs_params2,hcs_params3,hcc_params1,crcr,dcbaap,set_config,is_halted,port_enabled,set_command_ring,set_dcbaa,physical_address,enqueue_offset,push_control_transfer,push_interrupt_transfer}` | 15 | 触发：xHCI 控制器初始化、命令/事件环、端口状态与控制/中断传输提交；`hci_version` / `hcs_params2` / `hcs_params3` / `hcc_params1` / `dcbaap` 5 项历史 B-6 已按「寄存器读探针 / 硬件规范完整性面」保留、待接诊断导出；其余为初始化与传输路径的成对写面/提交面。0.1 无 USB 设备消费者。责任：driver/usb |
+| 10 | `usb/usb_core.rs::{register_controller,find_device_by_class,find_device_by_vid_pid}` | 3 | 触发：USB 核心枚举完成后按类/VID-PID 查找设备并注册主机控制器；当前无 USB 类驱动消费者。责任：driver/usb |
+| 11 | `usb/mass_storage.rs::{build_read_capacity_10_cbw,build_request_sense_cbw}` | 2 | 触发：USB BBB/SCSI 大容量存储 probe 与错误恢复（READ CAPACITY(10) / REQUEST SENSE）；0.1 未启用 USB 存储。责任：driver/usb |
+| 12 | `usb/ring.rs::{enqueue_pointer,dequeue_pointer}` | 2 | 触发：xHCI Command/Event Ring 的生产者/消费者指针回读；环本体已被 xhci 使用，两个 getter 暂无外部消费者。责任：driver/usb |
+| 13 | `virtio/net.rs::read_link_status` | 1 | 触发：virtio-net 运行时链路状态查询；初始化路径已有一次链路检查，运行时消费者（linkwatch/ethtool 类接口）未接。责任：driver/virtio + net |
+
+计数校验：以旧基线 `/tmp/dp4_fs_audit2.json` 的 driver 73 项逐名对照，73/73 均落入 6.1/6.2，无遗漏；6.1 的 4 项 + 6.2 的 69 项 = 73 项。69 项全部为 R，未使用「未来预留」笼统表述，每项均给出触发条件与责任模块。
+
+## 7. 余量与下一批
+
+- 当前 362 项 = 高风险剩余 35 项（第 4 节 `R`）+ `functions/fs` 剩余 71 项（第 5.2 节）+ `functions/driver` 剩余 69 项（第 6.2 节）+ 其他模块 187 项。
+- 187 项按模块集中面继续推进，优先 `privileged/arch`（44 项）、`privileged/driver`（22 项）、`privileged/mm`（16 项）、`privileged/proc`（15 项）、`privileged/freg`（14 项）；具体以最新审计 JSON 的模块分布为准。
 - 每个条目仍按 `W/D/R` 三态落表；`V` 不再作为候选。删除前必须逐项过 `rg -w` + `#[no_mangle]` / trait / re-export 三查。
 
-## 7. 验证
+## 8. 验证
 
-- `python3 scripts/audit_unwired_pub_fn.py --json`：`INFO=366`，台账 `matched=366 / stale=0 / missing=0`；`HIGH=0`。
+- `python3 scripts/audit_unwired_pub_fn.py --json`：`INFO=362`，台账 `matched=362 / stale=0 / missing=0`；`HIGH=0`。
 - `./ci/build.sh all`：`BUILD_ALL_RC=0`，双架构链接与 host 门禁通过。
 - `make test-host`：`TEST_HOST_RC=0`，0 warning / 0 error，内核测试套件 `ALL 180 TESTS PASSED (49 skipped)`。
 - `make test-kernel-host`：`TEST_KERNEL_HOST_RC=0`，12 + 826 + 771 项全通过。
 - `make -f Makefile.ci ci-rustdoc`：`RUSTDOC_RC=0`，双架构 0 源码级 link 错误 / 0 私有项链接。
 - `bash ci/audit.sh full`：`AUDIT_RC=0`，full 档全部腿通过（含双架构 check、clippy/fmt、核心审计、Lockbud、QEMU/P-62 与 D5 EGFS 磁盘腿）。
+- driver 批复跑七门槛全绿：`./ci/build.sh all` `Passed: 6 Failed: 0`、`make test-host` 1106 passed / 0 failed（141 套）、`make test-kernel-host` 12 + 826 + 771 passed / 0 failed、`make -f Makefile.ci ci-rustdoc` 双架构 0 源码级 link 错误、`bash ci/audit.sh full` `AUDIT_RC=0`；本轮未复现 FS 批的 clippy 与 EGFS 腿抖动。日志：`/tmp/dp4_driver_build_all.log`、`/tmp/dp4_driver_test_host.log`、`/tmp/dp4_driver_test_kernel_host.log`、`/tmp/dp4_driver_rustdoc.log`、`/tmp/dp4_driver_audit_full.log`。
 - FS 批首跑 full audit 在 `2/6 clippy pedantic` 转红：删除 `FLOCK_OPS` 计数副作用后，`sys_flock` 被 `must_use_candidate` 点名；补 `#[must_use]` 后单跑 x86_64 clippy `CLIPPY_RC=0`，复跑 full audit `AUDIT_RC=0`。日志：`/tmp/dp4_fs_audit_full.log`（首跑红）、`/tmp/dp4_fs_audit_full2.log`（复跑绿）。
 - 首轮 full audit 在 D5 aarch64 EGFS 二启腿偶发红：`scripts/aarch64_egfs_disk_boot_test.sh` 的 `boot_once` 只等到 `[SWROOT] PASS` 就杀 QEMU，而 `dev_mount()` 在其后才打印 `[DEVMNT] PASS`，读数依赖串口刷新时序。已把三相终态改为 `[DEVMNT] PASS`，并把 `[DEVMNT] FAIL` 纳入提前失败收尾；同步更新 `host-tests/tests/ci_aarch64_egfs_disk_leg_test.rs` 的形状锁。连续 3 次单独复跑均 `RC=0`，随后 full audit `AUDIT_RC=0`。
 - `python3 tools/check_doc_paths.py`：`OK: 无文档路径漂移`。

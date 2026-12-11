@@ -333,18 +333,6 @@ impl DisplayManager {
         }
     }
 
-    /// 获取连接的显示器数量
-    #[must_use]
-    pub fn connected_count(&self) -> usize {
-        self.monitors.iter().filter(|m| m.connected).count()
-    }
-
-    /// 获取启用的显示器数量
-    #[must_use]
-    pub fn enabled_count(&self) -> usize {
-        self.monitors.iter().filter(|m| m.enabled).count()
-    }
-
     /// 启用显示器
     /// # Errors
     /// 指定的显示器索引超出范围或显示器未连接时返回 Err。
