@@ -16,7 +16,6 @@ use crate::privileged::mm;
 use crate::privileged::proc::{process_get_current_pid, process_with};
 
 static ENTROPY_POOL: AtomicU64 = AtomicU64::new(0x1234_5678_DEAD_BEEFu64);
-static PER_PROC_SEED: AtomicU64 = AtomicU64::new(0x5A5A_5A5A_5A5A_5A5Au64);
 
 /// LFSR-64 推进一步并返回新值.
 ///
@@ -40,11 +39,6 @@ pub fn next_random_u64() -> u64 {
 #[must_use]
 pub fn generate_canary() -> u64 {
     next_random_u64() & 0xFFFF_FFFF_FFFF_FF00
-}
-
-/// 设置每进程 canary 种子 — 供进程创建时注入熵源, 使各进程的栈保护值互异。
-pub fn set_per_proc_seed(seed: u64) {
-    PER_PROC_SEED.store(seed, Ordering::Release);
 }
 
 /// 从内核熵源填充用户 buffer.
