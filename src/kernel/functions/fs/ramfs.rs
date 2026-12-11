@@ -135,12 +135,6 @@ impl FileDescriptor {
         }
     }
 
-    /// 是否只读
-    #[must_use]
-    pub const fn is_read_only(&self) -> bool {
-        self.flags & 0x0001 != 0 && self.flags & 0x0004 == 0
-    }
-
     /// 是否可写
     #[must_use]
     pub const fn is_writable(&self) -> bool {

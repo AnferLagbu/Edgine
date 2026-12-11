@@ -585,12 +585,6 @@ impl ICache {
         }
     }
 
-    /// 获取引用计数
-    fn get_ref_count(&self, fs_id: u32, ino: u32) -> u32 {
-        self.lookup_index(fs_id, ino)
-            .map_or(0, |idx| self.entries[idx].ref_count)
-    }
-
     /// 可变查找 (返回索引)
     fn lookup_index(&self, fs_id: u32, ino: u32) -> Option<usize> {
         if ino == EMPTY_INO || ino == NEGATIVE_INO {
@@ -778,12 +772,6 @@ pub fn icache_invalidate(fs_id: u32, ino: u32) {
     icache.invalidate(fs_id, ino);
 }
 
-/// 获取 icache 条目的引用计数 (诊断接口)
-pub fn icache_get_ref_count(fs_id: u32, ino: u32) -> u32 {
-    let icache = ICACHE.lock();
-    icache.get_ref_count(fs_id, ino)
-}
-
 /// icache 清空
 pub fn icache_flush() {
     let mut icache = ICACHE.lock();
@@ -826,14 +814,6 @@ pub fn dcache_count() -> usize {
 pub fn icache_count() -> usize {
     let icache = ICACHE.lock();
     icache.len()
-}
-
-/// 重置统计计数器
-pub fn reset_stats() {
-    DCACHE_LOOKUPS.store(0, Ordering::Relaxed);
-    DCACHE_HITS.store(0, Ordering::Relaxed);
-    ICACHE_LOOKUPS.store(0, Ordering::Relaxed);
-    ICACHE_HITS.store(0, Ordering::Relaxed);
 }
 
 // ============================================================================

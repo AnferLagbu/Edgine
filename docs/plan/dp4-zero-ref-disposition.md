@@ -1,6 +1,6 @@
-# DP-4 零引用公开面逐项处置（首批）
+# DP-4 零引用公开面逐项处置（分批）
 
-> 状态：**进行中**。2026-12-11 完成台账对账、首批删除与高风险 50 项逐项裁定；余量 336 项尚未逐项处置，DP-4 仍为 `[ ]`。
+> 状态：**进行中**。2026-12-11 完成台账对账、首批删除、高风险 50 项裁定与 `functions/fs` 余量批次；当前 `INFO=366`：高风险 35 项 R、`functions/fs` 71 项 R、其他模块 260 项待逐项处置；DP-4 仍为 `[ ]`。
 
 ## 1. 读数对账
 
@@ -14,8 +14,16 @@ R3-2 收口时台账记 `INFO=395`，本轮以 `python3 scripts/audit_unwired_pu
 
 本批又删除 21 项零引用公开面，另有 1 项级联失效（`privileged/sgeg/secure_boot.rs::secure_boot_is_initialized`，唯一调用方是已删除的 functions 包装）。当前实测：
 
-- `INFO=371`，B-6 区块 371 行，`matched=371 / stale=0 / missing=0`。
+- 首批后 `INFO=371`，B-6 区块 371 行，`matched=371 / stale=0 / missing=0`；FS 批后读数见 1.1。
 - 本轮台账变化：**395 → 371**（3 项预存失效 + 21 项本批删除 + 1 项级联失效中的区块内条目；级联项原不在区块内）。
+
+### 1.1 `functions/fs` 批后读数
+
+`functions/fs` 原审计面 76 项（`refs=1 / callers=0`）。本批删除 5 项审计条目、1 项因同名遮蔽解除而暴露的 `egfs/dataset.rs::get_ref_count`、2 项未入审计的 `reset_stats` 级联空壳，FS 余量 71 项全部定档为 R。删除前后读数：
+
+- `INFO`：371 → **366**；`pub_fns_scanned`：6457 → 6456。
+- B-6 区块：371 → **366** 行（移除 5 条；3 项非区块条目不入行数），`matched=366 / stale=0 / missing=0`。
+- 余量：**260 项**（= 366 − 高风险 35 − FS R 71），尚未逐项处置。
 
 ## 2. 判据与边界
 
@@ -119,25 +127,66 @@ R1 声明正则 `pub(?:\([^)]+\))?` 本就把 `pub(crate)` 计入；降级不改
 | 49 | `privileged/mm/mod.rs::arm_entry_injection` | 内存/验收 | R | tick-stall P5 注入器，已裁定「保留在代码中但默认惰性」；不调用则完全不生效。触发：入口/出口状态机验收 |
 | 50 | `privileged/mm/mod.rs::arm_syscall_window_injection` | 内存/验收 | R | 同上；syscall 入口窗口注入，掩码 bit5 |
 
-## 5. 余量与下一批
+## 5. `functions/fs` 余量处置（76 项）
 
-- 当前 371 项 = 高风险剩余 35 项（上表 `R`）+ 余量 336 项。
-- 336 项不再按「整批未来预留」处理，下一批按模块集中面推进：
-  - `functions/fs`（含各 FS mount/umount、EGFS dedup/raidz 等）；
-  - `functions/driver`（xhci/ahci/acpi/serial 寄存器与 probe 辅助）；
-  - `privileged/arch`（APIC/IOAPIC/GIC/MMU 诊断与能力面）；
-  - `privileged/mm` / `privileged/sync` / `privileged/freg` 机制钩子；
-  - `functions/ipc`、`functions/net`、`functions/timer` 策略面。
-- 每个条目仍按 `W/D/R` 三态落表；`V` 不再作为候选。删除前必须逐项过 `rg -w` + `#[no_mangle]`/trait/re-export 三查。
+### 5.1 本批删除（审计面 5 项 + 非审计面 3 项）
 
-## 6. 验证
+| # | 条目 | 数量 | 判据 | 级联 / 说明 |
+|---:|---|---:|---|---|
+| 1 | `functions/fs/flock.rs::{flock_ops,posix_lock_ops}` | 2 | 仅读取 `FLOCK_OPS` / `POSIX_LOCK_OPS`，仓内零调用；统计无导出面 | 删除两个静态计数器与 `sys_flock` / `sys_posix_lock` 内两处 `fetch_add`；保留 `flock_count` / `posix_lock_count`（表占用诊断） |
+| 2 | `functions/fs/inotify.rs::inotify_stats` | 1 | `INOTIFY_OPS` 的唯一读者，仓内零调用；实例数可另由实例表求值 | 删除静态计数器与 `sys_inotify_init1` / `add_watch` / `rm_watch` 三处 `fetch_add`，并移除 `Ordering` 导入 |
+| 3 | `functions/fs/dcache.rs::icache_get_ref_count` | 1 | 私有 `get_ref_count` 的 public 诊断包装，仓内零调用 | 级联删除私有 `get_ref_count`；`ref_count` 字段仍被 `try_evict_entries` 的 `ref_count == 0` 使用，不删字段 |
+| 4 | `functions/fs/ramfs.rs::is_read_only` | 1 | `O_RDONLY` 位测试包装，仓内零调用；同族 `is_writable` 保留 | 删除；文件打开标志的只读判定由调用方直接看 `VfsOpenFlags` |
+| 5 | `functions/fs/egfs/dataset.rs::get_ref_count` | 1 | 与 `dcache::get_ref_count` 同名遮蔽解除后暴露；只读 `pub ref_count: AtomicU64`，仓内零调用 | 删除 getter，保留 `pub ref_count` 字段；不改变数据集引用计数语义 |
+| 6 | `functions/fs/flock.rs::reset_stats` | 1 | 只重置第 1 项已删的两个 ops 计数器，失去唯一语义 | 级联删除；`flock_count` / `posix_lock_count` 的计数不受影响 |
+| 7 | `functions/fs/dcache.rs::reset_stats` | 1 | 只重置 dcache/icache 命中计数器，仓内零调用 | 级联删除；`icache_hit_rate` / `dcache_count` / `icache_count` 仍由 procfs 读取，计数器保留 |
 
-- `python3 scripts/audit_unwired_pub_fn.py --json`：`INFO=371`，台账 `matched=371 / stale=0 / missing=0`。
+删除前逐项 `rg -w` 复核，均非 `#[no_mangle]`、非 trait impl、非顶层 `pub use` 导出；`cargo check --release --lib` 0 诊断；`python3 scripts/audit_unwired_pub_fn.py` 由 `INFO=371` 降至 **366**，`HIGH=0`。
+
+### 5.2 保留 R（71 项）
+
+| # | 模块 / 条目 | 数量 | 触发条件与责任面 |
+|---:|---|---:|---|
+| 1 | `cgroupfs::{delete_group,mount_cgroupfs,umount_cgroupfs}` | 3 | 触发：cgroupfs 作为 `/sys/fs/cgroup` 挂载并暴露层级删除；当前 cgroup syscall 只管理控制组，未接 VFS 挂载。责任：fs/proc |
+| 2 | `configfs::{delete_dir,mount_configfs,umount_configfs}` | 3 | 触发：configfs 挂载及内核对象配置目录删除；0.1 无 configfs 消费者。责任：fs |
+| 3 | `devfs::{is_virtual,is_physical}` | 2 | 触发：devfs 读写分发需要按 `DevKind` 区分虚拟/物理设备；当前分发直接匹配 `DevType` 变体。历史 B-3 已按硬件原语面保留，本批不翻案。责任：fs/driver |
+| 4 | `devpts::{alloc_pty,free_pty,get_pty,pty_exists,pty_count,umount_devpts}` | 6 | 触发：`/dev/pts` 挂载 + PTY 分配/释放路径；`umount_devpts` 当前误调 mount 辅助函数，接线前必须先修正。责任：fs/tty |
+| 5 | `flock::{flock_count,posix_lock_count}` | 2 | 触发：procfs `locks` 导出锁表占用；计数由锁表 `count` 字段维护，保留为诊断读面。责任：fs |
+| 6 | `egfs/bp::{with_gang,is_gang,is_encrypted,set_encrypted,is_data,is_metadata}` | 6 | 触发：EGFS 块指针的 gang / 加密 / 数据-元数据分类特性启用；当前 0.1 池只用普通 BP。责任：egfs |
+| 7 | `egfs/dataset.rs::list_entries` | 1 | 触发：EGFS 根数据集通过 VFS `readdir` 暴露；当前 `dir_zap` 只内部维护。责任：egfs |
+| 8 | `egfs/dedup::{cas_init,cas_lookup,cas_insert,cas_ref_inc,cas_ref_count,cas_is_known,cas_stats,sha256_matches,cas_aware_write,cas_aware_free}` | 10 | 触发：数据集 `dedup=on` 且写/释放路径进入 CAS 索引；`cas_stats` 为去重命中统计，`sha256_matches` 为内容校验。责任：egfs |
+| 9 | `egfs/dmu.rs::is_zap` | 1 | 触发：DMU 对象打开分发需要识别 ZAP 对象；当前对象类型分支未接 ZAP。责任：egfs |
+| 10 | `egfs/raidz::{generate_parity,reconstruct_data,create_stripe,scrub_block}` | 4 | 触发：raidz vdev 创建、降级重建与 scrub；0.1 池未启用 raidz。责任：egfs |
+| 11 | `egfs/spa::{sync_uberblock,is_disk_present,is_formatted}` | 3 | 触发：EGFS 池导入/格式化/磁盘存在性探测；当前启动只走固定盘探测。责任：egfs |
+| 12 | `egfs/txg::{drain_free,drain_io,get_open_txg_mut,add_free_to_open,add_io_to_open}` | 5 | 触发：开放 txg 的异步 free/IO 队列启用；当前同步提交路径不经过这些队列。责任：egfs |
+| 13 | `egfs/zil::{new_setattr,new_dedup_unref}` | 2 | 触发：setattr 与 dedup unref 进入 ZIL 日志；0.1 未启用 ZIL 重放。责任：egfs |
+| 14 | `egfs/zil_persist.rs::as_static_str` | 1 | 触发：ZIL 持久化错误码导出为诊断字符串；当前错误只回传码值。责任：egfs |
+| 15 | `exfat/alloc.rs::{alloc_cluster,free_cluster_chain}`、`exfat/dir.rs::{stream_length,valid_length}` | 4 | 触发：exfat 以读写方式挂载，进入簇分配/释放与目录项长度更新；0.1 只读挂载不走写路径。责任：fs/exfat |
+| 16 | `ext2/bitmap.rs::{is_set,count_free}`、`ext2/inode.rs::get_block` | 3 | 触发：ext2 写路径的位图分配与 inode 块映射；当前 ext2 只读。责任：fs/ext2 |
+| 17 | `handle.rs::vfs_readdir_safe` | 1 | 触发：`vfs_*_safe` 族统一迁移或退役；历史 G6 已裁定该族 17 员 / 14 员在用，单删会造成族残缺。责任：fs/vfs |
+| 18 | `sysfs.rs::{has_node,write_node_value}` | 2 | 触发：`/sys` 挂载且可写属性进入 `write_node_value`；0.1 无 `/sys` 挂载点。责任：fs |
+| 19 | `systree::{add_attr,delete_attr,find_attr_mut,read_int_attr,write_int_attr,mount_systree,umount_systree}` | 7 | 触发：systree 挂载及属性增删读写；当前仅保留节点表，无挂载编排。责任：fs |
+| 20 | `tmpfs::{free_size,sub_used}` | 2 | 触发：tmpfs `statfs` 空闲空间与 unlink 已用空间记账；当前 tmpfs 无 statfs/空间回收接线。责任：fs |
+| 21 | `vfs_manager.rs::get_fs_name` | 1 | 触发：挂载信息消费者需要文件系统名，或 `get_fs_type`/`get_fs`/`set_fs` 访问器族退役；历史 G6 已按族完整性保留。责任：fs/vfs |
+| 22 | `virtiofs::{mount_virtiofs,umount_virtiofs}` | 2 | 触发：virtio-fs 设备探测 + FUSE 通道建立后挂载；0.1 未启用 virtio-fs。责任：fs/driver |
+
+计数校验：以旧基线 `/tmp/dp4_audit_371.json` 的 76 项逐名对照，76/76 均落入 5.1/5.2，无遗漏；5.1 的 5 项审计面 + 5.2 的 71 项 = 76 项。另有 4 项不在原审计面：`dcache::get_ref_count`（私有级联）、`flock::reset_stats`、`dcache::reset_stats`、`egfs/dataset::get_ref_count`（同名遮蔽解除后暴露）。71 项全部为 R，未使用「未来预留」笼统表述，每项均给出触发条件与责任模块。
+
+## 6. 余量与下一批
+
+- 当前 366 项 = 高风险剩余 35 项（第 4 节 `R`）+ `functions/fs` 剩余 71 项（第 5.2 节）+ 其他模块 260 项。
+- 260 项按模块集中面继续推进，优先 `functions/driver`（73 项）、`privileged/arch`（44 项）、`privileged/driver`（22 项）、`privileged/mm`（16 项）、`privileged/proc`（15 项）；具体以最新审计 JSON 的模块分布为准。
+- 每个条目仍按 `W/D/R` 三态落表；`V` 不再作为候选。删除前必须逐项过 `rg -w` + `#[no_mangle]` / trait / re-export 三查。
+
+## 7. 验证
+
+- `python3 scripts/audit_unwired_pub_fn.py --json`：`INFO=366`，台账 `matched=366 / stale=0 / missing=0`；`HIGH=0`。
 - `./ci/build.sh all`：`BUILD_ALL_RC=0`，双架构链接与 host 门禁通过。
 - `make test-host`：`TEST_HOST_RC=0`，0 warning / 0 error，内核测试套件 `ALL 180 TESTS PASSED (49 skipped)`。
 - `make test-kernel-host`：`TEST_KERNEL_HOST_RC=0`，12 + 826 + 771 项全通过。
 - `make -f Makefile.ci ci-rustdoc`：`RUSTDOC_RC=0`，双架构 0 源码级 link 错误 / 0 私有项链接。
 - `bash ci/audit.sh full`：`AUDIT_RC=0`，full 档全部腿通过（含双架构 check、clippy/fmt、核心审计、Lockbud、QEMU/P-62 与 D5 EGFS 磁盘腿）。
+- FS 批首跑 full audit 在 `2/6 clippy pedantic` 转红：删除 `FLOCK_OPS` 计数副作用后，`sys_flock` 被 `must_use_candidate` 点名；补 `#[must_use]` 后单跑 x86_64 clippy `CLIPPY_RC=0`，复跑 full audit `AUDIT_RC=0`。日志：`/tmp/dp4_fs_audit_full.log`（首跑红）、`/tmp/dp4_fs_audit_full2.log`（复跑绿）。
 - 首轮 full audit 在 D5 aarch64 EGFS 二启腿偶发红：`scripts/aarch64_egfs_disk_boot_test.sh` 的 `boot_once` 只等到 `[SWROOT] PASS` 就杀 QEMU，而 `dev_mount()` 在其后才打印 `[DEVMNT] PASS`，读数依赖串口刷新时序。已把三相终态改为 `[DEVMNT] PASS`，并把 `[DEVMNT] FAIL` 纳入提前失败收尾；同步更新 `host-tests/tests/ci_aarch64_egfs_disk_leg_test.rs` 的形状锁。连续 3 次单独复跑均 `RC=0`，随后 full audit `AUDIT_RC=0`。
 - `python3 tools/check_doc_paths.py`：`OK: 无文档路径漂移`。
 - `git diff --check`：通过。

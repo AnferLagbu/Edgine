@@ -261,11 +261,6 @@ impl EgfsDataset {
     pub fn get_used(&self) -> u64 {
         self.used_space.load(Ordering::Relaxed)
     }
-
-    /// 读取引用计数.
-    pub fn get_ref_count(&self) -> u64 {
-        self.ref_count.load(Ordering::Relaxed)
-    }
 }
 
 // DECISION-080: 数据集纯逻辑断言以本文件源侧 #[cfg(test)] 为唯一归属

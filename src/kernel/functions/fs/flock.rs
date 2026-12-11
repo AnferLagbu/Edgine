@@ -53,8 +53,6 @@
 //! - close(fd) 时必须调用 `flock_release_fd` 释放该 fd 持有的所有锁
 //! - 进程退出时必须调用 `flock_release_pid` 释放该进程所有锁
 
-use core::sync::atomic::{AtomicU64, Ordering};
-
 use crate::privileged::sync::IrqSpinLock as Mutex;
 
 // ============================================================================
@@ -159,11 +157,6 @@ struct PosixLockEntry {
 static FLOCK_TABLE: Mutex<FlockTable> = Mutex::new(FlockTable::new());
 /// 全局 POSIX lock 表
 static POSIX_LOCK_TABLE: Mutex<PosixLockTable> = Mutex::new(PosixLockTable::new());
-
-/// 统计: flock 操作次数
-static FLOCK_OPS: AtomicU64 = AtomicU64::new(0);
-/// 统计: POSIX lock 操作次数
-static POSIX_LOCK_OPS: AtomicU64 = AtomicU64::new(0);
 
 // ============================================================================
 // FlockTable 实现
@@ -352,9 +345,8 @@ pub enum FlockResult {
 }
 
 /// flock 系统调用实现
+#[must_use]
 pub fn sys_flock(fd: i32, operation: i32, pid: u32, ino: u32) -> FlockResult {
-    FLOCK_OPS.fetch_add(1, Ordering::Relaxed);
-
     if ino == 0 {
         return FlockResult::Invalid;
     }
@@ -522,8 +514,6 @@ pub fn sys_posix_lock(
     start: u64,
     len: u64,
 ) -> Result<Option<PosixLockConflict>, PosixLockResult> {
-    POSIX_LOCK_OPS.fetch_add(1, Ordering::Relaxed);
-
     if ino == 0 {
         return Err(PosixLockResult::Invalid);
     }
@@ -668,16 +658,6 @@ pub fn posix_lock_release_inode(ino: u32) {
 // 统计
 // ============================================================================
 
-/// flock 操作次数
-pub fn flock_ops() -> u64 {
-    FLOCK_OPS.load(Ordering::Relaxed)
-}
-
-/// POSIX lock 操作次数
-pub fn posix_lock_ops() -> u64 {
-    POSIX_LOCK_OPS.load(Ordering::Relaxed)
-}
-
 /// flock 条目数
 pub fn flock_count() -> usize {
     FLOCK_TABLE.lock().count
@@ -686,10 +666,4 @@ pub fn flock_count() -> usize {
 /// POSIX lock 条目数
 pub fn posix_lock_count() -> usize {
     POSIX_LOCK_TABLE.lock().count
-}
-
-/// 重置统计计数器
-pub fn reset_stats() {
-    FLOCK_OPS.store(0, Ordering::Relaxed);
-    POSIX_LOCK_OPS.store(0, Ordering::Relaxed);
 }

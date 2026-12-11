@@ -30,7 +30,6 @@
 //!   由 VFS 分发层的 privileged 安全代理承担 (0 unsafe)
 
 use alloc::sync::Arc;
-use core::sync::atomic::Ordering;
 
 use crate::functions::fs::file::{File, PollEvents};
 use crate::functions::fs::open_file_table::OPEN_FILE_TABLE;
@@ -498,9 +497,6 @@ static INOTIFY_INSTANCES: Mutex<[InotifyInstance; INOTIFY_MAX_INSTANCES]> = Mute
     InotifyInstance::new(),
 ]);
 
-/// 统计: inotify 操作计数
-static INOTIFY_OPS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
-
 // ============================================================================
 // inotify 系统调用实现
 // ============================================================================
@@ -512,8 +508,6 @@ static INOTIFY_OPS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU6
 /// - `flags` 含未知位 → `EINVAL`
 /// - 实例表 / `OpenFileTable` / per-process fd 表耗尽 → `EMFILE`
 pub fn sys_inotify_init1(flags: i32) -> i64 {
-    INOTIFY_OPS.fetch_add(1, Ordering::Relaxed);
-
     if flags & !(IN_NONBLOCK | IN_CLOEXEC) != 0 {
         return Errno::Einval.as_ret();
     }
@@ -541,8 +535,6 @@ pub fn sys_inotify_init1(flags: i32) -> i64 {
 /// - `mask` 不含任何事件位 → `EINVAL`
 /// - watch 表满 → `ENOSPC`
 pub fn sys_inotify_add_watch(fd: i64, ino: u32, mask: u32) -> i64 {
-    INOTIFY_OPS.fetch_add(1, Ordering::Relaxed);
-
     let Some((handle_id, idx)) = resolve_inotify_fd(fd) else {
         return Errno::Ebadf.as_ret();
     };
@@ -571,8 +563,6 @@ pub fn sys_inotify_add_watch(fd: i64, ino: u32, mask: u32) -> i64 {
 /// - fd 不是 inotify 对象 → `EBADF`
 /// - `wd` 不存在 → `EINVAL`
 pub fn sys_inotify_rm_watch(fd: i64, wd: i32) -> i64 {
-    INOTIFY_OPS.fetch_add(1, Ordering::Relaxed);
-
     let Some((handle_id, idx)) = resolve_inotify_fd(fd) else {
         return Errno::Ebadf.as_ret();
     };
@@ -655,14 +645,6 @@ pub fn inotify_notify(ino: u32, mask: u32, name: &str, is_dir: bool) {
     for &fd in &wake_fds[..wake_count] {
         crate::privileged::syscall::epoll::epoll_pwake(fd);
     }
-}
-
-/// 获取统计信息
-pub fn inotify_stats() -> (u64, u64) {
-    let instances = INOTIFY_INSTANCES.lock();
-    let active = instances.iter().filter(|i| i.valid).count() as u64;
-    let ops = INOTIFY_OPS.load(Ordering::Relaxed);
-    (active, ops)
 }
 
 // ============================================================================
