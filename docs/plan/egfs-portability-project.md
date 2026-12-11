@@ -5,6 +5,7 @@
 > 对应设计：[egfs-portability-design.md](../design/egfs-portability-design.md)。
 > 本文是可执行分解：工作包、改动面、依赖、验收与风险。本文不重复设计论证；
 > 私有 ABI 退役口径见 [private-abi-retirement.md](./private-abi-retirement.md)。
+> 在 0.1 后五条工程线中的批次定位见 [engineering-lines-sequencing.md](./engineering-lines-sequencing.md)。
 
 ---
 

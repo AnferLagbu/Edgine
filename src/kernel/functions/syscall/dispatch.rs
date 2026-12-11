@@ -1018,6 +1018,24 @@ fn read_clone3_args(arg: u64, size: u64) -> Result<CloneArgs, Errno> {
 }
 
 /// 进程创建/等待与 robust list 系统调用
+/// 还原旧式 `clone` 第 4/5 个架构参数的槽位顺序.
+///
+/// aarch64 旧式 ABI 顺序为 `(标志, 栈, 父 TID 槽, TLS 基址, 子 TID 槽)`,
+/// x86_64 为 `(标志, 栈, 父 TID 槽, 子 TID 槽, TLS 基址)`. musl 的 aarch64
+/// `__clone` 把 TLS 放 x3、ctid 放 x4; 若统一按 x86 顺序解释, 会把 ctid
+/// 指针当成 TLS 基址写进 `TPIDR_EL0`, 子线程首次访问 TSD 即空指针翻译故障.
+#[must_use]
+fn legacy_clone_tid_tls(a3: u64, a4: u64) -> (u64, u64) {
+    #[cfg(target_arch = "aarch64")]
+    {
+        (a4, a3)
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        (a3, a4)
+    }
+}
+
 fn dispatch_proc_create(num: u64, args: [u64; 6]) -> Option<i64> {
     use crate::functions::syscall::types::{
         SYS_CLONE, SYS_CLONE3, SYS_GET_ROBUST_LIST, SYS_SET_ROBUST_LIST, SYS_WAIT4, SYS_WAITID,
@@ -1035,8 +1053,14 @@ fn dispatch_proc_create(num: u64, args: [u64; 6]) -> Option<i64> {
                 return Some(Errno::Einval.as_ret());
             }
             let signal = a0 & 0xff;
+            let (child_tidptr, tls) = legacy_clone_tid_tls(a3, a4);
             as_ret(crate::functions::proc::clone::clone_syscall(
-                a0, a1, a2, a3, a4, signal,
+                a0,
+                a1,
+                a2,
+                child_tidptr,
+                tls,
+                signal,
             ))
         }
         SYS_CLONE3 => {

@@ -120,8 +120,8 @@
 - **`LC-1-a` musl pthread**
   - 描述：用真实 musl 工具链构建 pthread 探针，覆盖 `pthread_create`、`pthread_join`、TLS、mutex、detach、栈边界。
   - 方案：夹具预编译为 x86_64/aarch64 两份，记录 `SHA256SUMS`；init 通过 `execve` 运行，串口输出 `[COMPAT] MUSL PTHREAD PASS`。
-  - 状态：[]
-  - 详情：重点验证 musl 的 `clone` 标志、TLS 初始化、`futex` 等待/唤醒与退出清理；不复用 glibc 的 `clone3` 结论。
+  - 状态：[X]
+  - 详情：① 探针源码 `scripts/fixtures/dynamic-musl-{x86_64,aarch64}/musl_pthread.c`，用 Zig 0.13 的 musl 头文件/crt 编译对象，再由 `build_musl_pthread.sh` 以 `-pie --dynamic-linker` 手工链接现有 Alpine musl loader/libc；覆盖主线程 key=99 与子线程 TSD 为 NULL 的区分、`__thread` 主/子线程独立值、128 KiB 栈下限、create/join 返回值、detach 等待、mutex 保护共享计数。夹具哈希：x86_64 `972ff578...f17583`、aarch64 `72af720b...bafcf`。② init 新增 `musl_pthread_probe()`，`execve` 后按 `wait_pid_status` 收割，成功打印 `[MUSL] PTHREAD PASS`；`qemu_boot_test.sh` 双架构各加 fail-closed 断言，要求 `[COMPAT] MUSL PTHREAD PASS` 与 `[MUSL] PTHREAD PASS` 同时出现，任一 `FAIL` 即红。③ e2e 抓出并修掉四个真实兼容缺陷：x86_64 `clone` 把 `child_stack` 强制 16 字节对齐，误杀 musl `and -16; sub 8` 的 8 mod 16 栈顶（改 8 字节对齐并抽纯函数 + 2 项宿主测试）；aarch64 旧式 `clone` 第 4/5 参是 `(tls, child_tid)` 而非 x86 的 `(child_tid, tls)`，内核分发与 `src/user/lib` 的 `clone_thread` 同步按架构还原，否则 ctid 指针会被写进 `TPIDR_EL0`、子线程首次访问 TSD 即 FAR=0；x86_64 用户页表 `protect_page_in_table` 与内核表 `protect_page` 对未建立 PTE 也改权限位，`mprotect` 覆盖未触碰 TLS 页时生成 `phys=0` 的假 present PTE，补 `is_present` 静默跳过；内核写用户结构体此前只接受已驻留页，新增 `prepare_user_write_range` 对“可写匿名 VMA 内未驻留页”按需建页，host-test 构建保留原区间判据。④ 验证：`make test-host`、`make test-kernel-host`（771 项）、`./scripts/qemu_boot_test.sh all`（2/2，双架构 K-07a 与 LC-1-a 均绿）、`./ci/build.sh all`（6/6）、`ci/audit.sh full`、`make -f Makefile.ci ci-rustdoc` 全绿。⑤ 本项只证明 musl pthread 基线；dlopen/多 applet/多库仍由 `LC-1-b`/`LC-1-c`/`LC-1-d` 承担，不把本结论外推为通用 musl 应用兼容。
 
 - **`LC-1-b` musl dlopen**
   - 描述：用 musl 编译主程序与独立 `libdlprobe.so`，覆盖 `dlopen(RTLD_NOW|RTLD_LOCAL)`、`dlsym`、缺失符号、`dlclose`、重新装载。

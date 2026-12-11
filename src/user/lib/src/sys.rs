@@ -2156,8 +2156,10 @@ pub unsafe fn clone_thread(
             inlateout("x0") flags => ret,
             in("x1") child_stack,
             in("x2") parent_tid as u64,
-            in("x3") child_tid as u64,
-            in("x4") tls,
+            // aarch64 legacy clone ABI 的第 4/5 参是 (tls, child_tid), 与
+            // x86_64 的 (child_tid, tls) 相反; 内核分发按架构还原同一顺序.
+            in("x3") tls,
+            in("x4") child_tid as u64,
             inlateout("x21") entry => _,
             inlateout("x22") arg => _,
         );

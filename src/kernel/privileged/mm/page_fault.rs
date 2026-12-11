@@ -953,6 +953,80 @@ pub fn validate_user_writable(ptr: u64, len: u64) -> bool {
     true
 }
 
+/// 为内核写用户内存准备可写驻留页.
+///
+/// 与 [`validate_user_writable`] 的区别: 目标页尚未建立 PTE、但落在可写匿名
+/// VMA 内时, 按需分配并清零一页再映射, 模拟用户态首次写触发的缺页; 文件映射、
+/// 只读映射与 guard 区一律拒绝, 不在内核写路径隐式改变映射语义.
+///
+/// 供 `write_struct` / `write_struct_to_user` 这类必须写用户缓冲的路径使用.
+/// 例如 musl `pthread_create` 把 `CLONE_PARENT_SETTID` 的 TID 写回新线程
+/// TLS 页, 该页在 `mmap` 后尚未被用户态触碰; 若这里只接受已驻留页, 真实
+/// musl 线程创建会在 TID 回写处得到 EFAULT 并折叠为 EAGAIN.
+#[must_use]
+pub fn prepare_user_write_range(ptr: u64, len: usize) -> bool {
+    if ptr == 0 || len == 0 {
+        return len == 0 && ptr != 0;
+    }
+    let Some(end) = ptr.checked_add(len as u64) else {
+        return false;
+    };
+    if end > crate::privileged::constants::limits::USER_ADDR_MAX {
+        return false;
+    }
+    let mut va = ptr & !(PAGE_SIZE - 1);
+    while va < end {
+        if !ensure_user_page_writable_or_fault(va) {
+            return false;
+        }
+        va = va.saturating_add(PAGE_SIZE);
+    }
+    true
+}
+
+/// 单页: 已驻留则走原可写/COW 判据; 未驻留且属可写匿名 VMA 则按需建页.
+fn ensure_user_page_writable_or_fault(addr: u64) -> bool {
+    let user_cr3 = vmm::get_current_pml4();
+    let aligned = addr & !(PAGE_SIZE - 1);
+    if super::Vmm::get_pte_value(user_cr3, VirtAddr(aligned)).is_some() {
+        let ok = ensure_user_page_writable(aligned);
+        return ok;
+    }
+
+    let Some(mm) = super::vma::get_current_mm() else {
+        return false;
+    };
+    let Ok(aligned_usize) = usize::try_from(aligned) else {
+        return false;
+    };
+    let Some(vma) = mm.find_vma(aligned_usize) else {
+        return false;
+    };
+    let anonymous = vma.kind == VmaType::Anonymous || vma.anon_shared.is_some();
+    if vma.is_guard() || !anonymous || !vma.flags.contains(PageFlags::PRESENT | PageFlags::WRITABLE)
+    {
+        return false;
+    }
+
+    let info = PageFaultInfo {
+        fault_addr: aligned,
+        access: AccessFlags {
+            write: true,
+            user: true,
+            instruction: false,
+        },
+        page: FaultPageStatus {
+            present: false,
+            reserved: false,
+        },
+    };
+    let fault_result = handle_user_page_fault(info);
+    if !matches!(fault_result, PfResult::Fixed) {
+        return false;
+    }
+    ensure_user_page_writable(aligned)
+}
+
 /// 单页写前预检: 用户 leaf 且可写; 只读但带 COW 帧标记时主动破 COW 后复验.
 fn ensure_user_page_writable(addr: u64) -> bool {
     let user_cr3 = vmm::get_current_pml4();

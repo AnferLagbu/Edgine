@@ -525,6 +525,14 @@ impl VirtualMemoryManager {
             // 4KB page: 修改 PT entry 的权限位
             let pt = pde.frame().to_virt().0 as *mut PageTableEntry;
             let entry = pt.add(virt.pt_idx());
+            // 未建立的 PTE 必须原样跳过: 若把零值 PTE 的 present/writable/user
+            // 位直接置上, 会得到"present 但物理帧为 0"的假映射 (musl pthread
+            // 的 mprotect 正好覆盖尚未触碰的 TLS 页, 曾因此让 clone 的 TID
+            // 回写 pin 到 pfn 0 并 EFAULT).
+            if !(*entry).is_present() {
+                Self::release_lock(guard);
+                return;
+            }
             let mut val = (*entry).value();
             val &= !(PAGE_PRESENT | PAGE_WRITABLE | PAGE_USER | PAGE_NX);
             val |= new_flags.bits() & (PAGE_PRESENT | PAGE_WRITABLE | PAGE_USER | PAGE_NX);
@@ -624,6 +632,14 @@ impl VirtualMemoryManager {
             // 4KB page: 修改 PT entry 的权限位
             let pt = pde.frame().to_virt().0 as *mut PageTableEntry;
             let entry = pt.add(virt.pt_idx());
+            // 未建立的 PTE 必须原样跳过: 若把零值 PTE 的 present/writable/user
+            // 位直接置上, 会得到"present 但物理帧为 0"的假映射 (musl pthread
+            // 的 mprotect 正好覆盖尚未触碰的 TLS 页, 曾因此让 clone 的 TID
+            // 回写 pin 到 pfn 0 并 EFAULT).
+            if !(*entry).is_present() {
+                Self::release_lock(guard);
+                return;
+            }
             let mut val = (*entry).value();
             val &= !(PAGE_PRESENT | PAGE_WRITABLE | PAGE_USER | PAGE_NX);
             val |= new_flags.bits() & (PAGE_PRESENT | PAGE_WRITABLE | PAGE_USER | PAGE_NX);

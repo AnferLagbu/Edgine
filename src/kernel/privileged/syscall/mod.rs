@@ -237,10 +237,26 @@ pub mod raw {
 
     /// 复制结构体到用户地址（repr(C) 类型）; 判据不满足返回 `false`.
     pub fn write_struct<T: Copy>(dst: u64, src: &T) -> bool {
-        if !crate::privileged::userptr::validate_user_writable_aligned::<T>(dst) {
+        let size = core::mem::size_of::<T>();
+        let align = core::mem::align_of::<T>() as u64;
+        if !dst.is_multiple_of(align) {
             return false;
         }
-        let size = core::mem::size_of::<T>();
+        #[cfg(feature = "host-test")]
+        {
+            // host 侧无页表硬件模型: 沿用区间/对齐判据, 不进入按需建页.
+            if !crate::privileged::userptr::validate_user_writable_aligned::<T>(dst) {
+                return false;
+            }
+        }
+        #[cfg(not(feature = "host-test"))]
+        {
+            // 真实内核: 未驻留但落在可写匿名 VMA 内的页按需建页, 与 EL0 首次
+            // 写缺页同语义; 已驻留页仍走可写/COW 判据.
+            if !crate::privileged::mm::page_fault::prepare_user_write_range(dst, size) {
+                return false;
+            }
+        }
         // SAFETY: `src` 是有效 `T` 引用, 按 `size_of::<T>()` 字节视作只读切片,
         // 生命周期限于本调用; `T: Copy` 按值复制, 不产生跨线程别名.
         let bytes =

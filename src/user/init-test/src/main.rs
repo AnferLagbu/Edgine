@@ -217,6 +217,9 @@ pub extern "C" fn _start() -> ! {
     // 必须在 busy 忙等子进程 fork 之前同步完成: 探针靠父进程 wait4 收割.
     probe_if_selftest!(selftest, exec_probe(););
     probe_if_selftest!(selftest, dyn_probe(););
+    // LC-1-a: 真实 musl 动态 pthread 探针 (create/join/TLS/mutex/detach/栈边界).
+    // 放在 dyn_probe 之后, 与 D5/D6 共用同一套 musl loader/libc 载体.
+    probe_if_selftest!(selftest, musl_pthread_probe(););
     probe_if_selftest!(selftest, dyn_negative_probe(););
     probe_if_selftest!(selftest, dyn_badfmt_probe(););
     probe_if_selftest!(selftest, glibc_probe(););
@@ -3267,6 +3270,43 @@ fn dyn_probe() {
         println("[DYN] PASS: dynamic musl execve");
     } else {
         print("[DYN] FAIL: status=");
+        print_dec(i64::from(status));
+        print(" reap=");
+        print_dec(reaped);
+        print_char(b'\n');
+    }
+}
+
+/// LC-1-a: `/bin/musl_pthread` 是真实 musl 动态 pthread 探针；子进程自己打印
+/// `[COMPAT] MUSL PTHREAD PASS`，父进程只按 `wstatus == 0` 判定。载体的创建、
+/// join、TLS、mutex、detach 与栈边界断言全部在 musl 用户态内完成，内核侧不
+/// 需要知道探针的内部结构；载体缺失时打印 SKIP，不把无载体与真回归同形。
+const MUSL_PTHREAD_PATH: &[u8] = b"/bin/musl_pthread\0";
+
+fn musl_pthread_probe() {
+    if !file_present(MUSL_PTHREAD_PATH) {
+        println("[MUSL] PTHREAD SKIP: no carrier");
+        return;
+    }
+    let child = fork();
+    if child == 0 {
+        let argv: [*const u8; 2] = [MUSL_PTHREAD_PATH.as_ptr().cast::<u8>(), core::ptr::null()];
+        let rc = proc_exec(MUSL_PTHREAD_PATH, &argv, &[]);
+        print("[MUSL] PTHREAD child exec rc=");
+        print_dec(rc);
+        print_char(b'\n');
+        proc_exit(3);
+    }
+    let Ok(pid) = i32::try_from(child) else {
+        println("[MUSL] PTHREAD FAIL: fork");
+        return;
+    };
+    let mut status = 0i32;
+    let reaped = wait_pid_status(pid, &mut status);
+    if reaped == i64::from(pid) && status == 0 {
+        println("[MUSL] PTHREAD PASS");
+    } else {
+        print("[MUSL] PTHREAD FAIL: status=");
         print_dec(i64::from(status));
         print(" reap=");
         print_dec(reaped);

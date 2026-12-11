@@ -850,6 +850,17 @@ if [ "$ARCH" = "all" ] || [ "$ARCH" = "x86_64" ]; then
                 warn "[x86_64] glibc 动态 true/hello + G2 syscall + G3 时间 + G4 pthread + C1 clone3 未通过 (D7 G0/G1/G2/G3/G4/C1)"
                 [ "$FAIL_OK" = "0" ] && RESULT=1
             fi
+            # LC-1-a: 真实 musl 动态 pthread 探针. 子进程必须打印 COMPAT PASS,
+            # 父进程必须打印 MUSL PTHREAD PASS; 任一 FAIL 一律阻断.
+            if grep -aq "\[COMPAT\] MUSL PTHREAD PASS" "$X64_LOG" \
+                && grep -aq "\[MUSL\] PTHREAD PASS" "$X64_LOG" \
+                && ! grep -aq "\[COMPAT\] MUSL PTHREAD FAIL" "$X64_LOG" \
+                && ! grep -aq "\[MUSL\] PTHREAD FAIL" "$X64_LOG"; then
+                ok "[x86_64] 动态 musl pthread create/join/TLS/mutex/detach/栈边界通过 (LC-1-a)"
+            else
+                warn "[x86_64] 动态 musl pthread 探针未通过 (LC-1-a)"
+                [ "$FAIL_OK" = "0" ] && RESULT=1
+            fi
             if ! grep -aq "\[WASM\] FAIL" "$X64_LOG" \
                 && { grep -aq "\[WASM\] SKIP:" "$X64_LOG" || grep -aq "\[WASM\] PASS:" "$X64_LOG"; }; then
                 ok "[x86_64] wasm 探针载体态合规 (SKIP/PASS, 无 FAIL) (W-7)"
@@ -1157,6 +1168,17 @@ if [ "$ARCH" = "all" ] || [ "$ARCH" = "aarch64" ]; then
                 ok "[aarch64] glibc 动态 true/hello + G2 syscall + G3 时间 + G4 pthread + C1 clone3 + L1 dlopen 通过 (D7 A1/G0/G1/G2/G3/G4/C1/L1)"
             else
                 warn "[aarch64] glibc 动态 true/hello + G2 syscall + G3 时间 + G4 pthread + C1 clone3 + L1 dlopen 未通过 (D7 A1)"
+                [ "$FAIL_OK" = "0" ] && RESULT=1
+            fi
+            # LC-1-a: aarch64 与 x86_64 同口径; 载体缺失会打 SKIP, 但本腿不接受
+            # SKIP 作为通过 —— 必须真实观察到两条 PASS 才放行.
+            if grep -aq "\[COMPAT\] MUSL PTHREAD PASS" "$A64_LOG" \
+                && grep -aq "\[MUSL\] PTHREAD PASS" "$A64_LOG" \
+                && ! grep -aq "\[COMPAT\] MUSL PTHREAD FAIL" "$A64_LOG" \
+                && ! grep -aq "\[MUSL\] PTHREAD FAIL" "$A64_LOG"; then
+                ok "[aarch64] 动态 musl pthread create/join/TLS/mutex/detach/栈边界通过 (LC-1-a)"
+            else
+                warn "[aarch64] 动态 musl pthread 探针未通过 (LC-1-a)"
                 [ "$FAIL_OK" = "0" ] && RESULT=1
             fi
             if ! grep -aq "\[WASM\] FAIL" "$A64_LOG" \

@@ -236,12 +236,14 @@ DYN_MUSL_FIXTURE_DIR = scripts/fixtures/dynamic-musl-$(ARCH)
 USER_DYNTEST = $(USER_BUILD_DIR)/dyntest.bin
 USER_DYN_BAD = $(USER_BUILD_DIR)/dyntest_nointerp.bin
 USER_DYN_BADFMT = $(USER_BUILD_DIR)/dyntest_badfmt.bin
+USER_MUSL_PTHREAD = $(USER_BUILD_DIR)/musl_pthread.bin
 DYN_NEG_PY = scripts/make_dyn_negative_fixture.py
 ifeq ($(ARCH),x86_64)
 DYN_TEST_SRC = hello_dyn
 DYN_BAD_SRC = badinterp_x86_64.dat
 DYN_LOADER_SRC = ld-musl-x86_64.so.1
 DYN_LIBC_SRC = libc.musl-x86_64.so.1
+DYN_MUSL_PTHREAD_SRC = musl_pthread
 DYN_LOADER_NAME = ld-musl-x86_64.so.1
 DYN_LIBC_NAME = libc.musl-x86_64.so.1
 else ifeq ($(ARCH),aarch64)
@@ -249,6 +251,7 @@ DYN_TEST_SRC = busybox
 DYN_BAD_SRC = badinterp_aarch64.dat
 DYN_LOADER_SRC = ld-musl-aarch64.so.1
 DYN_LIBC_SRC = libc.musl-aarch64.so.1
+DYN_MUSL_PTHREAD_SRC = musl_pthread
 DYN_LOADER_NAME = ld-musl-aarch64.so.1
 DYN_LIBC_NAME = libc.musl-aarch64.so.1
 else
@@ -256,12 +259,13 @@ DYN_TEST_SRC =
 DYN_BAD_SRC =
 DYN_LOADER_SRC =
 DYN_LIBC_SRC =
+DYN_MUSL_PTHREAD_SRC =
 DYN_LOADER_NAME =
 DYN_LIBC_NAME =
 endif
 USER_DYN_LOADER = $(USER_BUILD_DIR)/$(DYN_LOADER_NAME)
 USER_DYN_LIBC = $(USER_BUILD_DIR)/$(DYN_LIBC_NAME)
-DYN_CPIO_DEPS = $(USER_DYNTEST) $(USER_DYN_BAD) $(USER_DYN_BADFMT) $(USER_DYN_LOADER) $(USER_DYN_LIBC)
+DYN_CPIO_DEPS = $(USER_DYNTEST) $(USER_DYN_BAD) $(USER_DYN_BADFMT) $(USER_DYN_LOADER) $(USER_DYN_LIBC) $(USER_MUSL_PTHREAD)
 # D7 G0/G1/G2/G3/G4/C1/L1 glibc fixture: x86_64 跑真实 glibc `true`/`hello`、启动 syscall、
 # 时间路径、pthread/TLS、clone3 与 dlopen 探针，aarch64 暂无载体 (探针打印 SKIP).
 GLIBC_FIXTURE_DIR = scripts/fixtures/dynamic-glibc-$(ARCH)
@@ -540,6 +544,13 @@ $(USER_DYN_LOADER): $(DYN_MUSL_FIXTURE_DIR)/$(DYN_LOADER_SRC)
 $(USER_DYN_LIBC): $(DYN_MUSL_FIXTURE_DIR)/$(DYN_LIBC_SRC)
 	@mkdir -p $(USER_BUILD_DIR)
 	@cp $< $@
+
+# LC-1-a: 真实 musl 动态 pthread 探针; 只复制预编译 fixture, 不在构建期拉 Zig.
+ifneq ($(filter x86_64 aarch64,$(ARCH)),)
+$(USER_MUSL_PTHREAD): $(DYN_MUSL_FIXTURE_DIR)/$(DYN_MUSL_PTHREAD_SRC)
+	@mkdir -p $(USER_BUILD_DIR)
+	@cp $< $@
+endif
 
 # D7 G0/G1 glibc: x86_64 与 aarch64 均有载体; 其他架构变量为空且规则不生成.
 ifneq ($(filter x86_64 aarch64,$(ARCH)),)

@@ -2,3 +2,4 @@
 a3defc03d2f0fab1adad98906cddc60a944154db1c37c8db33ea08f5048e3a77  badinterp_aarch64.dat
 59420a762274dddac5c3d7d612564d0d6f76c54a0edf0bdf167fea661bb6d6bf  ld-musl-aarch64.so.1
 59420a762274dddac5c3d7d612564d0d6f76c54a0edf0bdf167fea661bb6d6bf  libc.musl-aarch64.so.1
+72af720bd3a5fdfa9ea536fcfb1afef42d84fac55be30801ab67c14ab95bafcf  musl_pthread

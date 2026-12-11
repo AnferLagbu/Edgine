@@ -24,3 +24,16 @@ qemu-aarch64 -L /path/to/alpine-rootfs /path/to/busybox echo "hello dynamic musl
 
 `ELF_MAX_SIZE = 1 MiB`，busybox 919 KB、loader 723 KB 均 fit；busybox 的
 `PT_LOAD` 按 64 KiB 对齐，内核按 4 KiB 页拆分映射。
+
+## LC-1-a：musl pthread 探针
+
+`musl_pthread` 是真实 musl 动态程序，`PT_INTERP=/lib/ld-musl-aarch64.so.1`，
+`NEEDED=libc.musl-aarch64.so.1`。源码与 x86_64 夹具共用同一份
+`musl_pthread.c`，覆盖 `pthread_create/join`、`pthread_detach`、TLS、
+`pthread_key_create/setspecific/getspecific`、mutex 与
+`pthread_attr_setstacksize/getstacksize`。成功打印
+`[COMPAT] MUSL PTHREAD PASS`，失败打印
+`[COMPAT] MUSL PTHREAD FAIL: <tag> rc=<n>`。
+
+构建方式见仓库 `scripts/fixtures/build_musl_pthread.sh`；二进制用 Zig 0.13 的
+musl 头文件编译，再链接本目录的上游 `libc.musl-aarch64.so.1`。

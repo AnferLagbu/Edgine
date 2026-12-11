@@ -10,3 +10,14 @@
 | `hello_dyn` | `gcc -fPIE -pie -nostdlib -nostartfiles -Wl,-e,main -Wl,--dynamic-linker=/lib/ld-musl-x86_64.so.1 -L<alpine>/lib -l:libc.musl-x86_64.so.1 hello.c` |
 
 `SHA256SUMS` 固定字节；构建侧只复制，不在构建期联网。
+
+## LC-1-a：musl pthread 探针
+
+`musl_pthread` 是真实 musl 动态程序，`PT_INTERP=/lib/ld-musl-x86_64.so.1`，
+`NEEDED=libc.musl-x86_64.so.1`。源码 `musl_pthread.c` 覆盖：
+`pthread_create/join`、`pthread_detach`、TLS、`pthread_key_create/setspecific/getspecific`、
+mutex、`pthread_attr_setstacksize/getstacksize`。成功只打印
+`[COMPAT] MUSL PTHREAD PASS`，失败打印 `[COMPAT] MUSL PTHREAD FAIL: <tag> rc=<n>`。
+
+构建方式见仓库 `scripts/fixtures/build_musl_pthread.sh`；二进制用 Zig 0.13 的 musl
+头文件编译，再链接本目录的上游 `libc.musl-x86_64.so.1`，不把 Zig 或构建期网络带入 CI。

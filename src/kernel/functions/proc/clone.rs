@@ -55,7 +55,7 @@ pub fn clone3_stack_top(stack: u64, stack_size: u64) -> Result<u64, Errno> {
 /// # Errors
 ///
 /// - `CLONE_VM`/`CLONE_THREAD` 未同时设置 `CLONE_SIGHAND`, `CLONE_THREAD`
-///   未同时设置 `CLONE_VM`, 或 `child_stack` 非零但未按 16 字节对齐 → `EINVAL`
+///   未同时设置 `CLONE_VM`, 或 `child_stack` 非零但未按 8 字节对齐 → `EINVAL`
 /// - `exit_signal` 超出 `0..=64`（Linux `_NSIG`）→ `EINVAL`
 /// - 底层 clone 返回负值时转换为对应的 `Errno`
 ///
@@ -102,8 +102,11 @@ pub fn clone_syscall(
         return Err(Errno::Einval);
     }
 
-    // child_stack 如果非零, 必须对齐到 16 字节 (x86_64 ABI)
-    if child_stack != 0 && !child_stack.is_multiple_of(16) {
+    // child_stack 如果非零, 必须对齐到 8 字节 (x86_64 SysV ABI 函数入口
+    // RSP 为 8 mod 16; musl 的 clone trampoline 会先 and -16 再 sub 8).
+    // 若这里强制 16 字节, 真实 musl pthread_create 会被误判 EINVAL 并折叠成
+    // EAGAIN, 表现为所有 musl 线程创建失败.
+    if !child_stack_is_aligned(child_stack) {
         return Err(Errno::Einval);
     }
 
@@ -675,6 +678,16 @@ pub fn arch_prctl_syscall(code: u64, addr: u64) -> Result<usize, Errno> {
     }
 }
 
+/// `clone` 的 `child_stack` 对齐判据.
+///
+/// 0 表示继承父栈 (fork 语义), 不参与对齐检查; 非零值按 8 字节对齐接受.
+/// 单独抽出为纯函数, 使宿主测试可覆盖真实 musl 的 `and -16; sub 8` 形态,
+/// 不必在宿主上构造完整进程创建路径.
+#[must_use]
+fn child_stack_is_aligned(child_stack: u64) -> bool {
+    child_stack == 0 || child_stack.is_multiple_of(8)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -701,6 +714,22 @@ mod tests {
     fn clone_exit_signal_out_of_range_is_rejected() {
         let ret = clone_syscall(CLONE_THREAD | CLONE_VM | CLONE_SIGHAND, 0, 0, 0, 0, 65);
         assert!(matches!(ret, Err(Errno::Einval)));
+    }
+
+    #[test]
+    fn clone_child_stack_accepts_musl_trampoline_shape() {
+        // musl `__clone` 先 and -16 再 sub 8: 栈顶是 8 mod 16 的地址.
+        assert!(child_stack_is_aligned(0));
+        assert!(child_stack_is_aligned(0x1000));
+        assert!(child_stack_is_aligned(0x1008));
+        assert!(child_stack_is_aligned(0x7FFF_FFFF_F008));
+    }
+
+    #[test]
+    fn clone_child_stack_rejects_non_eight_byte_alignment() {
+        assert!(!child_stack_is_aligned(0x1001));
+        assert!(!child_stack_is_aligned(0x1004));
+        assert!(!child_stack_is_aligned(0x100C));
     }
 
     #[test]
