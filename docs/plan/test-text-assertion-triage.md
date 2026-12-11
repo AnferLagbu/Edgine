@@ -1,12 +1,12 @@
 # R3-4 测试文本断言分诊
 日期：2026-12-09
 ## 口径
-本表只统计 **host-tests 直接读取 `src/kernel` 源码** 的断言点：`read_to_string` / `include_str!` 调用点前后窗口内出现 `src/kernel`、`../../src` 或 `../src/kernel`。CI/构建脚本源码读取另属门禁结构锁，不在本表。按此口径当前为 **79 文件 / 138 处**（DP-5 首批行为化后；原 80/139 见下方“DP-5 首批行为化”）；里程碑报告中的 91/146 含更宽的文件面（脚本、构建与用户态源码），二者不是同一集合。
+本表只统计 **host-tests 直接读取 `src/kernel` 源码** 的断言点：`read_to_string` / `include_str!` 调用点前后窗口内出现 `src/kernel`、`../../src` 或 `../src/kernel`。CI/构建脚本源码读取另属门禁结构锁，不在本表。按此口径当前为 **79 文件 / 138 处**（DP-5 首批 6 文件 + 第二批 2 文件行为化后；原 80/139 见下方“DP-5 行为化进展”）；里程碑报告中的 91/146 含更宽的文件面（脚本、构建与用户态源码），二者不是同一集合。
 - 总文件：**79**，总读取点：**138**
-- 混合（同文件另有 `edgine::` 运行时行为用例）：**24**
-- 纯结构锁（无运行时内核调用，靠源码形状/符号存在）：**55**
+- 混合（同文件另有 `edgine::` 运行时行为用例）：**26**
+- 纯结构锁（无运行时内核调用，靠源码形状/符号存在）：**53**
 - 本轮补 `R3-4 结构锁` 用途标记：**35** 个此前未在头部说明用途的文件；其余 45 个已有“结构锁/静态契约/源码文本”等等价说明。
-- DP-5 首批行为化：**6** 个文件，**22** 条行为用例；保留 **37** 条结构锁（用途与替代证据见下节）。
+- DP-5 行为化：**8** 个文件，**24** 条行为用例；保留 **47** 条结构锁（用途与替代证据见下节）。
 ## 判据
 - **结构锁保留**：防实现被悄悄删除、改名或接线被拆；断言对象是源码形状，不承担逻辑正确性。
 - **混合文件**：结构锁之外另有调用真实内核 API 的行为用例，结构锁只补“接线未断”。
@@ -34,7 +34,7 @@
 | `td10_utime_stime_test.rs` | 1 | 8 | 混合（结构锁+行为） |
 | `virtio_vring_layout_contract_test.rs` | 1 | 10 | 混合（结构锁+行为） |
 | `elf_dual_image_wiring_test.rs` | 6 | 5 | 结构锁 |
-| `a10_signal_delivery_test.rs` | 4 | 5 | 结构锁 |
+| `a10_signal_delivery_test.rs` | 4 | 5 | 混合（结构锁+行为） |
 | `privileged_spinlock_migration_test.rs` | 4 | 6 | 结构锁 |
 | `sigaltstack_test.rs` | 4 | 2 | 结构锁 |
 | `test_runner_init_test.rs` | 4 | 4 | 结构锁 |
@@ -46,7 +46,7 @@
 | `lockdep_low_overhead_test.rs` | 2 | 8 | 结构锁 |
 | `nic_probe_arch_neutral_test.rs` | 2 | 2 | 结构锁 |
 | `sigreturn_trampoline_shape_test.rs` | 2 | 2 | 结构锁 |
-| `td08_kernel_error_test.rs` | 2 | 7 | 结构锁 |
+| `td08_kernel_error_test.rs` | 2 | 7 | 混合（结构锁+行为） |
 | `uaccess_pin_contract_test.rs` | 2 | 5 | 结构锁 |
 | `a16_current_mm_task_source_test.rs` | 1 | 4 | 结构锁 |
 | `aarch64_boot_page_table_zeroing_test.rs` | 1 | 2 | 结构锁 |
@@ -94,7 +94,7 @@
 | `userptr_copy_contract_test.rs` | 1 | 7 | 结构锁 |
 | `virtio_net_arch_unify_test.rs` | 1 | 2 | 结构锁 |
 
-## DP-5 首批行为化（2026-12-11）
+## DP-5 行为化进展（2026-12-11）
 
 首批复核推翻了“未发现 host 可执行高价值遗漏”的旧结论：以下 6 个文件的结构锁可直接调用真实内核 API，不需要块设备、裸机异常入口或 QEMU 时序。已改为行为断言，共 **22 条行为用例 / 37 条保留结构锁**。
 
@@ -109,10 +109,19 @@
 
 行为化判据：断言对象是**可观察的返回值/状态迁移/负控制**，不是“源码里出现了某个字符串”。例如 `FdTable` 的 first-fit、close 清槽、NOFILE 上界、`copy_from` 逐句柄回调均直接执行；`NetSnapshot` 的 `seal`/篡改检测/`save→load→clear` 均直接调用真实入口。保留的结构锁只承担“接线未被拆/归属未被搬走”，不承担逻辑正确性。
 
+### 第二批（2 文件，2 条行为 / 10 条结构锁）
+
+| 文件 | 行为化前 | 行为化后 | 保留结构锁的用途与替代证据 |
+|---|---|---|---|
+| `a10_signal_delivery_test.rs` | 帧尺寸用本地平行镜像 + 4 条源码接线锁 | 5 条，1 条行为 / 4 条结构锁 | 行为：直接对真实 `SignalFrame` / `Aarch64SignalFrame` 取 `size_of`，校验 184/280 字节与帧总尺寸，镜像漂移会立即失败。保留：`UserFrame` 共享单点、x86_64 帧头/对齐、aarch64 LR 返回、`restore` 从 `user_sp` 直接读；替代证据：QEMU `[SIG]` 探针。 |
+| `td08_kernel_error_test.rs` | 错误码往返只扫源码中的 `N => Self::` | 7 条，1 条行为 / 6 条结构锁 | 行为：对 18 个共享 errno 直接调用 `KernelError::from_i32` / `as_errno` 往返，并验证未知码保留为 `Other(1234)`、反向回退 `Einval`。保留：`KernelError` 定义归属、`functions/error.rs` re-export、`SocketError` 别名、`UdsError` 九变体映射；替代证据：编译期 re-export 边界 + 内核调用方类型检查。 |
+
+两批合计 **8 个文件、24 条行为用例 / 47 条保留结构锁**；窄口径保持 **79 文件 / 138 处**（第二批只替换既有断言，不清零文件读取点），纯结构锁由 55 降至 **53**。
+
 ## 高风险候选复核
 - `dhcp_policy_test.rs`：13 个用例全为源码文本，但 `src/kernel/functions/net/dhcp_policy.rs` 的 `#[cfg(test)]` 已覆盖 Idle/Discovering/Requesting/Bound T1/T2/Failed 全分支与默认配置；host 侧保留接线锁，不重复造策略镜像。
 - `page_fault_vma_flags_test.rs`：3 个用例全为源码文本；`handle_page_fault` 依赖 `MmStruct`、用户页表与裸机异常入口，host 不可直接调用；I-27 行为由 QEMU 缺页路径承担。本文件继续锁“先查 VMA、不得硬编码 RWX”的形状。
 - `ext2_test.rs`：已有 `Ext2SuperBlock::from_bytes` 真实解析行为用例；`utimensat` 落盘路径因无块设备 mock 只能锁源码接线，完整挂载读写由 QEMU 集成测试承担。报告“ext2 无行为测试”的旧结论已被该解析用例部分推翻，剩余缺口登记为已知限制。
 
 ## 结论
-分诊完成：79 个文件全部有明确分类与用途标记；24 个混合文件的行为面已在同一文件内，55 个纯结构锁依赖内核单测或 QEMU 行为证据。**原结论“未发现需要把结构锁改成行为断言且 host 可执行的高价值遗漏”已被 DP-5 首批推翻**：`net_ipv6_addr`、`socket_wait_queue`、`net_snapshot`、`fd_table_extraction`、`dhcp_fallback_const`、`net_dual_stack_socket` 均可直接行为化，已补 22 条行为用例。剩余 55 个纯结构锁不能沿用旧结论直接收口，下一步须按“host 可调用性”逐文件二次复核；`ext2/exfat` 的挂载级行为缺口仍保留为已知限制。
+分诊完成：79 个文件全部有明确分类与用途标记；26 个混合文件的行为面已在同一文件内，53 个纯结构锁依赖内核单测或 QEMU 行为证据。**原结论“未发现需要把结构锁改成行为断言且 host 可执行的高价值遗漏”已被 DP-5 首批推翻**：`net_ipv6_addr`、`socket_wait_queue`、`net_snapshot`、`fd_table_extraction`、`dhcp_fallback_const`、`net_dual_stack_socket` 均可直接行为化；第二批又把 `a10_signal_delivery` 的平行帧镜像换成真实类型尺寸、把 `td08_kernel_error` 的错误码往返换成真实 API 调用，累计 **24 条行为用例**。剩余 53 个纯结构锁不能沿用旧结论直接收口，下一步须按“host 可调用性”逐文件二次复核；`ext2/exfat` 的挂载级行为缺口仍保留为已知限制。

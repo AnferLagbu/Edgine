@@ -6,52 +6,31 @@
 //! (`restore_user_signal_frame`) 收敛为单点, 并把 aarch64 的 svc 返回与
 //! IRQ 出口同批纳入检查点.
 //!
-//! host 侧无法引用内核 privileged 符号, 故本测试以两类不变量固化契约:
-//! 1. **帧布局尺寸** (`#[repr(C)]` 全 u64 结构, 尺寸可由字段数静态推出);
+//! 本测试以两类不变量固化契约:
+//! 1. **帧布局尺寸**: 直接对真实 `SignalFrame` / `Aarch64SignalFrame` 取
+//!    `size_of`, 不再维护容易与实现漂移的平行镜像;
 //! 2. **源码接线** (`include_str!` 文本扫描), 防止任一入口脱离共享单点.
 //!
 //! 真实投递/恢复语义由 QEMU 运行期用例 `[SIG]` 覆盖 (init 探针).
 
 // ============================================================================
-// 帧布局尺寸契约
+// 帧布局尺寸契约（直接量真实内核类型，不再维护平行镜像）
 // ============================================================================
 
-/// `x86_64` 信号栈帧镜像 (与 `privileged/proc/signal.rs::SignalFrame` 同布局)
-#[repr(C)]
-struct SignalFrameMirror {
-    regs: [u64; 15],
-    int_no: u64,
-    err_code: u64,
-    rip: u64,
-    cs: u64,
-    rflags: u64,
-    rsp: u64,
-    ss: u64,
-    signum: u64,
-}
-
-/// aarch64 信号栈帧镜像 (与 `Aarch64SignalFrame` 同布局)
-#[repr(C)]
-struct Aarch64SignalFrameMirror {
-    x: [u64; 31],
-    sp: u64,
-    elr: u64,
-    spsr: u64,
-    signum: u64,
-}
+use edgine::kernel::privileged::proc::signal::{Aarch64SignalFrame, SignalFrame};
 
 #[test]
 fn signal_frame_sizes_match_layout_contract() {
     // x86_64: 15 通用寄存器 + int_no/err_code + rip/cs/rflags/rsp/ss + signum
     //         = 23 × u64 = 184
     assert_eq!(
-        std::mem::size_of::<SignalFrameMirror>(),
+        std::mem::size_of::<SignalFrame>(),
         184,
         "x86_64 SignalFrame 必须是 184 字节 (23 × u64)"
     );
     // aarch64: 31 个通用寄存器 x0-x30 加 sp/elr/spsr/signum = 35 × u64 = 280
     assert_eq!(
-        std::mem::size_of::<Aarch64SignalFrameMirror>(),
+        std::mem::size_of::<Aarch64SignalFrame>(),
         280,
         "aarch64 Aarch64SignalFrame 必须是 280 字节 (35 × u64)"
     );

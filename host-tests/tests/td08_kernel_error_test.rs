@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
-// R3-4 结构锁：本文件读取内核源码做形状/符号存在断言，不替代行为验证；行为面由内核单测、同文件运行时用例或 QEMU 集成测试承担。
+// R3-4 混合：结构锁只锁模块归属/接线，错误码往返由真实 `KernelError` API 行为覆盖。
 // TD-08: functions 错误统一契约测试.
 //
 // 验收:
@@ -111,12 +111,39 @@ fn test_unix_socket_error_has_at_most_2_variants() {
 
 #[test]
 fn test_kernel_error_posix_round_trip() {
-    let src = read(PRIVILEGED_ERROR);
-    // 验证关键共享 errno 都已映射: 1, 9, 11, 12, 14, 22, 95, 97, 98, 99, 104, 107, 111
-    for raw in [1, 9, 11, 12, 14, 22, 95, 97, 98, 99, 104, 107, 111] {
-        let needle = format!("{raw} => Self::");
-        assert!(src.contains(&needle), "errno={raw} 必须在 from_i32 映射");
+    use edgine::kernel::privileged::error::KernelError;
+
+    // 关键共享 errno 的强类型往返: from_i32 落到预期变体, as_errno 回到原 errno.
+    for (raw, expected) in [
+        (1, KernelError::PermissionDenied),
+        (2, KernelError::FileNotFound),
+        (3, KernelError::NoSuchProcess),
+        (4, KernelError::Interrupted),
+        (5, KernelError::Io),
+        (9, KernelError::BadFd),
+        (11, KernelError::WouldBlock),
+        (12, KernelError::NoMemory),
+        (14, KernelError::Fault),
+        (19, KernelError::NoDevice),
+        (22, KernelError::InvalidArgument),
+        (95, KernelError::NotSupported),
+        (97, KernelError::AddrFamilyNotSupported),
+        (98, KernelError::AddrInUse),
+        (99, KernelError::AddrNotAvailable),
+        (104, KernelError::ConnectionReset),
+        (107, KernelError::NotConnected),
+        (111, KernelError::ConnectionRefused),
+    ] {
+        assert_eq!(KernelError::from_i32(raw), expected, "errno={raw}");
+        assert_eq!(expected.as_errno().as_i32(), raw, "errno={raw} 反向映射");
     }
+
+    // 未知 errno 必须保留原值, 不得静默折叠成某个具体错误.
+    assert_eq!(KernelError::from_i32(1234), KernelError::Other(1234));
+    assert_eq!(
+        KernelError::Other(1234).as_errno(),
+        edgine::kernel::privileged::errno::Errno::Einval
+    );
 }
 
 #[test]
