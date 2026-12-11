@@ -1,6 +1,6 @@
 # DP-4 零引用公开面逐项处置（分批）
 
-> 状态：**进行中**。2026-12-11 完成台账对账、首批删除、高风险 50 项裁定、`functions/fs` 余量批次、`functions/driver` 余量批次、`privileged/arch` 余量批次、`privileged/driver` 余量批次、`privileged/mm` + `privileged/proc` 余量批次、`privileged/freg` 余量定档与 `functions/ipc` + `privileged/sync` + `privileged/idt` 余量定档；当前 `INFO=350`：高风险 35 项 R、`functions/fs` 71 项 R、`functions/driver` 69 项 R、`privileged/arch` 38 项 R、`privileged/driver` 17 项 R、`privileged/mm` 16 项 R、`privileged/proc` 14 项 R（另删 1 项）、`privileged/freg` 14 项 R、`functions/ipc` 12 项 R、`privileged/sync` 12 项 R、`privileged/idt` 11 项 R、其他模块 41 项待逐项处置；DP-4 仍为 `[ ]`。
+> 状态：**已完成**。2026-12-11 完成台账对账、首批删除、高风险 50 项裁定、`functions/fs`、`functions/driver`、`privileged/arch`、`privileged/driver`、`privileged/mm` + `privileged/proc`、`privileged/freg`、`functions/ipc` + `privileged/sync` + `privileged/idt`、尾批非 SGEG 余量处置，以及 SGEG 12 项冻结；当前 `INFO=344`：高风险 35 R、FS 71 R、driver 69 R、arch 38 R、privileged/driver 17 R、mm 16 R、privileged/proc 14 R、freg 14 R、ipc 12 R、sync 12 R、idt 11 R、pci 8 R、dma 6 R、net 5 R、functions/proc 4 R、SGEG 12 冻结 R；余量 0，DP-4 已收口。
 
 ## 1. 读数对账
 
@@ -81,6 +81,16 @@ freg 这批的“零引用”有三类不同成因，不能合并成一句“未
 - 余量：**41 项**（= 350 − 高风险 35 − FS R 71 − driver R 69 − arch R 38 − privileged/driver R 17 − mm R 16 − proc R 14 − freg R 14 − ipc R 12 − sync R 12 − idt R 11），尚未逐项处置。
 
 这三块都没有“可删”的共同理由：IPC 是待用户态接线的 API/FFI 面，sync 是同步原语族完整性面，idt 是中断/异常入口与诊断面。把它们按“零引用”直接删掉，会分别打断用户态 ABI、锁原语族和异常处理入口。
+
+### 1.8 尾批与 SGEG 冻结后读数
+
+尾批处置 29 项非 SGEG 条目（CPU 6 删除、PCI 8 R、DMA 6 R、net 5 R、functions/proc 4 R），另按用户裁定把 SGEG 12 项整体冻结为 R：
+
+- `INFO`：350 → **344**；`pub_fns_scanned`：6440 → **6434**。
+- B-6 区块：350 → **344** 行（移除 CPU 6 条），`matched=344 / stale=0 / missing=0`。
+- 余量：**0 项**。344 = 高风险 35 R + `functions/fs` 71 R + `functions/driver` 69 R + `privileged/arch` 38 R + `privileged/driver` 17 R + `privileged/mm` 16 R + `privileged/proc` 14 R + `privileged/freg` 14 R + `functions/ipc` 12 R + `privileged/sync` 12 R + `privileged/idt` 11 R + `privileged/pci` 8 R + `privileged/dma` 6 R + `functions/net` 5 R + `functions/proc` 4 R + SGEG 12 R（冻结）。
+
+DP-4 的“处置完成”指 344 项零引用公开面全部有 W/D/R 定档与责任面，不等于 344 项都已接线；R 项的触发条件仍按各自条目追踪。
 
 ## 2. 判据与边界
 
@@ -410,15 +420,93 @@ R1 声明正则 `pub(?:\([^)]+\))?` 本就把 `pub(crate)` 计入；降级不改
 
 计数校验：idt 11 项 = 1 + 4 + 1 + 3 + 2；全部为 R，`INFO` 不变。三块合计 12 + 12 + 11 = 35，与审计面一致。
 
-## 12. 余量与下一批
+## 12. 尾批非 SGEG 余量处置（29 项）
 
-- 当前 350 项 = 高风险剩余 35 项（第 4 节 `R`）+ `functions/fs` 剩余 71 项（第 5.2 节）+ `functions/driver` 剩余 69 项（第 6.2 节）+ `privileged/arch` 剩余 38 项（第 7.2 节）+ `privileged/driver` 剩余 17 项（第 8.2 节）+ `privileged/mm` 剩余 16 项（第 9.2 节）+ `privileged/proc` 剩余 14 项（第 9.3 节）+ `privileged/freg` 剩余 14 项（第 10.2 节）+ `functions/ipc` 剩余 12 项（第 11.2 节）+ `privileged/sync` 剩余 12 项（第 11.3 节）+ `privileged/idt` 剩余 11 项（第 11.4 节）+ 其他模块 41 项。
-- 41 项按模块集中面继续推进，优先 `privileged/pci`（8 项）、`functions/sgeg`（7 项）、`privileged/cpu`（6 项）、`privileged/dma`（6 项）；其余 `functions/net` 5、`privileged/sgeg` 5 等按最新审计 JSON 的模块分布排序。
-- 每个条目仍按 `W/D/R` 三态落表；`V` 不再作为候选。删除前必须逐项过 `rg -w` + `#[no_mangle]` / trait / re-export 三查。
+### 12.1 本批删除（6 项）
 
-## 13. 验证
+`privileged/cpu/feature.rs` 的六个 `CpuFeatures` 便捷谓词全部删除：
 
-- `python3 scripts/audit_unwired_pub_fn.py --json`：`INFO=350`，台账 `matched=350 / stale=0 / missing=0`；`HIGH=0`，`pub_fns_scanned=6440`。
+| # | 条目 | 原语义 | 删除判据 |
+|---:|---|---|---|
+| 1 | `is_intel_style` | `VMX && !SVM` | 厂商风格启发式，不是 CPUID 厂商串；调用方可用 `has_feature(VMX)` / `has_feature(SVM)` 组合 |
+| 2 | `is_amd_style` | `SVM && !VMX` | 同上，且与 `is_intel_style` 互为镜像 |
+| 3 | `supports_64bit` | `LM` | x86_64 构建下恒真；长模式是编译目标前提，不是运行期能力查询 |
+| 4 | `supports_simd` | `SSE \| SSE2` | `CpuFeatures::contains` 与 `CpuInfo::has_feature` 的等价组合 |
+| 5 | `supports_avx` | `AVX \| AVX2` | 同上 |
+| 6 | `supports_virtualization` | `VMX \| SVM` | 同上；`CpuInfo::has_feature(VMX \| SVM)` 可等价表达 |
+
+删除依据：`CpuFeatures` 是 `pub` bitflags，`contains` 是公开权威入口；`CpuInfo::has_feature(feature)` 是既有的通用查询面。六项均为“同能力活入口 + 零调用者 + 非 API/FFI/硬件原语面”的重复便利包装，符合三合一删除条件。删除后 `pub_fns_scanned` 6440 → **6434**，`INFO` 350 → **344**。
+
+### 12.2 `privileged/pci` 保留 R（8 项）
+
+| # | 模块 / 条目 | 数量 | 触发条件与责任面 |
+|---:|---|---:|---|
+| 1 | `api.rs::register_scanner` | 1 | 触发：`kernel_test` 注入 mock PCI 扫描器，或平台代码注册单根扫描器；B-6 B2 已登记 `register_scanner` 为 API/机制面。当前 `PciScanner` trait 无实现者，`scanner()` 无消费者。责任：pci/api + kernel_test |
+| 2 | `mod.rs::{set_ecam_base,get_ecam_base}` | 2 | 触发：aarch64 从 ACPI MCFG 或设备树解析 ECAM 基址后写入；当前 `ECAM_BASE` 固定默认 `0x3F00_0000`，`set_ecam_base` 是唯一写入方但无调用者，真实硬件基址不同就会读错配置空间。B-6 B2 已登记。责任：pci + acpi/dtb |
+| 3 | `mod.rs::{get_device_list,find_by_vendor}` | 2 | 触发：EGDF devtree 导出、procfs 诊断、按厂商匹配驱动；`find_by_class` 已有生产调用，`get_device_list` / `find_by_vendor` 是同一枚举面的副本查询。B-6 B2 已登记。责任：pci + egdf |
+| 4 | `msi.rs::{msix_disable,msix_mask_vector,msix_unmask_vector}` | 3 | 触发：设备热插拔/错误恢复时关闭 MSI-X、按向量屏蔽与解除屏蔽（中断亲和或临时静默）；`msix_enable` 已由 e1000 / NVMe 生产调用，这三个是配置面的关闭/掩码半边。责任：pci/msi + irq |
+
+计数校验：PCI 8 项 = 1 + 2 + 2 + 3；全部 R，`INFO` 不变。
+
+### 12.3 `privileged/dma` 保留 R（6 项）
+
+| # | 模块 / 条目 | 数量 | 触发条件与责任面 |
+|---:|---|---:|---|
+| 1 | `engine.rs::unmap_single` | 1 | 触发：第一个流式 DMA 使用者（virtio / 网卡 / 存储）建立映射后需要释放；`map_single` 与 `unmap_single` 是成对 API，单独删 unmap 会留下“只能映射不能释放”的半条链。`map_single` 因同文件文档字符串含同名而未进 R1 清单，实际同样零调用，处置时必须成对看。责任：dma/engine |
+| 2 | `engine.rs::sync_both` | 1 | 触发：双向流式缓冲区需要一次完成 CPU→设备与设备→CPU 两次缓存维护；实现只是 `sync_for_device` + `sync_for_cpu` 的组合，但属缓存维护硬件面，不在本批按“便利包装”删除。若未来整体退役流式 DMA API，可与之同批删除。责任：dma/engine |
+| 3 | `engine.rs::{sg_init,sg_add_entry,sg_total_length}` | 3 | 触发：virtio / 块设备多段传输接入散聚表；`DmaScatterList` 是 `#[repr(C)]` 公共结构，三个函数是唯一的填充/清零/计量入口，当前无生产者。责任：dma/engine + virtio/block |
+| 4 | `engine.rs::submit_transfer_async` | 1 | 触发：真实异步 DMA 通道与完成中断落地；当前实现同步调用 `submit_transfer` 后立即以 `completed=true` 调回调，**不是异步语义**，接线时不得把它当异步完成面使用。B-6 已登记“异步 DMA 面”。责任：dma/engine + irq |
+
+计数校验：DMA 6 项 = 1 + 1 + 3 + 1；全部 R，`INFO` 不变。
+
+### 12.4 `functions/net` 保留 R（5 项）
+
+| # | 模块 / 条目 | 数量 | 触发条件与责任面 |
+|---:|---|---:|---|
+| 1 | `route.rs::route_list` | 1 | 触发：`/proc/net/route` 或 netlink 路由 dump；`route_query` 是最长前缀查询，`route_list` 是全表快照，不能互相替代。责任：net/route + procfs |
+| 2 | `unix.rs::uds_recv_with_creds` | 1 | 触发：`recvmsg` 的 `SCM_CREDENTIALS` 分流；发送侧已在 `passcred` 时追加 12 字节凭据，接收侧尚无 syscall 调用者。B-6 已登记“recvmsg UDS 凭据分流点缺失”。责任：net/unix + syscall |
+| 3 | `unix.rs::uds_parse_path` | 1 | 触发：抽象 namespace（`sun_path[0] == 0`）接入 bind/connect；当前 `uds_bind` 直接复制原始路径，未区分抽象与文件系统路径。责任：net/unix |
+| 4 | `mod.rs::{start_dhcp,reset_state}` | 2 | 触发：启动网络策略选择 DHCP、网络故障恢复；B-6 B1 已裁定二者是 privileged 对应项的唯一调用方，删除会让 privileged 入口失去全部调用链。责任：net + privileged/net |
+
+计数校验：net 5 项 = 1 + 1 + 1 + 2；全部 R，`INFO` 不变。
+
+### 12.5 `functions/proc` 保留 R（4 项）
+
+| # | 模块 / 条目 | 数量 | 触发条件与责任面 |
+|---:|---|---:|---|
+| 1 | `canary.rs::get_canary_u64` | 1 | 触发：内核内栈保护自检/诊断需要直接读取当前进程 canary；`get_canary(buf,len)` 是写用户 buffer 的 ABI 面，`get_canary_u64` 是内核内返回值面。保留但不导出为用户 ABI，避免把 canary 直接暴露给用户态。责任：proc/canary |
+| 2 | `coredump.rs::{coredump_allowed,coredump_limit}` | 2 | 触发：`do_coredump` 接入 `RLIMIT_CORE` 判定与大小上限；B-6 已登记“待接 prlimit/coredump 语义”。责任：proc/coredump + rlimit |
+| 3 | `mod.rs::priority_from_u32` | 1 | 触发：调度 syscall 的优先级数值 ABI 接入；B-6 B1 已裁定它是 privileged `ProcessPriority::from_u32` 的唯一调用方，删除会产生新的零引用孤儿。责任：proc/sched |
+
+计数校验：proc 4 项 = 1 + 2 + 1；全部 R，`INFO` 不变。尾批 29 项 = 6 D + 23 R，与审计面一致。
+
+## 13. SGEG 冻结（12 项，按用户裁定越过）
+
+用户裁定：**“越过 sgeg，因为设计文档明确后续要重写它。”** 依据是 [sgeg-design.md](../design/sgeg-design.md) 的 v2 立场：内核侧收敛为“主体标签、客体标签、转移规则、判定”四个原语；现有 32 个 `SYS_SGEG_*` 整体作废；身份、策略语言、可信启动与审计消费退到用户态。SGEG v2 是重写，不是对现有 12 项做局部修补。
+
+因此本批**不删除、不改造、不逐项验证** SGEG 的 12 项零引用面，整体冻结为 R，触发条件写为“SGEG v2 重写批次统一替换”：
+
+| # | 模块 / 条目 | 数量 | 冻结理由 |
+|---:|---|---:|---|
+| 1 | `functions/sgeg/crypto.rs::as_bytes_mut` | 1 | v2 重写会重排密码学封装；当前无调用者，局部删除对 v2 无收益 |
+| 2 | `functions/sgeg/identity.rs::{try_load,get_capability_raw,get_fs_capability,current_gid,save_to_disk,load_from_disk}` | 6 | 身份/能力/持久化面在 v2 中整体退到用户态；当前实现不构成 v2 的可复用底座 |
+| 3 | `privileged/sgeg/audit.rs::get_entries` | 1 | 审计消费在 v2 中退到用户态；内核侧只保留标签判定原语 |
+| 4 | `privileged/sgeg/identity.rs::find_mut` | 1 | 身份表属 v2 要移除的内核侧服务面 |
+| 5 | `privileged/sgeg/secure_boot.rs::add_trust_entry` | 1 | 可信启动在 v2 中退到用户态；当前信任链不延续 |
+| 6 | `privileged/sgeg/types.rs::{to_uid,get_creator_pwm}` | 2 | v2 用标签判定替代 uid/pwm 身份派生；这两个转换面随类型体系一起重写 |
+
+计数校验：SGEG 12 项 = 1 + 6 + 1 + 1 + 1 + 2；全部冻结 R，`INFO` 不变。冻结不是对现有实现正确性的背书；v2 重写批次必须重新审计这 12 个入口的替代关系，不能把“已冻结”当成“已验收”。
+
+## 14. 余量与收口
+
+- 当前 **344 项全部有定档**：高风险 35 R + `functions/fs` 71 R + `functions/driver` 69 R + `privileged/arch` 38 R + `privileged/driver` 17 R + `privileged/mm` 16 R + `privileged/proc` 14 R + `privileged/freg` 14 R + `functions/ipc` 12 R + `privileged/sync` 12 R + `privileged/idt` 11 R + `privileged/pci` 8 R + `privileged/dma` 6 R + `functions/net` 5 R + `functions/proc` 4 R + SGEG 12 冻结 R。
+- 余量 **0 项**；DP-4 的零引用公开面逐项处置到此收口。收口含义是“每项都有 W/D/R 与责任面”，不是“每项都已接线”。
+- 后续不再按 DP-4 批次开新表；R 项按各自触发条件进入对应工程（syscall 接线、驱动接入、SGEG v2 重写、procfs 诊断等），触发时再改代码。
+
+## 15. 验证
+
+- `python3 scripts/audit_unwired_pub_fn.py --json`：`INFO=344`，台账 `matched=344 / stale=0 / missing=0`；`HIGH=0`，`pub_fns_scanned=6434`。
+- 尾批七门槛全绿：`./ci/build.sh all` `Passed: 6 Failed: 0`、`make test-host` 1875 passed / 0 failed（254 套）、`make test-kernel-host` 12 + 826 + 771 passed / 0 failed、`make -f Makefile.ci ci-rustdoc` 双架构 0 源码级 link 错误、`bash ci/audit.sh full` `AUDIT_RC=0`、`python3 tools/check_doc_paths.py` 无漂移、`cargo fmt --manifest-path src/kernel/Cargo.toml --check` 通过。日志：`/tmp/dp4_tail_build_all.log`、`/tmp/dp4_tail_test_host.log`、`/tmp/dp4_tail_test_kernel_host.log`、`/tmp/dp4_tail_rustdoc.log`、`/tmp/dp4_tail_audit_full.log`、`/tmp/dp4_tail_docpaths.log`。
 - `./ci/build.sh all`：`BUILD_ALL_RC=0`，双架构链接与 host 门禁通过。
 - `make test-host`：`TEST_HOST_RC=0`，1875 passed / 0 failed（254 套），内核测试套件 `ALL 180 TESTS PASSED (49 skipped)`。
 - `make test-kernel-host`：`TEST_KERNEL_HOST_RC=0`，12 + 826 + 771 项全通过。

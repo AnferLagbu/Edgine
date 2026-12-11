@@ -153,50 +153,6 @@ bitflags::bitflags! {
     }
 }
 
-impl CpuFeatures {
-    /// 检查是否为 Intel 处理器 (基于特性组合判断)
-    #[inline]
-    #[must_use]
-    pub const fn is_intel_style(self) -> bool {
-        self.contains(Self::VMX) && !self.contains(Self::SVM)
-    }
-
-    /// 检查是否为 AMD 处理器
-    #[inline]
-    #[must_use]
-    pub const fn is_amd_style(self) -> bool {
-        self.contains(Self::SVM) && !self.contains(Self::VMX)
-    }
-
-    /// 检查是否支持 x86-64 长模式
-    #[inline]
-    #[must_use]
-    pub const fn supports_64bit(self) -> bool {
-        self.contains(Self::LM)
-    }
-
-    /// 检查是否支持 SIMD 向量指令
-    #[inline]
-    #[must_use]
-    pub fn supports_simd(self) -> bool {
-        self.contains(Self::SSE | Self::SSE2)
-    }
-
-    /// 检查是否支持 AVX/AVX2
-    #[inline]
-    #[must_use]
-    pub fn supports_avx(self) -> bool {
-        self.contains(Self::AVX | Self::AVX2)
-    }
-
-    /// 检查是否支持虚拟化扩展
-    #[inline]
-    #[must_use]
-    pub fn supports_virtualization(self) -> bool {
-        self.contains(Self::VMX | Self::SVM)
-    }
-}
-
 /// 收集 CPU 特性标志 (多个 CPUID leaf)
 #[cfg(target_arch = "x86_64")]
 pub(super) fn collect_features(
