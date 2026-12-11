@@ -23,8 +23,9 @@
 //   6. `ci/audit.sh` full 档步骤 4 真调用本脚本, 失败走 `err`, 且有独立取证日志.
 //   7. D5-g 磁盘根首启安装: lib.rs 在 /disk 挂载成功后真调用 install_disk_root,
 //      该函数幂等跳过 + 解到 /disk + sync 后回读 /disk/init, 三相各有正/反判据.
-//   8. D5-h 切根终态: boot_once 按相取终态标记 (只等 EL0 会在切根前收机 ⇒ 判据恒绿),
-//      三相 PASS/SKIP/FAIL 各有正反判据, 标记串与用户态 init 产出方同源.
+//   8. D5-h 切根终态: boot_once 按相取终态标记 (只等 EL0 会在切根前收机 ⇒ 判据恒绿;
+//      只等 SWROOT 会在其后 dev_mount 打印前收机 ⇒ 偶发截断), 三相 PASS/SKIP/FAIL
+//      各有正反判据, 标记串与用户态 init 产出方同源.
 
 use std::fs;
 
@@ -58,6 +59,9 @@ const USER_INIT: &str = "../src/user/init-common/src/lib.rs";
 const SWROOT_PASS: &str = "[SWROOT] PASS: pivot to /disk";
 const SWROOT_SKIP: &str = "[SWROOT] SKIP: no disk root";
 const SWROOT_FAIL: &str = "[SWROOT] FAIL";
+/// D5-h 之后的生产 /dev 挂载终态串 (产出方 = `init-common` 的 `dev_mount`).
+const DEVMNT_PASS: &str = "[DEVMNT] PASS";
+const DEVMNT_FAIL: &str = "[DEVMNT] FAIL";
 
 fn read(p: &str) -> String {
     fs::read_to_string(p).unwrap_or_else(|e| panic!("read {p}: {e}"))
@@ -200,10 +204,10 @@ fn test_no_disk_negative_control_is_present() {
     let script = read(BOOT_SCRIPT);
     assert_before(&script, "boot_once \"$P2_LOG\"", "boot_once \"$P3_LOG\"");
     // 钉整行而非「裸调用 + 换行」: D5-h 给 boot_once 加了 <终态标记> 位, 旧针已脱钩;
-    // 整行形态同时钉住「不带盘」与「相 3 等的是 SKIP 不是 PASS」两面.
+    // 整行形态同时钉住「不带盘」与「相 3 等的是 dev 挂载终态 (此前 SWROOT 已打 SKIP)」.
     assert!(
-        script.contains("boot_once \"$P3_LOG\" \"$SWROOT_SKIP\"\n"),
-        "相 3 必须不带盘启动且以 SKIP 为终态 (追加盘参数或改等 PASS 即负控制失效)"
+        script.contains("boot_once \"$P3_LOG\" \"$DEVMNT_PASS\"\n"),
+        "相 3 必须不带盘启动且等到 dev 挂载终态 (追加盘参数或改等 PASS 即负控制失效)"
     );
     assert!(
         script.contains(&format!("need \"$P3_LOG\" \"{ROOT_MEM}\"")),
@@ -347,10 +351,12 @@ fn test_switch_root_terminal_marker_and_three_state_judgements() {
         ("SWROOT_PASS", SWROOT_PASS),
         ("SWROOT_SKIP", SWROOT_SKIP),
         ("SWROOT_FAIL", SWROOT_FAIL),
+        ("DEVMNT_PASS", DEVMNT_PASS),
+        ("DEVMNT_FAIL", DEVMNT_FAIL),
     ] {
         assert!(
             user_init.contains(marker),
-            "用户态 init 不再产出 {marker:?} ⇒ 切根判据与产出方脱钩"
+            "用户态 init 不再产出 {marker:?} ⇒ 切根/dev 挂载判据与产出方脱钩"
         );
         assert!(
             script.contains(&format!("{var}='{marker}'")),
@@ -360,18 +366,22 @@ fn test_switch_root_terminal_marker_and_three_state_judgements() {
     // 终态标记占 boot_once 第 2 位, 其余才是 qemu 额外参数 (错位会把标记当盘参数).
     assert!(
         script.contains("local log=\"$1\" until=\"$2\"; shift 2"),
-        "boot_once 未把终态标记取作第 2 位参数 ⇒ 相 3 的 SKIP 会被当成 qemu 参数"
+        "boot_once 未把终态标记取作第 2 位参数 ⇒ 相 3 的终态会被当成 qemu 参数"
     );
     assert!(
         script.contains("grep -qaF \"$until\" \"$log\""),
-        "收机条件未等本相终态 ⇒ 只等 EL0 会在切根发生前收机, 判据恒绿"
+        "收机条件未等本相终态 ⇒ 只等 EL0/切根会在 dev 挂载打印前收机"
+    );
+    assert!(
+        script.contains("grep -qaF \"$DEVMNT_FAIL\" \"$log\""),
+        "dev 挂载失败未纳入提前收尾 ⇒ 只能等满超时, 失败归因被拖慢"
     );
     for phase in ["$P1_LOG", "$P2_LOG"] {
         assert!(
             script.contains(&format!(
-                "boot_once \"{phase}\" \"$SWROOT_PASS\" \"${{DISK_ARGS[@]}}\""
+                "boot_once \"{phase}\" \"$DEVMNT_PASS\" \"${{DISK_ARGS[@]}}\""
             )),
-            "{phase} 必须以 PASS 为终态且带盘 (改等 EL0 或摘盘即测不到切根)"
+            "{phase} 必须以 dev 挂载终态为终态且带盘 (改等 EL0/SWROOT 或摘盘即测不到完整链)"
         );
     }
     for (phase, kind, var) in [

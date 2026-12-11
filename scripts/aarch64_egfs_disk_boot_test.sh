@@ -106,7 +106,9 @@ command -v qemu-system-aarch64 >/dev/null 2>&1 || {
 # 日志含 NUL (内核日志与探针逐字符并发写串口), 所有 grep 必须带 -a.
 MILESTONE='Entering EL0'
 # D5-h: 切根终态在 EL0 **之后**才由 init 打印, 故每相各自等到自己的终态标记;
-# 只等 EL0 会在切根发生前就收机, 判据恒绿 (测不到等于没测).
+# 只等 EL0 会在切根发生前就收机, 判据恒绿 (测不到等于没测). `dev_mount()` 又排在
+# `switch_root_probe()` 之后, 故终态取 `[DEVMNT] PASS` —— 只等 SWROOT 会在
+# DEVMNT 打印前杀机, 让读数依赖串口刷新时序 (2026-12-11 full audit 偶发红).
 SWROOT_PASS='[SWROOT] PASS: pivot to /disk'
 SWROOT_SKIP='[SWROOT] SKIP: no disk root'
 SWROOT_FAIL='[SWROOT] FAIL'
@@ -128,6 +130,7 @@ boot_once() {
         # 终态到 / 明确失败签名出现 / 进程自己退出 (停机形态) 即提前收尾.
         if grep -qaF "$until" "$log" \
             || grep -qaF "$SWROOT_FAIL" "$log" \
+            || grep -qaF "$DEVMNT_FAIL" "$log" \
             || grep -qaF "EGFS mount failed" "$log" \
             || grep -qaF "virtio-blk: 请求超时" "$log" \
             || _dead "$qpid"; then
@@ -183,7 +186,7 @@ if ! dd if=/dev/zero of="$DISK" bs=1M count="$DISK_MB" status=none; then
     exit 1
 fi
 P1_LOG="$LOG_DIR/aarch64_egfs_disk_first_boot.log"
-boot_once "$P1_LOG" "$SWROOT_PASS" "${DISK_ARGS[@]}"
+boot_once "$P1_LOG" "$DEVMNT_PASS" "${DISK_ARGS[@]}"
 
 need "$P1_LOG" "virtio-blk: 1 device(s) registered" "virtio-blk 发现并注册 1 块盘"
 need "$P1_LOG" "formatting first drive" "空盘被判无有效 uberblock (真走格式化分支)"
@@ -204,7 +207,7 @@ forbid "$P1_LOG" "$SWROOT_SKIP" "带盘却判无磁盘根 (载体自检退化成
 # ── 相 2: 同盘二启 (读既有 uberblock, 不得重新格式化) ───────────────────────
 info "[aarch64] 相 2: 同盘二启, 判 uberblock 真落盘..."
 P2_LOG="$LOG_DIR/aarch64_egfs_disk_second_boot.log"
-boot_once "$P2_LOG" "$SWROOT_PASS" "${DISK_ARGS[@]}"
+boot_once "$P2_LOG" "$DEVMNT_PASS" "${DISK_ARGS[@]}"
 
 need "$P2_LOG" "EGFS mounted at /disk (disk)" "二启 /disk 挂载仍成立"
 need "$P2_LOG" "/disk/init present (skip disk-root install)" "二启盘上 /init 仍在 (跳过重装)"
@@ -221,7 +224,7 @@ forbid "$P2_LOG" "$SWROOT_SKIP" "二启带盘却判无磁盘根"
 # ── 相 3: 无盘负控制 (memory mode, 盘根分支不得无条件接管) ──────────────────
 info "[aarch64] 相 3: 摘盘负控制, 判无盘路径无回归..."
 P3_LOG="$LOG_DIR/aarch64_egfs_disk_nodisk.log"
-boot_once "$P3_LOG" "$SWROOT_SKIP"
+boot_once "$P3_LOG" "$DEVMNT_PASS"
 
 need "$P3_LOG" "EGFS: running in memory mode (no disk)" "无盘走 memory mode"
 need "$P3_LOG" "$MILESTONE" "无盘路径仍进 EL0 (去门控无回归)"
