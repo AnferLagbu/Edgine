@@ -1,6 +1,6 @@
 # DP-4 零引用公开面逐项处置（分批）
 
-> 状态：**进行中**。2026-12-11 完成台账对账、首批删除、高风险 50 项裁定、`functions/fs` 余量批次、`functions/driver` 余量批次、`privileged/arch` 余量批次、`privileged/driver` 余量批次与 `privileged/mm` + `privileged/proc` 余量批次；当前 `INFO=350`：高风险 35 项 R、`functions/fs` 71 项 R、`functions/driver` 69 项 R、`privileged/arch` 38 项 R、`privileged/driver` 17 项 R、`privileged/mm` 16 项 R、`privileged/proc` 14 项 R（另删 1 项）、其他模块 90 项待逐项处置；DP-4 仍为 `[ ]`。
+> 状态：**进行中**。2026-12-11 完成台账对账、首批删除、高风险 50 项裁定、`functions/fs` 余量批次、`functions/driver` 余量批次、`privileged/arch` 余量批次、`privileged/driver` 余量批次、`privileged/mm` + `privileged/proc` 余量批次与 `privileged/freg` 余量定档；当前 `INFO=350`：高风险 35 项 R、`functions/fs` 71 项 R、`functions/driver` 69 项 R、`privileged/arch` 38 项 R、`privileged/driver` 17 项 R、`privileged/mm` 16 项 R、`privileged/proc` 14 项 R（另删 1 项）、`privileged/freg` 14 项 R、其他模块 76 项待逐项处置；DP-4 仍为 `[ ]`。
 
 ## 1. 读数对账
 
@@ -61,6 +61,16 @@ R3-2 收口时台账记 `INFO=395`，本轮以 `python3 scripts/audit_unwired_pu
 - 余量：**90 项**（= 350 − 高风险 35 − FS R 71 − driver R 69 − arch R 38 − privileged/driver R 17 − mm R 16 − proc R 14），尚未逐项处置。
 
 `set_per_proc_seed` 的删除判据：`PER_PROC_SEED` 只有该 setter 一个写入方、没有任何读取方；进程 canary 的真实来源是 `Process::stack_canary`，在进程创建时由 `generate_canary()` 初始化，`process_get_current_canary()` 也只读该字段。保留静态种子会制造“每进程种子已生效”的假象，删除后 canary 取值路径不变。
+
+### 1.6 `privileged/freg` 批后读数
+
+`privileged/freg` 审计面 14 项，逐项定档后全部为 R，不删代码。本批没有改变零引用集合：
+
+- `INFO`：维持 **350**；`pub_fns_scanned`：维持 **6440**。
+- B-6 区块：维持 **350** 行，`matched=350 / stale=0 / missing=0`。
+- 余量：**76 项**（= 350 − 高风险 35 − FS R 71 − driver R 69 − arch R 38 − privileged/driver R 17 − mm R 16 − proc R 14 − freg R 14），尚未逐项处置。
+
+freg 这批的“零引用”有三类不同成因，不能合并成一句“未使用”：配额簇是已裁定保留的完整性与未来策略面；`lock_fast` 是免检查点的设计决策面；`snapshot.rs` 的 3 个 `test_*` 位于 `#[cfg(feature = "kernel_test")]` 模块，审计声明侧不感知 cfg，属构造性零引用。三类分别落表，不用同一个触发条件糊过去。
 
 ## 2. 判据与边界
 
@@ -331,13 +341,32 @@ R1 声明正则 `pub(?:\([^)]+\))?` 本就把 `pub(crate)` 计入；降级不改
 
 计数校验：`privileged/proc` 15 项 = 9.1 的 1 项 D + 9.3 的 14 项 R；14 项均给出触发条件与责任模块，无「未来预留」笼统表述。
 
-## 10. 余量与下一批
+## 10. `privileged/freg` 余量处置（14 项）
 
-- 当前 350 项 = 高风险剩余 35 项（第 4 节 `R`）+ `functions/fs` 剩余 71 项（第 5.2 节）+ `functions/driver` 剩余 69 项（第 6.2 节）+ `privileged/arch` 剩余 38 项（第 7.2 节）+ `privileged/driver` 剩余 17 项（第 8.2 节）+ `privileged/mm` 剩余 16 项（第 9.2 节）+ `privileged/proc` 剩余 14 项（第 9.3 节）+ 其他模块 90 项。
-- 90 项按模块集中面继续推进，优先 `privileged/freg`（14 项）、`functions/ipc`（12 项）、`privileged/sync`（12 项）、`privileged/idt`（11 项）；其余 `privileged/pci`、`functions/sgeg`、`privileged/cpu`、`privileged/dma`、`functions/net`、`privileged/sgeg` 等按最新审计 JSON 的模块分布排序。
+### 10.1 本批删除（0 项）
+
+本批不删代码。14 项逐项复核后均有明确的完整性、设计决策或 cfg 门控依据；没有出现“既无 ABI 面、又无计划引用、且与在用人族重复”的三合一删除条件。
+
+### 10.2 保留 R（14 项）
+
+| # | 模块 / 条目 | 数量 | 触发条件与责任面 |
+|---:|---|---:|---|
+| 1 | `domain.rs::{consume_quota_tick,check_quota,is_quota_exceeded,check_proc_limit}` | 4 | 触发：CPU 配额在调度 tick 中执行、配额超限诊断导出、进程数上限在 clone/fork 记账中执行；`consume_quota_tick` 是“本 tick 是否用尽 `cpu_quota_max`”的原语，`check_quota` 是带周期与超限计数的策略检查，两者不是重复包装；`is_quota_exceeded` 是诊断读面；`check_proc_limit` 依赖尚未有写入方的 `proc_limit_current`。B-6 G7/G3 已裁定完整性保留，删除会推翻既有裁定。责任：freg/domain + scheduler/proc |
+| 2 | `recoverable.rs::lock_fast` | 1 | 触发：域内状态需要免检查点快速路径（不写 undo 日志）；与常规 `lock()` 的能力不同，不是可等价替换的便利入口。B-6 G3 已按“机制设计决策”保留；若 reviewer 判非保留，须先过安全面/TCB 复核并取得授权。责任：freg/recoverable + TCB 复核 |
+| 3 | `mod.rs::check_and_clear_bsr_escalation` | 1 | 触发：BSR（阶段回滚）升级消费者读取并清除 `NEED_BSR_ESCALATION`；`manager.rs` 已有唯一写入方 `store(true)`，当前没有消费线程，删除会让该标志永久只写不读。责任：freg/manager + 恢复路径 |
+| 4 | `recovery.rs::{recovery_registry_init,recovery_subdomain_save_checkpoint,cascade_recover,hard_reset_domain}` | 4 | 触发：启动期初始化恢复域注册表、子域故障时保存检查点、按拓扑序级联恢复、BSR 升级后的硬重置；`recovery_domain_register` 已有 net/egfs/pmm/process 生产注册点，四个入口是恢复编排面，当前故障路径尚未接到它们。责任：freg/recovery + 启动/故障恢复路径 |
+| 5 | `snapshot.rs::{test_snapshot_basic,test_registry_register,test_registry_priority_order}` | 3 | 触发：`kernel_test` 测试运行器注册这三个设备快照用例，或按 DP-5 迁移为行为化测试；三者位于 `#[cfg(feature = "kernel_test")] pub mod tests`，R1 声明侧不感知 cfg，零引用是构造性结果，不是生产死代码。删除会直接丢失三组测试意图。责任：freg/snapshot + 测试基础设施 |
+| 6 | `reset/audit.rs::count_by_result` | 1 | 触发：按恢复结果维度的审计统计导出；同文件 `count_by_layer` 是另一维度，不能等价替代。B-6 G4 已按“诊断查询 API 面”保留。责任：freg/reset/audit |
+
+计数校验：`privileged/freg` 14 项 = 4 + 1 + 1 + 4 + 3 + 1，14/14 均落入 10.2；本批 0 删除，`INFO` 维持 350。
+
+## 11. 余量与下一批
+
+- 当前 350 项 = 高风险剩余 35 项（第 4 节 `R`）+ `functions/fs` 剩余 71 项（第 5.2 节）+ `functions/driver` 剩余 69 项（第 6.2 节）+ `privileged/arch` 剩余 38 项（第 7.2 节）+ `privileged/driver` 剩余 17 项（第 8.2 节）+ `privileged/mm` 剩余 16 项（第 9.2 节）+ `privileged/proc` 剩余 14 项（第 9.3 节）+ `privileged/freg` 剩余 14 项（第 10.2 节）+ 其他模块 76 项。
+- 76 项按模块集中面继续推进，优先 `functions/ipc`（12 项）、`privileged/sync`（12 项）、`privileged/idt`（11 项）、`privileged/pci`（8 项）；其余 `functions/sgeg`、`privileged/cpu`、`privileged/dma`、`functions/net`、`privileged/sgeg` 等按最新审计 JSON 的模块分布排序。
 - 每个条目仍按 `W/D/R` 三态落表；`V` 不再作为候选。删除前必须逐项过 `rg -w` + `#[no_mangle]` / trait / re-export 三查。
 
-## 11. 验证
+## 12. 验证
 
 - `python3 scripts/audit_unwired_pub_fn.py --json`：`INFO=350`，台账 `matched=350 / stale=0 / missing=0`；`HIGH=0`，`pub_fns_scanned=6440`。
 - `./ci/build.sh all`：`BUILD_ALL_RC=0`，双架构链接与 host 门禁通过。
@@ -346,6 +375,7 @@ R1 声明正则 `pub(?:\([^)]+\))?` 本就把 `pub(crate)` 计入；降级不改
 - `make -f Makefile.ci ci-rustdoc`：`RUSTDOC_RC=0`，双架构 0 源码级 link 错误 / 0 私有项链接。
 - `bash ci/audit.sh full`：`AUDIT_RC=0`，full 档全部腿通过（含双架构 check、clippy/fmt、核心审计、Lockbud、QEMU/P-62 与 D5 EGFS 磁盘腿）。
 - `privileged/mm` + `privileged/proc` 批七门槛全绿：`cargo fmt --manifest-path src/kernel/Cargo.toml --check` 通过、`./ci/build.sh all` `Passed: 6 Failed: 0`、`make test-host` 1875 passed / 0 failed（254 套；内核套件 `ALL 180 TESTS PASSED (49 skipped)`）、`make test-kernel-host` 12 + 826 + 771 passed / 0 failed、`make -f Makefile.ci ci-rustdoc` 双架构 0 源码级 link 错误、`bash ci/audit.sh full` `AUDIT_RC=0`。日志：`/tmp/dp4_mmproc_build_all.log`、`/tmp/dp4_mmproc_test_host.log`、`/tmp/dp4_mmproc_test_kernel_host.log`、`/tmp/dp4_mmproc_rustdoc.log`、`/tmp/dp4_mmproc_audit_full.log`。
+- `privileged/freg` 批为文档定档，未改代码；`python3 scripts/audit_unwired_pub_fn.py --json` 维持 `INFO=350`、`matched=350 / stale=0 / missing=0`、`pub_fns_scanned=6440`，`python3 tools/check_doc_paths.py` 无漂移，七门槛读数沿用 `acd1bcda` 的同一代码树结果。
 - arch 批复跑七门槛全绿：`./ci/build.sh all` `Passed: 6 Failed: 0`、`make test-host` 1875 passed / 0 failed（254 套；内核套件 `ALL 180 TESTS PASSED (49 skipped)`）、`make test-kernel-host` 12 + 826 + 771 passed / 0 failed、`make -f Makefile.ci ci-rustdoc` 双架构 0 源码级 link 错误、`bash ci/audit.sh full` `AUDIT_RC=0`。首跑 full audit 在 `2c/6 rustfmt` 转红：删除 `tss_64bit` 后 `GdtEntryFlags` 尾部多留一个空行；清空行后 `cargo fmt --check` 通过，复跑 full audit 全绿。日志：`/tmp/dp4_arch_build_all.log`、`/tmp/dp4_arch_test_host.log`、`/tmp/dp4_arch_test_kernel_host.log`、`/tmp/dp4_arch_rustdoc.log`、`/tmp/dp4_arch_audit_full.log`（首跑 fmt 红）、`/tmp/dp4_arch_audit_full2.log`（复跑绿）。
 - privileged/driver 批复跑七门槛全绿：`./ci/build.sh all` `Passed: 6 Failed: 0`、`make test-host` 1875 passed / 0 failed、`make test-kernel-host` 12 + 826 + 771 passed / 0 failed、`make -f Makefile.ci ci-rustdoc` 双架构 0 源码级 link 错误、`bash ci/audit.sh full` `AUDIT_RC=0`。首跑 full audit 在 `0.5k/6 deadlock_matrix` 转红：删除 `UEFI.memory_map` 字段后，`scripts/lock_class_order.json` 与 `docs/explain/ref-lock-order.md` 仍登记该锁类，序表对账报「已无注册点」；同步删除两处条目后 `python3 scripts/audit_deadlock_matrix.py` 为 `违规 0 项`，复跑 full audit 全绿。日志：`/tmp/dp4_pdriver_build_all.log`、`/tmp/dp4_pdriver_test_host.log`、`/tmp/dp4_pdriver_test_kernel_host.log`、`/tmp/dp4_pdriver_rustdoc.log`、`/tmp/dp4_pdriver_audit_full.log`（首跑锁类对账红）、`/tmp/dp4_pdriver_audit_full2.log`（复跑绿）。
 - driver 批复跑七门槛全绿：`./ci/build.sh all` `Passed: 6 Failed: 0`、`make test-host` 1106 passed / 0 failed（141 套）、`make test-kernel-host` 12 + 826 + 771 passed / 0 failed、`make -f Makefile.ci ci-rustdoc` 双架构 0 源码级 link 错误、`bash ci/audit.sh full` `AUDIT_RC=0`；本轮未复现 FS 批的 clippy 与 EGFS 腿抖动。日志：`/tmp/dp4_driver_build_all.log`、`/tmp/dp4_driver_test_host.log`、`/tmp/dp4_driver_test_kernel_host.log`、`/tmp/dp4_driver_rustdoc.log`、`/tmp/dp4_driver_audit_full.log`。
