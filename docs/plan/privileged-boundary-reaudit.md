@@ -145,16 +145,16 @@
   - 详情：判 `SPLIT`，且现状已成立，不改代码。`privileged/driver/net/e1000.rs`（296 行，11 个 `unsafe {}` + 2 个 `unsafe impl Send`）保留 DMA 描述符环安全包装；`e1000_io.rs`（378 行，0 unsafe）保留 MMIO 安全代理；`dma_ring.rs`（88 行）保留硬件 `repr(C)` 描述符。`functions/driver/net/e1000.rs`（458 行，0 unsafe）承载初始化、链路、环配置、收发与 PCI 探测。TCB 读数与 P-05 收口一致（143,477 raw / 88,157 effective / 57.9%），本项无代码改动、无可归因性能变化。回归：`./ci/build.sh all`、`make test-host`（含 e1000 位域/EEPROM/INTx 契约测试）、`bash ci/audit.sh full` `exit=0`，x86_64 QEMU 记录 `e1000: 初始化完成` 与 INTx 接通。试点记录见 `docs/report/privileged-boundary-pilot-p06.md`。
 
 - **P-07 Process 状态矩阵**
-  - 描述：完成 Process / Namespace / Seccomp 字段级所有权矩阵。
-  - 方案：先评审矩阵，不先改代码；矩阵通过后再拆批次。
+  - 描述：完成 Process / Namespace / Seccomp 字段级所有权矩阵与稳态归属。
+  - 方案：先评审矩阵，不先改代码；矩阵通过后按稳态归属收口，不拆迁移批次。
   - 状态：[X]
-  - 详情：矩阵落 `docs/design/process-state-ownership-matrix.md`。Process 71 字段按 30 组覆盖：`KEEP-MECH` 25 组、`SPLIT` 2 组（`seccomp`、`namespaces`）、`DEFER` 3 组（`rlimit_table`、`cgroup_id`、`numa_policy`）；ThreadGroup 13 字段全 `KEEP-MECH`；Namespace 8 组为 `SPLIT` 1 / `KEEP-MECH` 2 / `DEFER` 5；Seccomp 4 组为 `KEEP-MECH` 1 / `DEFER` 3。结论：D 类不做整包搬迁；Namespace/Seccomp 已在“机制状态 / syscall 策略”层面切开，Seccomp 过滤器求值若要下沉需 functions 启动期注册回调，收益低于间接层成本，本轮 `DEFER`。本轮不改代码；用户已确认第 1 项“D 类不做整包搬迁”。用户进一步裁定：按治理工程，`DEFER` 不作为功能缺口的终态，11 组中的未接线能力转入 P-09 接线，不再等待“共享 ABI 排期”；第 3 项迁移顺序只对确需迁移的项成立，第 4 项共享 ABI 不因这 11 组启动。
+  - 详情：矩阵落 `docs/design/process-state-ownership-matrix.md`。Process 71 字段按 30 组覆盖：`KEEP-MECH` 25 组、`SPLIT` 5 组（`seccomp`、`namespaces`、`rlimit_table`、`cgroup_id`、`numa_policy`）、`DEFER` 0；ThreadGroup 13 字段全 `KEEP-MECH`；Namespace 8 组为 `SPLIT` 6 / `KEEP-MECH` 2 / `DEFER` 0；Seccomp 4 组为 `KEEP-MECH` 1 / `SPLIT` 3 / `DEFER` 0。结论：D 类不做整包搬迁；原 11 组 `DEFER` 按 `DECISION-AK` 改判 `SPLIT`，状态留 privileged、策略入口在 functions，共享 ABI 与逐字段迁移不启动。P-09.1–P-09.4 的既定接线批次已收口（各自遗留边界见 P-09 详情），作为“能力可用”证据保留，不改变归属。本轮不改代码；D 类设计定稿。
 
 - **P-08 全量判决与报告**
   - 描述：完成 320 个生产文件判决，输出审查报告。
   - 方案：按模块汇总 + 逐文件表；报告落 `docs/report/privileged-boundary-audit.md`。
   - 状态：[X]
-  - 详情：报告落 `docs/report/privileged-boundary-audit.md`，机器台账 `docs/report/privileged-boundary-audit.csv`（320 行）。判决：`KEEP-MECH` 266、`KEEP-ANCHOR` 43、`DEFER` 8、`SPLIT` 3。8 项 DEFER 为 `mm/numa`、`proc/cgroup`、`proc/rlimit`、`net/mcast`、`driver/hotplug`、`dtb`、`io/iouring`、`crypto/sha256`；共同前置是共享 ABI / 句柄 / 启动期注册。当前树 `loc_raw` 143,477、`unsafe_lines` 2,609、TCB 57.9%。报告正文为提交时快照；P-04 已由 `DECISION-AH` 追认，P-07 第 1 项已由 `DECISION-AI` 通过，`DEFER` 项转 P-09 接线，均以本计划为准。
+  - 详情：报告落 `docs/report/privileged-boundary-audit.md`，机器台账 `docs/report/privileged-boundary-audit.csv`（320 行）。判决：`KEEP-MECH` 266、`KEEP-ANCHOR` 43、`DEFER` 8、`SPLIT` 3。8 项 DEFER 为 `mm/numa`、`proc/cgroup`、`proc/rlimit`、`net/mcast`、`driver/hotplug`、`dtb`、`io/iouring`、`crypto/sha256`；共同前置是共享 ABI / 句柄 / 启动期注册。当前树 `loc_raw` 143,477、`unsafe_lines` 2,609、TCB 57.9%。报告正文为提交时快照；P-04 已由 `DECISION-AH` 追认，P-07 全部 11 组已由 `DECISION-AK` 改判 `SPLIT`，P-08 的 5 个文件级 `DEFER`（`dtb`、`sha256`、`hotplug`、`iouring`、`mcast`）仍另行复核，均以本计划为准。
 
 - **P-09 治理缺口接线**
   - 描述：把 P-07 / P-08 已识别但未接线的 privileged 能力接回真实消费路径，不以 `DEFER` 作为终态。
@@ -235,12 +235,17 @@
 
 - **DECISION-AI：P-07 第 1 项通过**
   - 描述：用户确认 D 类不做整包搬迁；Process / ThreadGroup / Namespace / Seccomp 的领域状态留在 privileged，策略入口按矩阵已切分的边界处理。
-  - 方案：第 2-4 项（`DEFER` 排期、迁移顺序、共享 ABI 设计授权）继续待定；评审全部通过前不进入 D 类代码阶段。
+  - 方案：第 2-4 项（`DEFER` 排期、迁移顺序、共享 ABI 设计授权）继续待定；评审全部通过前不进入 D 类代码阶段。该待定状态已由后续 `DECISION-AK` 收口。
   - 状态：[X]
 
 - **DECISION-AJ：未接线能力按治理工程接线**
   - 描述：用户裁定，P-07 / P-08 中已识别但未接线的 privileged 能力（rlimit 检查、cgroup syscall 分层、seccomp 过滤器 ABI、NUMA 分配器消费）应按治理工程接回真实消费路径；`DEFER` 只保留给有明确外部前置且本轮不施工的项，不作为功能缺口的终态。
   - 方案：新开 P-09，四项独立批次、逐项验收；P-07 的 11 组 `DEFER` 与 P-08 的 `proc/cgroup.rs`、`proc/rlimit.rs`、`mm/numa.rs` 不再按“暂不排期”收口，转入 P-09；P-08 报告正文保持只读快照，不追改。
+  - 状态：[X]
+
+- **DECISION-AK：P-07 第 2-4 项按稳态归属收口**
+  - 描述：用户裁定 11 组 `DEFER` 不做跨层迁移；状态继续留 privileged，策略入口继续留 functions，按 `SPLIT` 稳态归属定稿；共享 ABI 不启动。
+  - 方案：矩阵与 P-07 详情改判 `DEFER=0`；0.1 不引入 `proc-abi`、registry 或逐字段/bundle handle，不改 D 类代码；若未来以 TCB 收缩为目标，另按 bundle handle 专项立项。
   - 状态：[X]
 
 ### 验收标准
@@ -263,9 +268,9 @@
 
 - **D 类有矩阵**
   - 描述：Process / Namespace / Seccomp 的字段级所有权矩阵完成并通过评审。
-  - 方案：矩阵列清消费者、锁、生命周期、失败路径、建议归属；未通过不进入代码阶段。
-  - 状态：[]
-  - 详情：矩阵已落 `docs/design/process-state-ownership-matrix.md`，覆盖 Process 71 字段 / 30 组、ThreadGroup 13 字段、Namespace 8 组、Seccomp 4 组；**待用户评审**，评审通过前不进入 D 类代码阶段。
+  - 方案：矩阵列清消费者、锁、生命周期、失败路径、建议归属；按稳态归属收口后进入设计定稿。
+  - 状态：[X]
+  - 详情：矩阵已落 `docs/design/process-state-ownership-matrix.md`，覆盖 Process 71 字段 / 30 组、ThreadGroup 13 字段、Namespace 8 组、Seccomp 4 组；2026-12-11 用户裁定按 `DECISION-AK` 将 11 组 `DEFER` 改判 `SPLIT`，`DEFER=0`；D 类设计定稿，不进入跨层迁移。
 
 - **不改 AGENTS**
   - 描述：本轮结束时 `AGENTS.md` 无 diff。
