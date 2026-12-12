@@ -629,13 +629,14 @@ pub extern "C" fn vfs_readdir_internal(fd: u32, entry: *mut VfsDirEntry) -> i32 
         };
 
         match inode.readdir(offset) {
-            Ok((name, file_type, has_more)) => {
+            Ok((name, file_type, node, has_more)) => {
                 if !has_more {
                     return 0;
                 }
                 let mut dir_entry = VfsDirEntry::default();
                 dir_entry.set_name(&name);
                 dir_entry.file_type = file_type.as_u8();
+                dir_entry.node = node;
                 // I4: 用户内存经 privileged 安全代理 (范围校验后写入)
                 if !crate::privileged::userptr::write_struct_to_user(entry as u64, &dir_entry) {
                     return -1;
@@ -661,8 +662,8 @@ pub extern "C" fn vfs_readdir_internal(fd: u32, entry: *mut VfsDirEntry) -> i32 
 /// `d_ino(8) + d_off(8) + d_reclen(2) + d_type(1) + NUL 结尾名称`，
 /// 每条记录 8 字节对齐，并在 `count` 用尽时返回已写字节数。
 ///
-/// `d_ino` 暂置 0：`Inode::readdir` 只返回名称/类型，没有把节点号带出；
-/// 影响面是 `ls -i` 等依赖 inode 号的展示，不影响名称/类型/遍历。
+/// `d_ino` 取自 `Inode::readdir` 返回的节点号；无稳定节点号的文件系统
+/// 按 trait 约定返回 0，此时等价于 Linux 的“未知 inode”。
 pub fn vfs_readdir_linux(fd: u32, buf_ptr: u64, count: u64) -> i64 {
     const EINVAL: i64 = -22;
     const EFAULT: i64 = -14;
@@ -687,7 +688,7 @@ pub fn vfs_readdir_linux(fd: u32, buf_ptr: u64, count: u64) -> i64 {
                 let offset = open_file.get_offset();
                 let inode = open_file.as_inode()?;
                 match inode.readdir(offset) {
-                    Ok((name, file_type, true)) => {
+                    Ok((name, file_type, node, true)) => {
                         let reclen = (19 + name.len() + 1 + 7) & !7;
                         if reclen > MAX_RECORD {
                             record_too_long = true;
@@ -701,7 +702,7 @@ pub fn vfs_readdir_linux(fd: u32, buf_ptr: u64, count: u64) -> i64 {
                             + core::mem::size_of::<crate::functions::fs::ramfs_core::RamFsDirEntry>(
                             ) as u64;
                         open_file.set_offset(next);
-                        Some((name, file_type, next, reclen))
+                        Some((name, file_type, node, next, reclen))
                     }
                     _ => None,
                 }
@@ -716,14 +717,14 @@ pub fn vfs_readdir_linux(fd: u32, buf_ptr: u64, count: u64) -> i64 {
             }
             break;
         }
-        let Some((name, file_type, next_offset, reclen)) = item else {
+        let Some((name, file_type, node, next_offset, reclen)) = item else {
             break;
         };
 
         let name_len = name.len();
 
         let mut record = [0u8; MAX_RECORD];
-        record[0..8].copy_from_slice(&0u64.to_ne_bytes());
+        record[0..8].copy_from_slice(&u64::from(node).to_ne_bytes());
         record[8..16]
             .copy_from_slice(&i64::try_from(next_offset).unwrap_or(i64::MAX).to_ne_bytes());
         record[16..18].copy_from_slice(&u16::try_from(reclen).unwrap_or(u16::MAX).to_ne_bytes());

@@ -493,7 +493,7 @@ impl Inode for OverlayLowerInode {
         self.inner.is_dir()
     }
 
-    fn readdir(&self, offset: u64) -> KernelResult<(String, VfsFileType, bool)> {
+    fn readdir(&self, offset: u64) -> KernelResult<(String, VfsFileType, u32, bool)> {
         self.inner.readdir(offset)
     }
 

@@ -108,11 +108,17 @@ pub trait Inode: Send + Sync {
     ///
     /// - `offset`: 目录偏移 (字节)
     ///
-    /// 返回: (`entry_name`, `file_type`, `has_more`), 失败返回 `KernelError`
+    /// 返回: (`entry_name`, `file_type`, `inode_number`, `has_more`), 失败返回 `KernelError`.
+    ///
+    /// `inode_number` 是目录项指向的节点号，供 `getdents64` 填充 `d_ino`；
+    /// 文件系统若没有稳定节点号，实现者应返回 0（Linux 允许 `d_ino=0`）。
     ///
     /// # Errors
     /// 默认实现返回 `NotADirectory`; 当 inode 不是目录或底层目录读取失败时返回 `KernelError`.
-    fn readdir(&self, _offset: u64) -> KernelResult<(alloc::string::String, VfsFileType, bool)> {
+    fn readdir(
+        &self,
+        _offset: u64,
+    ) -> KernelResult<(alloc::string::String, VfsFileType, u32, bool)> {
         Err(KernelError::NotADirectory)
     }
 
@@ -381,7 +387,10 @@ impl Inode for RamFsInode {
         Ok(st)
     }
 
-    fn readdir(&self, offset: u64) -> KernelResult<(alloc::string::String, VfsFileType, bool)> {
+    fn readdir(
+        &self,
+        offset: u64,
+    ) -> KernelResult<(alloc::string::String, VfsFileType, u32, bool)> {
         use crate::functions::fs::ramfs_core::{RAMFS_DATA, RamFsDirEntry};
         let mut ramfs = RAMFS_DATA.lock();
         let dirent_size = core::mem::size_of::<RamFsDirEntry>();
@@ -389,11 +398,11 @@ impl Inode for RamFsInode {
         let mut dir_offset = offset;
         let result = ramfs.read(self.inode_id, &mut dir_offset, &mut raw_buf, 0);
         if result <= 0 {
-            return Ok((alloc::string::String::new(), VfsFileType::File, false));
+            return Ok((alloc::string::String::new(), VfsFileType::File, 0, false));
         }
         let raw_entry = RamFsDirEntry::read_at(&raw_buf, 0);
         if raw_entry.node == 0 {
-            return Ok((alloc::string::String::new(), VfsFileType::File, false));
+            return Ok((alloc::string::String::new(), VfsFileType::File, 0, false));
         }
         let name_len = raw_entry
             .name
@@ -402,7 +411,7 @@ impl Inode for RamFsInode {
             .unwrap_or(raw_entry.name.len());
         let name = alloc::string::String::from_utf8_lossy(&raw_entry.name[..name_len]).into_owned();
         let file_type = VfsFileType::from_u8(raw_entry.file_type).unwrap_or(VfsFileType::File);
-        Ok((name, file_type, true))
+        Ok((name, file_type, raw_entry.node, true))
     }
 
     fn truncate(&self, size: u64, pwm: u64) -> KernelResult<()> {

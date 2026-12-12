@@ -3394,6 +3394,32 @@ fn lc1c_contains(haystack: &[u8], needle: &[u8]) -> bool {
     false
 }
 
+/// `ls -i` 输出中至少有一个非零 inode 号；用于回归 `getdents64.d_ino` 不能恒为 0.
+fn lc1c_file_has_nonzero_ino(path: &[u8]) -> bool {
+    let mut buf = [0u8; 256];
+    let Some(len) = lc1c_read(path, &mut buf) else {
+        return false;
+    };
+    let mut i = 0;
+    while i < len {
+        while i < len && (buf[i] == b' ' || buf[i] == b'\t') {
+            i += 1;
+        }
+        let start = i;
+        while i < len && buf[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i > start && buf[start..i].iter().any(|&byte| byte != b'0') {
+            return true;
+        }
+        while i < len && buf[i] != b'\n' {
+            i += 1;
+        }
+        i += 1;
+    }
+    false
+}
+
 fn lc1c_write(path: &[u8], data: &[u8]) -> bool {
     let fd = fs_open(path, O_WRONLY | O_CREAT | O_TRUNC, 0o644);
     if fd < 0 {
@@ -3522,14 +3548,15 @@ fn lc1c_applet_probe() {
     let ls_argv = [
         lc1c_arg(LC1C_BUSYBOX),
         lc1c_arg(b"ls\0"),
-        lc1c_arg(b"-1\0"),
+        lc1c_arg(b"-1i\0"),
         lc1c_arg(LC1C_DIR),
         core::ptr::null(),
     ];
     let status = lc1c_run(LC1C_BUSYBOX, &ls_argv, Some(LC1C_LS_OUT));
     let ok = status == 0
         && lc1c_file_contains(LC1C_LS_OUT, b"input.txt")
-        && lc1c_file_contains(LC1C_LS_OUT, b"sub");
+        && lc1c_file_contains(LC1C_LS_OUT, b"sub")
+        && lc1c_file_has_nonzero_ino(LC1C_LS_OUT);
     lc1c_finish("ls", status, ok, Some(LC1C_LS_OUT));
 
     // 3. cp: 文件复制，复制结果逐字节等于源.
