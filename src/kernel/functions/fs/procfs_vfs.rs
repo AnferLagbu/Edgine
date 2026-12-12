@@ -5,8 +5,9 @@
 //! 本文件只负责路径、目录游标、`stat` 与错误码映射；具体 `/proc` 文本仍由
 //! [`super::procfs_core::ProcfsData`] 渲染，避免把 procfs 逻辑重写一遍。
 //!
-//! PF-1 边界：只开放静态根、根下静态文件与一级目录；`/sys`、`/fs` 的子项
-//! 由 PF-2 补齐。PID 动态条目与权限门分别由 PF-3、PF-4 接入。
+//! PF-2 边界：静态树已补齐到 20 个节点（含 `/sys/klog`、`/sys/cpu`、
+//! `sys/config.json`、`/sys/klog/sinks*`、`/fs/dcache`、`/fs/egfs`）。PID
+//! 动态条目与权限门分别由 PF-3、PF-4 接入。
 
 #![deny(unsafe_code)]
 #![deny(missing_docs)]
@@ -80,14 +81,16 @@ const fn node(
     }
 }
 
-/// PF-1 静态节点表 — 节点号沿用 PF-0 的固定编号，不随数组下标变化.
+/// PF-2 静态节点表 — 节点号沿用 PF-0 的固定编号，不随数组下标变化.
 ///
-/// 只列本批开放的 11 项：根、`/sys`、`/fs`、根下 8 个静态文件。`/sys` 与
-/// `/fs` 当前为空目录；子项在 PF-2 补入本表，节点号继续沿用 PF-0 表。
-static STATIC_NODES: [ProcfsNode; 11] = [
+/// 20 项静态树：根、`/sys`、`/fs`、`/sys/klog` 四个目录，加 16 个只读文件。
+/// 数组顺序按节点号递增；`readdir` 通过 `parent` 过滤直接子项，因此顺序天然
+/// 稳定，不需要另建索引。
+static STATIC_NODES: [ProcfsNode; 20] = [
     node(PROCFS_ROOT_NODE, 0, "", ProcfsNodeKind::Dir, None),
     node(2, PROCFS_ROOT_NODE, "sys", ProcfsNodeKind::Dir, None),
     node(3, PROCFS_ROOT_NODE, "fs", ProcfsNodeKind::Dir, None),
+    node(4, 2, "klog", ProcfsNodeKind::Dir, None),
     node(
         16,
         PROCFS_ROOT_NODE,
@@ -144,6 +147,26 @@ static STATIC_NODES: [ProcfsNode; 11] = [
         ProcfsNodeKind::File,
         Some("slabinfo"),
     ),
+    node(24, 2, "cpu", ProcfsNodeKind::File, Some("sys/cpu")),
+    node(25, 2, "memory", ProcfsNodeKind::File, Some("sys/memory")),
+    node(26, 2, "config", ProcfsNodeKind::File, Some("sys/config")),
+    node(
+        27,
+        2,
+        "config.json",
+        ProcfsNodeKind::File,
+        Some("sys/config.json"),
+    ),
+    node(28, 4, "sinks", ProcfsNodeKind::File, Some("sys/klog/sinks")),
+    node(
+        29,
+        4,
+        "sinks.json",
+        ProcfsNodeKind::File,
+        Some("sys/klog/sinks.json"),
+    ),
+    node(30, 3, "dcache", ProcfsNodeKind::File, Some("fs/dcache")),
+    node(31, 3, "egfs", ProcfsNodeKind::File, Some("fs/egfs")),
 ];
 
 /// 按节点号查找静态节点
@@ -594,9 +617,11 @@ mod tests {
         assert_eq!(names[2].2, 16);
 
         let sys = open(&fs, "sys");
-        let (name, _, _, next) = sys.readdir(0).unwrap();
-        assert_eq!(next, 0, "PF-1 的 /sys 子项留到 PF-2");
-        assert_eq!(name, "");
+        let (name, file_type, node_id, next) = sys.readdir(0).unwrap();
+        assert_eq!(name, "klog");
+        assert_eq!(file_type, VfsFileType::Dir);
+        assert_eq!(node_id, 4);
+        assert_eq!(next, 1, "/sys 下第一个子项是 klog 目录");
     }
 
     #[test]

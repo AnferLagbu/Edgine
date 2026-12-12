@@ -12,9 +12,9 @@
   - 状态：[X]
 
 - **条目模型是扁平表**
-  - 描述：`ProcfsData::mount()` 只填充 10 个条目，`read()` 支持的名字多于已登记条目；`sys/cpu` 等名字以带 `/` 的整串存储，`readdir()` 会把整串当成根目录的一项，而不是一棵树。
+  - 描述：`ProcfsData::mount()` 只填充 10 个条目，`read()` 支持的名字多于已登记条目；`sys/cpu` 等名字以带 `/` 的整串存储，`readdir()` 会把整串当成根目录的一项，而不是一棵树。PF-2 已把 `ProcfsEntry` 改为 `parent` + 单段 `name`，`readdir` 只返回直接子项；VFS 静态表同步补齐 20 项。
   - 方案：在 VFS 适配层建立父子关系，补齐已实现但未登记的条目；不改变现有文本格式。
-  - 状态：[]
+  - 状态：[X]
 
 - **进程条目没有生产生命周期**
   - 描述：`add_process()` / `remove_process()` 目前只有自身定义与代理层，没有 fork / exec / exit 生产调用；`read_process_entry()` 还要求名字以 `/` 开头，与 VFS 传入的无前导 `/` 相对路径不一致。
@@ -22,8 +22,8 @@
   - 状态：[]
 
 - **已知权限与真实性风险**
-  - 描述：`fs` 子系统质量评估已指出 `/proc/[pid]/cmdline` 与 `/proc/[pid]/fd` 缺少权限校验，任意主体可读其他进程命令行与 fd 列表；当前 `ProcfsData::read` 也没有 `SubjectId` 参数。另有 `read_sys_cpu` 对过小缓冲区直接索引、`read_process_cmdline` 对零长度缓冲区做 `len - 1`、`read_version` / `read_cpuinfo` / `read_mounts` 写死机器信息，以及 `read_process_status` 把 `State` 固定成 `R`、把 `Uid/Gid` 固定成 0，`read_current` 固定输出 `PID: 0 / Name: kernel` 的既有问题。
-  - 方案：在开放进程敏感条目之前先过权限门；把写死信息改为真实数据或明确裁剪；用小缓冲区 / 零长度负控制钉住越界。
+  - 描述：`fs` 子系统质量评估已指出 `/proc/[pid]/cmdline` 与 `/proc/[pid]/fd` 缺少权限校验，任意主体可读其他进程命令行与 fd 列表；当前 `ProcfsData::read` 也没有 `SubjectId` 参数。PF-2 已修 `read_sys_cpu` 小缓冲区、`read_process_cmdline` 零长度、`read_version` / `read_cpuinfo` / `read_mounts` / `read_uptime` / `read_stat` 写死机器信息与伪 0；仍余 `read_process_status` 固定 `State: R`、`Uid/Gid 0`，以及 `read_current` 固定 `PID: 0 / Name: kernel`。
+  - 方案：在开放进程敏感条目之前先过权限门；把仍写死的进程状态/身份改为真实数据或明确裁剪。PF-3、PF-4 分别处理进程条目与权限门。
   - 状态：[]
 
 ### 目标
@@ -85,7 +85,7 @@
 | 30 | `/fs/dcache` | File | 3 | `read_dcache` | 有读取分支，未登记 |
 | 31 | `/fs/egfs` | File | 3 | `read_egfs` | 有读取分支，未登记 |
 
-> 上表是 PF-0 基线快照。PF-1 已实现根、`/sys`、`/fs` 两个一级目录与根下 8 个静态文件；`/sys`、`/fs` 的子项与其余节点仍按 PF-2 补入。
+> 上表是 PF-0 基线快照。PF-1 已实现根、`/sys`、`/fs` 两个一级目录与根下 8 个静态文件；PF-2 已补齐全部 20 项（含 `/sys/klog`、`/sys/cpu`、`/sys/memory`、`/sys/config`、`config.json`、`/sys/klog/sinks`、`sinks.json`、`/fs/dcache`、`/fs/egfs`），节点号与父子关系按本表冻结。
 
 动态 PID 节点（不占静态表，节点号高位标记）：
 
@@ -125,12 +125,12 @@
   - 描述：把扁平名称改成真实父子树，补齐已实现但未登记的只读条目。
   - 方案：
     - 根下建立 `sys/`、`fs/`；`sys/` 下建立 `klog/`；`sys/cpu`、`sys/memory`、`sys/config` 改为文件；`sys/config.json`、`sys/klog/sinks`、`sys/klog/sinks.json`、`fs/dcache`、`fs/egfs` 接入静态表。
-    - `ProcfsEntry` 存 `parent` 与单段 `name`，不存带 `/` 的整串；`readdir` 只返回直接子项。20 项写满后 `mount` fail-closed，超出不静默截断。
+    - `ProcfsEntry` 存 `parent` 与单段 `name`，不存带 `/` 的整串；`readdir` 只返回直接子项。静态表容量由编译期断言约束在 `PROCFS_MAX_ENTRIES` 内，超出即构建失败；动态进程条目走 `add_process`，表满返回 `-1`，不静默截断。
     - `read_mounts` 改为从 VFS 挂载表生成真实挂载行，至少不再声称 `/tmp` 或 `/proc` 已挂载；选项字段无法真实给出时只写已知部分，不复制伪 options。
     - `read_version` 去掉写死的 `rustc 1.78.0` 与日期，改用构建期版本；`read_cpuinfo` 去掉 aarch64 上不成立的 x86 字段；`read_stat` / `read_uptime` 的零值字段标注为未采集，不用 `btime 0` 冒充真实值。
     - `read_sys_cpu` 补缓冲区边界检查；`read_process_cmdline` 补零长度保护；所有 `read` 分支统一返回“写入字节数或负 errno”，不返回裸 `-1` 混淆 `EPERM` 与“无此进程”。
     - 同步更新 `host-tests/tests/procfs_test.rs` 等只检查字面量的测试，避免继续钉住写死机器信息。
-  - 状态：[]
+  - 状态：[X]
 
 - **PF-3：进程条目与生命周期**
   - 描述：让 `/proc/<pid>` 真正出现，并在进程退出后消失。
@@ -170,6 +170,11 @@
   - 方案：`fs_mount` 首次填遗留条目表并置幂等标记，重复挂载不清表；`fs_open` / `fs_stat` 未挂载返回 `NotInitialized`；`Inode::read` 按 `offset` 切片，零长度直接返回 0；`stat` 使用固定节点号与只读权限位。新增内核单测、host-tests 适配层测试与真实 `vfs_mount_safe` 挂载链测试；七门槛全绿。
   - 状态：[X]
 
+- **PF-2 收口记录**
+  - 描述：`STATIC_NODES` 从 11 项扩到 20 项，补齐 `/sys/klog`、`/sys/cpu`、`/sys/memory`、`/sys/config`、`/sys/config.json`、`/sys/klog/sinks`、`/sys/klog/sinks.json`、`/fs/dcache`、`/fs/egfs`；`ProcfsEntry` 增加 `parent`，条目名改为单段，`ProcfsData::readdir(parent, index)` 只枚举直接子项。静态表容量用编译期断言约束在 `PROCFS_MAX_ENTRIES` 内。
+  - 方案：`read_mounts` 改为遍历 `VFS_MANAGER.mounts`；`VfsMount` 未建模 options 时写 `-`，不复制 Linux 默认 `rw,nosuid,...`。`read_version` 使用构建期 `CARGO_PKG_VERSION` 与目标架构，不再写死 rustc/日期；`read_cpuinfo` 按目标架构分栏，删除 family/model/stepping/flags 等硬编码；`read_uptime` 只输出已采集的 uptime 并标注 idle 未采集；`read_stat` 删除整排伪 0，RTC 可用时输出真实 btime，否则标注未采集；`read_sys_cpu` 的 fallback 去掉 x86_64 硬编码；进程读取的裸 `-1` 改为 `NoSuchProcess`。新增 2 个 `procfs_core` 单测（父子树、挂载表渲染）与 `procfs_vfs_pf2_test.rs` 的 7 个 host 用例；更新 PF-1 的 `/sys` 预期和 `procfs_test.rs` 的真实渲染断言。`read_mounts` 在 `procfs_core` 新增 1 个 VFS 挂载表取锁点，已按 `audit_deadlock_matrix` 要求登记到 `scripts/lock_order_static.baseline.json`；该路径只取挂载表单一锁，不嵌套其他锁。七门槛全绿，PF-5 的生产 `/proc` 挂载与用户态 e2e 仍未开始。
+  - 状态：[X]
+
 ### 决策记录
 
 - **DECISION-PF-001：静态表与动态 PID 分离**
@@ -192,6 +197,13 @@
   - 方案：新增保留 errno 的读取入口；写、创建、删除、重命名统一 `ReadOnlyFilesystem`；进程不存在用 `NoSuchProcess` / `FileNotFound`，权限不足用 `PermissionDenied`。
   - 状态：[X]
 
+- **DECISION-PF-005：真实性优先于 Linux 外观**
+  - 描述：`/proc/mounts` 的 options、`/proc/stat` 的 CPU 时间/ctxt、`/proc/uptime` 的 idle 在当前内核都没有真实来源。
+  - 方案：`VfsMount` 未建模 options 时写 `-`；`/proc/stat` 删除整排伪 0，仅在 RTC 可用时写真实 `btime`；`/proc/uptime` 只写已采集的 uptime 并用注释标注 idle 未采集；不复制 Linux 默认挂载选项或写死机器字段。以后补齐对应采集源时再逐项替换。
+  - 状态：[X]
+
 ### 变更历史
 
 > 本册只记录计划与决策，不把 `[X]` 当发布证据；实现完成仍需 PF-5 的双架构 e2e 与七门槛。
+
+- 2026-12-13：PF-2 收口。静态树补齐 20 项，`ProcfsEntry` 改为父子模型；`/proc/mounts` 接真实 VFS 挂载表；`version` / `cpuinfo` / `uptime` / `stat` / `sys/cpu` 去除写死机器信息；新增 PF-2 host 用例；七门槛全绿。

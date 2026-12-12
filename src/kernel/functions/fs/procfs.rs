@@ -138,10 +138,13 @@ impl SafeProcFs {
         }
     }
 
-    /// 枚举条目
+    /// 枚举指定父节点的直接子项
+    ///
+    /// `parent` 是父节点号：枚举根目录直接子项传 `1`，`/sys` 传 `2`，
+    /// `/fs` 传 `3`，`/sys/klog` 传 `4`。
     #[must_use]
-    pub fn readdir(&self, index: usize) -> Option<ProcEntry> {
-        let (raw_name, pid, raw_kind) = self.inner.readdir(index)?;
+    pub fn readdir(&self, parent: u32, index: usize) -> Option<ProcEntry> {
+        let (raw_name, pid, raw_kind) = self.inner.readdir(parent, index)?;
         let kind = ProcEntryKind::from_u8(raw_kind)?;
         let end = raw_name
             .iter()

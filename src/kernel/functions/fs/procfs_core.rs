@@ -7,6 +7,7 @@
 //! 从 privileged/fs/procfs/procfs.rs 迁移而来, 0 unsafe, 纯策略.
 //! privileged 层转为 re-export 层.
 
+use crate::functions::fs::vfs_manager::{VFS_MANAGER, VfsMount};
 use crate::privileged::mm::api as pmm_api;
 use crate::privileged::mm::api::{SlabCacheInfo, slab_get_cache_infos, slab_get_stats};
 use crate::privileged::sync::IrqSpinLock as Mutex;
@@ -20,10 +21,12 @@ pub const PROCFS_MAX_NAME: usize = 32;
 /// 单个 `procfs` 目录项
 #[derive(Debug, Clone, Copy)]
 pub struct ProcfsEntry {
-    /// 条目名 (NUL 结尾)
+    /// 条目名 (NUL 结尾，单段路径，不含 `/`)
     pub name: [u8; PROCFS_MAX_NAME],
     /// 关联进程 pid (0 = 全局条目)
     pub pid: u32,
+    /// 父节点号 (根条目为 0；其余对应静态树节点号)
+    pub parent: u32,
     /// 条目类型 (1 = 目录, 2 = 文件, 3 = 进程, 4 = 只读伪文件)
     pub entry_type: u8,
     /// 槽位是否占用
@@ -44,6 +47,7 @@ impl ProcfsEntry {
         Self {
             name: [0; PROCFS_MAX_NAME],
             pid: 0,
+            parent: 0,
             entry_type: 0,
             used: false,
         }
@@ -83,60 +87,51 @@ impl ProcfsData {
     }
 
     /// 挂载 `procfs` 并填充固定条目 (成功返回 0)
+    ///
+    /// 条目表只存单段名称与父节点号，不再把 `sys/cpu` 这类整串路径当成
+    /// 根目录项。20 个静态节点与 VFS 适配层的节点号保持一一对应；容量由
+    /// 编译期断言约束，超出 `PROCFS_MAX_ENTRIES` 无法通过构建。
     pub fn mount(&self, _path: &str) -> i32 {
+        // 静态条目: (单段名称, 父节点号, 条目类型)
+        const STATIC_ENTRIES: [(&str, u32, u8); 20] = [
+            ("", 0, 1),
+            ("sys", 1, 1),
+            ("fs", 1, 1),
+            ("klog", 2, 1),
+            ("current", 1, 2),
+            ("cpuinfo", 1, 4),
+            ("meminfo", 1, 4),
+            ("version", 1, 4),
+            ("uptime", 1, 4),
+            ("stat", 1, 4),
+            ("mounts", 1, 4),
+            ("slabinfo", 1, 4),
+            ("cpu", 2, 4),
+            ("memory", 2, 4),
+            ("config", 2, 4),
+            ("config.json", 2, 4),
+            ("sinks", 4, 4),
+            ("sinks.json", 4, 4),
+            ("dcache", 3, 4),
+            ("egfs", 3, 4),
+        ];
+        const _: () = assert!(STATIC_ENTRIES.len() <= PROCFS_MAX_ENTRIES);
+
         let mut entries = self.entries.lock();
 
-        Self::set_name(&mut entries[0], "current");
-        entries[0].pid = 0;
-        entries[0].entry_type = 2;
-        entries[0].used = true;
+        for entry in entries.iter_mut() {
+            *entry = ProcfsEntry::new();
+        }
 
-        Self::set_name(&mut entries[1], "cpuinfo");
-        entries[1].pid = 0;
-        entries[1].entry_type = 4;
-        entries[1].used = true;
+        for (slot, &(name, parent, entry_type)) in STATIC_ENTRIES.iter().enumerate() {
+            let entry = &mut entries[slot];
+            Self::set_name(entry, name);
+            entry.parent = parent;
+            entry.entry_type = entry_type;
+            entry.used = true;
+        }
 
-        Self::set_name(&mut entries[2], "meminfo");
-        entries[2].pid = 0;
-        entries[2].entry_type = 4;
-        entries[2].used = true;
-
-        Self::set_name(&mut entries[3], "version");
-        entries[3].pid = 0;
-        entries[3].entry_type = 4;
-        entries[3].used = true;
-
-        Self::set_name(&mut entries[4], "uptime");
-        entries[4].pid = 0;
-        entries[4].entry_type = 4;
-        entries[4].used = true;
-
-        Self::set_name(&mut entries[5], "stat");
-        entries[5].pid = 0;
-        entries[5].entry_type = 4;
-        entries[5].used = true;
-
-        Self::set_name(&mut entries[6], "mounts");
-        entries[6].pid = 0;
-        entries[6].entry_type = 4;
-        entries[6].used = true;
-
-        Self::set_name(&mut entries[7], "sys/cpu");
-        entries[7].pid = 0;
-        entries[7].entry_type = 1;
-        entries[7].used = true;
-
-        Self::set_name(&mut entries[8], "sys/memory");
-        entries[8].pid = 0;
-        entries[8].entry_type = 1;
-        entries[8].used = true;
-
-        Self::set_name(&mut entries[9], "sys/config");
-        entries[9].pid = 0;
-        entries[9].entry_type = 1;
-        entries[9].used = true;
-
-        self.entry_count.store(10, Ordering::SeqCst);
+        self.entry_count.store(20, Ordering::SeqCst);
 
         0
     }
@@ -149,6 +144,7 @@ impl ProcfsData {
             if !entry.used {
                 Self::set_name(entry, name);
                 entry.pid = pid;
+                entry.parent = 1;
                 entry.entry_type = 3;
                 entry.used = true;
 
@@ -287,72 +283,57 @@ impl ProcfsData {
     fn read_cpuinfo(buf: &mut [u8]) -> i32 {
         let mut pos = 0usize;
 
-        let cpu_info = crate::privileged::cpu::get_cpu_info();
-        match cpu_info {
-            Some(info) => {
-                Self::write_str(buf, &mut pos, "processor\t: 0\n");
-                Self::write_str(buf, &mut pos, "vendor_id\t: ");
-                Self::write_str(buf, &mut pos, info.vendor.name());
-                Self::write_str(
-                    buf,
-                    &mut pos,
-                    "\ncpu family\t: 6\nmodel\t\t: 142\nmodel name\t: ",
-                );
-                Self::write_str(buf, &mut pos, info.brand_name());
-                Self::write_str(buf, &mut pos, "\nstepping\t: 10\nmicrocode\t: 0xf0\n");
-                Self::write_str(buf, &mut pos, "cpu MHz\t\t: ");
-                // 整数商余 (两位小数), 消除内核侧浮点 (见 docs/plan/archive/aarch64-kernel-fp-free.md)
-                // 频率取单一时基的登记值 (privileged 顶层公共 API; 旧形态读
-                // `CpuInfo` 里的厂商硬编码估计字段, 该字段已随 P-7 删除).
-                let hz = crate::privileged::timer::hw_counter_frequency_hz().unwrap_or(0);
-                let mhz_int = hz / 1_000_000;
-                let mhz_frac = (hz % 1_000_000) / 10_000;
-                Self::write_str(buf, &mut pos, &alloc::format!("{mhz_int}.{mhz_frac:02}"));
-                Self::write_str(buf, &mut pos, "\ncache size\t: ");
-                let cache_kb = info.cache.l1d_size / 1024;
-                Self::write_str(buf, &mut pos, &alloc::format!("{cache_kb} KB"));
-                Self::write_str(buf, &mut pos, "\nphysical id\t: 0\nsiblings\t: ");
-                Self::write_str(
-                    buf,
-                    &mut pos,
-                    &alloc::format!("{}", info.topology.logical_threads),
-                );
-                Self::write_str(buf, &mut pos, "\ncore id\t\t: 0\ncpu cores\t: ");
-                Self::write_str(
-                    buf,
-                    &mut pos,
-                    &alloc::format!("{}", info.topology.physical_cores),
-                );
-                Self::write_str(buf, &mut pos, "\napicid\t\t: 0\napicilid\t: 0\n");
-                Self::write_str(
-                    buf,
-                    &mut pos,
-                    "flags\t\t: fpu vme de pse tsc msr pae mce cx8 apic sep mtrr pge mca cmov pat pse36 clflush mmx fxsr sse sse2 ht syscall nx pdpe1gb rdtscp lm constant_tsc rep_good nopl xtopology cpuid pni pclmulqdq ssse3 fma cx16 pcid sse4_1 sse4_2 x2apic movbe popcnt tsc_deadline_timer aes xsave avx f16c rdrand hypervisor lahf_lm abm invpcid_single\n",
-                );
-                Self::write_str(buf, &mut pos, "bogomips\t: ");
-                // bogomips = MHz × 2, 同样整数商余两位小数
-                let bogo_hz = hz * 2;
-                let bogo_int = bogo_hz / 1_000_000;
-                let bogo_frac = (bogo_hz % 1_000_000) / 10_000;
-                Self::write_str(buf, &mut pos, &alloc::format!("{bogo_int}.{bogo_frac:02}"));
-                Self::write_str(
-                    buf,
-                    &mut pos,
-                    "\nclflush size\t: 64\ncache_alignment\t: 64\n",
-                );
-                Self::write_str(
-                    buf,
-                    &mut pos,
-                    "address sizes\t: 46 bits physical, 48 bits virtual\npower management:\n\n",
-                );
-            }
-            None => {
-                Self::write_str(
-                    buf,
-                    &mut pos,
-                    "processor\t: 0\nvendor_id\t: Unknown\ncpu family\t: 0\nmodel\t\t: 0\nmodel name\t: Unknown CPU\n",
-                );
-            }
+        let Some(info) = crate::privileged::cpu::get_cpu_info() else {
+            Self::write_str(buf, &mut pos, "processor\t: 0\nmodel name\t: Unknown CPU\n");
+            return crate::functions::intcast::low_i32_from_usize(pos);
+        };
+
+        Self::write_str(buf, &mut pos, "processor\t: 0\n");
+        #[cfg(target_arch = "x86_64")]
+        {
+            Self::write_str(buf, &mut pos, "vendor_id\t: ");
+            Self::write_str(buf, &mut pos, info.vendor.name());
+            Self::write_str(buf, &mut pos, "\n");
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            Self::write_str(buf, &mut pos, "vendor\t\t: ");
+            Self::write_str(buf, &mut pos, info.vendor.name());
+            Self::write_str(buf, &mut pos, "\n");
+        }
+        Self::write_str(buf, &mut pos, "model name\t: ");
+        Self::write_str(buf, &mut pos, info.brand_name());
+        Self::write_str(buf, &mut pos, "\n");
+
+        let hz = crate::privileged::timer::hw_counter_frequency_hz().unwrap_or(0);
+        if hz > 0 {
+            let mhz_int = hz / 1_000_000;
+            let mhz_frac = (hz % 1_000_000) / 10_000;
+            Self::write_str(buf, &mut pos, "cpu MHz\t\t: ");
+            Self::write_str(buf, &mut pos, &alloc::format!("{mhz_int}.{mhz_frac:02}"));
+            Self::write_str(buf, &mut pos, "\n");
+        }
+
+        let cache_kb = info.cache.l1d_size / 1024;
+        if cache_kb > 0 {
+            Self::write_str(buf, &mut pos, "cache size\t: ");
+            Self::write_str(buf, &mut pos, &alloc::format!("{cache_kb} KB"));
+            Self::write_str(buf, &mut pos, "\n");
+        }
+
+        Self::write_str(buf, &mut pos, "siblings\t: ");
+        Self::write_u64(buf, &mut pos, u64::from(info.topology.logical_threads));
+        Self::write_str(buf, &mut pos, "\ncpu cores\t: ");
+        Self::write_u64(buf, &mut pos, u64::from(info.topology.physical_cores));
+        Self::write_str(buf, &mut pos, "\n");
+
+        if hz > 0 {
+            let bogo_hz = hz.saturating_mul(2);
+            let bogo_int = bogo_hz / 1_000_000;
+            let bogo_frac = (bogo_hz % 1_000_000) / 10_000;
+            Self::write_str(buf, &mut pos, "bogomips\t: ");
+            Self::write_str(buf, &mut pos, &alloc::format!("{bogo_int}.{bogo_frac:02}"));
+            Self::write_str(buf, &mut pos, "\n");
         }
 
         crate::functions::intcast::low_i32_from_usize(pos)
@@ -467,7 +448,18 @@ impl ProcfsData {
 
     /// 读取 `/proc/version`
     fn read_version(buf: &mut [u8]) -> i32 {
-        let version = "Edgine version 0.1.0 (edgine@build) (rustc 1.78.0) #1 SMP PREEMPT Mon Jul  6 00:00:00 UTC 2026\n";
+        let arch = if cfg!(target_arch = "x86_64") {
+            "x86_64"
+        } else if cfg!(target_arch = "aarch64") {
+            "aarch64"
+        } else {
+            "unknown"
+        };
+        // `CARGO_PKG_VERSION` 是构建期版本；不再写死 rustc 版本与构建日期。
+        let version = alloc::format!(
+            "Edgine version {} (edgine@build) {arch}\n",
+            env!("CARGO_PKG_VERSION")
+        );
         let bytes = version.as_bytes();
         let len = bytes.len().min(buf.len());
         buf[..len].copy_from_slice(&bytes[..len]);
@@ -478,8 +470,9 @@ impl ProcfsData {
     fn read_uptime(buf: &mut [u8]) -> i32 {
         let uptime_ms = crate::arch!(timestamp());
         let uptime_secs = uptime_ms / 1000;
-        let idle_secs = 0u64;
-        let s = alloc::format!("{uptime_secs}.00 {idle_secs} 1\n");
+        let hundredths = (uptime_ms % 1000) / 10;
+        // 只输出已采集的 uptime；idle 秒数当前没有累计源，不写 0.00 冒充真实值。
+        let s = alloc::format!("{uptime_secs}.{hundredths:02}\n# idle seconds not collected\n");
         let bytes = s.as_bytes();
         let len = bytes.len().min(buf.len());
         buf[..len].copy_from_slice(&bytes[..len]);
@@ -489,25 +482,19 @@ impl ProcfsData {
     /// 读取 `/proc/stat`
     fn read_stat(buf: &mut [u8]) -> i32 {
         let mut pos = 0usize;
+        let uptime_secs = crate::arch!(timestamp()) / 1000;
 
-        Self::write_str(buf, &mut pos, "cpu  0 0 0 0 0 0 0 0 0 0\n");
-        Self::write_str(buf, &mut pos, "cpu0 0 0 0 0 0 0 0 0 0 0\n");
-        Self::write_str(
-            buf,
-            &mut pos,
-            "intr 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0\n",
-        );
-        let ticks = crate::privileged::tick_query::current_tick();
-        Self::write_str(buf, &mut pos, "ctxt 0\n");
-        Self::write_str(buf, &mut pos, "btime 0\n");
-        Self::write_str(buf, &mut pos, "processes 0\n");
-        Self::write_str(buf, &mut pos, "procs_running 1\n");
-        Self::write_str(buf, &mut pos, "procs_blocked 0\n");
-        Self::write_str(
-            buf,
-            &mut pos,
-            &alloc::format!("softirq {ticks} 0 0 0 0 0 0 0 0 0 0\n"),
-        );
+        // 当前内核没有 per-CPU 时间记账，也没有 ctxt/processes 计数器；
+        // 不再输出一整排 0 冒充 Linux 统计量。btime 能由 RTC 与 uptime 反推时
+        // 才输出真实值，RTC 不可用则明确标注未采集。
+        Self::write_str(buf, &mut pos, "# per-cpu time accounting not collected\n");
+        if let Some(now) = crate::privileged::timer::rtc::read_unix_seconds() {
+            Self::write_str(buf, &mut pos, "btime ");
+            Self::write_u64(buf, &mut pos, now.saturating_sub(uptime_secs));
+            Self::write_str(buf, &mut pos, "\n");
+        } else {
+            Self::write_str(buf, &mut pos, "# btime not collected (RTC unavailable)\n");
+        }
 
         crate::functions::intcast::low_i32_from_usize(pos)
     }
@@ -607,26 +594,27 @@ impl ProcfsData {
         crate::functions::intcast::low_i32_from_usize(pos)
     }
 
-    /// 读取 `/proc/mounts`
+    /// 读取 `/proc/mounts` — 从真实 VFS 挂载表生成，不伪造未挂载点.
+    ///
+    /// 选项字段当前没有在 `VfsMount` 中建模，统一写 `-` 表示未知；不复制
+    /// Linux 默认的 `rw,nosuid,nodev,...` 组合来冒充真实挂载参数.
     fn read_mounts(buf: &mut [u8]) -> i32 {
+        let mounts = VFS_MANAGER.mounts.lock();
+        Self::render_mounts(&mounts[..], buf)
+    }
+
+    /// 把挂载表渲染为 `/proc/mounts` 行 (供全局表与单测共用)
+    fn render_mounts(mounts: &[VfsMount], buf: &mut [u8]) -> i32 {
         let mut pos = 0usize;
-
-        Self::write_str(
-            buf,
-            &mut pos,
-            "proc /proc proc rw,nosuid,nodev,noexec,relatime 0 0\n",
-        );
-        Self::write_str(
-            buf,
-            &mut pos,
-            "devtmpfs /dev devtmpfs rw,nosuid,relatime 0 0\n",
-        );
-        Self::write_str(
-            buf,
-            &mut pos,
-            "tmpfs /tmp tmpfs rw,nosuid,nodev,relatime 0 0\n",
-        );
-
+        for mount in mounts.iter().filter(|mount| mount.used) {
+            let fs_name = mount.get_fs_name();
+            Self::write_str(buf, &mut pos, fs_name);
+            Self::write_str(buf, &mut pos, " ");
+            Self::write_str(buf, &mut pos, mount.get_path());
+            Self::write_str(buf, &mut pos, " ");
+            Self::write_str(buf, &mut pos, fs_name);
+            Self::write_str(buf, &mut pos, " - 0 0\n");
+        }
         crate::functions::intcast::low_i32_from_usize(pos)
     }
 
@@ -685,7 +673,7 @@ impl ProcfsData {
             Self::write_u64(buf, &mut pos, u64::from(info.topology.physical_cores));
             Self::write_str(buf, &mut pos, "\n");
         } else {
-            let info = b"CPU: x86_64 (Unknown)\nVendor: N/A\nCores: 1\n";
+            let info = b"CPU: Unknown\nVendor: N/A\n";
             let len = info.len().min(buf.len());
             buf[..len].copy_from_slice(&info[..len]);
             return crate::functions::intcast::low_i32_from_usize(len);
@@ -722,13 +710,22 @@ impl ProcfsData {
         crate::functions::intcast::low_i32_from_usize(len)
     }
 
-    /// 按索引枚举目录项, 返回 (名称, pid, 条目类型)
-    pub fn readdir(&self, index: usize) -> Option<([u8; 32], u32, u8)> {
+    /// 按父节点号与索引枚举直接子项, 返回 (名称, pid, 条目类型).
+    ///
+    /// `parent` 是父节点号：枚举根目录直接子项传 `1`，`/sys` 传 `2`，
+    /// `/fs` 传 `3`，`/sys/klog` 传 `4`；根条目自身用 `parent=0` 作哨兵，
+    /// 不参与任何目录枚举。
+    /// 旧实现按全表扁平下标枚举，会把 `sys/cpu` 这类整串路径当成根目录项；
+    /// PF-2 起只返回 `entry.parent == parent` 的直接子项。
+    pub fn readdir(&self, parent: u32, index: usize) -> Option<([u8; 32], u32, u8)> {
+        if parent == 0 {
+            return None;
+        }
         let entries = self.entries.lock();
         let mut count = 0;
 
         for entry in entries.iter() {
-            if entry.used {
+            if entry.used && entry.parent == parent {
                 if count == index {
                     let mut name = [0u8; 32];
                     let end = entry.name.iter().position(|&b| b == 0).unwrap_or(32);
@@ -805,7 +802,7 @@ impl ProcfsData {
             crate::functions::intcast::low_i32_from_usize(pos)
         });
 
-        result.unwrap_or(-1)
+        result.unwrap_or(crate::functions::fs::KernelError::NoSuchProcess.as_i32())
     }
 
     /// 读取进程命令行 /proc/[pid]/cmdline
@@ -829,7 +826,7 @@ impl ProcfsData {
             crate::functions::intcast::low_i32_from_usize(len + 1)
         });
 
-        result.unwrap_or(-1)
+        result.unwrap_or(crate::functions::fs::KernelError::NoSuchProcess.as_i32())
     }
 
     /// 读取进程文件描述符 /proc/[pid]/fd
@@ -858,7 +855,7 @@ impl ProcfsData {
             crate::functions::intcast::low_i32_from_usize(pos)
         });
 
-        result.unwrap_or(-1)
+        result.unwrap_or(crate::functions::fs::KernelError::NoSuchProcess.as_i32())
     }
 
     /// 读取进程统计 /proc/[pid]/stat
@@ -908,7 +905,7 @@ impl ProcfsData {
             crate::functions::intcast::low_i32_from_usize(len)
         });
 
-        result.unwrap_or(-1)
+        result.unwrap_or(crate::functions::fs::KernelError::NoSuchProcess.as_i32())
     }
 }
 
@@ -917,3 +914,68 @@ pub static PROCFS_DATA: ProcfsData = ProcfsData::new();
 
 /// 初始化 `procfs` (条目由 `mount` 填充, 此入口当前为空)
 pub fn init() {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 收集某个父节点的直接子项名
+    fn child_names(data: &ProcfsData, parent: u32) -> alloc::vec::Vec<alloc::string::String> {
+        let mut names = alloc::vec::Vec::new();
+        let mut index = 0usize;
+        while let Some((name, _, _)) = data.readdir(parent, index) {
+            let end = name.iter().position(|&b| b == 0).unwrap_or(name.len());
+            names.push(alloc::string::String::from_utf8_lossy(&name[..end]).into_owned());
+            index += 1;
+            assert!(index <= PROCFS_MAX_ENTRIES, "目录游标不得死循环");
+        }
+        names
+    }
+
+    #[test]
+    fn static_table_is_a_parented_tree() {
+        let data = ProcfsData::new();
+        assert_eq!(data.mount("/proc"), 0);
+        assert_eq!(data.entry_count(), 20);
+
+        let root = child_names(&data, 1);
+        assert_eq!(
+            root,
+            alloc::vec![
+                "sys", "fs", "current", "cpuinfo", "meminfo", "version", "uptime", "stat",
+                "mounts", "slabinfo",
+            ]
+        );
+
+        assert_eq!(
+            child_names(&data, 2),
+            alloc::vec!["klog", "cpu", "memory", "config", "config.json"]
+        );
+        assert_eq!(child_names(&data, 3), alloc::vec!["dcache", "egfs"]);
+        assert_eq!(child_names(&data, 4), alloc::vec!["sinks", "sinks.json"]);
+        assert!(
+            child_names(&data, 0).is_empty(),
+            "根条目不能被当成自己的子项"
+        );
+    }
+
+    #[test]
+    fn render_mounts_lists_only_used_slots() {
+        let mut mounts = [VfsMount::new(), VfsMount::new()];
+        mounts[0].set_path("/");
+        mounts[0].set_fs_type("ramfs");
+        mounts[0].used = true;
+        mounts[1].set_path("/dev");
+        mounts[1].set_fs_type("devfs");
+        mounts[1].used = true;
+
+        let mut buf = [0u8; 256];
+        let rc = ProcfsData::render_mounts(&mounts, &mut buf);
+        assert!(rc > 0);
+        let text = core::str::from_utf8(&buf[..crate::functions::intcast::usize_from_i32(rc)])
+            .expect("mounts 输出应为 UTF-8");
+        assert_eq!(text, "ramfs / ramfs - 0 0\ndevfs /dev devfs - 0 0\n");
+        assert!(!text.contains("/tmp"), "不得伪造 /tmp 挂载");
+        assert!(!text.contains("nosuid"), "未建模的选项不能复制默认值");
+    }
+}

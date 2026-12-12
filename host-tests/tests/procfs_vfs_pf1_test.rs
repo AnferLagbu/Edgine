@@ -1,7 +1,8 @@
 //! procfs VFS 适配层集成测试（PF-1）
 //!
-//! 验证 `ProcFs` 作为真实 `FileSystem` 的静态根、静态文件、目录游标与
-//! 只读错误面；不覆盖 `/proc/<pid>`（PF-3）与 `/sys` 子项（PF-2）。
+//! 只覆盖静态根、静态文件、目录游标与只读错误面；完整 20 节点静态树、
+//! `/sys` 子项与真实性修正见 `procfs_vfs_pf2_test.rs`；`/proc/<pid>`（PF-3）
+//! 与权限门（PF-4）不在本文件。
 
 use edgine::kernel::functions::fs::procfs_vfs::ProcFs;
 use edgine::kernel::functions::fs::{
@@ -72,9 +73,11 @@ fn procfs_root_readdir_reports_fixed_inode_numbers() {
     assert_eq!(entries[9], ("slabinfo".to_string(), VfsFileType::File, 23));
 
     let sys = open(&fs, "sys");
-    let (name, _, _, next) = sys.readdir(0).unwrap();
-    assert_eq!(next, 0, "PF-1 的 /sys 子项留到 PF-2");
-    assert_eq!(name, "");
+    let (name, file_type, node_id, next) = sys.readdir(0).unwrap();
+    assert_eq!(name, "klog");
+    assert_eq!(file_type, VfsFileType::Dir);
+    assert_eq!(node_id, 4);
+    assert_eq!(next, 1, "/sys 下第一个子项是 klog 目录");
 }
 
 #[test]
