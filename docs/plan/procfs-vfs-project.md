@@ -2,34 +2,31 @@
 
 > `procfs` 已有条目表与文本渲染实现，但缺 `FileSystem` 适配、注册和生命周期接线；本计划把它接成可真实 `mount("procfs")` 的只读 `/proc`，不追求 Linux procfs 全量语义。
 
-## 背景与现状
+## 工程计划 PF: procfs VFS 只读挂载
 
-- **已有实现**
-  - 描述：`src/kernel/functions/fs/procfs_core.rs` 维护 `ProcfsData` 条目表与 `/proc` 文本渲染；`src/kernel/functions/fs/procfs.rs` 提供 `SafeProcFs` 安全代理、`init_global()` 与 `add_process()` / `remove_process()`。
+### 背景
+
+- **实现已存在但未接入 VFS**
+  - 描述：`src/kernel/functions/fs/procfs_core.rs` 维护 `ProcfsData` 条目表与 `/proc` 文本渲染；`src/kernel/functions/fs/procfs.rs` 提供 `SafeProcFs` 安全代理、`init_global()` 与 `add_process()` / `remove_process()`。全仓没有 `impl FileSystem for ProcFs`，`FsType` 也没有 `ProcFs`，`install_filesystem_registry()` 只登记 7 个后端；用户态 `mount("procfs")` 当前返回 `ENOTSUP`。
   - 方案：保留现有渲染函数与安全代理，新增 VFS 适配层，不把 procfs 逻辑重写一遍。
   - 状态：[]
 
-- **挂载面缺失**
-  - 描述：`procfs` 没有 `impl FileSystem for ...`，`FsType::from_name("procfs")` 仍返回 `Unknown`，`install_filesystem_registry()` 只登记 7 个后端；用户态 `mount("procfs")` 当前返回 `ENOTSUP`，测试 init 也没有生产 `/proc` 挂载。
-  - 方案：补 `FileSystem` / `Inode` 适配，增加 `FsType::ProcFs`，把 procfs 登记为第 8 个文件系统，并在 init 生产路径挂载。
-  - 状态：[]
-
-- **条目模型与实际内容不一致**
-  - 描述：`ProcfsData::mount()` 只填充 `current`、`cpuinfo`、`meminfo`、`version`、`uptime`、`stat`、`mounts`、`sys/cpu`、`sys/memory`、`sys/config` 共 10 项；`read()` 还支持 `slabinfo`、`fs/dcache`、`fs/egfs`、`sys/config.json`、`sys/klog/sinks` 等未登记条目。`sys/cpu` 等名称以扁平字符串存放，`readdir()` 会把带 `/` 的整串当成一个目录项。
+- **条目模型是扁平表**
+  - 描述：`ProcfsData::mount()` 只填充 10 个条目，`read()` 支持的名字多于已登记条目；`sys/cpu` 等名字以带 `/` 的整串存储，`readdir()` 会把整串当成根目录的一项，而不是一棵树。
   - 方案：在 VFS 适配层建立父子关系，补齐已实现但未登记的条目；不改变现有文本格式。
   - 状态：[]
 
-- **进程条目没有生产注册者**
-  - 描述：`add_process()` / `remove_process()` 目前只有自身定义与代理层，没有 fork / exec / exit 生产调用；`/proc/[pid]/status` 等读取函数存在，但没有任何 PID 条目会出现在目录枚举中。
-  - 方案：把进程注册接到进程生命周期；先保证 PID 1 与测试进程可见，再做退出清理与 PID 复用防护。
+- **进程条目没有生产生命周期**
+  - 描述：`add_process()` / `remove_process()` 目前只有自身定义与代理层，没有 fork / exec / exit 生产调用；`read_process_entry()` 还要求名字以 `/` 开头，与 VFS 传入的无前导 `/` 相对路径不一致。
+  - 方案：不把 PID 条目塞进固定静态表；改为按进程表动态生成 `/proc/<pid>`，并在进程退出后自然消失。
   - 状态：[]
 
-- **已知权限风险**
-  - 描述：`fs` 子系统质量评估已指出 `/proc/[pid]/cmdline` 与 `/proc/[pid]/fd` 缺少权限校验，任意主体可读其他进程命令行与 fd 列表；当前 `ProcfsData::read` 也没有 `SubjectId` 参数。
-  - 方案：在开放进程条目之前先过权限门；没有可靠的主体/凭证映射时，只暴露给内核或 root，不把“能读到”当成“应该读到”。
+- **已知权限与真实性风险**
+  - 描述：`fs` 子系统质量评估已指出 `/proc/[pid]/cmdline` 与 `/proc/[pid]/fd` 缺少权限校验，任意主体可读其他进程命令行与 fd 列表；当前 `ProcfsData::read` 也没有 `SubjectId` 参数。另有 `read_sys_cpu` 对过小缓冲区直接索引、`read_process_cmdline` 对零长度缓冲区做 `len - 1`、`read_version` / `read_cpuinfo` / `read_mounts` 写死机器信息，以及 `read_process_status` 把 `State` 固定成 `R`、把 `Uid/Gid` 固定成 0，`read_current` 固定输出 `PID: 0 / Name: kernel` 的既有问题。
+  - 方案：在开放进程敏感条目之前先过权限门；把写死信息改为真实数据或明确裁剪；用小缓冲区 / 零长度负控制钉住越界。
   - 状态：[]
 
-## 目标
+### 目标
 
 - **G1：真实挂载**
   - 描述：`mount("procfs", "/proc", ...)` 返回 0，`/proc` 根目录可由 `ls` 枚举，`/proc/version` 等静态条目可由 `cat` 读取。
@@ -37,8 +34,8 @@
   - 状态：[]
 
 - **G2：目录树正确**
-  - 描述：`/proc`、`/proc/sys`、`/proc/fs` 的目录项、`d_type`、`d_ino` 与游标正确；目录读取不跳项、不重复。
-  - 方案：复用当前 `(name, type, inode, next_offset)` 目录游标契约；静态树用稳定的节点号，动态 PID 条目用 `(pid, generation)` 或等价稳定标识。
+  - 描述：`/proc`、`/proc/sys`、`/proc/fs`、`/proc/sys/klog` 的目录项、`d_type`、`d_ino` 与游标正确；目录读取不跳项、不重复。
+  - 方案：复用当前 `(name, type, inode, next_offset)` 目录游标契约；静态树用固定节点号，动态 PID 条目用 `pid + 子项` 编码。
   - 状态：[]
 
 - **G3：只读语义**
@@ -48,7 +45,7 @@
 
 - **G4：进程可观测面**
   - 描述：至少能看到 PID 1 与测试进程的 `/proc/<pid>/status`、`cmdline`、`stat`；`/proc/<pid>/fd` 只在权限门通过后暴露。
-  - 方案：接进程创建/退出钩子，维护 PID 条目；先做只读文本，不承诺 Linux `fd` 的 `readlink` 语义。
+  - 方案：按进程表动态生成 PID 目录，不维护第二份 PID 注册表；先做只读文本，不承诺 Linux `fd` 的 `readlink` 语义。
   - 状态：[]
 
 - **G5：可验证**
@@ -56,135 +53,143 @@
   - 方案：增加 `[PROCFS]` fail-closed 标记与 `ls` / `cat` 断言；补齐 `ENOENT`、`EROFS`、未初始化挂载等失败分支。
   - 状态：[]
 
-## 非目标
+### 现状
 
-- **不追求 Linux procfs 全量**
-  - 描述：本工程不做 `/proc/<pid>/maps`、`smaps`、`mountinfo`、`cgroup`、`namespaces`、`sysctl` 写入、`/proc/sys` 可调参数等完整语义。
-  - 方案：只实现当前已有渲染函数能支撑的只读条目；缺内容的条目宁可不登记，也不返回伪造数据。
+- **PF-0：基线与节点模型**
+  - 描述：冻结现有条目清单、读取函数、条目容量与错误码；确定静态节点号、父子关系和动态 PID 节点号规则；此批不改生产代码。
+  - 方案：以源码逐分支核对为准，不采信注释里的“已验证”口径；节点号一经定下即作为 `d_ino` 与 `node_id` 的公共契约。
+  - 状态：[X]
+
+静态节点清单（节点号 1-31 固定，5-15 预留给未来目录）：
+
+| 节点 | 路径 | 类型 | 父节点 | 读取函数 | 当前状态 |
+|---:|---|---|---:|---|---|
+| 1 | `/` | Dir | — | — | 根目录，未实现 |
+| 2 | `/sys` | Dir | 1 | — | 新目录，未实现 |
+| 3 | `/fs` | Dir | 1 | — | 新目录，未实现 |
+| 4 | `/sys/klog` | Dir | 2 | — | 新目录，未实现 |
+| 16 | `/current` | File | 1 | `read_current` | 已登记，`entry_type=2` |
+| 17 | `/cpuinfo` | File | 1 | `read_cpuinfo` | 已登记，`entry_type=4` |
+| 18 | `/meminfo` | File | 1 | `read_meminfo` | 已登记，`entry_type=4` |
+| 19 | `/version` | File | 1 | `read_version` | 已登记，`entry_type=4` |
+| 20 | `/uptime` | File | 1 | `read_uptime` | 已登记，`entry_type=4` |
+| 21 | `/stat` | File | 1 | `read_stat` | 已登记，`entry_type=4` |
+| 22 | `/mounts` | File | 1 | `read_mounts` | 已登记，`entry_type=4` |
+| 23 | `/slabinfo` | File | 1 | `read_slabinfo` | 有读取分支，未登记 |
+| 24 | `/sys/cpu` | File | 2 | `read_sys_cpu` | 已登记但误标为目录 |
+| 25 | `/sys/memory` | File | 2 | `read_sys_memory` | 已登记但误标为目录 |
+| 26 | `/sys/config` | File | 2 | `config::procfs::read_sys_config` | 已登记但误标为目录 |
+| 27 | `/sys/config.json` | File | 2 | `read_sys_config_json` | 有读取分支，未登记 |
+| 28 | `/sys/klog/sinks` | File | 4 | `klog` 文本渲染 | 有读取分支，未登记 |
+| 29 | `/sys/klog/sinks.json` | File | 4 | `klog` JSON 渲染 | 有读取分支，未登记 |
+| 30 | `/fs/dcache` | File | 3 | `read_dcache` | 有读取分支，未登记 |
+| 31 | `/fs/egfs` | File | 3 | `read_egfs` | 有读取分支，未登记 |
+
+动态 PID 节点（不占静态表，节点号高位标记）：
+
+| 节点号 | 路径 | 类型 | 读取函数 | 说明 |
+|---|---|---|---|---|
+| `0x8000_0000 \| (pid << 4) \| 0` | `/proc/<pid>` | Dir | — | PID 目录，按进程表存在性生成 |
+| `0x8000_0000 \| (pid << 4) \| 1` | `/proc/<pid>/status` | File | `read_process_status` | 进程状态 |
+| `0x8000_0000 \| (pid << 4) \| 2` | `/proc/<pid>/cmdline` | File | `read_process_cmdline` | 当前实现只输出进程名 NUL 串 |
+| `0x8000_0000 \| (pid << 4) \| 3` | `/proc/<pid>/stat` | File | `read_process_stat` | 状态字符与 `PROCESS_TABLE` 对齐 |
+| `0x8000_0000 \| (pid << 4) \| 4` | `/proc/<pid>/fd` | File | `read_process_fd` | 权限门通过后才列出 |
+
+- **PF-0：容量结论**
+  - 描述：`PROCFS_MAX_ENTRIES = 32`、`PROCFS_MAX_NAME = 32`；静态树 20 项，静态表余量 12 项。全内核 `MAX_PROCESSES = 256`，若 PID 条目进固定表，20 + 256 必然溢出。
+  - 方案：静态表只存 20 个静态节点，PID 目录按进程表动态生成，不占表槽；`PROCFS_MAX_ENTRIES` 本工程不扩容，超过静态上限时 `mount` fail-closed。单节点名最长 `sinks.json`（10 字节），`PROCFS_MAX_NAME` 够用；不再存整条 `sys/klog/sinks` 路径。
+  - 状态：[X]
+
+- **PF-0：挂载与错误码结论**
+  - 描述：`VFS_MAX_MOUNTS = 8`，当前生产最多是根 ramfs、`/dev`、可选 `/disk`，加入 `/proc` 不会触顶；`FS_REGISTRY_MAX_ENTRIES = 8`，当前注册 7 个，procfs 正好第 8 个。`ProcfsData::mount()` 当前每次调用都会重置条目表；`ProcfsData::read()` 返回裸负 errno，`SafeProcFs::read()` 会折叠成 `Io`。
+  - 方案：首次 `fs_mount` 初始化静态树，后续重复挂载返回成功但不清表；`fs_open` 在未初始化时返回 `NotInitialized`；新增保留 errno 的读取入口，至少保留 `ENOENT` / `EACCES` / `EROFS`。注册表满 8 项后不再新增 FS，扩容另立决策。
+  - 状态：[X]
+
+### 方案
+
+- **PF-1：FileSystem 适配与静态根**
+  - 描述：新增 `ProcFs` 的 `FileSystem` 实现与 `ProcfsInode`，让 `/proc` 根、静态文件和一级目录可通过 VFS 打开、`stat`、`read`、`readdir`。
+  - 方案：
+    - `FsType` 增加 `ProcFs`，同步 `from_name` / `as_str` 与单元测试；在 `install_filesystem_registry()` 登记 `procfs`，不扩容注册表。
+    - `fs_init` 只做幂等标记；`fs_mount` 首次填充静态树，重复挂载不清表；`fs_open` 在未初始化时返回 `NotInitialized`。
+    - 根路径 `"/"` 返回目录 Inode；静态文件返回文件 Inode；未知路径返回 `FileNotFound`。`fs_open` 捕获 `SubjectId` 存入 `ProcfsInode`，供后续进程敏感条目判定。
+    - `ProcfsInode::read` 调用保留 errno 的读取入口，按 `offset` 切片；`offset` 超过内容长度返回 0。零长度缓冲区不得 panic。
+    - `readdir` 按 `(name, type, inode, next_offset)` 返回直接子项；静态文件 `inode` 用上表固定节点号，不使用数组下标。目录 `d_type=Dir`，文件 `d_type=File`。
+    - `stat` 文件用 `0o100444`、目录用 `0o040555`；动态内容 `size` 暂置 0 并在文档注明“不提供可靠 size”，不伪造长度。
+    - `fs_write` / `Inode::write` / `truncate` 返回 `ReadOnlyFilesystem`；`fs_create` / `mkdir` / `unlink` / `rmdir` / `rename` 返回 `ReadOnlyFilesystem` 或 `NotSupported`；`fs_readdir` 作为 trait 必填项返回 `NotSupported`，真实目录枚举走 `Inode::readdir`。
   - 状态：[]
 
-- **不引入 procfs 专用 syscall**
-  - 描述：用户态只通过现有 `mount` / `open` / `read` / `getdents64` / `stat` 访问，不新增私有 ABI。
-  - 方案：所有新增接口留在 `FileSystem` / `Inode` trait 内；ABI 面不变。
+- **PF-2：静态目录树与条目补全**
+  - 描述：把扁平名称改成真实父子树，补齐已实现但未登记的只读条目。
+  - 方案：
+    - 根下建立 `sys/`、`fs/`；`sys/` 下建立 `klog/`；`sys/cpu`、`sys/memory`、`sys/config` 改为文件；`sys/config.json`、`sys/klog/sinks`、`sys/klog/sinks.json`、`fs/dcache`、`fs/egfs` 接入静态表。
+    - `ProcfsEntry` 存 `parent` 与单段 `name`，不存带 `/` 的整串；`readdir` 只返回直接子项。20 项写满后 `mount` fail-closed，超出不静默截断。
+    - `read_mounts` 改为从 VFS 挂载表生成真实挂载行，至少不再声称 `/tmp` 或 `/proc` 已挂载；选项字段无法真实给出时只写已知部分，不复制伪 options。
+    - `read_version` 去掉写死的 `rustc 1.78.0` 与日期，改用构建期版本；`read_cpuinfo` 去掉 aarch64 上不成立的 x86 字段；`read_stat` / `read_uptime` 的零值字段标注为未采集，不用 `btime 0` 冒充真实值。
+    - `read_sys_cpu` 补缓冲区边界检查；`read_process_cmdline` 补零长度保护；所有 `read` 分支统一返回“写入字节数或负 errno”，不返回裸 `-1` 混淆 `EPERM` 与“无此进程”。
+    - 同步更新 `host-tests/tests/procfs_test.rs` 等只检查字面量的测试，避免继续钉住写死机器信息。
   - 状态：[]
 
-- **不与 EGFS 改造捆绑**
-  - 描述：EGFS 的目录模型与 `fs_readdir` 由 EGFS 工程单独处理；procfs 只依赖 VFS 公共契约。
-  - 方案：本工程不修改 `egfs` 内部结构；若需要公共游标修订，按独立批次处理。
+- **PF-3：进程条目与生命周期**
+  - 描述：让 `/proc/<pid>` 真正出现，并在进程退出后消失。
+  - 方案：
+    - 不接 fork / exec / exit 三处注册钩子；`readdir` 与 `fs_open` 直接按 `MAX_PROCESSES` 的进程表存在性生成 PID 节点，避免第二份 PID 表与 PID 复用清理问题。
+    - 为目录枚举提供一次表锁的 PID 快照接口（例如 `proc_scan_pids(&mut [u32])`），不要把 `process_with(pid)` 循环 256 次当目录扫描；新接口只返回 PID，不泄露 `Process` 指针。
+    - `read_process_entry` 统一接受无前导 `/` 的相对路径 `"<pid>/status"`；`status` / `stat` / `cmdline` 的“进程不存在”映射为 `NoSuchProcess` 或 `FileNotFound`，不返回 `PermissionDenied`。
+    - `status` 的 `State` 按 `ProcessState` 真实编码映射，`Uid/Gid` 从 `subject::uid_of` / `gid_of` 取，不沿用固定 `R` 与四个 0；字段取不到时留空或标 `0`，不伪造“正在运行”。
+    - PID 节点号按 PF-0 的高位编码；节点号本身不编码 generation，`ProcfsInode` 在打开时用 `proc_get_create_time(pid)` 捕获创建时间，之后每次 `read` / `readdir` / `stat` 都与当前值比对。PID 被复用或进程已退出时返回 `NoSuchProcess`，旧 fd 不会读到同号新进程。
+    - 删除 `add_process` / `remove_process` 及其代理（已无生产调用者），避免留下“注册了但没人调用”的死接口；若保留，必须标为兼容层并说明不参与节点生成。
   - 状态：[]
 
-## 实施批次
-
-### PF-0：基线与节点模型
-
-- **描述**：冻结现有条目清单、读取函数、条目容量与错误码；确定静态节点号、父子关系、动态 PID 节点号规则。
-- **方案**：输出一张“路径 → 读取函数 → 类型 → 节点号 → 权限”的表；盘点 `PROCFS_MAX_ENTRIES = 32`、`PROCFS_MAX_NAME = 32` 是否够用；明确重复 `mount` 是幂等还是拒绝。此批不改生产代码。
-- **状态**：[]
-- **验收**：表中每个路径都能在 `procfs_core.rs` 找到真实读取实现；没有“计划新增但无渲染函数”的条目；节点号规则能区分静态条目与 PID 条目。
-
-### PF-1：FileSystem 适配与静态根
-
-- **描述**：新增 `ProcFs` 的 `FileSystem` 实现与 `ProcfsInode`，让 `/proc` 根、静态文件和一级目录可通过 VFS 打开、`stat`、`read`、`readdir`。
-- **方案**：
-  - `FsType` 增加 `ProcFs`，同步 `from_name` / `as_str` 与单元测试。
-  - 在 `install_filesystem_registry()` 登记 `procfs`；当前注册表容量 8、已有 7 项，procfs 正好占第 8 项，不临时扩容。
-  - `fs_init` 只做幂等初始化；`fs_mount` 调用 `ProcfsData::mount()` 并保留挂载点；重复挂载不得把已有条目表重置成半初始化状态。
-  - `fs_open` 对根路径返回目录 Inode；对静态文件返回文件 Inode；未知路径返回 `FileNotFound`。
-  - `ProcfsInode::read` 调用现有 `ProcfsData::read()` 渲染完整内容，再按 `offset` 切片；`offset` 超过内容长度返回 0。
-  - `ProcfsInode::readdir` 返回 `(name, VfsFileType, inode, next_offset)`；静态文件 `inode` 使用稳定节点号，不使用数组下标当唯一标识。
-  - `stat` 文件用 `0o100444`、目录用 `0o040555`；`size` 暂按 0 处理并在文档注明“动态内容不提供可靠 size”，不伪造长度。
-  - 写、截断、创建、删除、重命名全部显式失败。
-- **状态**：[]
-- **验收**：宿主测试覆盖根目录、静态文件、未知路径、写入拒绝；QEMU 中 `mount("procfs")` 返回 0，`ls /proc` 至少看到 `version`、`cpuinfo`、`sys`。
-
-### PF-2：静态目录树与条目补全
-
-- **描述**：把扁平名称改成真实父子树，补齐已实现但未登记的只读条目。
-- **方案**：
-  - 根目录下建立 `sys/`、`fs/` 两个目录节点；`sys/cpu`、`sys/memory`、`sys/config` 归入 `/proc/sys`；`slabinfo`、`fs/dcache`、`fs/egfs` 归入对应目录。
-  - 登记 `sys/config.json`、`sys/klog/sinks`、`sys/klog/sinks.json`，并核对 `read()` 的名称与 VFS 相对路径完全一致。
-  - `ProcfsEntry` 增加父节点/子节点关系时优先使用固定索引或显式父子表，不把路径字符串反复切分当树结构；容量仍受 32 项上限约束，超出时 fail-closed 并记录。
-  - `readdir` 只返回当前目录的直接子项，不把 `sys/cpu` 整串当根目录项。
-- **状态**：[]
-- **验收**：`ls /proc`、`ls /proc/sys`、`ls /proc/fs` 的条目与读取函数一一对应；`cat /proc/sys/config`、`cat /proc/fs/dcache` 返回真实内容；不存在的子项返回 `ENOENT`。
-
-### PF-3：进程条目与生命周期
-
-- **描述**：让 `/proc/<pid>` 真正出现，并在进程退出时清理。
-- **方案**：
-  - 在进程创建/exec 后注册 PID 条目，在退出路径移除；注册失败不能阻断进程创建，但必须留下可观测的失败计数或日志。
-  - `/proc/<pid>` 作为动态目录，子项至少包含 `status`、`cmdline`、`stat`；`fd` 等敏感项按 PF-4 的权限门决定是否暴露。
-  - PID 条目节点号使用 `(pid, generation)` 派生的稳定值或独立的动态节点表，避免 PID 复用后旧 `d_ino` 指向新进程。
-  - `PROCFS_MAX_ENTRIES = 32` 先按真实并发进程数验证；不足时先记录上限行为，不在本批直接扩成无界表。
-- **状态**：[]
-- **验收**：PID 1 与测试子进程的 `/proc/<pid>/status` 可读；子进程退出后目录项消失；PID 复用负控制不返回旧进程内容。
-
-### PF-4：权限门与只读边界
-
-- **描述**：在进程敏感条目开放前补主体校验，确保 procfs 不是跨用户信息泄露面。
-- **方案**：
-  - 为 procfs 读取增加带 `SubjectId` 的入口；由 `functions::fs::subject` / `authorize` 的现有主体解析取得调用者身份，不新建第二套凭证解释。
-  - `/proc/<pid>/cmdline`、`/proc/<pid>/fd` 默认只允许同主体或具备系统管理能力的主体读取；无法可靠判定时返回 `PermissionDenied`，不回退到“全员可读”。
-  - `fd` 先保持文本列表；若要做 Linux `readlink` 语义，另立批次，不在本工程里伪装成已完成。
-  - `stat` 的 uid/gid 与权限位按只读伪文件设置；`chmod` / `chown` 返回 `ReadOnlyFilesystem`。
-- **状态**：[]
-- **验收**：允许/拒绝两条路径都有宿主测试；跨主体读取敏感条目返回 `EACCES`；写入与元数据修改返回 `EROFS` 或 `NotSupported`，不得返回 0。
-
-### PF-5：端到端、文档与门禁
-
-- **描述**：把 `/proc` 接入生产 init，形成双架构可重复证据。
-- **方案**：
-  - init 在 `/dev` 挂载之后、用户探针之前挂载 `/proc`；挂载失败打印固定失败行并使探针 fail-closed。
-  - 新增 `procfs_probe()`：执行 `ls -1 /proc`、`cat /proc/version`、`cat /proc/cpuinfo`、`cat /proc/<pid>/status`（PID 用实际测试进程），断言关键字段与退出码。
-  - 负控制：写 `/proc/version` 必须失败；不存在条目返回 `ENOENT`；未初始化时挂载返回 `NotInitialized`，不得假成功。
-  - 同步更新 `docs/explain/ref-naming.md`、`docs/plan/v0.1-claim-ledger.md` 等“procfs 已验证”表述；只有 e2e 绿后才改口径。
-  - 跑 `AGENTS.md` §2.3 七门槛；特别检查 `audit_unwired_pub_fn.py` 不新增 R2、`audit_comment_language.py` 与 rustdoc 不因新增公共 API 变红。
-- **状态**：[]
-- **验收**：双架构 QEMU 均出现 `[PROCFS] PASS`；无 `[PROCFS] FAIL`；`ls`/`cat` 输出与宿主测试一致；七门槛全绿。
-
-## 验收总表
-
-| 判据 | 目标 | 失败处理 |
-|---|---|---|
-| 挂载 | `mount("procfs", "/proc")` 返回 0，挂载表有 procfs | 返回真实 `ENOTSUP` / `ENODEV` / `EIO`，不写幻影挂载 |
-| 根目录 | `ls /proc` 可见静态条目与 `sys`、`fs` | 目录 Inode 缺失即阻断 |
-| 静态读取 | `cat /proc/version` 等返回真实内容 | 读取函数缺失则不登记该条目 |
-| 目录游标 | `getdents64` 不跳项、不重复，`d_ino` 稳定 | 游标错误按 `ENOENT`/`EIO` 上报，不静默跳过 |
-| 进程条目 | PID 1 与测试进程可见，退出后消失 | 注册失败记录并可观测，不阻断进程生命周期 |
-| 权限 | 敏感条目跨主体读取返回 `EACCES` | 判定不确定时拒绝，不放行 |
-| 只读 | 写、创建、删除、重命名全部失败 | 禁止 `Ok(())` 静默成功 |
-| 双架构 | x86_64 与 aarch64 均通过 | 任一架构失败即阻断 |
-
-## 风险与开放决策
-
-- **条目容量**
-  - 描述：`PROCFS_MAX_ENTRIES = 32` 同时承载静态条目与动态 PID，进程数上升后会满。
-  - 方案：PF-0 先测量真实上限；PF-3 只做有界失败，不在未验证前扩成无界分配。若必须扩容，单独改常量并补容量边界测试。
+- **PF-4：权限门与只读边界**
+  - 描述：在进程敏感条目开放前补主体校验，确保 procfs 不是跨用户信息泄露面。
+  - 方案：
+    - `ProcfsInode` 在 `fs_open` / `fs_stat` 时捕获 `SubjectId`；`cmdline` / `fd` 默认只允许同主体或 `is_system_privileged` 主体读取；判定不确定时返回 `PermissionDenied`，不回退到“全员可读”。
+    - 不使用通用 `authorize::decide` 直接判 `FS_CAP_READ`：默认用户本就持有 `FS_CAP_READ`，这会把“所有用户可读”误当“允许”。敏感条目必须额外比较目标进程主体与当前主体。
+    - PID 目录的 `readdir` 用打开目录时捕获的主体过滤 `fd`；无权限时不列出 `fd`，直接 `open` 也返回 `PermissionDenied`。
+    - `fd` 先保持文本列表；若要做 Linux `readlink` 语义，另立批次，不在本工程里伪装成已完成。
+    - `stat` 的 uid/gid 按 `subject::uid_of` / `gid_of` 填；`chmod` / `chown` 返回 `ReadOnlyFilesystem`。
   - 状态：[]
 
-- **重复挂载**
-  - 描述：`ProcfsData::mount()` 会重置固定条目；重复 `mount("procfs")` 可能把已注册 PID 条目清空。
-  - 方案：PF-1 明确幂等语义：已挂载时返回成功但不清表，或返回 `Busy`；两者择一并以测试钉住，不允许“第二次挂载悄悄清空”。
+- **PF-5：端到端、文档与门禁**
+  - 描述：把 `/proc` 接入生产 init，形成双架构可重复证据。
+  - 方案：
+    - init 在 `/dev` 挂载之后、用户探针之前挂载 `/proc`；挂载失败打印固定失败行并使探针 fail-closed。
+    - 新增 `procfs_probe()`：执行 `ls -1 /proc`、`cat /proc/version`、`cat /proc/cpuinfo`、`cat /proc/mounts`、`cat /proc/<pid>/status`（PID 用实际测试进程），断言关键字段与退出码。
+    - 负控制：写 `/proc/version` 必须失败；不存在条目返回 `ENOENT`；未初始化时挂载返回 `NotInitialized`；跨主体读 `cmdline` / `fd` 返回 `EACCES`。
+    - 同步更新 `docs/explain/ref-naming.md`、`docs/plan/linux-compat-maintenance.md` 等“procfs 已验证”表述；只有 e2e 绿后才改口径。
+    - 跑 `AGENTS.md` §2.3 七门槛；特别检查 `audit_unwired_pub_fn.py` 不新增 R2、`audit_comment_language.py` 与 rustdoc 不因新增公共 API 变红。
   - 状态：[]
 
-- **错误码折叠**
-  - 描述：`ProcfsData::read()` 返回裸负 errno，适配层若统一转成 `Io` 会丢失 `ENOENT`。
-  - 方案：按 `KernelError::from_i32` 或等价映射保留 `ENOENT` / `EACCES` / `ENOTSUP`；只在无法识别时落 `Io`。
+### 待办
+
+- **PF-1 开工前置**
+  - 描述：PF-0 已给出静态节点表、PID 节点编码、容量与重复挂载决策；PF-1 尚未动代码。
+  - 方案：先实现 `FsType::ProcFs`、注册表登记与 `ProcFs` 的静态根/文件读取，再接 `mount`；进程条目留到 PF-3，避免一次改太多。
   - 状态：[]
 
-- **进程生命周期耦合**
-  - 描述：注册/移除挂在 fork/exec/exit 上会碰 `proc` 所有权面，和 FREG/SGEG 后续改动可能冲突。
-  - 方案：PF-3 只加最小钩子，不改调度与凭证模型；钩子失败只记日志，不影响进程状态转换。
-  - 状态：[]
+### 决策记录
 
-- **“已验证”口径**
-  - 描述：现有文档把 procfs 写成“已验证”，但用户态实际不可挂载。
-  - 方案：PF-5 统一改口径；在 e2e 绿之前不把本工程状态标成 `[X]`，也不在发布说明里宣称 `/proc` 可用。
-  - 状态：[]
+- **DECISION-PF-001：静态表与动态 PID 分离**
+  - 描述：`PROCFS_MAX_ENTRIES` 只承载静态节点，PID 节点不占表。
+  - 方案：静态 20 项，余量 12；PID 节点按进程表动态生成。这样不把 `MAX_PROCESSES=256` 引入固定表，也不需要在 exit 时清理表槽。
+  - 状态：[X]
 
-## 依赖与顺序
+- **DECISION-PF-002：节点号编码**
+  - 描述：静态节点使用 1-31 固定号，动态 PID 节点使用 `0x8000_0000 | (pid << 4) | sub`。
+  - 方案：`sub=0` 为 PID 目录，`1..=4` 分别为 `status` / `cmdline` / `stat` / `fd`；PID 上限由 `MAX_PROCESSES=256` 约束，编码不溢出。`node_id` 同时作为 `d_ino`，不随表顺序变化；PID 复用由打开时捕获的 `create_time` 防止旧 fd 串到新进程。
+  - 状态：[X]
 
-- **前置**：当前 VFS 目录游标契约 `(name, type, inode, next_offset)`、`FsRegistry` 注册表与 `FileSystem` trait 已存在；PF-1 直接复用，不另造 ABI。
-- **独立于 EGFS**：EGFS 的根目录/子目录模型由 EGFS 工程处理；procfs 不修改 EGFS 内部实现。
-- **建议顺序**：PF-0 → PF-1 → PF-2 → PF-3 → PF-4 → PF-5。PF-2 可与 PF-3 并行，但 PF-4 必须先于 PF-3 的敏感条目开放。
-- **提交粒度**：每批一个提交，按 AGENTS §2.3 跑七门槛；PF-0 只提交文档与清单。
+- **DECISION-PF-003：重复挂载幂等**
+  - 描述：`ProcfsData` 是全局单例，重复 `mount("procfs")` 不能重置静态表或影响已打开目录。
+  - 方案：首次 `fs_mount` 初始化，后续返回成功但不清表；未初始化时 `fs_open` 返回 `NotInitialized`。是否允许多个 `/proc` 挂载点由 VFS 挂载槽位决定，procfs 不另设限制。
+  - 状态：[X]
+
+- **DECISION-PF-004：错误码与只读**
+  - 描述：静态读取与进程读取必须保留语义，不能把 `ENOENT` 折叠成 `EIO`；只读操作不能静默成功。
+  - 方案：新增保留 errno 的读取入口；写、创建、删除、重命名统一 `ReadOnlyFilesystem`；进程不存在用 `NoSuchProcess` / `FileNotFound`，权限不足用 `PermissionDenied`。
+  - 状态：[X]
+
+### 变更历史
+
+> 本册只记录计划与决策，不把 `[X]` 当发布证据；实现完成仍需 PF-5 的双架构 e2e 与七门槛。
