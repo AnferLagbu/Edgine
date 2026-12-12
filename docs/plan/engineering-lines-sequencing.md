@@ -62,6 +62,11 @@
   - 方案：有 procfs/sysfs 导出面时按 `R-C` 接；没有消费者时按 `R-D` 保留并写明“不接线不是缺陷”。不把 `INFO=0` 作为验收目标。
   - 状态：[]
 
+- **R5 前置：procfs VFS 挂载**
+  - 描述：procfs 已有条目表与文本渲染，但未注册为 VFS `FileSystem`，`mount("procfs")` 当前不成立；它同时是 R-C 诊断面的前置。
+  - 方案：单独立项，按 [procfs VFS 挂载工程](./procfs-vfs-project.md) 的 PF-0..PF-5 推进；本册只保留依赖关系，不重复批次细节。
+  - 状态：[]
+
 - **R 线验收**
   - 描述：审计读数不是越低越好，而是“该接的接、该删的删、该保留的有理由”。
   - 方案：每批记录 `python3 scripts/audit_unwired_pub_fn.py --json` 的 `INFO`、`HIGH`、`R2/R3/R4`、B-6 `matched/stale/missing`；硬判据仍是 `HIGH=0`、`R2/R3/R4=0`、B-6 对账无漂移；`INFO` 允许因 `R-D` 保留而大于 0。
