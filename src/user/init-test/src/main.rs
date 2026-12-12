@@ -11,14 +11,15 @@ use userlib::sys::{
     AF_INET, ARCH_GET_FS, ARCH_SET_FS, CLOCK_MONOTONIC, CLONE_CHILD_CLEARTID, CLONE_CHILD_SETTID,
     CLONE_FILES, CLONE_FS, CLONE_PARENT_SETTID, CLONE_SETTLS, CLONE_SIGHAND, CLONE_THREAD,
     CLONE_VM, EAGAIN, IPPROTO_TCP, InAddr, Itimerspec, MAP_SHARED, MS_SYNC, O_CREAT, O_RDONLY,
-    O_RDWR, O_TRUNC, POLLIN, PROT_READ, PROT_WRITE, PollFd, SHUT_WR, SO_REUSEADDR, SOCK_STREAM,
-    SOL_SOCKET, SockaddrIn, TCP_NODELAY, TFD_NONBLOCK, Timespec, accept, ahci_qd_fault,
-    ahci_qd_race, ahci_qd_wake, arch_prctl, bind, clock_gettime, clone_thread, close_socket,
-    env_chdir, env_chroot, exit_group, fork, fs_close, fs_open, fs_read, fs_unlink, fs_write,
-    ftruncate, futex_wait, futex_wait_bitset, futex_wake, getpid, getsockopt, gettid, kill, listen,
-    lseek, mmap, msync, munmap, nanosleep, pipe_create, poll, proc_exec, proc_exit, recv,
-    rt_sigaction, sched_snapshot, sched_yield, send, set_tid_address, setsockopt, shutdown, socket,
-    tgkill, timerfd_create, timerfd_settime, wait_pid, wait_pid_status, wait_pid_status_nohang,
+    O_RDWR, O_TRUNC, O_WRONLY, POLLIN, PROT_READ, PROT_WRITE, PollFd, SHUT_WR, SO_REUSEADDR,
+    SOCK_STREAM, SOL_SOCKET, SockaddrIn, TCP_NODELAY, TFD_NONBLOCK, Timespec, accept,
+    ahci_qd_fault, ahci_qd_race, ahci_qd_wake, arch_prctl, bind, clock_gettime, clone_thread,
+    close_socket, dup2_fd, env_chdir, env_chroot, exit_group, fork, fs_close, fs_mkdir, fs_open,
+    fs_read, fs_unlink, fs_write, ftruncate, futex_wait, futex_wait_bitset, futex_wake, getpid,
+    getsockopt, gettid, kill, listen, lseek, mmap, msync, munmap, nanosleep, pipe_create, poll,
+    proc_exec, proc_exit, recv, rt_sigaction, sched_snapshot, sched_yield, send, set_tid_address,
+    setsockopt, shutdown, socket, tgkill, timerfd_create, timerfd_settime, wait_pid,
+    wait_pid_status, wait_pid_status_nohang,
 };
 // LC-0-d: 事件等待 `[COMPAT]` 探针用的 select/pselect6/epoll 封装.
 use userlib::sys::{
@@ -45,12 +46,9 @@ use userlib::sys::{
     Ipv6Mreq, O_NONBLOCK, SOCK_DGRAM, SockaddrIn6, connect, fcntl, getaddrinfo, getpeername,
     getsockname, recvfrom, sendto,
 };
-use userlib::{print, print_char, print_dec, println};
+use userlib::{line, print, print_char, print_dec, println};
 // 生产/测试共用的启动原语 (根切换、/dev 挂载、标准流、休眠与终态回收).
 use init_common::{delay_ms, dev_mount, file_present, idle_reap, install_stdio, switch_root_probe};
-// `line()` 只被 x86_64 门控的作业控制/VT 探针使用, aarch64 侧导入即 unused.
-#[cfg(target_arch = "x86_64")]
-use userlib::line;
 // DHCPv6 运行时策略配置面 (#298): 纯配置 syscall, 不依赖网络/NIC, 双架构通用.
 use userlib::sys::{EgDhcpv6Policy, dhcpv6_get_policy, dhcpv6_set_policy};
 
@@ -222,6 +220,8 @@ pub extern "C" fn _start() -> ! {
     probe_if_selftest!(selftest, musl_pthread_probe(););
     // LC-1-b: 真实 musl 动态 dlopen 探针 (单级 .so/符号查找/缺失符号/重装载).
     probe_if_selftest!(selftest, musl_dlopen_probe(););
+    // LC-1-c: 真实 busybox 七类 applet + 独立 Lua 解释器组合路径.
+    probe_if_selftest!(selftest, lc1c_applet_probe(););
     probe_if_selftest!(selftest, dyn_negative_probe(););
     probe_if_selftest!(selftest, dyn_badfmt_probe(););
     probe_if_selftest!(selftest, glibc_probe(););
@@ -3350,6 +3350,265 @@ fn musl_dlopen_probe() {
         print_dec(reaped);
         print_char(b'\n');
     }
+}
+
+/// LC-1-c: 真实 busybox applet 组与独立 Lua 解释器的组合路径。
+///
+/// 所有子进程 `stdout` 重定向到 `/tmp/lc1c/*.out`，父进程用 `fs_read` 校验真实
+/// 输出；不靠“进程还活着”判绿。每个 applet 单独 `fork/exec`，失败只影响自己的
+/// `[COMPAT] APP <name>` 标记。共享文件与目录由父进程在 test rootfs 上建立。
+const LC1C_BUSYBOX: &[u8] = b"/bin/busybox\0";
+const LC1C_LUA: &[u8] = b"/bin/lua\0";
+const LC1C_DIR: &[u8] = b"/tmp/lc1c\0";
+const LC1C_SUB: &[u8] = b"/tmp/lc1c/sub\0";
+const LC1C_INPUT: &[u8] = b"/tmp/lc1c/input.txt\0";
+const LC1C_NESTED: &[u8] = b"/tmp/lc1c/sub/nested.txt\0";
+const LC1C_COPY: &[u8] = b"/tmp/lc1c/copy.txt\0";
+const LC1C_SH_OUT: &[u8] = b"/tmp/lc1c/sh.out\0";
+const LC1C_LS_OUT: &[u8] = b"/tmp/lc1c/ls.out\0";
+const LC1C_GREP_OUT: &[u8] = b"/tmp/lc1c/grep.out\0";
+const LC1C_SED_OUT: &[u8] = b"/tmp/lc1c/sed.out\0";
+const LC1C_AWK_OUT: &[u8] = b"/tmp/lc1c/awk.out\0";
+const LC1C_FIND_OUT: &[u8] = b"/tmp/lc1c/find.out\0";
+const LC1C_LUA_OUT: &[u8] = b"/tmp/lc1c/lua.out\0";
+
+/// 把 `&[u8]` 的 NUL 结尾路径/参数转成 execve 指针；调用期间源借用必须存活.
+fn lc1c_arg(value: &[u8]) -> *const u8 {
+    value.as_ptr().cast::<u8>()
+}
+
+fn lc1c_contains(haystack: &[u8], needle: &[u8]) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    if haystack.len() < needle.len() {
+        return false;
+    }
+    let mut offset = 0;
+    while offset + needle.len() <= haystack.len() {
+        if &haystack[offset..offset + needle.len()] == needle {
+            return true;
+        }
+        offset += 1;
+    }
+    false
+}
+
+fn lc1c_write(path: &[u8], data: &[u8]) -> bool {
+    let fd = fs_open(path, O_WRONLY | O_CREAT | O_TRUNC, 0o644);
+    if fd < 0 {
+        return false;
+    }
+    let written = fs_write(fd, data);
+    let _ = fs_close(fd);
+    i32::try_from(data.len()).ok() == Some(written)
+}
+
+fn lc1c_read(path: &[u8], out: &mut [u8]) -> Option<usize> {
+    let fd = fs_open(path, O_RDONLY, 0);
+    if fd < 0 {
+        return None;
+    }
+    let mut total = 0usize;
+    while total < out.len() {
+        let read = fs_read(fd, &mut out[total..]);
+        let Ok(read) = usize::try_from(read) else {
+            break;
+        };
+        if read == 0 {
+            break;
+        }
+        total += read;
+    }
+    let _ = fs_close(fd);
+    Some(total)
+}
+
+fn lc1c_file_equals(path: &[u8], expected: &[u8]) -> bool {
+    let mut buf = [0u8; 128];
+    match lc1c_read(path, &mut buf) {
+        Some(len) => &buf[..len] == expected,
+        None => false,
+    }
+}
+
+fn lc1c_file_contains(path: &[u8], needle: &[u8]) -> bool {
+    let mut buf = [0u8; 192];
+    match lc1c_read(path, &mut buf) {
+        Some(len) => lc1c_contains(&buf[..len], needle),
+        None => false,
+    }
+}
+
+/// 执行一个真实用户态程序；可选把 stdout 重定向到 `out_path`.
+fn lc1c_run(path: &[u8], argv: &[*const u8], out_path: Option<&[u8]>) -> i32 {
+    let child = fork();
+    if child == 0 {
+        if let Some(path) = out_path {
+            let fd = fs_open(path, O_WRONLY | O_CREAT | O_TRUNC, 0o644);
+            if fd < 0 {
+                proc_exit(90);
+            }
+            if dup2_fd(fd, 1) != 1 {
+                proc_exit(91);
+            }
+            if fd > 2 {
+                let _ = fs_close(fd);
+            }
+        }
+        let _ = proc_exec(path, argv, &[]);
+        proc_exit(92);
+    }
+    let Ok(pid) = i32::try_from(child) else {
+        return -1;
+    };
+    let mut status = 0i32;
+    let reaped = wait_pid_status(pid, &mut status);
+    if reaped == i64::from(pid) { status } else { -1 }
+}
+
+fn lc1c_finish(name: &str, status: i32, ok: bool, out_path: Option<&[u8]>) {
+    // 整行单次写: `print` 分三段会被并发内核日志从段间穿入, 门禁整行断言会假红.
+    line(|w| {
+        w.s("[COMPAT] APP ").s(name);
+        if ok {
+            w.s(" PASS");
+            return;
+        }
+        w.s(" FAIL rc=").d(i64::from(status));
+        if let Some(path) = out_path {
+            let mut buf = [0u8; 160];
+            if let Some(len) = lc1c_read(path, &mut buf) {
+                w.s(" out=");
+                for &byte in &buf[..len] {
+                    w.c(byte);
+                }
+            }
+        }
+    });
+}
+
+fn lc1c_setup() -> bool {
+    let _ = fs_mkdir(b"/tmp\0");
+    let _ = fs_mkdir(LC1C_DIR);
+    let _ = fs_mkdir(LC1C_SUB);
+    lc1c_write(LC1C_INPUT, b"alpha\nbeta\ngamma\n") && lc1c_write(LC1C_NESTED, b"nested\n")
+}
+
+fn lc1c_applet_probe() {
+    if !file_present(LC1C_BUSYBOX) || !file_present(LC1C_LUA) {
+        println("[COMPAT] APP setup FAIL: carrier missing");
+        return;
+    }
+    if !lc1c_setup() {
+        println("[COMPAT] APP setup FAIL: files");
+        return;
+    }
+
+    // 1. sh: 真实 shell 重定向，输出必须落到文件.
+    let sh_script = b"echo shell-ok > /tmp/lc1c/sh.out\0";
+    let sh_argv = [
+        lc1c_arg(LC1C_BUSYBOX),
+        lc1c_arg(b"sh\0"),
+        lc1c_arg(b"-c\0"),
+        lc1c_arg(sh_script),
+        core::ptr::null(),
+    ];
+    let status = lc1c_run(LC1C_BUSYBOX, &sh_argv, None);
+    let ok = status == 0 && lc1c_file_equals(LC1C_SH_OUT, b"shell-ok\n");
+    lc1c_finish("sh", status, ok, None);
+
+    // 2. ls: 目录遍历，输出必须同时包含文件与子目录.
+    let ls_argv = [
+        lc1c_arg(LC1C_BUSYBOX),
+        lc1c_arg(b"ls\0"),
+        lc1c_arg(b"-1\0"),
+        lc1c_arg(LC1C_DIR),
+        core::ptr::null(),
+    ];
+    let status = lc1c_run(LC1C_BUSYBOX, &ls_argv, Some(LC1C_LS_OUT));
+    let ok = status == 0
+        && lc1c_file_contains(LC1C_LS_OUT, b"input.txt")
+        && lc1c_file_contains(LC1C_LS_OUT, b"sub");
+    lc1c_finish("ls", status, ok, Some(LC1C_LS_OUT));
+
+    // 3. cp: 文件复制，复制结果逐字节等于源.
+    let cp_argv = [
+        lc1c_arg(LC1C_BUSYBOX),
+        lc1c_arg(b"cp\0"),
+        lc1c_arg(LC1C_INPUT),
+        lc1c_arg(LC1C_COPY),
+        core::ptr::null(),
+    ];
+    let status = lc1c_run(LC1C_BUSYBOX, &cp_argv, None);
+    let ok = status == 0 && lc1c_file_equals(LC1C_COPY, b"alpha\nbeta\ngamma\n");
+    lc1c_finish("cp", status, ok, None);
+
+    // 4. grep: 行号 + 内容匹配.
+    let grep_argv = [
+        lc1c_arg(LC1C_BUSYBOX),
+        lc1c_arg(b"grep\0"),
+        lc1c_arg(b"-n\0"),
+        lc1c_arg(b"beta\0"),
+        lc1c_arg(LC1C_COPY),
+        core::ptr::null(),
+    ];
+    let status = lc1c_run(LC1C_BUSYBOX, &grep_argv, Some(LC1C_GREP_OUT));
+    let ok = status == 0 && lc1c_file_contains(LC1C_GREP_OUT, b"2:beta");
+    lc1c_finish("grep", status, ok, Some(LC1C_GREP_OUT));
+
+    // 5. sed: 替换必须真正发生，原词不得残留.
+    let sed_expr = b"s/beta/BETA/\0";
+    let sed_argv = [
+        lc1c_arg(LC1C_BUSYBOX),
+        lc1c_arg(b"sed\0"),
+        lc1c_arg(sed_expr),
+        lc1c_arg(LC1C_COPY),
+        core::ptr::null(),
+    ];
+    let status = lc1c_run(LC1C_BUSYBOX, &sed_argv, Some(LC1C_SED_OUT));
+    let ok = status == 0
+        && lc1c_file_contains(LC1C_SED_OUT, b"BETA")
+        && !lc1c_file_contains(LC1C_SED_OUT, b"beta");
+    lc1c_finish("sed", status, ok, Some(LC1C_SED_OUT));
+
+    // 6. awk: 逐行长度求和，三行 5+4+5=14.
+    let awk_expr = b"{ n += length($0) } END { print n }\0";
+    let awk_argv = [
+        lc1c_arg(LC1C_BUSYBOX),
+        lc1c_arg(b"awk\0"),
+        lc1c_arg(awk_expr),
+        lc1c_arg(LC1C_INPUT),
+        core::ptr::null(),
+    ];
+    let status = lc1c_run(LC1C_BUSYBOX, &awk_argv, Some(LC1C_AWK_OUT));
+    let ok = status == 0 && lc1c_file_contains(LC1C_AWK_OUT, b"14");
+    lc1c_finish("awk", status, ok, Some(LC1C_AWK_OUT));
+
+    // 7. find: 递归目录遍历，命中 sub/nested.txt.
+    let find_argv = [
+        lc1c_arg(LC1C_BUSYBOX),
+        lc1c_arg(b"find\0"),
+        lc1c_arg(LC1C_DIR),
+        lc1c_arg(b"-name\0"),
+        lc1c_arg(b"nested.txt\0"),
+        core::ptr::null(),
+    ];
+    let status = lc1c_run(LC1C_BUSYBOX, &find_argv, Some(LC1C_FIND_OUT));
+    let ok = status == 0 && lc1c_file_contains(LC1C_FIND_OUT, b"nested.txt");
+    lc1c_finish("find", status, ok, Some(LC1C_FIND_OUT));
+
+    // 8. lua: 独立动态解释器，跑无网络算术/字符串/表脚本.
+    let lua_code = b"local s=0; for i=1,10 do s=s+i*i end; assert(s==385); assert(_VERSION=='Lua 5.4'); print('lua-ok '..s)\0";
+    let lua_argv = [
+        lc1c_arg(LC1C_LUA),
+        lc1c_arg(b"-e\0"),
+        lc1c_arg(lua_code),
+        core::ptr::null(),
+    ];
+    let status = lc1c_run(LC1C_LUA, &lua_argv, Some(LC1C_LUA_OUT));
+    let ok = status == 0 && lc1c_file_contains(LC1C_LUA_OUT, b"lua-ok 385");
+    lc1c_finish("lua", status, ok, Some(LC1C_LUA_OUT));
 }
 
 /// D6 失败路径: 合法 ELF 头 + 指向不存在解释器的 `PT_INTERP`.

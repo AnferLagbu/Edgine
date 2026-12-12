@@ -203,8 +203,13 @@ pub const SYS_TRUNCATE: u64 = 76;
 pub const SYS_FTRUNCATE: u64 = 77;
 
 // 目录
-/// `SYS_GETDENTS` — 读取目录项
+/// `SYS_GETDENTS` — 读取目录项 (x86_64 旧 ABI 编号；现代 libc 使用 getdents64)
 pub const SYS_GETDENTS: u64 = 78;
+/// `SYS_GETDENTS64` — 读取目录项 (Linux dirent64 ABI)
+///
+/// 内核内部统一使用 x86_64 canonical 编号；aarch64 入口由 `edgine-abi`
+/// 边界表把本架构的 61 翻译到该编号，因此此处不按架构分叉。
+pub const SYS_GETDENTS64: u64 = 217;
 
 // 路径
 /// `SYS_GETCWD` — 获取当前工作目录
@@ -1041,6 +1046,7 @@ const _: () = {
         SYS_TRUNCATE,
         SYS_FTRUNCATE,
         SYS_GETDENTS,
+        SYS_GETDENTS64,
         SYS_GETCWD,
         SYS_CHDIR,
         SYS_RENAME,

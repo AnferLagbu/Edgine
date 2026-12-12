@@ -143,21 +143,41 @@ pub extern "C" fn vfs_rmdir_internal(path: *const u8, pwm: u64) -> i32 {
 /// 单独拆出的原因: `vfs_stat_safe` 曾复用 `vfs_stat_internal` 并传入栈上
 /// `VfsStat` 作为输出, 而后者按用户指针经安全代理写回 —— 内核栈/堆地址高于
 /// `USER_ADDR_MAX`, 代理必然拒绝, 于是内核侧 stat 恒失败 (静默 -1).
-#[must_use]
-pub(crate) fn vfs_stat_core(path: *const u8, pwm: u64) -> Option<VfsStat> {
+///
+/// # Errors
+///
+/// 路径无法解析返回 `FileNotFound`; 挂载点无文件系统返回 `NotSupported`;
+/// 文件系统自身的 stat 失败按原 `KernelError` 返回.
+pub(crate) fn vfs_stat_core_result(
+    path: *const u8,
+    pwm: u64,
+) -> Result<VfsStat, super::KernelError> {
     let path = ptr_to_str(path);
     let mut pbuf = [0u8; VFS_MAX_PATH];
-    let path = VFS_MANAGER.resolve_user_path(path, &mut pbuf)?;
-    let (mount_idx, _fs_type, fs_opt) = VFS_MANAGER.resolve_mount_fs(path)?;
+    let path = VFS_MANAGER
+        .resolve_user_path(path, &mut pbuf)
+        .ok_or(super::KernelError::FileNotFound)?;
+    let (mount_idx, _fs_type, fs_opt) = VFS_MANAGER
+        .resolve_mount_fs(path)
+        .ok_or(super::KernelError::FileNotFound)?;
     let rel_path = VFS_MANAGER.get_relative_path(path, mount_idx);
-    let mut stat = fs_opt?.fs_stat(rel_path, SubjectId::new(pwm)).ok()?;
+    let mut stat = fs_opt
+        .ok_or(super::KernelError::NotSupported)?
+        .fs_stat(rel_path, SubjectId::new(pwm))?;
 
     stat.uid = subject::uid_of(SubjectId::new(stat.owner_pwm));
     stat.gid = subject::gid_of(SubjectId::new(stat.group_pwm));
     if stat.gid == 0xFFFF_FFFF {
         stat.gid = stat.uid;
     }
-    Some(stat)
+    Ok(stat)
+}
+
+/// 兼容内核内部只需要 `Option` 的调用方；错误码版本见
+/// [`vfs_stat_core_result`].
+#[must_use]
+pub(crate) fn vfs_stat_core(path: *const u8, pwm: u64) -> Option<VfsStat> {
+    vfs_stat_core_result(path, pwm).ok()
 }
 
 /// `stat(2)` — 按路径取文件属性并写入用户空间.
@@ -255,6 +275,20 @@ pub fn vfs_stat_safe(path: *const u8, pwm: u64) -> Option<VfsStat> {
         return None;
     }
     vfs_stat_core(path, pwm)
+}
+
+/// 保留失败原因的 stat 包装，供 syscall 边界把 `ENOENT`/`EACCES` 与
+/// 真正的 I/O 失败区分开；用户态 `stat` 族不能把“文件不存在”统一压成 EIO。
+///
+/// # Errors
+///
+/// 空指针或路径解析失败返回 `FileNotFound`; 其余错误透传
+/// `vfs_stat_core_result` 的 `KernelError`.
+pub fn vfs_stat_result_safe(path: *const u8, pwm: u64) -> Result<VfsStat, super::KernelError> {
+    if path.is_null() {
+        return Err(super::KernelError::FileNotFound);
+    }
+    vfs_stat_core_result(path, pwm)
 }
 
 /// `mkdir(2)` 入口 — 转 [`vfs_mkdir_internal`].

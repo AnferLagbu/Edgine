@@ -22,9 +22,6 @@ pub fn lseek_syscall(fd: i32, offset: i64, whence: i32) -> i64 {
 
 /// getdents(fd, buf, count) 策略
 #[must_use]
-pub fn getdents_syscall(fd: i32, buf_ptr: u64, _count: u64) -> i64 {
-    i64::from(crate::functions::fs::vfs_readdir(
-        fd.cast_unsigned(),
-        buf_ptr as *mut crate::functions::fs::VfsDirEntry,
-    ))
+pub fn getdents_syscall(fd: i32, buf_ptr: u64, count: u64) -> i64 {
+    crate::functions::fs::vfs_readdir_linux(fd.cast_unsigned(), buf_ptr, count)
 }

@@ -131,6 +131,9 @@ ARCHIVE_LAYOUT: tuple[tuple[str, str, str], ...] = (
     # LC-1-b: 真实 musl dlopen 主程序与固定路径 /lib/libdlprobe.so 的共享对象.
     ("bin/musl_dlopen", "file", "musl_dlopen.bin"),
     ("lib/libdlprobe.so", "file", "libdlprobe-musl.so"),
+    # LC-1-c: 真实 busybox applet 组与独立 Lua 解释器.
+    ("bin/busybox", "file", "busybox.bin"),
+    ("bin/lua", "file", "lua.bin"),
     # D7 G0/G1/G2/G3/G4: 真实 glibc 动态 true/hello/启动 syscall/时间路径/pthread 探针 +
     # 上游 ld-linux/libc（x86_64 专用；源缺失跳过）.
     ("bin/glibc_true", "file", "glibc_true.bin"),

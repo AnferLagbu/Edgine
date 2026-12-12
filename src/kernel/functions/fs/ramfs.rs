@@ -35,7 +35,7 @@ pub const RAMFS_BLOCK_SIZE: usize =
 /// 内存文件系统支持的最大节点数。
 pub const RAMFS_MAX_NODES: usize = 256;
 /// 内存文件系统支持的最大块数。
-pub const RAMFS_MAX_BLOCKS: usize = 2048;
+pub const RAMFS_MAX_BLOCKS: usize = 4096;
 pub use crate::functions::fs::{
     VFS_MAX_NAME, VfsDirEntry, VfsFileType, VfsOpenFlags, VfsSeekWhence, VfsStat,
 };

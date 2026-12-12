@@ -25,6 +25,7 @@ fn common_linux_numbers_are_bijective() {
         (59, 221),     // execve
         (61, 260),     // wait4
         (72, 25),      // fcntl
+        (217, 61),     // getdents64
         (218, 96),     // set_tid_address
         (227, 112),    // clock_settime
         (257, 56),     // openat

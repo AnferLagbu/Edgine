@@ -14,11 +14,11 @@ use super::open_file_table::OPEN_FILE_TABLE;
 use super::open_guard::{OpenSource, authorize_open};
 use super::vfs_manager::VFS_MANAGER;
 use super::vfs_types::{
-    FileSystem, KernelError, OpenFile, VFS_MAX_PATH, VfsDirEntry, VfsOpenFlags, VfsSeekWhence,
-    VfsStat,
+    FileSystem, KernelError, OpenFile, VFS_MAX_PATH, VfsDirEntry, VfsFileType, VfsOpenFlags,
+    VfsSeekWhence, VfsStat,
 };
 use crate::privileged::fd_notify;
-use crate::privileged::mm::{PAGE_SIZE, pcache};
+use crate::privileged::mm::{PAGE_SIZE, copy_user::copy_to_user, pcache};
 use crate::privileged::userptr::{UserReadPtr, UserWritePtr};
 
 use super::subject;
@@ -651,6 +651,101 @@ pub extern "C" fn vfs_readdir_internal(fd: u32, entry: *mut VfsDirEntry) -> i32 
     });
 
     result.unwrap_or(-1)
+}
+
+/// Linux `getdents64` ABI 的目录读取实现。
+///
+/// 旧 `vfs_readdir` 把内核 `VfsDirEntry` 原样写回用户态，布局与
+/// `struct linux_dirent64` 不同；busybox `ls/find` 按 Linux ABI 解析时会
+/// 读到全零名称而静默输出空目录。本函数按 Linux 记录格式打包：
+/// `d_ino(8) + d_off(8) + d_reclen(2) + d_type(1) + NUL 结尾名称`，
+/// 每条记录 8 字节对齐，并在 `count` 用尽时返回已写字节数。
+///
+/// `d_ino` 暂置 0：`Inode::readdir` 只返回名称/类型，没有把节点号带出；
+/// 影响面是 `ls -i` 等依赖 inode 号的展示，不影响名称/类型/遍历。
+pub fn vfs_readdir_linux(fd: u32, buf_ptr: u64, count: u64) -> i64 {
+    const EINVAL: i64 = -22;
+    const EFAULT: i64 = -14;
+    const EBADF: i64 = -9;
+    const MAX_RECORD: usize = 288;
+
+    if buf_ptr == 0 || count == 0 {
+        return EINVAL;
+    }
+    let Some(handle_id) = current_fd_handle(fd as usize) else {
+        return EBADF;
+    };
+    let capacity = usize::try_from(count).unwrap_or(usize::MAX);
+    let mut written = 0usize;
+
+    loop {
+        // 缓冲放不下当前记录时不能推进目录偏移，否则该条会被永久跳过。
+        let mut buffer_full = false;
+        let mut record_too_long = false;
+        let item = OPEN_FILE_TABLE
+            .with_file(handle_id, |open_file| {
+                let offset = open_file.get_offset();
+                let inode = open_file.as_inode()?;
+                match inode.readdir(offset) {
+                    Ok((name, file_type, true)) => {
+                        let reclen = (19 + name.len() + 1 + 7) & !7;
+                        if reclen > MAX_RECORD {
+                            record_too_long = true;
+                            return None;
+                        }
+                        if written + reclen > capacity {
+                            buffer_full = true;
+                            return None;
+                        }
+                        let next = offset
+                            + core::mem::size_of::<crate::functions::fs::ramfs_core::RamFsDirEntry>(
+                            ) as u64;
+                        open_file.set_offset(next);
+                        Some((name, file_type, next, reclen))
+                    }
+                    _ => None,
+                }
+            })
+            .flatten();
+        if record_too_long {
+            return EINVAL;
+        }
+        if buffer_full {
+            if written == 0 {
+                return EINVAL;
+            }
+            break;
+        }
+        let Some((name, file_type, next_offset, reclen)) = item else {
+            break;
+        };
+
+        let name_len = name.len();
+
+        let mut record = [0u8; MAX_RECORD];
+        record[0..8].copy_from_slice(&0u64.to_ne_bytes());
+        record[8..16]
+            .copy_from_slice(&i64::try_from(next_offset).unwrap_or(i64::MAX).to_ne_bytes());
+        record[16..18].copy_from_slice(&u16::try_from(reclen).unwrap_or(u16::MAX).to_ne_bytes());
+        record[18] = match file_type {
+            VfsFileType::Dir => 4,
+            VfsFileType::Dev => 2,
+            VfsFileType::Symlink => 10,
+            VfsFileType::File => 8,
+        };
+        record[19..19 + name_len].copy_from_slice(name.as_bytes());
+        record[19 + name_len] = 0;
+
+        let Some(dst) = buf_ptr.checked_add(written as u64) else {
+            return EFAULT;
+        };
+        if copy_to_user(dst, &record[..reclen], reclen).is_err() {
+            return EFAULT;
+        }
+        written += reclen;
+    }
+
+    i64::try_from(written).unwrap_or(i64::MAX)
 }
 
 // ============================================================================

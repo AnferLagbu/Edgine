@@ -38,3 +38,18 @@ no-op，不卸载映射；探针按真实语义断言重装载后 `probe_counter
 
 构建方式见 `scripts/fixtures/build_musl_dlopen.sh`；共享对象由 Zig 0.13 的 lld
 生成，主程序链接本目录的上游 `libc.musl-x86_64.so.1`，构建期不联网。
+
+## LC-1-c：busybox 七 applet + 动态 Lua
+
+`busybox`（808,712 B）来自 Alpine 3.20.3 x86_64 minirootfs，动态 PIE，
+`PT_INTERP=/lib/ld-musl-x86_64.so.1`、`NEEDED=libc.musl-x86_64.so.1`；init 以
+`/bin/busybox <applet>` 形式分别执行 `sh/ls/cp/grep/sed/awk/find`，每个 applet
+单独打印 `[COMPAT] APP <name> PASS`。
+
+`lua`（263,352 B）是 Lua 5.4.6，由 `scripts/fixtures/build_musl_lua.sh` 用 Zig 0.13
+的 musl 头文件/crt 构建，链接本目录的上游 `libc.musl-x86_64.so.1`；只保留
+`NEEDED=libc.musl-x86_64.so.1`，不接 readline/dlopen。上游 tarball
+`https://www.lua.org/ftp/lua-5.4.6.tar.gz`，SHA256
+`7d5ea1b9cb6aa0b59ca3dde1c6adcb57ef83a1ba8e5432c0ecd06bf439b3ad88`。
+
+两个文件都只作为预编译夹具复制进 initramfs，CI 不在构建期联网。

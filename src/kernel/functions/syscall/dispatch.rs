@@ -458,8 +458,8 @@ fn dispatch_fs_sync_fd(num: u64, args: [u64; 6]) -> Option<i64> {
 /// 文件操作类系统调用 (ioctl/poll/truncate/flock/lseek/getdents)
 fn dispatch_fs_fileops(num: u64, args: [u64; 6]) -> Option<i64> {
     use crate::functions::syscall::types::{
-        SYS_CHOWN, SYS_FALLOCATE, SYS_FLOCK, SYS_FTRUNCATE, SYS_GETDENTS, SYS_IOCTL, SYS_LSEEK,
-        SYS_POLL, SYS_PPOLL, SYS_PSELECT6, SYS_SELECT, SYS_TRUNCATE,
+        SYS_CHOWN, SYS_FALLOCATE, SYS_FLOCK, SYS_FTRUNCATE, SYS_GETDENTS, SYS_GETDENTS64,
+        SYS_IOCTL, SYS_LSEEK, SYS_POLL, SYS_PPOLL, SYS_PSELECT6, SYS_SELECT, SYS_TRUNCATE,
     };
     let [a0, a1, a2, a3, a4, a5] = args;
 
@@ -526,7 +526,13 @@ fn dispatch_fs_fileops(num: u64, args: [u64; 6]) -> Option<i64> {
             a1.cast_signed(),
             crate::functions::intcast::low_i32_from_u64(a2),
         ),
-        SYS_GETDENTS => crate::functions::fs::dir_ops::getdents_syscall(
+        // 78 是 Edgine 旧 `UserDirEntry` 结构 ABI，保留给 `userlib::fs_readdir`；
+        // 217 才是 Linux `getdents64`，按 `struct linux_dirent64` 打包。
+        SYS_GETDENTS => i64::from(crate::functions::fs::vfs_readdir(
+            crate::functions::intcast::low_i32_from_u64(a0).cast_unsigned(),
+            a1 as *mut crate::functions::fs::VfsDirEntry,
+        )),
+        SYS_GETDENTS64 => crate::functions::fs::dir_ops::getdents_syscall(
             crate::functions::intcast::low_i32_from_u64(a0),
             a1,
             a2,

@@ -32,7 +32,7 @@ use crate::functions::fs::{
 use crate::privileged::sync::IrqSpinLock as Mutex;
 
 pub(crate) const RAMFS_MAX_NODES: usize = 256;
-pub(crate) const RAMFS_MAX_BLOCKS: usize = 2048;
+pub(crate) const RAMFS_MAX_BLOCKS: usize = 4096;
 pub(crate) const RAMFS_BLOCK_SIZE: usize =
     crate::functions::intcast::usize_from_u64(crate::privileged::mm::PAGE_SIZE);
 pub(crate) const RAMFS_MAX_ACES: usize = 128;

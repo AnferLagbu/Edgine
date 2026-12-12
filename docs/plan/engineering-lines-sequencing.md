@@ -318,3 +318,8 @@
   - 描述：真实 musl dlopen 夹具与探针，承接 LC-1-a 的动态 musl 基线。
   - 方案：主程序与独立 `libdlprobe.so` 预编译双架构并记录哈希；共享对象固定 `/lib/libdlprobe.so`，只保留单级 libc `NEEDED`；init 执行并打 `[COMPAT] MUSL DLOPEN PASS`；多级 `NEEDED`/`RTLD_GLOBAL` 留给 LC-2。
   - 状态：[X]（双架构 QEMU 与七门槛均绿；实测 musl `dlclose` 为 no-op，重装载按真实语义断言 `probe_counter` 保持 12）
+
+- **F-7：LC-1-c**
+  - 描述：真实 busybox 七 applet 与独立动态 Lua 的组合路径，承接 LC-1-a/LC-1-b 的 musl 基线。
+  - 方案：预编译双架构 busybox/Lua 并记录哈希；init 逐 applet `fork/exec`、输出落文件后做内容断言；每个程序独立打 `[COMPAT] APP <name> PASS`；修掉 getdents64 编号/ABI、stat errno、open mode、ramfs 容量与目录偏移语义。
+  - 状态：[X]（双架构 QEMU LC-1-c 8/8、RC=0；七门槛全绿，详见 LC-1-c 详情）

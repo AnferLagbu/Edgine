@@ -15,7 +15,7 @@
 //! - [`fstat_syscall`] 按 FD 查询
 
 use crate::functions::fs::api as fw;
-use crate::functions::fs::{VfsFileType, VfsStat};
+use crate::functions::fs::{KernelError, VfsFileType, VfsStat};
 use crate::privileged::syscall::Errno;
 use crate::privileged::syscall::api;
 
@@ -83,6 +83,15 @@ struct LinuxStat {
     st_mtim: LinuxTimespec,
     st_ctim: LinuxTimespec,
     __unused: [u32; 2],
+}
+
+fn stat_error(err: KernelError) -> Errno {
+    match err {
+        KernelError::FileNotFound => Errno::Enoent,
+        KernelError::PermissionDenied => Errno::Eacces,
+        KernelError::NotSupported => Errno::Enotsup,
+        _ => Errno::Eio,
+    }
 }
 
 const S_IFMT: u32 = 0o170_000;
@@ -194,7 +203,7 @@ pub fn stat_syscall(path_ptr: u64, st_buf_ptr: u64) -> Result<usize, Errno> {
     let pwm = current_pwm();
     // 用户路径在边界复制; privileged safe API 返回 VfsStat (无 raw pointer 跨边界)
     let path = fw::copy_user_cstr(path_ptr)?;
-    let stat = fw::vfs_stat_safe(path.as_ptr(), pwm).ok_or(Errno::Eio)?;
+    let stat = fw::vfs_stat_result_safe(path.as_ptr(), pwm).map_err(stat_error)?;
     write_linux_stat(st_buf_ptr, &stat)
 }
 
@@ -417,7 +426,7 @@ pub fn statx_syscall(
     }
     let pwm = current_pwm();
     let path = fw::copy_user_cstr(path_ptr)?;
-    let stat = fw::vfs_stat_safe(path.as_ptr(), pwm).ok_or(Errno::Eio)?;
+    let stat = fw::vfs_stat_result_safe(path.as_ptr(), pwm).map_err(stat_error)?;
     let stx = Statx::from_vfs_stat(&stat);
     if !api::write_struct_to_user::<Statx>(buf_ptr, &stx) {
         return Err(Errno::Efault);

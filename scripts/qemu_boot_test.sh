@@ -872,6 +872,23 @@ if [ "$ARCH" = "all" ] || [ "$ARCH" = "x86_64" ]; then
                 warn "[x86_64] 动态 musl dlopen 探针未通过 (LC-1-b)"
                 [ "$FAIL_OK" = "0" ] && RESULT=1
             fi
+            # LC-1-c: 七类 busybox applet + 独立动态 Lua 解释器. 每个 applet
+            # 都必须独立打印 `[COMPAT] APP <name> PASS`; 缺一即 fail-closed,
+            # 不接受“busybox 能启动”代替 applet 全量. 探针行走单次 write,
+            # 避免并发内核日志把标记从中间切开.
+            lc1c_pass=0
+            for lc1c_app in sh ls cp grep sed awk find lua; do
+                if grep -aq "\[COMPAT\] APP $lc1c_app PASS" "$X64_LOG"; then
+                    lc1c_pass=$((lc1c_pass + 1))
+                fi
+            done
+            if [ "$lc1c_pass" -eq 8 ] \
+                && ! grep -aq "\[COMPAT\] APP .*FAIL" "$X64_LOG"; then
+                ok "[x86_64] busybox 七 applet + 动态 Lua 全量通过 (LC-1-c)"
+            else
+                warn "[x86_64] busybox applet/Lua 未全量通过: $lc1c_pass/8 (LC-1-c)"
+                [ "$FAIL_OK" = "0" ] && RESULT=1
+            fi
             if ! grep -aq "\[WASM\] FAIL" "$X64_LOG" \
                 && { grep -aq "\[WASM\] SKIP:" "$X64_LOG" || grep -aq "\[WASM\] PASS:" "$X64_LOG"; }; then
                 ok "[x86_64] wasm 探针载体态合规 (SKIP/PASS, 无 FAIL) (W-7)"
@@ -1200,6 +1217,20 @@ if [ "$ARCH" = "all" ] || [ "$ARCH" = "aarch64" ]; then
                 ok "[aarch64] 动态 musl dlopen/dlsym/dlclose/重装载通过 (LC-1-b)"
             else
                 warn "[aarch64] 动态 musl dlopen 探针未通过 (LC-1-b)"
+                [ "$FAIL_OK" = "0" ] && RESULT=1
+            fi
+            # LC-1-c: 与 x86_64 同口径, 七 applet + 动态 Lua 缺一即阻断.
+            lc1c_pass=0
+            for lc1c_app in sh ls cp grep sed awk find lua; do
+                if grep -aq "\[COMPAT\] APP $lc1c_app PASS" "$A64_LOG"; then
+                    lc1c_pass=$((lc1c_pass + 1))
+                fi
+            done
+            if [ "$lc1c_pass" -eq 8 ] \
+                && ! grep -aq "\[COMPAT\] APP .*FAIL" "$A64_LOG"; then
+                ok "[aarch64] busybox 七 applet + 动态 Lua 全量通过 (LC-1-c)"
+            else
+                warn "[aarch64] busybox applet/Lua 未全量通过: $lc1c_pass/8 (LC-1-c)"
                 [ "$FAIL_OK" = "0" ] && RESULT=1
             fi
             if ! grep -aq "\[WASM\] FAIL" "$A64_LOG" \

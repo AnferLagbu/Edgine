@@ -145,10 +145,10 @@ pub fn open_syscall(path_ptr: u64, flags: i32, mode: i32) -> Result<usize, Errno
         return Err(Errno::Efault);
     }
     validate_flags(flags)?;
-    // mode 仅在 O_CREAT 生效, 否则忽略 (POSIX 允许 mode 参数始终存在, 内核忽略)
-    // 注意: 此前此处错误地拒绝 mode != 0 且无 O_CREAT 的情况, 导致所有非 O_CREAT
-    // 的 open 调用若携带 mode 参数即返回 EINVAL, 违反 POSIX 语义.
-    // 修复: 移除该虚假校验, 仅在 O_CREAT 时校验 mode 范围.
+    // mode 仅在 O_CREAT 生效, 否则忽略 (POSIX 允许 mode 参数始终存在, 内核忽略).
+    // Linux 允许调用方在 mode 中带 S_IFREG 等类型位并由内核忽略；busybox cp 实际
+    // 传 `S_IFREG|0644`，若按完整 i32 校验会误判 EINVAL。这里只保留权限位。
+    let mode = mode & 0o7777;
     if (flags & O_CREAT) != 0 && !(0..=0o7777).contains(&mode) {
         return Err(Errno::Einval);
     }

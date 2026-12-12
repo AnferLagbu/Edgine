@@ -50,3 +50,14 @@ musl 头文件编译，再链接本目录的上游 `libc.musl-aarch64.so.1`。
 
 构建方式见 `scripts/fixtures/build_musl_dlopen.sh`；共享对象由 Zig 0.13 的 lld
 生成，主程序链接本目录的上游 `libc.musl-aarch64.so.1`，构建期不联网。
+
+## LC-1-c：busybox 七 applet + 动态 Lua
+
+本目录的 `busybox` 同时承担 D5 的 `bin/dyntest` 与 LC-1-c 的 `bin/busybox`：
+init 以 `/bin/busybox <applet>` 分别执行 `sh/ls/cp/grep/sed/awk/find`，每个
+applet 单独打印 `[COMPAT] APP <name> PASS`。
+
+`lua`（255,936 B）是 Lua 5.4.6，由 `scripts/fixtures/build_musl_lua.sh` 用 Zig 0.13
+的 musl 头文件/crt 构建，链接本目录的上游 `libc.musl-aarch64.so.1`；只保留
+`NEEDED=libc.musl-aarch64.so.1`。上游 tarball 与 SHA256 见 x86_64 同目录说明
+（`7d5ea1b9...`）。预编译夹具复制进 initramfs，CI 不联网。

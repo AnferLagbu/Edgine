@@ -164,6 +164,7 @@ const fn canonical_to_aarch64_mid(nr: u64) -> u64 {
 
 const fn canonical_to_aarch64_upper(nr: u64) -> u64 {
     match nr {
+        217 => 61,  // SYS_GETDENTS64
         202 => 98,  // SYS_FUTEX
         203 => 122, // SYS_SCHED_SETAFFINITY
         204 => 123, // SYS_SCHED_GETAFFINITY
@@ -327,6 +328,7 @@ const fn aarch64_to_canonical_low(nr: u64) -> u64 {
         96 => 218, // SYS_SET_TID_ADDRESS
         98 => 202, // SYS_FUTEX
         94 => 231, // SYS_EXIT_GROUP
+        61 => 217, // SYS_GETDENTS64
         21 => 233, // SYS_EPOLL_CTL
         95 => 247, // SYS_WAITID
         27 => 254, // SYS_INOTIFY_ADD_WATCH
