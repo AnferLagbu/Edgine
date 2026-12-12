@@ -3,11 +3,10 @@
 //! @SAFE: 本文件不含 unsafe 代码。
 //! exFAT 读取核心逻辑
 
-use super::dir::ExfatDirEntry;
+use super::dir::{ExfatDirEntry, ExfatDirItem};
 use super::super_block::ExfatSuperBlock;
 use crate::functions::fs::KernelError;
 use crate::privileged::egdf::egdf_blk_read_sectors;
-use alloc::string::String;
 use alloc::vec::Vec;
 
 /// exFAT 文件系统实例
@@ -46,73 +45,48 @@ impl ExfatFs {
         ExfatDirEntry::from_cluster(self.device_idx, &self.super_block, start_cluster)
     }
 
+    /// 读取目录并合并文件/流扩展/文件名条目。
+    ///
+    /// # Errors
+    /// 当底层目录项读取失败时返回对应 `KernelError`.
+    pub fn list_dir(&self, start_cluster: u32) -> Result<Vec<ExfatDirItem>, KernelError> {
+        let entries = self.read_dir_entries(start_cluster)?;
+        Ok(ExfatDirEntry::parse_items(&entries))
+    }
+
     /// 查找路径
     ///
     /// # Errors
     /// 当中间目录条目读取失败时返回底层 `KernelError`;
     /// 当路径中某组件不存在时返回 `FileNotFound`.
-    pub fn lookup_path(&self, path: &str) -> Result<u32, KernelError> {
+    pub fn lookup_path(&self, path: &str) -> Result<(u32, bool), KernelError> {
         let mut current_cluster = self.super_block.root_dir_first_cluster;
-
         if path == "/" || path.is_empty() {
-            return Ok(current_cluster);
+            return Ok((current_cluster, true));
         }
 
-        for component in path.trim_start_matches('/').split('/') {
-            if component.is_empty() {
-                continue;
-            }
-
-            let entries = self.read_dir_entries(current_cluster)?;
-            let mut found = false;
-
-            for entry in &entries {
-                if entry.is_file() || (entry.file_attributes() & 0x10 != 0) {
-                    // 目录属性位
-                    let name = self.extract_filename(entry)?;
-                    if name == component {
-                        current_cluster = entry.first_cluster();
-                        found = true;
-                        break;
-                    }
+        let mut components = path
+            .trim_start_matches('/')
+            .split('/')
+            .filter(|component| !component.is_empty())
+            .peekable();
+        let mut is_dir = true;
+        while let Some(component) = components.next() {
+            let mut found = None;
+            for item in self.list_dir(current_cluster)? {
+                if item.name == component {
+                    found = Some(item);
+                    break;
                 }
             }
-
-            if !found {
-                return Err(KernelError::FileNotFound);
+            let item = found.ok_or(KernelError::FileNotFound)?;
+            if !item.is_dir && components.peek().is_some() {
+                return Err(KernelError::NotADirectory);
             }
+            is_dir = item.is_dir;
+            current_cluster = item.first_cluster;
         }
-
-        Ok(current_cluster)
-    }
-
-    /// 从流扩展条目提取文件名
-    fn extract_filename(&self, file_entry: &ExfatDirEntry) -> Result<String, KernelError> {
-        // 查找对应的流扩展条目
-        let entries = self.read_dir_entries(file_entry.first_cluster())?;
-
-        for entry in &entries {
-            if entry.is_stream() {
-                // 流扩展条目包含 UTF-16 文件名
-                let name_length = entry.data[3] as usize;
-                let mut name = String::new();
-
-                for i in 0..name_length {
-                    let offset = 2 + i * 2;
-                    if offset + 2 <= entry.data.len() {
-                        let code_unit =
-                            u16::from_le_bytes([entry.data[offset], entry.data[offset + 1]]);
-                        if let Some(ch) = char::from_u32(u32::from(code_unit)) {
-                            name.push(ch);
-                        }
-                    }
-                }
-
-                return Ok(name);
-            }
-        }
-
-        Err(KernelError::FileNotFound)
+        Ok((current_cluster, is_dir))
     }
 
     /// 读取文件内容

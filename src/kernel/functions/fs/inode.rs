@@ -108,17 +108,20 @@ pub trait Inode: Send + Sync {
     ///
     /// - `offset`: 目录偏移 (字节)
     ///
-    /// 返回: (`entry_name`, `file_type`, `inode_number`, `has_more`), 失败返回 `KernelError`.
+    /// 返回: (`entry_name`, `file_type`, `inode_number`, `next_offset`),
+    /// `next_offset == 0` 表示目录已读完；失败返回 `KernelError`.
     ///
     /// `inode_number` 是目录项指向的节点号，供 `getdents64` 填充 `d_ino`；
     /// 文件系统若没有稳定节点号，实现者应返回 0（Linux 允许 `d_ino=0`）。
+    /// `next_offset` 是该后端自己的目录游标单位：ramfs/tmpfs 为字节偏移，
+    /// ext2/exfat/devfs 为目录项序号；VFS 不再假设固定步长。
     ///
     /// # Errors
     /// 默认实现返回 `NotADirectory`; 当 inode 不是目录或底层目录读取失败时返回 `KernelError`.
     fn readdir(
         &self,
         _offset: u64,
-    ) -> KernelResult<(alloc::string::String, VfsFileType, u32, bool)> {
+    ) -> KernelResult<(alloc::string::String, VfsFileType, u32, u64)> {
         Err(KernelError::NotADirectory)
     }
 
@@ -324,6 +327,38 @@ impl RamFsInode {
     }
 }
 
+/// 从 `RamFsData` 读取一条目录项 — ramfs 与 tmpfs 共用同一目录布局。
+///
+/// 返回的 `next_offset` 按目录项结构大小推进；`raw_entry.node == 0` 表示结束，
+/// 此时 `next_offset` 返回 0。调用方必须已持有 `RamFsData` 锁。
+pub(crate) fn ramfs_readdir_entry(
+    ramfs: &mut crate::functions::fs::ramfs_core::RamFsData,
+    inode_id: u32,
+    offset: u64,
+) -> (alloc::string::String, VfsFileType, u32, u64) {
+    use crate::functions::fs::ramfs_core::RamFsDirEntry;
+    let dirent_size = core::mem::size_of::<RamFsDirEntry>();
+    let mut raw_buf = alloc::vec![0u8; dirent_size];
+    let mut dir_offset = offset;
+    let result = ramfs.read(inode_id, &mut dir_offset, &mut raw_buf, 0);
+    if result <= 0 {
+        return (alloc::string::String::new(), VfsFileType::File, 0, 0);
+    }
+    let raw_entry = RamFsDirEntry::read_at(&raw_buf, 0);
+    if raw_entry.node == 0 {
+        return (alloc::string::String::new(), VfsFileType::File, 0, 0);
+    }
+    let name_len = raw_entry
+        .name
+        .iter()
+        .position(|&b| b == 0)
+        .unwrap_or(raw_entry.name.len());
+    let name = alloc::string::String::from_utf8_lossy(&raw_entry.name[..name_len]).into_owned();
+    let file_type = VfsFileType::from_u8(raw_entry.file_type).unwrap_or(VfsFileType::File);
+    let next = offset.saturating_add(dirent_size as u64);
+    (name, file_type, raw_entry.node, next)
+}
+
 impl Inode for RamFsInode {
     fn read(&self, offset: u64, buf: &mut [u8], pwm: u64) -> KernelResult<usize> {
         use crate::functions::fs::ramfs_core::RAMFS_DATA;
@@ -387,31 +422,9 @@ impl Inode for RamFsInode {
         Ok(st)
     }
 
-    fn readdir(
-        &self,
-        offset: u64,
-    ) -> KernelResult<(alloc::string::String, VfsFileType, u32, bool)> {
-        use crate::functions::fs::ramfs_core::{RAMFS_DATA, RamFsDirEntry};
-        let mut ramfs = RAMFS_DATA.lock();
-        let dirent_size = core::mem::size_of::<RamFsDirEntry>();
-        let mut raw_buf = alloc::vec![0u8; dirent_size];
-        let mut dir_offset = offset;
-        let result = ramfs.read(self.inode_id, &mut dir_offset, &mut raw_buf, 0);
-        if result <= 0 {
-            return Ok((alloc::string::String::new(), VfsFileType::File, 0, false));
-        }
-        let raw_entry = RamFsDirEntry::read_at(&raw_buf, 0);
-        if raw_entry.node == 0 {
-            return Ok((alloc::string::String::new(), VfsFileType::File, 0, false));
-        }
-        let name_len = raw_entry
-            .name
-            .iter()
-            .position(|&b| b == 0)
-            .unwrap_or(raw_entry.name.len());
-        let name = alloc::string::String::from_utf8_lossy(&raw_entry.name[..name_len]).into_owned();
-        let file_type = VfsFileType::from_u8(raw_entry.file_type).unwrap_or(VfsFileType::File);
-        Ok((name, file_type, raw_entry.node, true))
+    fn readdir(&self, offset: u64) -> KernelResult<(alloc::string::String, VfsFileType, u32, u64)> {
+        let mut ramfs = crate::functions::fs::ramfs_core::RAMFS_DATA.lock();
+        Ok(ramfs_readdir_entry(&mut ramfs, self.inode_id, offset))
     }
 
     fn truncate(&self, size: u64, pwm: u64) -> KernelResult<()> {

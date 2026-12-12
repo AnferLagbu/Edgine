@@ -6,6 +6,7 @@
 use super::super_block::ExfatSuperBlock;
 use crate::functions::fs::KernelError;
 use crate::privileged::egdf::egdf_blk_read_sectors;
+use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 
@@ -15,8 +16,10 @@ pub const DIR_ENTRY_END: u8 = 0x00; // 空目录项 (结束标记)
 pub const DIR_ENTRY_DELETED: u8 = 0xE5; // 已删除
 /// 文件条目类型标记
 pub const DIR_ENTRY_FILE: u8 = 0x85; // 文件条目
-/// 流扩展条目类型 (承载文件名)
-pub const DIR_ENTRY_STREAM: u8 = 0xC0; // 流扩展 (文件名)
+/// 流扩展条目类型 (承载文件名长度/起始簇/数据长度)
+pub const DIR_ENTRY_STREAM: u8 = 0xC0;
+/// 文件名条目类型 (承载 UTF-16 文件名片段)
+pub const DIR_ENTRY_NAME: u8 = 0xC1; // 流扩展 (文件名)
 /// 卷标条目类型标记
 pub const DIR_ENTRY_VOLUME: u8 = 0x81; // 卷标
 /// 分配位图条目类型标记
@@ -30,6 +33,17 @@ pub struct ExfatDirEntry {
     pub entry_type: u8,
     /// 类型相关载荷 (前 31 字节)
     pub data: [u8; 31],
+}
+
+/// 目录中的有效条目 — 已把文件条目、流扩展与文件名条目合并。
+#[derive(Debug, Clone)]
+pub struct ExfatDirItem {
+    /// UTF-16 解码后的文件名
+    pub name: String,
+    /// 起始簇号（目录项的对象标识）
+    pub first_cluster: u32,
+    /// 是否为子目录（目录属性位 0x10）
+    pub is_dir: bool,
 }
 
 impl ExfatDirEntry {
@@ -71,7 +85,8 @@ impl ExfatDirEntry {
     #[must_use]
     pub fn file_attributes(&self) -> u16 {
         if self.is_file() {
-            u16::from_le_bytes([self.data[1], self.data[2]])
+            // 文件条目 byte 4..6; `data[0]` 对应磁盘 byte 1.
+            u16::from_le_bytes([self.data[3], self.data[4]])
         } else {
             0
         }
@@ -81,7 +96,8 @@ impl ExfatDirEntry {
     #[must_use]
     pub fn first_cluster(&self) -> u32 {
         if self.is_file() || self.is_stream() {
-            u32::from_le_bytes([self.data[20], self.data[21], self.data[22], self.data[23]])
+            // 起始簇在磁盘 byte 20..24; `data[0]` 对应磁盘 byte 1.
+            u32::from_le_bytes([self.data[19], self.data[20], self.data[21], self.data[22]])
         } else {
             0
         }
@@ -91,15 +107,16 @@ impl ExfatDirEntry {
     #[must_use]
     pub fn stream_length(&self) -> u64 {
         if self.is_stream() {
+            // 流扩展的 DataLength 在磁盘 byte 24..32.
             u64::from_le_bytes([
-                self.data[4],
-                self.data[5],
-                self.data[6],
-                self.data[7],
-                self.data[8],
-                self.data[9],
-                self.data[10],
-                self.data[11],
+                self.data[23],
+                self.data[24],
+                self.data[25],
+                self.data[26],
+                self.data[27],
+                self.data[28],
+                self.data[29],
+                self.data[30],
             ])
         } else {
             0
@@ -110,19 +127,113 @@ impl ExfatDirEntry {
     #[must_use]
     pub fn valid_length(&self) -> u64 {
         if self.is_file() {
+            // 文件条目的 ValidDataLength 在磁盘 byte 8..16.
             u64::from_le_bytes([
-                self.data[4],
-                self.data[5],
-                self.data[6],
                 self.data[7],
                 self.data[8],
                 self.data[9],
                 self.data[10],
                 self.data[11],
+                self.data[12],
+                self.data[13],
+                self.data[14],
             ])
         } else {
             0
         }
+    }
+
+    /// 解析目录项列表中的有效文件/子目录项。
+    ///
+    /// exFAT 的“文件条目”后面紧跟一条流扩展和若干文件名条目；本函数按
+    /// `SecondaryCount` 成组消费，只输出有完整名称的项。流扩展的
+    /// `NameLength` 单位是 UTF-16 code unit，因此代理对按两个 unit 计数。
+    #[must_use]
+    pub fn parse_items(entries: &[Self]) -> Vec<ExfatDirItem> {
+        let mut items = Vec::new();
+        let mut index = 0usize;
+        while index < entries.len() {
+            let file = entries[index];
+            if !file.is_file() {
+                index += 1;
+                continue;
+            }
+            let secondary = usize::from(file.data[0]);
+            if secondary < 2 {
+                // 至少要有流扩展与一条文件名条目，否则视为损坏条目.
+                index += 1;
+                continue;
+            }
+            let end = index.saturating_add(1 + secondary).min(entries.len());
+            let Some(stream) = entries.get(index + 1).filter(|entry| entry.is_stream()) else {
+                index += 1;
+                continue;
+            };
+            // NameLength 在流扩展磁盘 byte 3；`data[0]` 对应磁盘 byte 1.
+            let name_units = usize::from(stream.data[2]);
+            let name = Self::decode_name(&entries[index + 2..end], name_units);
+            if let Some(name) = name {
+                items.push(ExfatDirItem {
+                    name,
+                    first_cluster: file.first_cluster(),
+                    is_dir: file.file_attributes() & 0x10 != 0,
+                });
+            }
+            index = end.max(index + 1);
+        }
+        items
+    }
+
+    /// 从文件名条目片段解码 UTF-16 名称；长度不足或空名返回 `None`.
+    fn decode_name(entries: &[Self], name_units: usize) -> Option<String> {
+        if name_units == 0 {
+            return None;
+        }
+        let mut units = Vec::with_capacity(name_units);
+        for entry in entries {
+            if entry.entry_type != DIR_ENTRY_NAME {
+                continue;
+            }
+            // 文件名条目磁盘 byte 2..32 是 15 个 UTF-16 code unit.
+            for chunk in entry.data[1..31].as_chunks::<2>().0 {
+                units.push(u16::from_le_bytes(*chunk));
+                if units.len() >= name_units {
+                    break;
+                }
+            }
+            if units.len() >= name_units {
+                break;
+            }
+        }
+        if units.len() < name_units {
+            return None;
+        }
+        let mut name = String::new();
+        let mut index = 0usize;
+        while index < units.len() {
+            let unit = units[index];
+            if (0xD800..=0xDBFF).contains(&unit) {
+                let Some(&low) = units.get(index + 1) else {
+                    name.push(char::REPLACEMENT_CHARACTER);
+                    break;
+                };
+                if !(0xDC00..=0xDFFF).contains(&low) {
+                    name.push(char::REPLACEMENT_CHARACTER);
+                    index += 1;
+                    continue;
+                }
+                let code = 0x10000 + (u32::from(unit) - 0xD800) * 0x400 + (u32::from(low) - 0xDC00);
+                name.push(char::from_u32(code).unwrap_or(char::REPLACEMENT_CHARACTER));
+                index += 2;
+            } else if (0xDC00..=0xDFFF).contains(&unit) {
+                name.push(char::REPLACEMENT_CHARACTER);
+                index += 1;
+            } else {
+                name.push(char::from_u32(u32::from(unit)).unwrap_or(char::REPLACEMENT_CHARACTER));
+                index += 1;
+            }
+        }
+        (!name.is_empty()).then_some(name)
     }
 
     /// 从指定簇读取目录条目
@@ -167,5 +278,86 @@ impl ExfatDirEntry {
         }
 
         Ok(entries)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_entry(entry_type: u8, bytes: &[(usize, u8)]) -> ExfatDirEntry {
+        let mut raw = [0u8; 32];
+        raw[0] = entry_type;
+        for &(offset, value) in bytes {
+            raw[offset] = value;
+        }
+        ExfatDirEntry::from_bytes(&raw).expect("32-byte entry")
+    }
+
+    #[test]
+    fn parses_file_cluster_and_directory_flag_at_spec_offsets() {
+        let file = make_entry(
+            0x85,
+            &[(1, 2), (4, 0x10), (20, 5), (21, 0), (22, 0), (23, 0)],
+        );
+        assert_eq!(file.first_cluster(), 5);
+        assert_eq!(file.file_attributes() & 0x10, 0x10);
+    }
+
+    #[test]
+    fn merges_file_stream_and_name_entries() {
+        let mut file_raw = [0u8; 32];
+        file_raw[0] = 0x85;
+        file_raw[1] = 2; // 文件条目 + 流扩展 + 1 条文件名条目
+        file_raw[20..24].copy_from_slice(&7u32.to_le_bytes());
+        let file = ExfatDirEntry::from_bytes(&file_raw).unwrap();
+
+        let mut stream_raw = [0u8; 32];
+        stream_raw[0] = 0xC0;
+        stream_raw[3] = 3; // 文件名长度 (UTF-16 code unit), 位于磁盘 byte 3
+        let stream = ExfatDirEntry::from_bytes(&stream_raw).unwrap();
+
+        let mut name_raw = [0u8; 32];
+        name_raw[0] = 0xC1;
+        for (index, unit) in "abc".encode_utf16().enumerate() {
+            let offset = 2 + index * 2;
+            name_raw[offset..offset + 2].copy_from_slice(&unit.to_le_bytes());
+        }
+        let name_entry = ExfatDirEntry::from_bytes(&name_raw).unwrap();
+
+        let items = ExfatDirEntry::parse_items(&[file, stream, name_entry]);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].name, "abc");
+        assert_eq!(items[0].first_cluster, 7);
+        assert!(!items[0].is_dir);
+    }
+
+    #[test]
+    fn skips_incomplete_name_entries() {
+        let mut file_raw = [0u8; 32];
+        file_raw[0] = 0x85;
+        file_raw[1] = 2;
+        let file = ExfatDirEntry::from_bytes(&file_raw).unwrap();
+
+        let mut stream_raw = [0u8; 32];
+        stream_raw[0] = 0xC0;
+        stream_raw[3] = 20; // 声明需要两条文件名条目, 这里只给一条
+        let stream = ExfatDirEntry::from_bytes(&stream_raw).unwrap();
+
+        let mut name_raw = [0u8; 32];
+        name_raw[0] = 0xC1;
+        name_raw[2..4].copy_from_slice(&u16::from(b's').to_le_bytes());
+        let name_entry = ExfatDirEntry::from_bytes(&name_raw).unwrap();
+
+        assert!(ExfatDirEntry::parse_items(&[file, stream, name_entry]).is_empty());
+    }
+
+    #[test]
+    fn malformed_secondary_count_does_not_panic() {
+        let mut file_raw = [0u8; 32];
+        file_raw[0] = 0x85;
+        file_raw[1] = 0; // 非法: 没有流扩展/文件名条目
+        let file = ExfatDirEntry::from_bytes(&file_raw).unwrap();
+        assert!(ExfatDirEntry::parse_items(&[file]).is_empty());
     }
 }

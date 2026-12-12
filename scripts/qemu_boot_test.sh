@@ -883,10 +883,11 @@ if [ "$ARCH" = "all" ] || [ "$ARCH" = "x86_64" ]; then
                 fi
             done
             if [ "$lc1c_pass" -eq 8 ] \
+                && grep -aq "\[COMPAT\] APP devfs PASS" "$X64_LOG" \
                 && ! grep -aq "\[COMPAT\] APP .*FAIL" "$X64_LOG"; then
-                ok "[x86_64] busybox 七 applet + 动态 Lua 全量通过 (LC-1-c)"
+                ok "[x86_64] busybox 七 applet + 动态 Lua + devfs 枚举全量通过 (LC-1-c)"
             else
-                warn "[x86_64] busybox applet/Lua 未全量通过: $lc1c_pass/8 (LC-1-c)"
+                warn "[x86_64] busybox applet/Lua/devfs 未全量通过: $lc1c_pass/8 (LC-1-c)"
                 [ "$FAIL_OK" = "0" ] && RESULT=1
             fi
             if ! grep -aq "\[WASM\] FAIL" "$X64_LOG" \
@@ -1227,10 +1228,11 @@ if [ "$ARCH" = "all" ] || [ "$ARCH" = "aarch64" ]; then
                 fi
             done
             if [ "$lc1c_pass" -eq 8 ] \
+                && grep -aq "\[COMPAT\] APP devfs PASS" "$A64_LOG" \
                 && ! grep -aq "\[COMPAT\] APP .*FAIL" "$A64_LOG"; then
-                ok "[aarch64] busybox 七 applet + 动态 Lua 全量通过 (LC-1-c)"
+                ok "[aarch64] busybox 七 applet + 动态 Lua + devfs 枚举全量通过 (LC-1-c)"
             else
-                warn "[aarch64] busybox applet/Lua 未全量通过: $lc1c_pass/8 (LC-1-c)"
+                warn "[aarch64] busybox applet/Lua/devfs 未全量通过: $lc1c_pass/8 (LC-1-c)"
                 [ "$FAIL_OK" = "0" ] && RESULT=1
             fi
             if ! grep -aq "\[WASM\] FAIL" "$A64_LOG" \

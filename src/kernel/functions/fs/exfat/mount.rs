@@ -23,13 +23,18 @@ use crate::functions::fs::inode::Inode;
 pub struct ExfatInode {
     cluster: u32,
     mount_idx: u32,
+    is_dir: bool,
 }
 
 impl ExfatInode {
     /// 由起始簇号与挂载索引构造 exFAT inode。
     #[must_use]
-    pub fn new(cluster: u32, mount_idx: u32) -> Self {
-        Self { cluster, mount_idx }
+    pub fn new(cluster: u32, mount_idx: u32, is_dir: bool) -> Self {
+        Self {
+            cluster,
+            mount_idx,
+            is_dir,
+        }
     }
 }
 
@@ -47,11 +52,16 @@ impl Inode for ExfatInode {
     }
 
     fn stat(&self, _pwm: u64) -> KernelResult<VfsStat> {
+        let file_type = if self.is_dir {
+            crate::functions::fs::VfsFileType::Dir
+        } else {
+            crate::functions::fs::VfsFileType::File
+        };
         Ok(VfsStat {
             node_id: self.cluster,
-            mode: 0o777,
-            perm: 0o777,
-            file_type: 0,
+            mode: if self.is_dir { 0o040_755 } else { 0o100_777 },
+            perm: if self.is_dir { 0o755 } else { 0o777 },
+            file_type: file_type.as_u8(),
             ..VfsStat::default()
         })
     }
@@ -72,7 +82,43 @@ impl Inode for ExfatInode {
     }
 
     fn is_dir(&self) -> bool {
-        false // 简化: exFAT 目录判断需查 FAT 表
+        self.is_dir
+    }
+
+    fn readdir(
+        &self,
+        offset: u64,
+    ) -> KernelResult<(
+        alloc::string::String,
+        crate::functions::fs::VfsFileType,
+        u32,
+        u64,
+    )> {
+        if !self.is_dir {
+            return Err(KernelError::NotADirectory);
+        }
+        let fs_guard = EXFAT_FS.lock();
+        let fs = fs_guard.as_ref().ok_or(KernelError::NotInitialized)?;
+        let entries = fs.list_dir(self.cluster)?;
+        let idx = crate::functions::intcast::usize_from_u64(offset);
+        let Some(item) = entries.get(idx) else {
+            return Ok((
+                alloc::string::String::new(),
+                crate::functions::fs::VfsFileType::File,
+                0,
+                0,
+            ));
+        };
+        Ok((
+            item.name.clone(),
+            if item.is_dir {
+                crate::functions::fs::VfsFileType::Dir
+            } else {
+                crate::functions::fs::VfsFileType::File
+            },
+            item.first_cluster,
+            offset.saturating_add(1),
+        ))
     }
 
     // `set_times` 刻意不覆写: 原覆写直接 `Ok(())` 既不写回也不做事, 对上层
@@ -125,9 +171,9 @@ impl FileSystem for ExfatFileSystem {
         let fs_guard = EXFAT_FS.lock();
         let fs = fs_guard.as_ref().ok_or(KernelError::NotInitialized)?;
 
-        let cluster = fs.lookup_path(rel_path)?;
+        let (cluster, is_dir) = fs.lookup_path(rel_path)?;
 
-        Ok(alloc::sync::Arc::new(ExfatInode::new(cluster, 0)))
+        Ok(alloc::sync::Arc::new(ExfatInode::new(cluster, 0, is_dir)))
     }
 
     fn fs_close(&self, _handle: u32) -> KernelResult<()> {
@@ -164,11 +210,11 @@ impl FileSystem for ExfatFileSystem {
         let fs_guard = EXFAT_FS.lock();
         let fs = fs_guard.as_ref().ok_or(KernelError::NotInitialized)?;
 
-        let cluster = fs.lookup_path(rel_path)?;
+        let (cluster, is_dir) = fs.lookup_path(rel_path)?;
 
         Ok(VfsStat {
             node_id: cluster,
-            mode: 0o777,
+            mode: if is_dir { 0o040_755 } else { 0o100_777 },
             uid: 0,
             gid: 0,
             size: 0,
@@ -177,8 +223,12 @@ impl FileSystem for ExfatFileSystem {
             ctime: 0,
             owner_pwm: 0,
             group_pwm: 0,
-            perm: 0o777,
-            file_type: 0,
+            perm: if is_dir { 0o755 } else { 0o777 },
+            file_type: if is_dir {
+                crate::functions::fs::VfsFileType::Dir.as_u8()
+            } else {
+                crate::functions::fs::VfsFileType::File.as_u8()
+            },
             sensitivity: 0,
         })
     }
@@ -217,17 +267,19 @@ impl FileSystem for ExfatFileSystem {
         let fs_guard = EXFAT_FS.lock();
         let fs = fs_guard.as_ref().ok_or(KernelError::NotInitialized)?;
 
-        let entries = fs.read_dir_entries(handle)?;
+        let entries = fs.list_dir(handle)?;
         let idx = crate::functions::intcast::usize_from_u64(offset);
-
-        if idx >= entries.len() {
+        let Some(item) = entries.get(idx) else {
             return Ok(false);
-        }
+        };
 
-        let ext2_entry = &entries[idx];
-        entry.node = crate::functions::intcast::low_u32_from_usize(idx);
-        entry.file_type = u8::from(ext2_entry.file_attributes() & 0x10 != 0);
-        entry.set_name(&alloc::format!("entry_{idx}"));
+        entry.node = item.first_cluster;
+        entry.file_type = if item.is_dir {
+            crate::functions::fs::VfsFileType::Dir.as_u8()
+        } else {
+            crate::functions::fs::VfsFileType::File.as_u8()
+        };
+        entry.set_name(&item.name);
 
         Ok(true)
     }
@@ -250,7 +302,9 @@ impl FileSystem for ExfatFileSystem {
         inode_id: u32,
         mount_idx: u32,
     ) -> Option<alloc::sync::Arc<dyn crate::functions::fs::inode::Inode>> {
-        Some(alloc::sync::Arc::new(ExfatInode::new(inode_id, mount_idx)))
+        Some(alloc::sync::Arc::new(ExfatInode::new(
+            inode_id, mount_idx, false,
+        )))
     }
 }
 

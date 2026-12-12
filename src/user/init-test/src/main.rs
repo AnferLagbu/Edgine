@@ -3366,6 +3366,7 @@ const LC1C_NESTED: &[u8] = b"/tmp/lc1c/sub/nested.txt\0";
 const LC1C_COPY: &[u8] = b"/tmp/lc1c/copy.txt\0";
 const LC1C_SH_OUT: &[u8] = b"/tmp/lc1c/sh.out\0";
 const LC1C_LS_OUT: &[u8] = b"/tmp/lc1c/ls.out\0";
+const LC1C_DEV_LS_OUT: &[u8] = b"/tmp/lc1c/devls.out\0";
 const LC1C_GREP_OUT: &[u8] = b"/tmp/lc1c/grep.out\0";
 const LC1C_SED_OUT: &[u8] = b"/tmp/lc1c/sed.out\0";
 const LC1C_AWK_OUT: &[u8] = b"/tmp/lc1c/awk.out\0";
@@ -3521,6 +3522,23 @@ fn lc1c_setup() -> bool {
     lc1c_write(LC1C_INPUT, b"alpha\nbeta\ngamma\n") && lc1c_write(LC1C_NESTED, b"nested\n")
 }
 
+/// devfs 端到端枚举: 生产 `/dev` 必须能列出标准设备.
+fn lc1c_devfs_probe() {
+    let dev_ls_argv = [
+        lc1c_arg(LC1C_BUSYBOX),
+        lc1c_arg(b"ls\0"),
+        lc1c_arg(b"-1\0"),
+        lc1c_arg(b"/dev\0"),
+        core::ptr::null(),
+    ];
+    let status = lc1c_run(LC1C_BUSYBOX, &dev_ls_argv, Some(LC1C_DEV_LS_OUT));
+    let ok = status == 0
+        && lc1c_file_contains(LC1C_DEV_LS_OUT, b"null")
+        && lc1c_file_contains(LC1C_DEV_LS_OUT, b"console")
+        && lc1c_file_contains(LC1C_DEV_LS_OUT, b"tty");
+    lc1c_finish("devfs", status, ok, Some(LC1C_DEV_LS_OUT));
+}
+
 fn lc1c_applet_probe() {
     if !file_present(LC1C_BUSYBOX) || !file_present(LC1C_LUA) {
         println("[COMPAT] APP setup FAIL: carrier missing");
@@ -3558,6 +3576,8 @@ fn lc1c_applet_probe() {
         && lc1c_file_contains(LC1C_LS_OUT, b"sub")
         && lc1c_file_has_nonzero_ino(LC1C_LS_OUT);
     lc1c_finish("ls", status, ok, Some(LC1C_LS_OUT));
+
+    lc1c_devfs_probe();
 
     // 3. cp: 文件复制，复制结果逐字节等于源.
     let cp_argv = [

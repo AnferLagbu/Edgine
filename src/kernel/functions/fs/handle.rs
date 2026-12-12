@@ -629,8 +629,8 @@ pub extern "C" fn vfs_readdir_internal(fd: u32, entry: *mut VfsDirEntry) -> i32 
         };
 
         match inode.readdir(offset) {
-            Ok((name, file_type, node, has_more)) => {
-                if !has_more {
+            Ok((name, file_type, node, next_offset)) => {
+                if next_offset == 0 {
                     return 0;
                 }
                 let mut dir_entry = VfsDirEntry::default();
@@ -641,10 +641,7 @@ pub extern "C" fn vfs_readdir_internal(fd: u32, entry: *mut VfsDirEntry) -> i32 
                 if !crate::privileged::userptr::write_struct_to_user(entry as u64, &dir_entry) {
                     return -1;
                 }
-                let new_offset = offset
-                    + core::mem::size_of::<crate::functions::fs::ramfs_core::RamFsDirEntry>()
-                        as u64;
-                open_file.set_offset(new_offset);
+                open_file.set_offset(next_offset);
                 1
             }
             Err(_) => -1,
@@ -663,7 +660,8 @@ pub extern "C" fn vfs_readdir_internal(fd: u32, entry: *mut VfsDirEntry) -> i32 
 /// 每条记录 8 字节对齐，并在 `count` 用尽时返回已写字节数。
 ///
 /// `d_ino` 取自 `Inode::readdir` 返回的节点号；无稳定节点号的文件系统
-/// 按 trait 约定返回 0，此时等价于 Linux 的“未知 inode”。
+/// 按 trait 约定返回 0，此时等价于 Linux 的“未知 inode”。游标也由
+/// `Inode::readdir` 返回，VFS 不再假设固定结构步长。
 pub fn vfs_readdir_linux(fd: u32, buf_ptr: u64, count: u64) -> i64 {
     const EINVAL: i64 = -22;
     const EFAULT: i64 = -14;
@@ -688,7 +686,7 @@ pub fn vfs_readdir_linux(fd: u32, buf_ptr: u64, count: u64) -> i64 {
                 let offset = open_file.get_offset();
                 let inode = open_file.as_inode()?;
                 match inode.readdir(offset) {
-                    Ok((name, file_type, node, true)) => {
+                    Ok((name, file_type, node, next_offset)) if next_offset != 0 => {
                         let reclen = (19 + name.len() + 1 + 7) & !7;
                         if reclen > MAX_RECORD {
                             record_too_long = true;
@@ -698,11 +696,8 @@ pub fn vfs_readdir_linux(fd: u32, buf_ptr: u64, count: u64) -> i64 {
                             buffer_full = true;
                             return None;
                         }
-                        let next = offset
-                            + core::mem::size_of::<crate::functions::fs::ramfs_core::RamFsDirEntry>(
-                            ) as u64;
-                        open_file.set_offset(next);
-                        Some((name, file_type, node, next, reclen))
+                        open_file.set_offset(next_offset);
+                        Some((name, file_type, node, next_offset, reclen))
                     }
                     _ => None,
                 }

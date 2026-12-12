@@ -97,6 +97,16 @@ impl Inode for TmpFsInode {
         idx < fs.inner.nodes.len() && fs.inner.nodes[idx].file_type == VfsFileType::Dir.as_u8()
     }
 
+    fn readdir(&self, offset: u64) -> KernelResult<(alloc::string::String, VfsFileType, u32, u64)> {
+        let mut fs = TMPFS_DATA.lock();
+        fs.ensure_mounted()?;
+        Ok(crate::functions::fs::inode::ramfs_readdir_entry(
+            &mut fs.inner,
+            self.node_id,
+            offset,
+        ))
+    }
+
     fn set_times(&self, _atime: u64, _mtime: u64, _pwm: u64) -> KernelResult<()> {
         // TmpFS: 内存文件系统, 无持久时间戳
         Ok(())

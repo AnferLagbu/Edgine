@@ -101,6 +101,35 @@ impl Inode for Ext2Inode {
         false
     }
 
+    fn readdir(
+        &self,
+        offset: u64,
+    ) -> KernelResult<(
+        alloc::string::String,
+        crate::functions::fs::VfsFileType,
+        u32,
+        u64,
+    )> {
+        let mut fs_guard = EXT2_FS.lock();
+        let fs = fs_guard.as_mut().ok_or(KernelError::NotInitialized)?;
+        let entries = fs.read_dir(self.inode_num)?;
+        let idx = crate::functions::intcast::usize_from_u64(offset);
+        let Some(entry) = entries.get(idx) else {
+            return Ok((
+                alloc::string::String::new(),
+                crate::functions::fs::VfsFileType::File,
+                0,
+                0,
+            ));
+        };
+        Ok((
+            alloc::string::String::from(entry.get_name()),
+            entry.vfs_file_type(),
+            entry.inode,
+            offset.saturating_add(1),
+        ))
+    }
+
     /// ext2 磁盘 inode 时间戳写回
     ///
     /// `atime` / `mtime` 为 `u64::MAX` 时表示该字段不修改 (utimensat 的
@@ -357,7 +386,7 @@ impl FileSystem for Ext2FileSystem {
 
         let ext2_entry = &entries[idx];
         entry.node = ext2_entry.inode;
-        entry.file_type = ext2_entry.file_type;
+        entry.file_type = ext2_entry.vfs_file_type().as_u8();
         entry.set_name(ext2_entry.get_name());
 
         Ok(true)

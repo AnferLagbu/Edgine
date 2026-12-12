@@ -699,6 +699,8 @@ pub struct DevFsInode {
     mount_idx: u32,
     /// 打开 `/dev/tty`/`/dev/console` 时锁定的 VT; 最后 close/drop 归还.
     vt_ref: Option<u8>,
+    /// 是否为 devfs 挂载根目录 (`/dev` 自身).
+    is_dir: bool,
 }
 
 impl DevFsInode {
@@ -709,6 +711,18 @@ impl DevFsInode {
             dev_type,
             mount_idx,
             vt_ref: None,
+            is_dir: false,
+        }
+    }
+
+    /// 构造 devfs 目录 Inode — 只用于挂载根 `/dev`。
+    #[must_use]
+    pub fn new_dir(mount_idx: u32) -> Self {
+        Self {
+            dev_type: 0,
+            mount_idx,
+            vt_ref: None,
+            is_dir: true,
         }
     }
 
@@ -747,6 +761,7 @@ impl DevFsInode {
             dev_type,
             mount_idx,
             vt_ref,
+            is_dir: false,
         })
     }
 }
@@ -774,10 +789,19 @@ impl Inode for DevFsInode {
     }
 
     fn stat(&self, _pwm: u64) -> KernelResult<VfsStat> {
+        if self.is_dir {
+            return Ok(VfsStat {
+                node_id: 1,
+                mode: 0o040_755,
+                file_type: VfsFileType::Dir.as_u8(),
+                perm: 0o755,
+                ..VfsStat::default()
+            });
+        }
         Ok(VfsStat {
             node_id: u32::from(self.dev_type),
             mode: 0o20666,
-            file_type: crate::privileged::fs::VfsFileType::Dev.as_u8(),
+            file_type: VfsFileType::Dev.as_u8(),
             perm: 0o666,
             ..VfsStat::default()
         })
@@ -797,7 +821,28 @@ impl Inode for DevFsInode {
     }
 
     fn is_dir(&self) -> bool {
-        false
+        self.is_dir
+    }
+
+    fn readdir(&self, offset: u64) -> KernelResult<(alloc::string::String, VfsFileType, u32, u64)> {
+        if !self.is_dir {
+            return Err(KernelError::NotADirectory);
+        }
+        let idx = crate::functions::intcast::usize_from_u64(offset);
+        let Some((raw_name, dev_type)) = DEVFS_DATA.readdir(idx) else {
+            return Ok((alloc::string::String::new(), VfsFileType::File, 0, 0));
+        };
+        let end = raw_name
+            .iter()
+            .position(|&b| b == 0)
+            .unwrap_or(raw_name.len());
+        let name = alloc::string::String::from_utf8_lossy(&raw_name[..end]).into_owned();
+        Ok((
+            name,
+            VfsFileType::Dev,
+            u32::from(dev_type),
+            offset.saturating_add(1),
+        ))
     }
 
     fn is_terminal(&self) -> bool {
@@ -826,7 +871,11 @@ impl Inode for DevFsInode {
     }
 
     fn node_id(&self) -> u32 {
-        u32::from(self.dev_type)
+        if self.is_dir {
+            1
+        } else {
+            u32::from(self.dev_type)
+        }
     }
 
     fn mount_idx(&self) -> u32 {
@@ -839,7 +888,7 @@ impl Inode for DevFsInode {
 // ============================================================================
 
 use crate::functions::fs::{
-    FileSystem, KernelError, KernelResult, SubjectId, VfsDirEntry, VfsStat,
+    FileSystem, KernelError, KernelResult, SubjectId, VfsDirEntry, VfsFileType, VfsStat,
 };
 
 impl FileSystem for DevfsData {
@@ -865,6 +914,9 @@ impl FileSystem for DevfsData {
         _flags: u32,
         _subject: SubjectId,
     ) -> KernelResult<Arc<dyn Inode>> {
+        if rel_path == "/" || rel_path.is_empty() {
+            return Ok(Arc::new(DevFsInode::new_dir(0)));
+        }
         match self.open(rel_path) {
             // Linux `tty_open`: 没有控制终端 (或控制终端那块屏已被回收) 时,
             // `/dev/tty` 一律 `ENXIO` —— 不换成"当前 active"这块屏.
@@ -915,9 +967,18 @@ impl FileSystem for DevfsData {
     }
 
     fn fs_stat(&self, rel_path: &str, _subject: SubjectId) -> KernelResult<VfsStat> {
+        if rel_path == "/" || rel_path.is_empty() {
+            return Ok(VfsStat {
+                node_id: 1,
+                mode: 0o040_755,
+                file_type: VfsFileType::Dir.as_u8(),
+                perm: 0o755,
+                ..VfsStat::default()
+            });
+        }
         match self.open(rel_path) {
-            Some((index, dev_type)) => Ok(VfsStat {
-                node_id: index,
+            Some((_index, dev_type)) => Ok(VfsStat {
+                node_id: u32::from(dev_type),
                 mode: 0o20666, // 字符设备, rw-rw-rw-
                 size: 0,
                 uid: 0,
@@ -928,7 +989,7 @@ impl FileSystem for DevfsData {
                 owner_pwm: 0,
                 group_pwm: 0,
                 perm: 0o666,
-                file_type: dev_type,
+                file_type: VfsFileType::Dev.as_u8(),
                 sensitivity: 0,
             }),
             None => Err(KernelError::FileNotFound),
@@ -976,8 +1037,8 @@ impl FileSystem for DevfsData {
                 entry.name[..len].copy_from_slice(&raw_name[..len]);
                 // 剩余部分填零
                 entry.name[len..].fill(0);
-                entry.file_type = dev_type;
-                entry.node = crate::functions::intcast::low_u32_from_u64(offset);
+                entry.file_type = VfsFileType::Dev.as_u8();
+                entry.node = u32::from(dev_type);
                 Ok(true)
             }
             None => Ok(false),
@@ -1155,6 +1216,26 @@ mod tests {
         for name in ["null", "zero", "console", "tty", "sgeg"] {
             assert!(g.open(name).is_ok(), "global devfs should open {name}");
         }
+    }
+
+    #[test]
+    fn test_devfs_dir_inode_shape() {
+        let inode = DevFsInode::new_dir(0);
+        assert!(inode.is_dir());
+        let stat = inode.stat(0).expect("dir stat");
+        assert_eq!(stat.node_id, 1);
+        assert_eq!(stat.file_type, VfsFileType::Dir.as_u8());
+        assert_eq!(stat.mode, 0o040_755);
+        assert_eq!(stat.perm, 0o755);
+    }
+
+    #[test]
+    fn test_devfs_device_inode_is_not_dir() {
+        let inode = DevFsInode::new(DevKind::Null as u8, 0);
+        assert!(!inode.is_dir());
+        let stat = inode.stat(0).expect("device stat");
+        assert_eq!(stat.file_type, VfsFileType::Dev.as_u8());
+        assert_eq!(stat.node_id, u32::from(DevKind::Null as u8));
     }
 }
 
