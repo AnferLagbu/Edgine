@@ -682,13 +682,7 @@ impl ProcfsData {
             Self::write_str(buf, &mut pos, "\nVendor: ");
             Self::write_str(buf, &mut pos, info.vendor.name());
             Self::write_str(buf, &mut pos, "\nCores: ");
-            let cores = info.topology.physical_cores;
-            if cores >= 10 {
-                buf[pos] = (cores / 10) + b'0';
-                pos += 1;
-            }
-            buf[pos] = (cores % 10) + b'0';
-            pos += 1;
+            Self::write_u64(buf, &mut pos, u64::from(info.topology.physical_cores));
             Self::write_str(buf, &mut pos, "\n");
         } else {
             let info = b"CPU: x86_64 (Unknown)\nVendor: N/A\nCores: 1\n";
@@ -817,6 +811,10 @@ impl ProcfsData {
     /// 读取进程命令行 /proc/[pid]/cmdline
     fn read_process_cmdline(pid: u32, buf: &mut [u8]) -> i32 {
         use crate::privileged::proc::api::process_with;
+
+        if buf.is_empty() {
+            return 0;
+        }
 
         let result = process_with(pid, |proc| {
             let name_guard = proc.name.lock();

@@ -7,9 +7,9 @@
 ### 背景
 
 - **实现已存在但未接入 VFS**
-  - 描述：`src/kernel/functions/fs/procfs_core.rs` 维护 `ProcfsData` 条目表与 `/proc` 文本渲染；`src/kernel/functions/fs/procfs.rs` 提供 `SafeProcFs` 安全代理、`init_global()` 与 `add_process()` / `remove_process()`。全仓没有 `impl FileSystem for ProcFs`，`FsType` 也没有 `ProcFs`，`install_filesystem_registry()` 只登记 7 个后端；用户态 `mount("procfs")` 当前返回 `ENOTSUP`。
+  - 描述：`src/kernel/functions/fs/procfs_core.rs` 维护 `ProcfsData` 条目表与 `/proc` 文本渲染；`src/kernel/functions/fs/procfs.rs` 提供 `SafeProcFs` 安全代理、`init_global()` 与 `add_process()` / `remove_process()`。本条为 PF-0 基线：当时全仓没有 `impl FileSystem for ProcFs`，`FsType` 也没有 `ProcFs`，`install_filesystem_registry()` 只登记 7 个后端；PF-1 已补适配层并把 `procfs` 登记为第 8 个后端。
   - 方案：保留现有渲染函数与安全代理，新增 VFS 适配层，不把 procfs 逻辑重写一遍。
-  - 状态：[]
+  - 状态：[X]
 
 - **条目模型是扁平表**
   - 描述：`ProcfsData::mount()` 只填充 10 个条目，`read()` 支持的名字多于已登记条目；`sys/cpu` 等名字以带 `/` 的整串存储，`readdir()` 会把整串当成根目录的一项，而不是一棵树。
@@ -85,6 +85,8 @@
 | 30 | `/fs/dcache` | File | 3 | `read_dcache` | 有读取分支，未登记 |
 | 31 | `/fs/egfs` | File | 3 | `read_egfs` | 有读取分支，未登记 |
 
+> 上表是 PF-0 基线快照。PF-1 已实现根、`/sys`、`/fs` 两个一级目录与根下 8 个静态文件；`/sys`、`/fs` 的子项与其余节点仍按 PF-2 补入。
+
 动态 PID 节点（不占静态表，节点号高位标记）：
 
 | 节点号 | 路径 | 类型 | 读取函数 | 说明 |
@@ -117,7 +119,7 @@
     - `readdir` 按 `(name, type, inode, next_offset)` 返回直接子项；静态文件 `inode` 用上表固定节点号，不使用数组下标。目录 `d_type=Dir`，文件 `d_type=File`。
     - `stat` 文件用 `0o100444`、目录用 `0o040555`；动态内容 `size` 暂置 0 并在文档注明“不提供可靠 size”，不伪造长度。
     - `fs_write` / `Inode::write` / `truncate` 返回 `ReadOnlyFilesystem`；`fs_create` / `mkdir` / `unlink` / `rmdir` / `rename` 返回 `ReadOnlyFilesystem` 或 `NotSupported`；`fs_readdir` 作为 trait 必填项返回 `NotSupported`，真实目录枚举走 `Inode::readdir`。
-  - 状态：[]
+  - 状态：[X]
 
 - **PF-2：静态目录树与条目补全**
   - 描述：把扁平名称改成真实父子树，补齐已实现但未登记的只读条目。
@@ -163,10 +165,10 @@
 
 ### 待办
 
-- **PF-1 开工前置**
-  - 描述：PF-0 已给出静态节点表、PID 节点编码、容量与重复挂载决策；PF-1 尚未动代码。
-  - 方案：先实现 `FsType::ProcFs`、注册表登记与 `ProcFs` 的静态根/文件读取，再接 `mount`；进程条目留到 PF-3，避免一次改太多。
-  - 状态：[]
+- **PF-1 收口记录**
+  - 描述：新增 `src/kernel/functions/fs/procfs_vfs.rs`，实现 `ProcFs` / `ProcfsInode` 与 11 项 PF-1 静态节点表；`FsType` 增加 `ProcFs`，注册表登记为第 8 个后端。PF-1 的 `/sys`、`/fs` 只到一级空目录，子项与 `sys/cpu` 等条目留 PF-2；PID 条目留 PF-3。
+  - 方案：`fs_mount` 首次填遗留条目表并置幂等标记，重复挂载不清表；`fs_open` / `fs_stat` 未挂载返回 `NotInitialized`；`Inode::read` 按 `offset` 切片，零长度直接返回 0；`stat` 使用固定节点号与只读权限位。新增内核单测、host-tests 适配层测试与真实 `vfs_mount_safe` 挂载链测试；七门槛全绿。
+  - 状态：[X]
 
 ### 决策记录
 

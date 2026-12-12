@@ -64,6 +64,8 @@ pub mod pipe_fd;
 pub mod poll_wait;
 pub mod procfs;
 pub mod procfs_core;
+/// procfs 的 VFS 适配层（FileSystem / Inode / 静态节点表）
+pub mod procfs_vfs;
 pub mod ramfs;
 /// ramfs 核心实现 (RamFsData / RamFsFileSystem / ramfs_fs)
 pub mod ramfs_core;
@@ -279,6 +281,9 @@ fn install_filesystem_registry() {
                 "exfat",
                 &crate::functions::fs::exfat::mount::ExfatFileSystem,
             )
+            .is_ok()
+        && registry
+            .register_filesystem("procfs", &crate::functions::fs::procfs_vfs::PROCFS_FS)
             .is_ok()
     {
         // 重复 init 时安装失败 (表已存在) — 幂等, 保留原表

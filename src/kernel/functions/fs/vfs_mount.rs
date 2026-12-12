@@ -88,6 +88,7 @@ pub extern "C" fn vfs_mount_internal(path: *const u8, fs_name: *const u8) -> i32
         | FsType::OverlayFs
         | FsType::Ext2
         | FsType::ExFat
+        | FsType::ProcFs
         | FsType::Unknown => {}
     }
 

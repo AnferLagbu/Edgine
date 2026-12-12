@@ -157,6 +157,8 @@ pub enum FsType {
     TmpFs,
     /// 叠加文件系统
     OverlayFs,
+    /// procfs 伪文件系统
+    ProcFs,
     /// 未知/未识别类型
     Unknown,
 }
@@ -173,6 +175,7 @@ impl FsType {
             "exfat" => Self::ExFat,
             "tmpfs" => Self::TmpFs,
             "overlay" => Self::OverlayFs,
+            "procfs" => Self::ProcFs,
             _ => Self::Unknown,
         }
     }
@@ -188,6 +191,7 @@ impl FsType {
             Self::ExFat => "exfat",
             Self::TmpFs => "tmpfs",
             Self::OverlayFs => "overlay",
+            Self::ProcFs => "procfs",
             Self::Unknown => "unknown",
         }
     }
@@ -831,6 +835,7 @@ mod tests {
     fn fstype_from_name() {
         assert_eq!(FsType::from_name("ramfs"), FsType::RamFs, "ramfs");
         assert_eq!(FsType::from_name("egfs"), FsType::Egfs, "egfs");
+        assert_eq!(FsType::from_name("procfs"), FsType::ProcFs, "procfs");
         assert_eq!(FsType::from_name("ext4"), FsType::Unknown, "未知名称");
     }
 
@@ -838,6 +843,7 @@ mod tests {
     fn fstype_as_str() {
         assert_eq!(FsType::RamFs.as_str(), "ramfs", "RamFs 回写");
         assert_eq!(FsType::Egfs.as_str(), "egfs", "Egfs 回写");
+        assert_eq!(FsType::ProcFs.as_str(), "procfs", "ProcFs 回写");
         assert_eq!(FsType::Unknown.as_str(), "unknown", "Unknown 回写");
     }
 
