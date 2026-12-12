@@ -861,6 +861,17 @@ if [ "$ARCH" = "all" ] || [ "$ARCH" = "x86_64" ]; then
                 warn "[x86_64] 动态 musl pthread 探针未通过 (LC-1-a)"
                 [ "$FAIL_OK" = "0" ] && RESULT=1
             fi
+            # LC-1-b: 真实 musl 动态 dlopen 探针. 子进程必须打印 COMPAT PASS,
+            # 父进程必须打印 MUSL DLOPEN PASS; 任一 FAIL 一律阻断.
+            if grep -aq "\[COMPAT\] MUSL DLOPEN PASS" "$X64_LOG" \
+                && grep -aq "\[MUSL\] DLOPEN PASS" "$X64_LOG" \
+                && ! grep -aq "\[COMPAT\] MUSL DLOPEN FAIL" "$X64_LOG" \
+                && ! grep -aq "\[MUSL\] DLOPEN FAIL" "$X64_LOG"; then
+                ok "[x86_64] 动态 musl dlopen/dlsym/dlclose/重装载通过 (LC-1-b)"
+            else
+                warn "[x86_64] 动态 musl dlopen 探针未通过 (LC-1-b)"
+                [ "$FAIL_OK" = "0" ] && RESULT=1
+            fi
             if ! grep -aq "\[WASM\] FAIL" "$X64_LOG" \
                 && { grep -aq "\[WASM\] SKIP:" "$X64_LOG" || grep -aq "\[WASM\] PASS:" "$X64_LOG"; }; then
                 ok "[x86_64] wasm 探针载体态合规 (SKIP/PASS, 无 FAIL) (W-7)"
@@ -1179,6 +1190,16 @@ if [ "$ARCH" = "all" ] || [ "$ARCH" = "aarch64" ]; then
                 ok "[aarch64] 动态 musl pthread create/join/TLS/mutex/detach/栈边界通过 (LC-1-a)"
             else
                 warn "[aarch64] 动态 musl pthread 探针未通过 (LC-1-a)"
+                [ "$FAIL_OK" = "0" ] && RESULT=1
+            fi
+            # LC-1-b: 与 x86_64 同口径，必须真实观察到两条 PASS 才放行。
+            if grep -aq "\[COMPAT\] MUSL DLOPEN PASS" "$A64_LOG" \
+                && grep -aq "\[MUSL\] DLOPEN PASS" "$A64_LOG" \
+                && ! grep -aq "\[COMPAT\] MUSL DLOPEN FAIL" "$A64_LOG" \
+                && ! grep -aq "\[MUSL\] DLOPEN FAIL" "$A64_LOG"; then
+                ok "[aarch64] 动态 musl dlopen/dlsym/dlclose/重装载通过 (LC-1-b)"
+            else
+                warn "[aarch64] 动态 musl dlopen 探针未通过 (LC-1-b)"
                 [ "$FAIL_OK" = "0" ] && RESULT=1
             fi
             if ! grep -aq "\[WASM\] FAIL" "$A64_LOG" \

@@ -1,6 +1,6 @@
 # Linux 用户态兼容矩阵与维护
 
-> 本册承接 `docs/plan/dynamic-linker-project.md` 的 T7/D7 收口结果，不重开 T7/D7。目标是把“hello / busybox / 定向探针能跑”推进到“真实 musl/glibc 用户态程序能跑”，并把兼容深度按真实消费者逐项补齐。本册施工条目均未开工。
+> 本册承接 `docs/plan/dynamic-linker-project.md` 的 T7/D7 收口结果，不重开 T7/D7。目标是把“hello / busybox / 定向探针能跑”推进到“真实 musl/glibc 用户态程序能跑”，并把兼容深度按真实消费者逐项补齐。本册按条目状态逐项推进，`[]` 为未开工，`[X]` 为已收口。
 
 ## 0. 边界与口径
 
@@ -50,7 +50,7 @@
 | `epoll_wait` 正超时 | 带有限超时的事件循环立刻超时 | `timeout > 0` 直接返回 0，只有 `-1` 真阻塞 |
 | `select` ABI | `select` 的 `nfds/fd_set/timeout` 参数被按 `poll` 解释 | `SYS_SELECT` 的 dispatch 直接把 `a0/a1/a2` 传给 `poll_syscall` |
 | `pselect6` | 真实 libc 的 `select` 包装可能直接落 `ENOSYS` | 只有 `SYS_PSELECT6` 常量，dispatch 表无入口 |
-| musl pthread/dlopen | musl 真实多线程/动态插件未验收 | 仍是 `dynamic-linker-project.md` 的可选加分项，未作为门槛 |
+| musl pthread/dlopen | musl 真实多线程/动态插件未验收 | `LC-1-a` 已收口 pthread；`LC-1-b` 已收口单级 `.so` dlopen；真实 applet/多库仍由 `LC-1-c`/`LC-1-d` 承担 |
 | glibc 静态 | 静态 glibc 的 TLS/brk/stdio 未单独验证 | 当前 glibc 夹具全是动态链路 |
 | glibc 多库/dlopen 广度 | 只覆盖固定 loader + libc + 一个 `.so` | 无 `RTLD_GLOBAL`、构造/析构、TLS 卸载、多级 `NEEDED` |
 | glibc 真实应用 | 只有定向探针 | 无 coreutils/bash/python 级载荷 |
@@ -126,8 +126,8 @@
 - **`LC-1-b` musl dlopen**
   - 描述：用 musl 编译主程序与独立 `libdlprobe.so`，覆盖 `dlopen(RTLD_NOW|RTLD_LOCAL)`、`dlsym`、缺失符号、`dlclose`、重新装载。
   - 方案：共享对象放在 rootfs 的固定路径；主程序通过 `PT_INTERP=/lib/ld-musl-*.so.1` 启动；串口输出 `[COMPAT] MUSL DLOPEN PASS`。
-  - 状态：[]
-  - 详情：先覆盖单级依赖；多级 `NEEDED` 与 `RTLD_GLOBAL` 留给 `LC-2` 的 glibc 广度，不在 musl 首轮扩大。
+  - 状态：[X]
+  - 详情：① 夹具源码 `scripts/fixtures/dynamic-musl-{x86_64,aarch64}/musl_dlopen.c` 与 `libdlprobe.c`；主程序 `PT_INTERP=/lib/ld-musl-*.so.1`、`NEEDED=libc.musl-*.so.1`，固定装载 `/lib/libdlprobe.so`；共享对象为 ET_DYN、`SONAME=libdlprobe.so`，只有单级 `NEEDED=libc.musl-*.so.1`，导出 `probe_counter`/`probe_add`/`probe_get`/`probe_strlen`，其中 `probe_strlen` 实际调用 libc `strlen`。② 构建脚本 `scripts/fixtures/build_musl_dlopen.sh` 用 Zig 0.13 的 musl 头文件/crt 编译，再手工 `ld.lld -pie --dynamic-linker` 链接现有 Alpine loader/libc；夹具哈希：x86_64 `musl_dlopen` `34de330b237c7b71f5500dfc2352250b05dd8d9e5526d4535b0e102a5d51e413`、`libdlprobe.so` `a7e36d6ab602034cabfae20ddf9fa826c93d3316894e008d8ce8efb1d28f9487`，aarch64 `musl_dlopen` `04251cba30015ccdc7870f70d11ee17b63bded5f8de8cc8ab5122c38208b0fe8`、`libdlprobe.so` `83b7be5b69fa21ea39c514135f4f93cf478961106c8c4f5b4cf6a672fa65de91`。③ init 新增 `musl_dlopen_probe()`，`execve` 后按 `wait_pid_status` 收割，成功打印 `[MUSL] DLOPEN PASS`；`Makefile` 与 `scripts/make_initramfs_cpio.py` 接线 `bin/musl_dlopen` 与 `lib/libdlprobe.so`；`qemu_boot_test.sh` 双架构各加 fail-closed 断言，要求 `[COMPAT] MUSL DLOPEN PASS` 与 `[MUSL] DLOPEN PASS` 同时出现，任一 `FAIL` 即红。④ **实测语义**：Alpine musl 1.2.5 的 `dlclose` 是兼容性 no-op（返回 0 但不卸载映射），因此重装载后 `probe_counter` 保持 12；探针按真实语义断言，不把 glibc 的“卸载后重新初始化”外推到 musl。多级 `NEEDED` 与 `RTLD_GLOBAL` 留给 `LC-2`。⑤ 验证：`./ci/build.sh all`（6/0）、`ci/audit.sh full`（RC=0）、`make test-host`、`make test-kernel-host`（771 项）、`./scripts/qemu_boot_test.sh all`（2/2，双架构 LC-1-b 均绿）、`make -f Makefile.ci ci-rustdoc` 全绿。
 
 - **`LC-1-c` Alpine 多 applet/多应用**
   - 描述：在 Alpine minirootfs 中运行一组真实 busybox applet 与至少一个独立动态程序，验证 VFS、进程、信号、管道、目录遍历的组合路径。
@@ -212,7 +212,7 @@
 | `LC-0-5` | `select` fd_set 边界 | `nfds` 跨 64 位边界仍正确；空集合纯超时正确 |
 | `LC-0-6` | `pselect6` 掩码 | 等待期间掩码生效，返回后恢复；`ENOSYS` 消失 |
 | `LC-1-1` | musl pthread | create/join/TLS/mutex/detach 全通过，双架构 `[COMPAT]` 标记 |
-| `LC-1-2` | musl dlopen | 单级 `.so` 装载、`dlsym`、缺失符号、卸载/重载全通过 |
+| `LC-1-2` | musl dlopen | 单级 `.so` 装载、`dlsym`、缺失符号、`dlclose` 调用与重装载全通过（musl `dlclose` 实测为 no-op） |
 | `LC-1-3` | Alpine applet 组 | 七类 applet + 一个独立动态程序全部完成真实任务 |
 | `LC-1-4` | musl 多库链 | 一级/二级 `NEEDED` 解析成功；`LD_LIBRARY_PATH` 覆盖生效 |
 | `LC-2-1` | 静态 glibc | 不经过 loader 的 TLS/brk/stdio/getrandom 路径通过 |

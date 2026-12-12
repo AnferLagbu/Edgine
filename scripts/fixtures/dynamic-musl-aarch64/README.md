@@ -37,3 +37,16 @@ qemu-aarch64 -L /path/to/alpine-rootfs /path/to/busybox echo "hello dynamic musl
 
 构建方式见仓库 `scripts/fixtures/build_musl_pthread.sh`；二进制用 Zig 0.13 的
 musl 头文件编译，再链接本目录的上游 `libc.musl-aarch64.so.1`。
+
+## LC-1-b：musl dlopen 探针
+
+`musl_dlopen` 的 `PT_INTERP=/lib/ld-musl-aarch64.so.1`，
+`NEEDED=libc.musl-aarch64.so.1`；它在固定路径 `/lib/libdlprobe.so` 装载共享对象，
+覆盖 `dlopen(RTLD_NOW|RTLD_LOCAL)`、`dlsym`、缺失符号、`dlclose` 与重装载。
+`libdlprobe.so` 是 ET_DYN，`SONAME=libdlprobe.so`，只有单级
+`NEEDED=libc.musl-aarch64.so.1`；`probe_strlen` 实际调用 libc `strlen`。成功只打印
+`[COMPAT] MUSL DLOPEN PASS`；Alpine musl 1.2.5 的 `dlclose` 是兼容性 no-op，探针按真实语义
+断言重装载后 `probe_counter` 保持 12。
+
+构建方式见 `scripts/fixtures/build_musl_dlopen.sh`；共享对象由 Zig 0.13 的 lld
+生成，主程序链接本目录的上游 `libc.musl-aarch64.so.1`，构建期不联网。

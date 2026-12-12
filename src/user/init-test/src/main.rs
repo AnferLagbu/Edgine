@@ -220,6 +220,8 @@ pub extern "C" fn _start() -> ! {
     // LC-1-a: 真实 musl 动态 pthread 探针 (create/join/TLS/mutex/detach/栈边界).
     // 放在 dyn_probe 之后, 与 D5/D6 共用同一套 musl loader/libc 载体.
     probe_if_selftest!(selftest, musl_pthread_probe(););
+    // LC-1-b: 真实 musl 动态 dlopen 探针 (单级 .so/符号查找/缺失符号/重装载).
+    probe_if_selftest!(selftest, musl_dlopen_probe(););
     probe_if_selftest!(selftest, dyn_negative_probe(););
     probe_if_selftest!(selftest, dyn_badfmt_probe(););
     probe_if_selftest!(selftest, glibc_probe(););
@@ -3307,6 +3309,42 @@ fn musl_pthread_probe() {
         println("[MUSL] PTHREAD PASS");
     } else {
         print("[MUSL] PTHREAD FAIL: status=");
+        print_dec(i64::from(status));
+        print(" reap=");
+        print_dec(reaped);
+        print_char(b'\n');
+    }
+}
+
+/// LC-1-b: `/bin/musl_dlopen` 是真实 musl 动态 dlopen 探针，共享对象固定放在
+/// `/lib/libdlprobe.so`。子进程自己完成 dlopen/dlsym/缺失符号/dlclose/重装载，
+/// 父进程只按 `wstatus == 0` 判定；载体缺失时打印 SKIP。
+const MUSL_DLOPEN_PATH: &[u8] = b"/bin/musl_dlopen\0";
+
+fn musl_dlopen_probe() {
+    if !file_present(MUSL_DLOPEN_PATH) {
+        println("[MUSL] DLOPEN SKIP: no carrier");
+        return;
+    }
+    let child = fork();
+    if child == 0 {
+        let argv: [*const u8; 2] = [MUSL_DLOPEN_PATH.as_ptr().cast::<u8>(), core::ptr::null()];
+        let rc = proc_exec(MUSL_DLOPEN_PATH, &argv, &[]);
+        print("[MUSL] DLOPEN child exec rc=");
+        print_dec(rc);
+        print_char(b'\n');
+        proc_exit(3);
+    }
+    let Ok(pid) = i32::try_from(child) else {
+        println("[MUSL] DLOPEN FAIL: fork");
+        return;
+    };
+    let mut status = 0i32;
+    let reaped = wait_pid_status(pid, &mut status);
+    if reaped == i64::from(pid) && status == 0 {
+        println("[MUSL] DLOPEN PASS");
+    } else {
+        print("[MUSL] DLOPEN FAIL: status=");
         print_dec(i64::from(status));
         print(" reap=");
         print_dec(reaped);

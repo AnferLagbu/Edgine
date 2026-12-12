@@ -313,3 +313,8 @@
   - 描述：真实 musl pthread 夹具与探针，作为第一条代码批次。
   - 方案：预编译 x86_64/aarch64 两份，记录来源/哈希；init 执行并打 `[COMPAT] MUSL PTHREAD PASS`；先 x86_64 后 aarch64。
   - 状态：[X]（2026-12-12 双架构 QEMU 与七门槛均绿；e2e 同时修正 x86_64 clone 栈对齐、aarch64 clone 参数顺序、x86_64 `mprotect` 零 PTE 假映射与内核写未驻留用户页四处兼容缺陷）
+
+- **F-6：LC-1-b**
+  - 描述：真实 musl dlopen 夹具与探针，承接 LC-1-a 的动态 musl 基线。
+  - 方案：主程序与独立 `libdlprobe.so` 预编译双架构并记录哈希；共享对象固定 `/lib/libdlprobe.so`，只保留单级 libc `NEEDED`；init 执行并打 `[COMPAT] MUSL DLOPEN PASS`；多级 `NEEDED`/`RTLD_GLOBAL` 留给 LC-2。
+  - 状态：[X]（双架构 QEMU 与七门槛均绿；实测 musl `dlclose` 为 no-op，重装载按真实语义断言 `probe_counter` 保持 12）
