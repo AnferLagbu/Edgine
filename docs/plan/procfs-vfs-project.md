@@ -19,7 +19,7 @@
 - **进程条目没有生产生命周期**
   - 描述：`add_process()` / `remove_process()` 目前只有自身定义与代理层，没有 fork / exec / exit 生产调用；`read_process_entry()` 还要求名字以 `/` 开头，与 VFS 传入的无前导 `/` 相对路径不一致。
   - 方案：不把 PID 条目塞进固定静态表；改为按进程表动态生成 `/proc/<pid>`，并在进程退出后自然消失。
-  - 状态：[]
+  - 状态：[X]
 
 - **已知权限与真实性风险**
   - 描述：`fs` 子系统质量评估已指出 `/proc/[pid]/cmdline` 与 `/proc/[pid]/fd` 缺少权限校验，任意主体可读其他进程命令行与 fd 列表；当前 `ProcfsData::read` 也没有 `SubjectId` 参数。PF-2 已修 `read_sys_cpu` 小缓冲区、`read_process_cmdline` 零长度、`read_version` / `read_cpuinfo` / `read_mounts` / `read_uptime` / `read_stat` 写死机器信息与伪 0；仍余 `read_process_status` 固定 `State: R`、`Uid/Gid 0`，以及 `read_current` 固定 `PID: 0 / Name: kernel`。
@@ -141,7 +141,7 @@
     - `status` 的 `State` 按 `ProcessState` 真实编码映射，`Uid/Gid` 从 `subject::uid_of` / `gid_of` 取，不沿用固定 `R` 与四个 0；字段取不到时留空或标 `0`，不伪造“正在运行”。
     - PID 节点号按 PF-0 的高位编码；节点号本身不编码 generation，`ProcfsInode` 在打开时用 `proc_get_create_time(pid)` 捕获创建时间，之后每次 `read` / `readdir` / `stat` 都与当前值比对。PID 被复用或进程已退出时返回 `NoSuchProcess`，旧 fd 不会读到同号新进程。
     - 删除 `add_process` / `remove_process` 及其代理（已无生产调用者），避免留下“注册了但没人调用”的死接口；若保留，必须标为兼容层并说明不参与节点生成。
-  - 状态：[]
+  - 状态：[X]
 
 - **PF-4：权限门与只读边界**
   - 描述：在进程敏感条目开放前补主体校验，确保 procfs 不是跨用户信息泄露面。
@@ -173,6 +173,11 @@
 - **PF-2 收口记录**
   - 描述：`STATIC_NODES` 从 11 项扩到 20 项，补齐 `/sys/klog`、`/sys/cpu`、`/sys/memory`、`/sys/config`、`/sys/config.json`、`/sys/klog/sinks`、`/sys/klog/sinks.json`、`/fs/dcache`、`/fs/egfs`；`ProcfsEntry` 增加 `parent`，条目名改为单段，`ProcfsData::readdir(parent, index)` 只枚举直接子项。静态表容量用编译期断言约束在 `PROCFS_MAX_ENTRIES` 内。
   - 方案：`read_mounts` 改为遍历 `VFS_MANAGER.mounts`；`VfsMount` 未建模 options 时写 `-`，不复制 Linux 默认 `rw,nosuid,...`。`read_version` 使用构建期 `CARGO_PKG_VERSION` 与目标架构，不再写死 rustc/日期；`read_cpuinfo` 按目标架构分栏，删除 family/model/stepping/flags 等硬编码；`read_uptime` 只输出已采集的 uptime 并标注 idle 未采集；`read_stat` 删除整排伪 0，RTC 可用时输出真实 btime，否则标注未采集；`read_sys_cpu` 的 fallback 去掉 x86_64 硬编码；进程读取的裸 `-1` 改为 `NoSuchProcess`。新增 2 个 `procfs_core` 单测（父子树、挂载表渲染）与 `procfs_vfs_pf2_test.rs` 的 7 个 host 用例；更新 PF-1 的 `/sys` 预期和 `procfs_test.rs` 的真实渲染断言。`read_mounts` 在 `procfs_core` 新增 1 个 VFS 挂载表取锁点，已按 `audit_deadlock_matrix` 要求登记到 `scripts/lock_order_static.baseline.json`；该路径只取挂载表单一锁，不嵌套其他锁。七门槛全绿，PF-5 的生产 `/proc` 挂载与用户态 e2e 仍未开始。
+  - 状态：[X]
+
+- **PF-3 收口记录**
+  - 描述：`ProcfsNodeRef` 引入动态节点（`PidDir` / `PidFile`），`/proc/<pid>` 与 `status` / `cmdline` / `stat` / `fd` 按进程表实时生成，进程退出后从根目录消失；`ProcfsInode` 增加 `create_time`，打开时捕获代际，后续 `read` / `readdir` / `stat` 与当前值比对，进程退出或 PID 复用返回 `NoSuchProcess`；根目录 `readdir` 先返回 10 个静态子项，再追加一次 `proc_scan_pids` 快照；删除 `add_process` / `remove_process` 及代理。
+  - 方案：`proc_ops::proc_scan_pids` 用一次 `ProcessTable::scan_into` 取有界 PID 快照，不按 PID 循环取表锁、不泄露 `Process` 指针；动态节点号沿用 `0x8000_0000 | (pid << 4) | sub`；`status` 的 State / Uid / Gid / Tgid / PPid / Groups 与 `current` 的 PID / 进程名真实化，`status` 与 `stat` 共用 `process_state_label` 同一状态口径；`create_time == 0` 的内核线程 / host 夹具退化为存在性检查，PID 复用识别只覆盖有 `USER_PROC_MANAGER` 创建时间的用户进程，已在代码与计划中标注边界。新增 `host-tests/tests/procfs_vfs_pf3_test.rs` 3 个用例与内核单测 `dynamic_generation_mismatch_is_rejected`；`console_tty_stop_state_test.rs` 状态字符形状锁改锚定 `process_state_label`。`procfs_core::read_current` 新增 1 个进程名取锁点，已登记死锁基线（未分类 888 / 已分类 530 / 取锁点 1418，`procfs_core.rs::name: 4`）。七门槛：双架构构建 6/6、host 测试 1890 通过 0 失败、内核 host 单测 842 + 771 通过 0 失败、`audit full` `AUDIT_RC=0`（含 QEMU 2/2 与 VT/P1 腿）、双架构 rustdoc 通过。`Vm*` / `FDSize` / `SigQ` 等字段仍为写死值，权限门留 PF-4。
   - 状态：[X]
 
 ### 决策记录
@@ -207,3 +212,4 @@
 > 本册只记录计划与决策，不把 `[X]` 当发布证据；实现完成仍需 PF-5 的双架构 e2e 与七门槛。
 
 - 2026-12-13：PF-2 收口。静态树补齐 20 项，`ProcfsEntry` 改为父子模型；`/proc/mounts` 接真实 VFS 挂载表；`version` / `cpuinfo` / `uptime` / `stat` / `sys/cpu` 去除写死机器信息；新增 PF-2 host 用例；七门槛全绿。
+- 2026-12-13：PF-3 收口。`/proc/<pid>` 目录与 `status` / `cmdline` / `stat` / `fd` 按进程表动态生成，退出后消失；`ProcfsInode` 捕获 `create_time` 防 PID 复用串读；删除 `add_process` / `remove_process` 死接口；新增 PF-3 host 3 例与代际失配内核单测；七门槛全绿。

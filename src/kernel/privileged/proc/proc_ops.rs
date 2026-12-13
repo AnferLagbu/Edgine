@@ -328,6 +328,17 @@ where
     PROCESS_TABLE.for_each(f);
 }
 
+/// 一次进程表锁内收集非零 PID 快照, 返回实收条数.
+///
+/// 只把 PID 复制到调用方缓冲, 不返回 `Process` 指针；目录枚举不得用
+/// `process_with(pid)` 循环探测每个槽位（那会为每个 PID 取一次表锁）。
+pub fn proc_scan_pids(buf: &mut [u32]) -> usize {
+    PROCESS_TABLE.scan_into(buf, |proc| {
+        let pid = proc.pid.0;
+        if pid == 0 { None } else { Some(pid) }
+    })
+}
+
 /// 获取进程的原始指针 (用于需要直接访问进程的场景).
 pub fn process_get_raw(pid: u32) -> Option<*const super::process::Process> {
     PROCESS_TABLE

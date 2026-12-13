@@ -10,8 +10,25 @@
 use crate::functions::fs::vfs_manager::{VFS_MANAGER, VfsMount};
 use crate::privileged::mm::api as pmm_api;
 use crate::privileged::mm::api::{SlabCacheInfo, slab_get_cache_infos, slab_get_stats};
+use crate::privileged::proc::ProcessState;
 use crate::privileged::sync::IrqSpinLock as Mutex;
 use core::sync::atomic::{AtomicU32, Ordering};
+
+/// 把 `ProcessState` 映射成 Linux `/proc/<pid>/stat|status` 的状态字母与说明.
+///
+/// `Created`/`Ready`/`Running` 都是可运行态，统一显示 `R`；`Blocked` 是
+/// 可中断睡眠 `S`；`Frozen` 与作业控制 `Stopped` 分开显示 `D` / `T`，
+/// 避免把 cgroup freezer 的挂起伪装成可被信号唤醒的睡眠。
+fn process_state_label(state: ProcessState) -> (char, &'static str) {
+    match state {
+        ProcessState::Created | ProcessState::Ready | ProcessState::Running => ('R', "running"),
+        ProcessState::Blocked => ('S', "sleeping"),
+        ProcessState::Zombie => ('Z', "zombie"),
+        ProcessState::Frozen => ('D', "uninterruptible"),
+        ProcessState::Stopped => ('T', "stopped"),
+        ProcessState::Terminated => ('X', "dead"),
+    }
+}
 
 /// `procfs` 条目表容量
 pub const PROCFS_MAX_ENTRIES: usize = 32;
@@ -134,42 +151,6 @@ impl ProcfsData {
         self.entry_count.store(20, Ordering::SeqCst);
 
         0
-    }
-
-    /// 新增进程条目 (成功返回 0, 表满返回 -1)
-    pub fn add_process(&self, pid: u32, name: &str) -> i32 {
-        let mut entries = self.entries.lock();
-
-        for entry in entries.iter_mut() {
-            if !entry.used {
-                Self::set_name(entry, name);
-                entry.pid = pid;
-                entry.parent = 1;
-                entry.entry_type = 3;
-                entry.used = true;
-
-                self.entry_count.fetch_add(1, Ordering::SeqCst);
-                return 0;
-            }
-        }
-
-        -1
-    }
-
-    /// 移除指定 pid 的进程条目 (成功返回 0, 未找到返回 -1)
-    pub fn remove_process(&self, pid: u32) -> i32 {
-        let mut entries = self.entries.lock();
-
-        for entry in entries.iter_mut() {
-            if entry.used && entry.pid == pid {
-                entry.used = false;
-                entry.pid = 0;
-                self.entry_count.fetch_sub(1, Ordering::SeqCst);
-                return 0;
-            }
-        }
-
-        -1
     }
 
     /// 读取命名条目内容到 `buf`, 返回写入字节数 (未知条目返回 ENOENT)
@@ -619,44 +600,24 @@ impl ProcfsData {
     }
 
     /// 分发 `/proc/[pid]/*` 进程条目读取 (未匹配返回 `None`)
+    ///
+    /// 接受 `"<pid>/status"` 与旧的 `"/<pid>/status"` 两种形态；VFS 适配层
+    /// 使用前者，旧入口仍保留以兼容已有调用。只有 PID 段是纯数字且后缀
+    /// 属于已知四类时才分发，避免把未知路径误判成进程读取。
     fn read_process_entry(name: &str, buf: &mut [u8]) -> Option<i32> {
-        if !name.starts_with('/') {
+        let relative = name.strip_prefix('/').unwrap_or(name);
+        let (pid_str, suffix) = relative.split_once('/')?;
+        if pid_str.is_empty() || suffix.contains('/') {
             return None;
         }
-
-        // 检查进程状态 /proc/[pid]/status
-        if name.ends_with("/status") {
-            let pid_str = &name[1..name.len() - 7];
-            if let Ok(pid) = pid_str.parse::<u32>() {
-                return Some(Self::read_process_status(pid, buf));
-            }
+        let pid = pid_str.parse::<u32>().ok()?;
+        match suffix {
+            "status" => Some(Self::read_process_status(pid, buf)),
+            "cmdline" => Some(Self::read_process_cmdline(pid, buf)),
+            "fd" => Some(Self::read_process_fd(pid, buf)),
+            "stat" => Some(Self::read_process_stat(pid, buf)),
+            _ => None,
         }
-
-        // 检查进程命令行 /proc/[pid]/cmdline
-        if name.ends_with("/cmdline") {
-            let pid_str = &name[1..name.len() - 8];
-            if let Ok(pid) = pid_str.parse::<u32>() {
-                return Some(Self::read_process_cmdline(pid, buf));
-            }
-        }
-
-        // 检查进程文件描述符 /proc/[pid]/fd
-        if name.ends_with("/fd") {
-            let pid_str = &name[1..name.len() - 3];
-            if let Ok(pid) = pid_str.parse::<u32>() {
-                return Some(Self::read_process_fd(pid, buf));
-            }
-        }
-
-        // 检查进程统计 /proc/[pid]/stat
-        if name.ends_with("/stat") && !name.ends_with("/status") {
-            let pid_str = &name[1..name.len() - 5];
-            if let Ok(pid) = pid_str.parse::<u32>() {
-                return Some(Self::read_process_stat(pid, buf));
-            }
-        }
-
-        None
     }
 
     /// 读取 `/proc/sys/cpu`
@@ -704,9 +665,15 @@ impl ProcfsData {
 
     /// 读取 `/proc/current`
     fn read_current(buf: &mut [u8]) -> i32 {
-        let info = b"PID: 0\nName: kernel\n";
-        let len = info.len().min(buf.len());
-        buf[..len].copy_from_slice(&info[..len]);
+        use crate::privileged::proc::api::{process_get_current_pid, process_with};
+
+        let pid = process_get_current_pid();
+        let name = process_with(pid, |proc| proc.name.lock().clone())
+            .unwrap_or_else(|| alloc::string::String::from("unknown"));
+        let rendered = alloc::format!("PID: {pid}\nName: {name}\n");
+        let bytes = rendered.as_bytes();
+        let len = bytes.len().min(buf.len());
+        buf[..len].copy_from_slice(&bytes[..len]);
         crate::functions::intcast::low_i32_from_usize(len)
     }
 
@@ -757,21 +724,42 @@ impl ProcfsData {
                 *pos += len;
             };
 
+            let (state_char, state_name) = process_state_label(proc.get_state());
+            let mut state_buf = [0u8; 4];
+            let state_char = state_char.encode_utf8(&mut state_buf);
+            let pwm = proc.get_pwm();
+            let subject = super::vfs_types::SubjectId::new(pwm);
+            let uid = super::subject::uid_of(subject);
+            let gid = super::subject::gid_of(subject);
+            let tgid = proc.group().tgid();
+            let parent_pid = proc.group().parent();
+
             write_str(buf, &mut pos, "Name:\t");
             let name_guard = proc.name.lock();
             write_str(buf, &mut pos, &name_guard);
             drop(name_guard);
 
-            write_str(buf, &mut pos, "\nState:\tR (running)\n");
-            write_str(buf, &mut pos, &alloc::format!("\nTgid:\t{pid}\n"));
+            write_str(buf, &mut pos, "\nState:\t");
+            write_str(buf, &mut pos, state_char);
+            write_str(buf, &mut pos, " (");
+            write_str(buf, &mut pos, state_name);
+            write_str(buf, &mut pos, ")\n");
+            write_str(buf, &mut pos, &alloc::format!("Tgid:\t{tgid}\n"));
             write_str(buf, &mut pos, &alloc::format!("Pid:\t{pid}\n"));
-            let parent_pid = proc.group().parent();
             write_str(buf, &mut pos, &alloc::format!("PPid:\t{parent_pid}\n"));
             write_str(buf, &mut pos, "TracerPid:\t0\n");
-            write_str(buf, &mut pos, "Uid:\t0\t0\t0\t0\n");
-            write_str(buf, &mut pos, "Gid:\t0\t0\t0\t0\n");
+            write_str(
+                buf,
+                &mut pos,
+                &alloc::format!("Uid:\t{uid}\t{uid}\t{uid}\t{uid}\n"),
+            );
+            write_str(
+                buf,
+                &mut pos,
+                &alloc::format!("Gid:\t{gid}\t{gid}\t{gid}\t{gid}\n"),
+            );
             write_str(buf, &mut pos, "FDSize:\t256\n");
-            write_str(buf, &mut pos, "Groups:\t0 \n");
+            write_str(buf, &mut pos, &alloc::format!("Groups:\t{gid} \n"));
             write_str(buf, &mut pos, &alloc::format!("NStgid:\t{pid}\n"));
             write_str(buf, &mut pos, &alloc::format!("NSpid:\t{pid}\n"));
             write_str(buf, &mut pos, &alloc::format!("NSpgid:\t{pid}\n"));
@@ -873,20 +861,8 @@ impl ProcfsData {
             // 用户时间, 系统时间, 子用户时间, 子系统时间, 优先级, nice值,
             // 线程数, 虚拟启动时间, 虚拟内存大小, 常驻集大小
             // 状态字符按 Linux `/proc/[pid]/stat` 的语义: R/S/D/T/Z/X.
-            // 旧表把 `4`(Zombie) 写成 "T"、把 `6`(Frozen) 落到 "X" —— 状态值
-            // 与字符错位一位. 本次按 `ProcessState` 的实际编码订正, 并补
-            // `7`(Stopped) 的 "T".
-            let state = match proc.state.load(core::sync::atomic::Ordering::SeqCst) {
-                0..=2 => "R", // Created/Ready/Running 均显示 R
-                3 => "S",     // Blocked
-                4 => "Z",     // Zombie
-                // cgroup freezer 的挂起态: Linux 不改 `task->state`, 无对应字符;
-                // 取 D 是把它与作业控制停止 (T) 区分开, 不假装能被信号唤醒.
-                6 => "D",
-                7 => "T", // Stopped (作业控制停止)
-                // Terminated(5) 与越界编码同为"已不可运行", 一并落 X.
-                _ => "X",
-            };
+            // 统一走 `process_state_label`, 与 `/status` 保持同一映射.
+            let state = process_state_label(proc.get_state()).0;
 
             let parent_pid = proc.group().parent();
             let utime = proc.user_time.load(core::sync::atomic::Ordering::SeqCst);

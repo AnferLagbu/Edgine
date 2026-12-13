@@ -213,12 +213,18 @@ fn wait4_encodes_linux_wstatus() {
 #[test]
 fn procfs_state_char_matches_state_encoding() {
     let p = code_only(&read_src(PROCFS));
-    let m = slice_between(&p, "let state = match proc.state.load", "};");
-    assert!(has(m, "4 => \"Z\""), "4 是 Zombie");
+    let m = slice_between(&p, "fn process_state_label", "}");
+    assert!(has(m, "ProcessState::Zombie => ('Z'"), "Zombie 必须映射 Z");
     assert!(
-        has(m, "_ => \"X\""),
-        "Terminated(5) 与越界编码统一落 X (已不可运行)"
+        has(m, "ProcessState::Terminated => ('X'"),
+        "Terminated 必须映射 X (已不可运行)"
     );
-    assert!(has(m, "6 => \"D\""), "6 是 Frozen (Linux 无对应字符)");
-    assert!(has(m, "7 => \"T\""), "7 是作业控制停止");
+    assert!(
+        has(m, "ProcessState::Frozen => ('D'"),
+        "Frozen 必须映射 D (Linux 无对应字符)"
+    );
+    assert!(
+        has(m, "ProcessState::Stopped => ('T'"),
+        "Stopped 必须映射 T (作业控制停止)"
+    );
 }

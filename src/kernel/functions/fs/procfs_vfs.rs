@@ -5,9 +5,10 @@
 //! 本文件只负责路径、目录游标、`stat` 与错误码映射；具体 `/proc` 文本仍由
 //! [`super::procfs_core::ProcfsData`] 渲染，避免把 procfs 逻辑重写一遍。
 //!
-//! PF-2 边界：静态树已补齐到 20 个节点（含 `/sys/klog`、`/sys/cpu`、
-//! `sys/config.json`、`/sys/klog/sinks*`、`/fs/dcache`、`/fs/egfs`）。PID
-//! 动态条目与权限门分别由 PF-3、PF-4 接入。
+//! PF-3 边界：`/proc/<pid>`、`/<pid>/status|cmdline|stat|fd` 已按进程表
+//! 动态生成；节点号高位编码 PID 与子项，`ProcfsInode` 在打开时捕获
+//! `proc_get_create_time`，旧 fd 遇到进程退出或 PID 复用时返回
+//! `NoSuchProcess`。权限门仍留 PF-4。
 
 #![deny(unsafe_code)]
 #![deny(missing_docs)]
@@ -21,6 +22,8 @@ use super::vfs_types::{
     FileSystem, KernelError, KernelResult, SubjectId, VfsDirEntry, VfsFileType, VfsOpenFlags,
     VfsSeekWhence, VfsStat,
 };
+use crate::privileged::proc::MAX_PROCESSES;
+use crate::privileged::proc::api::{proc_get_create_time, proc_scan_pids, process_with};
 
 /// 单次渲染上限 — 动态 proc 文件按需渲染到该长度后再按 `offset` 切片.
 ///
@@ -30,6 +33,79 @@ const PROCFS_READ_MAX: usize = 64 * 1024;
 
 /// 静态根节点号（与 PF-0 节点表一致）
 const PROCFS_ROOT_NODE: u32 = 1;
+
+/// 动态 PID 节点号最高位
+const PID_NODE_FLAG: u32 = 0x8000_0000;
+/// 动态 PID 节点号中 PID 左移位数（低 4 位留给子项）
+const PID_NODE_PID_SHIFT: u32 = 4;
+/// 动态 PID 节点号子项掩码
+const PID_NODE_SUB_MASK: u32 = 0x0F;
+
+/// PID 目录下的子项编号（与 PF-0 的 `sub` 编码一致）
+const PID_SUB_STATUS: u8 = 1;
+const PID_SUB_CMDLINE: u8 = 2;
+const PID_SUB_STAT: u8 = 3;
+const PID_SUB_FD: u8 = 4;
+
+/// PID 目录固定子项名，顺序与 `sub` 编号一致
+const PID_SUB_NAMES: [&str; 4] = ["status", "cmdline", "stat", "fd"];
+
+/// 按 PF-0 编码动态节点号：`0x8000_0000 | (pid << 4) | sub`
+const fn pid_node_id(pid: u32, sub: u8) -> u32 {
+    PID_NODE_FLAG | (pid << PID_NODE_PID_SHIFT) | (sub as u32 & PID_NODE_SUB_MASK)
+}
+
+/// 从动态节点号还原 `(pid, sub)`；静态节点号返回 `None`.
+fn decode_pid_node_id(id: u32) -> Option<(u32, u8)> {
+    if id & PID_NODE_FLAG == 0 {
+        return None;
+    }
+    let pid = (id >> PID_NODE_PID_SHIFT) & 0x07FF_FFFF;
+    let sub = (id & PID_NODE_SUB_MASK) as u8;
+    if pid == 0 || pid as usize >= MAX_PROCESSES || !(PID_SUB_STATUS..=PID_SUB_FD).contains(&sub) {
+        return None;
+    }
+    Some((pid, sub))
+}
+
+/// 静态节点或动态 PID 节点的统一引用
+#[derive(Clone, Copy)]
+enum ProcfsNodeRef {
+    /// 静态表节点
+    Static(&'static ProcfsNode),
+    /// `/proc/<pid>` 目录
+    PidDir { pid: u32 },
+    /// `/proc/<pid>/<sub>` 文件
+    PidFile { pid: u32, sub: u8 },
+}
+
+impl ProcfsNodeRef {
+    /// 节点号（同时作为 `d_ino`）
+    const fn id(self) -> u32 {
+        match self {
+            Self::Static(node) => node.id,
+            Self::PidDir { pid } => pid_node_id(pid, 0),
+            Self::PidFile { pid, sub } => pid_node_id(pid, sub),
+        }
+    }
+
+    /// 节点类型
+    const fn kind(self) -> ProcfsNodeKind {
+        match self {
+            Self::Static(node) => node.kind,
+            Self::PidDir { .. } => ProcfsNodeKind::Dir,
+            Self::PidFile { .. } => ProcfsNodeKind::File,
+        }
+    }
+
+    /// 动态节点对应的 PID；静态节点返回 `None`.
+    const fn pid(self) -> Option<u32> {
+        match self {
+            Self::Static(_) => None,
+            Self::PidDir { pid } | Self::PidFile { pid, .. } => Some(pid),
+        }
+    }
+}
 
 /// 静态节点类型
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -174,6 +250,22 @@ fn node_by_id(id: u32) -> Option<&'static ProcfsNode> {
     STATIC_NODES.iter().find(|node| node.id == id)
 }
 
+/// 静态节点的直接子项数量
+fn static_child_count(parent: u32) -> usize {
+    STATIC_NODES
+        .iter()
+        .filter(|node| node.parent == parent)
+        .count()
+}
+
+/// 按顺序取静态节点的第 `index` 个直接子项
+fn static_child_at(parent: u32, index: usize) -> Option<&'static ProcfsNode> {
+    STATIC_NODES
+        .iter()
+        .filter(|node| node.parent == parent)
+        .nth(index)
+}
+
 /// 把 VFS 相对路径解析为静态节点
 ///
 /// VFS 根路径传 `"/"`，普通路径不带前导 `/`；两种形态都接受。空段、`.`、
@@ -196,14 +288,62 @@ fn find_node(path: &str) -> Option<&'static ProcfsNode> {
     node_by_id(current)
 }
 
-/// 由静态节点生成只读 `stat`
-fn stat_for(node: &ProcfsNode) -> VfsStat {
-    let (mode, perm, file_type) = match node.kind {
+/// 把 VFS 相对路径解析为动态 PID 节点
+///
+/// 只接受 `"<pid>"` 或 `"<pid>/status|cmdline|stat|fd"`，PID 必须是进程表
+/// 容量内的非零十进制数；路径穿越与多级未知后缀一律拒绝。
+fn parse_pid_path(path: &str) -> Option<ProcfsNodeRef> {
+    let trimmed = path.strip_prefix('/').unwrap_or(path);
+    let mut parts = trimmed.split('/');
+    let pid_str = parts.next()?;
+    if pid_str.is_empty() || pid_str == "." || pid_str == ".." {
+        return None;
+    }
+    let pid = pid_str.parse::<u32>().ok()?;
+    if pid == 0 || pid as usize >= MAX_PROCESSES {
+        return None;
+    }
+    match (parts.next(), parts.next()) {
+        (None, None) => Some(ProcfsNodeRef::PidDir { pid }),
+        (Some(name), None) => {
+            let sub = match name {
+                "status" => PID_SUB_STATUS,
+                "cmdline" => PID_SUB_CMDLINE,
+                "stat" => PID_SUB_STAT,
+                "fd" => PID_SUB_FD,
+                _ => return None,
+            };
+            Some(ProcfsNodeRef::PidFile { pid, sub })
+        }
+        _ => None,
+    }
+}
+
+/// 解析静态或动态节点；动态节点在解析时校验进程是否仍在表内.
+///
+/// 返回的 `create_time` 是打开时捕获的代际值；静态节点为 0. 动态节点若
+/// 进程表里没有对应 PID，按“文件不存在”处理，不泄漏内部进程状态。
+fn resolve_node(path: &str) -> KernelResult<(ProcfsNodeRef, u64)> {
+    if let Some(node) = find_node(path) {
+        return Ok((ProcfsNodeRef::Static(node), 0));
+    }
+    let node = parse_pid_path(path).ok_or(KernelError::FileNotFound)?;
+    let pid = node.pid().ok_or(KernelError::FileNotFound)?;
+    let create_time = proc_get_create_time(pid);
+    if create_time == 0 && process_with(pid, |_| ()).is_none() {
+        return Err(KernelError::FileNotFound);
+    }
+    Ok((node, create_time))
+}
+
+/// 由静态或动态节点生成只读 `stat`
+fn stat_for(node: ProcfsNodeRef) -> VfsStat {
+    let (mode, perm, file_type) = match node.kind() {
         ProcfsNodeKind::Dir => (0o040_555, 0o555, VfsFileType::Dir),
         ProcfsNodeKind::File => (0o100_444, 0o444, VfsFileType::File),
     };
     VfsStat {
-        node_id: node.id,
+        node_id: node.id(),
         mode,
         uid: 0,
         gid: 0,
@@ -216,33 +356,87 @@ fn stat_for(node: &ProcfsNode) -> VfsStat {
     }
 }
 
+/// 从节点号还原静态或动态节点；动态节点需仍在进程表内.
+fn node_from_id(inode_id: u32) -> Option<(ProcfsNodeRef, u64)> {
+    if let Some(node) = node_by_id(inode_id) {
+        return Some((ProcfsNodeRef::Static(node), 0));
+    }
+    let (pid, sub) = decode_pid_node_id(inode_id)?;
+    let node = if sub == 0 {
+        ProcfsNodeRef::PidDir { pid }
+    } else {
+        ProcfsNodeRef::PidFile { pid, sub }
+    };
+    let create_time = proc_get_create_time(pid);
+    if create_time == 0 && process_with(pid, |_| ()).is_none() {
+        return None;
+    }
+    Some((node, create_time))
+}
+
 /// 已打开的 procfs 节点
 ///
-/// 节点号与父子关系来自静态表；`mount_idx` 供 mmap 一类调用方识别挂载点。
-/// `_subject` 在 PF-1 只做捕获，进程敏感条目开放前不参与读取判定。
+/// 静态节点带固定节点号；动态 PID 节点在打开时捕获
+/// `proc_get_create_time(pid)`，之后每次 `read` / `readdir` / `stat` 都
+/// 与当前值比对，因此进程退出或 PID 复用后旧 fd 不会读到新进程。
+/// `_subject` 在 PF-3 只做捕获，PF-4 才用于敏感条目判定。
 pub struct ProcfsInode {
-    /// 静态节点
-    node: &'static ProcfsNode,
+    /// 静态或动态节点
+    node: ProcfsNodeRef,
     /// 挂载点索引
     mount_idx: u32,
     /// 打开主体（PF-4 才用于敏感条目判定）
     _subject: SubjectId,
+    /// 动态节点打开时捕获的创建时间；静态节点为 0
+    create_time: u64,
 }
 
 impl ProcfsInode {
     /// 构造节点 Inode
-    fn new(node: &'static ProcfsNode, mount_idx: u32, subject: SubjectId) -> Self {
+    fn new(node: ProcfsNodeRef, mount_idx: u32, subject: SubjectId, create_time: u64) -> Self {
         Self {
             node,
             mount_idx,
             _subject: subject,
+            create_time,
         }
+    }
+
+    /// 校验动态节点的代际；静态节点恒通过.
+    ///
+    /// `create_time == 0` 表示进程表不维护用户进程创建时间（例如内核线程或
+    /// host 测试进程），此时退化为“PID 仍在表中”检查；用户进程正常路径
+    /// 使用真实创建时间，PID 复用会被识别为代际变化。
+    fn ensure_alive(&self) -> KernelResult<()> {
+        let Some(pid) = self.node.pid() else {
+            return Ok(());
+        };
+        if self.create_time == 0 {
+            if process_with(pid, |_| ()).is_none() {
+                return Err(KernelError::NoSuchProcess);
+            }
+            return Ok(());
+        }
+        if proc_get_create_time(pid) != self.create_time {
+            return Err(KernelError::NoSuchProcess);
+        }
+        Ok(())
+    }
+
+    /// 动态文件的读取键，如 `"42/status"`；调用前必须已通过 `ensure_alive`.
+    fn dynamic_read_key(&self) -> KernelResult<alloc::string::String> {
+        let ProcfsNodeRef::PidFile { pid, sub } = self.node else {
+            return Err(KernelError::NotSupported);
+        };
+        let idx = usize::from(sub.saturating_sub(PID_SUB_STATUS));
+        let name = PID_SUB_NAMES.get(idx).ok_or(KernelError::NotSupported)?;
+        Ok(alloc::format!("{pid}/{name}"))
     }
 }
 
 impl Inode for ProcfsInode {
     fn read(&self, offset: u64, buf: &mut [u8], _pwm: u64) -> KernelResult<usize> {
-        if self.node.kind != ProcfsNodeKind::File {
+        if self.node.kind() != ProcfsNodeKind::File {
             return Err(KernelError::IsDirectory);
         }
         // 零长度读取直接成功：既有渲染函数里有按 `len - 1` 写 NUL 的分支，
@@ -250,16 +444,26 @@ impl Inode for ProcfsInode {
         if buf.is_empty() {
             return Ok(0);
         }
+        self.ensure_alive()?;
         let offset = crate::functions::intcast::usize_from_u64(offset);
         if offset >= PROCFS_READ_MAX {
             return Ok(0);
         }
         let want = offset.saturating_add(buf.len()).min(PROCFS_READ_MAX);
         let mut scratch = alloc::vec![0u8; want];
-        let Some(read_key) = self.node.read_key else {
-            return Err(KernelError::NotSupported);
+        let rc = match self.node {
+            ProcfsNodeRef::Static(node) => {
+                let Some(read_key) = node.read_key else {
+                    return Err(KernelError::NotSupported);
+                };
+                ProcfsData::read(read_key, &mut scratch)
+            }
+            ProcfsNodeRef::PidFile { .. } => {
+                let read_key = self.dynamic_read_key()?;
+                ProcfsData::read(&read_key, &mut scratch)
+            }
+            ProcfsNodeRef::PidDir { .. } => return Err(KernelError::IsDirectory),
         };
-        let rc = ProcfsData::read(read_key, &mut scratch);
         if rc < 0 {
             // `ProcfsData::read` 返回负 errno；还原成强类型时先取绝对值，
             // 不能把 `-2` 直接喂给 `from_i32`（那会落进 `Other`）。
@@ -280,6 +484,7 @@ impl Inode for ProcfsInode {
     }
 
     fn stat(&self, _pwm: u64) -> KernelResult<VfsStat> {
+        self.ensure_alive()?;
         Ok(stat_for(self.node))
     }
 
@@ -288,7 +493,7 @@ impl Inode for ProcfsInode {
     }
 
     fn seek(&self, offset: i64, whence: VfsSeekWhence, current_offset: u64) -> KernelResult<u64> {
-        if self.node.kind == ProcfsNodeKind::Dir {
+        if self.node.kind() == ProcfsNodeKind::Dir {
             return Err(KernelError::IsDirectory);
         }
         let base = match whence {
@@ -307,34 +512,73 @@ impl Inode for ProcfsInode {
     }
 
     fn is_dir(&self) -> bool {
-        self.node.kind == ProcfsNodeKind::Dir
+        self.node.kind() == ProcfsNodeKind::Dir
     }
 
     fn readdir(&self, offset: u64) -> KernelResult<(alloc::string::String, VfsFileType, u32, u64)> {
-        if self.node.kind != ProcfsNodeKind::Dir {
+        if self.node.kind() != ProcfsNodeKind::Dir {
             return Err(KernelError::NotADirectory);
         }
+        self.ensure_alive()?;
         let index = crate::functions::intcast::usize_from_u64(offset);
-        let mut seen = 0usize;
-        for node in &STATIC_NODES {
-            if node.parent != self.node.id {
-                continue;
-            }
-            if seen == index {
-                return Ok((
-                    alloc::string::String::from(node.name),
-                    node.kind.file_type(),
-                    node.id,
+
+        match self.node {
+            ProcfsNodeRef::Static(node) => {
+                if node.id != PROCFS_ROOT_NODE {
+                    return Ok(match static_child_at(node.id, index) {
+                        Some(child) => (
+                            alloc::string::String::from(child.name),
+                            child.kind.file_type(),
+                            child.id,
+                            offset.saturating_add(1),
+                        ),
+                        None => (alloc::string::String::new(), VfsFileType::File, 0, 0),
+                    });
+                }
+
+                // 根目录：先静态子项，再按进程表槽位升序追加动态 PID 目录。
+                // 一次 `proc_scan_pids` 取一份快照，不按 PID 循环取表锁。
+                let static_count = static_child_count(PROCFS_ROOT_NODE);
+                if let Some(child) = static_child_at(PROCFS_ROOT_NODE, index) {
+                    return Ok((
+                        alloc::string::String::from(child.name),
+                        child.kind.file_type(),
+                        child.id,
+                        offset.saturating_add(1),
+                    ));
+                }
+                let dynamic_index = index.saturating_sub(static_count);
+                let mut pids = [0u32; MAX_PROCESSES];
+                let count = proc_scan_pids(&mut pids);
+                let Some(&pid) = pids[..count].get(dynamic_index) else {
+                    return Ok((alloc::string::String::new(), VfsFileType::File, 0, 0));
+                };
+                Ok((
+                    alloc::format!("{pid}"),
+                    VfsFileType::Dir,
+                    pid_node_id(pid, 0),
                     offset.saturating_add(1),
-                ));
+                ))
             }
-            seen += 1;
+            ProcfsNodeRef::PidDir { pid } => {
+                let Some(name) = PID_SUB_NAMES.get(index) else {
+                    return Ok((alloc::string::String::new(), VfsFileType::File, 0, 0));
+                };
+                let sub = PID_SUB_STATUS
+                    + u8::try_from(index).map_err(|_| KernelError::InvalidArgument)?;
+                Ok((
+                    alloc::string::String::from(*name),
+                    VfsFileType::File,
+                    pid_node_id(pid, sub),
+                    offset.saturating_add(1),
+                ))
+            }
+            ProcfsNodeRef::PidFile { .. } => Err(KernelError::NotADirectory),
         }
-        Ok((alloc::string::String::new(), VfsFileType::File, 0, 0))
     }
 
     fn node_id(&self) -> u32 {
-        self.node.id
+        self.node.id()
     }
 
     fn mount_idx(&self) -> u32 {
@@ -410,10 +654,10 @@ impl FileSystem for ProcFs {
         if !self.is_ready() {
             return Err(KernelError::NotInitialized);
         }
-        let node = find_node(rel_path).ok_or(KernelError::FileNotFound)?;
+        let (node, create_time) = resolve_node(rel_path)?;
         let write_access = flags & (VfsOpenFlags::WRONLY.bits() | VfsOpenFlags::RDWR.bits()) != 0;
         if write_access {
-            return Err(if node.kind == ProcfsNodeKind::Dir {
+            return Err(if node.kind() == ProcfsNodeKind::Dir {
                 KernelError::IsDirectory
             } else {
                 KernelError::ReadOnlyFilesystem
@@ -424,7 +668,7 @@ impl FileSystem for ProcFs {
         if flags & VfsOpenFlags::TRUNC.bits() != 0 {
             return Err(KernelError::ReadOnlyFilesystem);
         }
-        Ok(Arc::new(ProcfsInode::new(node, 0, subject)) as Arc<dyn Inode>)
+        Ok(Arc::new(ProcfsInode::new(node, 0, subject, create_time)) as Arc<dyn Inode>)
     }
 
     fn fs_close(&self, _handle: u32) -> KernelResult<()> {
@@ -456,7 +700,7 @@ impl FileSystem for ProcFs {
         if !self.is_ready() {
             return Err(KernelError::NotInitialized);
         }
-        let node = find_node(rel_path).ok_or(KernelError::FileNotFound)?;
+        let (node, _) = resolve_node(rel_path)?;
         Ok(stat_for(node))
     }
 
@@ -517,16 +761,20 @@ impl FileSystem for ProcFs {
         if !self.is_ready() {
             return None;
         }
-        find_node(rel_path).map(|node| node.id)
+        resolve_node(rel_path).ok().map(|(node, _)| node.id())
     }
 
     fn fs_resolve_inode(&self, inode_id: u32, mount_idx: u32) -> Option<Arc<dyn Inode>> {
         if !self.is_ready() {
             return None;
         }
-        node_by_id(inode_id).map(|node| {
-            Arc::new(ProcfsInode::new(node, mount_idx, SubjectId::new(0))) as Arc<dyn Inode>
-        })
+        let (node, create_time) = node_from_id(inode_id)?;
+        Some(Arc::new(ProcfsInode::new(
+            node,
+            mount_idx,
+            SubjectId::new(0),
+            create_time,
+        )) as Arc<dyn Inode>)
     }
 
     fn fs_pread_inode(
@@ -539,8 +787,8 @@ impl FileSystem for ProcFs {
         if !self.is_ready() {
             return Err(KernelError::NotInitialized);
         }
-        let node = node_by_id(node_id).ok_or(KernelError::FileNotFound)?;
-        ProcfsInode::new(node, 0, subject).read(offset, buf, subject.raw())
+        let (node, create_time) = node_from_id(node_id).ok_or(KernelError::FileNotFound)?;
+        ProcfsInode::new(node, 0, subject, create_time).read(offset, buf, subject.raw())
     }
 
     fn fs_sync(&self) -> KernelResult<()> {
@@ -608,13 +856,21 @@ mod tests {
             assert!(names.len() <= 32, "目录游标不得死循环");
         }
 
-        assert_eq!(names.len(), 10, "根下应有 2 个目录 + 8 个静态文件");
+        assert!(names.len() >= 10, "根下至少应有 2 个目录 + 8 个静态文件");
         assert_eq!(names[0].0, "sys");
         assert_eq!(names[0].1, VfsFileType::Dir);
         assert_eq!(names[0].2, 2);
         assert_eq!(names[1].0, "fs");
         assert_eq!(names[2].0, "current");
         assert_eq!(names[2].2, 16);
+        for (name, file_type, node_id) in &names[10..] {
+            assert!(
+                name.parse::<u32>().is_ok(),
+                "静态项之后的额外项必须是动态 PID 目录，实际 {name:?}"
+            );
+            assert_eq!(*file_type, VfsFileType::Dir);
+            assert_ne!(node_id & PID_NODE_FLAG, 0, "动态 PID 必须使用高位编码");
+        }
 
         let sys = open(&fs, "sys");
         let (name, file_type, node_id, next) = sys.readdir(0).unwrap();
@@ -683,5 +939,27 @@ mod tests {
             inode.seek(0, VfsSeekWhence::End, 0).unwrap_err(),
             KernelError::NotSupported
         );
+    }
+
+    #[test]
+    fn dynamic_generation_mismatch_is_rejected() {
+        let proc = crate::privileged::proc::TempProcess::install("pf3-generation")
+            .expect("临时进程安装失败");
+        let node = ProcfsNodeRef::PidFile {
+            pid: proc.pid(),
+            sub: PID_SUB_STATUS,
+        };
+
+        // 模拟旧 fd：打开时捕获的创建时间与当前进程代际不一致。
+        let stale = ProcfsInode::new(node, 0, SubjectId::new(0), 1);
+        let mut buf = [0u8; 64];
+        assert_eq!(
+            stale.read(0, &mut buf, 0).unwrap_err(),
+            KernelError::NoSuchProcess
+        );
+
+        // 创建时间为 0 的进程（内核线程/测试夹具）退化为存在性检查。
+        let live = ProcfsInode::new(node, 0, SubjectId::new(0), 0);
+        assert!(live.read(0, &mut buf, 0).unwrap() > 0);
     }
 }

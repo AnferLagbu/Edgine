@@ -10,7 +10,7 @@
 //!
 //! - **零 unsafe**: 内部 `ProcfsData` 已由 P2.2.3 标记为安全 (Send+Sync)
 //! - **类型安全**: 条目类型用 `ProcEntryKind` 枚举, 而非裸 `u8`
-//! - **薄包装**: 透传 `mount/add_process/remove_process/read/readdir`
+//! - **薄包装**: 透传 `mount/read/readdir`
 //! - **可替代**: 原 `kernel/fs/procfs/procfs.rs` 仍存在, 本文件是迁移目标
 //!
 //! 评估日期: 2026-06-04
@@ -96,32 +96,6 @@ impl SafeProcFs {
         }
     }
 
-    /// 注册进程
-    ///
-    /// # Errors
-    /// 当进程表已满、无法容纳新进程时返回 `NoSpace`.
-    pub fn add_process(&self, pid: u32, name: &str) -> Result<(), KernelError> {
-        let rc = self.inner.add_process(pid, name);
-        if rc == 0 {
-            Ok(())
-        } else {
-            Err(KernelError::NoSpace)
-        }
-    }
-
-    /// 注销进程
-    ///
-    /// # Errors
-    /// 当指定 PID 的进程条目不存在时返回 `NoSuchProcess`.
-    pub fn remove_process(&self, pid: u32) -> Result<(), KernelError> {
-        let rc = self.inner.remove_process(pid);
-        if rc == 0 {
-            Ok(())
-        } else {
-            Err(KernelError::NoSuchProcess)
-        }
-    }
-
     /// 读条目内容
     ///
     /// # 返回
@@ -198,22 +172,6 @@ pub fn global() -> &'static SafeProcFs {
 // ============================================================================
 // 便利函数
 // ============================================================================
-
-/// 注册进程到全局 `ProcFS`
-///
-/// # Errors
-/// 错误条件与 [`SafeProcFs::add_process`] 相同, 参见其 `# Errors` 段.
-pub fn add_process(pid: u32, name: &str) -> Result<(), KernelError> {
-    global().add_process(pid, name)
-}
-
-/// 注销进程
-///
-/// # Errors
-/// 错误条件与 [`SafeProcFs::remove_process`] 相同, 参见其 `# Errors` 段.
-pub fn remove_process(pid: u32) -> Result<(), KernelError> {
-    global().remove_process(pid)
-}
 
 /// 读全局 `ProcFS` 条目
 ///
