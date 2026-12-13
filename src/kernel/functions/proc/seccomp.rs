@@ -609,14 +609,12 @@ pub fn prctl_syscall(option: i64, arg2: u64, arg3: u64, _arg4: u64, _arg5: u64) 
             process_with(pid, |p| i64::from(p.seccomp.is_no_new_privs())).unwrap_or(0)
         }
         PR_SET_NAME => {
-            // 进程名 (comm 语义): 拷贝用户字符串, 截断到 15 字符 + NUL
+            // 进程名 (comm 语义): 与装载 / execve 共用同一套 15 字节折叠规则，
+            // 不把 NUL 写进 `Process::name`（PR_GET_NAME 的回写缓冲由本臂补齐）.
             let Ok(name) = crate::privileged::mm::copy_user::copy_string_from_user(arg2, 16) else {
                 return Errno::Efault.as_ret();
             };
-            let mut buf = name.into_bytes();
-            buf.truncate(15);
-            buf.push(0);
-            let comm = alloc::string::String::from_utf8_lossy(&buf).into_owned();
+            let comm = crate::functions::proc::comm::sanitize_comm(&name);
             process_with(pid, |p| {
                 *p.name.lock() = comm;
             })

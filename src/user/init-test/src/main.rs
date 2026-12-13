@@ -3433,10 +3433,9 @@ fn procfs_probe_inner() -> Result<(), (&'static str, i32)> {
         return Err(("mounts-missing-proc", 0));
     }
 
-    // 5. `cat /proc/<pid>/status`: PID 必须来自当前进程；启动期 bootstrap
-    // 进程由 ELF 装载器创建，name 为空是已知边界（PF-3 只真实化有
-    // create_time/名字来源的用户进程），故这里校验字段形状与 PID，不把
-    // `Name` 的具体值钉死成 "init"。
+    // 5. `cat /proc/<pid>/status`: PID 必须来自当前进程；comm 在装载时按
+    // 可执行路径 basename 补齐，测试载荷恒为 `/bin/init-test`，故可直接钉
+    // `Name` 的具体值，不再只验字段形状。
     let pid = getpid();
     let pid_i = i64::try_from(pid).map_err(|_| ("pid-range", 0))?;
     let status_path = procfs_pid_path(pid_i, b"/status\0");
@@ -3448,6 +3447,10 @@ fn procfs_probe_inner() -> Result<(), (&'static str, i32)> {
         || !lc1c_contains(&buf[..n], b"Gid:\t")
     {
         return Err(("status-fields", 0));
+    }
+    // comm 值校验: 测试载荷由 `/bin/init-test` 装载, basename 应为 init-test.
+    if !lc1c_contains(&buf[..n], b"Name:\tinit-test") {
+        return Err(("status-name", 0));
     }
     let mut pid_needle = [0u8; 32];
     let mut needle_pos = 0usize;

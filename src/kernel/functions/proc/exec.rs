@@ -197,6 +197,19 @@ pub fn execve_syscall(path: u64, argv: u64, envp: u64) -> Result<usize, Errno> {
     if result < 0 {
         Err(Errno::Enoent)
     } else {
+        // Linux execve 语义: 成功后 comm 重置为「被装载的可执行文件」basename.
+        // wasm 模块实际装载的是 `/bin/wasmrun`, 模块路径只作为 argv[0] 交接,
+        // 因此 comm 取运行时路径而不是模块路径.
+        let exec_path: &[u8] = if wasm_runtime.is_some() {
+            WASM_RUNTIME_PATH.as_bytes()
+        } else {
+            &path_buf
+        };
+        let comm = crate::functions::proc::comm::comm_from_path(exec_path);
+        let _ = crate::privileged::proc::api::user_proc_set_name(
+            crate::privileged::proc::process_get_current_pid(),
+            &comm,
+        );
         Ok(0)
     }
 }

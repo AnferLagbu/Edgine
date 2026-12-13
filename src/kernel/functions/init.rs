@@ -125,13 +125,20 @@ fn load_init_elf(path: &str) -> i32 {
     let (interp_ptr, interp_len) = interp.as_ref().map_or((core::ptr::null(), 0), |bytes| {
         (bytes.as_ptr(), bytes.len() as u64)
     });
-    crate::privileged::proc::mechanism::user_proc_load_elf_from_memory_with_interp(
+    let pid = crate::privileged::proc::mechanism::user_proc_load_elf_from_memory_with_interp(
         elf.as_ptr(),
         elf.len() as u64,
         interp_ptr,
         interp_len,
         0,
-    )
+    );
+    // 装载器建进程时 comm 为空；Linux 首进程的 comm 来自被装载路径的 basename，
+    // 在进入用户态前补齐，保证 `/proc/<pid>/status` 的 `Name` 不是空串.
+    if pid > 0 {
+        let comm = crate::functions::proc::comm::comm_from_path(path.as_bytes());
+        let _ = crate::privileged::proc::api::user_proc_set_name(pid.cast_unsigned(), &comm);
+    }
+    pid
 }
 
 // ============================================================================

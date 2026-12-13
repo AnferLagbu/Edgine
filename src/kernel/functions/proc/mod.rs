@@ -14,6 +14,8 @@ pub mod canary;
 /// D2: cgroup 安全封装
 pub mod cgroup;
 pub mod clone;
+/// 进程 comm 折叠规则 — 装载 / execve / PR_SET_NAME 共用一套 15 字节口径
+pub mod comm;
 pub mod coredump;
 pub mod elf;
 /// execve 系统调用策略 — 指针校验 / argv 扫描 / SUID 提权

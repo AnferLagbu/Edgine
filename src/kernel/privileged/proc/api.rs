@@ -179,6 +179,20 @@ pub fn user_proc_setup_empty_argv(pid: u32) -> i32 {
     unsafe { user_proc_setup_argv(pid, core::ptr::null(), 0, core::ptr::null(), 0) }
 }
 
+/// 设置进程 `comm`（`/proc/<pid>/status` 的 `Name`）。
+///
+/// 调用方负责按 Linux `TASK_COMM_LEN` 折叠（见
+/// `functions::proc::comm`）；本函数只做进程表写入，不做截断或校验。
+///
+/// 返回 0 表示已写入；进程不存在返回 -1。
+#[must_use]
+pub fn user_proc_set_name(pid: u32, name: &str) -> i32 {
+    proc_ops::process_with(pid, |proc| {
+        *proc.name.lock() = alloc::string::String::from(name);
+    })
+    .map_or(-1, |()| 0)
+}
+
 // SAFETY: FFI 导出函数，通过 C ABI 与外部代码互操作
 /// 按 PID 进入指定用户进程 (Ring 3 / EL0)。
 #[unsafe(no_mangle)]
