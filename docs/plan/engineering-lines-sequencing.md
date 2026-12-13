@@ -63,9 +63,9 @@
   - 状态：[]
 
 - **R5 前置：procfs VFS 挂载**
-  - 描述：procfs 已有条目表与文本渲染，但未注册为 VFS `FileSystem`，`mount("procfs")` 当前不成立；它同时是 R-C 诊断面的前置。
-  - 方案：单独立项，按 [procfs VFS 挂载工程](./procfs-vfs-project.md) 的 PF-0..PF-5 推进；本册只保留依赖关系，不重复批次细节。
-  - 状态：[]
+  - 描述：procfs 已注册为 VFS `FileSystem`，生产 init 在 `/dev` 之后挂载 `/proc`，双架构用户态 e2e 通过；它同时是 R-C 诊断面的前置。
+  - 方案：按 [procfs VFS 挂载工程](./procfs-vfs-project.md) 的 PF-0..PF-5 推进完成；本册只保留依赖关系，不重复批次细节。
+  - 状态：[X]
 
 - **R 线验收**
   - 描述：审计读数不是越低越好，而是“该接的接、该删的删、该保留的有理由”。

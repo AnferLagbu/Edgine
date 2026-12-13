@@ -131,7 +131,7 @@ Linux 的 stdio 是 fd，前提是 tty 有输入队列；无队列时 `read` 只
 
 覆盖边界（诚实记录两条）：
 
-- `/proc` 未接 VFS 注册表（用户态 `mount("procfs")` 返回 `ENOTSUP`），状态字符只有 host 形状锁 `console_tty_stop_state_test` 钉，**没有端到端腿**。
+- `/proc` 已由 PF-5 接入 VFS 并由生产 init 挂载，用户态可读取 `/proc/<pid>/status`；停止态字符本身仍由 host 形状锁 `console_tty_stop_state_test` 钉，尚未在 `/proc/<pid>/status` 上做逐字符 e2e。
 - `tick frozen=1` 只证明子进程没在跑用户代码，不区分"已摘出运行队列"与"仍在队列但在 `schedule` 里睡"；后者由上面那条负控制间接钉住。
 
 **C2b2 会话↔终端绑定（已落地）**

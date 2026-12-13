@@ -1,8 +1,8 @@
 //! Edgine init 启动原语库.
 //!
-//! 生产 `init` 与测试 `init-test` 共用的一层：根切换、`/dev` 挂载、标准流安装、
-//! 文件存在性探测、毫秒休眠与 PID 1 终态阻塞回收。探针本体不在此 crate ——
-//! 它们只属于 `init-test`，不得链接进生产镜像。
+//! 生产 `init` 与测试 `init-test` 共用的一层：根切换、`/dev` 与 `/proc` 挂载、
+//! 标准流安装、文件存在性探测、毫秒休眠与 PID 1 终态阻塞回收。探针本体不在此
+//! crate —— 它们只属于 `init-test`，不得链接进生产镜像。
 
 #![no_std]
 
@@ -85,6 +85,41 @@ pub fn dev_mount() {
     }
     let _ = fs_close(fd);
     println("[DEVMNT] PASS: /dev devfs mounted, /dev/null reachable");
+}
+
+/// 在根定下来之后挂载生产 `/proc` (`ProcFS`).
+///
+/// 与 [`dev_mount`] 同口径：必须在 `switch_root` 之后挂，否则切根后挂载点
+/// 留在旧根不可见；只挂一次，重复挂载由 procfs 自身幂等处理。
+///
+/// PF-5 三态: mkdir/mount/自证任一步失败打印 `[PROCFS] FAIL` 并继续
+/// (不 panic)，判据由启动门禁消费 `[PROCFS] PASS`。
+pub fn proc_mount() {
+    let mkdir_rc = fs_mkdir(b"/proc\0");
+    if mkdir_rc != 0 && mkdir_rc != -EEXIST {
+        print("[PROCFS] FAIL: mkdir /proc rc=");
+        print_dec(i64::from(mkdir_rc));
+        print_char(b'\n');
+        return;
+    }
+    let mount_rc = fs_mount(b"none\0", b"/proc\0", b"procfs\0", b"defaults\0");
+    if mount_rc != 0 {
+        print("[PROCFS] FAIL: mount procfs rc=");
+        print_dec(i64::from(mount_rc));
+        print_char(b'\n');
+        return;
+    }
+    // 自证: mount 返回 0 只证明挂载表登记成功；再打开 `/proc/version`
+    // 证明 ProcFs 实例真的覆盖了 `/proc`，而不是空挂载点。
+    let fd = fs_open(b"/proc/version\0", O_RDONLY, 0);
+    if fd < 0 {
+        print("[PROCFS] FAIL: open /proc/version rc=");
+        print_dec(i64::from(fd));
+        print_char(b'\n');
+        return;
+    }
+    let _ = fs_close(fd);
+    println("[PROCFS] PASS: /proc procfs mounted, /proc/version reachable");
 }
 
 /// D5-h: Linux 式 `switch_root` — 把视图根从引导根换成磁盘真实根.

@@ -24,34 +24,34 @@
 - **已知权限与真实性风险**
   - 描述：`fs` 子系统质量评估已指出 `/proc/[pid]/cmdline` 与 `/proc/[pid]/fd` 缺少权限校验，任意主体可读其他进程命令行与 fd 列表；当前 `ProcfsData::read` 也没有 `SubjectId` 参数。PF-2 已修 `read_sys_cpu` 小缓冲区、`read_process_cmdline` 零长度、`read_version` / `read_cpuinfo` / `read_mounts` / `read_uptime` / `read_stat` 写死机器信息与伪 0；仍余 `read_process_status` 固定 `State: R`、`Uid/Gid 0`，以及 `read_current` 固定 `PID: 0 / Name: kernel`。
   - 方案：在开放进程敏感条目之前先过权限门；把仍写死的进程状态/身份改为真实数据或明确裁剪。PF-3、PF-4 分别处理进程条目与权限门。
-  - 状态：[]
+  - 状态：[X]
 
 ### 目标
 
 - **G1：真实挂载**
   - 描述：`mount("procfs", "/proc", ...)` 返回 0，`/proc` 根目录可由 `ls` 枚举，`/proc/version` 等静态条目可由 `cat` 读取。
   - 方案：完成 `FileSystem` / `Inode` 适配、注册表与 init 挂载；挂载失败必须返回真实错误，不允许只写挂载表不绑后端。
-  - 状态：[]
+  - 状态：[X]
 
 - **G2：目录树正确**
   - 描述：`/proc`、`/proc/sys`、`/proc/fs`、`/proc/sys/klog` 的目录项、`d_type`、`d_ino` 与游标正确；目录读取不跳项、不重复。
   - 方案：复用当前 `(name, type, inode, next_offset)` 目录游标契约；静态树用固定节点号，动态 PID 条目用 `pid + 子项` 编码。
-  - 状态：[]
+  - 状态：[X]
 
 - **G3：只读语义**
   - 描述：procfs 文件不可写、不可创建、不可删除、不可重命名；写入返回 `ReadOnlyFilesystem` 或 `NotSupported`，不能静默成功。
   - 方案：`FileSystem` 的写操作与 `Inode::write` 显式返回错误；`stat` 使用只读权限位；不实现 `mkdir` / `unlink` / `rename`。
-  - 状态：[]
+  - 状态：[X]
 
 - **G4：进程可观测面**
   - 描述：至少能看到 PID 1 与测试进程的 `/proc/<pid>/status`、`cmdline`、`stat`；`/proc/<pid>/fd` 只在权限门通过后暴露。
   - 方案：按进程表动态生成 PID 目录，不维护第二份 PID 注册表；先做只读文本，不承诺 Linux `fd` 的 `readlink` 语义。
-  - 状态：[]
+  - 状态：[X]
 
 - **G5：可验证**
   - 描述：宿主单测、双架构 QEMU 探针与负控制同时存在；不以“实现存在”代替“用户态可读”。
   - 方案：增加 `[PROCFS]` fail-closed 标记与 `ls` / `cat` 断言；补齐 `ENOENT`、`EROFS`、未初始化挂载等失败分支。
-  - 状态：[]
+  - 状态：[X]
 
 ### 现状
 
@@ -158,10 +158,10 @@
   - 方案：
     - init 在 `/dev` 挂载之后、用户探针之前挂载 `/proc`；挂载失败打印固定失败行并使探针 fail-closed。
     - 新增 `procfs_probe()`：执行 `ls -1 /proc`、`cat /proc/version`、`cat /proc/cpuinfo`、`cat /proc/mounts`、`cat /proc/<pid>/status`（PID 用实际测试进程），断言关键字段与退出码。
-    - 负控制：写 `/proc/version` 必须失败；不存在条目返回 `ENOENT`；未初始化时挂载返回 `NotInitialized`；跨主体读 `cmdline` / `fd` 返回 `EACCES`。
+    - 负控制：写 `/proc/version` 必须失败；不存在条目返回 `ENOENT`；未初始化时挂载返回 `NotInitialized`、跨主体读 `cmdline` / `fd` 返回 `PermissionDenied` 由 host 用例覆盖（启动期只有一个 bootstrap 主体，QEMU 内无法制造第二主体）。
     - 同步更新 `docs/explain/ref-naming.md`、`docs/plan/linux-compat-maintenance.md` 等“procfs 已验证”表述；只有 e2e 绿后才改口径。
     - 跑 `AGENTS.md` §2.3 七门槛；特别检查 `audit_unwired_pub_fn.py` 不新增 R2、`audit_comment_language.py` 与 rustdoc 不因新增公共 API 变红。
-  - 状态：[]
+  - 状态：[X]
 
 ### 待办
 
@@ -172,7 +172,7 @@
 
 - **PF-2 收口记录**
   - 描述：`STATIC_NODES` 从 11 项扩到 20 项，补齐 `/sys/klog`、`/sys/cpu`、`/sys/memory`、`/sys/config`、`/sys/config.json`、`/sys/klog/sinks`、`/sys/klog/sinks.json`、`/fs/dcache`、`/fs/egfs`；`ProcfsEntry` 增加 `parent`，条目名改为单段，`ProcfsData::readdir(parent, index)` 只枚举直接子项。静态表容量用编译期断言约束在 `PROCFS_MAX_ENTRIES` 内。
-  - 方案：`read_mounts` 改为遍历 `VFS_MANAGER.mounts`；`VfsMount` 未建模 options 时写 `-`，不复制 Linux 默认 `rw,nosuid,...`。`read_version` 使用构建期 `CARGO_PKG_VERSION` 与目标架构，不再写死 rustc/日期；`read_cpuinfo` 按目标架构分栏，删除 family/model/stepping/flags 等硬编码；`read_uptime` 只输出已采集的 uptime 并标注 idle 未采集；`read_stat` 删除整排伪 0，RTC 可用时输出真实 btime，否则标注未采集；`read_sys_cpu` 的 fallback 去掉 x86_64 硬编码；进程读取的裸 `-1` 改为 `NoSuchProcess`。新增 2 个 `procfs_core` 单测（父子树、挂载表渲染）与 `procfs_vfs_pf2_test.rs` 的 7 个 host 用例；更新 PF-1 的 `/sys` 预期和 `procfs_test.rs` 的真实渲染断言。`read_mounts` 在 `procfs_core` 新增 1 个 VFS 挂载表取锁点，已按 `audit_deadlock_matrix` 要求登记到 `scripts/lock_order_static.baseline.json`；该路径只取挂载表单一锁，不嵌套其他锁。七门槛全绿，PF-5 的生产 `/proc` 挂载与用户态 e2e 仍未开始。
+  - 方案：`read_mounts` 改为遍历 `VFS_MANAGER.mounts`；`VfsMount` 未建模 options 时写 `-`，不复制 Linux 默认 `rw,nosuid,...`。`read_version` 使用构建期 `CARGO_PKG_VERSION` 与目标架构，不再写死 rustc/日期；`read_cpuinfo` 按目标架构分栏，删除 family/model/stepping/flags 等硬编码；`read_uptime` 只输出已采集的 uptime 并标注 idle 未采集；`read_stat` 删除整排伪 0，RTC 可用时输出真实 btime，否则标注未采集；`read_sys_cpu` 的 fallback 去掉 x86_64 硬编码；进程读取的裸 `-1` 改为 `NoSuchProcess`。新增 2 个 `procfs_core` 单测（父子树、挂载表渲染）与 `procfs_vfs_pf2_test.rs` 的 7 个 host 用例；更新 PF-1 的 `/sys` 预期和 `procfs_test.rs` 的真实渲染断言。`read_mounts` 在 `procfs_core` 新增 1 个 VFS 挂载表取锁点，已按 `audit_deadlock_matrix` 要求登记到 `scripts/lock_order_static.baseline.json`；PF-5 又在该路径前读取当前进程根快照（`current_root_string`），两次取锁先后独立、不嵌套，`audit full` 重跑未新增未登记锁边。七门槛全绿，PF-5 的生产 `/proc` 挂载与用户态 e2e 仍未开始。
   - 状态：[X]
 
 - **PF-3 收口记录**
@@ -183,6 +183,11 @@
 - **PF-4 收口记录**
   - 描述：`ProcfsInode` 保存打开主体，`cmdline` / `fd` 在 `fs_open`、`Inode::read`、`fs_pread_inode` 三个入口做“同主体或系统特权”判定，异主体返回 `PermissionDenied`；PID 目录 `readdir` 对无权主体不列出 `fd`；经 inode 号还原的 inode 拿不到打开主体，按 `None` 失败关闭；`stat` 的动态节点 `owner_pwm` / uid / gid 取目标进程主体，静态节点保持内核所有；`chmod` / `chown` 统一 `ReadOnlyFilesystem`。
   - 方案：复用 `authorize::is_system_privileged` 与 `subject::uid_of` / `gid_of`，不调用 `authorize::decide(FS_CAP_READ)`（默认用户持有该能力，会把跨主体读取误判为允许）；目标主体经 `process_get_pwm` 读取，取不到或双方都是未登记主体时拒绝，不回落“全员可读”。顺带修复 `decode_pid_node_id` 不接受 `sub=0` 的缺陷：此前 `/proc/<pid>` 目录节点号能由 `fs_resolve_path` 返回，却无法由 `fs_resolve_inode` 还原。新增 `host-tests/tests/procfs_vfs_pf4_test.rs` 4 个用例，并在 PF-3 解析用例补目录 inode 还原断言。七门槛：双架构构建 6/6、host 测试 1894 通过 0 失败、内核 host 单测 842 + 771 通过 0 失败、`audit full` `AUDIT2_RC=0`、独立 QEMU 2/2、双架构 rustdoc 通过。UEFI 腿在本机默认 40s 等待上限下两次超时（用户态探针尚未跑到 `[SCHED] SNAP END`），最终以 `UEFI_BOOT_TIMEOUT=90` 重跑完整审计通过；只放宽等待上限，判据未改。
+  - 状态：[X]
+
+- **PF-5 收口记录**
+  - 描述：`init-common` 新增生产 `proc_mount()`，在 `switch_root_probe()` / `dev_mount()` 之后 `mkdir("/proc")`、`mount("procfs","/proc")` 并自证打开 `/proc/version`，失败打印固定 `[PROCFS] FAIL` 后继续；生产 `init` 与 `init-test` 都在 `/dev` 之后、标准流安装之前调用它。`init-test` 在 `install_stdio()` 之后新增无条件 `procfs_probe()`：直接经 `fs_open`/`fs_readdir`/`fs_read` 枚举 `/proc`，读取 `version` / `cpuinfo` / `mounts`，读取当前 PID 的 `status`（校验 `Name:`/`State:`/`Tgid:`/`Uid:`/`Gid:` 字段与真实 `Pid:`）、`cmdline`（校验 NUL 结尾）与 `fd`（校验 0/1/2），并做写 `version` 得 EROFS、打开不存在条目得 ENOENT 两条负控制。
+  - 方案：`procfs_probe()` 不依赖 busybox，只用 `userlib` syscall 封装；结果行走 `LineWriter` 单次写，固定 `[PROCFS] PASS` / `[PROCFS] FAIL` 前缀。`scripts/qemu_boot_test.sh` 双架构把“挂载自证 PASS + 探针 PASS + 无 FAIL”纳入 fail-closed，避免只启动不验证；`x86_64_ahci_qd_boot_test.sh devmnt` 与 `aarch64_egfs_disk_boot_test.sh` 把生产 init 的 `[PROCFS] PASS` 纳入首启/二启/无盘三相判据。e2e 同时抓到并修掉一个真实语义问题：切根后挂载表按真实路径登记（`/disk/proc`），`/proc/mounts` 原样输出会把宿主根路径泄露给用户；`read_mounts` 现按当前进程根前缀归一为视图路径（`/proc`），并新增 `render_mounts_strips_current_root_prefix` 单测。e2e 实测启动期 bootstrap 进程由 ELF 装载器创建、`name` 为空（PF-3 只真实化有创建时间的用户进程），因此探针校验 `Name:` 字段形状与真实 PID，不把具体名字钉成 `init`；该边界已在代码注释与本记录标注。七门槛：双架构构建 6/6、host 测试 1894 通过 0 失败、内核 host 单测 843 + 771 通过 0 失败、独立 QEMU 2/2（双架构 `[PROCFS] PASS` 均纳入 fail-closed）、`audit full` `AUDIT4_RC=0`（UEFI 等待上限 90s，判据未改；含 x86_64 生产腿与 aarch64 EGFS 三相生产腿）、双架构 rustdoc 通过。
   - 状态：[X]
 
 ### 决策记录
@@ -214,8 +219,9 @@
 
 ### 变更历史
 
-> 本册只记录计划与决策，不把 `[X]` 当发布证据；实现完成仍需 PF-5 的双架构 e2e 与七门槛。
+> 本册只记录计划与决策，不把 `[X]` 当发布证据；PF-5 的双架构 e2e 与七门槛已完成，读数见下方收口记录。
 
 - 2026-12-13：PF-2 收口。静态树补齐 20 项，`ProcfsEntry` 改为父子模型；`/proc/mounts` 接真实 VFS 挂载表；`version` / `cpuinfo` / `uptime` / `stat` / `sys/cpu` 去除写死机器信息；新增 PF-2 host 用例；七门槛全绿。
 - 2026-12-13：PF-3 收口。`/proc/<pid>` 目录与 `status` / `cmdline` / `stat` / `fd` 按进程表动态生成，退出后消失；`ProcfsInode` 捕获 `create_time` 防 PID 复用串读；删除 `add_process` / `remove_process` 死接口；新增 PF-3 host 3 例与代际失配内核单测；七门槛全绿。
 - 2026-12-13：PF-4 收口。`cmdline` / `fd` 只允许同主体或系统特权读取，异主体 `PermissionDenied`；PID 目录对无权主体隐藏 `fd`；`stat` 动态节点按目标进程主体填 uid/gid；`chmod` / `chown` 统一 EROFS；修复 PID 目录节点号无法还原的 `sub=0` 解码缺陷；新增 PF-4 host 4 例；七门槛全绿（UEFI 等待上限按本机慢启动放宽到 90s，判据未改）。
+- 2026-12-13：PF-5 收口。生产 `init` 在 `/dev` 之后挂载 `/proc` 并自证 `/proc/version`；`init-test` 新增无条件 `procfs_probe()` 覆盖目录枚举、静态文本、当前进程 `status`/`cmdline`/`fd` 与 EROFS/ENOENT 负控制；`qemu_boot_test.sh` 双架构把 `[PROCFS]` 标记纳入 fail-closed；同步修正切根后 `/proc/mounts` 的视图路径，并把生产 init 的 `/proc` 挂载纳入 x86_64 AHCI 与 aarch64 EGFS 生产启动腿；更新 `ref-naming`、`linux-compat-maintenance`、`console-tty` 与工程线依赖状态；七门槛全绿。

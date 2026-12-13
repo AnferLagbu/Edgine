@@ -214,26 +214,28 @@ forbid() {
 }
 
 # devmnt: 出货默认镜像 + 带盘两启. 判据只取用户态启动面 (切根 / 磁盘挂载 /
-# 生产 /dev 挂载), 不涉及 NCQ 与块队列; 判据全在 [SWROOT]/[DEVMNT] 两行,
-# 看到即收工, 不让 QEMU 空转.
+# 生产 /dev 与 /proc 挂载), 不涉及 NCQ 与块队列; 判据全在 [SWROOT]/[DEVMNT]/
+# [PROCFS] 三行, 看到即收工, 不让 QEMU 空转.
 if [ "$MODE" = "devmnt" ]; then
-    LOG1="$(run_until format '\[DEVMNT\] (PASS|FAIL)')"
+    LOG1="$(run_until format '\[PROCFS\] (PASS|FAIL)')"
     need "$LOG1" \
         'No valid uberblock found, formatting first drive' \
         'FORMAT: Complete' \
         'EGFS mounted at /disk' \
         '\[MSYNC\] PASS' \
         '\[SWROOT\] PASS' \
-        '\[DEVMNT\] PASS'
-    forbid "$LOG1" '\[MSYNC\] FAIL' '\[SWROOT\] FAIL' '\[DEVMNT\] FAIL' 'kernel panic'
-    LOG2="$(run_until remount '\[DEVMNT\] (PASS|FAIL)')"
+        '\[DEVMNT\] PASS' \
+        '\[PROCFS\] PASS: /proc procfs mounted'
+    forbid "$LOG1" '\[MSYNC\] FAIL' '\[SWROOT\] FAIL' '\[DEVMNT\] FAIL' '\[PROCFS\] FAIL' 'kernel panic'
+    LOG2="$(run_until remount '\[PROCFS\] (PASS|FAIL)')"
     need "$LOG2" \
         'Valid uberblock found' \
         'EGFS mounted at /disk' \
         '\[MSYNC\] PASS' \
         '\[SWROOT\] PASS' \
-        '\[DEVMNT\] PASS'
-    forbid "$LOG2" '\[MSYNC\] FAIL' '\[SWROOT\] FAIL' '\[DEVMNT\] FAIL' 'kernel panic'
+        '\[DEVMNT\] PASS' \
+        '\[PROCFS\] PASS: /proc procfs mounted'
+    forbid "$LOG2" '\[MSYNC\] FAIL' '\[SWROOT\] FAIL' '\[DEVMNT\] FAIL' '\[PROCFS\] FAIL' 'kernel panic'
     echo "[ahci-qd:${MODE}] PASS"
     echo "  format:  $LOG1"
     echo "  remount: $LOG2"

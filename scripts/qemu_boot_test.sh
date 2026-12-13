@@ -897,6 +897,16 @@ if [ "$ARCH" = "all" ] || [ "$ARCH" = "x86_64" ]; then
                 warn "[x86_64] wasm 探针载体态不合规 (无 SKIP 亦无 PASS, 或出现 FAIL) (W-7)"
                 [ "$FAIL_OK" = "0" ] && RESULT=1
             fi
+            # PF-5: `/proc` 生产挂载 + 用户态 e2e —— 挂载自证与探针都必须 PASS,
+            # 且不得出现 `[PROCFS] FAIL`; 探针覆盖目录枚举/静态文本/进程条目/负控制.
+            if grep -aq "\[PROCFS\] PASS: /proc procfs mounted" "$X64_LOG" \
+                && grep -aq "\[PROCFS\] PASS: ls+version" "$X64_LOG" \
+                && ! grep -aq "\[PROCFS\] FAIL" "$X64_LOG"; then
+                ok "[x86_64] procfs 生产挂载 + 用户态 e2e 通过 (PF-5)"
+            else
+                warn "[x86_64] procfs 生产挂载或用户态 e2e 未通过 (PF-5)"
+                [ "$FAIL_OK" = "0" ] && RESULT=1
+            fi
             # APS-05 (DECISION-084): 双核并发 EL0 判据. 用户态 syscall 只能由 EL0
             # 任务发起, 故每核有界打印 `[SMP] EL0 pid=N cpu=M` 中出现 cpu=0 与 cpu=1
             # 即成对证明两核各自有用户任务运行于 EL0. 缺失即成对判据失败 (fail-closed).
@@ -1240,6 +1250,15 @@ if [ "$ARCH" = "all" ] || [ "$ARCH" = "aarch64" ]; then
                 ok "[aarch64] wasm 探针载体态合规 (SKIP/PASS, 无 FAIL) (W-7)"
             else
                 warn "[aarch64] wasm 探针载体态不合规 (无 SKIP 亦无 PASS, 或出现 FAIL) (W-7)"
+                [ "$FAIL_OK" = "0" ] && RESULT=1
+            fi
+            # PF-5: 与 x86_64 同口径, 生产挂载与用户态 e2e 双 PASS 才放行.
+            if grep -aq "\[PROCFS\] PASS: /proc procfs mounted" "$A64_LOG" \
+                && grep -aq "\[PROCFS\] PASS: ls+version" "$A64_LOG" \
+                && ! grep -aq "\[PROCFS\] FAIL" "$A64_LOG"; then
+                ok "[aarch64] procfs 生产挂载 + 用户态 e2e 通过 (PF-5)"
+            else
+                warn "[aarch64] procfs 生产挂载或用户态 e2e 未通过 (PF-5)"
                 [ "$FAIL_OK" = "0" ] && RESULT=1
             fi
             # APS-05 (DECISION-084): 双核并发 EL0 判据 (与 x86_64 分支同构).

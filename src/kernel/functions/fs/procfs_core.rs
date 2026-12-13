@@ -580,23 +580,46 @@ impl ProcfsData {
     /// 选项字段当前没有在 `VfsMount` 中建模，统一写 `-` 表示未知；不复制
     /// Linux 默认的 `rw,nosuid,nodev,...` 组合来冒充真实挂载参数.
     fn read_mounts(buf: &mut [u8]) -> i32 {
+        // 挂载表按真实路径登记 (`/disk/proc`), 但 `/proc/mounts` 是用户视图,
+        // 必须按当前进程根前缀归一到视图路径 (`/proc`). 先取根再取挂载表:
+        // 两者不嵌套持锁, 且切根后不会把旧根路径泄露给用户.
+        let root = VFS_MANAGER.current_root_string();
         let mounts = VFS_MANAGER.mounts.lock();
-        Self::render_mounts(&mounts[..], buf)
+        Self::render_mounts(&mounts[..], &root, buf)
     }
 
     /// 把挂载表渲染为 `/proc/mounts` 行 (供全局表与单测共用)
-    fn render_mounts(mounts: &[VfsMount], buf: &mut [u8]) -> i32 {
+    fn render_mounts(mounts: &[VfsMount], root: &str, buf: &mut [u8]) -> i32 {
         let mut pos = 0usize;
         for mount in mounts.iter().filter(|mount| mount.used) {
             let fs_name = mount.get_fs_name();
             Self::write_str(buf, &mut pos, fs_name);
             Self::write_str(buf, &mut pos, " ");
-            Self::write_str(buf, &mut pos, mount.get_path());
+            Self::write_str(buf, &mut pos, Self::mount_view_path(mount.get_path(), root));
             Self::write_str(buf, &mut pos, " ");
             Self::write_str(buf, &mut pos, fs_name);
             Self::write_str(buf, &mut pos, " - 0 0\n");
         }
         crate::functions::intcast::low_i32_from_usize(pos)
+    }
+
+    /// 把真实挂载路径折算为当前根下的视图路径.
+    ///
+    /// 根为 `/` 时原样返回；挂载点恰为根时返回 `/`；仅在路径边界处剥离，
+    /// 避免 `/disk2` 被 `/disk` 误裁。
+    fn mount_view_path<'a>(path: &'a str, root: &str) -> &'a str {
+        if root == "/" || root.is_empty() {
+            return path;
+        }
+        if path == root {
+            return "/";
+        }
+        if let Some(rest) = path.strip_prefix(root)
+            && rest.starts_with('/')
+        {
+            return rest;
+        }
+        path
     }
 
     /// 分发 `/proc/[pid]/*` 进程条目读取 (未匹配返回 `None`)
@@ -946,12 +969,36 @@ mod tests {
         mounts[1].used = true;
 
         let mut buf = [0u8; 256];
-        let rc = ProcfsData::render_mounts(&mounts, &mut buf);
+        let rc = ProcfsData::render_mounts(&mounts, "/", &mut buf);
         assert!(rc > 0);
         let text = core::str::from_utf8(&buf[..crate::functions::intcast::usize_from_i32(rc)])
             .expect("mounts 输出应为 UTF-8");
         assert_eq!(text, "ramfs / ramfs - 0 0\ndevfs /dev devfs - 0 0\n");
         assert!(!text.contains("/tmp"), "不得伪造 /tmp 挂载");
         assert!(!text.contains("nosuid"), "未建模的选项不能复制默认值");
+    }
+
+    #[test]
+    fn render_mounts_strips_current_root_prefix() {
+        let mut mounts = [VfsMount::new(), VfsMount::new(), VfsMount::new()];
+        mounts[0].set_path("/disk");
+        mounts[0].set_fs_type("egfs");
+        mounts[0].used = true;
+        mounts[1].set_path("/disk/dev");
+        mounts[1].set_fs_type("devfs");
+        mounts[1].used = true;
+        mounts[2].set_path("/disk/proc");
+        mounts[2].set_fs_type("procfs");
+        mounts[2].used = true;
+
+        let mut buf = [0u8; 256];
+        let rc = ProcfsData::render_mounts(&mounts, "/disk", &mut buf);
+        let text = core::str::from_utf8(&buf[..crate::functions::intcast::usize_from_i32(rc)])
+            .expect("mounts 输出应为 UTF-8");
+        assert_eq!(
+            text,
+            "egfs / egfs - 0 0\ndevfs /dev devfs - 0 0\nprocfs /proc procfs - 0 0\n"
+        );
+        assert_eq!(ProcfsData::mount_view_path("/disk2/x", "/disk"), "/disk2/x");
     }
 }

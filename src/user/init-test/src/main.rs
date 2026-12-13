@@ -12,14 +12,14 @@ use userlib::sys::{
     CLONE_FILES, CLONE_FS, CLONE_PARENT_SETTID, CLONE_SETTLS, CLONE_SIGHAND, CLONE_THREAD,
     CLONE_VM, EAGAIN, IPPROTO_TCP, InAddr, Itimerspec, MAP_SHARED, MS_SYNC, O_CREAT, O_RDONLY,
     O_RDWR, O_TRUNC, O_WRONLY, POLLIN, PROT_READ, PROT_WRITE, PollFd, SHUT_WR, SO_REUSEADDR,
-    SOCK_STREAM, SOL_SOCKET, SockaddrIn, TCP_NODELAY, TFD_NONBLOCK, Timespec, accept,
+    SOCK_STREAM, SOL_SOCKET, SockaddrIn, TCP_NODELAY, TFD_NONBLOCK, Timespec, UserDirEntry, accept,
     ahci_qd_fault, ahci_qd_race, ahci_qd_wake, arch_prctl, bind, clock_gettime, clone_thread,
     close_socket, dup2_fd, env_chdir, env_chroot, exit_group, fork, fs_close, fs_mkdir, fs_open,
-    fs_read, fs_unlink, fs_write, ftruncate, futex_wait, futex_wait_bitset, futex_wake, getpid,
-    getsockopt, gettid, kill, listen, lseek, mmap, msync, munmap, nanosleep, pipe_create, poll,
-    proc_exec, proc_exit, recv, rt_sigaction, sched_snapshot, sched_yield, send, set_tid_address,
-    setsockopt, shutdown, socket, tgkill, timerfd_create, timerfd_settime, wait_pid,
-    wait_pid_status, wait_pid_status_nohang,
+    fs_read, fs_readdir, fs_unlink, fs_write, ftruncate, futex_wait, futex_wait_bitset, futex_wake,
+    getpid, getsockopt, gettid, kill, listen, lseek, mmap, msync, munmap, nanosleep, pipe_create,
+    poll, proc_exec, proc_exit, recv, rt_sigaction, sched_snapshot, sched_yield, send,
+    set_tid_address, setsockopt, shutdown, socket, tgkill, timerfd_create, timerfd_settime,
+    wait_pid, wait_pid_status, wait_pid_status_nohang,
 };
 // LC-0-d: 事件等待 `[COMPAT]` 探针用的 select/pselect6/epoll 封装.
 use userlib::sys::{
@@ -48,7 +48,9 @@ use userlib::sys::{
 };
 use userlib::{line, print, print_char, print_dec, println};
 // 生产/测试共用的启动原语 (根切换、/dev 挂载、标准流、休眠与终态回收).
-use init_common::{delay_ms, dev_mount, file_present, idle_reap, install_stdio, switch_root_probe};
+use init_common::{
+    delay_ms, dev_mount, file_present, idle_reap, install_stdio, proc_mount, switch_root_probe,
+};
 // DHCPv6 运行时策略配置面 (#298): 纯配置 syscall, 不依赖网络/NIC, 双架构通用.
 use userlib::sys::{EgDhcpv6Policy, dhcpv6_get_policy, dhcpv6_set_policy};
 
@@ -144,9 +146,14 @@ pub extern "C" fn _start() -> ! {
     // 生产启动: 在最终根把 DevFS 挂到 `/dev`, 此后 `/dev/tty` 等标准设备节点
     // 对所有用户进程可达 (不再依赖测试载荷自挂).
     dev_mount();
+    // PF-5: 生产 `/proc` 挂载 (在 `/dev` 之后、用户探针之前).
+    proc_mount();
     // 档 B: 标准流装成真实 fd (0/1/2 → open("/dev/console")), 此后读写都走
     // VFS 的 DevFS 对象, 不再依赖 syscall 层的 fd 0/1/2 旁路.
     install_stdio();
+    // PF-5: `/proc` 用户态 e2e —— 目录枚举、静态文本、进程条目与只读负控制.
+    // 挂载本身由上面的生产 `proc_mount()` 完成，探针不再自挂.
+    procfs_probe();
     // 档 B: 键盘 → active VT 输入环 → read(0) 的端到端探针 (仅测试载荷).
     #[cfg(target_arch = "x86_64")]
     probe_if_selftest!(selftest, kbd_read_probe(file_present(b"/bin/kbd-in\0")););
@@ -3352,11 +3359,178 @@ fn musl_dlopen_probe() {
     }
 }
 
-/// LC-1-c: 真实 busybox applet 组与独立 Lua 解释器的组合路径。
+/// PF-5: `/proc` 用户态端到端探针.
 ///
-/// 所有子进程 `stdout` 重定向到 `/tmp/lc1c/*.out`，父进程用 `fs_read` 校验真实
-/// 输出；不靠“进程还活着”判绿。每个 applet 单独 `fork/exec`，失败只影响自己的
-/// `[COMPAT] APP <name>` 标记。共享文件与目录由父进程在 test rootfs 上建立。
+/// 覆盖生产 `proc_mount()` 挂上的真实 `/proc`：目录枚举、`version` /
+/// `cpuinfo` / `mounts` 静态文本、当前进程 `status` / `cmdline` / `fd`，
+/// 以及只读与不存在两条负控制。跨主体 `cmdline` / `fd` 的权限门由 PF-4
+/// host 用例覆盖 —— 启动期只有一个 bootstrap 主体，无法在此制造第二主体。
+fn procfs_probe() {
+    match procfs_probe_inner() {
+        Ok(()) => line(|w| {
+            w.s("[PROCFS] PASS: ls+version+cpuinfo+mounts+status+cmdline+fd+neg");
+        }),
+        Err((tag, rc)) => line(|w| {
+            w.s("[PROCFS] FAIL: ").s(tag).s(" rc=").d(i64::from(rc));
+        }),
+    }
+}
+
+fn procfs_probe_inner() -> Result<(), (&'static str, i32)> {
+    // 1. `ls -1 /proc`: 目录游标必须列出静态条目且能正常结束.
+    let fd = fs_open(b"/proc\0", O_RDONLY, 0);
+    if fd < 0 {
+        return Err(("open-proc", fd));
+    }
+    let mut seen = [false; 4];
+    let mut guard = 0u32;
+    loop {
+        let mut entry = UserDirEntry {
+            node: 0,
+            file_type: 0,
+            name: [0; 256],
+        };
+        let rc = fs_readdir(fd, &mut entry);
+        if rc < 0 {
+            let _ = fs_close(fd);
+            return Err(("readdir-proc", rc));
+        }
+        if rc == 0 {
+            break;
+        }
+        guard += 1;
+        if guard > 64 {
+            let _ = fs_close(fd);
+            return Err(("readdir-proc-loop", 0));
+        }
+        seen[0] |= procfs_name_is(&entry.name, b"version");
+        seen[1] |= procfs_name_is(&entry.name, b"cpuinfo");
+        seen[2] |= procfs_name_is(&entry.name, b"mounts");
+        seen[3] |= procfs_name_is(&entry.name, b"current");
+    }
+    let _ = fs_close(fd);
+    if !seen.iter().all(|v| *v) {
+        return Err(("ls-missing", 0));
+    }
+
+    let mut buf = [0u8; 1024];
+
+    // 2. `cat /proc/version`: 真实版本行，不是空文件或固定错误行.
+    let n = procfs_read(b"/proc/version\0", &mut buf, "read-version")?;
+    if !lc1c_contains(&buf[..n], b"Edgine version") {
+        return Err(("version-content", i32::try_from(n).unwrap_or(-1)));
+    }
+
+    // 3. `cat /proc/cpuinfo`: 至少由读取函数产出非空内容.
+    let n = procfs_read(b"/proc/cpuinfo\0", &mut buf, "read-cpuinfo")?;
+    if n == 0 {
+        return Err(("cpuinfo-empty", 0));
+    }
+
+    // 4. `cat /proc/mounts`: 生产 `/proc` 必须出现在真实挂载表里.
+    let n = procfs_read(b"/proc/mounts\0", &mut buf, "read-mounts")?;
+    if !lc1c_contains(&buf[..n], b"procfs /proc") {
+        return Err(("mounts-missing-proc", 0));
+    }
+
+    // 5. `cat /proc/<pid>/status`: PID 必须来自当前进程；启动期 bootstrap
+    // 进程由 ELF 装载器创建，name 为空是已知边界（PF-3 只真实化有
+    // create_time/名字来源的用户进程），故这里校验字段形状与 PID，不把
+    // `Name` 的具体值钉死成 "init"。
+    let pid = getpid();
+    let pid_i = i64::try_from(pid).map_err(|_| ("pid-range", 0))?;
+    let status_path = procfs_pid_path(pid_i, b"/status\0");
+    let n = procfs_read(&status_path, &mut buf, "read-status")?;
+    if !lc1c_contains(&buf[..n], b"Name:\t")
+        || !lc1c_contains(&buf[..n], b"State:\t")
+        || !lc1c_contains(&buf[..n], b"Tgid:\t")
+        || !lc1c_contains(&buf[..n], b"Uid:\t")
+        || !lc1c_contains(&buf[..n], b"Gid:\t")
+    {
+        return Err(("status-fields", 0));
+    }
+    let mut pid_needle = [0u8; 32];
+    let mut needle_pos = 0usize;
+    append_bytes(&mut pid_needle, &mut needle_pos, b"Pid:\t");
+    append_dec(&mut pid_needle, &mut needle_pos, pid_i);
+    if !lc1c_contains(&buf[..n], &pid_needle[..needle_pos]) {
+        return Err(("status-pid", 0));
+    }
+
+    // 6. `cat /proc/<pid>/cmdline`: 同主体读取必须成功，且按 ABI 以 NUL 结尾.
+    let cmdline_path = procfs_pid_path(pid_i, b"/cmdline\0");
+    let n = procfs_read(&cmdline_path, &mut buf, "read-cmdline")?;
+    if n == 0 || n > 64 || buf[n - 1] != 0 {
+        return Err(("cmdline-shape", 0));
+    }
+
+    // 7. `cat /proc/<pid>/fd`: 同主体读取，标准流 fd 必须已登记.
+    let fd_path = procfs_pid_path(pid_i, b"/fd\0");
+    let n = procfs_read(&fd_path, &mut buf, "read-fd")?;
+    if !lc1c_contains(&buf[..n], b"0 ->")
+        || !lc1c_contains(&buf[..n], b"1 ->")
+        || !lc1c_contains(&buf[..n], b"2 ->")
+    {
+        return Err(("fd-content", 0));
+    }
+
+    // 8. 负控制：写只读 procfs 必须 EROFS，不能静默成功.
+    let wfd = fs_open(b"/proc/version\0", O_WRONLY, 0);
+    if wfd >= 0 {
+        let _ = fs_close(wfd);
+        return Err(("write-version-succeeded", wfd));
+    }
+    if wfd != -30 {
+        return Err(("write-version-errno", wfd));
+    }
+
+    // 9. 负控制：不存在的条目必须 ENOENT，不能折叠成 EIO.
+    let missing = fs_open(b"/proc/no-such-entry\0", O_RDONLY, 0);
+    if missing >= 0 {
+        let _ = fs_close(missing);
+        return Err(("missing-succeeded", missing));
+    }
+    if missing != -2 {
+        return Err(("missing-errno", missing));
+    }
+
+    Ok(())
+}
+
+/// 只读打开并读一次 procfs 小文件；返回字节数.
+fn procfs_read(
+    path: &[u8],
+    buf: &mut [u8],
+    tag: &'static str,
+) -> Result<usize, (&'static str, i32)> {
+    let fd = fs_open(path, O_RDONLY, 0);
+    if fd < 0 {
+        return Err((tag, fd));
+    }
+    let n = fs_read(fd, buf);
+    let _ = fs_close(fd);
+    if n < 0 {
+        return Err((tag, n));
+    }
+    usize::try_from(n).map_err(|_| (tag, n))
+}
+
+/// 拼 `/proc/<pid><suffix>`，suffix 需自带 NUL.
+fn procfs_pid_path(pid: i64, suffix: &[u8]) -> [u8; 64] {
+    let mut path = [0u8; 64];
+    let mut pos = 0usize;
+    append_bytes(&mut path, &mut pos, b"/proc/");
+    append_dec(&mut path, &mut pos, pid);
+    append_bytes(&mut path, &mut pos, suffix);
+    path
+}
+
+/// 目录项名称与期望值逐字节比较（名称以 NUL 结尾）.
+fn procfs_name_is(name: &[u8; 256], want: &[u8]) -> bool {
+    let len = name.iter().position(|&b| b == 0).unwrap_or(name.len());
+    &name[..len] == want
+}
+
 const LC1C_BUSYBOX: &[u8] = b"/bin/busybox\0";
 const LC1C_LUA: &[u8] = b"/bin/lua\0";
 const LC1C_DIR: &[u8] = b"/tmp/lc1c\0";
@@ -3539,6 +3713,11 @@ fn lc1c_devfs_probe() {
     lc1c_finish("devfs", status, ok, Some(LC1C_DEV_LS_OUT));
 }
 
+/// LC-1-c: 真实 busybox applet 组与独立 Lua 解释器的组合路径。
+///
+/// 所有子进程 `stdout` 重定向到 `/tmp/lc1c/*.out`，父进程用 `fs_read` 校验真实
+/// 输出；不靠“进程还活着”判绿。每个 applet 单独 `fork/exec`，失败只影响自己的
+/// `[COMPAT] APP <name>` 标记。共享文件与目录由父进程在 test rootfs 上建立。
 fn lc1c_applet_probe() {
     if !file_present(LC1C_BUSYBOX) || !file_present(LC1C_LUA) {
         println("[COMPAT] APP setup FAIL: carrier missing");

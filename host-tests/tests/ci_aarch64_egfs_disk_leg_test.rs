@@ -62,6 +62,9 @@ const SWROOT_FAIL: &str = "[SWROOT] FAIL";
 /// D5-h 之后的生产 /dev 挂载终态串 (产出方 = `init-common` 的 `dev_mount`).
 const DEVMNT_PASS: &str = "[DEVMNT] PASS";
 const DEVMNT_FAIL: &str = "[DEVMNT] FAIL";
+/// PF-5 生产 /proc 挂载终态串 (产出方 = `init-common` 的 `proc_mount`).
+const PROCFS_PASS: &str = "[PROCFS] PASS: /proc procfs mounted";
+const PROCFS_FAIL: &str = "[PROCFS] FAIL";
 
 fn read(p: &str) -> String {
     fs::read_to_string(p).unwrap_or_else(|e| panic!("read {p}: {e}"))
@@ -206,8 +209,8 @@ fn test_no_disk_negative_control_is_present() {
     // 钉整行而非「裸调用 + 换行」: D5-h 给 boot_once 加了 <终态标记> 位, 旧针已脱钩;
     // 整行形态同时钉住「不带盘」与「相 3 等的是 dev 挂载终态 (此前 SWROOT 已打 SKIP)」.
     assert!(
-        script.contains("boot_once \"$P3_LOG\" \"$DEVMNT_PASS\"\n"),
-        "相 3 必须不带盘启动且等到 dev 挂载终态 (追加盘参数或改等 PASS 即负控制失效)"
+        script.contains("boot_once \"$P3_LOG\" \"$PROCFS_PASS\"\n"),
+        "相 3 必须不带盘启动且等到 /proc 挂载终态 (追加盘参数或改等 PASS 即负控制失效)"
     );
     assert!(
         script.contains(&format!("need \"$P3_LOG\" \"{ROOT_MEM}\"")),
@@ -353,6 +356,8 @@ fn test_switch_root_terminal_marker_and_three_state_judgements() {
         ("SWROOT_FAIL", SWROOT_FAIL),
         ("DEVMNT_PASS", DEVMNT_PASS),
         ("DEVMNT_FAIL", DEVMNT_FAIL),
+        ("PROCFS_PASS", PROCFS_PASS),
+        ("PROCFS_FAIL", PROCFS_FAIL),
     ] {
         assert!(
             user_init.contains(marker),
@@ -376,12 +381,16 @@ fn test_switch_root_terminal_marker_and_three_state_judgements() {
         script.contains("grep -qaF \"$DEVMNT_FAIL\" \"$log\""),
         "dev 挂载失败未纳入提前收尾 ⇒ 只能等满超时, 失败归因被拖慢"
     );
+    assert!(
+        script.contains("grep -qaF \"$PROCFS_FAIL\" \"$log\""),
+        "/proc 挂载失败未纳入提前收尾 ⇒ 只能等满超时, 失败归因被拖慢"
+    );
     for phase in ["$P1_LOG", "$P2_LOG"] {
         assert!(
             script.contains(&format!(
-                "boot_once \"{phase}\" \"$DEVMNT_PASS\" \"${{DISK_ARGS[@]}}\""
+                "boot_once \"{phase}\" \"$PROCFS_PASS\" \"${{DISK_ARGS[@]}}\""
             )),
-            "{phase} 必须以 dev 挂载终态为终态且带盘 (改等 EL0/SWROOT 或摘盘即测不到完整链)"
+            "{phase} 必须以 /proc 挂载终态为终态且带盘 (改等 EL0/SWROOT 或摘盘即测不到完整链)"
         );
     }
     for (phase, kind, var) in [
@@ -394,6 +403,12 @@ fn test_switch_root_terminal_marker_and_three_state_judgements() {
         ("$P3_LOG", "need", "$SWROOT_SKIP"),
         ("$P3_LOG", "forbid", "$SWROOT_PASS"),
         ("$P3_LOG", "forbid", "$SWROOT_FAIL"),
+        ("$P1_LOG", "need", "$PROCFS_PASS"),
+        ("$P1_LOG", "forbid", "$PROCFS_FAIL"),
+        ("$P2_LOG", "need", "$PROCFS_PASS"),
+        ("$P2_LOG", "forbid", "$PROCFS_FAIL"),
+        ("$P3_LOG", "need", "$PROCFS_PASS"),
+        ("$P3_LOG", "forbid", "$PROCFS_FAIL"),
     ] {
         assert!(
             script.contains(&format!("{kind} \"{phase}\" \"{var}\"")),
