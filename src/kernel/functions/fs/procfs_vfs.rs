@@ -8,7 +8,9 @@
 //! PF-3 边界：`/proc/<pid>`、`/<pid>/status|cmdline|stat|fd` 已按进程表
 //! 动态生成；节点号高位编码 PID 与子项，`ProcfsInode` 在打开时捕获
 //! `proc_get_create_time`，旧 fd 遇到进程退出或 PID 复用时返回
-//! `NoSuchProcess`。权限门仍留 PF-4。
+//! `NoSuchProcess`。PF-4 权限门已接：`cmdline` / `fd` 只允许同主体或
+//! 系统特权主体读取，PID 目录对无权主体不列出 `fd`；`stat` 的 uid/gid
+//! 按目标进程主体解析。
 
 #![deny(unsafe_code)]
 #![deny(missing_docs)]
@@ -22,8 +24,11 @@ use super::vfs_types::{
     FileSystem, KernelError, KernelResult, SubjectId, VfsDirEntry, VfsFileType, VfsOpenFlags,
     VfsSeekWhence, VfsStat,
 };
+use super::{authorize, subject};
 use crate::privileged::proc::MAX_PROCESSES;
-use crate::privileged::proc::api::{proc_get_create_time, proc_scan_pids, process_with};
+use crate::privileged::proc::api::{
+    proc_get_create_time, proc_scan_pids, process_get_pwm, process_with,
+};
 
 /// 单次渲染上限 — 动态 proc 文件按需渲染到该长度后再按 `offset` 切片.
 ///
@@ -50,19 +55,52 @@ const PID_SUB_FD: u8 = 4;
 /// PID 目录固定子项名，顺序与 `sub` 编号一致
 const PID_SUB_NAMES: [&str; 4] = ["status", "cmdline", "stat", "fd"];
 
+/// 是否属于需要主体校验的敏感子项
+///
+/// `status` / `stat` 是进程状态与会计信息，保持可读；`cmdline` 会泄露命令行
+/// 参数，`fd` 会泄露打开的文件，二者只对同主体或系统特权主体开放。
+const fn is_sensitive_sub(sub: u8) -> bool {
+    matches!(sub, PID_SUB_CMDLINE | PID_SUB_FD)
+}
+
+/// 判定主体能否读取目标进程的敏感条目
+///
+/// 同主体或系统特权级放行；目标进程主体取不到、或双方都是未登记主体时
+/// 一律拒绝，不回退到“全员可读”。不能复用 `authorize::decide(FS_CAP_READ)`：
+/// 默认用户本就持有该能力，会把跨主体读取误判为允许。
+fn can_read_sensitive(pid: u32, reader: SubjectId) -> bool {
+    if authorize::is_system_privileged(reader) {
+        return true;
+    }
+    process_get_pwm(pid).is_some_and(|target| target != 0 && target == reader.raw())
+}
+
+/// 节点是敏感文件且当前主体无权读取
+fn sensitive_denied(node: ProcfsNodeRef, reader: SubjectId) -> bool {
+    match node {
+        ProcfsNodeRef::PidFile { pid, sub } if is_sensitive_sub(sub) => {
+            !can_read_sensitive(pid, reader)
+        }
+        _ => false,
+    }
+}
+
 /// 按 PF-0 编码动态节点号：`0x8000_0000 | (pid << 4) | sub`
 const fn pid_node_id(pid: u32, sub: u8) -> u32 {
     PID_NODE_FLAG | (pid << PID_NODE_PID_SHIFT) | (sub as u32 & PID_NODE_SUB_MASK)
 }
 
 /// 从动态节点号还原 `(pid, sub)`；静态节点号返回 `None`.
+///
+/// `sub=0` 是 PID 目录本身，`1..=4` 是 `status` / `cmdline` / `stat` / `fd`；
+/// 两者都必须能还原，否则 `fs_resolve_path` 给出的目录节点号将无法再打开。
 fn decode_pid_node_id(id: u32) -> Option<(u32, u8)> {
     if id & PID_NODE_FLAG == 0 {
         return None;
     }
     let pid = (id >> PID_NODE_PID_SHIFT) & 0x07FF_FFFF;
     let sub = (id & PID_NODE_SUB_MASK) as u8;
-    if pid == 0 || pid as usize >= MAX_PROCESSES || !(PID_SUB_STATUS..=PID_SUB_FD).contains(&sub) {
+    if pid == 0 || pid as usize >= MAX_PROCESSES || sub > PID_SUB_FD {
         return None;
     }
     Some((pid, sub))
@@ -337,19 +375,33 @@ fn resolve_node(path: &str) -> KernelResult<(ProcfsNodeRef, u64)> {
 }
 
 /// 由静态或动态节点生成只读 `stat`
+///
+/// 静态节点归内核所有，uid/gid 为 0；动态 PID 节点取目标进程主体，经
+/// [`subject::uid_of`] / [`subject::gid_of`] 映射成 POSIX uid/gid。目标
+/// 主体为 0（内核线程 / bootstrap）时同样按 0 处理，不把“未登记”哨兵值
+/// 冒充成真实用户。
 fn stat_for(node: ProcfsNodeRef) -> VfsStat {
     let (mode, perm, file_type) = match node.kind() {
         ProcfsNodeKind::Dir => (0o040_555, 0o555, VfsFileType::Dir),
         ProcfsNodeKind::File => (0o100_444, 0o444, VfsFileType::File),
     };
+    let owner_pwm = node.pid().and_then(process_get_pwm).unwrap_or(0);
+    let (uid, gid) = if owner_pwm == 0 {
+        (0, 0)
+    } else {
+        (
+            subject::uid_of(SubjectId::new(owner_pwm)),
+            subject::gid_of(SubjectId::new(owner_pwm)),
+        )
+    };
     VfsStat {
         node_id: node.id(),
         mode,
-        uid: 0,
-        gid: 0,
+        uid,
+        gid,
         size: 0,
-        owner_pwm: 0,
-        group_pwm: 0,
+        owner_pwm,
+        group_pwm: owner_pwm,
         perm,
         file_type: file_type.as_u8(),
         ..VfsStat::default()
@@ -379,14 +431,16 @@ fn node_from_id(inode_id: u32) -> Option<(ProcfsNodeRef, u64)> {
 /// 静态节点带固定节点号；动态 PID 节点在打开时捕获
 /// `proc_get_create_time(pid)`，之后每次 `read` / `readdir` / `stat` 都
 /// 与当前值比对，因此进程退出或 PID 复用后旧 fd 不会读到新进程。
-/// `_subject` 在 PF-3 只做捕获，PF-4 才用于敏感条目判定。
+/// 打开主体用于敏感条目判定与 PID 目录的 `fd` 过滤；经 inode 号还原
+/// （`open_by_handle_at`）时拿不到路径打开主体，按 `None` 失败关闭，
+/// 不假设调用者已被授权。
 pub struct ProcfsInode {
     /// 静态或动态节点
     node: ProcfsNodeRef,
     /// 挂载点索引
     mount_idx: u32,
-    /// 打开主体（PF-4 才用于敏感条目判定）
-    _subject: SubjectId,
+    /// 打开主体；`None` 表示 inode 号还原，敏感判定按拒绝处理
+    subject: Option<SubjectId>,
     /// 动态节点打开时捕获的创建时间；静态节点为 0
     create_time: u64,
 }
@@ -397,7 +451,17 @@ impl ProcfsInode {
         Self {
             node,
             mount_idx,
-            _subject: subject,
+            subject: Some(subject),
+            create_time,
+        }
+    }
+
+    /// 由 inode 号还原节点；没有路径打开主体，敏感条目按拒绝处理
+    fn new_unattributed(node: ProcfsNodeRef, mount_idx: u32, create_time: u64) -> Self {
+        Self {
+            node,
+            mount_idx,
+            subject: None,
             create_time,
         }
     }
@@ -435,7 +499,7 @@ impl ProcfsInode {
 }
 
 impl Inode for ProcfsInode {
-    fn read(&self, offset: u64, buf: &mut [u8], _pwm: u64) -> KernelResult<usize> {
+    fn read(&self, offset: u64, buf: &mut [u8], pwm: u64) -> KernelResult<usize> {
         if self.node.kind() != ProcfsNodeKind::File {
             return Err(KernelError::IsDirectory);
         }
@@ -445,6 +509,9 @@ impl Inode for ProcfsInode {
             return Ok(0);
         }
         self.ensure_alive()?;
+        if sensitive_denied(self.node, SubjectId::new(pwm)) {
+            return Err(KernelError::PermissionDenied);
+        }
         let offset = crate::functions::intcast::usize_from_u64(offset);
         if offset >= PROCFS_READ_MAX {
             return Ok(0);
@@ -489,6 +556,14 @@ impl Inode for ProcfsInode {
     }
 
     fn truncate(&self, _size: u64, _pwm: u64) -> KernelResult<()> {
+        Err(KernelError::ReadOnlyFilesystem)
+    }
+
+    fn chmod(&self, _mode: u16, _pwm: u64) -> KernelResult<()> {
+        Err(KernelError::ReadOnlyFilesystem)
+    }
+
+    fn chown(&self, _owner_pwm: u64, _group_pwm: u64, _pwm: u64) -> KernelResult<()> {
         Err(KernelError::ReadOnlyFilesystem)
     }
 
@@ -561,9 +636,22 @@ impl Inode for ProcfsInode {
                 ))
             }
             ProcfsNodeRef::PidDir { pid } => {
-                let Some(name) = PID_SUB_NAMES.get(index) else {
-                    return Ok((alloc::string::String::new(), VfsFileType::File, 0, 0));
+                // `fd` 是敏感条目：无权主体连名字都不列出。`cmdline` 仍列出，
+                // 但 `fs_open` / `read` 会在真正读取时返回 `PermissionDenied`。
+                let visible = if self
+                    .subject
+                    .is_some_and(|subject| can_read_sensitive(pid, subject))
+                {
+                    PID_SUB_NAMES.len()
+                } else {
+                    PID_SUB_NAMES.len() - 1
                 };
+                if index >= visible {
+                    return Ok((alloc::string::String::new(), VfsFileType::File, 0, 0));
+                }
+                let name = PID_SUB_NAMES
+                    .get(index)
+                    .ok_or(KernelError::InvalidArgument)?;
                 let sub = PID_SUB_STATUS
                     + u8::try_from(index).map_err(|_| KernelError::InvalidArgument)?;
                 Ok((
@@ -655,6 +743,9 @@ impl FileSystem for ProcFs {
             return Err(KernelError::NotInitialized);
         }
         let (node, create_time) = resolve_node(rel_path)?;
+        if sensitive_denied(node, subject) {
+            return Err(KernelError::PermissionDenied);
+        }
         let write_access = flags & (VfsOpenFlags::WRONLY.bits() | VfsOpenFlags::RDWR.bits()) != 0;
         if write_access {
             return Err(if node.kind() == ProcfsNodeKind::Dir {
@@ -769,12 +860,9 @@ impl FileSystem for ProcFs {
             return None;
         }
         let (node, create_time) = node_from_id(inode_id)?;
-        Some(Arc::new(ProcfsInode::new(
-            node,
-            mount_idx,
-            SubjectId::new(0),
-            create_time,
-        )) as Arc<dyn Inode>)
+        Some(
+            Arc::new(ProcfsInode::new_unattributed(node, mount_idx, create_time)) as Arc<dyn Inode>,
+        )
     }
 
     fn fs_pread_inode(

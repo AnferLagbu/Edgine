@@ -151,7 +151,7 @@
     - PID 目录的 `readdir` 用打开目录时捕获的主体过滤 `fd`；无权限时不列出 `fd`，直接 `open` 也返回 `PermissionDenied`。
     - `fd` 先保持文本列表；若要做 Linux `readlink` 语义，另立批次，不在本工程里伪装成已完成。
     - `stat` 的 uid/gid 按 `subject::uid_of` / `gid_of` 填；`chmod` / `chown` 返回 `ReadOnlyFilesystem`。
-  - 状态：[]
+  - 状态：[X]
 
 - **PF-5：端到端、文档与门禁**
   - 描述：把 `/proc` 接入生产 init，形成双架构可重复证据。
@@ -178,6 +178,11 @@
 - **PF-3 收口记录**
   - 描述：`ProcfsNodeRef` 引入动态节点（`PidDir` / `PidFile`），`/proc/<pid>` 与 `status` / `cmdline` / `stat` / `fd` 按进程表实时生成，进程退出后从根目录消失；`ProcfsInode` 增加 `create_time`，打开时捕获代际，后续 `read` / `readdir` / `stat` 与当前值比对，进程退出或 PID 复用返回 `NoSuchProcess`；根目录 `readdir` 先返回 10 个静态子项，再追加一次 `proc_scan_pids` 快照；删除 `add_process` / `remove_process` 及代理。
   - 方案：`proc_ops::proc_scan_pids` 用一次 `ProcessTable::scan_into` 取有界 PID 快照，不按 PID 循环取表锁、不泄露 `Process` 指针；动态节点号沿用 `0x8000_0000 | (pid << 4) | sub`；`status` 的 State / Uid / Gid / Tgid / PPid / Groups 与 `current` 的 PID / 进程名真实化，`status` 与 `stat` 共用 `process_state_label` 同一状态口径；`create_time == 0` 的内核线程 / host 夹具退化为存在性检查，PID 复用识别只覆盖有 `USER_PROC_MANAGER` 创建时间的用户进程，已在代码与计划中标注边界。新增 `host-tests/tests/procfs_vfs_pf3_test.rs` 3 个用例与内核单测 `dynamic_generation_mismatch_is_rejected`；`console_tty_stop_state_test.rs` 状态字符形状锁改锚定 `process_state_label`。`procfs_core::read_current` 新增 1 个进程名取锁点，已登记死锁基线（未分类 888 / 已分类 530 / 取锁点 1418，`procfs_core.rs::name: 4`）。七门槛：双架构构建 6/6、host 测试 1890 通过 0 失败、内核 host 单测 842 + 771 通过 0 失败、`audit full` `AUDIT_RC=0`（含 QEMU 2/2 与 VT/P1 腿）、双架构 rustdoc 通过。`Vm*` / `FDSize` / `SigQ` 等字段仍为写死值，权限门留 PF-4。
+  - 状态：[X]
+
+- **PF-4 收口记录**
+  - 描述：`ProcfsInode` 保存打开主体，`cmdline` / `fd` 在 `fs_open`、`Inode::read`、`fs_pread_inode` 三个入口做“同主体或系统特权”判定，异主体返回 `PermissionDenied`；PID 目录 `readdir` 对无权主体不列出 `fd`；经 inode 号还原的 inode 拿不到打开主体，按 `None` 失败关闭；`stat` 的动态节点 `owner_pwm` / uid / gid 取目标进程主体，静态节点保持内核所有；`chmod` / `chown` 统一 `ReadOnlyFilesystem`。
+  - 方案：复用 `authorize::is_system_privileged` 与 `subject::uid_of` / `gid_of`，不调用 `authorize::decide(FS_CAP_READ)`（默认用户持有该能力，会把跨主体读取误判为允许）；目标主体经 `process_get_pwm` 读取，取不到或双方都是未登记主体时拒绝，不回落“全员可读”。顺带修复 `decode_pid_node_id` 不接受 `sub=0` 的缺陷：此前 `/proc/<pid>` 目录节点号能由 `fs_resolve_path` 返回，却无法由 `fs_resolve_inode` 还原。新增 `host-tests/tests/procfs_vfs_pf4_test.rs` 4 个用例，并在 PF-3 解析用例补目录 inode 还原断言。七门槛：双架构构建 6/6、host 测试 1894 通过 0 失败、内核 host 单测 842 + 771 通过 0 失败、`audit full` `AUDIT2_RC=0`、独立 QEMU 2/2、双架构 rustdoc 通过。UEFI 腿在本机默认 40s 等待上限下两次超时（用户态探针尚未跑到 `[SCHED] SNAP END`），最终以 `UEFI_BOOT_TIMEOUT=90` 重跑完整审计通过；只放宽等待上限，判据未改。
   - 状态：[X]
 
 ### 决策记录
@@ -213,3 +218,4 @@
 
 - 2026-12-13：PF-2 收口。静态树补齐 20 项，`ProcfsEntry` 改为父子模型；`/proc/mounts` 接真实 VFS 挂载表；`version` / `cpuinfo` / `uptime` / `stat` / `sys/cpu` 去除写死机器信息；新增 PF-2 host 用例；七门槛全绿。
 - 2026-12-13：PF-3 收口。`/proc/<pid>` 目录与 `status` / `cmdline` / `stat` / `fd` 按进程表动态生成，退出后消失；`ProcfsInode` 捕获 `create_time` 防 PID 复用串读；删除 `add_process` / `remove_process` 死接口；新增 PF-3 host 3 例与代际失配内核单测；七门槛全绿。
+- 2026-12-13：PF-4 收口。`cmdline` / `fd` 只允许同主体或系统特权读取，异主体 `PermissionDenied`；PID 目录对无权主体隐藏 `fd`；`stat` 动态节点按目标进程主体填 uid/gid；`chmod` / `chown` 统一 EROFS；修复 PID 目录节点号无法还原的 `sub=0` 解码缺陷；新增 PF-4 host 4 例；七门槛全绿（UEFI 等待上限按本机慢启动放宽到 90s，判据未改）。

@@ -167,6 +167,13 @@ fn resolve_and_pread_accept_dynamic_pid_nodes() {
     let text = read_text(inode.as_ref());
     assert!(text.contains("Name:\tpf3-resolve"), "{text}");
 
+    // `sub=0` 是 PID 目录本身，必须与文件子项一样能从节点号还原；
+    // 否则 `fs_resolve_path` 返回的目录节点号无法再打开。
+    assert!(
+        fs.fs_resolve_inode(pid_node_id(proc.pid, 0), 0).is_some(),
+        "动态 PID 目录 inode 应可还原"
+    );
+
     let mut buf = [0u8; 64];
     let n = fs
         .fs_pread_inode(status_id, 0, &mut buf, SubjectId::new(0))
