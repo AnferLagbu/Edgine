@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="assets/edgine-logo.png" alt="Edgine logo" width="160">
+</p>
+
 # Edgine Kernel
 
 > **中文版本**: [README.md](README.md)
