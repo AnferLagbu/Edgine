@@ -1545,28 +1545,20 @@ fn test_audit_sh_feature_dim_clippy_pins_safety_lint() {
 }
 
 #[test]
-fn test_ci_rustdoc_matches_workflow_command() {
-    // 本地入口与 workflow 的 rustdoc 判据必须同源, 否则本地绿仍可能在 CI 红.
+fn test_ci_rustdoc_flags_are_locked_locally() {
+    // 本地入口原与 workflow 的 rustdoc 判据同源; 该 workflow 已整目录退役 (见
+    // test_github_workflows_stay_retired), 判据改由本测试单点看住, 否则「谁改
+    // Makefile.ci 都能悄悄放宽」.
     // 阻断面 = broken_intra_doc_links + private_intra_doc_links (R-1 乙裁定加压).
     let mk = read(MAKEFILE_CI);
-    let wf = read("../.github/workflows/ci-lint.yml");
     assert!(
         mk.contains(
             "RUSTDOCFLAGS=\"-D rustdoc::broken-intra-doc-links -D rustdoc::private_intra_doc_links\""
         ),
-        "ci-rustdoc 缺少与 workflow 一致的 RUSTDOCFLAGS 阻断"
-    );
-    assert!(
-        wf.contains(
-            "RUSTDOCFLAGS=\"-D rustdoc::broken-intra-doc-links -D rustdoc::private_intra_doc_links\""
-        ),
-        "workflow 侧 rustdoc 判据已变, 需同步 ci-rustdoc"
+        "ci-rustdoc 缺少 RUSTDOCFLAGS 阻断"
     );
     for target in ["x86_64-unknown-none", "aarch64-unknown-none-softfloat"] {
-        assert!(
-            mk.contains(target) && wf.contains(target),
-            "rustdoc 双架构覆盖缺失 {target}"
-        );
+        assert!(mk.contains(target), "rustdoc 双架构覆盖缺失 {target}");
     }
 
     // R-6 收口: rustdoc 必须是 §2.3 第 7 条 —— 否则「make ci 失败」与「§2.3 全绿」
@@ -1578,6 +1570,24 @@ fn test_ci_rustdoc_matches_workflow_command() {
             "AGENTS §2.3 缺 {needle} —— rustdoc 门禁归位 (R-6) 被撤销, 门槛口径重新分叉"
         );
     }
+}
+
+#[test]
+fn test_github_workflows_stay_retired() {
+    // 病灶: 五份 GitHub workflow 从不触发 (远程只有 Gitee), 却对七门槛只做了严格子集
+    // 覆盖 (test-host / test-kernel-host / ci-rustdoc / audit.sh / lockbud 零命中),
+    // 是「永不红的平行门禁」—— 看着有第三套判据, 实际不判任何东西.
+    // 退役形态 = 整目录不存在; 若将来要接托管 CI, 新写一份只调用 ci/audit.sh full 的
+    // workflow, 而不是恢复这五份 —— 故此处锁「不存在」, 让恢复动作必须显式改这条锁.
+    assert!(
+        !Path::new("../.github/workflows").exists(),
+        "GitHub workflows 被恢复了 —— 它只覆盖七门槛的严格子集且从不触发, 不要让第三套判据复活"
+    );
+    let agents = read(AGENTS_MD);
+    assert!(
+        agents.contains("GitHub workflows 已整目录退役"),
+        "AGENTS §2.3 脚注仍写着 workflow 存在/从不触发 —— 退役事实未回填"
+    );
 }
 
 #[test]

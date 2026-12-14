@@ -75,6 +75,7 @@
 - **定点锁口径**：`audit_repr_c.py` 已转树级发现式——**判据射程 = `pub struct` 且字段含 `UnsafeCell`/`Cell`/`NonNull` 且字段数 > 1**：命中者必须 `#[repr(C)]`；单字段唯一偏移恒为 0 自动豁免（只报告不判违规）；无内部可变/裸指针字段的多字段结构体不在判据内（无 LTO 重排面）。`audit_volatile_access.py` 为树级发现式硬零；`audit_tlb_receive_order.py` 仍是定点回归锁（4 字段 / 1 函数），属非树级防线，不能证明清单外的新风险；`audit_selftest` 为自测腿；`audit_deadlock_matrix.py` 为附加门禁（锁顺序/中断上下文专项，P-68）。P-61 乙 后 repr(C) 已树级，tlb 仍定点。
 - **扫描面 fail-closed（P-81 乙）**：审计脚本的 PASS 出口不得只看「违规数 == 0」，必须同时确认「确实扫到了输入」——树级脚本在扫描面为 0 时返回 2（文案含 `扫描面为 0 (fail-closed, P-81 乙)`）；定点锁由「目标文件/符号缺失 ⇒ 视为违规」承担，产物型由「反汇编为空 ⇒ 视为违规」承担。`host-tests/tests/ci_entrypoint_unified_test.rs` 的 `test_p81_scan_surface_guards_are_wired` 逐脚本钉守卫锚点，缺守卫即红。
 - **自测分母（P-81 甲）**：`audit_selftest.py` 的 `total = len(results)` 是分母自证形态，故条数由 `test_p81_audit_selftest_denominator_is_pinned` 钉死（新增用例须同步该常量），并断言 `def test_*` 清单与 `results` 清单逐项相等——删用例、写了不跑、点名无实现三种形态都红。
+- **退化突变体检（P-81 丙）**：`scripts/tests/audit_mutation_health.py` 是**非常驻门禁**——它不在两档腿清单里（故 §2.2 反向对账不认它），定位为「大改审计脚本之后跑一次」的体检：把 15 个检测器的顶层函数整体替换成恒空 / 恒绿，要求被替换者的自测真红。判据不是「退出码非 0」（自测自己崩掉也非 0），而是**被期望的那条断言真出现在 `❌` 行**；`--inject` 是自证「存活判定不是恒杀」的钩子；条数与清单由 `test_p81c_mutation_health_manifest_is_pinned` 钉死。
 
 ### 2.3 验证门槛
 
@@ -92,7 +93,7 @@
 
 **clippy 口径**：不是启用所有 lint 组。门禁命令为 `cargo clippy ... -- -D warnings -D clippy::pedantic`；内核 / host-tests / src/user / feature 维另加 `-D clippy::undocumented_unsafe_blocks`。未全局启用 `restriction` / `nursery` / `cargo`（`cargo` 因 bitflags 多版本误报被移除）；`missing_safety_doc` 由 `-D warnings` 升硬。
 
-> 远程仅 Gitee，无流水线；`.github/workflows/*` 从不触发，验收以本地 `ci/audit.sh full` 为准。
+> 远程仅 Gitee，无流水线；GitHub workflows 已整目录退役（五份 workflow 只覆盖七门槛的严格子集，且从不触发，属「永不红的平行门禁」；恢复须显式改 `test_github_workflows_stay_retired`），验收以本地 `ci/audit.sh full` 为准。
 
 ## 3. 工具链
 

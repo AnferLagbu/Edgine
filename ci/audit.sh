@@ -81,7 +81,8 @@ AUDIT_REQUIRED_LEGS="tcb_ratio unsafe block_registration c_naming comment_langua
 # 与"零调用者审计脚本"是同一个病灶, 接线时若不给它调用点, 本轮修法当场失效.
 # 第 8 条 audit_selftest 是 P-50 ③ 的执行点, 同型但更隐蔽: 它的四个用例此前在自测文件里
 # "手动模拟"检测算法 (检测器退化时自测照样全绿). 真调化后若仍只留在从不触发的
-# .github/workflows/ci-lint.yml 里, 等于把 P-49 的病灶换个位置复现.
+# 托管 CI workflow 里, 等于把 P-49 的病灶换个位置复现 (该目录已整目录退役, GitHub
+# workflows 只覆盖七门槛的严格子集, 见 AGENTS §2.3).
 # 第 9 条 missing_docs_debt 是 P-59 裁定 ① 的执行点: F8 的存在性由 rustc `missing_docs`
 # 作准 (AGENTS §5 原写的 `clippy::missing_docs_in_crate_items` 是不存在的 lint 名, 故编译器
 # 执法长期为零), 本腿取该口径读数与存量债册双向对账, 只拦新增不豁免存量 —— 每批补写完
