@@ -70,6 +70,9 @@ const PROC_SELF_NODE: u32 = 35;
 /// PF-10：`/proc/filesystems` 静态文件节点号（内容来自运行时 FS 注册表）.
 const PROC_FILESYSTEMS_NODE: u32 = 36;
 
+/// PF-11：`/proc/cmdline` 静态文件节点号（内容来自 boot 层持久化的原始命令行）.
+const PROC_CMDLINE_NODE: u32 = 37;
+
 /// 静态可写节点白名单（按 `read_key` 匹配）
 ///
 /// 不给 [`ProcfsNode`] 加 `writable` 字段：20 多个 `node(...)` 构造点逐个改
@@ -244,10 +247,10 @@ const fn node(
 
 /// PF-2 静态节点表 — 节点号沿用 PF-0 的固定编号，不随数组下标变化.
 ///
-/// 25 项静态树：根、`/sys`、`/fs`、`/sys/klog`、`/sys/kernel` 五个目录，19
+/// 26 项静态树：根、`/sys`、`/fs`、`/sys/klog`、`/sys/kernel` 五个目录，20
 /// 个文件，加 PF-9 的 `/proc/self` 符号链接。数组顺序按节点号递增；`readdir`
 /// 通过 `parent` 过滤直接子项，因此顺序天然稳定，不需要另建索引。
-static STATIC_NODES: [ProcfsNode; 25] = [
+static STATIC_NODES: [ProcfsNode; 26] = [
     node(PROCFS_ROOT_NODE, 0, "", ProcfsNodeKind::Dir, None),
     node(2, PROCFS_ROOT_NODE, "sys", ProcfsNodeKind::Dir, None),
     node(3, PROCFS_ROOT_NODE, "fs", ProcfsNodeKind::Dir, None),
@@ -356,6 +359,13 @@ static STATIC_NODES: [ProcfsNode; 25] = [
         "filesystems",
         ProcfsNodeKind::File,
         Some("filesystems"),
+    ),
+    node(
+        PROC_CMDLINE_NODE,
+        PROCFS_ROOT_NODE,
+        "cmdline",
+        ProcfsNodeKind::File,
+        Some("cmdline"),
     ),
 ];
 
@@ -1138,8 +1148,8 @@ mod tests {
         }
 
         assert!(
-            names.len() >= 12,
-            "根下应有 2 个目录 + 9 个文件 + self 链接"
+            names.len() >= 13,
+            "根下应有 2 个目录 + 10 个文件 + self 链接"
         );
         assert_eq!(names[0].0, "sys");
         assert_eq!(names[0].1, VfsFileType::Dir);
@@ -1153,12 +1163,15 @@ mod tests {
         assert_eq!(names[11].0, "filesystems");
         assert_eq!(names[11].1, VfsFileType::File);
         assert_eq!(names[11].2, PROC_FILESYSTEMS_NODE);
+        assert_eq!(names[12].0, "cmdline");
+        assert_eq!(names[12].1, VfsFileType::File);
+        assert_eq!(names[12].2, PROC_CMDLINE_NODE);
         assert_eq!(
             open(&fs, "self").stat(0).unwrap().mode,
             0o120_777,
             "/proc/self 应暴露符号链接权限"
         );
-        for (name, file_type, node_id) in &names[12..] {
+        for (name, file_type, node_id) in &names[13..] {
             assert!(
                 name.parse::<u32>().is_ok(),
                 "静态项之后的额外项必须是动态 PID 目录，实际 {name:?}"

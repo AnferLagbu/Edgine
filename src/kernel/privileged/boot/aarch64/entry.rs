@@ -266,6 +266,11 @@ unsafe fn apply_fdt_overrides() -> Option<dtb::DtbInfo> {
         // 持久化 `bootargs` 中的 `rdinit=` 路径, 供 boot::init 选择 PID 1.
         dtb::set_init_path(info.init_path);
 
+        // PF-11: 持久化 `bootargs` 原文, 供 `/proc/cmdline` 输出真实字节.
+        if let Some(raw) = info.cmdline {
+            crate::privileged::boot::cmdline::set(&raw);
+        }
+
         // 持久化引导器交接的线性帧缓冲; display_init 在 PMM 就绪后消费.
         if let Some(fb) = info.framebuffer {
             dtb::set_framebuffer(fb);

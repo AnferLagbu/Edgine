@@ -18,6 +18,7 @@
 //!   驱动发现或需解析时钟/电源等依赖关系时.
 
 use crate::privileged::boot::InitPath;
+use crate::privileged::boot::cmdline::BootCmdline;
 use crate::privileged::sync::OnceLock;
 
 /// FDT 头部幻数 ("d00dfeed", 大端)
@@ -161,6 +162,11 @@ pub struct DtbInfo {
     pub rtc_epoch_hint: Option<u64>,
     /// 引导器 `bootargs` 中的 `rdinit=` PID 1 路径; 无该键时为 `None`
     pub init_path: Option<InitPath>,
+    /// 引导器 `/chosen/bootargs` 原始字节; 无该属性时为 `None`
+    ///
+    /// 与 `init_path` 来自同一次 `bootargs` 读取: 原文供 `/proc/cmdline` 使用,
+    /// 不再从解析结果反推 (PF-11)。
+    pub cmdline: Option<BootCmdline>,
     /// CPU 拓扑 (`/cpus` 节点); 无该节点或解析失败时为 `None`
     pub cpus: Option<CpuTopology>,
     /// PSCI conduit (`/psci` 节点 `method` 属性); 无该节点或无法识别时为 `None`
@@ -464,6 +470,7 @@ impl<'a> Parser<'a> {
                 rtc_base: None,
                 rtc_epoch_hint: None,
                 init_path: None,
+                cmdline: None,
                 cpus: None,
                 psci_method: None,
                 initrd_start: None,
@@ -643,6 +650,8 @@ impl<'a> Parser<'a> {
                     self.info.rtc_epoch_hint = Some(epoch);
                 }
                 self.info.init_path = InitPath::parse_cmdline(value);
+                // PF-11: 同一份 `bootargs` 原文留一份快照, 供 `/proc/cmdline`.
+                self.info.cmdline = Some(BootCmdline::from_bytes(value));
                 return Some(());
             }
         }

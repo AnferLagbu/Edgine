@@ -110,7 +110,7 @@ impl ProcfsData {
     /// 编译期断言约束，超出 `PROCFS_MAX_ENTRIES` 无法通过构建。
     pub fn mount(&self, _path: &str) -> i32 {
         // 静态条目: (单段名称, 父节点号, 条目类型)
-        const STATIC_ENTRIES: [(&str, u32, u8); 25] = [
+        const STATIC_ENTRIES: [(&str, u32, u8); 26] = [
             ("", 0, 1),
             ("sys", 1, 1),
             ("fs", 1, 1),
@@ -139,6 +139,8 @@ impl ProcfsData {
             ("self", 1, 3),
             // PF-10: /proc/filesystems 读取运行时文件系统注册表.
             ("filesystems", 1, 2),
+            // PF-11: /proc/cmdline 输出引导器原始命令行.
+            ("cmdline", 1, 2),
         ];
         const _: () = assert!(STATIC_ENTRIES.len() <= PROCFS_MAX_ENTRIES);
 
@@ -156,7 +158,7 @@ impl ProcfsData {
             entry.used = true;
         }
 
-        self.entry_count.store(25, Ordering::SeqCst);
+        self.entry_count.store(26, Ordering::SeqCst);
 
         0
     }
@@ -202,6 +204,10 @@ impl ProcfsData {
         // PF-10: /proc/filesystems — 运行时 FS 注册表（真实条目，非硬编码清单）.
         if name == "filesystems" {
             return Self::read_filesystems(buf);
+        }
+        // PF-11: /proc/cmdline — 引导器原始命令行（由 boot 层持久化）.
+        if name == "cmdline" {
+            return Self::read_boot_cmdline(buf);
         }
         // 进程相关条目 /proc/[pid]/status, /cmdline, /fd, /stat
         if let Some(ret) = Self::read_process_entry(name, buf) {
@@ -665,6 +671,33 @@ impl ProcfsData {
         crate::functions::intcast::low_i32_from_usize(pos)
     }
 
+    /// 读取 `/proc/cmdline`
+    ///
+    /// 输出引导器真正给出的字节 + 行尾换行 (Linux 语义). 引导路径没捕获到命令行
+    /// 时输出明确的未捕获说明, 不用空文件冒充"引导器给了空命令行"; 原文超出保存
+    /// 上限时追加截断说明, 不假装完整.
+    fn read_boot_cmdline(buf: &mut [u8]) -> i32 {
+        let mut pos = 0usize;
+        match crate::privileged::boot::cmdline::get() {
+            None => Self::write_str(buf, &mut pos, "# boot cmdline not captured by loader\n"),
+            Some(raw) => {
+                let bytes = raw.as_bytes();
+                let len = bytes.len().min(buf.len());
+                buf[..len].copy_from_slice(bytes.get(..len).unwrap_or(&[]));
+                pos = len;
+                Self::write_str(buf, &mut pos, "\n");
+                if raw.is_truncated() {
+                    Self::write_str(
+                        buf,
+                        &mut pos,
+                        "# truncated at 512 bytes (boot cmdline longer than buffer)\n",
+                    );
+                }
+            }
+        }
+        crate::functions::intcast::low_i32_from_usize(pos)
+    }
+
     /// 读取 `/proc/mounts` — 从真实 VFS 挂载表生成，不伪造未挂载点.
     ///
     /// 选项字段当前没有在 `VfsMount` 中建模，统一写 `-` 表示未知；不复制
@@ -1097,7 +1130,7 @@ mod tests {
     fn static_table_is_a_parented_tree() {
         let data = ProcfsData::new();
         assert_eq!(data.mount("/proc"), 0);
-        assert_eq!(data.entry_count(), 25);
+        assert_eq!(data.entry_count(), 26);
 
         let root = child_names(&data, 1);
         assert_eq!(
@@ -1115,6 +1148,7 @@ mod tests {
                 "slabinfo",
                 "self",
                 "filesystems",
+                "cmdline",
             ]
         );
 

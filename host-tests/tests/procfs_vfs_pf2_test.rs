@@ -89,6 +89,7 @@ fn procfs_has_complete_static_tree_with_fixed_node_ids() {
         ("fs/dcache", 30),
         ("fs/egfs", 31),
         ("filesystems", 36),
+        ("cmdline", 37),
     ];
     for (path, node_id) in files {
         let inode = open(&fs, path);
@@ -141,6 +142,7 @@ fn procfs_nested_readdir_returns_only_direct_children() {
             "slabinfo",
             "self",
             "filesystems",
+            "cmdline",
         ]
     );
     assert_eq!(
@@ -152,7 +154,7 @@ fn procfs_nested_readdir_returns_only_direct_children() {
     assert_eq!(dir_names(&fs, "sys/kernel"), vec!["hostname", "domainname"]);
 
     let root = open(&fs, "/");
-    let (_, _, _, next) = root.readdir(12).unwrap();
+    let (_, _, _, next) = root.readdir(13).unwrap();
     assert_eq!(next, 0, "越过根目录子项后应返回结束哨兵");
 }
 

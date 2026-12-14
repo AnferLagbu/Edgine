@@ -3369,7 +3369,7 @@ fn musl_dlopen_probe() {
 fn procfs_probe() {
     match procfs_probe_inner() {
         Ok(()) => line(|w| {
-            w.s("[PROCFS] PASS: ls+version+cpuinfo+mounts+filesystems+status+cmdline+fd+neg+writable+self+limits");
+            w.s("[PROCFS] PASS: ls+version+cpuinfo+mounts+filesystems+bootcmdline+status+cmdline+fd+neg+writable+self+limits");
         }),
         Err((tag, rc)) => line(|w| {
             w.s("[PROCFS] FAIL: ").s(tag).s(" rc=").d(i64::from(rc));
@@ -3403,7 +3403,7 @@ fn procfs_probe_static(buf: &mut [u8]) -> Result<(), (&'static str, i32)> {
     if fd < 0 {
         return Err(("open-proc", fd));
     }
-    let mut seen = [false; 5];
+    let mut seen = [false; 6];
     let mut guard = 0u32;
     loop {
         let mut entry = UserDirEntry {
@@ -3429,6 +3429,7 @@ fn procfs_probe_static(buf: &mut [u8]) -> Result<(), (&'static str, i32)> {
         seen[2] |= procfs_name_is(&entry.name, b"mounts");
         seen[3] |= procfs_name_is(&entry.name, b"current");
         seen[4] |= procfs_name_is(&entry.name, b"filesystems");
+        seen[5] |= procfs_name_is(&entry.name, b"cmdline");
     }
     let _ = fs_close(fd);
     if !seen.iter().all(|v| *v) {
@@ -3460,6 +3461,16 @@ fn procfs_probe_static(buf: &mut [u8]) -> Result<(), (&'static str, i32)> {
         || !lc1c_contains(&buf[..n], b"nodev\tramfs")
     {
         return Err(("filesystems-content", 0));
+    }
+
+    // 6. `cat /proc/cmdline`: 必须是引导器原文（含本次启动真实使用的 rdinit），
+    // 且不能是"未捕获"说明行.
+    let n = procfs_read(b"/proc/cmdline\0", buf, "read-boot-cmdline")?;
+    if !lc1c_contains(&buf[..n], b"rdinit=/bin/init-test") {
+        return Err(("boot-cmdline-content", 0));
+    }
+    if lc1c_contains(&buf[..n], b"not captured") {
+        return Err(("boot-cmdline-uncaptured", 0));
     }
 
     Ok(())
