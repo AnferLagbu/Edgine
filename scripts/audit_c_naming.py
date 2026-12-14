@@ -85,7 +85,15 @@ def main() -> int:
     issues: list[str] = []
     read_errors: list[str] = []
 
-    for rs_file in sorted(p for b in BASES for p in b.rglob("*.rs")):
+    rs_files = sorted(p for b in BASES for p in b.rglob("*.rs"))
+    if not rs_files:
+        print(
+            "error: 扫描面为 0 (fail-closed, P-81 乙): audit_c_naming 未扫到任何 .rs 文件",
+            file=sys.stderr,
+        )
+        return 2
+
+    for rs_file in rs_files:
         try:
             content = rs_file.read_text(encoding="utf-8")
         except (OSError, UnicodeDecodeError) as exc:

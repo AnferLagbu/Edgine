@@ -82,11 +82,13 @@ SAFE_PATTERNS = [
 
 def main():
     violations = []
+    scanned = 0
     # 扫描 privileged 层所有 .rs 文件
     for root, dirs, files in os.walk(SRC):
         for fname in files:
             if not fname.endswith('.rs'):
                 continue
+            scanned += 1
             fpath = os.path.join(root, fname)
             rel_path = os.path.relpath(fpath, ROOT)
             with open(fpath, 'r', encoding='utf-8', errors='replace') as f:
@@ -101,6 +103,13 @@ def main():
                 is_safe = name in SAFE_PATTERNS
                 if not is_safe:
                     violations.append((rel_path, line_no, name))
+
+    if scanned == 0:
+        print(
+            'error: 扫描面为 0 (fail-closed, P-81 乙): audit_static_mut 未扫到任何 .rs 文件',
+            file=sys.stderr,
+        )
+        sys.exit(2)
 
     print(f"=== audit_static_mut: 扫描 privileged 层 static mut ===")
     if violations:

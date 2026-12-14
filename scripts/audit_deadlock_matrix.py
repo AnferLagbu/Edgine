@@ -1622,6 +1622,13 @@ def main():
         issues.extend(root_issues)
         file_count += root_files
 
+    if file_count == 0:
+        print(
+            'error: 扫描面为 0 (fail-closed, P-81 乙): audit_deadlock_matrix 未扫到任何 .rs 文件',
+            file=sys.stderr,
+        )
+        sys.exit(2)
+
     # (6) 锁类序表对账: 根路径按脚本位置取绝对路径, 不随 CWD 漂移.
     order_issues, order_summary = check_lock_order(order_roots)
     issues.extend(order_issues)

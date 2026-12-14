@@ -403,6 +403,13 @@ def main(argv=None) -> int:
         print(f"[FAIL-CLOSED] {exc}", file=sys.stderr)
         return 2
 
+    if file_count == 0:
+        print(
+            "[FAIL-CLOSED] 扫描面为 0 (fail-closed, P-81 乙): 四树内未扫到任何 .rs 文件",
+            file=sys.stderr,
+        )
+        return 2
+
     print(f"扫描: {file_count} 个 .rs (四树, 排除 vendored smoltcp)")
     print(f"死代码抑制族: {len(dead_hits)} 处 (硬零, 不进基线)")
     print(f"构建参数抑制: {len(build_hits)} 处 (硬零)")

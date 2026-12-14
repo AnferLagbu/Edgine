@@ -64,6 +64,13 @@ def main() -> int:
                     continue
                 violations.append((rs, lineno, line.rstrip()))
 
+    if scanned == 0:
+        print(
+            'error: 扫描面为 0 (fail-closed, P-81 乙): audit_block_registration 未扫到任何 .rs 文件',
+            file=sys.stderr,
+        )
+        return 2
+
     print('=' * 78)
     print('I-43 audit: 块设备抽象统一性 — 单一桥接入口')
     print('=' * 78)

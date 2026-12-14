@@ -725,6 +725,13 @@ def main() -> int:
                 issues.append(f"{rel}:{lineno}: [{reason}] {comment.strip()[:80]}")
                 files_with_issues.add(rel_str)
 
+    if files_scanned == 0:
+        print(
+            "error: 扫描面为 0 (fail-closed, P-81 乙): audit_comment_language 未扫到任何 .rs 文件",
+            file=sys.stderr,
+        )
+        return 2
+
     if issues:
         print(f"TD-22 注释语言 audit FAILED: {len(issues)} 处违规, 涉及 {len(files_with_issues)} 个文件")
         for issue in issues[:80]:

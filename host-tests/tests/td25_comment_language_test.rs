@@ -17,6 +17,7 @@ use std::fs;
 use std::io::Write;
 use std::path::Path;
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// audit 脚本的绝对路径
 fn audit_script() -> std::path::PathBuf {
@@ -27,12 +28,25 @@ fn audit_script() -> std::path::PathBuf {
         .join("scripts/audit_comment_language.py")
 }
 
+/// 同进程内 fixture 目录序号 (P-81 乙 副作用修复)
+///
+/// 原命名 = 进程号 + 纳秒时间戳. 本文件 8 个用例并行起跑, 若时钟分辨率粗到
+/// 微秒/毫秒级 (负载高的 CI 机上很常见), 两个用例会拿到同名目录, 后者的
+/// 递归删目录会把前者刚写好的 fixture 目录整棵删掉 —— 结果是
+/// `src/kernel` 空扫描面. 旧脚本对此打印「扫描 0 个 .rs 文件, 0 违规」并
+/// 退出 0, 用例**假绿**; P-81 乙 把空扫描面改成 fail-closed 后, 同一竞态
+/// 变成 rc=2 真红 (2026-12-14 在 `ci/build.sh all` 上实测命中一次:
+/// 18 个用例里 17 过 1 败, 断言右侧为 0).
+/// 加一道进程内自增序号, 让目录名不再依赖时钟分辨率.
+static FIXTURE_SEQ: AtomicU64 = AtomicU64::new(0);
+
 /// 在临时目录创建 src/kernel/ 子树, 写入测试 fixture, 然后运行 audit 脚本
 /// 返回 (退出码, stdout, stderr)
 fn run_audit_on_fixture(files: &[(&str, &str)]) -> (i32, String, String) {
     let tmp = std::env::temp_dir().join(format!(
-        "td25_fixture_{}_{}",
+        "td25_fixture_{}_{}_{}",
         std::process::id(),
+        FIXTURE_SEQ.fetch_add(1, Ordering::Relaxed),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()

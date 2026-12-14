@@ -972,6 +972,14 @@ def main() -> int:
 
     result = scan_tree()
 
+    stats = result.get("stats", {})
+    if stats.get("files_scanned", 0) == 0:
+        print(
+            "error: 扫描面为 0 (fail-closed, P-81 乙): audit_unwired_pub_fn 未扫到任何 .rs 文件",
+            file=sys.stderr,
+        )
+        return 2
+
     if args.json:
         print(json.dumps(result, ensure_ascii=False, indent=2))
     else:

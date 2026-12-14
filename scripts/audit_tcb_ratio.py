@@ -149,6 +149,12 @@ def main():
     sv_pub_fn = count_pub_fn(FUNCTIONS)
 
     total_loc = fw_loc + sv_loc
+    if total_loc == 0:
+        print(
+            'error: 扫描面为 0 (fail-closed, P-81 乙): audit_tcb_ratio 两侧 LoC 均为 0',
+            file=sys.stderr,
+        )
+        sys.exit(2)
     tcb_ratio = (fw_loc / total_loc * 100) if total_loc > 0 else 0
 
     # smoltcp / tests 排除后的自研 TCB

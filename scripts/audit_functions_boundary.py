@@ -481,6 +481,12 @@ def main():
 
     print(f'扫描 {BASE} ...')
     issues, file_count = scan_directory(BASE)
+    if file_count == 0:
+        print(
+            'error: 扫描面为 0 (fail-closed, P-81 乙): audit_functions_boundary 未扫到任何 .rs 文件',
+            file=sys.stderr,
+        )
+        sys.exit(2)
 
     # 新增: functions 子模块间依赖合理性检查
     inter_issues = check_functions_inter_module_deps()

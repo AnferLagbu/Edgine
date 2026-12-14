@@ -2801,3 +2801,177 @@ fn test_p67_missing_docs_suppression_is_policed_by_debt_leg() {
         "抑制扫描失败没有 fail-closed 出口 —— 扫不动会被读成「无抑制」假绿"
     );
 }
+
+/// P-81 甲 结构锁: 自测分母不得塌缩, 用例清单与实现必须一一对应.
+///
+/// 病灶: `scripts/tests/audit_selftest.py` 的汇总写 `total = len(results)` ——
+/// 分母本身就是被测对象. 从 `results` 里删掉一行 (或连函数一起删) 之后,
+/// 输出变成 `13/13 通过` 且 rc=0; 结构锁此前只断言「`audit_selftest` 这条腿
+/// 在清单里」, 从不看条数, 于是「删用例」是静默的 —— 这与 P-46 的「腿静默
+/// 消失」是同一病灶的下一层.
+///
+/// 判据:
+/// ① `results` 字面量条目数 == 钉死值 (删用例即红);
+/// ② 每个 `def test_*` 都在 `results` 里点名 (写了不跑即红);
+/// ③ `results` 里每一项都有同名 `def` (点名了没有实现即红);
+/// ④ 总数也等于 `def test_*` 的数量 (两侧同时删才可能一致, 但那样条数先红).
+#[test]
+fn test_p81_audit_selftest_denominator_is_pinned() {
+    // 新增用例时同步改这里 —— 本锁定的是「分母只能显式增长」, 不是「不许加用例」.
+    const AUDIT_SELFTEST_CASES: usize = 14;
+
+    let selftest = read("../scripts/tests/audit_selftest.py");
+
+    let mut defined: Vec<&str> = selftest
+        .lines()
+        .filter_map(|line| line.strip_prefix("def "))
+        .filter_map(|rest| rest.split('(').next())
+        .filter(|name| name.starts_with("test_"))
+        .collect();
+    defined.sort_unstable();
+
+    let results_at = selftest
+        .find("results = [")
+        .unwrap_or_else(|| panic!("audit_selftest.py 缺 main() 的 results 列表"));
+    let tail = &selftest[results_at..];
+    let block = &tail[..tail
+        .find(']')
+        .unwrap_or_else(|| panic!("results 列表未闭合"))];
+    let mut listed: Vec<&str> = block
+        .lines()
+        .filter_map(|line| {
+            let item = line.trim().trim_end_matches(',');
+            item.strip_suffix("()")
+                .filter(|name| name.starts_with("test_"))
+        })
+        .collect();
+    listed.sort_unstable();
+
+    assert_eq!(
+        listed.len(),
+        AUDIT_SELFTEST_CASES,
+        "audit_selftest 的 results 条目数 {} != 钉死值 {AUDIT_SELFTEST_CASES} —— \
+         分母塌缩后 `13/13 通过` 仍会打印成功",
+        listed.len()
+    );
+    assert_eq!(
+        defined, listed,
+        "自测的 def 清单与 results 清单不一致 —— 写了不跑 / 点名无实现都会让分母说谎"
+    );
+    assert_eq!(
+        defined.len(),
+        AUDIT_SELFTEST_CASES,
+        "def test_* 数量 {} != 钉死值 {AUDIT_SELFTEST_CASES}",
+        defined.len()
+    );
+}
+
+/// P-81 乙 结构锁: 每条扫描型审计腿都必须有「扫描面为 0 ⇒ 非 0 退出」的出口.
+///
+/// 病灶: 审计脚本的 PASS 出口只判断「违规数 == 0」, 不判断「有没有扫到东西」.
+/// 扫描循环被掏空 (或目录整体搬迁) 之后, 脚本照样打印
+/// `PASSED: 扫描 0 个 .rs 文件, 0 违规` 并以 0 退出 —— 全链路六层没有一层看得见.
+/// 定点锁 (`audit_tlb_receive_order.py`) 与产物型 (`aarch64_kernel_fp_free`)
+/// 的"扫描面"不是文件树, 分别由「目标文件不存在 ⇒ 违规」与「反汇编为空 ⇒ 违规」承担.
+#[test]
+fn test_p81_scan_surface_guards_are_wired() {
+    // (脚本, 守卫锚点, 说明)
+    let guarded: [(&str, &str, &str); 16] = [
+        (
+            "../scripts/audit_block_registration.py",
+            "扫描面为 0 (fail-closed, P-81 乙)",
+            "I-43 块设备注册",
+        ),
+        (
+            "../scripts/audit_c_naming.py",
+            "扫描面为 0 (fail-closed, P-81 乙)",
+            "I-07 C 风格命名",
+        ),
+        (
+            "../scripts/audit_comment_language.py",
+            "扫描面为 0 (fail-closed, P-81 乙)",
+            "TD-22 注释语言",
+        ),
+        (
+            "../scripts/audit_coupling.py",
+            "扫描面为 0 (fail-closed, P-81 乙)",
+            "F3 模块耦合",
+        ),
+        (
+            "../scripts/audit_dead_code_comment.py",
+            "扫描面为 0 (fail-closed, P-81 乙)",
+            "F9 死代码注释",
+        ),
+        (
+            "../scripts/audit_deadlock_matrix.py",
+            "扫描面为 0 (fail-closed, P-81 乙)",
+            "P-68 死锁矩阵",
+        ),
+        (
+            "../scripts/audit_functions_boundary.py",
+            "扫描面为 0 (fail-closed, P-81 乙)",
+            "functions→privileged 边界",
+        ),
+        (
+            "../scripts/audit_static_mut.py",
+            "扫描面为 0 (fail-closed, P-81 乙)",
+            "static mut 防线",
+        ),
+        (
+            "../scripts/audit_tcb_ratio.py",
+            "扫描面为 0 (fail-closed, P-81 乙)",
+            "TCB 占比",
+        ),
+        (
+            "../scripts/audit_unwired_pub_fn.py",
+            "扫描面为 0 (fail-closed, P-81 乙)",
+            "未接线公共 API",
+        ),
+        (
+            "../scripts/ci_check_functions_unsafe.py",
+            "扫描面为 0 (fail-closed, P-81 乙)",
+            "unsafe 面",
+        ),
+        (
+            "../scripts/audit_repr_c.py",
+            "扫描面为空 (fail-closed)",
+            "repr(C) 字段错位",
+        ),
+        (
+            "../scripts/audit_volatile_access.py",
+            "扫描面为空 (fail-closed)",
+            "volatile 访问",
+        ),
+        (
+            "../scripts/audit_safety_coverage.py",
+            "if not files:",
+            "SAFETY 覆盖",
+        ),
+        (
+            "../scripts/audit_orphaned_init.py",
+            "if not files:",
+            "孤儿初始化",
+        ),
+        (
+            "../scripts/audit_tlb_receive_order.py",
+            "目标文件不存在",
+            "TLB 接收侧次序 (定点锁: 守卫形态是目标缺失即违规)",
+        ),
+    ];
+
+    for (path, anchor, what) in guarded {
+        let py = read(path);
+        assert!(
+            py.contains(anchor),
+            "{path} ({what}) 缺空扫描面守卫 `{anchor}` —— \
+             判据没有输入可扫时仍会打印 PASSED 并以 0 退出"
+        );
+    }
+
+    // 产物型审计的守卫形态: 反汇编结果为空 ⇒ 视同违规.
+    let fp = read("../scripts/audit_aarch64_kernel_fp_free.py");
+    assert!(
+        fp.contains("反汇编结果为空 (fail-closed"),
+        "audit_aarch64_kernel_fp_free.py 缺「反汇编结果为空 ⇒ 违规」出口"
+    );
+}

@@ -41,6 +41,12 @@ def main():
 
     issues = []
     rs_files = sorted(functions.rglob('*.rs'))
+    if not rs_files:
+        print(
+            'ERROR: 扫描面为 0 (fail-closed, P-81 乙): src/kernel/functions 下无 .rs 文件',
+            file=sys.stderr,
+        )
+        return 2
     skipped = 0
 
     for f in rs_files:

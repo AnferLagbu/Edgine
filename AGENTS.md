@@ -72,7 +72,9 @@
 - **full 档额外腿**：单源 = `ci/audit.sh` 的 `AUDIT_REQUIRED_LEGS_FULL`；`scan_obsolete_naming`（废弃命名，阻断）、`audit_safety_content`、`audit_implicit_deps` 等在此档执行；`tools/check_doc_paths.py` 也是 full 阻断腿。
 - **F4 分工**：unsafe 块 / impl 由 clippy `undocumented_unsafe_blocks` 执法（默认 allow，四树 clippy 腿与 2b feature 维均显式 `-D`）；pub unsafe fn / unsafe trait 由 `missing_safety_doc`（`-D warnings` 已硬执法）；`unsafe extern` / 引用面由 `audit_safety_coverage.py` 判 100%。
 - **F8 射程口径（P-60 甲）**：存在性面取 `src/kernel` 三个 workspace 成员的 rustc `missing_docs`，由 `audit_missing_docs_debt.py` 对账；语言面由 `audit_public_api_docs.py` 只判 `privileged/` 可达公共 API。`host-tests` / `src/user` 不在 F8 射程。
-- **定点锁口径**：`audit_repr_c.py` 已转树级发现式——多字段必须 `#[repr(C)]`，单字段唯一偏移恒为 0 自动豁免；`audit_volatile_access.py` 为树级发现式硬零；`audit_tlb_receive_order.py` 仍是定点回归锁（4 字段 / 1 函数），属非树级防线，不能证明清单外的新风险；`audit_selftest` 为自测腿；`audit_deadlock_matrix.py` 为附加门禁（锁顺序/中断上下文专项，P-68）。P-61 乙 后 repr(C) 已树级，tlb 仍定点。
+- **定点锁口径**：`audit_repr_c.py` 已转树级发现式——**判据射程 = `pub struct` 且字段含 `UnsafeCell`/`Cell`/`NonNull` 且字段数 > 1**：命中者必须 `#[repr(C)]`；单字段唯一偏移恒为 0 自动豁免（只报告不判违规）；无内部可变/裸指针字段的多字段结构体不在判据内（无 LTO 重排面）。`audit_volatile_access.py` 为树级发现式硬零；`audit_tlb_receive_order.py` 仍是定点回归锁（4 字段 / 1 函数），属非树级防线，不能证明清单外的新风险；`audit_selftest` 为自测腿；`audit_deadlock_matrix.py` 为附加门禁（锁顺序/中断上下文专项，P-68）。P-61 乙 后 repr(C) 已树级，tlb 仍定点。
+- **扫描面 fail-closed（P-81 乙）**：审计脚本的 PASS 出口不得只看「违规数 == 0」，必须同时确认「确实扫到了输入」——树级脚本在扫描面为 0 时返回 2（文案含 `扫描面为 0 (fail-closed, P-81 乙)`）；定点锁由「目标文件/符号缺失 ⇒ 视为违规」承担，产物型由「反汇编为空 ⇒ 视为违规」承担。`host-tests/tests/ci_entrypoint_unified_test.rs` 的 `test_p81_scan_surface_guards_are_wired` 逐脚本钉守卫锚点，缺守卫即红。
+- **自测分母（P-81 甲）**：`audit_selftest.py` 的 `total = len(results)` 是分母自证形态，故条数由 `test_p81_audit_selftest_denominator_is_pinned` 钉死（新增用例须同步该常量），并断言 `def test_*` 清单与 `results` 清单逐项相等——删用例、写了不跑、点名无实现三种形态都红。
 
 ### 2.3 验证门槛
 

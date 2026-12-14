@@ -630,6 +630,14 @@ def main():
             print(f'[FAIL-CLOSED] {label} 扫描根下没有子模块: {base}', file=sys.stderr)
             sys.exit(1)
 
+    rs_total = sum(1 for base in (PRIVILEGED_BASE, FUNCTIONS_BASE) for _ in base.rglob('*.rs'))
+    if rs_total == 0:
+        print(
+            '[FAIL-CLOSED] 扫描面为 0 (fail-closed, P-81 乙): 两棵扫描根下均无 .rs 文件',
+            file=sys.stderr,
+        )
+        sys.exit(2)
+
     # 1. privileged 子模块间交叉依赖
     print('[1] privileged 子模块间交叉依赖')
     print('-' * 78)
