@@ -80,3 +80,7 @@ Edgine 是独立项目，与 Asterinas 项目及其维护者无隶属、合作�
 ## 许可
 
 本项目自身以 Mozilla Public License 2.0 发布，全文见 [LICENSE](LICENSE)。
+
+<p align="center">
+  <img src="assets/just-for-fun.jpg" alt="Just for Fun" width="720">
+</p>

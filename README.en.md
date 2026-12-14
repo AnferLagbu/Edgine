@@ -80,3 +80,7 @@ This project relies on the following external project code in its design and imp
 ## License
 
 Edgine itself is released under the Mozilla Public License 2.0; see [LICENSE](LICENSE).
+
+<p align="center">
+  <img src="assets/just-for-fun.jpg" alt="Just for Fun" width="720">
+</p>
