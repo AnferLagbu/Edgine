@@ -2975,3 +2975,85 @@ fn test_p81_scan_surface_guards_are_wired() {
         "audit_aarch64_kernel_fp_free.py 缺「反汇编结果为空 ⇒ 违规」出口"
     );
 }
+
+// ── P-81 丙: 退化突变体检的分母与变异点 ──────────────────────────────
+
+/// `scripts/tests/audit_mutation_health.py` 的变异项条数.
+///
+/// 该脚本用「把检测器函数体改成恒空 / 恒绿, 自测必须转红」来度量判别力, 但
+/// **条数不能由脚本自己声明** —— 那正是 P-81 甲 的 `total = len(results)` 形态
+/// (分母即被测对象). 故条数在此钉死: 删条目、漏接线、`_m(` 调用与清单不同步
+/// 都红; 新增变异项须同步本常量.
+const MUTATION_HEALTH_CASES: usize = 15;
+
+#[test]
+fn test_p81c_mutation_health_manifest_is_pinned() {
+    let script = read("../scripts/tests/audit_mutation_health.py");
+
+    // 1. 条数钉死: `_m(` 调用数 == 常量, 且与 `MUTANTS` 列表同源.
+    let entries = script.matches("\n    _m(").count();
+    assert_eq!(
+        entries, MUTATION_HEALTH_CASES,
+        "audit_mutation_health.py 的变异项 {entries} 条 != 钉死值 {MUTATION_HEALTH_CASES}"
+    );
+
+    // 2. 每条变异项的 (脚本, 函数) 在仓库里真存在 —— 否则体检会以 BROKEN 退出,
+    //    而 BROKEN 与「全部杀死」在肉眼读数上只差一个字.
+    let mut pending_file = String::new();
+    let mut checked = 0_usize;
+    for line in script.lines() {
+        let Some(lit) = quoted_literal(line) else {
+            continue;
+        };
+        if Path::new(&lit).extension().is_some_and(|ext| ext == "py") {
+            pending_file = lit;
+            continue;
+        }
+        if pending_file.is_empty() || lit.contains(' ') || lit.contains("::") {
+            continue;
+        }
+        // (脚本, 函数) 成对出现: 函数字面量紧跟脚本字面量
+        let path = format!("../{pending_file}");
+        let body = read(&path);
+        assert!(
+            body.contains(&format!("def {lit}(")),
+            "变异点不存在: {pending_file}::{lit} —— \
+             体检会判 BROKEN (RC=2), 结论不可用"
+        );
+        pending_file.clear();
+        checked += 1;
+    }
+    assert_eq!(
+        checked, MUTATION_HEALTH_CASES,
+        "解析到的 (脚本, 函数) 对 {checked} 组 != 钉死值 {MUTATION_HEALTH_CASES}"
+    );
+
+    // 3. 两种自测入口都要在册: 外部统一自测 (suite) 与脚本内建自测 (builtin).
+    assert!(
+        script.contains("\"mode\": \"suite\"") || script.contains("\"suite\","),
+        "变异清单缺 mode=suite 一项"
+    );
+    assert!(
+        script.contains("\"builtin\","),
+        "变异清单缺 mode=builtin 一项"
+    );
+
+    // 4. 自证钩子必须在册: 没有它就无法证明「存活」判定不是恒杀.
+    assert!(
+        script.contains("--inject"),
+        "audit_mutation_health.py 缺 --inject 自证钩子, 存活判定不可自证"
+    );
+}
+
+/// 取一行里唯一一个 `"..."` 字面量的内容; 不是纯字面量行则返回 None.
+fn quoted_literal(line: &str) -> Option<String> {
+    let trimmed = line.trim();
+    if !trimmed.starts_with('"') || !trimmed.ends_with("\",") {
+        return None;
+    }
+    let inner = trimmed.trim_start_matches('"').trim_end_matches("\",");
+    if inner.contains('"') {
+        return None;
+    }
+    Some(inner.to_string())
+}
