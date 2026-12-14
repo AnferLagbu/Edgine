@@ -3369,7 +3369,7 @@ fn musl_dlopen_probe() {
 fn procfs_probe() {
     match procfs_probe_inner() {
         Ok(()) => line(|w| {
-            w.s("[PROCFS] PASS: ls+version+cpuinfo+mounts+status+cmdline+fd+neg+writable+self+limits");
+            w.s("[PROCFS] PASS: ls+version+cpuinfo+mounts+filesystems+status+cmdline+fd+neg+writable+self+limits");
         }),
         Err((tag, rc)) => line(|w| {
             w.s("[PROCFS] FAIL: ").s(tag).s(" rc=").d(i64::from(rc));
@@ -3403,7 +3403,7 @@ fn procfs_probe_static(buf: &mut [u8]) -> Result<(), (&'static str, i32)> {
     if fd < 0 {
         return Err(("open-proc", fd));
     }
-    let mut seen = [false; 4];
+    let mut seen = [false; 5];
     let mut guard = 0u32;
     loop {
         let mut entry = UserDirEntry {
@@ -3428,6 +3428,7 @@ fn procfs_probe_static(buf: &mut [u8]) -> Result<(), (&'static str, i32)> {
         seen[1] |= procfs_name_is(&entry.name, b"cpuinfo");
         seen[2] |= procfs_name_is(&entry.name, b"mounts");
         seen[3] |= procfs_name_is(&entry.name, b"current");
+        seen[4] |= procfs_name_is(&entry.name, b"filesystems");
     }
     let _ = fs_close(fd);
     if !seen.iter().all(|v| *v) {
@@ -3450,6 +3451,15 @@ fn procfs_probe_static(buf: &mut [u8]) -> Result<(), (&'static str, i32)> {
     let n = procfs_read(b"/proc/mounts\0", buf, "read-mounts")?;
     if !lc1c_contains(&buf[..n], b"procfs /proc") {
         return Err(("mounts-missing-proc", 0));
+    }
+
+    // 5. `cat /proc/filesystems`: 必须来自真实 FS 注册表，且 nodev 标记生效.
+    let n = procfs_read(b"/proc/filesystems\0", buf, "read-filesystems")?;
+    if !lc1c_contains(&buf[..n], b"nodev\tprocfs")
+        || !lc1c_contains(&buf[..n], b"\tegfs")
+        || !lc1c_contains(&buf[..n], b"nodev\tramfs")
+    {
+        return Err(("filesystems-content", 0));
     }
 
     Ok(())

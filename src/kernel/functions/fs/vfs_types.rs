@@ -195,6 +195,18 @@ impl FsType {
             Self::Unknown => "unknown",
         }
     }
+
+    /// 该类型是否无需块设备（Linux `/proc/filesystems` 的 `nodev` 标记）
+    ///
+    /// 内存/伪/叠加文件系统不需要块设备；EGFS、ext2、exFAT 依赖块设备。
+    /// `Unknown` 按需要设备处理，避免把未识别后端误报成 `nodev`。
+    #[must_use]
+    pub fn is_nodev(self) -> bool {
+        matches!(
+            self,
+            Self::RamFs | Self::DevFs | Self::TmpFs | Self::OverlayFs | Self::ProcFs
+        )
+    }
 }
 
 /// 文件属性 (`stat` 结果)

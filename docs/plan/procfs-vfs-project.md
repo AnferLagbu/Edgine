@@ -60,7 +60,7 @@
   - 方案：以源码逐分支核对为准，不采信注释里的“已验证”口径；节点号一经定下即作为 `d_ino` 与 `node_id` 的公共契约。
   - 状态：[X]
 
-静态节点清单（节点号 1-35 固定，5-15 预留给未来目录）：
+静态节点清单（节点号 1-36 固定，5-15 预留给未来目录）：
 
 | 节点 | 路径 | 类型 | 父节点 | 读取函数 | 当前状态 |
 |---:|---|---|---:|---|---|
@@ -88,8 +88,9 @@
 | 33 | `/sys/kernel/hostname` | File | 32 | `read_uts_name` / `write_uts_name` | PF-7 可读可写 |
 | 34 | `/sys/kernel/domainname` | File | 32 | `read_uts_name` / `write_uts_name` | PF-7 可读可写 |
 | 35 | `/self` | Symlink | 1 | `readlink` → 当前 PID | PF-9 新增，`self/<子项>` 解析到当前 PID |
+| 36 | `/filesystems` | File | 1 | `read_filesystems` | PF-10 新增，运行时 FS 注册表 + `nodev` 判定 |
 
-> 上表是 PF-0 基线快照。PF-1 已实现根、`/sys`、`/fs` 两个一级目录与根下 8 个静态文件；PF-2 已补齐全部 20 项（含 `/sys/klog`、`/sys/cpu`、`/sys/memory`、`/sys/config`、`config.json`、`/sys/klog/sinks`、`sinks.json`、`/fs/dcache`、`/fs/egfs`），节点号与父子关系按本表冻结。PF-7 增加节点 32–34（`/sys/kernel` 及 `hostname` / `domainname`）；PF-9 增加节点 35 `/self`，静态表共 24 项。
+> 上表是 PF-0 基线快照。PF-1 已实现根、`/sys`、`/fs` 两个一级目录与根下 8 个静态文件；PF-2 已补齐全部 20 项（含 `/sys/klog`、`/sys/cpu`、`/sys/memory`、`/sys/config`、`config.json`、`/sys/klog/sinks`、`sinks.json`、`/fs/dcache`、`/fs/egfs`），节点号与父子关系按本表冻结。PF-7 增加节点 32–34（`/sys/kernel` 及 `hostname` / `domainname`）；PF-9 增加节点 35 `/self`；PF-10 增加节点 36 `/filesystems`，静态表共 25 项。
 
 动态 PID 节点（不占静态表，节点号高位标记）：
 
@@ -104,7 +105,7 @@
 | `0x8000_0000 \| (pid << 4) \| 6` | `/proc/<pid>/limits` | File | `read_process_limits` | PF-9 新增，真实 `RlimitTable` 渲染 |
 
 - **PF-0：容量结论**
-  - 描述：`PROCFS_MAX_ENTRIES = 32`、`PROCFS_MAX_NAME = 32`；PF-0 时静态树 20 项、静态表余量 12 项；PF-9 后静态树 24 项、余量 8 项。全内核 `MAX_PROCESSES = 256`，若 PID 条目进固定表，20 + 256 必然溢出。
+  - 描述：`PROCFS_MAX_ENTRIES = 32`、`PROCFS_MAX_NAME = 32`；PF-0 时静态树 20 项、静态表余量 12 项；PF-9 后静态树 24 项；PF-10 后静态树 25 项、余量 7 项。全内核 `MAX_PROCESSES = 256`，若 PID 条目进固定表，20 + 256 必然溢出。
   - 方案：静态表只存 20 个静态节点，PID 目录按进程表动态生成，不占表槽；`PROCFS_MAX_ENTRIES` 本工程不扩容，超过静态上限时 `mount` fail-closed。单节点名最长 `sinks.json`（10 字节），`PROCFS_MAX_NAME` 够用；不再存整条 `sys/klog/sinks` 路径。
   - 状态：[X]
 
@@ -179,6 +180,12 @@
     - 测试：内核 host 单测覆盖 limits 渲染与 PID 目录枚举；host-tests 新增 `procfs_vfs_pf9_test.rs` 2 例；`init-test` 探针在双架构 QEMU 中校验 `readlink("/proc/self")==getpid()`、`/proc/self/status` 的 PID 与 `/proc/self/limits` 的 NOFILE 行。
   - 状态：[X]
 
+- **PF-10：文件系统读面（filesystems）**
+  - 描述：补 `/proc/filesystems`，内容来自运行时 `FsRegistry`，不硬编码文件系统清单；输出按 Linux 形态带 `nodev` 前缀。
+  - 方案：`FsRegistry` 增加只读名称快照 `registered_filesystem_names()`；`FsType::is_nodev()` 作为 `nodev` 判定单源（ramfs / devfs / tmpfs / overlay / procfs 为 nodev，EGFS / ext2 / exFAT 需要块设备）。procfs 增加静态节点 36，读取时遍历快照；注册表未安装时输出明确的未初始化说明，不伪造空表。
+  - 测试：内核静态树与根目录断言同步到 25 项 / 12 个根子项；host-tests 新增 `procfs_vfs_pf10_test.rs`，逐行钉死 8 个注册项与 `nodev` 标记；`init-test` 探针增加 `/proc/filesystems` 的 `nodev\tprocfs` / `\tegfs` / `nodev\tramfs` 断言。
+  - 状态：[X]
+
 ### 待办
 
 - **PF-1 收口记录**
@@ -192,7 +199,7 @@
   - 状态：[X]
 
 - **PF-3 收口记录**
-  - 描述：`ProcfsNodeRef` 引入动态节点（`PidDir` / `PidFile`），`/proc/<pid>` 与 `status` / `cmdline` / `stat` / `fd` 按进程表实时生成，进程退出后从根目录消失；`ProcfsInode` 增加 `create_time`，打开时捕获代际，后续 `read` / `readdir` / `stat` 与当前值比对，进程退出或 PID 复用返回 `NoSuchProcess`；根目录 `readdir` 先返回 10 个静态子项，再追加一次 `proc_scan_pids` 快照；删除 `add_process` / `remove_process` 及代理。
+  - 描述：`ProcfsNodeRef` 引入动态节点（`PidDir` / `PidFile`），`/proc/<pid>` 与 `status` / `cmdline` / `stat` / `fd` 按进程表实时生成，进程退出后从根目录消失；`ProcfsInode` 增加 `create_time`，打开时捕获代际，后续 `read` / `readdir` / `stat` 与当前值比对，进程退出或 PID 复用返回 `NoSuchProcess`；根目录 `readdir` 先返回当前静态子项（PF-10 后 12 项），再追加一次 `proc_scan_pids` 快照；删除 `add_process` / `remove_process` 及代理。
   - 方案：`proc_ops::proc_scan_pids` 用一次 `ProcessTable::scan_into` 取有界 PID 快照，不按 PID 循环取表锁、不泄露 `Process` 指针；动态节点号沿用 `0x8000_0000 | (pid << 4) | sub`；`status` 的 State / Uid / Gid / Tgid / PPid / Groups 与 `current` 的 PID / 进程名真实化，`status` 与 `stat` 共用 `process_state_label` 同一状态口径；`create_time == 0` 的内核线程 / host 夹具退化为存在性检查，PID 复用识别只覆盖有 `USER_PROC_MANAGER` 创建时间的用户进程，已在代码与计划中标注边界。新增 `host-tests/tests/procfs_vfs_pf3_test.rs` 3 个用例与内核单测 `dynamic_generation_mismatch_is_rejected`；`console_tty_stop_state_test.rs` 状态字符形状锁改锚定 `process_state_label`。`procfs_core::read_current` 新增 1 个进程名取锁点，已登记死锁基线（未分类 888 / 已分类 530 / 取锁点 1418，`procfs_core.rs::name: 4`）。七门槛：双架构构建 6/6、host 测试 1890 通过 0 失败、内核 host 单测 842 + 771 通过 0 失败、`audit full` `AUDIT_RC=0`（含 QEMU 2/2 与 VT/P1 腿）、双架构 rustdoc 通过。`Vm*` / `FDSize` / `SigQ` 等字段仍为写死值，权限门留 PF-4。
   - 状态：[X]
 
@@ -236,16 +243,24 @@
   - 七门槛（最终代码）：双架构构建 `Passed: 6 / Failed: 0`；host 测试 262 个 test binary、累计 1900 通过 0 失败；内核 host 单测 12 + 856 + 771 = 1639 通过 0 失败；独立 QEMU 2/2、双架构 `[PROCFS] PASS`；`audit full` 0 失败、因环境缺失未执行腿数 0；双架构 rustdoc 0 link 错误（`make -f Makefile.ci ci-rustdoc`）。
   - 状态：[X]
 
+- **PF-10 收口记录（filesystems 读面）**
+  - 描述：静态树从 24 项扩到 25 项，新增 `/proc/filesystems`（节点号 36，只读文件，权限 `0o100444`）。输出直接遍历运行时 `FsRegistry` 的 8 个注册项：ramfs / egfs / devfs / tmpfs / overlay / ext2 / exfat / procfs；`nodev` 标记由 `FsType::is_nodev()` 判定。
+  - 方案：`FsRegistry` 增加 `registered_filesystem_names()`，返回固定长度名称快照，不向 procfs 暴露注册表内部锁；`FsType::is_nodev()` 作为 nodev 单源：ramfs / devfs / tmpfs / overlay / procfs 为 true，EGFS / ext2 / exFAT 与 `Unknown` 为 false。`read_filesystems` 不另建名单；注册表未安装时输出 `# filesystem registry not initialized`，不用空文件冒充。
+  - 边界：本批只接 `/proc/filesystems`。`/proc/cmdline` 仍缺 boot 层 raw cmdline 持久化（x86 MB1/MB2 与 aarch64 DTB 解析后丢弃原文），`/proc/<pid>/maps` 仍缺目标 PID 的 mm 快照与 `VmaInfo` 路径字段，`/proc/<pid>/statm` 仍缺 shared/text/lib/data/dt 的真实分解；三项均未在本批用 0 或硬编码填充。
+  - 测试：host-tests 新增 `procfs_vfs_pf10_test.rs` 1 例，按注册顺序逐行钉死 8 行与 nodev 标记；PF-1 / PF-2 / 内核 `root_readdir_reports_static_children_once` 同步到 25 项 / 12 个根子项；`init-test` 双架构探针增加 `/proc/filesystems` 的 `nodev\tprocfs`、`\tegfs`、`nodev\tramfs` 断言，PASS 行加入 `filesystems`。
+  - 七门槛（最终代码）：双架构构建 `Passed: 6 / Failed: 0`；`audit full` `AUDIT_PF10_RC=0`、未执行腿 0，死锁矩阵取锁点 1422 / 已分类 531 / 未分类 891、棘轮与基线持平、违规 0，未接线 R2 0 / R1 0，文档路径 27 份无漂移；host-tests 263 个 test binary、累计 1901 通过 0 失败；内核 host 单测 12 + 856 + 771 = 1639 通过 0 失败；QEMU 双架构 2/2，双架构 `[PROCFS] PASS` 均含 `filesystems`；双架构 rustdoc 0 link 错误。
+  - 状态：[X]
+
 ### 决策记录
 
 - **DECISION-PF-001：静态表与动态 PID 分离**
   - 描述：`PROCFS_MAX_ENTRIES` 只承载静态节点，PID 节点不占表。
-  - 方案：静态 24 项（PF-2 时 20 项，PF-7 增 `/sys/kernel` 三项，PF-9 增 `/self` 一项），余量 8；PID 节点按进程表动态生成。这样不把 `MAX_PROCESSES=256` 引入固定表，也不需要在 exit 时清理表槽。
+  - 方案：静态 25 项（PF-2 时 20 项，PF-7 增 `/sys/kernel` 三项，PF-9 增 `/self` 一项，PF-10 增 `/filesystems` 一项），余量 7；PID 节点按进程表动态生成。这样不把 `MAX_PROCESSES=256` 引入固定表，也不需要在 exit 时清理表槽。
   - 状态：[X]
 
 - **DECISION-PF-002：节点号编码**
-  - 描述：静态节点使用 1–35 固定号，动态 PID 节点使用 `0x8000_0000 | (pid << 4) | sub`。
-  - 方案：静态节点 1–35 固定号（PF-7 起用到 32–34，PF-9 增加 35 `/self`）；动态编码 `sub=0` 为 PID 目录，`1..=6` 分别为 `status` / `cmdline` / `stat` / `fd` / `comm` / `limits`；PID 上限由 `MAX_PROCESSES=256` 约束，编码不溢出。`node_id` 同时作为 `d_ino`，不随表顺序变化；PID 复用由打开时捕获的 `create_time` 防止旧 fd 串到新进程。
+  - 描述：静态节点使用 1–36 固定号，动态 PID 节点使用 `0x8000_0000 | (pid << 4) | sub`。
+  - 方案：静态节点 1–36 固定号（PF-7 起用到 32–34，PF-9 增加 35 `/self`，PF-10 增加 36 `/filesystems`）；动态编码 `sub=0` 为 PID 目录，`1..=6` 分别为 `status` / `cmdline` / `stat` / `fd` / `comm` / `limits`；PID 上限由 `MAX_PROCESSES=256` 约束，编码不溢出。`node_id` 同时作为 `d_ino`，不随表顺序变化；PID 复用由打开时捕获的 `create_time` 防止旧 fd 串到新进程。
   - 状态：[X]
 
 - **DECISION-PF-003：重复挂载幂等**
@@ -276,6 +291,7 @@
 - 2026-12-13：PF-3 收口。`/proc/<pid>` 目录与 `status` / `cmdline` / `stat` / `fd` 按进程表动态生成，退出后消失；`ProcfsInode` 捕获 `create_time` 防 PID 复用串读；删除 `add_process` / `remove_process` 死接口；新增 PF-3 host 3 例与代际失配内核单测；七门槛全绿。
 - 2026-12-13：PF-4 收口。`cmdline` / `fd` 只允许同主体或系统特权读取，异主体 `PermissionDenied`；PID 目录对无权主体隐藏 `fd`；`stat` 动态节点按目标进程主体填 uid/gid；`chmod` / `chown` 统一 EROFS；修复 PID 目录节点号无法还原的 `sub=0` 解码缺陷；新增 PF-4 host 4 例；七门槛全绿（UEFI 等待上限按本机慢启动放宽到 90s，判据未改）。
 - 2026-12-14：PF-9 收口（读覆盖扩展）。新增 `/proc/self` 符号链接（节点 35，`readlink` 返回当前 PID，`self/<子项>` 解析到当前 PID）与 `/proc/<pid>/limits`（`sub=6`，真实 `RlimitTable` 四列渲染）；静态表扩到 24 项；`init-test` 双架构探针增加 self/status/limits 断言；新增内核单测 1 例与 `procfs_vfs_pf9_test.rs` 2 例；七门槛全绿。
+- 2026-12-14：PF-10 收口（filesystems 读面）。新增 `/proc/filesystems`（节点 36），内容来自运行时 `FsRegistry`，`nodev` 标记由 `FsType::is_nodev()` 单源判定；`FsRegistry` 增加只读名称快照；静态表扩到 25 项；host-tests 新增 `procfs_vfs_pf10_test.rs` 1 例，`init-test` 双架构探针增加 filesystems 断言；七门槛全绿。
 - 2026-12-14：PF-8 收口（errno 对齐）。非白名单写与无写 handler 的 truncate 从 `EROFS` 改为 `EIO`；`chmod` / `chown`（Inode 与 FileSystem 两入口）从 `EROFS` 改为 `EPERM`；目录 truncate 保留 `EISDIR`。新增 PF-8 host 2 例，PF-1 / PF-4 / PF-7 断言同步；七门槛全绿。
 - 2026-12-14：PF-7 收口（写模型白名单）。静态树扩到 23 项，新增 `/sys/kernel/{hostname,domainname}`（0644）与动态 `comm`（`sub=5`）；新增 `functions/fs/procfs_write.rs` 三个真实写后端，`fs_open` 仅对白名单放行写意图且 `O_TRUNC` 兼容 shell `>`；`comm` 折叠单源移到 `functions/text.rs`，避免 `fs ↔ proc` 循环依赖；`init-test` 探针真实写入并恢复 comm / hostname / domainname。七门槛全绿。
 - 2026-12-14：PF-6 收口（comm 生命周期）。新增 `functions/proc/comm.rs` 统一 15 字节折叠；装载按路径 basename 设置 PID1 comm，`execve` 成功后重置当前 PID comm，`PR_SET_NAME` 复用同一折叠；`init-test` 探针对 `Name:` 从形状校验升级为钉值；顺带修复 `cmdline` 只剩一个 NUL 的渲染结果。

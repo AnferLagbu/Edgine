@@ -68,14 +68,18 @@ fn procfs_root_readdir_reports_fixed_inode_numbers() {
 
     assert_eq!(
         entries.len(),
-        11,
-        "根下应为 2 个目录 + 8 个静态文件 + self 链接"
+        12,
+        "根下应为 2 个目录 + 9 个静态文件 + self 链接"
     );
     assert_eq!(entries[0], ("sys".to_string(), VfsFileType::Dir, 2));
     assert_eq!(entries[1], ("fs".to_string(), VfsFileType::Dir, 3));
     assert_eq!(entries[2], ("current".to_string(), VfsFileType::File, 16));
     assert_eq!(entries[9], ("slabinfo".to_string(), VfsFileType::File, 23));
     assert_eq!(entries[10], ("self".to_string(), VfsFileType::Symlink, 35));
+    assert_eq!(
+        entries[11],
+        ("filesystems".to_string(), VfsFileType::File, 36)
+    );
 
     let sys = open(&fs, "sys");
     let (name, file_type, node_id, next) = sys.readdir(0).unwrap();

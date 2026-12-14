@@ -363,7 +363,7 @@ pub use inotify::{sys_inotify_add_watch, sys_inotify_init1, sys_inotify_rm_watch
 // T-05: 后端决策策略 re-export
 pub use backend_trait::{
     FallbackFsBackend, FsBackend, FsRegistry, current_fs_backend, egfs_fs, lookup_filesystem,
-    register_egfs_fs, register_fs_backend, set_fs_registry,
+    register_egfs_fs, register_fs_backend, registered_filesystem_names, set_fs_registry,
 };
 
 /// 全局 FS 单例 / 进程-调度器态测试互斥锁

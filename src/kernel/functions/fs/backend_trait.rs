@@ -247,6 +247,24 @@ pub fn lookup_filesystem(fs_name: &str) -> Option<&'static dyn FileSystem> {
         .and_then(|registry| registry.lookup(fs_name))
 }
 
+/// 返回已注册文件系统名称的只读快照 (未安装时返回空表).
+///
+/// 名字按注册顺序排列; 返回固定数组而非常量迭代器, 让 functions 调用方
+/// (如 procfs) 不必依赖注册表内部锁的生命周期. 名字是 `'static` 字面量,
+/// 注册表运行期只读, 所以快照不会悬垂.
+#[must_use]
+pub fn registered_filesystem_names() -> ([&'static str; FS_REGISTRY_MAX_ENTRIES], usize) {
+    let mut names = [""; FS_REGISTRY_MAX_ENTRIES];
+    let mut count = 0usize;
+    if let Some(registry) = FS_REGISTRY.get() {
+        for (name, _) in registry.entries[..registry.len].iter().flatten() {
+            names[count] = *name;
+            count += 1;
+        }
+    }
+    (names, count)
+}
+
 // ============================================================================
 // 单元测试 (DECISION-080 双轨: 纯逻辑测试归源侧 #[cfg(test)])
 // ============================================================================

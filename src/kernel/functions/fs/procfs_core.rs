@@ -110,7 +110,7 @@ impl ProcfsData {
     /// 编译期断言约束，超出 `PROCFS_MAX_ENTRIES` 无法通过构建。
     pub fn mount(&self, _path: &str) -> i32 {
         // 静态条目: (单段名称, 父节点号, 条目类型)
-        const STATIC_ENTRIES: [(&str, u32, u8); 24] = [
+        const STATIC_ENTRIES: [(&str, u32, u8); 25] = [
             ("", 0, 1),
             ("sys", 1, 1),
             ("fs", 1, 1),
@@ -137,6 +137,8 @@ impl ProcfsData {
             ("domainname", 32, 2),
             // PF-9: /proc/self 符号链接（type=3 匹配 VFS Symlink）.
             ("self", 1, 3),
+            // PF-10: /proc/filesystems 读取运行时文件系统注册表.
+            ("filesystems", 1, 2),
         ];
         const _: () = assert!(STATIC_ENTRIES.len() <= PROCFS_MAX_ENTRIES);
 
@@ -154,7 +156,7 @@ impl ProcfsData {
             entry.used = true;
         }
 
-        self.entry_count.store(24, Ordering::SeqCst);
+        self.entry_count.store(25, Ordering::SeqCst);
 
         0
     }
@@ -196,6 +198,10 @@ impl ProcfsData {
         // /proc/mounts
         if name == "mounts" {
             return Self::read_mounts(buf);
+        }
+        // PF-10: /proc/filesystems — 运行时 FS 注册表（真实条目，非硬编码清单）.
+        if name == "filesystems" {
+            return Self::read_filesystems(buf);
         }
         // 进程相关条目 /proc/[pid]/status, /cmdline, /fd, /stat
         if let Some(ret) = Self::read_process_entry(name, buf) {
@@ -635,6 +641,30 @@ impl ProcfsData {
         crate::functions::intcast::low_i32_from_usize(pos)
     }
 
+    /// 读取 `/proc/filesystems`
+    ///
+    /// 条目来自运行时 `FsRegistry`；`nodev` 前缀由 `FsType` 的静态能力判定，
+    /// 不在此处另建一份文件系统名单。注册表尚未安装时输出明确的未初始化说明，
+    /// 不用空文件或硬编码清单冒充。
+    fn read_filesystems(buf: &mut [u8]) -> i32 {
+        let (names, count) = crate::functions::fs::registered_filesystem_names();
+        let mut pos = 0usize;
+        if count == 0 {
+            Self::write_str(buf, &mut pos, "# filesystem registry not initialized\n");
+            return crate::functions::intcast::low_i32_from_usize(pos);
+        }
+        for name in names.iter().take(count) {
+            if crate::functions::fs::FsType::from_name(name).is_nodev() {
+                Self::write_str(buf, &mut pos, "nodev\t");
+            } else {
+                Self::write_str(buf, &mut pos, "\t");
+            }
+            Self::write_str(buf, &mut pos, name);
+            Self::write_str(buf, &mut pos, "\n");
+        }
+        crate::functions::intcast::low_i32_from_usize(pos)
+    }
+
     /// 读取 `/proc/mounts` — 从真实 VFS 挂载表生成，不伪造未挂载点.
     ///
     /// 选项字段当前没有在 `VfsMount` 中建模，统一写 `-` 表示未知；不复制
@@ -1067,14 +1097,24 @@ mod tests {
     fn static_table_is_a_parented_tree() {
         let data = ProcfsData::new();
         assert_eq!(data.mount("/proc"), 0);
-        assert_eq!(data.entry_count(), 24);
+        assert_eq!(data.entry_count(), 25);
 
         let root = child_names(&data, 1);
         assert_eq!(
             root,
             alloc::vec![
-                "sys", "fs", "current", "cpuinfo", "meminfo", "version", "uptime", "stat",
-                "mounts", "slabinfo", "self",
+                "sys",
+                "fs",
+                "current",
+                "cpuinfo",
+                "meminfo",
+                "version",
+                "uptime",
+                "stat",
+                "mounts",
+                "slabinfo",
+                "self",
+                "filesystems",
             ]
         );
 
