@@ -1,0 +1,14 @@
+{
+  "_meta": {
+    "generated_by": "python3 scripts/audit_c_naming.py --update-baseline",
+    "口径": "`*_t` 后缀的存量冻结 (P-82 丙 棘轮): 只拦新增, 不是豁免. 键为标识符名, 值为出现处数. C 标准/ABI 名不在基线内 (见 C_STD_ALLOW), `u8_t` 一族由 C_TYPE_SUFFIX 硬零执法.",
+    "note": "改名会让旧名变「基线过期」而红 —— 这是有意的: 收缩也必须重导快照."
+  },
+  "totals": {
+    "names": 1,
+    "sites": 2
+  },
+  "entries": {
+    "ns_t": 2
+  }
+}

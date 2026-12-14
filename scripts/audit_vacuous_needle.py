@@ -429,6 +429,13 @@ def main() -> int:
         print(f"扫描失败 (fail-closed): {exc}", file=sys.stderr)
         return 2
 
+    # P-81 乙: 扫描面为 0 时禁止 PASS. 本腿射程 = `git ls-files` 的 .rs 全集,
+    # 射程归零 (仓库根错位 / git 索引异常但 ls-files 仍 0 退出) 时 bad 必然为 0.
+    if scanned == 0:
+        print("扫描面为 0 (fail-closed, P-81 乙): git ls-files 未给出任何可读 .rs, "
+              "0 违规不等于通过", file=sys.stderr)
+        return 2
+
     negs = [r for r in rows if r["negated"]]
     whites = [r for r in negs if r["exempt"] == EXEMPT_SOURCE_TEXT]
     positives = [r for r in rows if not r["negated"]]

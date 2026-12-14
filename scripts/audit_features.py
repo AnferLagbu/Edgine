@@ -109,6 +109,13 @@ def main() -> int:
                 f"{crate}: default 集合不一致，Cargo={sorted(default)} 清单={sorted(declared_default)}"
             )
 
+    # P-81 乙: 扫描面为 0 时禁止 PASS —— 总账为空说明 features.toml 未登记任何开关,
+    # 或解析路径已失效. 此时「0 处不一致」只是分母自证 (与 P-81 甲 的 total=len(results) 同族).
+    if not rows:
+        print('扫描面为 0 (fail-closed, P-81 乙): 开关总账无任何条目 '
+              '(features.toml 未登记开关或解析失效), 0 处不一致不等于通过', file=sys.stderr)
+        return 2
+
     if "--table" in sys.argv[1:]:
         headers = ("crate", "feature", "default", "kind", "p62", "summary")
         rows.sort(key=lambda row: (row[0], row[1]))

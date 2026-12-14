@@ -69,9 +69,11 @@ audit_leg_missing() {
 # 故再加一道: 每条腿调起前 mark_leg 登记, 0.5n 处单点比对「期望清单 == 实际到位」.
 # 期望清单是手写字面 ⇒ 由 host-tests 结构锁 `test_audit_sh_audit_legs_are_fail_closed`
 # 与本清单互校 (AGENTS.md §2.2 的强制项必须逐项出现在此), 防它自身漂移.
-# 17 项 = 16 条被存在性包装的腿 (含两个 for 循环各展开 3 条) + 0.5k2 的 coupling.
-# (门禁健康度收敛 批4: invariants 与 once_cell 两腿整腿退役, 19 → 17.)
-AUDIT_REQUIRED_LEGS="tcb_ratio unsafe block_registration c_naming comment_language tlb_receive_order aarch64_kernel_fp_free repr_c volatile_access static_mut functions_boundary safety_coverage deadlock_matrix coupling orphaned_init unwired_pub_fn dead_code_comment"
+# 18 项 = 17 条被存在性包装的腿 (含两个 for 循环各展开 3 条) + 0.5k2 的 coupling.
+# (门禁健康度收敛 批4: invariants 与 once_cell 两腿整腿退役, 19 → 17;)
+# (P-82 乙: features 腿本就在两档都跑, 但只在运行时 mark_leg, 没进本清单 ⇒ P-69 反向对账
+#  认不出它, §2.2 一点名就红. 本轮补登记, 计数 17 → 18.)
+AUDIT_REQUIRED_LEGS="features tcb_ratio unsafe block_registration c_naming comment_language tlb_receive_order aarch64_kernel_fp_free repr_c volatile_access static_mut functions_boundary safety_coverage deadlock_matrix coupling orphaned_init unwired_pub_fn dead_code_comment"
 # ── P-49: 仅 full 档执行的存量审计腿清单 ──────────────────────
 # 六条脚本此前在仓内**零调用者** (P-49 测绘), §2.2 与 plan 里点名它们却没有任何本地执法
 # 路径. 本轮接入 step 2e —— 位置在 quick 早退分支**之后** ⇒ 不进 AUDIT_REQUIRED_LEGS
@@ -229,6 +231,23 @@ if command -v python3 >/dev/null 2>&1 && [ -f "$PROJECT_ROOT/scripts/audit_tcb_r
     "$PROJECT_ROOT/scripts/audit_tcb_ratio.py" 2>&1 | tail -20
 else
     audit_leg_missing "tcb_ratio" "$PROJECT_ROOT/scripts/audit_tcb_ratio.py"
+fi
+
+# ── 0.5c. 构建期开关总账对账 (G2.5) ──────────────────────────────
+# 纯文本解析, 秒级, 不编译; 位置在 quick 早退之前 ⇒ quick 与 full 两档都判.
+# 四类不一致都红: 未登记 / 陈旧条目 / default 集合漂移 / 测试开关进默认面.
+# 位置必须在 0.5n 的腿到位断言**之前**: 本腿要出现在 AUDIT_REQUIRED_LEGS 里
+# 受「到位」断言保护 (P-82 乙 补登记时先漏了这一条, 断言当场指出 features 未到位).
+if command -v python3 >/dev/null 2>&1 && [ -f "$PROJECT_ROOT/scripts/audit_features.py" ]; then
+    mark_leg "features"
+    step "0.5c/6 构建期开关总账 (config/features.toml 双向对账)"
+    if "$PROJECT_ROOT/scripts/audit_features.py" 2>&1 | tail -8; then
+        ok "开关总账: 清单与三个 Cargo.toml 一致, 无测试开关进默认面"
+    else
+        err "开关总账不一致! 见上方输出 (scripts/audit_features.py)"
+    fi
+else
+    audit_leg_missing "features" "$PROJECT_ROOT/scripts/audit_features.py"
 fi
 
 # privileged 全量 SAFETY 注释覆盖审计
@@ -698,21 +717,6 @@ for FMT_MANIFEST in host-tests/Cargo.toml src/rust/Cargo.toml src/user/Cargo.tom
         err "fmt: ${FMT_MANIFEST} 存在格式漂移 — 运行 cargo fmt --manifest-path ${FMT_MANIFEST} 修复"
     fi
 done
-
-# ── 2c2. 构建期开关总账对账 (G2.5) ──────────────────────────────
-# 纯文本解析, 秒级, 不编译; 位置在 quick 早退之前 ⇒ quick 与 full 两档都判.
-# 四类不一致都红: 未登记 / 陈旧条目 / default 集合漂移 / 测试开关进默认面.
-if command -v python3 >/dev/null 2>&1 && [ -f "$PROJECT_ROOT/scripts/audit_features.py" ]; then
-    mark_leg "features"
-    step "2c2/6 构建期开关总账 (config/features.toml 双向对账)"
-    if "$PROJECT_ROOT/scripts/audit_features.py" 2>&1 | tail -8; then
-        ok "开关总账: 清单与三个 Cargo.toml 一致, 无测试开关进默认面"
-    else
-        err "开关总账不一致! 见上方输出 (scripts/audit_features.py)"
-    fi
-else
-    audit_leg_missing "features" "$PROJECT_ROOT/scripts/audit_features.py"
-fi
 
 if [ "$MODE" = "quick" ]; then
     report_unexecuted_legs

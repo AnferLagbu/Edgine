@@ -190,6 +190,11 @@ def classify_cfg_attr(line):
 # 检查 1: functions/ kernel_test 门控扫描
 # ============================================================================
 
+# P-81 乙: 扫描面计数. 判据是「0 issues」, 而 0 issues 在扫描面为 0 时同样成立 ——
+# 计数把「真的没有违规」和「根本没扫到东西」区分开.
+SCAN_STATS = {'functions_files': 0}
+
+
 def scan_functions_kernel_test_gates():
     """functions 层 kernel_test 门控扫描.
 
@@ -215,6 +220,7 @@ def scan_functions_kernel_test_gates():
                 lines = fh.readlines()
         except Exception:
             continue
+        SCAN_STATS['functions_files'] += 1
         for lineno, line in enumerate(lines, start=1):
             if not KT_GATE.search(line):
                 continue
@@ -539,6 +545,12 @@ def main():
 
     issues = []
     issues.extend(scan_functions_kernel_test_gates())
+
+    if SCAN_STATS['functions_files'] == 0:
+        print(f'扫描面为 0 (fail-closed, P-81 乙): {BASE_FUNCTIONS} 下未扫到任何 .rs '
+              '(路径失效或目录被清空), 0 问题不等于通过', file=sys.stderr)
+        sys.exit(2)
+
     issues.extend(check_mod_rs(BASE_TESTS / 'mod.rs'))
     issues.extend(scan_tests_files())
 

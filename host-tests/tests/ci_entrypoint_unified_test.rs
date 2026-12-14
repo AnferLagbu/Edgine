@@ -2883,93 +2883,116 @@ fn test_p81_audit_selftest_denominator_is_pinned() {
 /// `PASSED: 扫描 0 个 .rs 文件, 0 违规` 并以 0 退出 —— 全链路六层没有一层看得见.
 /// 定点锁 (`audit_tlb_receive_order.py`) 与产物型 (`aarch64_kernel_fp_free`)
 /// 的"扫描面"不是文件树, 分别由「目标文件不存在 ⇒ 违规」与「反汇编为空 ⇒ 违规」承担.
+/// 逐脚本钉「空扫描面守卫」锚点 (P-81 乙 + P-82 乙).
+const GUARDED_SCAN_SURFACE: [(&str, &str, &str); 20] = [
+    (
+        "../scripts/audit_block_registration.py",
+        "扫描面为 0 (fail-closed, P-81 乙)",
+        "I-43 块设备注册",
+    ),
+    (
+        "../scripts/audit_c_naming.py",
+        "扫描面为 0 (fail-closed, P-81 乙)",
+        "I-07 C 风格命名",
+    ),
+    (
+        "../scripts/audit_comment_language.py",
+        "扫描面为 0 (fail-closed, P-81 乙)",
+        "TD-22 注释语言",
+    ),
+    (
+        "../scripts/audit_coupling.py",
+        "扫描面为 0 (fail-closed, P-81 乙)",
+        "F3 模块耦合",
+    ),
+    (
+        "../scripts/audit_dead_code_comment.py",
+        "扫描面为 0 (fail-closed, P-81 乙)",
+        "F9 死代码注释",
+    ),
+    (
+        "../scripts/audit_deadlock_matrix.py",
+        "扫描面为 0 (fail-closed, P-81 乙)",
+        "P-68 死锁矩阵",
+    ),
+    (
+        "../scripts/audit_functions_boundary.py",
+        "扫描面为 0 (fail-closed, P-81 乙)",
+        "functions→privileged 边界",
+    ),
+    (
+        "../scripts/audit_static_mut.py",
+        "扫描面为 0 (fail-closed, P-81 乙)",
+        "static mut 防线",
+    ),
+    (
+        "../scripts/audit_tcb_ratio.py",
+        "扫描面为 0 (fail-closed, P-81 乙)",
+        "TCB 占比",
+    ),
+    (
+        "../scripts/audit_unwired_pub_fn.py",
+        "扫描面为 0 (fail-closed, P-81 乙)",
+        "未接线公共 API",
+    ),
+    (
+        "../scripts/ci_check_functions_unsafe.py",
+        "扫描面为 0 (fail-closed, P-81 乙)",
+        "unsafe 面",
+    ),
+    (
+        "../scripts/audit_repr_c.py",
+        "扫描面为空 (fail-closed)",
+        "repr(C) 字段错位",
+    ),
+    (
+        "../scripts/audit_volatile_access.py",
+        "扫描面为空 (fail-closed)",
+        "volatile 访问",
+    ),
+    (
+        "../scripts/audit_safety_coverage.py",
+        "if not files:",
+        "SAFETY 覆盖",
+    ),
+    (
+        "../scripts/audit_orphaned_init.py",
+        "if not files:",
+        "孤儿初始化",
+    ),
+    (
+        "../scripts/audit_tlb_receive_order.py",
+        "目标文件不存在",
+        "TLB 接收侧次序 (定点锁: 守卫形态是目标缺失即违规)",
+    ),
+    (
+        "../scripts/audit_features.py",
+        "扫描面为 0 (fail-closed, P-81 乙)",
+        "构建期开关总账 (P-82 乙: 总账 0 条时旧实现打印 PASSED: 0 并以 0 退出)",
+    ),
+    (
+        "../scripts/audit_feature_semantics.py",
+        "扫描面为 0 (fail-closed, P-81 乙)",
+        "E-03 feature 语义 (P-82 乙: 判据是 0 issues, 与「没扫到」同形)",
+    ),
+    (
+        "../scripts/audit_public_api_docs.py",
+        "扫描面为 0 (fail-closed, P-81 乙)",
+        "可达公共 API 文档 (P-82 乙: 基线对账只是二手信号, 射程另判一次)",
+    ),
+    (
+        "../scripts/audit_vacuous_needle.py",
+        "扫描面为 0 (fail-closed, P-81 乙)",
+        "恒真反向针 (P-82 乙: 射程 = git ls-files 的 .rs 全集, 归零即闭嘴)",
+    ),
+];
+
 #[test]
 fn test_p81_scan_surface_guards_are_wired() {
     // (脚本, 守卫锚点, 说明)
-    let guarded: [(&str, &str, &str); 16] = [
-        (
-            "../scripts/audit_block_registration.py",
-            "扫描面为 0 (fail-closed, P-81 乙)",
-            "I-43 块设备注册",
-        ),
-        (
-            "../scripts/audit_c_naming.py",
-            "扫描面为 0 (fail-closed, P-81 乙)",
-            "I-07 C 风格命名",
-        ),
-        (
-            "../scripts/audit_comment_language.py",
-            "扫描面为 0 (fail-closed, P-81 乙)",
-            "TD-22 注释语言",
-        ),
-        (
-            "../scripts/audit_coupling.py",
-            "扫描面为 0 (fail-closed, P-81 乙)",
-            "F3 模块耦合",
-        ),
-        (
-            "../scripts/audit_dead_code_comment.py",
-            "扫描面为 0 (fail-closed, P-81 乙)",
-            "F9 死代码注释",
-        ),
-        (
-            "../scripts/audit_deadlock_matrix.py",
-            "扫描面为 0 (fail-closed, P-81 乙)",
-            "P-68 死锁矩阵",
-        ),
-        (
-            "../scripts/audit_functions_boundary.py",
-            "扫描面为 0 (fail-closed, P-81 乙)",
-            "functions→privileged 边界",
-        ),
-        (
-            "../scripts/audit_static_mut.py",
-            "扫描面为 0 (fail-closed, P-81 乙)",
-            "static mut 防线",
-        ),
-        (
-            "../scripts/audit_tcb_ratio.py",
-            "扫描面为 0 (fail-closed, P-81 乙)",
-            "TCB 占比",
-        ),
-        (
-            "../scripts/audit_unwired_pub_fn.py",
-            "扫描面为 0 (fail-closed, P-81 乙)",
-            "未接线公共 API",
-        ),
-        (
-            "../scripts/ci_check_functions_unsafe.py",
-            "扫描面为 0 (fail-closed, P-81 乙)",
-            "unsafe 面",
-        ),
-        (
-            "../scripts/audit_repr_c.py",
-            "扫描面为空 (fail-closed)",
-            "repr(C) 字段错位",
-        ),
-        (
-            "../scripts/audit_volatile_access.py",
-            "扫描面为空 (fail-closed)",
-            "volatile 访问",
-        ),
-        (
-            "../scripts/audit_safety_coverage.py",
-            "if not files:",
-            "SAFETY 覆盖",
-        ),
-        (
-            "../scripts/audit_orphaned_init.py",
-            "if not files:",
-            "孤儿初始化",
-        ),
-        (
-            "../scripts/audit_tlb_receive_order.py",
-            "目标文件不存在",
-            "TLB 接收侧次序 (定点锁: 守卫形态是目标缺失即违规)",
-        ),
-    ];
+    // 20 = P-81 乙 的 11 个门禁脚本 + 4 个非门禁缺口 (P-82 乙) + 5 个定点/产物型守卫
 
-    for (path, anchor, what) in guarded {
+    for (path, anchor, what) in GUARDED_SCAN_SURFACE {
         let py = read(path);
         assert!(
             py.contains(anchor),
@@ -3052,6 +3075,57 @@ fn test_p81c_mutation_health_manifest_is_pinned() {
     assert!(
         script.contains("--inject"),
         "audit_mutation_health.py 缺 --inject 自证钩子, 存活判定不可自证"
+    );
+}
+
+// ── P-82 丙: `*_t` 后缀棘轮 ─────────────────────────────────────────
+
+/// `*_t` 棘轮基线的名字数.
+///
+/// 与 `MUTATION_HEALTH_CASES` 同理: 分母由测试钉死. 实测 v0.14 时期全树 (排除
+/// vendor/ 与 locked smoltcp) 只有 `ns_t` 一个存量名字 —— 数量变了, 无论是新增
+/// 命名还是改名收缩, 都必须重导快照并同步本常量.
+const T_SUFFIX_RATCHET_NAMES: usize = 1;
+
+#[test]
+fn test_p82c_c_naming_t_suffix_ratchet_is_pinned() {
+    let baseline = read("../scripts/audit_c_naming.t_suffix_baseline.json");
+    let script = read("../scripts/audit_c_naming.py");
+
+    // 1. 基线必须真在册, 且名字数等于钉死值 (空基线 = 棘轮空转).
+    let declared = baseline
+        .lines()
+        .find_map(|l| l.trim().strip_prefix("\"names\": "))
+        .expect("基线缺 totals.names")
+        .trim_end_matches(',')
+        .parse::<usize>()
+        .expect("totals.names 不是整数");
+    assert_eq!(
+        declared, T_SUFFIX_RATCHET_NAMES,
+        "`*_t` 棘轮基线名字数 {declared} != 钉死值 {T_SUFFIX_RATCHET_NAMES}"
+    );
+    assert!(
+        baseline.contains("\"ns_t\""),
+        "基线丢了 `ns_t` —— 现存名字被悄悄放走 (棘轮必须双向对账)"
+    );
+
+    // 2. 判据形态: 必须按「名字位置」判 (剥字符串/注释), 必须排除三方树,
+    //    且唯一写入口是 --update-baseline (门禁自身不许自动改基线).
+    for marker in [
+        "T_SUFFIX_BASELINE",
+        "strip_strings_and_comment",
+        "\"vendor/\" in str(rel)",
+        "\"smoltcp/\" in str(rel)",
+        "--update-baseline",
+    ] {
+        assert!(
+            script.contains(marker),
+            "audit_c_naming.py 缺棘轮要素 `{marker}`"
+        );
+    }
+    assert!(
+        script.contains("退出码: 0 = 通过, 1 = 有违规, 2 = 基线缺失"),
+        "audit_c_naming.py 的退出码契约未登记 fail-closed 分支"
     );
 }
 

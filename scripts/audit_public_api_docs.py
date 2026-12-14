@@ -186,6 +186,7 @@ def main() -> int:
     # - doc 扫描跨 `// SAFETY:` 等普通注释, 消除"doc 被普通注释隔断"的误报
 
     hits: list[tuple[str, int, str, str, bool]] = []
+    scanned_items = 0  # P-81 乙: 实际纳入判据的公共 API 声明数
     # B01-11 修复: 正则要求类型关键字后跟标识符 + 边界 (非字段).
     # 原 `pub\s+(?:fn|struct|enum|trait)\s+(\w+)` 把 `pub phys: u64` 误报为 fn.
     # 修复: 增加 `async` / `unsafe` 修饰符; 要求后面是 < (fn 签名) 或 { (类型体) 或 ; (声明)
@@ -242,11 +243,20 @@ def main() -> int:
                 # B01-11 豁免: pub use re-export 不是公共 API 定义
                 # 已经在正则层面处理 (pub use 后跟; 不匹配 fn/struct/enum/trait)
 
+                scanned_items += 1
                 if not check_chinese_doc(content, m.start()):
                     hits.append((rel_path, line_no, name, kind, in_impl))
 
     default_violations = [(p, l, n, k) for p, l, n, k, impl in hits if not impl]
     strict_violations = [(p, l, n, k) for p, l, n, k, _impl in hits]
+
+    # P-81 乙: 扫描面为 0 时禁止 PASS. 本腿另有「impl 面与基线双向对账」的间接兜底
+    # (射程归零会让基线里的键全变「快照过期」而红), 但那是二手信号 —— 直接判一次
+    # 射程, 才能把「扫描根失效」与「基线过期」两类原因分开.
+    if scanned_items == 0:
+        print("扫描面为 0 (fail-closed, P-81 乙): 未扫到任何可达公共 API 声明 "
+              "(SRC 路径失效或判据正则失配), 0 处缺文档不等于通过", file=sys.stderr)
+        return 2
 
     print("=== audit_public_api_docs: 检查 pub fn/struct/enum/trait 中文文档 "
           "[默认面硬零 + impl 面对账] ===")

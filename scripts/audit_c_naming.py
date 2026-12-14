@@ -13,12 +13,16 @@ I-07 C 风格命名残留 audit
     原本腿以正则「近似 non_snake_case」, 属重复执法且精度更差, 已删.
 
 规则:
-  - `u8_t` / `u32_t` / `i64_t` 等 C 类型后缀计数 = 0
+  - `u8_t` / `u32_t` / `i64_t` 等 C 类型后缀计数 = 0 (硬零, 见 C_TYPE_SUFFIX)
+  - 其余 `*_t` 名字走**棘轮** (P-82 丙): 存量冻结在
+    `scripts/audit_c_naming.t_suffix_baseline.json`, 只拦新增;
+    基线收缩 (改名) 同样要红并重导快照 —— 否则棘轮会悄悄腐烂.
   - kmalloc/kfree 出现位置必须为 extern "C" 块或 #[no_mangle] 函数
 
-退出码: 0 = 通过, 1 = 有违规
+退出码: 0 = 通过, 1 = 有违规, 2 = 基线缺失/不可读 (fail-closed)
 """
 
+import json
 import re
 import sys
 from pathlib import Path
@@ -34,6 +38,26 @@ BASES = [
 
 # C 风格类型后缀 (用于类型别名/字段类型/参数)
 C_TYPE_SUFFIX = re.compile(r"\b(?:u8|u16|u32|u64|i8|i16|i32|i64|usize|isize)_t\b")
+
+# ── `*_t` 后缀棘轮 (P-82 丙) ────────────────────────────────────────
+# 为什么不是「一律禁止」: 全树实测 23 个 `*_t` 名字里, 5 个是测试里的**文件名
+# 字符串**(`/fd_meta_t` 等)、3 个只在注释里解释「与 C 版本 spinlock_t 兼容」、
+# 14 个是 C 标准/ABI 名. 一律禁止会撞这三类, 而真正新增的类型名一个也抓不到 ——
+# 所以走棘轮: 存量冻结, 只拦新增, 且必须在**名字位置**判断 (先剥字符串与行注释).
+T_SUFFIX_BASELINE = PROJECT_ROOT / "scripts" / "audit_c_naming.t_suffix_baseline.json"
+
+# C 标准 / Linux ABI 名: 改它们会破 ABI, 不属于「C 命名残留」的处置对象.
+C_STD_ALLOW = frozenset({
+    "uint8_t", "uint16_t", "uint32_t", "uint64_t",
+    "int8_t", "int16_t", "int32_t", "int64_t",
+    "size_t", "ssize_t", "pid_t", "uid_t", "gid_t", "mode_t", "dev_t", "off_t",
+    "time_t", "clock_t", "suseconds_t", "sigset_t", "siginfo_t", "sigval_t",
+    "timer_t", "idtype_t", "socklen_t", "sa_family_t", "pthread_attr_t", "id_t",
+    "caddr_t", "nlink_t", "blksize_t", "blkcnt_t", "ino_t", "key_t", "rlim_t",
+    "fsblkcnt_t", "fsfilcnt_t", "useconds_t",
+})
+
+T_SUFFIX_NAME = re.compile(r"\b([A-Za-z_][A-Za-z0-9_]*_t)\b")
 
 # C 风格函数/方法名 (kfree/kmalloc 出现在 Rust 函数名中)
 # 排除: extern "C" / #[no_mangle] / C-ABI 兼容导出
@@ -76,14 +100,81 @@ def is_allowed_line(line: str, prev_lines: list[str] = None) -> bool:
     return False
 
 
+def strip_strings_and_comment(line: str) -> str:
+    """剥掉字符串字面量与 `//` 行注释, 只留「名字位置」的文本.
+
+    棘轮判的是标识符, 不是文本: 少了这层, 测试里的文件名 `"/fd_meta_t"` 与注释
+    里「与 C 版本 `spinlock_t` 兼容」都会变成假阳性.
+    """
+    out: list[str] = []
+    in_str = False
+    i = 0
+    while i < len(line):
+        ch = line[i]
+        if in_str:
+            if ch == "\\":
+                i += 2
+                continue
+            if ch == '"':
+                in_str = False
+            i += 1
+            continue
+        if ch == '"':
+            in_str = True
+            i += 1
+            continue
+        if ch == "/" and i + 1 < len(line) and line[i + 1] == "/":
+            break
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def load_t_suffix_baseline() -> tuple[dict, str]:
+    """读 `*_t` 棘轮基线; 读不到/格式坏一律 fail-closed (返回 ({}, 成因))."""
+    try:
+        payload = json.loads(T_SUFFIX_BASELINE.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return {}, f"缺基线快照 {T_SUFFIX_BASELINE.name}"
+    except (OSError, json.JSONDecodeError) as exc:
+        return {}, f"基线快照不可读: {exc}"
+    entries = payload.get("entries")
+    if not isinstance(entries, dict):
+        return {}, "基线快照缺 entries 段"
+    return entries, ""
+
+
+def dump_t_suffix_baseline(counts: dict) -> str:
+    payload = {
+        "_meta": {
+            "generated_by": "python3 scripts/audit_c_naming.py --update-baseline",
+            "口径": "`*_t` 后缀的存量冻结 (P-82 丙 棘轮): 只拦新增, 不是豁免. "
+                    "键为标识符名, 值为出现处数. C 标准/ABI 名不在基线内 (见 C_STD_ALLOW), "
+                    "`u8_t` 一族由 C_TYPE_SUFFIX 硬零执法.",
+            "note": "改名会让旧名变「基线过期」而红 —— 这是有意的: 收缩也必须重导快照.",
+        },
+        "totals": {"names": len(counts), "sites": sum(counts.values())},
+        "entries": dict(sorted(counts.items())),
+    }
+    return json.dumps(payload, ensure_ascii=False, indent=2) + "\n"
+
+
 def main() -> int:
     missing = [str(b.relative_to(PROJECT_ROOT)) for b in BASES if not b.exists()]
     if missing:
         print(f"error: 覆盖根缺失 (fail-closed, P-50 丙): {', '.join(missing)}", file=sys.stderr)
         return 1
 
+    update_baseline = "--update-baseline" in sys.argv[1:]
+
     issues: list[str] = []
     read_errors: list[str] = []
+    t_counts: dict[str, int] = {}
+
+    baseline, baseline_err = load_t_suffix_baseline()
+    if baseline_err and not update_baseline:
+        print(f"error: {baseline_err} (fail-closed, P-82 丙)", file=sys.stderr)
+        return 2
 
     rs_files = sorted(p for b in BASES for p in b.rglob("*.rs"))
     if not rs_files:
@@ -122,6 +213,20 @@ def main() -> int:
                 continue
 
             in_extern_block = extern_depth[lineno]
+
+            # `*_t` 棘轮计数: 名字位置 (剥字符串/行注释), 跳过 C 标准名与硬零族.
+            # 三方树 (vendor/ 与 locked smoltcp) 不在射程: 它们不由本仓命名政策约束,
+            # 实测 `set_t` 只在 smoltcp 里、`double_t` 只在 vendor/libm 的块注释里.
+            if "vendor/" in str(rel) or "smoltcp/" in str(rel):
+                continue
+            stripped_line = strip_strings_and_comment(line)
+            if stripped_line.lstrip().startswith(("/*", "*")):
+                continue  # 块注释行/单行块注释
+            for t_match in T_SUFFIX_NAME.finditer(stripped_line):
+                t_name = t_match.group(1)
+                if t_name in C_STD_ALLOW or C_TYPE_SUFFIX.fullmatch(t_name):
+                    continue
+                t_counts[t_name] = t_counts.get(t_name, 0) + 1
 
             # C 类型后缀
             if C_TYPE_SUFFIX.search(line):
@@ -166,10 +271,30 @@ def main() -> int:
         if len(read_errors) > 20:
             print(f"  ... and {len(read_errors) - 20} more", file=sys.stderr)
 
+    # ── `*_t` 棘轮双向对账 ───────────────────────────────────────
+    if update_baseline:
+        T_SUFFIX_BASELINE.write_text(dump_t_suffix_baseline(t_counts), encoding="utf-8")
+        print(f"基线快照已重写: {T_SUFFIX_BASELINE.name} "
+              f"({len(t_counts)} 个名字 / {sum(t_counts.values())} 处)")
+        return 1 if (issues or read_errors) else 0
+
+    t_new = sorted(set(t_counts) - set(baseline))
+    t_stale = sorted(set(baseline) - set(t_counts))
+    if t_new:
+        print(f"I-07 `_t` 棘轮: 新增 {len(t_new)} 个 `*_t` 名字 (基线未登记):")
+        for name in t_new[:20]:
+            print(f"  ✗ {name} ({t_counts[name]} 处)")
+        issues.append(f"新增 `*_t` 命名 {len(t_new)} 个")
+    if t_stale:
+        print(f"I-07 `_t` 棘轮: 基线里 {len(t_stale)} 个名字已消失 (快照过期):")
+        for name in t_stale[:20]:
+            print(f"  ✗ {name} (基线 {baseline[name]} 处 / 当前 0)")
+        issues.append(f"`*_t` 基线过期 {len(t_stale)} 个")
+
     if issues or read_errors:
         return 1
 
-    print("I-07 audit PASSED: 0 C 风格命名残留")
+    print(f"I-07 audit PASSED: 0 C 风格命名残留 (`*_t` 棘轮 {len(t_counts)} 个存量名字)")
     return 0
 
 
