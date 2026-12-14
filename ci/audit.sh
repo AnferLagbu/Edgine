@@ -4,7 +4,8 @@
 #         src/rust 壳 / edgine-abi 四树, 含 feature 维) + rustfmt
 #         + audit_*.py 审计腿群 + Lockbud 死锁扫描 + QEMU 真实启动 (full 档)
 # 用法: ./ci/audit.sh [quick|full]   (缺省档 = quick)
-#       AUDIT_RELEASE=1 ./ci/audit.sh full   (发布证据模式: 任一腿零读数即失败)
+#       AUDIT_RELEASE=1 ./ci/audit.sh full   (发布证据模式: 任一腿零读数即失败;
+#                                             smoltcp 腿另查上游时效性, 不可达即红)
 #
 # - quick: 步骤 0.5a–0.5n 审计腿群 + 1 双架构 check + 2/2b clippy (2 内核双架构 + 四树 pedantic
 #           扩围, 2b feature 维) + 2c rustfmt, 到 2c 后即退出
@@ -199,6 +200,12 @@ report_mode_boundary() {
         echo -e "${BLUE}→ 档位: quick —— 覆盖步骤 0.5a–2c; 不含 2d/2e/2f/2g/Lockbud/QEMU; 不构成 §2.3 第 3 条验收依据, 验收请用 bash ci/audit.sh full${NC}"
     else
         echo -e "${BLUE}→ 档位: full —— 覆盖步骤 0.5a–4 全部腿 (含 2d/2e/2f/2g/Lockbud/QEMU)${NC}"
+    fi
+    # smoltcp 纯度腿的档位边界 (读数不缩水的前提: 边界写在播报里, 而不是藏在脚本注释里)
+    if [ "$AUDIT_RELEASE" = "1" ]; then
+        echo -e "${BLUE}→ smoltcp 纯度: 本地逐文件清单 + 上游时效性 (.crate cksum, 不可达即红)${NC}"
+    else
+        echo -e "${BLUE}→ smoltcp 纯度: 本地逐文件清单 (零网络); 上游时效性未查 —— 发布证据请用 AUDIT_RELEASE=1${NC}"
     fi
 }
 
@@ -778,8 +785,12 @@ fi
 # 实测 1.8s (820 个受检文件). 它与 obsolete_naming 同为「扫描面 = 受控文件全集」的腿,
 # 差异在取数范围: 本腿只取 .rs (判据是 Rust 断言形态), 且用 `--cached --others
 # --exclude-standard` 把未提交的在制品一并纳入 —— 已 staged 但没提交的恒真针同样是红.
-# 只有 smoltcp_purity 会浅克隆上游 + ls-remote ⇒ 受网络影响; 该腿的联网检查在脚本内降级为
-# WARN (audit_smoltcp_purity.py:230-273), 断网只改耗时不改判据, 不会因环境转红.
+# 只有 smoltcp_purity 涉网, 且**日常档零网络**: 它读入库的 smoltcp.manifest
+# (95 条逐文件 hash) 做纯本地比对, 每次跑出的验证项数恒定, 不随网络浮动;
+# 上游时效性 (该 tag/.crate 今天是否仍指向同样内容) 只在 AUDIT_RELEASE=1 时
+# 追加 --require-upstream 去查, 那一层**不可达即红, 不降级** —— 旧实现是日常档
+# 浅克隆 + ls-remote, 不可达时降级成 WARN, 验证项从 3 条塌到 1 条而收尾仍报
+# 「未执行腿数: 0」, 属读数静默缩水.
 # public_api_docs 在 P-59 裁定 ② 后每次裸调都要逐 pub fn 判 impl 归属 (默认面硬零 + impl 面
 # 对账同源于一次扫描): 两面若靠 --strict 分流, 2e 的无参调起永远只判得到默认面, 533 处存量
 # 便没有执法点.
@@ -802,8 +813,13 @@ for P49_SPEC in $AUDIT_REQUIRED_LEGS_FULL; do
     P49_LEG="${P49_SPEC%%:*}"
     P49_SCRIPT="${P49_SPEC##*:}"
     mark_leg_full "$P49_LEG"
+    # 腿级附加参数: 只有 smoltcp_purity 有档位差分 —— 发布模式才去查上游时效性
+    P49_LEG_ARGS=""
+    if [ "$P49_LEG" = "smoltcp_purity" ] && [ "$AUDIT_RELEASE" = "1" ]; then
+        P49_LEG_ARGS="--require-upstream"
+    fi
     if command -v python3 >/dev/null 2>&1 && [ -f "$PROJECT_ROOT/scripts/$P49_SCRIPT" ]; then
-        if (cd "$PROJECT_ROOT" && python3 "scripts/$P49_SCRIPT") 2>&1 | tail -25; then
+        if (cd "$PROJECT_ROOT" && python3 "scripts/$P49_SCRIPT" $P49_LEG_ARGS) 2>&1 | tail -25; then
             ok "审计腿 ${P49_LEG}: 通过"
         else
             err "审计腿 ${P49_LEG} 失败 (scripts/${P49_SCRIPT} 非零退出)"

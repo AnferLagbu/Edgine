@@ -76,6 +76,7 @@
 - **扫描面 fail-closed（P-81 乙）**：审计脚本的 PASS 出口不得只看「违规数 == 0」，必须同时确认「确实扫到了输入」——树级脚本在扫描面为 0 时返回 2（文案含 `扫描面为 0 (fail-closed, P-81 乙)`）；定点锁由「目标文件/符号缺失 ⇒ 视为违规」承担，产物型由「反汇编为空 ⇒ 视为违规」承担。`host-tests/tests/ci_entrypoint_unified_test.rs` 的 `test_p81_scan_surface_guards_are_wired` 逐脚本钉守卫锚点，缺守卫即红。
 - **自测分母（P-81 甲）**：`audit_selftest.py` 的 `total = len(results)` 是分母自证形态，故条数由 `test_p81_audit_selftest_denominator_is_pinned` 钉死（新增用例须同步该常量），并断言 `def test_*` 清单与 `results` 清单逐项相等——删用例、写了不跑、点名无实现三种形态都红。
 - **退化突变体检（P-81 丙）**：`scripts/tests/audit_mutation_health.py` 是**非常驻门禁**——它不在两档腿清单里（故 §2.2 反向对账不认它），定位为「大改审计脚本之后跑一次」的体检：把 15 个检测器的顶层函数整体替换成恒空 / 恒绿，要求被替换者的自测真红。判据不是「退出码非 0」（自测自己崩掉也非 0），而是**被期望的那条断言真出现在 `❌` 行**；`--inject` 是自证「存活判定不是恒杀」的钩子；条数与清单由 `test_p81c_mutation_health_manifest_is_pinned` 钉死。
+- **第三方纯度离线清单（P-82 甲）**：`src/kernel/functions/net/smoltcp.manifest` 是 vendored smoltcp 的逐文件清单（`[base]` 81 条上游原样、`[localized]` 14 条补丁前后双 hash），由 `scripts/vendor_smoltcp.sh manifest <上游 src 目录>` 生成，**门禁只读、永不自动改写**（否则漂移会被洗成基线）。`scripts/audit_smoltcp_purity.py` 日常档零网络：集合一致 → base 逐文件 → localized 逐文件 → 聚合 hash 快判，缺清单 fail-closed 返回 2；上游时效性（该 tag / `.crate` 今天是否仍指向同样内容）只在 `AUDIT_RELEASE=1` 时以 `--require-upstream` 查 crates.io `.crate` 的 cksum 与解包逐文件，**不可达即红、不降级**。旧形态是日常档浅克隆 + ls-remote，不可达降 WARN 会让验证项从 3 条塌到 1 条而收尾仍报「未执行 0」，属读数静默缩水。升级 smoltcp 须同步 `test_p82a_smoltcp_manifest_is_pinned_and_offline` 的 81 / 14 两个常量。
 
 ### 2.3 验证门槛
 

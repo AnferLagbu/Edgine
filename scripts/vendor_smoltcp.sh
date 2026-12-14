@@ -14,6 +14,7 @@
 # 用法:
 #   scripts/vendor_smoltcp.sh verify                 # 验证 vendored 纯度 (默认)
 #   scripts/vendor_smoltcp.sh lock <tag>            # 写入 smoltcp.versions 锁文件
+#   scripts/vendor_smoltcp.sh manifest <上游 src> [ck]  # 生成离线校验清单 (门禁只读)
 #   scripts/vendor_smoltcp.sh status                # 显示当前版本与上游对比
 #   scripts/vendor_smoltcp.sh sync <tag>            # 升级到新 tag (危险, 需用户确认)
 #
@@ -26,6 +27,7 @@ set -euo pipefail
 # ============================================================================
 SMOLTCP_VENDORED="src/kernel/functions/net/smoltcp"
 SMOLTCP_LOCKFILE="src/kernel/functions/net/smoltcp.versions"
+SMOLTCP_MANIFEST="src/kernel/functions/net/smoltcp.manifest"
 SMOLTCP_UPSTREAM="https://github.com/smoltcp-rs/smoltcp.git"
 
 # 颜色输出 (CI 环境自动禁用)
@@ -100,8 +102,8 @@ fetch_upstream_src_hash() {
         log_err "上游 $tag 仓库无 src/ 目录"
         return 1
     fi
-    # 相对路径 + LC_ALL=C: 与 audit_smoltcp_purity.py 检查 5 的
-    # `cd <clone>/smoltcp && LC_ALL=C find src ...` 计算方式保持 byte 级一致
+    # 相对路径 + LC_ALL=C: 与 audit_smoltcp_purity.py 的
+    # `cd <dir> && LC_ALL=C find src ...` 上游侧计算方式保持 byte 级一致
     (cd "$tmp/smoltcp" && LC_ALL=C find src -type f -name '*.rs' -print0 | \
         LC_ALL=C sort -z | xargs -0 sha256sum | sha256sum | awk '{print $1}')
 }
@@ -133,7 +135,8 @@ cmd_verify() {
         log_info "锁文件 tag=$SMOLTCP_TAG sha=$SMOLTCP_SHA mode=${SMOLTCP_LOCK_MODE:-?}"
 
         # LOCALIZED_VENDORED 模式: 本地 hash 对比 LOCAL_SRC_HASH (含本地化文件),
-        # 上游 UPSTREAM_SRC_HASH 由 audit_smoltcp_purity.py 联网复核
+        # 逐文件对照与上游时效性分别由 smoltcp.manifest (离线) 与
+        # audit_smoltcp_purity.py --require-upstream (发布模式) 负责
         local local_src_hash="${SMOLTCP_LOCAL_SRC_HASH:-}"
         if [ "$vendored_hash" = "$local_src_hash" ]; then
             log_ok "vendored 源与锁文件一致 ✓"
@@ -334,6 +337,112 @@ cmd_sync() {
 }
 
 # ============================================================================
+# 子命令: manifest — 从上游 src 目录导出离线校验清单
+#
+# 清单是「公开事实的离线缓存」, 不是自证: 任何人可用
+#   git clone --depth 1 --branch <TAG> https://github.com/smoltcp-rs/smoltcp.git
+# 从同名 tag 重新导出同一份清单来对照. 门禁只读本文件, 永不自动改写.
+#
+# 拒绝生成的条件 (默认): 出现**非本地化文件**与上游字节不同 —— 那意味着
+# vendored 已漂移, 若静默写入清单就等于把漂移洗成"基线". 确需重定基线
+# 时显式 SMOLTCP_FORCE=1.
+# ============================================================================
+cmd_manifest() {
+    local upstream_src="${1:-}"
+    local crate_cksum="${2:-PENDING}"
+    if [ -z "$upstream_src" ] || [ ! -d "$upstream_src" ]; then
+        log_err "用法: $0 manifest <上游 src 目录> [crate cksum]"
+        log_err "  例: $0 manifest /tmp/smoltcp-0.14.0/src b6f8b28a..."
+        return 1
+    fi
+    if [ ! -f "$SMOLTCP_LOCKFILE" ]; then
+        log_err "锁文件不存在: $SMOLTCP_LOCKFILE"
+        return 1
+    fi
+
+    local tag sha localized
+    tag=$(sed -n 's/^SMOLTCP_TAG=//p' "$SMOLTCP_LOCKFILE" | head -1)
+    sha=$(sed -n 's/^SMOLTCP_SHA=//p' "$SMOLTCP_LOCKFILE" | head -1)
+    localized=$(sed -n 's/^SMOLTCP_LOCALIZED_FILES="\(.*\)"$/\1/p' "$SMOLTCP_LOCKFILE" | head -1)
+    if [ -z "$tag" ] || [ -z "$sha" ]; then
+        log_err "锁文件缺 SMOLTCP_TAG / SMOLTCP_SHA"
+        return 1
+    fi
+
+    local base_lines=() loc_lines=() drifted=() missing=() rel up local_h
+    while IFS= read -r rel; do
+        up=$(sha256sum "${upstream_src}/${rel}" | cut -d' ' -f1)
+        if [ ! -f "${SMOLTCP_VENDORED}/src/${rel}" ]; then
+            missing+=("src/${rel}")
+            continue
+        fi
+        local_h=$(sha256sum "${SMOLTCP_VENDORED}/src/${rel}" | cut -d' ' -f1)
+        if printf '%s\n' $localized | grep -qxF "src/${rel}"; then
+            loc_lines+=("${up}  ${local_h}  src/${rel}")
+        elif [ "$up" = "$local_h" ]; then
+            base_lines+=("${up}  src/${rel}")
+        else
+            drifted+=("src/${rel}")
+        fi
+    done < <(cd "$upstream_src" && LC_ALL=C find . -type f -name '*.rs' | LC_ALL=C sort | sed 's|^\./||')
+
+    if [ ${#missing[@]} -ne 0 ]; then
+        log_err "以下上游文件在 vendored 侧缺失:"
+        printf '  %s\n' "${missing[@]}"
+        return 1
+    fi
+    if [ ${#drifted[@]} -ne 0 ] && [ "${SMOLTCP_FORCE:-0}" != "1" ]; then
+        log_err "以下非本地化文件的字节与上游不一致 (拒绝生成清单):"
+        printf '  %s\n' "${drifted[@]}"
+        log_err "若确认这些漂移是有意的, 用 SMOLTCP_FORCE=1 重跑; 否则先修 vendored."
+        return 1
+    fi
+
+    local tmp_out
+    tmp_out=$(mktemp)
+    {
+        cat <<EOF
+# smoltcp 上游清单 — 离线校验用 (日常门禁零网络)
+#
+# 生成: scripts/vendor_smoltcp.sh manifest <上游 src 目录> [crate cksum]
+# 门禁: scripts/audit_smoltcp_purity.py 只读本文件, 永不自动改写.
+#
+# 锚: 本文件是「公开事实的离线缓存」, 不是自证. 任何人可用
+#   git clone --depth 1 --branch ${tag} https://github.com/smoltcp-rs/smoltcp.git
+# 在 COMMIT_SHA 上重新导出同一份清单逐行对照; crates.io 的
+#   smoltcp ${tag#v} .crate (cksum 见下) 解包后 src/ 与 tag 逐字节等价.
+#
+# 门禁判据 (全离线, 任一不满足即红):
+#   1. 文件集合 == [base] + [localized] (多一个 / 少一个都红)
+#   2. [base]: 当前 sha256 == 记录值 (上游原样, 一字节不许动)
+#   3. [localized]: 当前 sha256 == local 值 (补丁后形态被钉死)
+#   4. 整体聚合 hash == 锁文件 SMOLTCP_LOCAL_SRC_HASH (快判, 定位仍靠 2/3)
+# 上游时效性 (该 tag 今天是否仍指向同样内容) 不属于日常门禁, 只在
+#   audit_smoltcp_purity.py --require-upstream (AUDIT_RELEASE=1) 里查.
+
+TAG = ${tag}
+COMMIT_SHA = ${sha}
+CRATE_CKSUM = ${crate_cksum}
+CAPTURED_AT = $(date -u +%Y-%m-%d)
+CAPTURED_FROM = git tag ${tag} (GitHub) + crates.io .crate 交叉核对
+
+[base] ${#base_lines[@]} 个文件 — 上游原样, 逐字节相等
+EOF
+        printf '%s\n' "${base_lines[@]}"
+        printf '\n[localized] %d 个文件 — upstream=补丁前 local=补丁后\n' "${#loc_lines[@]}"
+        printf '%s\n' "${loc_lines[@]}"
+    } > "$tmp_out"
+    mv "$tmp_out" "$SMOLTCP_MANIFEST"
+
+    log_ok "已写入清单: $SMOLTCP_MANIFEST"
+    log_info "  base=${#base_lines[@]} localized=${#loc_lines[@]} tag=$tag"
+    if [ ${#drifted[@]} -ne 0 ]; then
+        log_warn "SMOLTCP_FORCE=1 生效, 以下漂移被写为新的 [base]:"
+        printf '  %s\n' "${drifted[@]}"
+    fi
+}
+
+# ============================================================================
 # 入口
 # ============================================================================
 main() {
@@ -343,6 +452,7 @@ main() {
     case "$cmd" in
         verify) cmd_verify "$@" ;;
         lock)   cmd_lock   "$@" ;;
+        manifest) cmd_manifest "$@" ;;
         status) cmd_status "$@" ;;
         sync)   cmd_sync   "$@" ;;
         help|-h|--help)

@@ -3067,3 +3067,199 @@ fn quoted_literal(line: &str) -> Option<String> {
     }
     Some(inner.to_string())
 }
+
+// ── P-82 甲: smoltcp 离线逐文件清单的门禁形态 ────────────────────────
+
+/// `src/kernel/functions/net/smoltcp.manifest` 的 `[base]` 条数 (上游原样文件).
+///
+/// 与 `MUTATION_HEALTH_CASES` 同理: 分母由测试钉死, 不由清单自称. 升级 smoltcp
+/// 版本时须同步本常量与 `SMOLTCP_MANIFEST_LOCALIZED` —— 漏改即红, 逼人重看清单.
+const SMOLTCP_MANIFEST_BASE: usize = 81;
+
+/// 清单 `[localized]` 条数 (打过本地化补丁的文件).
+const SMOLTCP_MANIFEST_LOCALIZED: usize = 14;
+
+/// 取清单头部 `KEY = value` 里的值; 缺键即 panic (清单本身失效).
+fn manifest_header(manifest: &str, key: &str) -> String {
+    let prefix = format!("{key} = ");
+    manifest
+        .lines()
+        .find_map(|l| l.strip_prefix(&prefix))
+        .unwrap_or_else(|| panic!("清单缺头部字段 {key}"))
+        .trim()
+        .to_string()
+}
+
+/// 解析清单两段, 返回 ([base] 条数, [localized] 路径列表); 顺带校验每行字段形态.
+fn parse_smoltcp_manifest(manifest: &str) -> (usize, Vec<String>) {
+    let mut base = 0_usize;
+    let mut localized: Vec<String> = Vec::new();
+    let mut section = "";
+    for line in manifest.lines() {
+        let line = line.trim();
+        if line.starts_with("[base]") {
+            section = "base";
+            continue;
+        }
+        if line.starts_with("[localized]") {
+            section = "localized";
+            continue;
+        }
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if section.is_empty() {
+            assert!(
+                line.contains('='),
+                "段外行既非 `KEY = value` 也非清单条目: {line}"
+            );
+            continue;
+        }
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        if section == "base" {
+            assert_eq!(fields.len(), 2, "[base] 行应为 `<hash>  <path>`: {line}");
+            assert_eq!(fields[0].len(), 64, "[base] hash 不是 64 位: {line}");
+            base += 1;
+        } else {
+            assert_eq!(
+                fields.len(),
+                3,
+                "[localized] 行应为 `<上游> <本地> <path>`: {line}"
+            );
+            assert_eq!(
+                fields[0].len(),
+                64,
+                "[localized] 上游 hash 不是 64 位: {line}"
+            );
+            assert_eq!(
+                fields[1].len(),
+                64,
+                "[localized] 本地 hash 不是 64 位: {line}"
+            );
+            localized.push(fields[2].to_string());
+        }
+    }
+    (base, localized)
+}
+
+#[test]
+fn test_p82a_smoltcp_manifest_header_matches_lock() {
+    let manifest = read("../src/kernel/functions/net/smoltcp.manifest");
+    let lock = read("../src/kernel/functions/net/smoltcp.versions");
+
+    // 头三键: TAG/COMMIT_SHA 必须与锁文件同源, CRATE_CKSUM 必须是真 hash.
+    let tag = manifest_header(&manifest, "TAG");
+    let sha = manifest_header(&manifest, "COMMIT_SHA");
+    let cksum = manifest_header(&manifest, "CRATE_CKSUM");
+    assert!(
+        lock.contains(&format!("SMOLTCP_TAG={tag}")),
+        "清单 TAG={tag} 与 smoltcp.versions 不同源"
+    );
+    assert!(
+        lock.contains(&format!("SMOLTCP_SHA={sha}")),
+        "清单 COMMIT_SHA={sha} 与 smoltcp.versions 不同源"
+    );
+    assert_eq!(cksum.len(), 64, "CRATE_CKSUM 不是 64 位 sha256: {cksum}");
+    assert!(
+        cksum.chars().all(|c| c.is_ascii_hexdigit()),
+        "CRATE_CKSUM 含非 hex 字符: {cksum}"
+    );
+}
+
+#[test]
+fn test_p82a_smoltcp_manifest_sections_are_pinned() {
+    let manifest = read("../src/kernel/functions/net/smoltcp.manifest");
+    let lock = read("../src/kernel/functions/net/smoltcp.versions");
+    let (base, localized) = parse_smoltcp_manifest(&manifest);
+
+    assert_eq!(
+        base, SMOLTCP_MANIFEST_BASE,
+        "清单 [base] 条数 {base} != 钉死值 {SMOLTCP_MANIFEST_BASE}"
+    );
+    assert_eq!(
+        localized.len(),
+        SMOLTCP_MANIFEST_LOCALIZED,
+        "清单 [localized] 条数 {} != 钉死值 {SMOLTCP_MANIFEST_LOCALIZED}",
+        localized.len()
+    );
+
+    // [localized] 必须与锁文件 SMOLTCP_LOCALIZED_FILES 是同一集合:
+    // 改补丁集却没重导清单 (或反之) 在这里红.
+    let loc_line = lock
+        .lines()
+        .find_map(|l| l.strip_prefix("SMOLTCP_LOCALIZED_FILES="))
+        .expect("smoltcp.versions 缺 SMOLTCP_LOCALIZED_FILES")
+        .trim_matches('"');
+    let mut lock_localized: Vec<&str> = loc_line.split_whitespace().collect();
+    let mut manifest_localized: Vec<&str> = localized.iter().map(String::as_str).collect();
+    lock_localized.sort_unstable();
+    manifest_localized.sort_unstable();
+    assert_eq!(
+        lock_localized, manifest_localized,
+        "清单 [localized] 与锁文件 SMOLTCP_LOCALIZED_FILES 不是同一集合"
+    );
+
+    // 每条路径都得在树里真存在, 且是 `src/` 下的 .rs —— 否则清单会
+    // 「记录一群不存在的文件」而集合判据照样通过.
+    for rel in &localized {
+        let path = format!("../src/kernel/functions/net/smoltcp/{rel}");
+        assert!(
+            rel.starts_with("src/") && Path::new(rel).extension().is_some_and(|ext| ext == "rs"),
+            "清单路径形态不对: {rel}"
+        );
+        assert!(Path::new(&path).is_file(), "清单点名的文件不存在: {rel}");
+    }
+}
+
+#[test]
+fn test_p82a_smoltcp_gate_is_offline_by_default() {
+    let script = read("../scripts/audit_smoltcp_purity.py");
+    let audit = read(AUDIT_SH);
+
+    // 1. 日常档不许联网: 脚本里不得再出现 git 克隆/远端探测.
+    for banned in [
+        "git clone",
+        "git\", \"clone",
+        "ls-remote",
+        "check_upstream_reachable",
+    ] {
+        assert!(
+            !script.contains(banned),
+            "audit_smoltcp_purity.py 仍含 `{banned}` —— 日常档纯度判据不得依赖网络"
+        );
+    }
+
+    // 2. 主判据必须是入库清单, 且缺清单不能读成通过.
+    assert!(
+        script.contains("smoltcp.manifest"),
+        "audit_smoltcp_purity.py 未接 smoltcp.manifest"
+    );
+    assert!(
+        script.contains("清单不存在") && script.contains("fail-closed"),
+        "audit_smoltcp_purity.py 缺「清单缺失 ⇒ fail-closed」出口"
+    );
+
+    // 3. 时效性只走发布档, 且不降级: 下载失败是 error 而不是 warn-skip.
+    assert!(
+        script.contains("--require-upstream"),
+        "audit_smoltcp_purity.py 缺 --require-upstream 档位开关"
+    );
+    assert!(
+        script.contains("发布模式不降级"),
+        "发布档的不可达分支必须是硬失败 (缺 `发布模式不降级` 说明又允许静默跳过了)"
+    );
+    assert!(
+        !script.contains("上游不可达或 hash 占位"),
+        "audit_smoltcp_purity.py 仍有旧的 WARN 降级路径"
+    );
+
+    // 4. 门禁接线: AUDIT_RELEASE=1 才传 --require-upstream, 且档位边界要播报.
+    assert!(
+        audit.contains("--require-upstream"),
+        "ci/audit.sh 未把 --require-upstream 接进发布档"
+    );
+    assert!(
+        audit.contains("上游时效性未查"),
+        "ci/audit.sh 缺「日常档不查上游」的档位边界播报 —— 不写清就等于静默缩水"
+    );
+}

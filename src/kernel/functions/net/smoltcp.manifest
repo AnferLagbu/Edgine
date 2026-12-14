@@ -1,0 +1,122 @@
+# smoltcp 上游清单 — 离线校验用 (日常门禁零网络)
+#
+# 生成: scripts/vendor_smoltcp.sh manifest <上游 src 目录> [crate cksum]
+# 门禁: scripts/audit_smoltcp_purity.py 只读本文件, 永不自动改写.
+#
+# 锚: 本文件是「公开事实的离线缓存」, 不是自证. 任何人可用
+#   git clone --depth 1 --branch v0.14.0 https://github.com/smoltcp-rs/smoltcp.git
+# 在 COMMIT_SHA 上重新导出同一份清单逐行对照; crates.io 的
+#   smoltcp 0.14.0 .crate (cksum 见下) 解包后 src/ 与 tag 逐字节等价.
+#
+# 门禁判据 (全离线, 任一不满足即红):
+#   1. 文件集合 == [base] + [localized] (多一个 / 少一个都红)
+#   2. [base]: 当前 sha256 == 记录值 (上游原样, 一字节不许动)
+#   3. [localized]: 当前 sha256 == local 值 (补丁后形态被钉死)
+#   4. 整体聚合 hash == 锁文件 SMOLTCP_LOCAL_SRC_HASH (快判, 定位仍靠 2/3)
+# 上游时效性 (该 tag 今天是否仍指向同样内容) 不属于日常门禁, 只在
+#   audit_smoltcp_purity.py --require-upstream (AUDIT_RELEASE=1) 里查.
+
+TAG = v0.14.0
+COMMIT_SHA = cbfe05f835cfc75bf781addc1c0eb2e1a0df1ea3
+CRATE_CKSUM = b6f8b28ad56c6e35524a37dd492af5d1a47e31e1a4d175cd12f89c075f01980f
+CAPTURED_AT = 2026-12-14
+CAPTURED_FROM = git tag v0.14.0 (GitHub) + crates.io .crate 交叉核对
+
+[base] 81 个文件 — 上游原样, 逐字节相等
+d6642025b57e93bce4b93d781c5a7385634b976fdde65eb22de4a1b11de23f37  src/iface/fragmentation.rs
+a8f0c7626caf4cc4c0df75befbee7dff279250b90f004ae71e57200a7fa60365  src/iface/interface/ethernet.rs
+1dbe7640c56fccd52b4cac1938e6f43c65850058dee259120b030afd4b0bff4d  src/iface/interface/ieee802154.rs
+0a899a258e54314bd677be82d3e1086ef3e67ef74d69fd41f681f470f2a40de6  src/iface/interface/multicast.rs
+3a7d173a9d37939024e466937c6af86bd863a5d756be18ddd36be945a7179221  src/iface/interface/sixlowpan.rs
+0954554ddc2863e810c2349ab1bd95ae760bfcf92b8845925a32439f20051e86  src/iface/interface/tcp.rs
+43ed8bc001de66d671cf7eebd1747a17d10e82f4bdd3020f27ceae1b7ef505fc  src/iface/interface/tests/ipv4.rs
+5f3dac3f0afbcde57f8005b34fdcb98f865f145b607235858b7901ae9c8c9fe2  src/iface/interface/tests/ipv6.rs
+ae0cc0124ccdf650e2140d4bd9727d10864e002b2f76491669d22ee126d23ede  src/iface/interface/tests/mod.rs
+321be10f399a0bf48c75bbde95f8bb42be3c7c0b46fa60eff9fa7f27be385a4d  src/iface/interface/tests/sixlowpan.rs
+32553d52d249c451be0b06af0bac32f883ae194da17f208a7235e54f8528fc0c  src/iface/interface/udp.rs
+fbd728615ef7ad171c67db96bd6e9456d2194e8e72d4ea51ecfba8ff40367e07  src/iface/mod.rs
+04e49caa64717a2516ff6de428a17057b76420b4a4b626aac862ff5503cade38  src/iface/route.rs
+2ea0bbfac3585383b5f94f72e67f348a622a0183bb6083fec8b5a9ea258754e7  src/iface/rpl/consts.rs
+5f4541a9dbfcfdccb4c69d4e19565700673798936336067fe1b57837cf2c50ad  src/iface/rpl/lollipop.rs
+fa8ecf836d9b044b2c84ea94a8a4073f1ade52dcd198991c9a7a3786bb8369de  src/iface/rpl/mod.rs
+28e27d3975e14c8efa553fe0be2d530e0b4d0d483d2a6221884bb9dc9030f353  src/iface/rpl/of0.rs
+6dc449086d498590913dd30bdef6311913a7188e37cecf309036efd9f1e639b4  src/iface/rpl/parents.rs
+93ab780238dc1cc198d0507befd4a285ff553ab1e5a7d1a31f019bd4cd4e6214  src/iface/rpl/rank.rs
+2670e36791e00d3b069362adb68df91cd6cddac956093c60271493c6cb486fe1  src/iface/rpl/relations.rs
+c5821901f598a5e66e82dc234018fe4dbd64a0b08cffe4e433ecba780fc7f390  src/iface/rpl/trickle.rs
+a7ee905b4e70b58ced607db206d972d877ec482cb770a42540e29fb4637dc081  src/iface/slaac.rs
+4719a9b1af655673264d517c0bc54654559523bc42f7529e63eca0500e8a5109  src/iface/socket_meta.rs
+9b9bfbf8a003d23e7c892eb0af8680200171c84d312a216e1368f211b34cb8a7  src/iface/socket_set.rs
+ee6d4a6f0db53cab60a0f628aac08b598abbd6d9268399936c0d51f74d80c4c2  src/lib.rs
+a742cfce854e6707e470ff86bc042265a51aecf0fe586bb3f8ef7c49f076ad81  src/macros.rs
+6447cb240c630580beb5937334a2430850c80b26046d19041dfecaf50629e026  src/parsers.rs
+543ff634fee8862ad91575075a67cc219759c32a4109190cf0010e7e21f595f9  src/phy/fault_injector.rs
+a2c96e237293091690784fc0d4884ecee6e9067f54f907cc0611bfef96b9b714  src/phy/fuzz_injector.rs
+09be4e8fcd1d373c39437e68b71ac842c60dc270add7d5bec02e6b58584522e1  src/phy/loopback.rs
+4a113561d8de1d415cb38fa8f9a9286e878832b11e8de795c46fd509aba7d0f0  src/phy/mod.rs
+b2017a7c6c28b224e1fd9d772ab481e9588e4fdbd46024a24d53af9dbcf5d3c3  src/phy/pcap_writer.rs
+0bdfd8ac15d9653d73d0295d39adec7260fb997e4c8b6db3e97ec348f6e7e8f4  src/phy/raw_socket.rs
+95c2ce63d4e64232c4484e034b098d491da94617d36219f7f3f812c26562d12f  src/phy/sys/linux.rs
+9920546c8624a48d178b84fbdfed37d00ae981531ce5a24ff41a1a62828ebf39  src/phy/tracer.rs
+09d83c561007d0dbf1d2c0ecd1dcbd95f94d66e2c6db366c3961350b6532a40d  src/phy/tuntap_interface.rs
+0d9e7dd2f2077730096a35f94c6feda9c1eb33188e1f5e75b2d3b7ecc48860f9  src/rand.rs
+a35e8dd3820efef7152db253e96c5aa94940d1871101405d06de6dd9e01f594e  src/socket/icmp.rs
+4771c83980cba607da119e78fe272d3544300311052f1f5a6b583a8fcd8cce18  src/socket/mod.rs
+bf3c701d282bfde868cb4b5666281cd2478ab240c642c3cb315aa9b47b878d4c  src/socket/raw.rs
+da2f1bec16505310b7f9a3ae83a4e804d98897665006f7d7c76da4109e96748d  src/socket/tcp.rs
+e16afe4561f0ecc733ad7a461dc8fd60dc48c813ba603c15a84dbcbf6ea9024b  src/socket/tcp/congestion.rs
+4644be1fdbfd2ea0367c75b51bf37ef162a806b35ca45f45c9758275ac31803c  src/socket/tcp/congestion/no_control.rs
+0df79a7ed5635fe3e6d284e1547d2762b040d6ba940637aaec493b2c40e8d2a7  src/socket/tcp/congestion/reno.rs
+fcf963f0d859710f28283dfcdf01861976bc487f89250937e13e334eabf5743a  src/socket/udp.rs
+dc0492d9f9429f0b02355bdd3f1746e506f8dacdfa845bfdabdd9bc76a7c6bf5  src/socket/waker.rs
+783d0f6dbbae08f738cbbca7363f31a563ff9dad3d5f2612286ddb6a2631e97f  src/storage/assembler.rs
+d443e70c0fd4ac7ff33fa4632dc26e4eee8dd790e30477eaa8fe15aa6bf13e7e  src/storage/mod.rs
+771a2da8131c8ddc39e1c5d36600c34431134aed4c95cc584bb4f6fa31edbb5b  src/storage/packet_buffer.rs
+c1995593174301b1f84e467215befc57c41660e22ead3d968bafcb1c44be8259  src/storage/ring_buffer.rs
+07373ce1625a244dedd34db2f6bcaee7859c425fba16ebed25b0c354c2aa7978  src/tests.rs
+3c9958ce416164336d1d1ca460fc6bbea30d89a6067009c12294e19ee4c54e47  src/time.rs
+0cac2e26414a1e3f69006a0d41a497b0aa625e1b4a1552f0d0ca3313753f84a4  src/wire/arp.rs
+748fbcd4554076108dff05712a4d23c4702f2a73573b0926ae26de8ed4990eab  src/wire/dhcpv4.rs
+56ff26e814c7228636fdde517a146cdbc5b1e675daa7bc3d06805e51fa044c58  src/wire/dns.rs
+3d5bb3709c03d72198b60de0014c7efdaf9a60cdd2336bf98caa69b432955926  src/wire/ethernet.rs
+788bf58fd931614b4294f67d1926702fb02870c77e2899290c6d9c0539f388dd  src/wire/icmp.rs
+c406e14531dab5f81ca612fb6b62ebe64807677e5541fdc5ce09e840e4af20c2  src/wire/icmpv4.rs
+3a38a3facfbebe7a85cb4fd0ab48e7c47d230e8445baba3c54ebb23fea3c6d42  src/wire/icmpv6.rs
+caf3bac4727cdfc8b563de89774d8e3b9446f3a91d840d37914f0f00e3b96ab0  src/wire/ieee802154.rs
+8433b96d35008453a03c279b6c2ee756bdfc0e3ef59f7b1a0909dac5a1731faf  src/wire/igmp.rs
+547c7999ec4e9098aff5ceeb41bec847da829adbec9e87f261215d3f0eeea41f  src/wire/ip.rs
+40ce6bb807b3c93655f5dcb038860bb497ed5cc897e4f27a1de51297951ced70  src/wire/ipsec_ah.rs
+78b9be7fb0a13adec7e03c7ef816c51f86059727249f8e4f77de1123c0effef9  src/wire/ipsec_esp.rs
+e1fd898e2ca3465715d9b795bd0485006c8d738692fb6e774da109dde4f9d8e8  src/wire/ipv4.rs
+52d9c296e93c629f3920faddab4f2025f0aa7f404b8c0a34c6efd122e963aaec  src/wire/ipv6ext_header.rs
+11dcf71f60da5254ae0d73a4a52d111f1006bcab62adf7077f877689f771d48a  src/wire/ipv6fragment.rs
+c3b6b01540c555fcb5123f6b306f1e84f9f57260e3c273c378cad4bb46e4c6b0  src/wire/ipv6hbh.rs
+df0da7929d3372be9e163b3fccaaf15df9c3db0a01615b341274ed9e42e4d202  src/wire/ipv6option.rs
+236c6f27f93445729b6a9f17529d1fbe6475a72b965c89c118a0e1293a594187  src/wire/ipv6routing.rs
+574567dbde7600607bb374e1b8b3a5130f2ed58fcf12b8eaec84f58833d99a5b  src/wire/mld.rs
+907c4ae45915e24173aec6ebb8f024714ca34643a64f78672c1757a6d856a563  src/wire/mod.rs
+2f35fd528ad4d9c29485b6080471484cd9e468c1b63d20e9a7cd8dfcaf6a1263  src/wire/ndisc.rs
+a521e2a431905510f6c25bf873f1e0152e0a25a20e50a4196787a5fc07b2482d  src/wire/ndiscoption.rs
+3bc2299749a29c8218351251267c80cdc15cfb953171f80c41d57097489226d3  src/wire/pretty_print.rs
+4094d902a8e260847e948d546dd8561beb7aa565e1f3f430cc9160f7c5033613  src/wire/rpl.rs
+7ccf658bb67bf010b3d1ba679e85219bd7687f4c7e3629bf7db51e6d544ca838  src/wire/sixlowpan/frag.rs
+98dc1a92870fab2ab4446cfc0fc505a8cd5031f6d5e0e8b76c7256273957d6ec  src/wire/sixlowpan/iphc.rs
+e863f6a25d26ca022d91c89afa20bc4d048401e7b9de9e8f6c661361f78a61c1  src/wire/sixlowpan/mod.rs
+178b470aa71b5cc3c852db2f7b3ce1c81a86ad585dac4749f4a5c2040465ada7  src/wire/sixlowpan/nhc.rs
+7e2e1d7c7ce6263d6a09441338dc5ea515cc20a6367fd64a96f83b9b7438f9e3  src/wire/tcp.rs
+
+[localized] 14 个文件 — upstream=补丁前 local=补丁后
+574d8a1e421023ca23caf3adbba9a4d829bad1125c622588b0528392e510d2d5  a7bb47d1dc71b282a0800aa0545f7278240069d69fc8e50e253bb2ca86bf1057  src/iface/interface/ipv4.rs
+5d8137aba994f1759a80328ec972895ba65ea1e417a1cbe7faa6421ce08c713e  aeb088b59beff69e660e703f04c0d25e8ebe1da7df4bf476f9d6df0620502319  src/iface/interface/ipv6.rs
+b490b161e1ddc3fb44e2a9c8d765d3599f48c234560b1210d7a29bc93abc666e  75f4f9bc90ba78f62156b234cb087f3b5d2312e6afb04388b95dfa10676891bb  src/iface/interface/mod.rs
+6c72cd684d6db7e3710927dad20d40b2ea56f64778fe7990ba014c0f53e24dd4  4c00a5aa91b04f939ff59953ce6d9c1e50cfc2efd5e0394344144d95fed451ef  src/iface/neighbor.rs
+5544f27d25b246976cf00ac83ed5a71b08798c53b80356ffc729af6d69f8921d  d6d9376351d3d1e0315495b9fd84da78e582b8060e2157a1825a9341037f61b4  src/iface/packet.rs
+5718df2c72c75f05e15cf7c62a351a559c7ddc820518cf0f01869a2192ae1492  e8b1cd6f1f323ecedbfe4f29120a78bcb61a6e4c7c15a9ad6f32d16eb34a3c9a  src/phy/sys/bpf.rs
+8d4ac3b5596c90bff232540f1a4ab02b750ce521955ca8431a577f699f214fa1  a774d84cd0849535ebe7d2329e7e05d5aeac56065ebd1f22def8fb0b0215efd3  src/phy/sys/mod.rs
+136c668b7a07b8a668655a7d7a7b6e4c6bdf70522f6c55fc47cd30d92cf3d8fa  200398984016885ada3172c6e65190e8bf8ec1c5fb11d22e02dc010ac2df7cf5  src/phy/sys/raw_socket.rs
+9cb5e8d8e96f0a82f56a6ae0d7a5bb7bc0ac734d72e496429da0ce1b08250318  b60067fad5946d68335b17ed2ce85d2a71e073c6649371d55889fe14c3421771  src/phy/sys/tuntap_interface.rs
+cd5ebe4f0937f77b962704232b34dee27abad7591713bd0dd46f28d8c68edf05  404729cca8ec604feb41bf988e7b013e836d2ef2b8098acb13a7b1ffe8810ff6  src/socket/dhcpv4.rs
+7560edc6039396eaddd109918efef2d657f2d7f1e1a20b4344d5069dd846e168  1160708ce2f4891cc6a73f66923d59c0fb38037f42d4b856bd127bff4366c3b0  src/socket/dns.rs
+048778a2b6196d3d2ba43cf07fce2ae58cdd438d9cb4577ff07b306170f9bfb3  749b23ac2bbb9aec7534433391d85ba9057948f73330da5ac87b646eec029031  src/socket/tcp/congestion/cubic.rs
+4df16854e843a8e3bc814e372c509edf8eb247c4c2cb6012255482c646bf3d13  20948f9e49e66be44384caedd699b3c8ac3ba2695e9b72ddbec12237c6d605b3  src/wire/ipv6.rs
+9a90af993ef1e7d2b9e39018449e34d1337694cb12e61ff3db6db707d578fe3a  65cd464272c22c3d1b69701bb090cebdeac03094c9c9bc0656ee427ba810a094  src/wire/udp.rs
