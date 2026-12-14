@@ -70,6 +70,32 @@ pub fn write_comm(pid: u32, data: &[u8], subject: SubjectId) -> KernelResult<usi
     Ok(data.len())
 }
 
+/// `/proc/sys/kernel/` 下可写的 UTS 名称字段.
+///
+/// 存在的意义是让「键合法性」成为**只依赖 `key` 的纯判定**, 与进程上下文无关:
+/// 旧形态把它和 `uts_current()` 混在同一个 `match` 后面, 于是同一个非法键在
+/// 「有进程上下文」时返回 `NotSupported`、在 host 测试 (无上下文) 返回
+/// `NoSuchProcess` —— 答案被无关的环境变量决定.
+#[derive(Clone, Copy)]
+enum UtsNameField {
+    /// `/proc/sys/kernel/hostname`
+    Hostname,
+    /// `/proc/sys/kernel/domainname`
+    Domainname,
+}
+
+impl UtsNameField {
+    /// 键 → 字段; `None` 表示不是本后端可写的键 (返回 `NotSupported`).
+    #[must_use]
+    fn parse(key: &str) -> Option<Self> {
+        match key {
+            "sys/kernel/hostname" => Some(Self::Hostname),
+            "sys/kernel/domainname" => Some(Self::Domainname),
+            _ => None,
+        }
+    }
+}
+
 /// 写 `/proc/sys/kernel/hostname` 或 `/proc/sys/kernel/domainname`.
 ///
 /// 需要 `SYSTEM_CAP_UTS_SETNAME` 能力（与 `sethostname` / `setdomainname`
@@ -77,23 +103,24 @@ pub fn write_comm(pid: u32, data: &[u8], subject: SubjectId) -> KernelResult<usi
 /// 返回原始写入字节数。
 ///
 /// # Errors
+/// 判定顺序 = 能力 → 长度 → **键合法性** → 进程上下文, 与 `write_comm` 的
+/// 「长度检查先于目标查询」同序: 参数校验不依赖环境, 不能因为「当前没有进程」
+/// 就把「这个键不支持」遮成 `ESRCH`.
 /// - 无 UTS 设置能力 → `PermissionDenied`
 /// - 去换行后超过 64 字节 → `InvalidArgument`
-/// - 当前无进程上下文 → `NoSuchProcess`
 /// - `key` 不是两个 UTS 名称之一 → `NotSupported`
+/// - 当前无进程上下文 → `NoSuchProcess`
 pub fn write_uts_name(key: &str, data: &[u8], pwm: u64) -> KernelResult<usize> {
     authorize::require_uts_setname(SubjectId::new(pwm))?;
     let stripped = strip_trailing_newline(data);
     if stripped.len() > UTS_NAME_WRITE_MAX {
         return Err(KernelError::InvalidArgument);
     }
-    let Some(uts) = uts_current() else {
-        return Err(KernelError::NoSuchProcess);
-    };
-    match key {
-        "sys/kernel/hostname" => uts.set_nodename(stripped),
-        "sys/kernel/domainname" => uts.set_domainname(stripped),
-        _ => return Err(KernelError::NotSupported),
+    let field = UtsNameField::parse(key).ok_or(KernelError::NotSupported)?;
+    let uts = uts_current().ok_or(KernelError::NoSuchProcess)?;
+    match field {
+        UtsNameField::Hostname => uts.set_nodename(stripped),
+        UtsNameField::Domainname => uts.set_domainname(stripped),
     }
     Ok(data.len())
 }
@@ -142,6 +169,9 @@ mod tests {
 
     #[test]
     fn uts_write_rejects_unknown_key() {
+        // 不安装进程: 键合法性判定先于上下文查询, 故单跑 (没有同进程其他用例
+        // `Scheduler::set_current` 的副作用) 也必须拿到 NotSupported 而非 ESRCH.
+        // 历史: 该断言曾依赖别的用例临时设上的 current, 整包绿 / 单跑红.
         let err = write_uts_name("sys/kernel/other", b"x", 0).unwrap_err();
         assert_eq!(err, KernelError::NotSupported);
     }
