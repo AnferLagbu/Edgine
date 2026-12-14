@@ -609,7 +609,9 @@ impl Inode for ProcfsInode {
         }
         self.ensure_alive()?;
         if !self.node.writable() {
-            return Err(KernelError::ReadOnlyFilesystem);
+            // Linux procfs 对没有写后端的节点返回 EIO；EROFS 是只读挂载的
+            // errno，procfs 本身不是 MS_RDONLY，不能拿它冒充.
+            return Err(KernelError::Io);
         }
         // 静态白名单：hostname / domainname（能力门与长度校验在写后端）.
         if let Some(key) = self.node.static_write_key() {
@@ -620,8 +622,8 @@ impl Inode for ProcfsInode {
                 super::procfs_write::write_comm(pid, buf, SubjectId::new(pwm))
             }
             // 可写集合已由 `writable()`/白名单限定；走到这里说明表与分发不同步，
-            // 按“无写后端”拒绝，避免假装写成功.
-            _ => Err(KernelError::NotSupported),
+            // 按“无写后端”返回 EIO，避免假装写成功.
+            _ => Err(KernelError::Io),
         }
     }
 
@@ -631,15 +633,22 @@ impl Inode for ProcfsInode {
     }
 
     fn truncate(&self, _size: u64, _pwm: u64) -> KernelResult<()> {
-        Err(KernelError::ReadOnlyFilesystem)
+        if self.node.kind() == ProcfsNodeKind::Dir {
+            return Err(KernelError::IsDirectory);
+        }
+        self.ensure_alive()?;
+        // procfs 没有 truncate 后端；即使节点可写，也只能整段 replace 语义.
+        Err(KernelError::Io)
     }
 
     fn chmod(&self, _mode: u16, _pwm: u64) -> KernelResult<()> {
-        Err(KernelError::ReadOnlyFilesystem)
+        // Linux procfs 的 setattr 不允许改 mode，返回 EPERM 而非 EROFS.
+        Err(KernelError::PermissionDenied)
     }
 
     fn chown(&self, _owner_pwm: u64, _group_pwm: u64, _pwm: u64) -> KernelResult<()> {
-        Err(KernelError::ReadOnlyFilesystem)
+        // 与 chmod 同：procfs 节点属主由内核固定，不允许用户改.
+        Err(KernelError::PermissionDenied)
     }
 
     fn seek(&self, offset: i64, whence: VfsSeekWhence, current_offset: u64) -> KernelResult<u64> {
@@ -868,7 +877,9 @@ impl FileSystem for ProcFs {
         _buf: &[u8],
         _subject: SubjectId,
     ) -> KernelResult<usize> {
-        Err(KernelError::ReadOnlyFilesystem)
+        // 句柄级入口没有 inode 可分发写后端；与 Linux 无 proc_write 的节点
+        // 一致返回 EIO，而不是把“没实现”说成只读挂载.
+        Err(KernelError::Io)
     }
 
     fn fs_stat(&self, rel_path: &str, _subject: SubjectId) -> KernelResult<VfsStat> {
@@ -880,7 +891,7 @@ impl FileSystem for ProcFs {
     }
 
     fn fs_chmod(&self, _rel_path: &str, _mode: u16, _subject: SubjectId) -> KernelResult<()> {
-        Err(KernelError::ReadOnlyFilesystem)
+        Err(KernelError::PermissionDenied)
     }
 
     fn fs_chown(
@@ -890,7 +901,7 @@ impl FileSystem for ProcFs {
         _group_subject: SubjectId,
         _subject: SubjectId,
     ) -> KernelResult<()> {
-        Err(KernelError::ReadOnlyFilesystem)
+        Err(KernelError::PermissionDenied)
     }
 
     fn fs_mkdir(&self, _rel_path: &str, _subject: SubjectId) -> KernelResult<()> {
@@ -929,7 +940,8 @@ impl FileSystem for ProcFs {
     }
 
     fn fs_truncate(&self, _handle: u32, _size: u64, _subject: SubjectId) -> KernelResult<()> {
-        Err(KernelError::ReadOnlyFilesystem)
+        // 句柄级 truncate 同样没有 procfs 后端；返回 EIO 对齐 Linux.
+        Err(KernelError::Io)
     }
 
     fn fs_resolve_path(&self, rel_path: &str) -> Option<u32> {
@@ -1105,7 +1117,44 @@ mod tests {
         let mut empty = [];
         assert_eq!(inode.read(0, &mut empty, 0).unwrap(), 0);
         let write = inode.write(0, b"x", 0).err().expect("Inode 写入必须失败");
-        assert_eq!(write, KernelError::ReadOnlyFilesystem);
+        assert_eq!(write, KernelError::Io, "无写后端必须返回 EIO");
+        assert_eq!(inode.truncate(0, 0).unwrap_err(), KernelError::Io);
+        assert_eq!(
+            inode.chmod(0o644, 0).unwrap_err(),
+            KernelError::PermissionDenied
+        );
+        assert_eq!(
+            inode.chown(1, 1, 0).unwrap_err(),
+            KernelError::PermissionDenied
+        );
+        let dir_inode = open(&fs, "sys");
+        assert_eq!(
+            dir_inode.truncate(0, 0).unwrap_err(),
+            KernelError::IsDirectory
+        );
+        assert_eq!(
+            fs.fs_write(0, 0, b"x", SubjectId::new(0)).unwrap_err(),
+            KernelError::Io
+        );
+        assert_eq!(
+            fs.fs_truncate(0, 0, SubjectId::new(0)).unwrap_err(),
+            KernelError::Io
+        );
+        assert_eq!(
+            fs.fs_chmod("version", 0o644, SubjectId::new(0))
+                .unwrap_err(),
+            KernelError::PermissionDenied
+        );
+        assert_eq!(
+            fs.fs_chown(
+                "version",
+                SubjectId::new(1),
+                SubjectId::new(1),
+                SubjectId::new(0)
+            )
+            .unwrap_err(),
+            KernelError::PermissionDenied
+        );
         assert_eq!(inode.readdir(0).unwrap_err(), KernelError::NotADirectory);
         assert_eq!(
             inode.seek(0, VfsSeekWhence::End, 0).unwrap_err(),
@@ -1148,6 +1197,11 @@ mod tests {
         assert_eq!(
             writable.write(0, &[b'x'; 65], 0).unwrap_err(),
             KernelError::InvalidArgument
+        );
+        assert_eq!(
+            writable.truncate(0, 0).unwrap_err(),
+            KernelError::Io,
+            "可写节点没有 truncate 后端，应返回 EIO"
         );
     }
 

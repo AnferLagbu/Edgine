@@ -39,8 +39,8 @@
   - 状态：[X]
 
 - **G3：只读语义与写白名单**
-  - 描述：procfs 默认为只读；PF-7 起仅 `/proc/<pid>/comm`、`/proc/sys/kernel/hostname`、`/proc/sys/kernel/domainname` 三个有真实后端的节点可写，其余写入、创建、删除、重命名仍返回错误，不能静默成功。
-  - 方案：`FileSystem` 的非白名单写操作与 `Inode::write` 显式返回错误；可写节点 `stat` 使用 0644，只读节点保持 0444；不实现 `mkdir` / `unlink` / `rename`。
+  - 描述：procfs 默认为只读；PF-7 起仅 `/proc/<pid>/comm`、`/proc/sys/kernel/hostname`、`/proc/sys/kernel/domainname` 三个有真实后端的节点可写，其余写入、创建、删除、重命名仍返回错误，不能静默成功。PF-8 起错误码按 Linux 对齐：无写后端返回 `EIO`，`chmod` / `chown` 返回 `EPERM`。
+  - 方案：`FileSystem` 的非白名单写操作与 `Inode::write` 显式返回错误；无写 handler 的节点写与 truncate 用 `Io`，属性修改用 `PermissionDenied`；可写节点 `stat` 使用 0644，只读节点保持 0444；不实现 `mkdir` / `unlink` / `rename`。
   - 状态：[X]
 
 - **G4：进程可观测面**
@@ -201,7 +201,15 @@
   - 依赖边界：`comm` 15 字节折叠单源移到 `functions/text.rs`，`proc/comm.rs` 只 re-export，避免 `fs → proc` 与既有的 `proc → fs` 成环；`audit_functions_boundary.py` 登记 `fs → text` / `proc → text` 两条合理边。`procfs_write` 的 `name` 与 `procfs_core` 的 `comm` 读共新增 2 个取锁点，锁基线更新为未分类 891 / 分类 530 / 取锁点 1421；只取目标进程 `name` 字段锁，不嵌套其他锁。
   - 测试：内核 host 新增 9 例（`text` 2、`procfs_write` 5、`procfs_vfs` 2），覆盖折叠、超长、权限、`O_TRUNC`、写回读与 readdir；host-tests 新增 `procfs_vfs_pf7_test.rs` 2 例，并同步 PF-2 / PF-3 / PF-4 的静态树、子项与权限门期望。`init-test` 的 `procfs_probe` 增加真实读写：写 `comm` 后校验 `/status` 的 `Name` 同步并恢复 `init-test`；写 hostname / domainname 后读回并恢复原值，避免污染后续 `uname` / 网络探针。
   - 七门槛（最终代码）：双架构构建 6/6；host 测试 1896 通过 0 失败；内核 host 单测 12 + 855 + 771 = 1638 通过 0 失败；独立 QEMU 2/2，双架构 `[PROCFS] PASS: ...+writable` 且无 `[PROCFS] FAIL`；`audit full` 退出码 0（UEFI 等待上限 90s，判据未改）；双架构 rustdoc 0 错误。
-  - 边界：非白名单节点写仍 `EROFS`，`fs_write` 句柄级入口与显式 `truncate` 仍 `EROFS`；PF-8 才把“无写 handler”的 errno 从 `EROFS` 对齐到 `EIO`。`sethostname` 系统调用当前仍按 `len > 63` 拒绝，procfs 按 Linux `MAXHOSTNAMELEN` 允许 64，两者待后续对齐（本批未改 syscall 语义）。`Process::name` 是 UTF-8 `String`，非 UTF-8 的 `comm` 写入按替换字符折叠，不保证与 Linux 原始字节完全一致。
+  - 边界：本批卡住时非白名单节点写、`fs_write` 句柄级入口与显式 `truncate` 仍为 `EROFS`；PF-8 已把“无写 handler”的 errno 从 `EROFS` 对齐到 `EIO`，见下方 PF-8 记录。`sethostname` 系统调用当前仍按 `len > 63` 拒绝，procfs 按 Linux `MAXHOSTNAMELEN` 允许 64，两者待后续对齐（本批未改 syscall 语义）。`Process::name` 是 UTF-8 `String`，非 UTF-8 的 `comm` 写入按替换字符折叠，不保证与 Linux 原始字节完全一致。
+  - 状态：[X]
+
+- **PF-8 收口记录（errno 对齐）**
+  - 描述：procfs 没有写后端的节点此前统一返回 `EROFS`，把“未实现”误说成只读挂载；`chmod` / `chown` 也误用 `EROFS`。Linux procfs 对无写 handler 的写/截断返回 `EIO`，对 mode/属主修改返回 `EPERM`。本批把这些错误面拆开。
+  - 方案：`Inode::write` 对非白名单节点与未知分发返回 `Io`；`Inode::truncate` 对目录先返回 `EISDIR`，对文件（含可写节点）返回 `Io`；`Inode::chmod` / `chown` 返回 `PermissionDenied`。`FileSystem::fs_write` / `fs_truncate` 返回 `Io`，`fs_chmod` / `fs_chown` 返回 `PermissionDenied`。创建、删除、重命名仍保持 `ReadOnlyFilesystem`，不在本批扩大。
+  - 测试：内核 host 单测扩展 `read_only_and_error_paths`（Inode 写/truncate EIO、目录 truncate EISDIR、chmod/chown EPERM、fs 级 EIO/EPERM）与 PF-7 可写节点 truncate EIO；新增 `host-tests/tests/procfs_vfs_pf8_test.rs` 2 例，锁住写/截断 EIO 与属性修改 EPERM。PF-1 / PF-4 的旧 `EROFS` 断言同步改为新 errno。
+  - 七门槛（最终代码）：双架构构建 `Passed: 6 / Failed: 0`；host 测试 261 个 test binary、累计 1898 通过 0 失败；内核 host 单测 3 个 crate、累计 1638 通过 0 失败；独立 QEMU 2/2；`audit full` `AUDIT_PF8_RC=0`（UEFI 等待上限 90s，判据未改）；双架构 rustdoc 0 错误。
+  - 边界：`fs_open` 的写意图仍按 PF-7 口径返回 `EROFS`；Linux 对 0444 节点的 `O_WRONLY` 在普通用户下是 `EACCES`、系统特权主体放行后写入才得 `EIO`。VFS 目前没有按 mode/能力做 open 写判定，另立批次处理，不在本批用 `EIO` 冒充。`ftruncate` syscall 仍把所有负结果折叠成 `EIO`，用户态无法区分具体内核 errno。
   - 状态：[X]
 
 ### 决策记录
@@ -223,7 +231,7 @@
 
 - **DECISION-PF-004：错误码与只读**
   - 描述：静态读取与进程读取必须保留语义，不能把 `ENOENT` 折叠成 `EIO`；只读操作不能静默成功。
-  - 方案：新增保留 errno 的读取入口；非白名单写、创建、删除、重命名统一 `ReadOnlyFilesystem`，白名单节点由 `procfs_write` 返回真实成功或 `EINVAL` / `PermissionDenied`；进程不存在用 `NoSuchProcess` / `FileNotFound`，权限不足用 `PermissionDenied`。
+  - 方案：新增保留 errno 的读取入口；非白名单写与无写 handler 的 truncate 用 `Io`（EIO），`chmod` / `chown` 用 `PermissionDenied`（EPERM），创建、删除、重命名仍 `ReadOnlyFilesystem`；白名单节点由 `procfs_write` 返回真实成功或 `EINVAL` / `PermissionDenied`；进程不存在用 `NoSuchProcess` / `FileNotFound`，权限不足用 `PermissionDenied`。
   - 状态：[X]
 
 - **DECISION-PF-005：真实性优先于 Linux 外观**
@@ -238,6 +246,7 @@
 - 2026-12-13：PF-2 收口。静态树补齐 20 项，`ProcfsEntry` 改为父子模型；`/proc/mounts` 接真实 VFS 挂载表；`version` / `cpuinfo` / `uptime` / `stat` / `sys/cpu` 去除写死机器信息；新增 PF-2 host 用例；七门槛全绿。
 - 2026-12-13：PF-3 收口。`/proc/<pid>` 目录与 `status` / `cmdline` / `stat` / `fd` 按进程表动态生成，退出后消失；`ProcfsInode` 捕获 `create_time` 防 PID 复用串读；删除 `add_process` / `remove_process` 死接口；新增 PF-3 host 3 例与代际失配内核单测；七门槛全绿。
 - 2026-12-13：PF-4 收口。`cmdline` / `fd` 只允许同主体或系统特权读取，异主体 `PermissionDenied`；PID 目录对无权主体隐藏 `fd`；`stat` 动态节点按目标进程主体填 uid/gid；`chmod` / `chown` 统一 EROFS；修复 PID 目录节点号无法还原的 `sub=0` 解码缺陷；新增 PF-4 host 4 例；七门槛全绿（UEFI 等待上限按本机慢启动放宽到 90s，判据未改）。
+- 2026-12-14：PF-8 收口（errno 对齐）。非白名单写与无写 handler 的 truncate 从 `EROFS` 改为 `EIO`；`chmod` / `chown`（Inode 与 FileSystem 两入口）从 `EROFS` 改为 `EPERM`；目录 truncate 保留 `EISDIR`。新增 PF-8 host 2 例，PF-1 / PF-4 / PF-7 断言同步；七门槛全绿。
 - 2026-12-14：PF-7 收口（写模型白名单）。静态树扩到 23 项，新增 `/sys/kernel/{hostname,domainname}`（0644）与动态 `comm`（`sub=5`）；新增 `functions/fs/procfs_write.rs` 三个真实写后端，`fs_open` 仅对白名单放行写意图且 `O_TRUNC` 兼容 shell `>`；`comm` 折叠单源移到 `functions/text.rs`，避免 `fs ↔ proc` 循环依赖；`init-test` 探针真实写入并恢复 comm / hostname / domainname。七门槛全绿。
 - 2026-12-14：PF-6 收口（comm 生命周期）。新增 `functions/proc/comm.rs` 统一 15 字节折叠；装载按路径 basename 设置 PID1 comm，`execve` 成功后重置当前 PID comm，`PR_SET_NAME` 复用同一折叠；`init-test` 探针对 `Name:` 从形状校验升级为钉值；顺带修复 `cmdline` 只剩一个 NUL 的渲染结果。
 - 2026-12-13：PF-5 收口。生产 `init` 在 `/dev` 之后挂载 `/proc` 并自证 `/proc/version`；`init-test` 新增无条件 `procfs_probe()` 覆盖目录枚举、静态文本、当前进程 `status`/`cmdline`/`fd` 与 EROFS/ENOENT 负控制；`qemu_boot_test.sh` 双架构把 `[PROCFS]` 标记纳入 fail-closed；同步修正切根后 `/proc/mounts` 的视图路径，并把生产 init 的 `/proc` 挂载纳入 x86_64 AHCI 与 aarch64 EGFS 生产启动腿；更新 `ref-naming`、`linux-compat-maintenance`、`console-tty` 与工程线依赖状态；七门槛全绿。

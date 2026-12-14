@@ -3,7 +3,7 @@
 //! 用真实 `Process` + 全局 `PROCESS_TABLE` 验证：`cmdline` / `fd` 只允许
 //! 同主体或系统特权主体读取；无权主体枚举 PID 目录时看不到 `fd`；经
 //! inode 号还原的目录按失败关闭处理；`stat` 的 uid/gid 按目标进程主体
-//! 解析；元数据修改统一返回 `ReadOnlyFilesystem`。
+//! 解析；元数据修改统一返回 `PermissionDenied`（EPERM）。
 
 use std::sync::atomic::Ordering;
 
@@ -187,16 +187,16 @@ fn pread_inode_enforces_sensitivity_and_metadata_is_read_only() {
     let inode = open(&fs, &format!("{}/status", proc.pid), SubjectId::new(0)).unwrap();
     assert_eq!(
         inode.chmod(0o644, 0).unwrap_err(),
-        KernelError::ReadOnlyFilesystem
+        KernelError::PermissionDenied
     );
     assert_eq!(
         inode.chown(1, 1, 0).unwrap_err(),
-        KernelError::ReadOnlyFilesystem
+        KernelError::PermissionDenied
     );
     assert_eq!(
         fs.fs_chmod("version", 0o644, SubjectId::new(0))
             .unwrap_err(),
-        KernelError::ReadOnlyFilesystem
+        KernelError::PermissionDenied
     );
     assert_eq!(
         fs.fs_chown(
@@ -206,6 +206,6 @@ fn pread_inode_enforces_sensitivity_and_metadata_is_read_only() {
             SubjectId::new(0)
         )
         .unwrap_err(),
-        KernelError::ReadOnlyFilesystem
+        KernelError::PermissionDenied
     );
 }

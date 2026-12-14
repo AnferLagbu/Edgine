@@ -101,7 +101,7 @@ pub const EG_FW_LOAD: u64 = 730;
 
 ### 设计（学 Asterinas）
 
-直接 ABI 兼容（syscall 编号与 ELF 装载直连，无翻译层；覆盖边界见 §七）。(1) 实现 Linux syscall 接口（编号一致）；(2) **procfs/devfs 已验证**（procfs 为只读 `/proc` 子集加 PF-7 三个写节点：`mount("procfs")` 与用户态 `ls/cat/status/cmdline/fd/comm` 及 hostname/domainname 读写双架构 e2e；不含 Linux procfs 全量语义）；ext2 后端已注册，但 0.1 证据链未覆盖真实挂载/读写；(3) 支持 Linux ELF 格式（PT_INTERP 检测并加载 ld-linux.so，已验证 hello/pthread/dlopen 定向探针）。
+直接 ABI 兼容（syscall 编号与 ELF 装载直连，无翻译层；覆盖边界见 §七）。(1) 实现 Linux syscall 接口（编号一致）；(2) **procfs/devfs 已验证**（procfs 为只读 `/proc` 子集加 PF-7 三个写节点：`mount("procfs")` 与用户态 `ls/cat/status/cmdline/fd/comm` 及 hostname/domainname 读写双架构 e2e；PF-8 起无写后端返回 `EIO`、`chmod` / `chown` 返回 `EPERM`；不含 Linux procfs 全量语义）；ext2 后端已注册，但 0.1 证据链未覆盖真实挂载/读写；(3) 支持 Linux ELF 格式（PT_INTERP 检测并加载 ld-linux.so，已验证 hello/pthread/dlopen 定向探针）。
 
 ### 关键设计点
 

@@ -118,7 +118,8 @@ fn procfs_is_read_only_and_closed_by_default() {
     );
     assert_eq!(
         inode.write(0, b"x", 0).unwrap_err(),
-        KernelError::ReadOnlyFilesystem
+        KernelError::Io,
+        "无写后端必须返回 EIO，不能报只读挂载 EROFS"
     );
     assert_eq!(inode.readdir(0).unwrap_err(), KernelError::NotADirectory);
     assert_eq!(
