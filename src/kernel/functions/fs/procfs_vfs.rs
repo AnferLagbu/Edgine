@@ -1,11 +1,14 @@
 //! @SAFE: 本文件不含 unsafe 代码。
 //!
-//! `procfs` 的 VFS 适配层 — 把已有文本渲染接成只读 `FileSystem`.
+//! `procfs` 的 VFS 适配层 — 把已有文本渲染接成 `FileSystem`.
 //!
-//! 本文件只负责路径、目录游标、`stat` 与错误码映射；具体 `/proc` 文本仍由
-//! [`super::procfs_core::ProcfsData`] 渲染，避免把 procfs 逻辑重写一遍。
+//! 本文件只负责路径、目录游标、`stat`、读写分发与错误码映射；具体 `/proc`
+//! 文本仍由 [`super::procfs_core::ProcfsData`] 渲染，避免把 procfs 逻辑重写
+//! 一遍。PF-7 起写模型是**节点白名单**：只有 `/proc/<pid>/comm`、
+//! `/proc/sys/kernel/hostname`、`/proc/sys/kernel/domainname` 三个节点有真实
+//! 后端，其余节点仍拒绝写入，不存在“可写但写不进去”的假接口。
 //!
-//! PF-3 边界：`/proc/<pid>`、`/<pid>/status|cmdline|stat|fd` 已按进程表
+//! PF-3 边界：`/proc/<pid>`、`/<pid>/status|cmdline|stat|fd|comm` 已按进程表
 //! 动态生成；节点号高位编码 PID 与子项，`ProcfsInode` 在打开时捕获
 //! `proc_get_create_time`，旧 fd 遇到进程退出或 PID 复用时返回
 //! `NoSuchProcess`。PF-4 权限门已接：`cmdline` / `fd` 只允许同主体或
@@ -51,9 +54,23 @@ const PID_SUB_STATUS: u8 = 1;
 const PID_SUB_CMDLINE: u8 = 2;
 const PID_SUB_STAT: u8 = 3;
 const PID_SUB_FD: u8 = 4;
+/// PF-7 新增：`comm` 可读可写（写入限制同 `cmdline` 的敏感级别）
+const PID_SUB_COMM: u8 = 5;
 
 /// PID 目录固定子项名，顺序与 `sub` 编号一致
-const PID_SUB_NAMES: [&str; 4] = ["status", "cmdline", "stat", "fd"];
+const PID_SUB_NAMES: [&str; 5] = ["status", "cmdline", "stat", "fd", "comm"];
+
+/// 静态可写节点白名单（按 `read_key` 匹配）
+///
+/// 不给 [`ProcfsNode`] 加 `writable` 字段：20 多个 `node(...)` 构造点逐个改
+/// 容易漏，且“可写”必须同时有真实写后端，白名单天然把两者绑在一起。
+const WRITABLE_STATIC_KEYS: [&str; 2] = ["sys/kernel/hostname", "sys/kernel/domainname"];
+
+/// 静态节点是否属于可写白名单；可写时返回写后端键
+fn writable_static_key(node: &ProcfsNode) -> Option<&'static str> {
+    let key = node.read_key?;
+    WRITABLE_STATIC_KEYS.contains(&key).then_some(key)
+}
 
 /// 是否属于需要主体校验的敏感子项
 ///
@@ -92,15 +109,15 @@ const fn pid_node_id(pid: u32, sub: u8) -> u32 {
 
 /// 从动态节点号还原 `(pid, sub)`；静态节点号返回 `None`.
 ///
-/// `sub=0` 是 PID 目录本身，`1..=4` 是 `status` / `cmdline` / `stat` / `fd`；
-/// 两者都必须能还原，否则 `fs_resolve_path` 给出的目录节点号将无法再打开。
+/// `sub=0` 是 PID 目录本身，`1..=5` 是 `status` / `cmdline` / `stat` / `fd` /
+/// `comm`；两者都必须能还原，否则 `fs_resolve_path` 给出的目录节点号将无法再打开。
 fn decode_pid_node_id(id: u32) -> Option<(u32, u8)> {
     if id & PID_NODE_FLAG == 0 {
         return None;
     }
     let pid = (id >> PID_NODE_PID_SHIFT) & 0x07FF_FFFF;
     let sub = (id & PID_NODE_SUB_MASK) as u8;
-    if pid == 0 || pid as usize >= MAX_PROCESSES || sub > PID_SUB_FD {
+    if pid == 0 || pid as usize >= MAX_PROCESSES || sub > PID_SUB_COMM {
         return None;
     }
     Some((pid, sub))
@@ -141,6 +158,23 @@ impl ProcfsNodeRef {
         match self {
             Self::Static(_) => None,
             Self::PidDir { pid } | Self::PidFile { pid, .. } => Some(pid),
+        }
+    }
+
+    /// 是否是可写节点（静态白名单或 `/proc/<pid>/comm`）
+    fn writable(self) -> bool {
+        match self {
+            Self::Static(node) => writable_static_key(node).is_some(),
+            Self::PidFile { sub, .. } => sub == PID_SUB_COMM,
+            Self::PidDir { .. } => false,
+        }
+    }
+
+    /// 静态节点的写后端键；非静态或非白名单节点返回 `None`.
+    fn static_write_key(self) -> Option<&'static str> {
+        match self {
+            Self::Static(node) => writable_static_key(node),
+            Self::PidDir { .. } | Self::PidFile { .. } => None,
         }
     }
 }
@@ -197,10 +231,10 @@ const fn node(
 
 /// PF-2 静态节点表 — 节点号沿用 PF-0 的固定编号，不随数组下标变化.
 ///
-/// 20 项静态树：根、`/sys`、`/fs`、`/sys/klog` 四个目录，加 16 个只读文件。
-/// 数组顺序按节点号递增；`readdir` 通过 `parent` 过滤直接子项，因此顺序天然
-/// 稳定，不需要另建索引。
-static STATIC_NODES: [ProcfsNode; 20] = [
+/// 23 项静态树：根、`/sys`、`/fs`、`/sys/klog`、`/sys/kernel` 五个目录，加
+/// 18 个文件。数组顺序按节点号递增；`readdir` 通过 `parent` 过滤直接子项，
+/// 因此顺序天然稳定，不需要另建索引。
+static STATIC_NODES: [ProcfsNode; 23] = [
     node(PROCFS_ROOT_NODE, 0, "", ProcfsNodeKind::Dir, None),
     node(2, PROCFS_ROOT_NODE, "sys", ProcfsNodeKind::Dir, None),
     node(3, PROCFS_ROOT_NODE, "fs", ProcfsNodeKind::Dir, None),
@@ -281,6 +315,21 @@ static STATIC_NODES: [ProcfsNode; 20] = [
     ),
     node(30, 3, "dcache", ProcfsNodeKind::File, Some("fs/dcache")),
     node(31, 3, "egfs", ProcfsNodeKind::File, Some("fs/egfs")),
+    node(32, 2, "kernel", ProcfsNodeKind::Dir, None),
+    node(
+        33,
+        32,
+        "hostname",
+        ProcfsNodeKind::File,
+        Some("sys/kernel/hostname"),
+    ),
+    node(
+        34,
+        32,
+        "domainname",
+        ProcfsNodeKind::File,
+        Some("sys/kernel/domainname"),
+    ),
 ];
 
 /// 按节点号查找静态节点
@@ -328,7 +377,7 @@ fn find_node(path: &str) -> Option<&'static ProcfsNode> {
 
 /// 把 VFS 相对路径解析为动态 PID 节点
 ///
-/// 只接受 `"<pid>"` 或 `"<pid>/status|cmdline|stat|fd"`，PID 必须是进程表
+/// 只接受 `"<pid>"` 或 `"<pid>/status|cmdline|stat|fd|comm"`，PID 必须是进程表
 /// 容量内的非零十进制数；路径穿越与多级未知后缀一律拒绝。
 fn parse_pid_path(path: &str) -> Option<ProcfsNodeRef> {
     let trimmed = path.strip_prefix('/').unwrap_or(path);
@@ -349,6 +398,7 @@ fn parse_pid_path(path: &str) -> Option<ProcfsNodeRef> {
                 "cmdline" => PID_SUB_CMDLINE,
                 "stat" => PID_SUB_STAT,
                 "fd" => PID_SUB_FD,
+                "comm" => PID_SUB_COMM,
                 _ => return None,
             };
             Some(ProcfsNodeRef::PidFile { pid, sub })
@@ -374,15 +424,18 @@ fn resolve_node(path: &str) -> KernelResult<(ProcfsNodeRef, u64)> {
     Ok((node, create_time))
 }
 
-/// 由静态或动态节点生成只读 `stat`
+/// 由静态或动态节点生成 `stat`
 ///
 /// 静态节点归内核所有，uid/gid 为 0；动态 PID 节点取目标进程主体，经
 /// [`subject::uid_of`] / [`subject::gid_of`] 映射成 POSIX uid/gid。目标
 /// 主体为 0（内核线程 / bootstrap）时同样按 0 处理，不把“未登记”哨兵值
-/// 冒充成真实用户。
+/// 冒充成真实用户。可写节点暴露 0644，其余文件保持 0444。
 fn stat_for(node: ProcfsNodeRef) -> VfsStat {
     let (mode, perm, file_type) = match node.kind() {
         ProcfsNodeKind::Dir => (0o040_555, 0o555, VfsFileType::Dir),
+        // 可写节点按 Linux procfs 暴露 0644；只读节点保持 0444，让 `ls -l`
+        // 与 open 的真实结果一致，避免出现“看起来能写、打开却 EROFS”的错觉。
+        ProcfsNodeKind::File if node.writable() => (0o100_644, 0o644, VfsFileType::File),
         ProcfsNodeKind::File => (0o100_444, 0o444, VfsFileType::File),
     };
     let owner_pwm = node.pid().and_then(process_get_pwm).unwrap_or(0);
@@ -546,8 +599,30 @@ impl Inode for ProcfsInode {
         Ok(len)
     }
 
-    fn write(&self, _offset: u64, _buf: &[u8], _pwm: u64) -> KernelResult<usize> {
-        Err(KernelError::ReadOnlyFilesystem)
+    fn write(&self, _offset: u64, buf: &[u8], pwm: u64) -> KernelResult<usize> {
+        if self.node.kind() != ProcfsNodeKind::File {
+            return Err(KernelError::IsDirectory);
+        }
+        // POSIX：0 字节写入成功返回 0，不触发后端副作用.
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        self.ensure_alive()?;
+        if !self.node.writable() {
+            return Err(KernelError::ReadOnlyFilesystem);
+        }
+        // 静态白名单：hostname / domainname（能力门与长度校验在写后端）.
+        if let Some(key) = self.node.static_write_key() {
+            return super::procfs_write::write_uts_name(key, buf, pwm);
+        }
+        match self.node {
+            ProcfsNodeRef::PidFile { pid, sub } if sub == PID_SUB_COMM => {
+                super::procfs_write::write_comm(pid, buf, SubjectId::new(pwm))
+            }
+            // 可写集合已由 `writable()`/白名单限定；走到这里说明表与分发不同步，
+            // 按“无写后端”拒绝，避免假装写成功.
+            _ => Err(KernelError::NotSupported),
+        }
     }
 
     fn stat(&self, _pwm: u64) -> KernelResult<VfsStat> {
@@ -636,24 +711,31 @@ impl Inode for ProcfsInode {
                 ))
             }
             ProcfsNodeRef::PidDir { pid } => {
-                // `fd` 是敏感条目：无权主体连名字都不列出。`cmdline` 仍列出，
-                // 但 `fs_open` / `read` 会在真正读取时返回 `PermissionDenied`。
-                let visible = if self
+                // `fd` 是敏感条目：无权主体连名字都不列出；`cmdline` / `comm`
+                // 仍列出，但 `fs_open` / 读写会在真正访问时返回 `PermissionDenied`
+                // （`comm` 的读本身不敏感，写才要求同主体）.
+                let can_see_fd = self
                     .subject
-                    .is_some_and(|subject| can_read_sensitive(pid, subject))
-                {
-                    PID_SUB_NAMES.len()
-                } else {
-                    PID_SUB_NAMES.len() - 1
-                };
+                    .is_some_and(|subject| can_read_sensitive(pid, subject));
+                let mut visible_subs = [0u8; PID_SUB_NAMES.len()];
+                let mut visible = 0usize;
+                for (idx, _) in PID_SUB_NAMES.iter().enumerate() {
+                    let sub = PID_SUB_STATUS
+                        + u8::try_from(idx).map_err(|_| KernelError::InvalidArgument)?;
+                    if sub == PID_SUB_FD && !can_see_fd {
+                        continue;
+                    }
+                    visible_subs[visible] = sub;
+                    visible += 1;
+                }
                 if index >= visible {
                     return Ok((alloc::string::String::new(), VfsFileType::File, 0, 0));
                 }
+                let sub = visible_subs[index];
+                let name_idx = usize::from(sub.saturating_sub(PID_SUB_STATUS));
                 let name = PID_SUB_NAMES
-                    .get(index)
+                    .get(name_idx)
                     .ok_or(KernelError::InvalidArgument)?;
-                let sub = PID_SUB_STATUS
-                    + u8::try_from(index).map_err(|_| KernelError::InvalidArgument)?;
                 Ok((
                     alloc::string::String::from(*name),
                     VfsFileType::File,
@@ -748,15 +830,17 @@ impl FileSystem for ProcFs {
         }
         let write_access = flags & (VfsOpenFlags::WRONLY.bits() | VfsOpenFlags::RDWR.bits()) != 0;
         if write_access {
-            return Err(if node.kind() == ProcfsNodeKind::Dir {
-                KernelError::IsDirectory
-            } else {
-                KernelError::ReadOnlyFilesystem
-            });
+            if node.kind() == ProcfsNodeKind::Dir {
+                return Err(KernelError::IsDirectory);
+            }
+            if !node.writable() {
+                return Err(KernelError::ReadOnlyFilesystem);
+            }
         }
         // `O_CREAT` 不算写入：目标已存在时按普通打开处理；目标不存在时 VFS
-        // 会回落到 `fs_create`，那里再返回 EROFS。只有 `O_TRUNC` 是真实修改。
-        if flags & VfsOpenFlags::TRUNC.bits() != 0 {
+        // 会回落到 `fs_create`，那里再返回 EROFS。`O_TRUNC` 对可写节点是空操作
+        // （bash 的 `>` 天然带 O_TRUNC），对只读节点仍是真实修改，必须拒绝。
+        if flags & VfsOpenFlags::TRUNC.bits() != 0 && !node.writable() {
             return Err(KernelError::ReadOnlyFilesystem);
         }
         Ok(Arc::new(ProcfsInode::new(node, 0, subject, create_time)) as Arc<dyn Inode>)
@@ -1026,6 +1110,82 @@ mod tests {
         assert_eq!(
             inode.seek(0, VfsSeekWhence::End, 0).unwrap_err(),
             KernelError::NotSupported
+        );
+    }
+
+    #[test]
+    fn pf7_static_kernel_nodes_are_visible_and_writable() {
+        let fs = ProcFs::new();
+        assert!(fs.fs_mount("/proc").is_ok());
+
+        let sys = open(&fs, "sys");
+        let mut names = Vec::new();
+        for index in 0.. {
+            let (name, _, _, next) = sys.readdir(index).unwrap();
+            if next == 0 {
+                break;
+            }
+            names.push(name);
+        }
+        assert!(names.iter().any(|name| name == "kernel"));
+
+        let kernel = open(&fs, "sys/kernel");
+        assert!(kernel.is_dir());
+        let hostname = open(&fs, "sys/kernel/hostname");
+        assert_eq!(hostname.node_id(), 33);
+        let stat = hostname.stat(0).unwrap();
+        assert_eq!(stat.perm, 0o644, "可写节点必须暴露 0644");
+        assert_eq!(stat.mode, 0o100_644);
+
+        // 超长（去换行后 65 字节）由写后端拒绝，不是 EROFS.
+        let writable = fs
+            .fs_open(
+                "sys/kernel/hostname",
+                VfsOpenFlags::WRONLY.bits() | VfsOpenFlags::TRUNC.bits(),
+                SubjectId::new(0),
+            )
+            .expect("hostname 应允许写打开（含 O_TRUNC）");
+        assert_eq!(
+            writable.write(0, &[b'x'; 65], 0).unwrap_err(),
+            KernelError::InvalidArgument
+        );
+    }
+
+    #[test]
+    fn pf7_pid_comm_read_write_and_readdir() {
+        let fs = ProcFs::new();
+        assert!(fs.fs_mount("/proc").is_ok());
+        let proc =
+            crate::privileged::proc::TempProcess::install("pf7-before").expect("临时进程安装失败");
+        let comm_path = alloc::format!("{}/comm", proc.pid());
+
+        let dir = open(&fs, &alloc::format!("{}", proc.pid()));
+        let mut names = Vec::new();
+        for index in 0.. {
+            let (name, _, _, next) = dir.readdir(index).unwrap();
+            if next == 0 {
+                break;
+            }
+            names.push(name);
+        }
+        assert!(
+            names.iter().any(|name| name == "comm"),
+            "PID 目录应列出 comm"
+        );
+
+        let inode = fs
+            .fs_open(&comm_path, VfsOpenFlags::WRONLY.bits(), SubjectId::new(0))
+            .expect("同主体/特权主体应能写 comm");
+        assert_eq!(inode.stat(0).unwrap().perm, 0o644);
+        assert_eq!(inode.write(0, b"pf7-after\n", 0).unwrap(), 10);
+        let mut buf = [0u8; 32];
+        let n = inode.read(0, &mut buf, 0).unwrap();
+        assert_eq!(&buf[..n], b"pf7-after\n");
+
+        // Linux 语义：单次写入超过 15 字节（含换行）→ EINVAL.
+        assert_eq!(
+            inode.write(0, b"abcdefghijklmnop", 0).unwrap_err(),
+            KernelError::InvalidArgument
         );
     }
 

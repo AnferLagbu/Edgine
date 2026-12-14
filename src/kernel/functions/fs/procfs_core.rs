@@ -106,11 +106,11 @@ impl ProcfsData {
     /// 挂载 `procfs` 并填充固定条目 (成功返回 0)
     ///
     /// 条目表只存单段名称与父节点号，不再把 `sys/cpu` 这类整串路径当成
-    /// 根目录项。20 个静态节点与 VFS 适配层的节点号保持一一对应；容量由
+    /// 根目录项。23 个静态节点与 VFS 适配层的节点号保持一一对应；容量由
     /// 编译期断言约束，超出 `PROCFS_MAX_ENTRIES` 无法通过构建。
     pub fn mount(&self, _path: &str) -> i32 {
         // 静态条目: (单段名称, 父节点号, 条目类型)
-        const STATIC_ENTRIES: [(&str, u32, u8); 20] = [
+        const STATIC_ENTRIES: [(&str, u32, u8); 23] = [
             ("", 0, 1),
             ("sys", 1, 1),
             ("fs", 1, 1),
@@ -131,6 +131,10 @@ impl ProcfsData {
             ("sinks.json", 4, 4),
             ("dcache", 3, 4),
             ("egfs", 3, 4),
+            // PF-7: /sys/kernel 下两个可写 sysctl 节点（type=2 普通文件）.
+            ("kernel", 2, 1),
+            ("hostname", 32, 2),
+            ("domainname", 32, 2),
         ];
         const _: () = assert!(STATIC_ENTRIES.len() <= PROCFS_MAX_ENTRIES);
 
@@ -148,7 +152,7 @@ impl ProcfsData {
             entry.used = true;
         }
 
-        self.entry_count.store(20, Ordering::SeqCst);
+        self.entry_count.store(23, Ordering::SeqCst);
 
         0
     }
@@ -225,9 +229,32 @@ impl ProcfsData {
                 crate::functions::klog::render_json(buf),
             );
         }
+        // PF-7: /proc/sys/kernel 下两个可写 sysctl 节点，读当前 UTS 名称.
+        if name == "sys/kernel/hostname" {
+            return Self::read_uts_name(buf, false);
+        }
+        if name == "sys/kernel/domainname" {
+            return Self::read_uts_name(buf, true);
+        }
 
         // 未知 entry → ENOENT (VFS 边界约定, 不要返回裸 -1)
         crate::functions::fs::KernelError::FileNotFound.as_i32()
+    }
+
+    /// 读取 `/proc/sys/kernel/hostname|domainname`：当前值 + `\n`（Linux 语义）.
+    fn read_uts_name(buf: &mut [u8], domain: bool) -> i32 {
+        let Some(uts) = crate::privileged::proc::namespace::uts_current() else {
+            return crate::functions::fs::KernelError::NoSuchProcess.as_i32();
+        };
+        let value = if domain {
+            uts.get_domainname()
+        } else {
+            uts.get_nodename()
+        };
+        let mut pos = 0usize;
+        Self::write_str(buf, &mut pos, &value);
+        Self::write_str(buf, &mut pos, "\n");
+        crate::functions::intcast::low_i32_from_usize(pos)
     }
 
     /// 将字符串写入 `buf` (超出容量的部分截断, 累计写入位置)
@@ -626,7 +653,7 @@ impl ProcfsData {
     ///
     /// 接受 `"<pid>/status"` 与旧的 `"/<pid>/status"` 两种形态；VFS 适配层
     /// 使用前者，旧入口仍保留以兼容已有调用。只有 PID 段是纯数字且后缀
-    /// 属于已知四类时才分发，避免把未知路径误判成进程读取。
+    /// 属于已知五类时才分发，避免把未知路径误判成进程读取。
     fn read_process_entry(name: &str, buf: &mut [u8]) -> Option<i32> {
         let relative = name.strip_prefix('/').unwrap_or(name);
         let (pid_str, suffix) = relative.split_once('/')?;
@@ -639,8 +666,23 @@ impl ProcfsData {
             "cmdline" => Some(Self::read_process_cmdline(pid, buf)),
             "fd" => Some(Self::read_process_fd(pid, buf)),
             "stat" => Some(Self::read_process_stat(pid, buf)),
+            "comm" => Some(Self::read_process_comm(pid, buf)),
             _ => None,
         }
+    }
+
+    /// 读取进程名 /proc/[pid]/comm（Linux：名字 + `\n`）.
+    fn read_process_comm(pid: u32, buf: &mut [u8]) -> i32 {
+        use crate::privileged::proc::api::process_with;
+
+        let result = process_with(pid, |proc| {
+            let name = proc.name.lock().clone();
+            let mut pos = 0usize;
+            Self::write_str(buf, &mut pos, &name);
+            Self::write_str(buf, &mut pos, "\n");
+            crate::functions::intcast::low_i32_from_usize(pos)
+        });
+        result.unwrap_or(crate::functions::fs::KernelError::NoSuchProcess.as_i32())
     }
 
     /// 读取 `/proc/sys/cpu`
@@ -935,7 +977,7 @@ mod tests {
     fn static_table_is_a_parented_tree() {
         let data = ProcfsData::new();
         assert_eq!(data.mount("/proc"), 0);
-        assert_eq!(data.entry_count(), 20);
+        assert_eq!(data.entry_count(), 23);
 
         let root = child_names(&data, 1);
         assert_eq!(
@@ -948,10 +990,14 @@ mod tests {
 
         assert_eq!(
             child_names(&data, 2),
-            alloc::vec!["klog", "cpu", "memory", "config", "config.json"]
+            alloc::vec!["klog", "cpu", "memory", "config", "config.json", "kernel"]
         );
         assert_eq!(child_names(&data, 3), alloc::vec!["dcache", "egfs"]);
         assert_eq!(child_names(&data, 4), alloc::vec!["sinks", "sinks.json"]);
+        assert_eq!(
+            child_names(&data, 32),
+            alloc::vec!["hostname", "domainname"]
+        );
         assert!(
             child_names(&data, 0).is_empty(),
             "根条目不能被当成自己的子项"

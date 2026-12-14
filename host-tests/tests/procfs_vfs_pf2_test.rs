@@ -1,8 +1,8 @@
 //! procfs VFS 适配层集成测试（PF-2）
 //!
-//! 覆盖 20 项静态树、嵌套目录游标、已实现条目的真实读取，以及
+//! 覆盖 23 项静态树、嵌套目录游标、已实现条目的真实读取，以及
 //! `version` / `uptime` / `stat` / `mounts` 去掉写死机器信息后的形状。
-//! PID 动态条目（PF-3）与权限门（PF-4）不在本文件。
+//! PID 动态条目（PF-3）、权限门（PF-4）与写节点（PF-7）不在本文件。
 
 use std::sync::Arc;
 
@@ -58,7 +58,13 @@ fn procfs_has_complete_static_tree_with_fixed_node_ids() {
     let fs = ProcFs::new();
     assert!(fs.fs_mount("/proc").is_ok());
 
-    let dirs = [("/", 1u32), ("sys", 2), ("fs", 3), ("sys/klog", 4)];
+    let dirs = [
+        ("/", 1u32),
+        ("sys", 2),
+        ("fs", 3),
+        ("sys/klog", 4),
+        ("sys/kernel", 32),
+    ];
     for (path, node_id) in dirs {
         let inode = open(&fs, path);
         assert_eq!(inode.node_id(), node_id, "{path} 节点号");
@@ -89,6 +95,19 @@ fn procfs_has_complete_static_tree_with_fixed_node_ids() {
         assert!(!inode.is_dir(), "{path} 应为文件");
         assert_eq!(inode.stat(0).unwrap().mode, 0o100_444, "{path} 只读权限");
     }
+
+    // PF-7 可写节点：节点号 33/34，权限 0644；读路径依赖当前进程 UTS
+    // 上下文，host 集成测试只钉节点身份与权限形状。
+    let writable = [
+        ("sys/kernel/hostname", 33u32),
+        ("sys/kernel/domainname", 34),
+    ];
+    for (path, node_id) in writable {
+        let inode = open(&fs, path);
+        assert_eq!(inode.node_id(), node_id, "{path} 节点号");
+        assert!(!inode.is_dir(), "{path} 应为文件");
+        assert_eq!(inode.stat(0).unwrap().mode, 0o100_644, "{path} 可写权限");
+    }
 }
 
 #[test]
@@ -105,10 +124,11 @@ fn procfs_nested_readdir_returns_only_direct_children() {
     );
     assert_eq!(
         dir_names(&fs, "sys"),
-        vec!["klog", "cpu", "memory", "config", "config.json"]
+        vec!["klog", "cpu", "memory", "config", "config.json", "kernel"]
     );
     assert_eq!(dir_names(&fs, "fs"), vec!["dcache", "egfs"]);
     assert_eq!(dir_names(&fs, "sys/klog"), vec!["sinks", "sinks.json"]);
+    assert_eq!(dir_names(&fs, "sys/kernel"), vec!["hostname", "domainname"]);
 
     let root = open(&fs, "/");
     let (_, _, _, next) = root.readdir(10).unwrap();

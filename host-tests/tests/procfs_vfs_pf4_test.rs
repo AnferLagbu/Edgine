@@ -89,9 +89,10 @@ fn sensitive_entries_require_same_subject_or_privilege() {
         KernelError::PermissionDenied
     );
 
-    // 非敏感条目对异主体保持可读。
+    // 非敏感条目对异主体保持可读；PF-7 的 comm 读同样不设主体门.
     assert!(open(&fs, &format!("{pid}/status"), foreign).is_ok());
     assert!(open(&fs, &format!("{pid}/stat"), foreign).is_ok());
+    assert!(open(&fs, &format!("{pid}/comm"), foreign).is_ok());
 
     // 同主体与系统特权主体放行。
     assert!(open(&fs, &format!("{pid}/cmdline"), same).is_ok());
@@ -108,12 +109,12 @@ fn pid_dir_hides_fd_for_foreign_subject() {
     let foreign = dir_names(&fs, &pid_name, SubjectId::new(0x4444));
     assert_eq!(
         foreign,
-        vec!["status", "cmdline", "stat"],
-        "无权主体不应看到 fd"
+        vec!["status", "cmdline", "stat", "comm"],
+        "无权主体不应看到 fd，但 comm 仍应列出"
     );
 
     let same = dir_names(&fs, &pid_name, SubjectId::new(0x3333));
-    assert_eq!(same, vec!["status", "cmdline", "stat", "fd"]);
+    assert_eq!(same, vec!["status", "cmdline", "stat", "fd", "comm"]);
 
     // 经 inode 号还原的目录拿不到打开主体，必须失败关闭而不是默认放行。
     let restored = fs
@@ -129,7 +130,7 @@ fn pid_dir_hides_fd_for_foreign_subject() {
         names.push(name);
         offset = next;
     }
-    assert_eq!(names, vec!["status", "cmdline", "stat"]);
+    assert_eq!(names, vec!["status", "cmdline", "stat", "comm"]);
 }
 
 #[test]

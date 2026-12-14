@@ -109,7 +109,7 @@ fn pid_directory_and_children_are_generated_from_process_table() {
     assert_eq!(pid_dir.node_id(), pid_node_id(pid, 0));
 
     let children = dir_names(&fs, &pid_name);
-    assert_eq!(children, vec!["status", "cmdline", "stat", "fd"]);
+    assert_eq!(children, vec!["status", "cmdline", "stat", "fd", "comm"]);
 
     let status = open(&fs, &format!("{pid}/status"));
     assert_eq!(status.node_id(), pid_node_id(pid, 1));
@@ -119,6 +119,11 @@ fn pid_directory_and_children_are_generated_from_process_table() {
         status_text.contains(&format!("Pid:\t{pid}")),
         "{status_text}"
     );
+
+    // PF-7: /proc/<pid>/comm 读当前 comm + '\n'，节点号 5 段.
+    let comm = open(&fs, &format!("{pid}/comm"));
+    assert_eq!(comm.node_id(), pid_node_id(pid, 5));
+    assert_eq!(read_text(comm.as_ref()), "pf3-proc\n");
     assert!(
         status_text.contains("State:\tS (sleeping)"),
         "State 应来自 ProcessState::Blocked，而不是固定 R: {status_text}"

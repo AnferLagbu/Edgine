@@ -54,6 +54,9 @@ pub mod syscall;
 /// 整数位级转换助手 (functions 层副本; 与 privileged/lib/intcast.rs 同构)
 pub mod intcast;
 
+/// 通用文本处理单源（`comm` 15 字节折叠；proc 与 fs 共用，避免成环）
+pub mod text;
+
 /// TD-08: functions 层统一错误 (单一来源, SocketError/UnixSocketError 共享)
 pub mod error;
 

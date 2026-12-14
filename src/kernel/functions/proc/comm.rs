@@ -1,37 +1,19 @@
 #![deny(unsafe_code)]
 //! @SAFE: 本文件不含 unsafe 代码。所有 unsafe 操作已委托至 privileged API。
-//! 进程 `comm`（`/proc/<pid>/status` 的 `Name`）折叠规则单源。
+//! 进程 `comm`（`/proc/<pid>/status` 的 `Name`）折叠规则的 proc 侧入口。
 //!
 //! Linux 的 `comm` 由三处共同决定，本文件给出同一套折叠口径：
 //! - 装载 / `execve`：取被装载可执行文件的 basename；
 //! - `prctl(PR_SET_NAME)`：覆盖为调用方给出的字符串；
 //! - 三者都按 `TASK_COMM_LEN - 1`（15 字节）截断。
 //!
+//! 纯折叠实现单源在 [`crate::functions::text`]：procfs 写 `comm` 也需要同一
+//! 规则，放这里会让 `fs` 反向依赖 `proc`（`proc → fs` 已存在，会成环）。
+//!
 //! 本模块只做纯字符串折叠，不接触进程表；写进程表由
 //! `privileged::proc::api::user_proc_set_name` 完成。
 
-/// Linux `TASK_COMM_LEN - 1`：`comm` 最长 15 字节。
-pub const COMM_MAX: usize = 15;
-
-/// 把任意名字折成 `comm`：遇到 NUL 截止，按 UTF-8 字符边界截到 15 字节。
-///
-/// 按字符而不是按字节切断，避免把一个多字节字符截成半个；这与内核按字节
-/// 截断不完全等价，但保证输出始终是合法 UTF-8（本项目 `Process::name` 是
-/// `String`，不能存半个码点）。
-#[must_use]
-pub fn sanitize_comm(name: &str) -> alloc::string::String {
-    let mut out = alloc::string::String::new();
-    for ch in name.chars() {
-        if ch == '\0' {
-            break;
-        }
-        if out.len() + ch.len_utf8() > COMM_MAX {
-            break;
-        }
-        out.push(ch);
-    }
-    out
-}
+pub use crate::functions::text::{COMM_MAX, sanitize_comm};
 
 /// 从可执行路径取 basename 并折成 `comm`。
 ///

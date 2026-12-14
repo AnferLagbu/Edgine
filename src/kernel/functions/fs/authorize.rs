@@ -42,7 +42,7 @@ const SYSTEM_DOMAIN: u16 = 0;
 const CAP_SYS_ADMIN: u64 = 0x01;
 
 pub use crate::privileged::sgeg::capability::{
-    FS_CAP_CHOWN, FS_CAP_EXECUTE, FS_CAP_READ, FS_CAP_WRITE,
+    FS_CAP_CHOWN, FS_CAP_EXECUTE, FS_CAP_READ, FS_CAP_WRITE, SYSTEM_CAP_UTS_SETNAME,
 };
 
 /// 要求主体具备 SYSTEM 域 `CAP_SYS_ADMIN`
@@ -51,6 +51,19 @@ pub use crate::privileged::sgeg::capability::{
 /// 主体缺少该能力时返回 `PermissionDenied`.
 pub fn require_system_admin(subject: SubjectId) -> Result<(), KernelError> {
     if pwm_api::pwm_has_capability(subject.raw(), SYSTEM_DOMAIN, CAP_SYS_ADMIN) {
+        Ok(())
+    } else {
+        Err(KernelError::PermissionDenied)
+    }
+}
+
+/// 要求主体具备 SYSTEM 域 UTS 名称设置能力（`sethostname` / `setdomainname`
+/// 同门；procfs `/sys/kernel/hostname|domainname` 写入复用本门）.
+///
+/// # Errors
+/// 主体缺少该能力时返回 `PermissionDenied`.
+pub fn require_uts_setname(subject: SubjectId) -> Result<(), KernelError> {
+    if pwm_api::pwm_has_capability(subject.raw(), SYSTEM_DOMAIN, SYSTEM_CAP_UTS_SETNAME) {
         Ok(())
     } else {
         Err(KernelError::PermissionDenied)

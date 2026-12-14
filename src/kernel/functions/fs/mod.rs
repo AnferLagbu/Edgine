@@ -66,6 +66,8 @@ pub mod procfs;
 pub mod procfs_core;
 /// procfs 的 VFS 适配层（FileSystem / Inode / 静态节点表）
 pub mod procfs_vfs;
+/// procfs 写后端（PF-7：comm / hostname / domainname）
+pub mod procfs_write;
 pub mod ramfs;
 /// ramfs 核心实现 (RamFsData / RamFsFileSystem / ramfs_fs)
 pub mod ramfs_core;

@@ -3359,16 +3359,17 @@ fn musl_dlopen_probe() {
     }
 }
 
-/// PF-5: `/proc` 用户态端到端探针.
+/// PF-5 / PF-7: `/proc` 用户态端到端探针.
 ///
 /// 覆盖生产 `proc_mount()` 挂上的真实 `/proc`：目录枚举、`version` /
-/// `cpuinfo` / `mounts` 静态文本、当前进程 `status` / `cmdline` / `fd`，
-/// 以及只读与不存在两条负控制。跨主体 `cmdline` / `fd` 的权限门由 PF-4
-/// host 用例覆盖 —— 启动期只有一个 bootstrap 主体，无法在此制造第二主体。
+/// `cpuinfo` / `mounts` 静态文本、当前进程 `status` / `cmdline` / `fd` /
+/// `comm`，只读与不存在两条负控制，以及 PF-7 三个可写节点的真实读写
+/// （写完恢复原值，避免污染后续探针）。跨主体 `cmdline` / `fd` 的权限门由
+/// PF-4 host 用例覆盖 —— 启动期只有一个 bootstrap 主体，无法在此制造第二主体。
 fn procfs_probe() {
     match procfs_probe_inner() {
         Ok(()) => line(|w| {
-            w.s("[PROCFS] PASS: ls+version+cpuinfo+mounts+status+cmdline+fd+neg");
+            w.s("[PROCFS] PASS: ls+version+cpuinfo+mounts+status+cmdline+fd+neg+writable");
         }),
         Err((tag, rc)) => line(|w| {
             w.s("[PROCFS] FAIL: ").s(tag).s(" rc=").d(i64::from(rc));
@@ -3497,6 +3498,93 @@ fn procfs_probe_inner() -> Result<(), (&'static str, i32)> {
         return Err(("missing-errno", missing));
     }
 
+    // 10-12. PF-7 三个可写节点的真实读写（拆出以控制单函数长度）.
+    procfs_probe_writable(pid_i, &status_path, &mut buf)?;
+
+    Ok(())
+}
+
+/// PF-7：`/proc/<pid>/comm` 与 `/proc/sys/kernel/{hostname,domainname}`
+/// 的读初值 → 写 → 读回 → 恢复原值。`O_TRUNC` 与 shell 的 `>` 同形。
+fn procfs_probe_writable(
+    pid_i: i64,
+    status_path: &[u8],
+    buf: &mut [u8],
+) -> Result<(), (&'static str, i32)> {
+    // 10. `/proc/<pid>/comm`：读初值 → 写 `pf7-comm` → 读回 → status
+    // 的 `Name` 同步 → 恢复 `init-test`。
+    let comm_path = procfs_pid_path(pid_i, b"/comm\0");
+    let n = procfs_read(&comm_path, buf, "read-comm")?;
+    if n != 10 || &buf[..n] != b"init-test\n" {
+        return Err(("comm-initial", i32::try_from(n).unwrap_or(-1)));
+    }
+    procfs_write_exact(&comm_path, b"pf7-comm\n", "write-comm")?;
+    let n = procfs_read(&comm_path, buf, "read-comm-after")?;
+    if n != 9 || &buf[..n] != b"pf7-comm\n" {
+        return Err(("comm-write-roundtrip", i32::try_from(n).unwrap_or(-1)));
+    }
+    let n = procfs_read(status_path, buf, "read-status-after-comm")?;
+    if !lc1c_contains(&buf[..n], b"Name:\tpf7-comm") {
+        return Err(("comm-status-sync", 0));
+    }
+    procfs_write_exact(&comm_path, b"init-test\n", "restore-comm")?;
+    let n = procfs_read(&comm_path, buf, "read-comm-restored")?;
+    if n != 10 || &buf[..n] != b"init-test\n" {
+        return Err(("comm-restore", i32::try_from(n).unwrap_or(-1)));
+    }
+
+    // 11. `/proc/sys/kernel/hostname`：读旧值 → 写 → 读回 → 恢复.
+    // 恢复原值，避免影响后续 `uname` / 网络探针。
+    let mut old_name = [0u8; 128];
+    let old_n = procfs_read(
+        b"/proc/sys/kernel/hostname\0",
+        &mut old_name,
+        "read-hostname",
+    )?;
+    if old_n == 0 || old_name[old_n - 1] != b'\n' {
+        return Err(("hostname-shape", i32::try_from(old_n).unwrap_or(-1)));
+    }
+    procfs_write_exact(
+        b"/proc/sys/kernel/hostname\0",
+        b"pf7-host\n",
+        "write-hostname",
+    )?;
+    let n = procfs_read(b"/proc/sys/kernel/hostname\0", buf, "read-hostname-after")?;
+    if n != 9 || &buf[..n] != b"pf7-host\n" {
+        return Err(("hostname-roundtrip", i32::try_from(n).unwrap_or(-1)));
+    }
+    procfs_write_exact(
+        b"/proc/sys/kernel/hostname\0",
+        &old_name[..old_n],
+        "restore-hostname",
+    )?;
+
+    // 12. `/proc/sys/kernel/domainname`：同上；默认空域名读作 "\n".
+    let mut old_domain = [0u8; 128];
+    let old_n = procfs_read(
+        b"/proc/sys/kernel/domainname\0",
+        &mut old_domain,
+        "read-domainname",
+    )?;
+    procfs_write_exact(
+        b"/proc/sys/kernel/domainname\0",
+        b"pf7.dom\n",
+        "write-domainname",
+    )?;
+    let n = procfs_read(
+        b"/proc/sys/kernel/domainname\0",
+        buf,
+        "read-domainname-after",
+    )?;
+    if n != 8 || &buf[..n] != b"pf7.dom\n" {
+        return Err(("domainname-roundtrip", i32::try_from(n).unwrap_or(-1)));
+    }
+    procfs_write_exact(
+        b"/proc/sys/kernel/domainname\0",
+        &old_domain[..old_n],
+        "restore-domainname",
+    )?;
+
     Ok(())
 }
 
@@ -3516,6 +3604,27 @@ fn procfs_read(
         return Err((tag, n));
     }
     usize::try_from(n).map_err(|_| (tag, n))
+}
+
+/// PF-7：以 `O_WRONLY|O_TRUNC` 打开可写 procfs 节点，写入并校验返回字节数.
+fn procfs_write_exact(
+    path: &[u8],
+    data: &[u8],
+    tag: &'static str,
+) -> Result<(), (&'static str, i32)> {
+    let fd = fs_open(path, O_WRONLY | O_TRUNC, 0);
+    if fd < 0 {
+        return Err((tag, fd));
+    }
+    let n = fs_write(fd, data);
+    let _ = fs_close(fd);
+    if n < 0 {
+        return Err((tag, n));
+    }
+    if usize::try_from(n).ok() != Some(data.len()) {
+        return Err((tag, n));
+    }
+    Ok(())
 }
 
 /// 拼 `/proc/<pid><suffix>`，suffix 需自带 NUL.

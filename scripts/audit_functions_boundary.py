@@ -391,6 +391,10 @@ def check_functions_inter_module_deps():
         ('ipc', 'proc'),
         # fs 依赖 sgeg 是合理的 (权限检查)
         ('fs', 'sgeg'),
+        # fs 依赖 text 是合理的 (procfs 写 /proc/<pid>/comm 复用 15 字节折叠单源)
+        ('fs', 'text'),
+        # proc 依赖 text 是合理的 (装载 / PR_SET_NAME 的 comm 折叠单源)
+        ('proc', 'text'),
         # driver 依赖 mm 是合理的 (DMA 映射)
         ('driver', 'mm'),
         # driver 依赖 config 是合理的

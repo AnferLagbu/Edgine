@@ -1,6 +1,6 @@
 # procfs VFS 挂载工程
 
-> `procfs` 已有条目表与文本渲染实现，但缺 `FileSystem` 适配、注册和生命周期接线；本计划把它接成可真实 `mount("procfs")` 的只读 `/proc`，不追求 Linux procfs 全量语义。
+> `procfs` 已有条目表与文本渲染实现，但缺 `FileSystem` 适配、注册和生命周期接线；本计划把它接成可真实 `mount("procfs")` 的 `/proc`，默认只读，仅 PF-7 白名单三个节点可写，不追求 Linux procfs 全量语义。
 
 ## 工程计划 PF: procfs VFS 只读挂载
 
@@ -38,9 +38,9 @@
   - 方案：复用当前 `(name, type, inode, next_offset)` 目录游标契约；静态树用固定节点号，动态 PID 条目用 `pid + 子项` 编码。
   - 状态：[X]
 
-- **G3：只读语义**
-  - 描述：procfs 文件不可写、不可创建、不可删除、不可重命名；写入返回 `ReadOnlyFilesystem` 或 `NotSupported`，不能静默成功。
-  - 方案：`FileSystem` 的写操作与 `Inode::write` 显式返回错误；`stat` 使用只读权限位；不实现 `mkdir` / `unlink` / `rename`。
+- **G3：只读语义与写白名单**
+  - 描述：procfs 默认为只读；PF-7 起仅 `/proc/<pid>/comm`、`/proc/sys/kernel/hostname`、`/proc/sys/kernel/domainname` 三个有真实后端的节点可写，其余写入、创建、删除、重命名仍返回错误，不能静默成功。
+  - 方案：`FileSystem` 的非白名单写操作与 `Inode::write` 显式返回错误；可写节点 `stat` 使用 0644，只读节点保持 0444；不实现 `mkdir` / `unlink` / `rename`。
   - 状态：[X]
 
 - **G4：进程可观测面**
@@ -195,16 +195,25 @@
   - 方案：新增 `functions/proc/comm.rs`（纯字符串折叠单源）：`sanitize_comm` 遇 NUL 截止、按 UTF-8 字符边界截到 15 字节；`comm_from_path` 取最后一个 `/` 后的 basename。`privileged::proc::api::user_proc_set_name` 只做进程表写入。`load_init_elf` 在进入用户态前按装载路径设置 PID1 的 comm；`execve` 成功返回后按实际装载文件设置当前 PID 的 comm（wasm 取 `/bin/wasmrun` 而非模块路径）；`PR_SET_NAME` 改用同一折叠函数，不再把 NUL 存进 `Process::name`。`user_proc_set_name` 在进程表→`name` 上新增 1 个取锁点，已按 `audit_deadlock_matrix` 登记到 `scripts/lock_order_static.baseline.json`；该路径只取进程表后取单个字段锁，不嵌套其他锁。新增 `comm` 单测 3 例；`init-test` 的 `/proc/<pid>/status` 探针从“只验字段形状”升级为钉 `Name:\tinit-test`。七门槛：双架构构建 6/6、host 测试 1894 通过 0 失败、内核 host 单测 12 + 846 + 771 通过 0 失败、独立 QEMU 2/2（双架构 `[PROCFS]` 探针含 `Name:\tinit-test` 钉值）、`audit full` `AUDIT3_RC=0`、双架构 rustdoc 通过。
   - 状态：[X]
 
+- **PF-7 收口记录（写模型白名单）**
+  - 描述：procfs 从“整体只读”收敛为“默认只读 + 节点级写白名单”。本批只开三个有真实后端的节点：`/proc/<pid>/comm` 写目标进程 `Process::name`，`/proc/sys/kernel/hostname` / `domainname` 写当前进程 UTS namespace。`/sys/kernel` 目录（节点号 32）与两个 0644 文件（33/34）加入静态树，静态表从 20 项扩到 23 项；`comm` 为动态子项 `sub=5`，PID 目录枚举会列出它，但 `fd` 仍只对有权限主体可见。
+  - 方案：不给 `ProcfsNode` 增加 `writable` 字段，改用 `WRITABLE_STATIC_KEYS` 按 `read_key` 匹配，避免 20 多个 `node(...)` 构造点逐个改动且漏改。新增 `functions/fs/procfs_write.rs`：`write_comm` 按 Linux 语义“单次写入含换行最多 15 字节、去掉末尾一个 `\n`、同主体或系统特权”，超长返回 `EINVAL`；`write_uts_name` 复用 `authorize::require_uts_setname` 的 SYSTEM 域 `CAP_UTS_SETNAME` 门，去换行后最多 64 字节，经 `uts_current()` 写 `set_nodename` / `set_domainname`。`Inode::write` 按节点分发，`fs_open` 仅对白名单节点放行写意图（`O_TRUNC` 对可写节点按空操作放行，兼容 shell `>`）；`stat` 把可写节点暴露为 0644。读侧新增 `comm` 与两个 UTS 名称（值 + `\n`）。
+  - 依赖边界：`comm` 15 字节折叠单源移到 `functions/text.rs`，`proc/comm.rs` 只 re-export，避免 `fs → proc` 与既有的 `proc → fs` 成环；`audit_functions_boundary.py` 登记 `fs → text` / `proc → text` 两条合理边。`procfs_write` 的 `name` 与 `procfs_core` 的 `comm` 读共新增 2 个取锁点，锁基线更新为未分类 891 / 分类 530 / 取锁点 1421；只取目标进程 `name` 字段锁，不嵌套其他锁。
+  - 测试：内核 host 新增 9 例（`text` 2、`procfs_write` 5、`procfs_vfs` 2），覆盖折叠、超长、权限、`O_TRUNC`、写回读与 readdir；host-tests 新增 `procfs_vfs_pf7_test.rs` 2 例，并同步 PF-2 / PF-3 / PF-4 的静态树、子项与权限门期望。`init-test` 的 `procfs_probe` 增加真实读写：写 `comm` 后校验 `/status` 的 `Name` 同步并恢复 `init-test`；写 hostname / domainname 后读回并恢复原值，避免污染后续 `uname` / 网络探针。
+  - 七门槛（最终代码）：双架构构建 6/6；host 测试 1896 通过 0 失败；内核 host 单测 12 + 855 + 771 = 1638 通过 0 失败；独立 QEMU 2/2，双架构 `[PROCFS] PASS: ...+writable` 且无 `[PROCFS] FAIL`；`audit full` 退出码 0（UEFI 等待上限 90s，判据未改）；双架构 rustdoc 0 错误。
+  - 边界：非白名单节点写仍 `EROFS`，`fs_write` 句柄级入口与显式 `truncate` 仍 `EROFS`；PF-8 才把“无写 handler”的 errno 从 `EROFS` 对齐到 `EIO`。`sethostname` 系统调用当前仍按 `len > 63` 拒绝，procfs 按 Linux `MAXHOSTNAMELEN` 允许 64，两者待后续对齐（本批未改 syscall 语义）。`Process::name` 是 UTF-8 `String`，非 UTF-8 的 `comm` 写入按替换字符折叠，不保证与 Linux 原始字节完全一致。
+  - 状态：[X]
+
 ### 决策记录
 
 - **DECISION-PF-001：静态表与动态 PID 分离**
   - 描述：`PROCFS_MAX_ENTRIES` 只承载静态节点，PID 节点不占表。
-  - 方案：静态 20 项，余量 12；PID 节点按进程表动态生成。这样不把 `MAX_PROCESSES=256` 引入固定表，也不需要在 exit 时清理表槽。
+  - 方案：静态 23 项（PF-2 时 20 项，PF-7 增 `/sys/kernel` 三项），余量 9；PID 节点按进程表动态生成。这样不把 `MAX_PROCESSES=256` 引入固定表，也不需要在 exit 时清理表槽。
   - 状态：[X]
 
 - **DECISION-PF-002：节点号编码**
-  - 描述：静态节点使用 1-31 固定号，动态 PID 节点使用 `0x8000_0000 | (pid << 4) | sub`。
-  - 方案：`sub=0` 为 PID 目录，`1..=4` 分别为 `status` / `cmdline` / `stat` / `fd`；PID 上限由 `MAX_PROCESSES=256` 约束，编码不溢出。`node_id` 同时作为 `d_ino`，不随表顺序变化；PID 复用由打开时捕获的 `create_time` 防止旧 fd 串到新进程。
+  - 描述：静态节点使用 1–34 固定号，动态 PID 节点使用 `0x8000_0000 | (pid << 4) | sub`。
+  - 方案：静态节点 1–34 固定号（PF-7 起用到 32–34）；动态编码 `sub=0` 为 PID 目录，`1..=5` 分别为 `status` / `cmdline` / `stat` / `fd` / `comm`；PID 上限由 `MAX_PROCESSES=256` 约束，编码不溢出。`node_id` 同时作为 `d_ino`，不随表顺序变化；PID 复用由打开时捕获的 `create_time` 防止旧 fd 串到新进程。
   - 状态：[X]
 
 - **DECISION-PF-003：重复挂载幂等**
@@ -214,7 +223,7 @@
 
 - **DECISION-PF-004：错误码与只读**
   - 描述：静态读取与进程读取必须保留语义，不能把 `ENOENT` 折叠成 `EIO`；只读操作不能静默成功。
-  - 方案：新增保留 errno 的读取入口；写、创建、删除、重命名统一 `ReadOnlyFilesystem`；进程不存在用 `NoSuchProcess` / `FileNotFound`，权限不足用 `PermissionDenied`。
+  - 方案：新增保留 errno 的读取入口；非白名单写、创建、删除、重命名统一 `ReadOnlyFilesystem`，白名单节点由 `procfs_write` 返回真实成功或 `EINVAL` / `PermissionDenied`；进程不存在用 `NoSuchProcess` / `FileNotFound`，权限不足用 `PermissionDenied`。
   - 状态：[X]
 
 - **DECISION-PF-005：真实性优先于 Linux 外观**
@@ -229,5 +238,6 @@
 - 2026-12-13：PF-2 收口。静态树补齐 20 项，`ProcfsEntry` 改为父子模型；`/proc/mounts` 接真实 VFS 挂载表；`version` / `cpuinfo` / `uptime` / `stat` / `sys/cpu` 去除写死机器信息；新增 PF-2 host 用例；七门槛全绿。
 - 2026-12-13：PF-3 收口。`/proc/<pid>` 目录与 `status` / `cmdline` / `stat` / `fd` 按进程表动态生成，退出后消失；`ProcfsInode` 捕获 `create_time` 防 PID 复用串读；删除 `add_process` / `remove_process` 死接口；新增 PF-3 host 3 例与代际失配内核单测；七门槛全绿。
 - 2026-12-13：PF-4 收口。`cmdline` / `fd` 只允许同主体或系统特权读取，异主体 `PermissionDenied`；PID 目录对无权主体隐藏 `fd`；`stat` 动态节点按目标进程主体填 uid/gid；`chmod` / `chown` 统一 EROFS；修复 PID 目录节点号无法还原的 `sub=0` 解码缺陷；新增 PF-4 host 4 例；七门槛全绿（UEFI 等待上限按本机慢启动放宽到 90s，判据未改）。
+- 2026-12-14：PF-7 收口（写模型白名单）。静态树扩到 23 项，新增 `/sys/kernel/{hostname,domainname}`（0644）与动态 `comm`（`sub=5`）；新增 `functions/fs/procfs_write.rs` 三个真实写后端，`fs_open` 仅对白名单放行写意图且 `O_TRUNC` 兼容 shell `>`；`comm` 折叠单源移到 `functions/text.rs`，避免 `fs ↔ proc` 循环依赖；`init-test` 探针真实写入并恢复 comm / hostname / domainname。七门槛全绿。
 - 2026-12-14：PF-6 收口（comm 生命周期）。新增 `functions/proc/comm.rs` 统一 15 字节折叠；装载按路径 basename 设置 PID1 comm，`execve` 成功后重置当前 PID comm，`PR_SET_NAME` 复用同一折叠；`init-test` 探针对 `Name:` 从形状校验升级为钉值；顺带修复 `cmdline` 只剩一个 NUL 的渲染结果。
 - 2026-12-13：PF-5 收口。生产 `init` 在 `/dev` 之后挂载 `/proc` 并自证 `/proc/version`；`init-test` 新增无条件 `procfs_probe()` 覆盖目录枚举、静态文本、当前进程 `status`/`cmdline`/`fd` 与 EROFS/ENOENT 负控制；`qemu_boot_test.sh` 双架构把 `[PROCFS]` 标记纳入 fail-closed；同步修正切根后 `/proc/mounts` 的视图路径，并把生产 init 的 `/proc` 挂载纳入 x86_64 AHCI 与 aarch64 EGFS 生产启动腿；更新 `ref-naming`、`linux-compat-maintenance`、`console-tty` 与工程线依赖状态；七门槛全绿。
