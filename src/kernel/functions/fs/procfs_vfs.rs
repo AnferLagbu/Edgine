@@ -8,12 +8,13 @@
 //! `/proc/sys/kernel/hostname`、`/proc/sys/kernel/domainname` 三个节点有真实
 //! 后端，其余节点仍拒绝写入，不存在“可写但写不进去”的假接口。
 //!
-//! PF-3 边界：`/proc/<pid>`、`/<pid>/status|cmdline|stat|fd|comm` 已按进程表
-//! 动态生成；节点号高位编码 PID 与子项，`ProcfsInode` 在打开时捕获
+//! PF-3 边界：`/proc/<pid>`、`/<pid>/status|cmdline|stat|fd|comm|limits` 已按
+//! 进程表动态生成；节点号高位编码 PID 与子项，`ProcfsInode` 在打开时捕获
 //! `proc_get_create_time`，旧 fd 遇到进程退出或 PID 复用时返回
 //! `NoSuchProcess`。PF-4 权限门已接：`cmdline` / `fd` 只允许同主体或
 //! 系统特权主体读取，PID 目录对无权主体不列出 `fd`；`stat` 的 uid/gid
-//! 按目标进程主体解析。
+//! 按目标进程主体解析。PF-9 增加 `/proc/self` 符号链接（`readlink` 返回
+//! 当前 PID，`self/<子项>` 解析到当前 PID）与只读 `limits` 条目。
 
 #![deny(unsafe_code)]
 #![deny(missing_docs)]
@@ -23,6 +24,7 @@ use core::sync::atomic::{AtomicBool, Ordering};
 
 use super::inode::Inode;
 use super::procfs_core::{PROCFS_DATA, ProcfsData};
+use super::vfs_manager::VFS_MANAGER;
 use super::vfs_types::{
     FileSystem, KernelError, KernelResult, SubjectId, VfsDirEntry, VfsFileType, VfsOpenFlags,
     VfsSeekWhence, VfsStat,
@@ -30,7 +32,7 @@ use super::vfs_types::{
 use super::{authorize, subject};
 use crate::privileged::proc::MAX_PROCESSES;
 use crate::privileged::proc::api::{
-    proc_get_create_time, proc_scan_pids, process_get_pwm, process_with,
+    proc_get_create_time, proc_scan_pids, process_get_current_pid, process_get_pwm, process_with,
 };
 
 /// 单次渲染上限 — 动态 proc 文件按需渲染到该长度后再按 `offset` 切片.
@@ -56,9 +58,14 @@ const PID_SUB_STAT: u8 = 3;
 const PID_SUB_FD: u8 = 4;
 /// PF-7 新增：`comm` 可读可写（写入限制同 `cmdline` 的敏感级别）
 const PID_SUB_COMM: u8 = 5;
+/// PF-9 新增：`limits` 只读，直接渲染目标进程的真实 `RlimitTable`.
+const PID_SUB_LIMITS: u8 = 6;
 
 /// PID 目录固定子项名，顺序与 `sub` 编号一致
-const PID_SUB_NAMES: [&str; 5] = ["status", "cmdline", "stat", "fd", "comm"];
+const PID_SUB_NAMES: [&str; 6] = ["status", "cmdline", "stat", "fd", "comm", "limits"];
+
+/// PF-9：`/proc/self` 静态符号链接节点号；目标在读取时解析为当前 PID.
+const PROC_SELF_NODE: u32 = 35;
 
 /// 静态可写节点白名单（按 `read_key` 匹配）
 ///
@@ -109,15 +116,15 @@ const fn pid_node_id(pid: u32, sub: u8) -> u32 {
 
 /// 从动态节点号还原 `(pid, sub)`；静态节点号返回 `None`.
 ///
-/// `sub=0` 是 PID 目录本身，`1..=5` 是 `status` / `cmdline` / `stat` / `fd` /
-/// `comm`；两者都必须能还原，否则 `fs_resolve_path` 给出的目录节点号将无法再打开。
+/// `sub=0` 是 PID 目录本身，`1..=6` 是 `status` / `cmdline` / `stat` / `fd` /
+/// `comm` / `limits`；两者都必须能还原，否则 `fs_resolve_path` 给出的目录节点号将无法再打开。
 fn decode_pid_node_id(id: u32) -> Option<(u32, u8)> {
     if id & PID_NODE_FLAG == 0 {
         return None;
     }
     let pid = (id >> PID_NODE_PID_SHIFT) & 0x07FF_FFFF;
     let sub = (id & PID_NODE_SUB_MASK) as u8;
-    if pid == 0 || pid as usize >= MAX_PROCESSES || sub > PID_SUB_COMM {
+    if pid == 0 || pid as usize >= MAX_PROCESSES || sub > PID_SUB_LIMITS {
         return None;
     }
     Some((pid, sub))
@@ -186,6 +193,8 @@ enum ProcfsNodeKind {
     Dir,
     /// 只读文件
     File,
+    /// 符号链接（PF-9：`/proc/self`）
+    Symlink,
 }
 
 impl ProcfsNodeKind {
@@ -194,6 +203,7 @@ impl ProcfsNodeKind {
         match self {
             Self::Dir => VfsFileType::Dir,
             Self::File => VfsFileType::File,
+            Self::Symlink => VfsFileType::Symlink,
         }
     }
 }
@@ -231,10 +241,10 @@ const fn node(
 
 /// PF-2 静态节点表 — 节点号沿用 PF-0 的固定编号，不随数组下标变化.
 ///
-/// 23 项静态树：根、`/sys`、`/fs`、`/sys/klog`、`/sys/kernel` 五个目录，加
-/// 18 个文件。数组顺序按节点号递增；`readdir` 通过 `parent` 过滤直接子项，
-/// 因此顺序天然稳定，不需要另建索引。
-static STATIC_NODES: [ProcfsNode; 23] = [
+/// 24 项静态树：根、`/sys`、`/fs`、`/sys/klog`、`/sys/kernel` 五个目录，18
+/// 个文件，加 PF-9 的 `/proc/self` 符号链接。数组顺序按节点号递增；`readdir`
+/// 通过 `parent` 过滤直接子项，因此顺序天然稳定，不需要另建索引。
+static STATIC_NODES: [ProcfsNode; 24] = [
     node(PROCFS_ROOT_NODE, 0, "", ProcfsNodeKind::Dir, None),
     node(2, PROCFS_ROOT_NODE, "sys", ProcfsNodeKind::Dir, None),
     node(3, PROCFS_ROOT_NODE, "fs", ProcfsNodeKind::Dir, None),
@@ -330,6 +340,13 @@ static STATIC_NODES: [ProcfsNode; 23] = [
         ProcfsNodeKind::File,
         Some("sys/kernel/domainname"),
     ),
+    node(
+        PROC_SELF_NODE,
+        PROCFS_ROOT_NODE,
+        "self",
+        ProcfsNodeKind::Symlink,
+        None,
+    ),
 ];
 
 /// 按节点号查找静态节点
@@ -375,10 +392,23 @@ fn find_node(path: &str) -> Option<&'static ProcfsNode> {
     node_by_id(current)
 }
 
+/// 把 PID 子项名映射为 `sub` 编号；未知名称返回 `None`.
+fn pid_sub_for_name(name: &str) -> Option<u8> {
+    match name {
+        "status" => Some(PID_SUB_STATUS),
+        "cmdline" => Some(PID_SUB_CMDLINE),
+        "stat" => Some(PID_SUB_STAT),
+        "fd" => Some(PID_SUB_FD),
+        "comm" => Some(PID_SUB_COMM),
+        "limits" => Some(PID_SUB_LIMITS),
+        _ => None,
+    }
+}
+
 /// 把 VFS 相对路径解析为动态 PID 节点
 ///
-/// 只接受 `"<pid>"` 或 `"<pid>/status|cmdline|stat|fd|comm"`，PID 必须是进程表
-/// 容量内的非零十进制数；路径穿越与多级未知后缀一律拒绝。
+/// 只接受 `"<pid>"` 或 `"<pid>/status|cmdline|stat|fd|comm|limits"`，PID 必须是
+/// 进程表容量内的非零十进制数；路径穿越与多级未知后缀一律拒绝。
 fn parse_pid_path(path: &str) -> Option<ProcfsNodeRef> {
     let trimmed = path.strip_prefix('/').unwrap_or(path);
     let mut parts = trimmed.split('/');
@@ -393,18 +423,29 @@ fn parse_pid_path(path: &str) -> Option<ProcfsNodeRef> {
     match (parts.next(), parts.next()) {
         (None, None) => Some(ProcfsNodeRef::PidDir { pid }),
         (Some(name), None) => {
-            let sub = match name {
-                "status" => PID_SUB_STATUS,
-                "cmdline" => PID_SUB_CMDLINE,
-                "stat" => PID_SUB_STAT,
-                "fd" => PID_SUB_FD,
-                "comm" => PID_SUB_COMM,
-                _ => return None,
-            };
+            let sub = pid_sub_for_name(name)?;
             Some(ProcfsNodeRef::PidFile { pid, sub })
         }
         _ => None,
     }
+}
+
+/// 把 `/proc/self/<子项>` 解析为当前 PID 的动态子项.
+///
+/// `/proc/self` 自身由静态符号链接节点承接；这里只处理它的子路径。目标在
+/// 每次解析时读取当前 PID，因此同一个路径在不同进程里指向不同节点。
+fn parse_self_path(path: &str) -> Option<ProcfsNodeRef> {
+    let trimmed = path.strip_prefix('/').unwrap_or(path);
+    let rest = trimmed.strip_prefix("self/")?;
+    if rest.is_empty() || rest.contains('/') {
+        return None;
+    }
+    let sub = pid_sub_for_name(rest)?;
+    let pid = process_get_current_pid();
+    if pid == 0 || pid as usize >= MAX_PROCESSES {
+        return None;
+    }
+    Some(ProcfsNodeRef::PidFile { pid, sub })
 }
 
 /// 解析静态或动态节点；动态节点在解析时校验进程是否仍在表内.
@@ -415,7 +456,9 @@ fn resolve_node(path: &str) -> KernelResult<(ProcfsNodeRef, u64)> {
     if let Some(node) = find_node(path) {
         return Ok((ProcfsNodeRef::Static(node), 0));
     }
-    let node = parse_pid_path(path).ok_or(KernelError::FileNotFound)?;
+    let node = parse_pid_path(path)
+        .or_else(|| parse_self_path(path))
+        .ok_or(KernelError::FileNotFound)?;
     let pid = node.pid().ok_or(KernelError::FileNotFound)?;
     let create_time = proc_get_create_time(pid);
     if create_time == 0 && process_with(pid, |_| ()).is_none() {
@@ -437,6 +480,7 @@ fn stat_for(node: ProcfsNodeRef) -> VfsStat {
         // 与 open 的真实结果一致，避免出现“看起来能写、打开却 EROFS”的错觉。
         ProcfsNodeKind::File if node.writable() => (0o100_644, 0o644, VfsFileType::File),
         ProcfsNodeKind::File => (0o100_444, 0o444, VfsFileType::File),
+        ProcfsNodeKind::Symlink => (0o120_777, 0o777, VfsFileType::Symlink),
     };
     let owner_pwm = node.pid().and_then(process_get_pwm).unwrap_or(0);
     let (uid, gid) = if owner_pwm == 0 {
@@ -459,6 +503,19 @@ fn stat_for(node: ProcfsNodeRef) -> VfsStat {
         file_type: file_type.as_u8(),
         ..VfsStat::default()
     }
+}
+
+/// 把当前 PID 的十进制文本写入 `buf`，作为 `/proc/self` 的链接目标.
+///
+/// 不写尾部换行：Linux `readlink("/proc/self")` 返回的就是 PID 数字本身.
+fn current_pid_link(buf: &mut [u8]) -> KernelResult<usize> {
+    let pid = process_get_current_pid();
+    if pid == 0 {
+        return Err(KernelError::NoSuchProcess);
+    }
+    let mut pos = 0usize;
+    ProcfsData::write_u64(buf, &mut pos, u64::from(pid));
+    Ok(pos)
 }
 
 /// 从节点号还原静态或动态节点；动态节点需仍在进程表内.
@@ -630,6 +687,17 @@ impl Inode for ProcfsInode {
     fn stat(&self, _pwm: u64) -> KernelResult<VfsStat> {
         self.ensure_alive()?;
         Ok(stat_for(self.node))
+    }
+
+    fn readlink(&self, buf: &mut [u8]) -> KernelResult<usize> {
+        if self.node.kind() != ProcfsNodeKind::Symlink {
+            return Err(KernelError::InvalidArgument);
+        }
+        self.ensure_alive()?;
+        match self.node {
+            ProcfsNodeRef::Static(node) if node.id == PROC_SELF_NODE => current_pid_link(buf),
+            _ => Err(KernelError::NotSupported),
+        }
     }
 
     fn truncate(&self, _size: u64, _pwm: u64) -> KernelResult<()> {
@@ -890,6 +958,25 @@ impl FileSystem for ProcFs {
         Ok(stat_for(node))
     }
 
+    fn fs_readlink(&self, rel_path: &str, buf: &mut [u8]) -> KernelResult<usize> {
+        if !self.is_ready() {
+            return Err(KernelError::NotInitialized);
+        }
+        // `vfs_readlink` 传的是挂载后的完整路径（如 `/proc/self`）；其他
+        // FileSystem 入口拿相对路径。先按挂载表归一，再判断链接名.
+        let mut path = rel_path;
+        if rel_path.starts_with('/')
+            && let Some((mount_idx, _, _)) = VFS_MANAGER.resolve_mount_fs(rel_path)
+        {
+            path = VFS_MANAGER.get_relative_path(rel_path, mount_idx);
+        }
+        let path = path.strip_prefix('/').unwrap_or(path);
+        if path == "self" {
+            return current_pid_link(buf);
+        }
+        Err(KernelError::NotSupported)
+    }
+
     fn fs_chmod(&self, _rel_path: &str, _mode: u16, _subject: SubjectId) -> KernelResult<()> {
         Err(KernelError::PermissionDenied)
     }
@@ -1040,14 +1127,25 @@ mod tests {
             assert!(names.len() <= 32, "目录游标不得死循环");
         }
 
-        assert!(names.len() >= 10, "根下至少应有 2 个目录 + 8 个静态文件");
+        assert!(
+            names.len() >= 11,
+            "根下应有 2 个目录 + 8 个文件 + self 链接"
+        );
         assert_eq!(names[0].0, "sys");
         assert_eq!(names[0].1, VfsFileType::Dir);
         assert_eq!(names[0].2, 2);
         assert_eq!(names[1].0, "fs");
         assert_eq!(names[2].0, "current");
         assert_eq!(names[2].2, 16);
-        for (name, file_type, node_id) in &names[10..] {
+        assert_eq!(names[10].0, "self");
+        assert_eq!(names[10].1, VfsFileType::Symlink);
+        assert_eq!(names[10].2, PROC_SELF_NODE);
+        assert_eq!(
+            open(&fs, "self").stat(0).unwrap().mode,
+            0o120_777,
+            "/proc/self 应暴露符号链接权限"
+        );
+        for (name, file_type, node_id) in &names[11..] {
             assert!(
                 name.parse::<u32>().is_ok(),
                 "静态项之后的额外项必须是动态 PID 目录，实际 {name:?}"
@@ -1240,6 +1338,67 @@ mod tests {
         assert_eq!(
             inode.write(0, b"abcdefghijklmnop", 0).unwrap_err(),
             KernelError::InvalidArgument
+        );
+    }
+
+    #[test]
+    fn pf9_pid_limits_are_rendered_from_real_table() {
+        let fs = ProcFs::new();
+        assert!(fs.fs_mount("/proc").is_ok());
+        let proc =
+            crate::privileged::proc::TempProcess::install("pf9-limits").expect("临时进程安装失败");
+        let path = alloc::format!("{}/limits", proc.pid());
+
+        let dir = open(&fs, &alloc::format!("{}", proc.pid()));
+        let mut names = Vec::new();
+        for index in 0.. {
+            let (name, _, _, next) = dir.readdir(index).unwrap();
+            if next == 0 {
+                break;
+            }
+            names.push(name);
+        }
+        assert!(
+            names.iter().any(|name| name == "limits"),
+            "PID 目录应列出 limits，实际 {names:?}"
+        );
+
+        let inode = open(&fs, &path);
+        let mut buf = [0u8; 1024];
+        let mut out = Vec::new();
+        let mut offset = 0u64;
+        loop {
+            let n = inode.read(offset, &mut buf, 0).expect("limits 读取应成功");
+            if n == 0 {
+                break;
+            }
+            out.extend_from_slice(&buf[..n]);
+            offset += n as u64;
+        }
+        let text = alloc::string::String::from_utf8_lossy(&out);
+        assert!(
+            text.starts_with(
+                "Limit                     Soft Limit           Hard Limit           Units\n"
+            ),
+            "limits 表头不符: {text:?}"
+        );
+        let nofile = text
+            .lines()
+            .find(|line| line.starts_with("Max open files"))
+            .expect("缺少 NOFILE 行");
+        assert_eq!(
+            nofile.split_whitespace().collect::<Vec<_>>(),
+            ["Max", "open", "files", "32", "unlimited", "files"],
+            "NOFILE 软限制应来自默认表: {nofile:?}"
+        );
+        let stack = text
+            .lines()
+            .find(|line| line.starts_with("Max stack size"))
+            .expect("缺少 STACK 行");
+        assert_eq!(
+            stack.split_whitespace().collect::<Vec<_>>(),
+            ["Max", "stack", "size", "8388608", "unlimited", "bytes"],
+            "STACK 软限制应来自默认表: {stack:?}"
         );
     }
 

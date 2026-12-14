@@ -109,7 +109,10 @@ fn pid_directory_and_children_are_generated_from_process_table() {
     assert_eq!(pid_dir.node_id(), pid_node_id(pid, 0));
 
     let children = dir_names(&fs, &pid_name);
-    assert_eq!(children, vec!["status", "cmdline", "stat", "fd", "comm"]);
+    assert_eq!(
+        children,
+        vec!["status", "cmdline", "stat", "fd", "comm", "limits"]
+    );
 
     let status = open(&fs, &format!("{pid}/status"));
     assert_eq!(status.node_id(), pid_node_id(pid, 1));

@@ -106,11 +106,11 @@ impl ProcfsData {
     /// 挂载 `procfs` 并填充固定条目 (成功返回 0)
     ///
     /// 条目表只存单段名称与父节点号，不再把 `sys/cpu` 这类整串路径当成
-    /// 根目录项。23 个静态节点与 VFS 适配层的节点号保持一一对应；容量由
+    /// 根目录项。24 个静态节点与 VFS 适配层的节点号保持一一对应；容量由
     /// 编译期断言约束，超出 `PROCFS_MAX_ENTRIES` 无法通过构建。
     pub fn mount(&self, _path: &str) -> i32 {
         // 静态条目: (单段名称, 父节点号, 条目类型)
-        const STATIC_ENTRIES: [(&str, u32, u8); 23] = [
+        const STATIC_ENTRIES: [(&str, u32, u8); 24] = [
             ("", 0, 1),
             ("sys", 1, 1),
             ("fs", 1, 1),
@@ -135,6 +135,8 @@ impl ProcfsData {
             ("kernel", 2, 1),
             ("hostname", 32, 2),
             ("domainname", 32, 2),
+            // PF-9: /proc/self 符号链接（type=3 匹配 VFS Symlink）.
+            ("self", 1, 3),
         ];
         const _: () = assert!(STATIC_ENTRIES.len() <= PROCFS_MAX_ENTRIES);
 
@@ -152,7 +154,7 @@ impl ProcfsData {
             entry.used = true;
         }
 
-        self.entry_count.store(23, Ordering::SeqCst);
+        self.entry_count.store(24, Ordering::SeqCst);
 
         0
     }
@@ -267,7 +269,7 @@ impl ProcfsData {
     }
 
     /// 以十进制写入 `u64` (值为 0 时也写一位, 超出容量的部分截断)
-    fn write_u64(buf: &mut [u8], pos: &mut usize, val: u64) {
+    pub(super) fn write_u64(buf: &mut [u8], pos: &mut usize, val: u64) {
         if val == 0 && *pos < buf.len() {
             buf[*pos] = b'0';
             *pos += 1;
@@ -285,6 +287,37 @@ impl ProcfsData {
         let len = end - *pos;
         buf[*pos..end].copy_from_slice(&tmp[i..i + len]);
         *pos += len;
+    }
+
+    /// 十进制位数；`0` 计 1 位.
+    fn u64_dec_len(val: u64) -> usize {
+        let mut digits = 1usize;
+        let mut v = val;
+        while v >= 10 {
+            v /= 10;
+            digits += 1;
+        }
+        digits
+    }
+
+    /// 写入指定数量的空格，用于对齐 procfs 表格列.
+    fn write_pad(buf: &mut [u8], pos: &mut usize, count: usize) {
+        for _ in 0..count {
+            Self::write_str(buf, pos, " ");
+        }
+    }
+
+    /// 写 `limits` 的软/硬限制列：`infinity` 输出 `unlimited`，其余十进制，
+    /// 再用空格补齐到 `width` 列宽.
+    fn write_limit_value(buf: &mut [u8], pos: &mut usize, val: u64, width: usize, infinity: u64) {
+        if val == infinity {
+            Self::write_str(buf, pos, "unlimited");
+            Self::write_pad(buf, pos, width.saturating_sub(9));
+        } else {
+            let digits = Self::u64_dec_len(val);
+            Self::write_u64(buf, pos, val);
+            Self::write_pad(buf, pos, width.saturating_sub(digits));
+        }
     }
 
     /// 读取 `/proc/cpuinfo` 内容
@@ -653,7 +686,7 @@ impl ProcfsData {
     ///
     /// 接受 `"<pid>/status"` 与旧的 `"/<pid>/status"` 两种形态；VFS 适配层
     /// 使用前者，旧入口仍保留以兼容已有调用。只有 PID 段是纯数字且后缀
-    /// 属于已知五类时才分发，避免把未知路径误判成进程读取。
+    /// 属于已知六类时才分发，避免把未知路径误判成进程读取。
     fn read_process_entry(name: &str, buf: &mut [u8]) -> Option<i32> {
         let relative = name.strip_prefix('/').unwrap_or(name);
         let (pid_str, suffix) = relative.split_once('/')?;
@@ -667,6 +700,7 @@ impl ProcfsData {
             "fd" => Some(Self::read_process_fd(pid, buf)),
             "stat" => Some(Self::read_process_stat(pid, buf)),
             "comm" => Some(Self::read_process_comm(pid, buf)),
+            "limits" => Some(Self::read_process_limits(pid, buf)),
             _ => None,
         }
     }
@@ -680,6 +714,62 @@ impl ProcfsData {
             let mut pos = 0usize;
             Self::write_str(buf, &mut pos, &name);
             Self::write_str(buf, &mut pos, "\n");
+            crate::functions::intcast::low_i32_from_usize(pos)
+        });
+        result.unwrap_or(crate::functions::fs::KernelError::NoSuchProcess.as_i32())
+    }
+
+    /// 读取 `/proc/<pid>/limits`
+    ///
+    /// 字段顺序与 Linux `limits` 一致：资源名、软限制、硬限制、单位。
+    /// `RLIM_INFINITY` 渲染为 `unlimited`；其余按十进制整数输出，不伪造
+    /// 未采集的限制值。这里全程用栈上缓冲拼行，不在 `rlimit_table` 锁内
+    /// 触发堆分配。
+    fn read_process_limits(pid: u32, buf: &mut [u8]) -> i32 {
+        use crate::privileged::proc::api::process_with;
+        use crate::privileged::proc::rlimit::{RLIM_INFINITY, RLIMIT_NLIMITS};
+
+        const FIELDS: [(&str, &str); RLIMIT_NLIMITS] = [
+            ("Max cpu time", "seconds"),
+            ("Max file size", "bytes"),
+            ("Max data size", "bytes"),
+            ("Max stack size", "bytes"),
+            ("Max core file size", "bytes"),
+            ("Max resident set", "bytes"),
+            ("Max processes", "processes"),
+            ("Max open files", "files"),
+            ("Max locked memory", "bytes"),
+            ("Max address space", "bytes"),
+            ("Max file locks", "locks"),
+            ("Max pending signals", "signals"),
+            ("Max msgqueue size", "bytes"),
+            ("Max nice priority", "nice"),
+            ("Max realtime priority", "rtprio"),
+            ("Max realtime timeout", "us"),
+        ];
+
+        let result = process_with(pid, |proc| {
+            let table = proc.rlimit_table.lock();
+            let mut pos = 0usize;
+            Self::write_str(
+                buf,
+                &mut pos,
+                "Limit                     Soft Limit           Hard Limit           Units\n",
+            );
+            for (resource, (name, units)) in FIELDS.iter().enumerate() {
+                let Some(limit) = table.get(resource) else {
+                    continue;
+                };
+                Self::write_str(buf, &mut pos, name);
+                Self::write_pad(buf, &mut pos, 25usize.saturating_sub(name.len()));
+                Self::write_str(buf, &mut pos, " ");
+                Self::write_limit_value(buf, &mut pos, limit.cur, 20, RLIM_INFINITY);
+                Self::write_str(buf, &mut pos, " ");
+                Self::write_limit_value(buf, &mut pos, limit.max, 20, RLIM_INFINITY);
+                Self::write_str(buf, &mut pos, " ");
+                Self::write_str(buf, &mut pos, units);
+                Self::write_str(buf, &mut pos, "\n");
+            }
             crate::functions::intcast::low_i32_from_usize(pos)
         });
         result.unwrap_or(crate::functions::fs::KernelError::NoSuchProcess.as_i32())
@@ -977,14 +1067,14 @@ mod tests {
     fn static_table_is_a_parented_tree() {
         let data = ProcfsData::new();
         assert_eq!(data.mount("/proc"), 0);
-        assert_eq!(data.entry_count(), 23);
+        assert_eq!(data.entry_count(), 24);
 
         let root = child_names(&data, 1);
         assert_eq!(
             root,
             alloc::vec![
                 "sys", "fs", "current", "cpuinfo", "meminfo", "version", "uptime", "stat",
-                "mounts", "slabinfo",
+                "mounts", "slabinfo", "self",
             ]
         );
 

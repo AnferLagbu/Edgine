@@ -17,7 +17,7 @@ use userlib::sys::{
     close_socket, dup2_fd, env_chdir, env_chroot, exit_group, fork, fs_close, fs_mkdir, fs_open,
     fs_read, fs_readdir, fs_unlink, fs_write, ftruncate, futex_wait, futex_wait_bitset, futex_wake,
     getpid, getsockopt, gettid, kill, listen, lseek, mmap, msync, munmap, nanosleep, pipe_create,
-    poll, proc_exec, proc_exit, recv, rt_sigaction, sched_snapshot, sched_yield, send,
+    poll, proc_exec, proc_exit, readlink, recv, rt_sigaction, sched_snapshot, sched_yield, send,
     set_tid_address, setsockopt, shutdown, socket, tgkill, timerfd_create, timerfd_settime,
     wait_pid, wait_pid_status, wait_pid_status_nohang,
 };
@@ -3369,7 +3369,7 @@ fn musl_dlopen_probe() {
 fn procfs_probe() {
     match procfs_probe_inner() {
         Ok(()) => line(|w| {
-            w.s("[PROCFS] PASS: ls+version+cpuinfo+mounts+status+cmdline+fd+neg+writable");
+            w.s("[PROCFS] PASS: ls+version+cpuinfo+mounts+status+cmdline+fd+neg+writable+self+limits");
         }),
         Err((tag, rc)) => line(|w| {
             w.s("[PROCFS] FAIL: ").s(tag).s(" rc=").d(i64::from(rc));
@@ -3378,6 +3378,26 @@ fn procfs_probe() {
 }
 
 fn procfs_probe_inner() -> Result<(), (&'static str, i32)> {
+    let pid = getpid();
+    let pid_i = i64::try_from(pid).map_err(|_| ("pid-range", 0))?;
+    let status_path = procfs_pid_path(pid_i, b"/status\0");
+    let mut buf = [0u8; 1024];
+
+    let mut pid_needle = [0u8; 32];
+    let mut needle_pos = 0usize;
+    append_bytes(&mut pid_needle, &mut needle_pos, b"Pid:\t");
+    append_dec(&mut pid_needle, &mut needle_pos, pid_i);
+
+    procfs_probe_static(&mut buf)?;
+    procfs_probe_process(&status_path, &pid_needle[..needle_pos], &mut buf)?;
+    procfs_probe_self(pid_i, &pid_needle[..needle_pos], &mut buf)?;
+    procfs_probe_negatives()?;
+    procfs_probe_writable(pid_i, &status_path, &mut buf)?;
+    Ok(())
+}
+
+/// 1-4：根目录枚举与 `/proc/{version,cpuinfo,mounts}` 静态文本。
+fn procfs_probe_static(buf: &mut [u8]) -> Result<(), (&'static str, i32)> {
     // 1. `ls -1 /proc`: 目录游标必须列出静态条目且能正常结束.
     let fd = fs_open(b"/proc\0", O_RDONLY, 0);
     if fd < 0 {
@@ -3414,33 +3434,39 @@ fn procfs_probe_inner() -> Result<(), (&'static str, i32)> {
         return Err(("ls-missing", 0));
     }
 
-    let mut buf = [0u8; 1024];
-
     // 2. `cat /proc/version`: 真实版本行，不是空文件或固定错误行.
-    let n = procfs_read(b"/proc/version\0", &mut buf, "read-version")?;
+    let n = procfs_read(b"/proc/version\0", buf, "read-version")?;
     if !lc1c_contains(&buf[..n], b"Edgine version") {
         return Err(("version-content", i32::try_from(n).unwrap_or(-1)));
     }
 
     // 3. `cat /proc/cpuinfo`: 至少由读取函数产出非空内容.
-    let n = procfs_read(b"/proc/cpuinfo\0", &mut buf, "read-cpuinfo")?;
+    let n = procfs_read(b"/proc/cpuinfo\0", buf, "read-cpuinfo")?;
     if n == 0 {
         return Err(("cpuinfo-empty", 0));
     }
 
     // 4. `cat /proc/mounts`: 生产 `/proc` 必须出现在真实挂载表里.
-    let n = procfs_read(b"/proc/mounts\0", &mut buf, "read-mounts")?;
+    let n = procfs_read(b"/proc/mounts\0", buf, "read-mounts")?;
     if !lc1c_contains(&buf[..n], b"procfs /proc") {
         return Err(("mounts-missing-proc", 0));
     }
 
+    Ok(())
+}
+
+/// 5-7：当前进程 `status` / `cmdline` / `fd`。
+fn procfs_probe_process(
+    status_path: &[u8],
+    pid_needle: &[u8],
+    buf: &mut [u8],
+) -> Result<(), (&'static str, i32)> {
     // 5. `cat /proc/<pid>/status`: PID 必须来自当前进程；comm 在装载时按
     // 可执行路径 basename 补齐，测试载荷恒为 `/bin/init-test`，故可直接钉
     // `Name` 的具体值，不再只验字段形状。
     let pid = getpid();
     let pid_i = i64::try_from(pid).map_err(|_| ("pid-range", 0))?;
-    let status_path = procfs_pid_path(pid_i, b"/status\0");
-    let n = procfs_read(&status_path, &mut buf, "read-status")?;
+    let n = procfs_read(status_path, buf, "read-status")?;
     if !lc1c_contains(&buf[..n], b"Name:\t")
         || !lc1c_contains(&buf[..n], b"State:\t")
         || !lc1c_contains(&buf[..n], b"Tgid:\t")
@@ -3453,24 +3479,20 @@ fn procfs_probe_inner() -> Result<(), (&'static str, i32)> {
     if !lc1c_contains(&buf[..n], b"Name:\tinit-test") {
         return Err(("status-name", 0));
     }
-    let mut pid_needle = [0u8; 32];
-    let mut needle_pos = 0usize;
-    append_bytes(&mut pid_needle, &mut needle_pos, b"Pid:\t");
-    append_dec(&mut pid_needle, &mut needle_pos, pid_i);
-    if !lc1c_contains(&buf[..n], &pid_needle[..needle_pos]) {
+    if !lc1c_contains(&buf[..n], pid_needle) {
         return Err(("status-pid", 0));
     }
 
     // 6. `cat /proc/<pid>/cmdline`: 同主体读取必须成功，且按 ABI 以 NUL 结尾.
     let cmdline_path = procfs_pid_path(pid_i, b"/cmdline\0");
-    let n = procfs_read(&cmdline_path, &mut buf, "read-cmdline")?;
+    let n = procfs_read(&cmdline_path, buf, "read-cmdline")?;
     if n == 0 || n > 64 || buf[n - 1] != 0 {
         return Err(("cmdline-shape", 0));
     }
 
     // 7. `cat /proc/<pid>/fd`: 同主体读取，标准流 fd 必须已登记.
     let fd_path = procfs_pid_path(pid_i, b"/fd\0");
-    let n = procfs_read(&fd_path, &mut buf, "read-fd")?;
+    let n = procfs_read(&fd_path, buf, "read-fd")?;
     if !lc1c_contains(&buf[..n], b"0 ->")
         || !lc1c_contains(&buf[..n], b"1 ->")
         || !lc1c_contains(&buf[..n], b"2 ->")
@@ -3478,6 +3500,45 @@ fn procfs_probe_inner() -> Result<(), (&'static str, i32)> {
         return Err(("fd-content", 0));
     }
 
+    Ok(())
+}
+
+/// 5b：PF-9 `/proc/self` 符号链接与 `self/<子项>` 别名。
+fn procfs_probe_self(
+    pid_i: i64,
+    pid_needle: &[u8],
+    buf: &mut [u8],
+) -> Result<(), (&'static str, i32)> {
+    let mut linkbuf = [0u8; 32];
+    let n = readlink(b"/proc/self\0", &mut linkbuf);
+    if n <= 0 {
+        return Err(("readlink-self", n));
+    }
+    let link_len = usize::try_from(n).map_err(|_| ("readlink-self-len", n))?;
+    let link = core::str::from_utf8(&linkbuf[..link_len]).map_err(|_| ("readlink-self-utf8", n))?;
+    if link.parse::<i64>() != Ok(pid_i) {
+        return Err((
+            "readlink-self-target",
+            i32::try_from(link_len).unwrap_or(-1),
+        ));
+    }
+    let n = procfs_read(b"/proc/self/status\0", buf, "read-self-status")?;
+    if !lc1c_contains(&buf[..n], pid_needle) {
+        return Err(("self-status-pid", 0));
+    }
+    let n = procfs_read(b"/proc/self/limits\0", buf, "read-self-limits")?;
+    if !lc1c_contains(&buf[..n], b"Max open files")
+        || !lc1c_contains(&buf[..n], b"32")
+        || !lc1c_contains(&buf[..n], b"unlimited")
+    {
+        return Err(("self-limits-content", i32::try_from(n).unwrap_or(-1)));
+    }
+
+    Ok(())
+}
+
+/// 8-9：只读与不存在两条负控制。
+fn procfs_probe_negatives() -> Result<(), (&'static str, i32)> {
     // 8. 负控制：写只读 procfs 必须 EROFS，不能静默成功.
     let wfd = fs_open(b"/proc/version\0", O_WRONLY, 0);
     if wfd >= 0 {
@@ -3497,9 +3558,6 @@ fn procfs_probe_inner() -> Result<(), (&'static str, i32)> {
     if missing != -2 {
         return Err(("missing-errno", missing));
     }
-
-    // 10-12. PF-7 三个可写节点的真实读写（拆出以控制单函数长度）.
-    procfs_probe_writable(pid_i, &status_path, &mut buf)?;
 
     Ok(())
 }

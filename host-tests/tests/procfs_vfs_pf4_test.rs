@@ -109,12 +109,15 @@ fn pid_dir_hides_fd_for_foreign_subject() {
     let foreign = dir_names(&fs, &pid_name, SubjectId::new(0x4444));
     assert_eq!(
         foreign,
-        vec!["status", "cmdline", "stat", "comm"],
-        "无权主体不应看到 fd，但 comm 仍应列出"
+        vec!["status", "cmdline", "stat", "comm", "limits"],
+        "无权主体不应看到 fd，但 comm / limits 仍应列出"
     );
 
     let same = dir_names(&fs, &pid_name, SubjectId::new(0x3333));
-    assert_eq!(same, vec!["status", "cmdline", "stat", "fd", "comm"]);
+    assert_eq!(
+        same,
+        vec!["status", "cmdline", "stat", "fd", "comm", "limits"]
+    );
 
     // 经 inode 号还原的目录拿不到打开主体，必须失败关闭而不是默认放行。
     let restored = fs
@@ -130,7 +133,7 @@ fn pid_dir_hides_fd_for_foreign_subject() {
         names.push(name);
         offset = next;
     }
-    assert_eq!(names, vec!["status", "cmdline", "stat", "comm"]);
+    assert_eq!(names, vec!["status", "cmdline", "stat", "comm", "limits"]);
 }
 
 #[test]

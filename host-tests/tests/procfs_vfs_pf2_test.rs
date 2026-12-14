@@ -108,6 +108,16 @@ fn procfs_has_complete_static_tree_with_fixed_node_ids() {
         assert!(!inode.is_dir(), "{path} 应为文件");
         assert_eq!(inode.stat(0).unwrap().mode, 0o100_644, "{path} 可写权限");
     }
+
+    // PF-9：/proc/self 是符号链接，不是普通文件.
+    let self_link = open(&fs, "self");
+    assert_eq!(self_link.node_id(), 35);
+    assert!(!self_link.is_dir());
+    assert_eq!(self_link.stat(0).unwrap().mode, 0o120_777);
+    assert_eq!(
+        self_link.stat(0).unwrap().file_type,
+        VfsFileType::Symlink.as_u8()
+    );
 }
 
 #[test]
@@ -119,7 +129,7 @@ fn procfs_nested_readdir_returns_only_direct_children() {
         dir_names(&fs, "/"),
         vec![
             "sys", "fs", "current", "cpuinfo", "meminfo", "version", "uptime", "stat", "mounts",
-            "slabinfo",
+            "slabinfo", "self",
         ]
     );
     assert_eq!(
@@ -131,7 +141,7 @@ fn procfs_nested_readdir_returns_only_direct_children() {
     assert_eq!(dir_names(&fs, "sys/kernel"), vec!["hostname", "domainname"]);
 
     let root = open(&fs, "/");
-    let (_, _, _, next) = root.readdir(10).unwrap();
+    let (_, _, _, next) = root.readdir(11).unwrap();
     assert_eq!(next, 0, "越过根目录子项后应返回结束哨兵");
 }
 
