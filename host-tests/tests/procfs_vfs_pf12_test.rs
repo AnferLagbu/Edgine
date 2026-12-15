@@ -1,14 +1,18 @@
-//! procfs VFS 适配层集成测试（PF-12）
+//! procfs VFS 适配层集成测试（PF-12 / PF-12b）
 //!
 //! 覆盖 `/proc/<pid>/maps` 的接线与边界：PID 目录必须列出 `maps`、节点号按
-//! 动态高位编码取 `sub = 7`、只读 0444，以及**非当前进程**读取时返回一行显式
-//! 说明而不是空表（空表会被读成「该进程没有映射」，那是假读数）。
+//! 动态高位编码取 `sub = 7`、只读 0444；跨进程读取必须是**目标进程自己的**
+//! 快照；「进程没了」与「进程在但没有用户地址空间」各自给显式说明行，都不能
+//! 退化成空表（空表会被读成「该进程没有映射」，那是假读数）。
 //!
-//! 当前进程的真实渲染留给 `init-test` 的 `/proc/self/maps` 探针 —— host 侧没有
-//! 当前 mm，`vma_snapshot_current()` 在宿主环境里没有意义。
+//! 真实 `init-test` 侧的父子进程读取留给 QEMU 探针 —— host 侧只有一个 mock
+//! 进程表，没有真实 fork 出来的地址空间。
+
+use std::sync::atomic::Ordering;
 
 use edgine::kernel::functions::fs::procfs_vfs::ProcFs;
 use edgine::kernel::functions::fs::{FileSystem, Inode, SubjectId, VfsOpenFlags};
+use edgine::kernel::privileged::mm::{MmStruct, PageFlags, Vma, VmaType};
 use edgine::kernel::privileged::proc::process::{PROCESS_TABLE, Process};
 
 /// 宿主进程句柄：构造 + 插入全局 `PROCESS_TABLE`，Drop 时回收.
@@ -17,6 +21,25 @@ struct TestProc {
 }
 
 impl TestProc {
+    fn with_mm(name: &str, start: u64, end: u64) -> Self {
+        let pid = PROCESS_TABLE
+            .allocate_pid()
+            .expect("PROCESS_TABLE.allocate_pid 失败");
+        let proc = Box::new(Process::new(pid, name, None));
+        let mm = Box::new(MmStruct::new());
+        mm.vmas.lock().push(Vma::new(
+            usize::try_from(start).expect("区间起点溢出"),
+            usize::try_from(end).expect("区间终点溢出"),
+            PageFlags::PRESENT,
+            VmaType::Anonymous,
+        ));
+        // 所有权交给 mock 进程（ref_count = 1），`remove_and_free` 时经
+        // `mm_release` 回收。
+        proc.mm.store(Box::into_raw(mm), Ordering::Release);
+        assert!(PROCESS_TABLE.insert(Box::into_raw(proc)), "进程插入失败");
+        Self { pid }
+    }
+
     fn new(name: &str) -> Self {
         let pid = PROCESS_TABLE
             .allocate_pid()
@@ -84,21 +107,37 @@ fn pid_maps_is_listed_and_uses_high_bit_node_id() {
 }
 
 #[test]
-fn maps_for_other_pid_reports_scope_instead_of_empty_table() {
+fn maps_for_other_pid_reads_that_process_own_snapshot() {
     let fs = ProcFs::new();
     assert!(fs.fs_mount("/proc").is_ok());
-    let proc = TestProc::new("pf12-scope");
+    let proc = TestProc::with_mm("pf12b-xproc", 0x4000, 0x5000);
     let text = read_text(open(&fs, &format!("{}/maps", proc.pid)).as_ref());
     assert!(
-        text.contains("仅采集当前进程 (PF-12)"),
-        "非当前进程应给出显式范围说明，实际 {text:?}"
+        text.contains("# start-end perms offset inode label"),
+        "跨进程读取也必须有列口径声明，实际 {text:?}"
     );
     assert!(
-        text.contains("PF-12b"),
-        "范围说明应指向跨进程 mm 的下一批，实际 {text:?}"
+        text.contains("00004000-00005000"),
+        "应输出目标进程自己的映射区间，实际 {text:?}"
+    );
+    assert!(
+        !text.contains("已退出") && !text.contains("无用户地址空间"),
+        "有 mm 的进程不得走说明行分支，实际 {text:?}"
+    );
+}
+
+#[test]
+fn maps_for_pid_without_address_space_reports_reason_not_empty_table() {
+    let fs = ProcFs::new();
+    assert!(fs.fs_mount("/proc").is_ok());
+    let proc = TestProc::new("pf12b-nomm");
+    let text = read_text(open(&fs, &format!("{}/maps", proc.pid)).as_ref());
+    assert!(
+        text.contains("无用户地址空间"),
+        "无 mm 的进程应给出显式说明，实际 {text:?}"
     );
     assert!(
         !text.starts_with("0000"),
-        "非当前进程不得输出伪造的映射行，实际 {text:?}"
+        "无 mm 的进程不得输出伪造的映射行，实际 {text:?}"
     );
 }

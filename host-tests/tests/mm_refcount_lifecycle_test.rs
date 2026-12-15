@@ -188,8 +188,10 @@ fn exec_releases_old_mm_and_moves_new_one_without_double_count() {
         "exec 必须在 store 新 mm 之前记住旧指针, 否则无从注销这一份引用"
     );
     assert!(
-        body.contains("store_mm(new_mm)") && body.contains("mm_release(old_mm)"),
-        "exec 是「旧 mm -1 / 新 mm 所有权转移」: 两者都必须出现在 replace_user_space"
+        body.contains("PROCESS_TABLE.with_process(pid, |p| p.mm.store(new_mm")
+            && body.contains("mm_release(old_mm)"),
+        "exec 是「旧 mm -1 / 新 mm 所有权转移」: 换表写必须在进程表锁内 (PF-12b 的 \
+         load+retain 互斥前提), 旧 mm 的注销必须留在锁外"
     );
     assert_eq!(
         count(&body, "mm_release(old_mm)"),

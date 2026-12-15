@@ -3369,7 +3369,7 @@ fn musl_dlopen_probe() {
 fn procfs_probe() {
     match procfs_probe_inner() {
         Ok(()) => line(|w| {
-            w.s("[PROCFS] PASS: ls+version+cpuinfo+mounts+filesystems+bootcmdline+status+cmdline+fd+neg+writable+self+limits+maps");
+            w.s("[PROCFS] PASS: ls+version+cpuinfo+mounts+filesystems+bootcmdline+status+cmdline+fd+neg+writable+self+limits+maps+pidmaps");
         }),
         Err((tag, rc)) => line(|w| {
             w.s("[PROCFS] FAIL: ").s(tag).s(" rc=").d(i64::from(rc));
@@ -3393,6 +3393,7 @@ fn procfs_probe_inner() -> Result<(), (&'static str, i32)> {
     procfs_probe_self(pid_i, &pid_needle[..needle_pos], &mut buf)?;
     procfs_probe_negatives()?;
     procfs_probe_writable(pid_i, &status_path, &mut buf)?;
+    procfs_probe_cross_process(&mut buf)?;
     Ok(())
 }
 
@@ -3584,6 +3585,71 @@ fn procfs_probe_self(
         return Err(("self-maps-shape", i32::try_from(n).unwrap_or(-1)));
     }
 
+    Ok(())
+}
+
+/// PF-12b：跨进程 maps —— fork 子进程，父进程读 `/proc/<child>/maps`。
+///
+/// 存活窗口用管道做握手（不是睡固定时长）：子进程先阻塞在管道读端，父进程
+/// 读完 maps 后写一个字节放行 —— 否则「读的那一刻子进程刚好已退出」会随机
+/// 把判据翻成 `NoSuchProcess`，测出的就不是跨进程快照了。
+///
+/// 判据：①子进程存活时读到的是它自己的快照（列口径声明 + 首行地址区间）；
+/// ②回收后再读必须是 `NoSuchProcess`（-3），既不是空表也不是伪造的映射行。
+fn procfs_probe_cross_process(buf: &mut [u8]) -> Result<(), (&'static str, i32)> {
+    let mut fds = [0i32; 2];
+    let rc = pipe_create(&mut fds);
+    if rc != 0 {
+        return Err(("xmaps-pipe", rc));
+    }
+    let (rfd, wfd) = (fds[0], fds[1]);
+    let child = fork();
+    if child == 0 {
+        let _ = fs_close(wfd);
+        let mut gate = [0u8; 1];
+        let _ = fs_read(rfd, &mut gate);
+        proc_exit(0);
+    }
+    let child_i = i32::try_from(child).map_err(|_| ("xmaps-fork", -1))?;
+    let _ = fs_close(rfd);
+    let path = procfs_pid_path(i64::from(child_i), b"/maps\0");
+
+    // 读与放行必须相邻：任何提前返回都得先把管道写穿，否则子进程永久阻塞在
+    // 读端，整个 init 探针挂死（比一条 FAIL 更难诊断）。
+    let read_res = procfs_read(&path, buf, "read-child-maps");
+    let _ = fs_write(wfd, &[1u8]);
+    let _ = fs_close(wfd);
+    let mut status = 0i32;
+    let _ = wait_pid_status(child_i, &mut status);
+
+    let n = read_res?;
+    if n == 0 {
+        return Err(("xmaps-len", 0));
+    }
+    if !lc1c_contains(&buf[..n], b"# start-end perms offset inode label") {
+        return Err(("xmaps-header", i32::try_from(n).unwrap_or(-1)));
+    }
+    let Some(nl) = buf[..n].iter().position(|b| *b == b'\n') else {
+        return Err(("xmaps-newline", 0));
+    };
+    // 第二行必须是地址区间；说明行（「已退出」/「无用户地址空间」）以 `#` 开头，
+    // 这里一并判掉，不必按中文匹配。
+    if !buf.get(nl + 1).copied().unwrap_or(0).is_ascii_hexdigit() {
+        return Err(("xmaps-not-snapshot", i32::try_from(n).unwrap_or(-1)));
+    }
+
+    // 回收后再读：`/proc/<pid>` 目录随进程摘除，`lookup` 拿不到 inode ⇒ ENOENT。
+    // 这与 Linux 同口径（`proc_pid_lookup` 对已死 pid 返回 `-ENOENT`；`ESRCH` 只
+    // 出现在 ptrace 类路径）。`Gone` 分支对应「open 成功、read 之前进程才退出」的
+    // 竞态窗口，端到端里不可稳定复现，不在本探针断言（它由内核单测覆盖）。
+    let fd = fs_open(&path, O_RDONLY, 0);
+    if fd >= 0 {
+        let _ = fs_close(fd);
+        return Err(("xmaps-after-exit-opened", fd));
+    }
+    if fd != -2 {
+        return Err(("xmaps-after-exit-errno", fd));
+    }
     Ok(())
 }
 

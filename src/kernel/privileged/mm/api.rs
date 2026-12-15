@@ -715,6 +715,26 @@ pub fn vma_snapshot_current() -> Vec<VmaInfo> {
     }
 }
 
+/// 采集**给定 `mm`** 全部 VMA 的 POD 快照 (调用者自持引用).
+///
+/// 只做「`mm` 指针 → 纯数据」这一段; `pid → mm` 的解析与锁内 `mm_retain` 归
+/// `privileged::proc::proc_mm` 所有 —— 反向写在本模块会让 `mm` 依赖进程表,
+/// 形成 `mm ↔ proc` 模块环 (F3)。
+///
+/// # Safety
+///
+/// `mm` 必须为 null, 或指向一个调用者**已持有引用** (`ref_count >= 1`) 且本次
+/// 调用期间不会被释放的 `MmStruct`。返回后本函数不再保留任何指针。
+#[must_use]
+pub unsafe fn vma_snapshot_of(mm: *mut super::vma::MmStruct) -> Vec<VmaInfo> {
+    if mm.is_null() {
+        return Vec::new();
+    }
+    // SAFETY: 由调用者保证 # Safety 一节的前提; `snapshot_mm` 只读 `vmas`
+    // (受其自身锁保护), 不保存 `mm`.
+    unsafe { snapshot_mm(&*mm) }
+}
+
 // copy_user re-export — 避免跨子系统直接引用 mm::copy_user 内部
 pub use super::copy_user::{copy_from_user, copy_to_user, is_user_buf};
 

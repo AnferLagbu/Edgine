@@ -73,7 +73,9 @@ audit_leg_missing() {
 # (门禁健康度收敛 批4: invariants 与 once_cell 两腿整腿退役, 19 → 17;)
 # (P-82 乙: features 腿本就在两档都跑, 但只在运行时 mark_leg, 没进本清单 ⇒ P-69 反向对账
 #  认不出它, §2.2 一点名就红. 本轮补登记, 计数 17 → 18.)
-AUDIT_REQUIRED_LEGS="features tcb_ratio unsafe block_registration c_naming comment_language tlb_receive_order aarch64_kernel_fp_free repr_c volatile_access static_mut functions_boundary safety_coverage deadlock_matrix coupling orphaned_init unwired_pub_fn dead_code_comment"
+# (PF-12b: mm_swap_points 是本清单里唯一「判源码形态而非运行行为」的腿 —— 它钉的是
+#  `Process::mm` 写点全集, 因为跨进程 maps 的 UAF 窗口在功能测试里构造不出来. 18 → 19.)
+AUDIT_REQUIRED_LEGS="features tcb_ratio unsafe block_registration c_naming comment_language tlb_receive_order aarch64_kernel_fp_free repr_c volatile_access static_mut functions_boundary safety_coverage deadlock_matrix coupling orphaned_init unwired_pub_fn dead_code_comment mm_swap_points"
 # ── P-49: 仅 full 档执行的存量审计腿清单 ──────────────────────
 # 六条脚本此前在仓内**零调用者** (P-49 测绘), §2.2 与 plan 里点名它们却没有任何本地执法
 # 路径. 本轮接入 step 2e —— 位置在 quick 早退分支**之后** ⇒ 不进 AUDIT_REQUIRED_LEGS
@@ -515,6 +517,31 @@ if command -v python3 >/dev/null 2>&1 && [ -f "$PROJECT_ROOT/scripts/audit_dead_
     fi
 else
     audit_leg_missing "dead_code_comment" "$PROJECT_ROOT/scripts/audit_dead_code_comment.py"
+fi
+
+# ── 0.5m3 PF-12b mm 指针写点对账 (跨进程 maps 的锁纪律) ──────────
+# 跨进程 `/proc/<pid>/maps` 的安全性只依赖一条纪律: `Process::mm` 的每一次写 /
+# 注销都与读侧「进程表锁内 load + mm_retain」互斥. 漏一处 (例如 exec 换表忘了
+# 入锁) 就是 UAF, 但功能测试构造不出那个窗口 —— QEMU 里进程不会恰好在你读
+# maps 的那一瞬间 exec, 单测也排不出那个交错. 故本腿不判行为, 只判**写点全集**:
+# 按「文件 × 类别」计数与 scripts/mm_swap_points.json 双向对账, 未登记写点 /
+# 计数漂移 / 理由为空 / 清单里的点消失 四种形态都红; 清单缺失或扫描面为 0
+# 走 fail-closed (P-81 乙).
+if command -v python3 >/dev/null 2>&1 && [ -f "$PROJECT_ROOT/scripts/audit_mm_swap_points.py" ]; then
+    mark_leg "mm_swap_points"
+    step "0.5m3/6 mm 指针写点对账 (PF-12b)"
+    set +e
+    MSP_OUT=$(python3 "$PROJECT_ROOT/scripts/audit_mm_swap_points.py" 2>&1)
+    MSP_RC=$?
+    set -e
+    printf '%s\n' "$MSP_OUT" | tail -8
+    if [ "$MSP_RC" -eq 0 ]; then
+        ok "mm_swap_points: mm 写点与清单逐项一致 (无未登记写点)"
+    else
+        err "mm_swap_points: 未登记写点 / 计数漂移 / 理由为空 / 清单漂移 (fail-closed)"
+    fi
+else
+    audit_leg_missing "mm_swap_points" "$PROJECT_ROOT/scripts/audit_mm_swap_points.py"
 fi
 
 # ── 0.5n 审计腿到位性单点断言 (P-46 乙) ─────────────────────────

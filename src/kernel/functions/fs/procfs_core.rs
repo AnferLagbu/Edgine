@@ -826,29 +826,39 @@ impl ProcfsData {
         result.unwrap_or(crate::functions::fs::KernelError::NoSuchProcess.as_i32())
     }
 
-    /// 读取 `/proc/<pid>/maps` — 当前进程的 VMA 快照.
+    /// 读取 `/proc/<pid>/maps` — 目标进程的 VMA 快照.
     ///
-    /// 只对**当前**进程采集: 快照来源是 `vma_snapshot_current()`, 框架层没有
-    /// `pid → mm` 的入口, 跨进程 mm 读取属 PF-12b。对其它 pid 输出一行显式
-    /// 说明而不是空表 —— 空表会被读成「该进程没有映射」, 那是假读数。
+    /// 三种结局分开渲染 (PF-12b): 进程已退出 / 进程存在但无用户地址空间 /
+    /// 真实快照。前两种写一行显式说明而不是空表 —— 空表会被读成「该进程没有
+    /// 映射」, 那是假读数。读侧走 `privileged::proc::proc_mm::vma_snapshot_pid`:
+    /// 进程表锁内取指针并 `mm_retain`, 出锁后才取 `vmas` 锁渲染, 两段不嵌套。
     ///
     /// 列口径: `start-end perms offset inode label`。Linux 的 `dev` 列与文件
     /// 路径列本工程未采集 (VMA 只存 inode 编号, 没有设备号与路径), 故**不印**
     /// `00:00` 之类的占位; 首行注释声明缺哪一列, 读者不会把 5 列当 7 列解析。
+    ///
+    /// 观测语义: 快照只保证内存安全, 不保证与目标进程的 exec / mmap 原子 ——
+    /// 同一 fd 在目标 exec 前后两次读, 可能来自两份不同的地址空间。
     fn read_process_maps(pid: u32, buf: &mut [u8]) -> i32 {
-        use crate::privileged::proc::api::process_get_current_pid;
+        use crate::privileged::proc::proc_mm::{PidSnapshot, vma_snapshot_pid};
 
         let mut pos = 0usize;
-        if pid != process_get_current_pid() {
-            Self::write_str(
-                buf,
-                &mut pos,
-                "# maps 仅采集当前进程 (PF-12); 跨进程 mm 见 PF-12b\n",
-            );
-            return crate::functions::intcast::low_i32_from_usize(pos);
-        }
+        let vmas = match vma_snapshot_pid(pid) {
+            PidSnapshot::Vmas(vmas) => vmas,
+            PidSnapshot::Gone => {
+                Self::write_str(buf, &mut pos, "# 进程已退出: 无地址空间可采集\n");
+                return crate::functions::intcast::low_i32_from_usize(pos);
+            }
+            PidSnapshot::NoAddressSpace => {
+                Self::write_str(
+                    buf,
+                    &mut pos,
+                    "# 该进程无用户地址空间 (内核线程或未挂载 mm)\n",
+                );
+                return crate::functions::intcast::low_i32_from_usize(pos);
+            }
+        };
         Self::write_str(buf, &mut pos, MAPS_HEADER);
-        let vmas = crate::privileged::mm::api::vma_snapshot_current();
         let rest = buf.get_mut(pos..).unwrap_or(&mut []);
         pos += Self::write_maps_lines(&vmas, rest);
         crate::functions::intcast::low_i32_from_usize(pos)

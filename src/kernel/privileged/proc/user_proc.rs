@@ -1169,7 +1169,15 @@ impl UserProcManager {
         // 否则当前进程仍指向旧映像的 VMA/brk/mmap 描述，mprotect 与缺页
         // 会按旧描述判定（RELRO 区间无 VMA ⇒ ENOMEM）。所有权随地址空间
         // 一起转移：调用方随后清空临时进程的 mm 槽位。
-        proc_ref.store_mm(new_mm);
+        //
+        // PF-12b: 这一次写必须在进程表锁内完成 —— 跨进程 `/proc/<pid>/maps`
+        // 的读侧是「表锁内 load + mm_retain」两段式, 只有写侧入同一把锁, 读者
+        // 才不可能在 load 之后、retain 之前被本函数把旧 mm 释放掉 (UAF).
+        // 只入这一次写: `mm_release(old_mm)` 与旧页表销毁仍在锁外, 否则构成
+        // 「7 → 3」降序取锁, 静态倒序腿必红.
+        let swapped = PROCESS_TABLE.with_process(pid, |p| p.mm.store(new_mm, Ordering::Release));
+        // 换表时进程表项必须存在 (调用者就是当前进程); 缺失即状态机损坏.
+        debug_assert!(swapped.is_some(), "exec 换表: 进程表项在换表途中消失");
         // M5: 注销旧 mm 的本进程引用。fork 子进程 / CLONE_VM 兄弟各持一份,
         // 若旧 mm 仍被它们使用, 计数不归零, 本步只减一; 归零才回收 VMA 容器.
         if !old_mm.is_null() {

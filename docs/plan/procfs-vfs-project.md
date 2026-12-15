@@ -104,7 +104,7 @@
 | `0x8000_0000 \| (pid << 4) \| 4` | `/proc/<pid>/fd` | File | `read_process_fd` | 权限门通过后才列出 |
 | `0x8000_0000 \| (pid << 4) \| 5` | `/proc/<pid>/comm` | File | `read_process_comm` | PF-7 可读可写，写限同主体/特权主体 |
 | `0x8000_0000 \| (pid << 4) \| 6` | `/proc/<pid>/limits` | File | `read_process_limits` | PF-9 新增，真实 `RlimitTable` 渲染 |
-| `0x8000_0000 \| (pid << 4) \| 7` | `/proc/<pid>/maps` | File | `read_process_maps` | PF-12 新增，只对当前进程采集 VMA 快照；跨进程 mm 见 PF-12b |
+| `0x8000_0000 \| (pid << 4) \| 7` | `/proc/<pid>/maps` | File | `read_process_maps` | PF-12 新增；PF-12b 起对任意 pid 采集（表锁内 `mm_retain` + 锁外快照），三种结局分开渲染 |
 
 - **PF-0：容量结论**
   - 描述：`PROCFS_MAX_ENTRIES = 32`、`PROCFS_MAX_NAME = 32`；PF-0 时静态树 20 项、静态表余量 12 项；PF-9 后静态树 24 项；PF-10 后静态树 25 项；PF-11 后静态树 26 项、余量 6 项。全内核 `MAX_PROCESSES = 256`，若 PID 条目进固定表，20 + 256 必然溢出。
@@ -212,11 +212,22 @@
   - 时序论证（同时写进代码 `SAFETY` 注释，不只留在文档）：读者在表锁内 load 到的指针，其 mm 的持有引用此刻尚未注销 ⇒ `ref_count ≥ 1` ⇒ 同一锁内的 `mm_retain` 自增作用在有效对象上；此后 exec 的 `mm_release` 至多把计数减到「读者这一份」，`Process::drop` 路径同理（`drop(table)` 先于 `Box::from_raw`，读者拿不到已摘除槽位的指针）。故读者持有的 `MmStruct` 在其自身 `mm_release` 前恒定有效。读者可能读到**换表前**的 VMA 快照，这是可接受的观测竞态而非内存安全问题，渲染侧注释需写明「不保证与 exec 原子」。
   - 锁序登记（本批核心交付）：新增 2 个取锁点 —— 读侧 `vma_snapshot_pid` 取 `PROCESS_TABLE`(7) 一次后立即释放，锁内只有一次 load + 一次原子自增；写侧 `replace_user_space` 取同一把锁一次，锁内一次原子写。**新增锁边 0 条**（两处都不嵌套内层锁），`exceptions` 保持 2 条，`scripts/lock_class_order.json` 不改；`scripts/lock_order_static.baseline.json` 按新取锁点数量增量更新（属登记，不是放宽判据）。
   - mm 指针写点登记表（全量；新增必须同步）：`vma.rs:1593`（`vma_attach_mm` 挂载，创建者持第 1 份）、`process.rs:624`（fork 继承，写子槽位后 `mm_retain`，子进程尚未发布）、`user_proc.rs:322`（`UserProcRef::store_mm`，exec 换表，**本批改为锁内**）、`user_proc.rs:1178`（exec 注销旧 mm；换表写在 `1172`）、`proc_ops.rs:903`（临时进程清空槽位，所有权已移交当前 PID，只清不 release）、`process.rs` 的 `Drop`（`mm_release` 自有 mm）。配套棘轮：新增 `scripts/mm_swap_points.json`（文件 / 符号 / 是否在进程表锁内 / 理由）与一条审计腿做**双向对账** —— 源码出现未登记的 `mm.store(` / `mm_retain(` / `mm_release(` 即红，清单里的点在源码中消失也红，清单缺失即红（fail-closed）。理由：漏掉一处换表入锁这类缺陷，在功能测试上完全不可见，只能靠「写点全集被清单钉死」兜。
-  - 读侧形态：`privileged::mm::api::vma_snapshot_pid(pid) -> Option<Vec<VmaInfo>>`；`with_process` 返回 `None`（槽位已摘除）、`mm` 为 null（内核线程 / 无用户地址空间）、有 mm 但 VMA 为空，三者必须区分——`read_process_maps` 分别渲染「进程已退出」/「该进程无用户地址空间」说明行，不伪造空表。pid 复用仍由 `ProcfsInode` 打开时捕获的 `proc_get_create_time` 兜住（PF-3 既有机制）。
+  - 读侧形态：`privileged::proc::proc_mm::vma_snapshot_pid(pid) -> PidSnapshot`；`with_process` 返回 `None`（槽位已摘除）、`mm` 为 null（内核线程 / 无用户地址空间）、有 mm 但 VMA 为空，三者必须区分——`read_process_maps` 分别渲染「进程已退出」/「该进程无用户地址空间」说明行，不伪造空表。**放在 proc 而非 mm 是硬约束**：`pid → mm` 的解析只能由进程表回答，写在 `mm` 侧会形成 `mm ↔ proc` 模块环（F3 耦合审计判红），故拆成 `proc` 侧查表 + `mm::api::vma_snapshot_of(mm)` 两段。pid 复用仍由 `ProcfsInode` 打开时捕获的 `proc_get_create_time` 兜住（PF-3 既有机制）。
   - 权限口径：现有 `/proc/<pid>/status`、`cmdline` 的跨进程读取**没有** ptrace 类门（`read_process_status` 直接 `process_with`），PF-12b 沿用同一口径，不为 `maps` 单独造门；把「`/proc/<pid>` 统一访问判据（Linux 对应 `PTRACE_MODE_READ_FSCREDS`）」登记为独立待办，避免同一目录下不同文件不同门。
   - 测试：内核单测——`vma_snapshot_pid` 对不存在 pid 返回 `None`、对当前 pid 与 `vma_snapshot_current()` 逐字段一致、retain/release 配平（判据取 `MmStruct::ref_count` 调用前后相等）；host-tests——非当前 pid 走真实快照而非范围说明行、已退出 pid 得 `NoSuchProcess` 而非空表；e2e——`init-test` fork 子进程后父读 `/proc/<child>/maps`，判据为「至少一行地址区间 + 无范围说明行 + 子进程退出后再读得说明行」。读者与目标 exec 的并发窗口在 QEMU 探针里无法稳定复现，**不假装能测**：以静态写点对账腿 + `SAFETY` 论证兜底，台账如实记这一点。
   - 明确不做：`/proc/<pid>/statm`（全树无 RSS 记账，只能编数）、`maps` 的文件路径列（VMA 只存 inode 编号，无路径反查）、`offset` 分块渲染（属 PF-12c，需改 `offset` 语义与稳定行边界）。
-  - 状态：[ ]
+  - 实装：
+    - 前置改造：`replace_user_space` 的换表写收进 `PROCESS_TABLE.with_process(pid, |p| p.mm.store(new_mm, Release))` —— 只这一处原子写入锁，`mm_release(old_mm)`、`release_file_mappings`、`destroy_user_page_table` 全部留在锁外（进锁即 7→3 降序）。形状锁 `mm_refcount_lifecycle_test` 同步改判「换表写必须在进程表锁内」，实测改前红、改后绿。
+    - 读侧：`privileged::proc::proc_mm::vma_snapshot_pid(pid)` 返回 `PidSnapshot::{Gone, NoAddressSpace, Vmas}`；表锁闭包内 `load + mm_retain`，出锁后 `mm::api::vma_snapshot_of(mm)` 渲染再 `mm_release`，两段临界区不嵌套。位置按 F3 拆开：`pid → mm` 归 proc、`mm → VMA` 归 mm，避免 `mm` 反向引用进程表形成环（首版写在 `mm::api` 里，耦合审计当场判「基线外新增环」）。
+    - 渲染：`read_process_maps` 三态分别渲染（「进程已退出」/「该进程无用户地址空间」/真实快照），删掉 PF-12 的「仅采集当前进程」说明行；`PID_SUB_MAPS = 7` 与 0444 不变。
+    - 写点对账腿：新增 `scripts/mm_swap_points.json` + `scripts/audit_mm_swap_points.py`，接进 `AUDIT_REQUIRED_LEGS`（18 → 19）。判据是「文件 × 类别」计数的双向对账：未登记写点 / 计数漂移 / 理由为空 / 清单里的点消失 四种形态都红，清单缺失或扫描面为 0 走 fail-closed；`--update-baseline` 是唯一写入口，且只补空 reason，逼登记人写清「这个写点为什么安全」。首跑 18 处写点 / 扫描 733 个文件。
+    - 测试：内核单测 3 条（表外 pid → `Gone`；有进程无 mm → `NoAddressSpace`；带真实 VMA 的 mock 进程 → `Vmas` 且 `ref_count` 调用前后相等）；host 3 条（节点号/权限不变、跨进程读到**目标进程自己的**区间、无 mm 走说明行而非空表）；e2e `init-test` 用管道握手 fork 子进程（子进程阻塞在读端，父进程读完 maps 才写一字节放行，避免「读到一半子进程恰好退出」把判据随机翻成 `NoSuchProcess`），判据为「列口径声明 + 首行地址区间」，回收后再 `open` 得 `ENOENT`（`/proc/<pid>` 目录随进程摘除；与 Linux `proc_pid_lookup` 同口径），`Gone` 分支属 open→read 之间的竞态、端到端不稳定复现，交由内核单测覆盖。
+    - 负控制：①删掉配对 `mm_release` → `ref_count` 单测红；②把 `NoAddressSpace` 并成 `Gone` → 三态区分单测红；③说明行退化成空表 → host 用例红；④对账腿三形态（新增未登记写点 / 清单计数改错 / reason 清空）各自真红并各自点名。
+  - 实装后记下的三条边界：
+    - **「进程已退出仍能读最后一眼 maps」做不到**：单一 `ref_count` 归零即 `Box::from_raw`，没有 Linux 的 `mm_users` / `mm_count` 二分（Linux 靠它做到「先 `exit_mmap` 拆映射、结构留给 /proc 读者」）。要支持得先引入两段生命周期，属后续立项。
+    - **fd 级钉住未做**：Linux 在 `proc_maps_open` 走 `proc_mem_open` 时就把 mm 钉住，同一 fd 全程面对同一个地址空间；我们每次 `read` 按 `offset` 全量重渲染（PF-12 口径），跨 exec 前后两次 read 可能来自不同 mm。对齐 Linux 不需要改架构，把 retain/release 挂到 `ProcfsInode`（open 取、close 放）即可 —— 记为 PF-12c 候选。
+    - **per-task `mm_lock` 已否决**：Linux 的 `task_lock` 是 per-task 的，粒度比全局进程表细；Edgine 若给 `Process` 加一把 level-9 的 `mm_lock`，读侧要多取一次锁、`lock_class_order.json` 多一类、`lock_order_static` 多一个点，而 exec 本来就要碰进程表（`with_process_mut` 换信号表），省不下来这笔，按 §11.3 维持复用进程表锁。
+  - 状态：[X]
 
 ### 待办
 

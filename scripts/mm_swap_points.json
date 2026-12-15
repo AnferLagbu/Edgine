@@ -1,0 +1,83 @@
+{
+  "note": "PF-12b mm 指针写点清单：`Process::mm` 的写点与 MmStruct 引用计数入口。新增条目必须写 reason（为什么该写点不需要进程表锁，或凭什么它是安全的），空 reason 即门禁红。唯一写入口 = python3 scripts/audit_mm_swap_points.py --update-baseline。",
+  "points": [
+    {
+      "file": "src/kernel/privileged/mm/vma.rs",
+      "kind": "release",
+      "count": 3,
+      "reason": "含 `mm_release` 的定义本体 + 两条引用计数单测；单测只操作自建对象。"
+    },
+    {
+      "file": "src/kernel/privileged/mm/vma.rs",
+      "kind": "retain",
+      "count": 3,
+      "reason": "含 `mm_retain` 的定义本体（不计为写点）+ 两条引用计数单测（自建 MmStruct，不进进程表）。"
+    },
+    {
+      "file": "src/kernel/privileged/mm/vma.rs",
+      "kind": "store",
+      "count": 1,
+      "reason": "`vma_attach_mm` 给新进程挂 mm 的创建点（ref_count = 1）；进程此时尚未插入进程表，不存在跨进程读者。"
+    },
+    {
+      "file": "src/kernel/privileged/proc/proc_mm.rs",
+      "kind": "release",
+      "count": 1,
+      "reason": "上面那次 retain 的配对 release，在快照取完之后、锁外执行；此后不再解引用该指针。"
+    },
+    {
+      "file": "src/kernel/privileged/proc/proc_mm.rs",
+      "kind": "retain",
+      "count": 1,
+      "reason": "`vma_snapshot_pid` 唯一的 retain：写在 `PROCESS_TABLE.with_process` 闭包内，与 exec 换表的锁内 store 互斥，因此作用在仍被进程持有的 mm 上。"
+    },
+    {
+      "file": "src/kernel/privileged/proc/proc_mm.rs",
+      "kind": "store",
+      "count": 1,
+      "reason": "单测里给 mock 进程的自建 MmStruct 挂指针；测试夹具，不参与跨进程读面。"
+    },
+    {
+      "file": "src/kernel/privileged/proc/proc_ops.rs",
+      "kind": "store",
+      "count": 1,
+      "reason": "exec 装载临时进程的 mm 槽位置空：所有权已随地址空间移交给当前 PID，此处只清源、不 release（再调一次会少计一份引用）。临时进程从未发布给 /proc。"
+    },
+    {
+      "file": "src/kernel/privileged/proc/process.rs",
+      "kind": "release",
+      "count": 1,
+      "reason": "`Process::drop` 注销自有 mm；PCB 释放发生在 `drop(table)` 之后，读者不可能拿到已摘除槽位的指针，故无需表锁。"
+    },
+    {
+      "file": "src/kernel/privileged/proc/process.rs",
+      "kind": "retain",
+      "count": 1,
+      "reason": "fork 继承：子进程槽位写入后 retain 一份，使「同一 mm 被 N 个进程持有」在计数上可见。"
+    },
+    {
+      "file": "src/kernel/privileged/proc/process.rs",
+      "kind": "store",
+      "count": 1,
+      "reason": "fork 把父 mm 指针写进子进程槽位，紧随其后 `mm_retain`；子进程尚未插入进程表，无读者。"
+    },
+    {
+      "file": "src/kernel/privileged/proc/user_proc.rs",
+      "kind": "release",
+      "count": 1,
+      "reason": "exec 换表注销旧 mm 的那份进程引用；刻意留在锁外，进锁即构成「7 → 3」降序取锁。"
+    },
+    {
+      "file": "src/kernel/privileged/proc/user_proc.rs",
+      "kind": "store",
+      "count": 2,
+      "reason": "两处：①装载期给新进程挂 mm（未发布，无读者）；②exec 换表 —— 已收进 `PROCESS_TABLE.with_process` 锁内，正是与读侧 load+retain 互斥的那一次写。"
+    },
+    {
+      "file": "src/kernel/privileged/tests/test_mm.rs",
+      "kind": "store",
+      "count": 1,
+      "reason": "测试夹具直接写 mm 字段构造场景，不涉及真实进程表读者。"
+    }
+  ]
+}

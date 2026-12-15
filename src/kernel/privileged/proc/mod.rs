@@ -61,6 +61,8 @@ pub mod mechanism;
 pub mod namespace;
 pub mod oomd;
 pub mod posix_timer;
+/// 跨进程地址空间快照 (`/proc/<pid>/maps` 读侧, PF-12b)
+pub mod proc_mm;
 pub mod proc_ops;
 /// 进程表与 PCB: 进程 CRUD、状态机、引用计数回收与 FREG 恢复域
 pub mod process;
