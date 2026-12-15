@@ -23,8 +23,8 @@ use alloc::sync::Arc;
 use core::sync::atomic::{AtomicBool, Ordering};
 
 use super::inode::Inode;
-// `PROCFS_READ_MAX` 定义在 core 侧（`maps` 的截断标记要用它算正文上限），
-// 此处引用同一份，不复制数字。
+// `PROCFS_READ_MAX` 定义在 core 侧（定长文档单次渲染上限），此处引用同一份，
+// 不复制数字。`maps` 不走这条上限 —— 它按 `offset` 流式窗口渲染（PF-12d）。
 use super::procfs_core::{PROCFS_DATA, PROCFS_READ_MAX, ProcfsData};
 use super::vfs_manager::VFS_MANAGER;
 use super::vfs_types::{
@@ -36,7 +36,7 @@ use crate::privileged::proc::MAX_PROCESSES;
 use crate::privileged::proc::api::{
     proc_get_create_time, proc_scan_pids, process_get_current_pid, process_get_pwm, process_with,
 };
-use crate::privileged::proc::proc_mm::{MmPin, PidSnapshot, PinnedMm, pin_mm};
+use crate::privileged::proc::proc_mm::{MmPin, PidSnapshot, PinnedMm, pin_mm, vma_snapshot_pid};
 
 /// 静态根节点号（与 PF-0 节点表一致）
 const PROCFS_ROOT_NODE: u32 = 1;
@@ -611,17 +611,24 @@ impl ProcfsInode {
     /// 进程 exec 换表后, 同一个 fd 会读到新进程的映射 (Linux 的
     /// `proc_mem_open` 在 open 时就钉住, 正是为了避免这种串台)。
     fn pin_maps(node: ProcfsNodeRef) -> Option<PinnedMm> {
-        let ProcfsNodeRef::PidFile { pid, sub } = node else {
-            return None;
-        };
-        if sub != PID_SUB_MAPS {
-            return None;
-        }
+        let pid = Self::maps_pid_of(node)?;
         match pin_mm(pid) {
             MmPin::Pinned(pin) => Some(pin),
             // 打不开就没有可钉的对象: 保留按 pid 重新解析的路径, 由 read 侧
             // 如实渲染「进程已退出」/「无用户地址空间」说明行。
             MmPin::Gone | MmPin::NoAddressSpace => None,
+        }
+    }
+
+    /// 判断节点是否为 `maps`，是则给出目标 pid。
+    ///
+    /// `maps` 是唯一不按「整份渲染 + `offset` 切片」读的节点（长度无上限，
+    /// PF-12d 改为流式窗口渲染）；判断只写在这一处，钉住与读分发共用，不
+    /// 存在第二份「哪个子项是 maps」的口径。
+    fn maps_pid_of(node: ProcfsNodeRef) -> Option<u32> {
+        match node {
+            ProcfsNodeRef::PidFile { pid, sub } if sub == PID_SUB_MAPS => Some(pid),
+            _ => None,
         }
     }
 
@@ -672,29 +679,44 @@ impl Inode for ProcfsInode {
             return Err(KernelError::PermissionDenied);
         }
         let offset = crate::functions::intcast::usize_from_u64(offset);
+        // `maps` 的长度随目标进程的 VMA 数量增长、没有上限，故按 `offset` 流式
+        // 窗口渲染（PF-12d）：只产出本次要的那一段，不经过下面的定长 scratch，
+        // 也就不受 `PROCFS_READ_MAX` 约束。偏移超过文档末尾照样返回 0（EOF）。
+        if let Some(pin) = self.maps_pin.as_ref() {
+            // PF-12c：打开时已钉住目标地址空间, 直接渲染钉住的那一份。这里不能再
+            // 按 pid 重新解析 —— 目标 exec 之后会读到新进程的映射, 钉住就白做了。
+            return Ok(ProcfsData::render_process_maps(
+                PidSnapshot::Vmas(pin.snapshot()),
+                offset,
+                buf,
+            ));
+        }
+        if let Some(pid) = Self::maps_pid_of(self.node) {
+            // 打开时没钉住（进程已退出 / 无用户地址空间）才落到这里：按 pid 重新
+            // 解析一次，由渲染侧如实给出说明行，而不是伪造空表。
+            return Ok(ProcfsData::render_process_maps(
+                vma_snapshot_pid(pid),
+                offset,
+                buf,
+            ));
+        }
         if offset >= PROCFS_READ_MAX {
             return Ok(0);
         }
         let want = offset.saturating_add(buf.len()).min(PROCFS_READ_MAX);
         let mut scratch = alloc::vec![0u8; want];
-        let rc = if let Some(pin) = self.maps_pin.as_ref() {
-            // PF-12c：打开时已钉住目标地址空间, 直接渲染钉住的那一份。这里不能再
-            // 按 pid 重新解析 —— 目标 exec 之后会读到新进程的映射, 钉住就白做了。
-            ProcfsData::render_process_maps(PidSnapshot::Vmas(pin.snapshot()), &mut scratch)
-        } else {
-            match self.node {
-                ProcfsNodeRef::Static(node) => {
-                    let Some(read_key) = node.read_key else {
-                        return Err(KernelError::NotSupported);
-                    };
-                    ProcfsData::read(read_key, &mut scratch)
-                }
-                ProcfsNodeRef::PidFile { .. } => {
-                    let read_key = self.dynamic_read_key()?;
-                    ProcfsData::read(&read_key, &mut scratch)
-                }
-                ProcfsNodeRef::PidDir { .. } => return Err(KernelError::IsDirectory),
+        let rc = match self.node {
+            ProcfsNodeRef::Static(node) => {
+                let Some(read_key) = node.read_key else {
+                    return Err(KernelError::NotSupported);
+                };
+                ProcfsData::read(read_key, &mut scratch)
             }
+            ProcfsNodeRef::PidFile { .. } => {
+                let read_key = self.dynamic_read_key()?;
+                ProcfsData::read(&read_key, &mut scratch)
+            }
+            ProcfsNodeRef::PidDir { .. } => return Err(KernelError::IsDirectory),
         };
         if rc < 0 {
             // `ProcfsData::read` 返回负 errno；还原成强类型时先取绝对值，

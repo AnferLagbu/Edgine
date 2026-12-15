@@ -104,7 +104,7 @@
 | `0x8000_0000 \| (pid << 4) \| 4` | `/proc/<pid>/fd` | File | `read_process_fd` | 权限门通过后才列出 |
 | `0x8000_0000 \| (pid << 4) \| 5` | `/proc/<pid>/comm` | File | `read_process_comm` | PF-7 可读可写，写限同主体/特权主体 |
 | `0x8000_0000 \| (pid << 4) \| 6` | `/proc/<pid>/limits` | File | `read_process_limits` | PF-9 新增，真实 `RlimitTable` 渲染 |
-| `0x8000_0000 \| (pid << 4) \| 7` | `/proc/<pid>/maps` | File | `read_process_maps` | PF-12 新增；PF-12b 起对任意 pid 采集（表锁内 `mm_retain` + 锁外快照），三种结局分开渲染 |
+| `0x8000_0000 \| (pid << 4) \| 7` | `/proc/<pid>/maps` | File | `read_process_maps` | PF-12 新增；PF-12b 起对任意 pid 采集（表锁内 `mm_retain` + 锁外快照），三种结局分开渲染；PF-12c 起 open 钉住 mm；PF-12d 起按 `offset` 流式窗口渲染（无总长上限，取消截断标记） |
 
 - **PF-0：容量结论**
   - 描述：`PROCFS_MAX_ENTRIES = 32`、`PROCFS_MAX_NAME = 32`；PF-0 时静态树 20 项、静态表余量 12 项；PF-9 后静态树 24 项；PF-10 后静态树 25 项；PF-11 后静态树 26 项、余量 6 项。全内核 `MAX_PROCESSES = 256`，若 PID 条目进固定表，20 + 256 必然溢出。
@@ -198,7 +198,7 @@
   - 描述：补 `/proc/<pid>/maps`，内容来自当前进程的真实 VMA 快照（`vma_snapshot_current()`），不编造行。**只对当前进程采集**：框架层没有 `pid → mm` 的入口，跨进程 mm 是 PF-12b 的范围；对其它 pid 输出一行显式范围说明，而不是空表（空表会被读成「该进程没有映射」）。
   - 方案：`VmaInfo` 快照从 3 字段扩到 7 字段（新增 `kind: u8` / `offset: u64` / `inode_id: Option<u32>` / `shared: bool`，仍是 POD、无裸指针无锁）；`procfs_vfs` 增加动态子项 `PID_SUB_MAPS = 7`；`procfs_core::read_process_maps` 逐行渲染。**列口径 = `start-end perms offset inode label` 五列真值**：Linux 的 `dev` 列与文件路径列本工程没有数据源（VMA 只存 inode 编号，无设备号、无路径），故不印 `00:00` 之类的占位，改用首行注释 `# ... (dev 与文件路径未采集)` 声明缺哪两列 —— 宁可少两列并说明，也不让读者按 7 列解析。`perms` 用 `PageFlags` 常量判 `r`/`w`/`x`（`x` = 无 `NX`），第四位 `p`/`s` 取 `MAP_SHARED`；`label` 只按 `VmaType` 标注（`[anon]` / `[file]` / `[stack]` / `[heap]` / `[vdso]` / `[vvar]` / `[guard]` / `[dev]`），不伪造文件名。
   - 测试：`mm::api` 内联单测 1 例（快照必须带上四个新字段，缺了就只能在上层编 offset/inode）；host-tests 新增 `procfs_vfs_pf12_test.rs` 2 例（PID 目录列出 `maps`、节点号 `0x8000_0000 | pid<<4 | 7`、只读 0444；非当前进程返回范围说明而不是伪造映射行）；`init-test` 探针增加 `/proc/self/maps` 段（首行口径声明存在、其后至少一行以 8 位十六进制地址 + `-` 开头、且不得出现范围说明行）。**渲染另抽成纯函数** `ProcfsData::write_maps_lines(vmas, buf)`（输入只有快照与缓冲区），并加两条内核单测逐字节钉死列宽与位映射 —— 地址补零、offset 补零、inode 右对齐 5 位、`x` 由「无 `NX`」推出、`p`/`s` 取 `shared`、label 取 `kind`，另一条钉「空快照写 0 字节」。理由：这几类缺陷（少一个零、少一个空格、`NX` 判反）在 QEMU 探针里都只表现为「像一行十六进制」，**结构上不可观测**，只能靠能逐字节比对的单测兜。负控制实测：inode 补位 5→4 红、`NX` 判反红，复原后 1647 passed。
-  - 截断口径：`maps` 是唯一长度随运行时状态增长的 procfs 节点（VMA 表是 `Vec`，无固定上限），而 `procfs_vfs::read` 的渲染 scratch 以 `PROCFS_READ_MAX = 64 KiB` 为上限 —— 超过它的部分此前是**静默丢弃**，读者看到的是「像 EOF」。现在超上限时在正文末尾写一行 `# 截断: 快照共 N 个 VMA / T 字节, 超出 procfs 单次读上限; 其后内容未采集`，两个数字都是第一遍量长度的真实读数。三条设计约束：①标记位置 = `上限 - 表头长度 - 标记长度`，**与调用方给的缓冲大小无关**（否则同一 `offset` 两次读到不同内容）；②按整行原子写入，任何一行要么整行写下、要么留给下一次读，不留半行；③`total ≤ 上限` 时不写标记 —— 小缓冲读到的短内容属正常部分读（`want` 随 `offset` 增长后自愈），不是截断。常量 `PROCFS_READ_MAX` 从 vfs 侧移到 core 侧并由 vfs 引用同一份，避免两处数字漂移。
+  - 截断口径（**PF-12d 已改为流式窗口: 不再有总长上限, 也不再写截断标记**）：`maps` 是唯一长度随运行时状态增长的 procfs 节点（VMA 表是 `Vec`，无固定上限），而 `procfs_vfs::read` 的渲染 scratch 以 `PROCFS_READ_MAX = 64 KiB` 为上限 —— 超过它的部分此前是**静默丢弃**，读者看到的是「像 EOF」。现在超上限时在正文末尾写一行 `# 截断: 快照共 N 个 VMA / T 字节, 超出 procfs 单次读上限; 其后内容未采集`，两个数字都是第一遍量长度的真实读数。三条设计约束：①标记位置 = `上限 - 表头长度 - 标记长度`，**与调用方给的缓冲大小无关**（否则同一 `offset` 两次读到不同内容）；②按整行原子写入，任何一行要么整行写下、要么留给下一次读，不留半行；③`total ≤ 上限` 时不写标记 —— 小缓冲读到的短内容属正常部分读（`want` 随 `offset` 增长后自愈），不是截断。常量 `PROCFS_READ_MAX` 从 vfs 侧移到 core 侧并由 vfs 引用同一份，避免两处数字漂移。
   - 状态：[X]
 
 - **PF-12b：跨进程映射读面（maps · 锁序与生命周期登记）**
@@ -237,6 +237,17 @@
   - 负控制：把 `maps_pin` 临时改成 `None`（等于回到 PF-12b 口径），该 host 用例立刻红——换表后只剩表头、旧区间消失；恢复后绿。判别力来自「两侧都返回成功，只内容不同」，不靠 panic。
   - 边界：只钉 `maps`，其余 pid 节点仍按 pid 每次解析——钉住会把 `MmStruct` 的生命周期拉长到 fd 关闭，没必要为 `status` / `cmdline` 这点收益付代价。inode 号还原路径（`new_unattributed`）不钉：那条路径没有打开主体，也没有 fd 生命周期可挂。钉住期间目标被 exec 时，钉住的那份 mm 已 `exit_mmap` 拆空，读出来是「表头 + 零行」——这是该地址空间的真实读数，不是三态说明行。
   - 编号说明：PF-12 收尾时把「`offset` 分块渲染 + 稳定行边界」也写作「属 PF-12c」；本轮 PF-12c 取的是 PF-12b 末尾登记的 fd 级钉住，`offset` 语义改造另立 **PF-12d**（未开始）。
+  - 状态：[X]
+
+- **PF-12d：maps 的 offset 语义（流式窗口渲染）**
+  - 描述：`maps` 的长度由目标进程的 VMA 数量决定，是全树唯一没有上限的 procfs 文档。此前 `read` 走的是「把整份文档渲染进 `PROCFS_READ_MAX = 64 KiB` 的 scratch，再按 `offset` 切片」——于是第 64 KiB 之后的内容不是「读得慢」而是**不可达**（上一版用一行截断标记顶替，读者拿到的是一份自称截断的读数）。本批改语义：`read(offset, buf)` 直接产出文档的 `[offset, offset+buf.len())` 字节窗口，文档多长都只占本次缓冲，不再有总长上限，也不再需要截断标记。
+  - 方案：`write_maps_lines` 换成 `write_maps_window(vmas, offset, buf)`，配一个 `copy_window(src, skip, buf, pos) -> bool` 字节窗口原语（`skip` = 本段还要跳过的字节数，返回值 = 缓冲已写满）。`render_process_maps` 增加 `offset` 参数，**三态说明行也走同一原语**——否则 `read` 到 `offset > 0` 会把说明行反复吐出来，读者永远等不到 EOF。`ProcfsInode::read` 在 `PROCFS_READ_MAX` 检查**之前**分流：`maps_pin` 有值走钉住那份，否则 `maps_pid_of(node)` 命中就按 pid 重新解析一次，两者都直接调 `render_process_maps`，不经 scratch。`maps_pid_of` 同时被 `pin_maps` 复用——「哪个子项是 maps」只写一处。
+  - offset 语义（本批契约）：文档是「表头 + 每行一条 VMA」的确定性字节流，`read(offset, buf)` 返回其中 `[offset, offset+len)`；落在行中间就从该行对应字节续写。**相邻两次读拼起来必须逐字节等于一次性渲染的全文**——不丢字节、不重复、不重排。这不是实现细节，是 `pread` 可用的前提（`dd bs=7` 这类非对齐读者也不能丢字节）。
+  - 代价与不做：定位偏移只能逐行量长度（行宽随 label 与 inode 位数变化，没有定长格式），故单次读是 `O(offset 之前的行数 + 本次字节数)`。**不做**「inode 上缓存游标」：`Inode::read` 拿 `&self`，缓存要么加锁、要么改成 `&mut self`，与本项目「同一 fd 的两次读互不影响」的读契约冲突，也会让 `pread` 与顺序读共享可变状态。**不做**「按行跳转」语义（要求 `offset` 必为行首）：那会让 7 字节一读的读者永远读不到第二行。
+  - 稳定行边界的真实含义：只要目标进程的 VMA 表不变，任意分块、任意顺序的读都拼出同一份文本。VMA 表在两次读之间增删仍会让 `offset` 错位（行数与行长都变了）——Linux 用「按 VMA 下标续读」规避字节错位，代价是 `pread` 不可用；本工程选字节流，把这条写成已知边界，不假装原子。
+  - 测试：内核单测改写 6 条（列宽/位映射逐字节钉死不变；单行长度上限；**任意分块拼接等于全文**，块长 1/3/7/16/64/4096；**行中间续读**逐字节等于全文对应位置且不退回行首；**1600 条 VMA（约 72 KiB）整份可达**——总长 > 64 KiB、行数 = 表头 + 1600、末条地址在场、无截断标记；空正文任意 `offset` 返回 0）。host 新增 `maps_document_beyond_read_cap_is_fully_reachable`：1600 条映射的 mock 进程按 4 KiB 一块读完，断言 > 64 KiB、无 `# 截断`、行数 1601；再在 `offset = 70_000` 处读 128 字节，断言逐字节等于全文对应位置、同一 `offset` 两次读结果一致。
+  - 负控制（实测红）：①把 `offset >= PROCFS_READ_MAX ⇒ 0` 移回 maps 分支之前（恢复旧口径）→ host 用例红，读数「实际 65536 字节」正是旧上限；②在 `write_maps_window` 里按 `PROCFS_READ_MAX` 截断正文 → 内核单测红，行数 `1458 ≠ 1601`。两处复原后 1656 passed。
+  - 边界：不再有总长上限，但单次读仍受调用方缓冲限制（属正常部分读）；`stat` 的 size 仍是 0（procfs 不报文档长度，与 Linux 同形）；三态说明行各自是一份完整文档，`offset` 超过其长度返回 0；`PROCFS_READ_MAX` 现在只约束**定长文档**（status / cmdline / mounts 等），注释已同步。
   - 状态：[X]
 
 ### 待办

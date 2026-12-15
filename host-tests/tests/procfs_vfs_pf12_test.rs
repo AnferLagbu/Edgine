@@ -48,6 +48,32 @@ impl TestProc {
         assert!(PROCESS_TABLE.insert(Box::into_raw(proc)), "进程插入失败");
         Self { pid }
     }
+
+    /// 造一个挂 `count` 条映射的 mock 进程（PF-12d：文档长度超过定长读上限）.
+    fn with_vma_count(name: &str, count: usize) -> Self {
+        let pid = PROCESS_TABLE
+            .allocate_pid()
+            .expect("PROCESS_TABLE.allocate_pid 失败");
+        let proc = Box::new(Process::new(pid, name, None));
+        let mm = Box::new(MmStruct::new());
+        {
+            let mut vmas = mm.vmas.lock();
+            for i in 0..count {
+                let base = 0x1000u64
+                    .saturating_mul(u64::try_from(i).expect("下标溢出"))
+                    .saturating_add(0x1000_0000);
+                vmas.push(Vma::new(
+                    usize::try_from(base).expect("区间起点溢出"),
+                    usize::try_from(base.saturating_add(0x1000)).expect("区间终点溢出"),
+                    PageFlags::PRESENT,
+                    VmaType::Anonymous,
+                ));
+            }
+        }
+        proc.mm.store(Box::into_raw(mm), Ordering::Release);
+        assert!(PROCESS_TABLE.insert(Box::into_raw(proc)), "进程插入失败");
+        Self { pid }
+    }
 }
 
 impl Drop for TestProc {
@@ -180,4 +206,55 @@ fn maps_fd_pins_address_space_across_exec_swap() {
         !after.contains("已退出") && !after.contains("无用户地址空间"),
         "钉住的地址空间仍然有效，不得退化成说明行，实际 {after:?}"
     );
+}
+
+/// PF-12d：`maps` 的文档长度不受单次读上限约束，分块读取必须整份可达。
+///
+/// 判别力来自两条读数：整份文本长度与行数。改动前 `read` 先把全文渲染进
+/// `PROCFS_READ_MAX = 64 KiB` 的 scratch 再按 `offset` 切片，第 64 KiB 之后
+/// 的映射行与「offset 落在 64 KiB 之后」的读都拿不到 —— 这条用例会读到截断
+/// 标记、行数少于 1600、末尾大偏移读回 0，三处同时红。
+#[test]
+fn maps_document_beyond_read_cap_is_fully_reachable() {
+    const ROWS: usize = 1600;
+    let fs = ProcFs::new();
+    assert!(fs.fs_mount("/proc").is_ok());
+    let proc = TestProc::with_vma_count("pf12d-big-maps", ROWS);
+    let inode = open(&fs, &format!("{}/maps", proc.pid));
+
+    // 4096 字节一块顺序读完：这是「用户按页读整个文件」的真实形态。
+    let text = read_text(inode.as_ref());
+    assert!(
+        text.len() > 64 * 1024,
+        "本用例必须超过改动前的 64 KiB 上限才有判别力，实际 {} 字节",
+        text.len()
+    );
+    assert!(
+        !text.contains("# 截断"),
+        "流式渲染不该再出现截断标记，实际末尾 {:?}",
+        text.chars().rev().take(120).collect::<String>()
+    );
+    assert_eq!(
+        text.lines().count(),
+        ROWS + 1,
+        "行数应为表头 + {ROWS} 条映射"
+    );
+
+    // 大偏移 + 小缓冲：改动前 `offset >= PROCFS_READ_MAX` 直接返回 0。
+    let mut buf = [0u8; 128];
+    let n = inode.read(70_000, &mut buf, 0).expect("大偏移读取应成功");
+    assert!(n == 128, "缓冲足够时应写满 128 字节，实际 {n}");
+    assert_eq!(
+        &buf[..n],
+        text.as_bytes()
+            .get(70_000..70_000 + n)
+            .expect("全文对应区间应存在"),
+        "大偏移读到的字节必须逐字节等于全文对应位置"
+    );
+
+    // 偏移与分块无关：同一个 offset 无论前面怎么读，返回的字节都一样。
+    let mut again = [0u8; 128];
+    let m = inode.read(70_000, &mut again, 0).expect("重复读取应成功");
+    assert_eq!(n, m, "同一 offset 两次读长度不一致");
+    assert!(buf[..n] == again[..m], "同一 offset 两次读内容不一致");
 }

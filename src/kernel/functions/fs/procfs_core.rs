@@ -30,25 +30,23 @@ fn process_state_label(state: ProcessState) -> (char, &'static str) {
     }
 }
 
-// ---- PF-12 maps 渲染与截断 -------------------------------------------
+// ---- PF-12 maps 渲染 ------------------------------------------------
 
-/// procfs 单次渲染上限 (字节).
+/// 定长文档的单次渲染上限 (字节).
 ///
-/// 动态 proc 文件先渲染到该长度再按 `offset` 切片, 避免调用方给出的巨大
-/// `offset` 直接变成一次巨量分配. 放在本模块是因为 `maps` 的截断标记
-/// 需要知道它; `procfs_vfs::read` 直接引用这一份, 不复制数字.
+/// 除 `maps` 外的 proc 文件都是「整份文档远小于该值」的定长文本, 走这条
+/// 路径: 先渲染到该长度再按 `offset` 切片, 避免调用方给出的巨大 `offset`
+/// 直接变成一次巨量分配. `maps` 不适用 —— 它的长度随目标进程的 VMA 数量
+/// 增长, 上限会变成「不可达的尾巴」(PF-12d 改为按 `offset` 流式窗口渲染).
 pub(super) const PROCFS_READ_MAX: usize = 64 * 1024;
 
-/// `maps` 的表头行 —— 也是唯一的书写来源, 长度在截断计算里复用.
+/// `maps` 的表头行 —— 也是唯一的书写来源.
 const MAPS_HEADER: &str = "# start-end perms offset inode label (dev 与文件路径未采集)\n";
 
 /// 单行 `maps` 的最坏长度: 8+1+8+1+4+1+8+1+5+1+9+1 = 48, 取 64 留余量.
 ///
 /// 行长必须整体放得下: 渲染按「整行原子」写入, 半行会被读成列错位.
 const MAPS_LINE_MAX: usize = 64;
-
-/// 截断标记的最坏长度 (两个十进制数各 20 位 + 中文文案), 取 192.
-const MAPS_TRUNC_MARK_MAX: usize = 192;
 
 /// `procfs` 条目表容量
 pub const PROCFS_MAX_ENTRIES: usize = 32;
@@ -837,101 +835,110 @@ impl ProcfsData {
     /// 路径列本工程未采集 (VMA 只存 inode 编号, 没有设备号与路径), 故**不印**
     /// `00:00` 之类的占位; 首行注释声明缺哪一列, 读者不会把 5 列当 7 列解析。
     ///
-    /// 观测语义: 快照只保证内存安全, 不保证与目标进程的 exec / mmap 原子 ——
-    /// 同一 fd 在目标 exec 前后两次读, 可能来自两份不同的地址空间。
+    /// 这个入口是「从文档开头读」的通用形态 (`ProcfsData::read` 没有 `offset`
+    /// 参数); 带 `offset` 的读由 `ProcfsInode::read` 直接调
+    /// [`Self::render_process_maps`], 两条路径共用同一份渲染。
     fn read_process_maps(pid: u32, buf: &mut [u8]) -> i32 {
         use crate::privileged::proc::proc_mm::vma_snapshot_pid;
 
-        Self::render_process_maps(vma_snapshot_pid(pid), buf)
+        let written = Self::render_process_maps(vma_snapshot_pid(pid), 0, buf);
+        crate::functions::intcast::low_i32_from_usize(written)
     }
 
-    /// 把一份**既有快照**渲染成 `/proc/<pid>/maps` 文本 (PF-12c)。
+    /// 把一份**既有快照**的 `[offset, offset+buf.len())` 窗口渲染进 `buf` (PF-12c/PF-12d)。
     ///
     /// 与 [`Self::read_process_maps`] 拆开的理由: fd 级钉住 (`ProcfsInode` 的
     /// `maps_pin`) 已经持有目标地址空间, 不能再按 pid 重新解析一次 —— 否则目标
-    /// exec 之后同一个 fd 会换到新地址空间, 钉住就白做了。三态说明行、表头与
-    /// 截断标记只在下面这一处实现, 两条入口共用, 不存在第二份口径。
+    /// exec 之后同一个 fd 会换到新地址空间, 钉住就白做了。三态说明行与表头
+    /// 只在下面这一处实现, 各入口共用, 不存在第二份口径。
+    ///
+    /// **按字节窗口而不是「整份渲染后切片」**: `maps` 的长度由目标进程的 VMA
+    /// 数量决定, 没有上限; 先渲染进定长 scratch 会让超出部分彻底不可达
+    /// (读者看到的是「像 EOF」)。这里只产出调用方要的那一段, 文档多长都不影响
+    /// 单次读的内存占用。
     pub(crate) fn render_process_maps(
         snapshot: crate::privileged::proc::proc_mm::PidSnapshot,
+        offset: usize,
         buf: &mut [u8],
-    ) -> i32 {
+    ) -> usize {
         use crate::privileged::proc::proc_mm::PidSnapshot;
 
+        let mut skip = offset;
         let mut pos = 0usize;
         let vmas = match snapshot {
             PidSnapshot::Vmas(vmas) => vmas,
             PidSnapshot::Gone => {
-                Self::write_str(buf, &mut pos, "# 进程已退出: 无地址空间可采集\n");
-                return crate::functions::intcast::low_i32_from_usize(pos);
-            }
-            PidSnapshot::NoAddressSpace => {
-                Self::write_str(
+                Self::copy_window(
+                    "# 进程已退出: 无地址空间可采集\n".as_bytes(),
+                    &mut skip,
                     buf,
                     &mut pos,
-                    "# 该进程无用户地址空间 (内核线程或未挂载 mm)\n",
                 );
-                return crate::functions::intcast::low_i32_from_usize(pos);
+                return pos;
+            }
+            PidSnapshot::NoAddressSpace => {
+                Self::copy_window(
+                    "# 该进程无用户地址空间 (内核线程或未挂载 mm)\n".as_bytes(),
+                    &mut skip,
+                    buf,
+                    &mut pos,
+                );
+                return pos;
             }
         };
-        Self::write_str(buf, &mut pos, MAPS_HEADER);
-        let rest = buf.get_mut(pos..).unwrap_or(&mut []);
-        pos += Self::write_maps_lines(&vmas, rest);
-        crate::functions::intcast::low_i32_from_usize(pos)
+        if Self::copy_window(MAPS_HEADER.as_bytes(), &mut skip, buf, &mut pos) {
+            return pos;
+        }
+        pos += Self::write_maps_window(&vmas, skip, buf.get_mut(pos..).unwrap_or(&mut []));
+        pos
     }
 
-    /// 把 VMA 快照渲染成 maps 行, 返回写入字节数.
+    /// 把 maps 正文 (不含表头) 的 `[offset, offset+buf.len())` 窗口写进 `buf`.
     ///
-    /// 与 `read_process_maps` 分开是为了可测: 渲染是纯函数 (输入只有快照与
-    /// 缓冲区), 不碰当前 mm / 当前 pid 这类全局 —— 否则只能在 QEMU 里验,
-    /// 而 QEMU 探针只能断言「像一行」, 钉不住列宽与 perms 映射.
-    fn write_maps_lines(vmas: &[crate::privileged::mm::api::VmaInfo], buf: &mut [u8]) -> usize {
-        let mut line = [0u8; MAPS_LINE_MAX];
-        // 第一遍只量长度, 不改 `buf`: 判断「整份放得下」还是「撞了单次读上限」.
-        // 与第二遍共用 `render_maps_line`, 不存在第二份计数逻辑可漂移.
-        let mut total = 0usize;
-        for vma in vmas {
-            total += Self::render_maps_line(vma, &mut line);
-        }
-        // 正文可用量 = 单次读上限 - 表头长度; 表头长度取自 `MAPS_HEADER` 本身.
-        let body_cap = PROCFS_READ_MAX.saturating_sub(MAPS_HEADER.len());
-        let truncated = total > body_cap;
-        let mut mark = [0u8; MAPS_TRUNC_MARK_MAX];
-        let mark_len = if truncated {
-            Self::render_maps_trunc_mark(&mut mark, vmas.len(), total)
-        } else {
-            0
-        };
-        // 截断时正文只到「上限 - 标记长度」, 标记落在由常量和数据决定的位置,
-        // **与调用方给的缓冲大小无关** —— 否则同一个 `offset` 会读出不同字节.
-        let content_cap = if truncated {
-            body_cap.saturating_sub(mark_len)
-        } else {
-            usize::MAX
-        };
+    /// `offset` 是**文档内字节偏移**, 不是行号: 落在某一行中间时就从该行的对应
+    /// 字节续写, 相邻两次读拼起来必须逐字节等于一次性渲染的全文。这是
+    /// `pread` 能用的前提 —— 读者按 7 字节一读也不会丢字节或重复。
+    ///
+    /// 代价: 定位偏移只能靠逐行量长度 (行的宽度随 label 与 inode 位数变化,
+    /// 没有定长格式), 故单次读的成本是 `O(offset 之前的行数 + 本次字节数)`。
+    /// 不为此在 inode 上缓存游标: `Inode::read` 拿的是 `&self`, 缓存要么加锁
+    /// 要么改成 `&mut self`, 与「同一个 fd 的两次读互不影响」冲突。
+    fn write_maps_window(
+        vmas: &[crate::privileged::mm::api::VmaInfo],
+        offset: usize,
+        buf: &mut [u8],
+    ) -> usize {
+        let mut skip = offset;
         let mut pos = 0usize;
-        let mut cap_hit = false;
+        let mut line = [0u8; MAPS_LINE_MAX];
         for vma in vmas {
             let len = Self::render_maps_line(vma, &mut line);
-            if pos.saturating_add(len) > content_cap {
-                cap_hit = true;
+            if Self::copy_window(&line[..len], &mut skip, buf, &mut pos) {
                 break;
             }
-            // 本次缓冲不够: 正常的部分读 (下次 `offset` 变大后自愈), 不是截断.
-            if pos.saturating_add(len) > buf.len() {
-                break;
-            }
-            buf[pos..pos + len].copy_from_slice(&line[..len]);
-            pos += len;
         }
-        if truncated && cap_hit {
-            // 标记可能整行或只是开头落进本次缓冲; 写不完整由后续读自愈
-            // (每次按 `offset` 重渲染同一份确定性文本).
-            let end = pos.saturating_add(mark_len).min(buf.len());
-            let n = end.saturating_sub(pos);
-            buf[pos..end].copy_from_slice(&mark[..n]);
-            pos = end;
-        }
+        // `skip` 没走到 0 说明 `offset` 落在文档末尾之外: `pos` 保持 0, 由调用方
+        // 读成 EOF。不返回错误 —— 过了末尾就是没有数据, 与 Linux 一致。
         pos
+    }
+
+    /// 把 `src` 中从 `*skip` 字节起的部分拷进 `buf[*pos..]`, 并推进两个游标.
+    ///
+    /// 返回 `true` 表示 `buf` 已写满 (调用方应立即停止); `false` 表示 `src`
+    /// 整段已消费完. `*skip` 是「文档前缀还要跳过多少字节」, 只在 `offset`
+    /// 落在本段中间时非零, 之后恒为 0。
+    fn copy_window(src: &[u8], skip: &mut usize, buf: &mut [u8], pos: &mut usize) -> bool {
+        if *skip >= src.len() {
+            *skip -= src.len();
+            return false;
+        }
+        let tail = &src[*skip..];
+        *skip = 0;
+        let room = buf.len().saturating_sub(*pos);
+        let n = tail.len().min(room);
+        buf[*pos..*pos + n].copy_from_slice(&tail[..n]);
+        *pos += n;
+        n < tail.len()
     }
 
     /// 渲染单条 VMA 为一行 `maps` 文本, 返回行长 (含 `\n`).
@@ -957,32 +964,6 @@ impl ProcfsData {
         Self::write_str(line, &mut pos, " ");
         Self::write_str(line, &mut pos, Self::vma_kind_label(vma.kind));
         Self::write_str(line, &mut pos, "\n");
-        pos
-    }
-
-    /// 渲染 `maps` 的截断标记行, 返回长度 (含 `\n`).
-    ///
-    /// 两个数字都是真实读数: 快照里的 VMA 总数与整份文本的字节数 —— 第一遍
-    /// 量长度时得到, 不是估算. 标记只说「其后未采集」, 不假装知道后面是什么.
-    fn render_maps_trunc_mark(buf: &mut [u8], vmas: usize, total: usize) -> usize {
-        let mut pos = 0usize;
-        Self::write_str(buf, &mut pos, "# 截断: 快照共 ");
-        Self::write_u64(
-            buf,
-            &mut pos,
-            crate::functions::intcast::u64_from_usize(vmas),
-        );
-        Self::write_str(buf, &mut pos, " 个 VMA / ");
-        Self::write_u64(
-            buf,
-            &mut pos,
-            crate::functions::intcast::u64_from_usize(total),
-        );
-        Self::write_str(
-            buf,
-            &mut pos,
-            " 字节, 超出 procfs 单次读上限; 其后内容未采集\n",
-        );
         pos
     }
 
@@ -1357,6 +1338,7 @@ mod tests {
     use super::*;
     use crate::privileged::mm::PageFlags;
     use crate::privileged::mm::api::VmaInfo;
+    use crate::privileged::proc::proc_mm::PidSnapshot;
 
     /// 收集某个父节点的直接子项名
     fn child_names(data: &ProcfsData, parent: u32) -> alloc::vec::Vec<alloc::string::String> {
@@ -1484,7 +1466,7 @@ mod tests {
             },
         ];
         let mut buf = [0u8; 256];
-        let n = ProcfsData::write_maps_lines(&vmas, &mut buf);
+        let n = ProcfsData::write_maps_window(&vmas, 0, &mut buf);
         let text = core::str::from_utf8(&buf[..n]).expect("maps 行必须是 ASCII");
         assert_eq!(
             text,
@@ -1493,12 +1475,12 @@ mod tests {
         );
     }
 
-    /// 单行渲染最坏长度与截断标记最坏长度必须真的落在暂存区里.
+    /// 单行最坏长度必须真的落在暂存区里.
     ///
-    /// 这两个上限是「整行原子写入」的前提: 行超出暂存区会被静默截半行,
-    /// 读者看到的是列错位; 标记超出暂存区会让标记本身残缺.
+    /// 这个上限是「整行原子渲染」的前提: 行超出暂存区会被静默截半行, 读者
+    /// 看到的是列错位。
     #[test]
-    fn maps_line_and_mark_fit_within_scratch() {
+    fn maps_line_fits_within_scratch() {
         let mut line = [0u8; MAPS_LINE_MAX];
         for kind in 0u8..=8 {
             let vma = VmaInfo {
@@ -1513,19 +1495,10 @@ mod tests {
             let n = ProcfsData::render_maps_line(&vma, &mut line);
             assert!(n < MAPS_LINE_MAX, "maps 单行 {n} 字节超出暂存区");
         }
-        let mut mark = [0u8; MAPS_TRUNC_MARK_MAX];
-        let n = ProcfsData::render_maps_trunc_mark(&mut mark, usize::MAX, usize::MAX);
-        assert!(n < MAPS_TRUNC_MARK_MAX, "截断标记 {n} 字节超出暂存区");
     }
 
-    /// 同一快照在不同缓冲下渲染, 前面已输出的字节必须逐字节一致.
-    ///
-    /// 这是 `offset` 语义的前提: 截断标记的位置由「上限 - 标记长度」决定,
-    /// **不能**由调用方这次给了多大的缓冲决定 —— 否则同一 `offset` 两次读到
-    /// 不同内容, 读者会重读或跳过一段.
-    #[test]
-    fn maps_lines_prefix_is_stable_across_buffer_sizes() {
-        let count = 1600usize;
+    /// 构造 n 条互不相同的匿名映射，地址按 0x1000 递增.
+    fn sample_vmas(count: usize) -> alloc::vec::Vec<VmaInfo> {
         let mut vmas = alloc::vec::Vec::with_capacity(count);
         for i in 0..count {
             let base = 0x1000u64.saturating_mul(i as u64);
@@ -1539,114 +1512,130 @@ mod tests {
                 shared: false,
             });
         }
-        let cap = PROCFS_READ_MAX - MAPS_HEADER.len();
-        let mut big = alloc::vec![0u8; cap];
-        let mut small = alloc::vec![0u8; 4096];
-        let n_big = ProcfsData::write_maps_lines(&vmas, &mut big);
-        let n_small = ProcfsData::write_maps_lines(&vmas, &mut small);
-        assert!(n_small <= n_big, "小缓冲不该写出更多字节");
-        assert!(
-            n_small < n_big,
-            "小缓冲必须比上限少, 否则这条用例没测到差异"
-        );
-        let diff = big[..n_small]
-            .iter()
-            .zip(small[..n_small].iter())
-            .position(|(a, b)| a != b);
-        assert!(
-            diff.is_none(),
-            "渲染前缀自第 {:?} 字节起不一致 = 截断位置依赖了缓冲大小",
-            diff
-        );
-        assert!(
-            !core::str::from_utf8(&small[..n_small])
-                .unwrap_or("")
-                .contains("# 截断"),
-            "小缓冲读不到标记, 不应把标记挤进前 4 KiB"
-        );
+        vmas
     }
 
-    /// 缓冲装到第 n.5 行时只能写前 n 行整行, 不许留半行.
+    /// 任意分块大小下，连续 `read` 拼出来的字节必须等于一次性渲染的全文.
     ///
-    /// 半行会被读者当成一个列错位的完整行, 而 `offset` 语义要求字节流稳定:
-    /// 第 n+1 行的开头只能由下一次读给出, 不能先写一半再续.
+    /// 这是 `offset` 语义的全部内容：按字节窗口渲染不许丢字节、不许重复、
+    /// 不许重排序。分块取 1 / 3 / 7 / 16 / 64 / 4096 —— 1 字节必然在每一行
+    /// 中间续读，64 恰好等于单行暂存区，4096 远大于单行，四种情形各测一遍。
     #[test]
-    fn maps_lines_never_emit_half_line_on_small_buffer() {
-        let mut vmas = alloc::vec::Vec::new();
-        for i in 0..3u64 {
-            let base = 0x1000u64.saturating_mul(i + 1);
-            vmas.push(VmaInfo {
-                start: base,
-                end: base.saturating_add(0x1000),
-                flags_bits: (PageFlags::PRESENT | PageFlags::NX).bits(),
-                kind: 0,
-                offset: 0,
-                inode_id: None,
-                shared: false,
-            });
+    fn maps_windows_concatenate_to_full_document() {
+        let vmas = sample_vmas(40);
+        let mut full = alloc::vec![0u8; 4096];
+        let total = ProcfsData::render_process_maps(PidSnapshot::Vmas(vmas.clone()), 0, &mut full);
+        assert!(total > 0, "样例快照不该渲染出 0 字节");
+        for chunk in [1usize, 3, 7, 16, 64, 4096] {
+            let mut got = alloc::vec::Vec::new();
+            let mut offset = 0usize;
+            let mut buf = alloc::vec![0u8; chunk];
+            loop {
+                let n = ProcfsData::render_process_maps(
+                    PidSnapshot::Vmas(vmas.clone()),
+                    offset,
+                    &mut buf,
+                );
+                assert!(n <= chunk, "单次读 {n} 字节超出缓冲 {chunk}");
+                if n == 0 {
+                    break;
+                }
+                got.extend_from_slice(&buf[..n]);
+                offset += n;
+                assert!(offset <= full.len(), "分块 {chunk} 读出了超出全文的字节");
+            }
+            assert_eq!(got.len(), total, "分块 {chunk} 读出的总长与全文不符");
+            assert!(got == full[..total], "分块 {chunk} 拼接结果与全文不一致");
         }
-        // 三行 135 字节, 缓冲只给两行 + 10 字节.
-        let mut buf = [0u8; 100];
-        let n = ProcfsData::write_maps_lines(&vmas, &mut buf);
-        assert_eq!(n, 90, "只应写下两整行");
-        assert_eq!(buf[89], b'\n', "最后写出的字节必须是换行");
-        let text = core::str::from_utf8(&buf[..n]).expect("maps 行必须是 ASCII");
-        assert_eq!(text.lines().count(), 2);
     }
 
-    /// PF-12: 超过单次读上限时必须留一行截断标记, 不能静默变成「像 EOF」.
-    ///
-    /// 构造 1600 条 VMA（约 72 KiB 文本, 超 64 KiB 上限）。判据三条:
-    /// 写入量不得超缓冲; 最后一行必须是标记且带真实读数; 标记之前只能是
-    /// 完整行（按行切分后每段都以 `\n` 结尾, 长度一致）。
+    /// `offset` 落在行中间时，返回的必须是该行对应位置起的字节，不能重新
+    /// 从行首开始（那会让读者重复读取一行）也不能跳过该行剩余部分.
     #[test]
-    fn maps_lines_marks_truncation_instead_of_silent_eof() {
+    fn maps_window_resumes_mid_line() {
+        let vmas = sample_vmas(3);
+        let mut full = alloc::vec![0u8; 1024];
+        let total = ProcfsData::render_process_maps(PidSnapshot::Vmas(vmas.clone()), 0, &mut full);
+        // 表头之后第 10 个字节：必然落在第一行内部.
+        let offset = MAPS_HEADER.len() + 10;
+        let mut buf = [0u8; 32];
+        let n = ProcfsData::render_process_maps(PidSnapshot::Vmas(vmas), offset, &mut buf);
+        assert_eq!(n, 32, "缓冲足够时应写满");
+        assert!(
+            buf[..n] == full[offset..offset + n],
+            "行中间续读必须逐字节等于全文对应位置"
+        );
+        assert!(
+            buf[..n] != full[MAPS_HEADER.len()..MAPS_HEADER.len() + n],
+            "行中间续读不能退回行首重读"
+        );
+        // 末尾之后：返回 0，由调用方读成 EOF.
+        let mut tail = [0u8; 32];
+        assert_eq!(
+            ProcfsData::render_process_maps(PidSnapshot::Vmas(sample_vmas(3)), total, &mut tail),
+            0,
+            "offset == 文档长度时必须返回 0"
+        );
+        assert_eq!(
+            ProcfsData::render_process_maps(
+                PidSnapshot::Vmas(sample_vmas(3)),
+                total + 4096,
+                &mut tail
+            ),
+            0,
+            "offset 越过末尾时必须返回 0"
+        );
+    }
+
+    /// 文档长度不受定长读上限约束：1600 条 VMA（约 72 KiB）必须整份可达.
+    ///
+    /// 回归锚点：改动前 `maps` 走「整份渲染进 `PROCFS_READ_MAX` scratch」的
+    /// 路径，第 64 KiB 之后的内容被截断标记顶替，这条用例根本读不全 ——
+    /// 只要有人把上限加回来，行数或总长立刻对不上。
+    #[test]
+    fn maps_document_longer_than_read_cap_is_fully_reachable() {
         let count = 1600usize;
-        let mut vmas = alloc::vec::Vec::with_capacity(count);
-        for i in 0..count {
-            let base = 0x1000u64.saturating_mul(i as u64);
-            vmas.push(VmaInfo {
-                start: base,
-                end: base.saturating_add(0x1000),
-                flags_bits: (PageFlags::PRESENT | PageFlags::NX).bits(),
-                kind: 0,
-                offset: 0,
-                inode_id: None,
-                shared: false,
-            });
+        let vmas = sample_vmas(count);
+        let mut got = alloc::vec::Vec::new();
+        let mut offset = 0usize;
+        let mut buf = [0u8; 4096];
+        loop {
+            let n =
+                ProcfsData::render_process_maps(PidSnapshot::Vmas(vmas.clone()), offset, &mut buf);
+            if n == 0 {
+                break;
+            }
+            got.extend_from_slice(&buf[..n]);
+            offset += n;
+            assert!(offset < 1 << 24, "读取没有收敛，疑似窗口不推进 offset");
         }
-        let cap = PROCFS_READ_MAX - MAPS_HEADER.len();
-        let mut buf = alloc::vec![0u8; cap];
-        let n = ProcfsData::write_maps_lines(&vmas, &mut buf);
-        assert!(n <= cap, "写入量 {n} 超出缓冲 {cap}");
-        let text = core::str::from_utf8(&buf[..n]).expect("maps 行必须是 ASCII + 中文标记");
-        assert!(text.ends_with('\n'), "标记行必须以换行结尾");
-        let mark_at = text.rfind("# 截断: 快照共 ").expect("超上限却没有截断标记");
-        let body = &text[..mark_at];
-        let mark = &text[mark_at..];
         assert!(
-            mark.contains(&alloc::format!("{count} 个 VMA")),
-            "标记必须带真实 VMA 总数: {mark}"
+            got.len() > PROCFS_READ_MAX,
+            "本例必须超过定长读上限才有判别力，实际只有 {} 字节",
+            got.len()
         );
+        let text = core::str::from_utf8(&got).expect("maps 行必须是 ASCII");
+        assert!(!text.contains("# 截断"), "流式渲染不该再出现截断标记");
+        assert!(text.ends_with('\n'), "末行必须完整");
+        let rows = text.lines().count();
+        assert_eq!(rows, count + 1, "行数应为表头 + {count} 条 VMA");
+        // 最后一条 VMA 必须在场：这是「整份可达」的直接证据.
+        let last = 0x1000u64.saturating_mul((count - 1) as u64);
         assert!(
-            mark.contains("超出 procfs 单次读上限"),
-            "标记文案缺上限说明: {mark}"
+            text.contains(&alloc::format!("{last:08x}-")),
+            "末条 VMA {last:08x} 未出现在全文里"
         );
-        // 标记之前只能是完整行: 逐行长度都是 45 字节（本例无 inode, 无共享位）.
-        assert!(body.ends_with('\n'));
-        let mut lines = 0usize;
-        for l in body.split_inclusive('\n') {
-            assert_eq!(l.len(), 45, "行被截半: {l:?}");
-            lines += 1;
-        }
-        assert!(lines < count, "1600 行全写下就不是截断场景了");
-        assert_eq!(n, body.len() + mark.len());
     }
 
     /// 空快照渲染出 0 字节: 「有表头无数据行」由调用方判, 渲染器不自己编一行.
     #[test]
     fn maps_lines_empty_snapshot_writes_nothing() {
         let mut buf = [0u8; 64];
-        assert_eq!(ProcfsData::write_maps_lines(&[], &mut buf), 0);
+        assert_eq!(ProcfsData::write_maps_window(&[], 0, &mut buf), 0);
+        assert_eq!(
+            ProcfsData::write_maps_window(&[], 8, &mut buf),
+            0,
+            "空正文无论 offset 多大都只有 0 字节"
+        );
     }
 }
