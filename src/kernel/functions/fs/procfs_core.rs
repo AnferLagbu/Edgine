@@ -832,7 +832,20 @@ impl ProcfsData {
             &mut pos,
             "# start-end perms offset inode label (dev 与文件路径未采集)\n",
         );
-        for vma in crate::privileged::mm::api::vma_snapshot_current() {
+        let vmas = crate::privileged::mm::api::vma_snapshot_current();
+        let rest = buf.get_mut(pos..).unwrap_or(&mut []);
+        pos += Self::write_maps_lines(&vmas, rest);
+        crate::functions::intcast::low_i32_from_usize(pos)
+    }
+
+    /// 把 VMA 快照渲染成 maps 行, 返回写入字节数.
+    ///
+    /// 与 `read_process_maps` 分开是为了可测: 渲染是纯函数 (输入只有快照与
+    /// 缓冲区), 不碰当前 mm / 当前 pid 这类全局 —— 否则只能在 QEMU 里验,
+    /// 而 QEMU 探针只能断言「像一行」, 钉不住列宽与 perms 映射.
+    fn write_maps_lines(vmas: &[crate::privileged::mm::api::VmaInfo], buf: &mut [u8]) -> usize {
+        let mut pos = 0usize;
+        for vma in vmas {
             Self::write_hex_fixed(buf, &mut pos, vma.start, 8);
             Self::write_str(buf, &mut pos, "-");
             Self::write_hex_fixed(buf, &mut pos, vma.end, 8);
@@ -852,7 +865,7 @@ impl ProcfsData {
             Self::write_str(buf, &mut pos, Self::vma_kind_label(vma.kind));
             Self::write_str(buf, &mut pos, "\n");
         }
-        crate::functions::intcast::low_i32_from_usize(pos)
+        pos
     }
 
     /// 写 maps 的 perms 列: `r` = PRESENT, `w` = WRITABLE, `x` = 无 `NX`,
@@ -1224,6 +1237,8 @@ pub fn init() {}
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::privileged::mm::PageFlags;
+    use crate::privileged::mm::api::VmaInfo;
 
     /// 收集某个父节点的直接子项名
     fn child_names(data: &ProcfsData, parent: u32) -> alloc::vec::Vec<alloc::string::String> {
@@ -1322,5 +1337,48 @@ mod tests {
             "egfs / egfs - 0 0\ndevfs /dev devfs - 0 0\nprocfs /proc procfs - 0 0\n"
         );
         assert_eq!(ProcfsData::mount_view_path("/disk2/x", "/disk"), "/disk2/x");
+    }
+
+    /// PF-12: maps 行的列宽与 perms 映射逐字节钉死.
+    ///
+    /// 这几处最容易「看起来对」: 地址少补一个零、inode 少补一位、`NX` 判反,
+    /// 在 QEMU 探针里都只表现为「像一行十六进制」, 抓不出来.
+    #[test]
+    fn maps_lines_pin_columns_and_perms() {
+        let vmas = [
+            VmaInfo {
+                start: 0x1000,
+                end: 0x2000,
+                flags_bits: (PageFlags::PRESENT | PageFlags::WRITABLE | PageFlags::NX).bits(),
+                kind: 0,
+                offset: 0,
+                inode_id: None,
+                shared: false,
+            },
+            VmaInfo {
+                start: 0x4000,
+                end: 0x6000,
+                flags_bits: (PageFlags::PRESENT | PageFlags::NX).bits(),
+                kind: 1,
+                offset: 0x1200,
+                inode_id: Some(42),
+                shared: true,
+            },
+        ];
+        let mut buf = [0u8; 256];
+        let n = ProcfsData::write_maps_lines(&vmas, &mut buf);
+        let text = core::str::from_utf8(&buf[..n]).expect("maps 行必须是 ASCII");
+        assert_eq!(
+            text,
+            "00001000-00002000 rw-p 00000000     0 [anon]\n\
+                   00004000-00006000 r--s 00001200    42 [file]\n"
+        );
+    }
+
+    /// 空快照渲染出 0 字节: 「有表头无数据行」由调用方判, 渲染器不自己编一行.
+    #[test]
+    fn maps_lines_empty_snapshot_writes_nothing() {
+        let mut buf = [0u8; 64];
+        assert_eq!(ProcfsData::write_maps_lines(&[], &mut buf), 0);
     }
 }

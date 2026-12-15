@@ -886,6 +886,14 @@
 
 ## 变更历史
 
+- **本轮（第三十四轮：PF-12 渲染抽纯函数 + 钉死后两条列宽用例 —— 上一轮留下的编译失败收口）**: 上一批末尾把 `maps` 渲染抽成纯函数时, 两条单测并进既有 `mod tests` 丢了 `use`, 留下 `E0433 / E0422` 编译不过的工作区。本轮收口, 并把「为什么必须抽纯函数」这件事钉成可执行的证据。
+  - **抽函数的理由是探针能力上限, 不是洁癖**: `maps` 一行的正确性全在**列宽与位映射**上 —— 地址少补一个零、inode 少补一位、`NX` 判反, 在 QEMU 探针里都只表现为「像一行十六进制」（探针只能断言 8 位十六进制 + `-` + 至少一行）。这类缺陷在探针语义下**结构上不可观测**, 只能靠能逐字节比对的单测兜。故渲染抽成 `ProcfsData::write_maps_lines(vmas: &[VmaInfo], buf: &mut [u8]) -> usize`, 输入只有快照与缓冲区, 不碰当前 mm / 当前 pid；`read_process_maps` 退化为「pid 守卫 + 表头 + 调纯函数」。
+  - **合并时踩的坑记一笔**: 文件内**已有**一个 `#[cfg(test)] mod tests`（约 1238 行起）, 再开一个即 `E0428 the name tests is defined multiple times`；而直接用 `cargo test --manifest-path src/kernel/Cargo.toml --release --features kernel_test` 会报 `E0152 duplicate lang item panic_impl` —— 内核单测**只能**走 `make test-kernel-host`。合并进既有模块时我头一版把模块头的两条 `use`（`crate::privileged::mm::PageFlags`、`crate::privileged::mm::api::VmaInfo`）一起丢了, 编译报 `E0433 / E0422` 在 1347/1350 行 —— 报错位置指向使用点, 但真因在模块头, 现场容易误判成「模块路径写错」。
+  - **两条用例钉死的东西**: `maps_lines_pin_columns_and_perms` 用两条 VMA（一条 `PRESENT|WRITABLE|NX` + 匿名不共享、一条 `PRESENT` + 共享 + inode 42）逐字节比对 ``00001000-00002000 rw-p 00000000     0 [anon]\n00004000-00006000 r--s 00001200    42 [file]\n`` —— 一条断言同时覆盖地址补零、offset 补零、inode 右对齐 5 位、`x` 由「无 `NX`」推出、`p`/`s` 取 `shared`、label 取 `kind`；`maps_lines_empty_snapshot_writes_nothing` 钉「空快照写 0 字节」, 防渲染器在空输入下写出一条表头或一个换行。
+  - **负控制 H–I（两条运行时, 都是真跑）**: H 把 inode 补位宽度 `5` 改 `4` ⇒ 该用例红, 左 `00000000    0` vs 右 `00000000     0`（差一个空格, 肉眼在终端里看不出来）；I 把 `if !flags.contains(NX)` 的取反去掉（即 NX 判反）⇒ 红为 `rwxp` / `r-xs`。两条都精确落在期望串上, 复原后 `1647 passed / 0 failed`。**这两条负控制的意义**：证明用例不是「照着实现抄的期望值」——把实现改坏它就变红, 且报出的差异正好是人眼在 `maps` 输出里最容易漏掉的那类（一个空格、一个字母）。
+  - **测试计数**: `make test-kernel-host` **RC=0、1647 passed / 0 failed**（上一批 1645, +2 即本轮两条）；本批未新增 test binary, 故 `test-host` 的 265 binary 不变。
+  - **未做（如实登记）**: `maps` 超过 `PROCFS_READ_MAX = 64 KiB` 时仍是**静默截断**（读者看到的是「像 EOF」, 无截断标记）；本批没动, 因为处理它要先定「留多少字节给标记」或「两遍渲染算全长」, 属另一个决策点。
+
 
 - **本轮（第三十三轮：PF-12 `/proc/<pid>/maps` —— 上一轮三项决策里的最后一项）**: 用户在「VmaInfo 扩四个字段 + 五列真值 + 跨进程只给说明行」的口径上回「可以」，本批按此落地。核心判断只有一条：**maps 一行的 7 列里，本工程只有 5 列有数据源**，缺的两列要么说明、要么伪造，按「真实数据优先于 Linux 外观」选了说明。
   - **数据缺口先摆清（这是决定列口径的地方）**：`VmaInfo` 原本只有 `start / end / flags_bits`；而 `Vma` 里有 `kind`（8 种 `VmaType`）、`offset`、`inode_id`、`shared`、`mount_idx`。也就是说 offset / inode / 类型 / 共享位本来就是真的，只是没进 POD 快照；**dev 号与文件路径从来没有过**（VMA 只存 inode 编号）。故快照扩 4 字段（`kind: u8` / `offset: u64` / `inode_id: Option<u32>` / `shared: bool`，仍是纯数据、无裸指针无锁），列口径定成 `start-end perms offset inode label` + 首行注释声明「dev 与文件路径未采集」，**不印 `00:00` 占位** —— 印了读者就会按 7 列解析，那才是真正的「外观优先」。
