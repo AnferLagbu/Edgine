@@ -34,8 +34,8 @@
     {
       "file": "src/kernel/privileged/proc/proc_mm.rs",
       "kind": "store",
-      "count": 1,
-      "reason": "单测里给 mock 进程的自建 MmStruct 挂指针；测试夹具，不参与跨进程读面。"
+      "count": 2,
+      "reason": "两条单测各给自建 mock 进程挂 mm（钉住配平 / 跨进程快照）；测试夹具，不参与生产读面。"
     },
     {
       "file": "src/kernel/privileged/proc/proc_ops.rs",

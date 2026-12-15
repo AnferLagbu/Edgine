@@ -141,3 +141,43 @@ fn maps_for_pid_without_address_space_reports_reason_not_empty_table() {
         "无 mm 的进程不得输出伪造的映射行，实际 {text:?}"
     );
 }
+
+/// PF-12c：同一个 fd 必须钉住**打开时**的地址空间。
+///
+/// 这里模拟 exec 的换表：把目标的 `Process::mm` 换成一份没有任何 VMA 的新 mm，
+/// 并注销进程对旧 mm 的那一份引用（钉住者手里那份不动）。钉住生效时，同一个
+/// inode 再读仍应看到旧地址空间的区间；没有钉住时读的是新 mm，只剩表头。
+///
+/// 判别力来自「换表后读到的区间」：两侧都不 panic、都返回成功，只有内容不同。
+#[test]
+fn maps_fd_pins_address_space_across_exec_swap() {
+    use edgine::kernel::privileged::mm::mm_release;
+
+    let fs = ProcFs::new();
+    assert!(fs.fs_mount("/proc").is_ok());
+    let proc = TestProc::with_mm("pf12c-pin", 0x6000, 0x7000);
+    let inode = open(&fs, &format!("{}/maps", proc.pid));
+    let before = read_text(inode.as_ref());
+    assert!(
+        before.contains("00006000-00007000"),
+        "打开时就读到目标进程的区间，实际 {before:?}"
+    );
+
+    PROCESS_TABLE.with_process(proc.pid, |p| {
+        let fresh = Box::into_raw(Box::new(MmStruct::new()));
+        let old = p.mm.swap(fresh, Ordering::Release);
+        // SAFETY: `old` 是上一行换下来的旧 mm，进程侧这一份引用由本测试注销；
+        // 钉住者仍持有一份，故此处不会把对象释放掉。
+        unsafe { mm_release(old) };
+    });
+
+    let after = read_text(inode.as_ref());
+    assert!(
+        after.contains("00006000-00007000"),
+        "同一 fd 在换表后必须仍读打开时那份地址空间，实际 {after:?}"
+    );
+    assert!(
+        !after.contains("已退出") && !after.contains("无用户地址空间"),
+        "钉住的地址空间仍然有效，不得退化成说明行，实际 {after:?}"
+    );
+}

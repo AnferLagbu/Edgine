@@ -36,6 +36,7 @@ use crate::privileged::proc::MAX_PROCESSES;
 use crate::privileged::proc::api::{
     proc_get_create_time, proc_scan_pids, process_get_current_pid, process_get_pwm, process_with,
 };
+use crate::privileged::proc::proc_mm::{MmPin, PidSnapshot, PinnedMm, pin_mm};
 
 /// 静态根节点号（与 PF-0 节点表一致）
 const PROCFS_ROOT_NODE: u32 = 1;
@@ -572,12 +573,20 @@ pub struct ProcfsInode {
     subject: Option<SubjectId>,
     /// 动态节点打开时捕获的创建时间；静态节点为 0
     create_time: u64,
+    /// `maps` 节点在打开时钉住的目标地址空间 (PF-12c)
+    ///
+    /// 只有 `/proc/<pid>/maps` 会填这个字段: 其余节点按 pid 重新解析一次就够,
+    /// 不需要把 `MmStruct` 的生命周期拉长到 fd 关闭。`None` 表示「不需要钉住」
+    /// 或「打开当下就钉不住」(进程已退出 / 无用户地址空间), 后者退回每次 `read`
+    /// 按 pid 重新解析的老路径。
+    maps_pin: Option<PinnedMm>,
 }
 
 impl ProcfsInode {
     /// 构造节点 Inode
     fn new(node: ProcfsNodeRef, mount_idx: u32, subject: SubjectId, create_time: u64) -> Self {
         Self {
+            maps_pin: Self::pin_maps(node),
             node,
             mount_idx,
             subject: Some(subject),
@@ -588,10 +597,31 @@ impl ProcfsInode {
     /// 由 inode 号还原节点；没有路径打开主体，敏感条目按拒绝处理
     fn new_unattributed(node: ProcfsNodeRef, mount_idx: u32, create_time: u64) -> Self {
         Self {
+            maps_pin: None,
             node,
             mount_idx,
             subject: None,
             create_time,
+        }
+    }
+
+    /// `maps` 节点在打开时钉住目标地址空间 (PF-12c)。
+    ///
+    /// 钉住的意义: 同一 fd 的多次 `read` 必须面对同一份地址空间。没有它时目标
+    /// 进程 exec 换表后, 同一个 fd 会读到新进程的映射 (Linux 的
+    /// `proc_mem_open` 在 open 时就钉住, 正是为了避免这种串台)。
+    fn pin_maps(node: ProcfsNodeRef) -> Option<PinnedMm> {
+        let ProcfsNodeRef::PidFile { pid, sub } = node else {
+            return None;
+        };
+        if sub != PID_SUB_MAPS {
+            return None;
+        }
+        match pin_mm(pid) {
+            MmPin::Pinned(pin) => Some(pin),
+            // 打不开就没有可钉的对象: 保留按 pid 重新解析的路径, 由 read 侧
+            // 如实渲染「进程已退出」/「无用户地址空间」说明行。
+            MmPin::Gone | MmPin::NoAddressSpace => None,
         }
     }
 
@@ -647,18 +677,24 @@ impl Inode for ProcfsInode {
         }
         let want = offset.saturating_add(buf.len()).min(PROCFS_READ_MAX);
         let mut scratch = alloc::vec![0u8; want];
-        let rc = match self.node {
-            ProcfsNodeRef::Static(node) => {
-                let Some(read_key) = node.read_key else {
-                    return Err(KernelError::NotSupported);
-                };
-                ProcfsData::read(read_key, &mut scratch)
+        let rc = if let Some(pin) = self.maps_pin.as_ref() {
+            // PF-12c：打开时已钉住目标地址空间, 直接渲染钉住的那一份。这里不能再
+            // 按 pid 重新解析 —— 目标 exec 之后会读到新进程的映射, 钉住就白做了。
+            ProcfsData::render_process_maps(PidSnapshot::Vmas(pin.snapshot()), &mut scratch)
+        } else {
+            match self.node {
+                ProcfsNodeRef::Static(node) => {
+                    let Some(read_key) = node.read_key else {
+                        return Err(KernelError::NotSupported);
+                    };
+                    ProcfsData::read(read_key, &mut scratch)
+                }
+                ProcfsNodeRef::PidFile { .. } => {
+                    let read_key = self.dynamic_read_key()?;
+                    ProcfsData::read(&read_key, &mut scratch)
+                }
+                ProcfsNodeRef::PidDir { .. } => return Err(KernelError::IsDirectory),
             }
-            ProcfsNodeRef::PidFile { .. } => {
-                let read_key = self.dynamic_read_key()?;
-                ProcfsData::read(&read_key, &mut scratch)
-            }
-            ProcfsNodeRef::PidDir { .. } => return Err(KernelError::IsDirectory),
         };
         if rc < 0 {
             // `ProcfsData::read` 返回负 errno；还原成强类型时先取绝对值，

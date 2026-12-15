@@ -225,8 +225,18 @@
     - 负控制：①删掉配对 `mm_release` → `ref_count` 单测红；②把 `NoAddressSpace` 并成 `Gone` → 三态区分单测红；③说明行退化成空表 → host 用例红；④对账腿三形态（新增未登记写点 / 清单计数改错 / reason 清空）各自真红并各自点名。
   - 实装后记下的三条边界：
     - **「进程已退出仍能读最后一眼 maps」做不到**：单一 `ref_count` 归零即 `Box::from_raw`，没有 Linux 的 `mm_users` / `mm_count` 二分（Linux 靠它做到「先 `exit_mmap` 拆映射、结构留给 /proc 读者」）。要支持得先引入两段生命周期，属后续立项。
-    - **fd 级钉住未做**：Linux 在 `proc_maps_open` 走 `proc_mem_open` 时就把 mm 钉住，同一 fd 全程面对同一个地址空间；我们每次 `read` 按 `offset` 全量重渲染（PF-12 口径），跨 exec 前后两次 read 可能来自不同 mm。对齐 Linux 不需要改架构，把 retain/release 挂到 `ProcfsInode`（open 取、close 放）即可 —— 记为 PF-12c 候选。
+    - **fd 级钉住未做**：Linux 在 `proc_maps_open` 走 `proc_mem_open` 时就把 mm 钉住，同一 fd 全程面对同一个地址空间；我们每次 `read` 按 `offset` 全量重渲染（PF-12 口径），跨 exec 前后两次 read 可能来自不同 mm。对齐 Linux 不需要改架构，把 retain/release 挂到 `ProcfsInode`（open 取、close 放）即可 —— 记为 PF-12c 候选（**已由 PF-12c 关闭**）。
     - **per-task `mm_lock` 已否决**：Linux 的 `task_lock` 是 per-task 的，粒度比全局进程表细；Edgine 若给 `Process` 加一把 level-9 的 `mm_lock`，读侧要多取一次锁、`lock_class_order.json` 多一类、`lock_order_static` 多一个点，而 exec 本来就要碰进程表（`with_process_mut` 换信号表），省不下来这笔，按 §11.3 维持复用进程表锁。
+  - 状态：[X]
+
+- **PF-12c：fd 级钉住地址空间（maps · open 取 / close 放）**
+  - 描述：对齐 Linux `proc_maps_open` → `proc_mem_open` 的语义——`open("/proc/<pid>/maps")` 时就把目标 `MmStruct` 钉住，同一个 fd 的每次 `read` 面对同一份地址空间。PF-12b 每次 `read` 按 pid 重新解析，目标 exec 换表后同一个 fd 会换到新 mm：这不是 Linux 口径，也让「读一半、目标 exec、接着读」拼出跨地址空间的假快照。
+  - 方案：新增 `privileged::proc::proc_mm::{PinnedMm, MmPin, pin_mm}`。`pin_mm(pid)` 在 `PROCESS_TABLE` 锁内 `load + mm_retain`（与 PF-12b 同一互斥论证：exec 换表的 `store` 在同一把锁内），返回三态 `Gone` / `NoAddressSpace` / `Pinned`；`PinnedMm` 持一份引用，`snapshot()` 读 VMA，`Drop` 里 `mm_release` 注销，构造器只有 `pin_mm` 一处且不实现 `Clone`（保证唯一注销点）。`vma_snapshot_pid` 改为 `pin_mm` 的薄包装，单次快照与 fd 级钉住共用同一段取指针逻辑。`ProcfsInode` 新增 `maps_pin: Option<PinnedMm>`，只在 `PidFile{sub=7}` 上填；`read` 侧先看 `maps_pin`，有则渲染钉住的那一份，无则退回按 pid 重新解析的老路径。渲染口径抽成 `ProcfsData::render_process_maps(snapshot, buf)`，`read_process_maps(pid, buf)` 退化成「取快照 + 调它」——三态说明行、表头、截断标记仍只有一份实现。
+  - 锁：**新增取锁点 0 个**。`pin_mm` 复用 PF-12b 在同一把表锁内的那次 load + 原子自增，闭包内不分配、不取内层锁，故 `scripts/lock_class_order.json` 与 `scripts/lock_order_static.baseline.json` 都不动。`mm` 写点对账腿因新增单测夹具从 18 处涨到 19 处（`store` 7 → 8），用 `--update-baseline` 重铸后人工改写该条 reason（原来只描述一条单测，现在是两条）。
+  - 测试：内核单测 2 条（钉住期间 `ref_count` 必须 +1、释放后回到原值；钉住面与快照面三态一致）；host 1 条（打开 `maps` 后把目标 `Process::mm` 换成空 mm 并注销旧 mm 的进程侧引用，同一个 inode 再读仍必须看到旧区间）。
+  - 负控制：把 `maps_pin` 临时改成 `None`（等于回到 PF-12b 口径），该 host 用例立刻红——换表后只剩表头、旧区间消失；恢复后绿。判别力来自「两侧都返回成功，只内容不同」，不靠 panic。
+  - 边界：只钉 `maps`，其余 pid 节点仍按 pid 每次解析——钉住会把 `MmStruct` 的生命周期拉长到 fd 关闭，没必要为 `status` / `cmdline` 这点收益付代价。inode 号还原路径（`new_unattributed`）不钉：那条路径没有打开主体，也没有 fd 生命周期可挂。钉住期间目标被 exec 时，钉住的那份 mm 已 `exit_mmap` 拆空，读出来是「表头 + 零行」——这是该地址空间的真实读数，不是三态说明行。
+  - 编号说明：PF-12 收尾时把「`offset` 分块渲染 + 稳定行边界」也写作「属 PF-12c」；本轮 PF-12c 取的是 PF-12b 末尾登记的 fd 级钉住，`offset` 语义改造另立 **PF-12d**（未开始）。
   - 状态：[X]
 
 ### 待办

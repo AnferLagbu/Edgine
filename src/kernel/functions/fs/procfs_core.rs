@@ -840,10 +840,25 @@ impl ProcfsData {
     /// 观测语义: 快照只保证内存安全, 不保证与目标进程的 exec / mmap 原子 ——
     /// 同一 fd 在目标 exec 前后两次读, 可能来自两份不同的地址空间。
     fn read_process_maps(pid: u32, buf: &mut [u8]) -> i32 {
-        use crate::privileged::proc::proc_mm::{PidSnapshot, vma_snapshot_pid};
+        use crate::privileged::proc::proc_mm::vma_snapshot_pid;
+
+        Self::render_process_maps(vma_snapshot_pid(pid), buf)
+    }
+
+    /// 把一份**既有快照**渲染成 `/proc/<pid>/maps` 文本 (PF-12c)。
+    ///
+    /// 与 [`Self::read_process_maps`] 拆开的理由: fd 级钉住 (`ProcfsInode` 的
+    /// `maps_pin`) 已经持有目标地址空间, 不能再按 pid 重新解析一次 —— 否则目标
+    /// exec 之后同一个 fd 会换到新地址空间, 钉住就白做了。三态说明行、表头与
+    /// 截断标记只在下面这一处实现, 两条入口共用, 不存在第二份口径。
+    pub(crate) fn render_process_maps(
+        snapshot: crate::privileged::proc::proc_mm::PidSnapshot,
+        buf: &mut [u8],
+    ) -> i32 {
+        use crate::privileged::proc::proc_mm::PidSnapshot;
 
         let mut pos = 0usize;
-        let vmas = match vma_snapshot_pid(pid) {
+        let vmas = match snapshot {
             PidSnapshot::Vmas(vmas) => vmas,
             PidSnapshot::Gone => {
                 Self::write_str(buf, &mut pos, "# 进程已退出: 无地址空间可采集\n");
