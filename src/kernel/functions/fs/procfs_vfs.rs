@@ -11,10 +11,13 @@
 //! PF-3 边界：`/proc/<pid>`、`/<pid>/status|cmdline|stat|fd|comm|limits` 已按
 //! 进程表动态生成；节点号高位编码 PID 与子项，`ProcfsInode` 在打开时捕获
 //! `proc_get_create_time`，旧 fd 遇到进程退出或 PID 复用时返回
-//! `NoSuchProcess`。PF-4 权限门已接：`cmdline` / `fd` 只允许同主体或
-//! 系统特权主体读取，PID 目录对无权主体不列出 `fd`；`stat` 的 uid/gid
-//! 按目标进程主体解析。PF-9 增加 `/proc/self` 符号链接（`readlink` 返回
-//! 当前 PID，`self/<子项>` 解析到当前 PID）与只读 `limits` 条目。
+//! `NoSuchProcess`。PF-13 起访问判据统一：**整个 `/proc/<pid>/*` 一套门**
+//! （同主体或系统特权级），不再按子项开口子 —— PF-4 当初只门 `cmdline` / `fd`
+//! 是按「这条会不会泄露」逐项权衡，结果是同一目录下不同文件不同门；Linux 是
+//! 用 `ptrace_may_access` 一次判完。列表口径不变：PID 目录仍只对无权主体隐藏
+//! `fd`，其余名字照列（名字是元数据，Linux 同形）。PF-9 增加 `/proc/self`
+//! 符号链接（`readlink` 返回当前 PID，`self/<子项>` 解析到当前 PID）与只读
+//! `limits` 条目。
 
 #![deny(unsafe_code)]
 #![deny(missing_docs)]
@@ -84,32 +87,33 @@ fn writable_static_key(node: &ProcfsNode) -> Option<&'static str> {
     WRITABLE_STATIC_KEYS.contains(&key).then_some(key)
 }
 
-/// 是否属于需要主体校验的敏感子项
+/// 判定主体能否读取目标进程的 `/proc/<pid>/*` 条目（PF-13）
 ///
-/// `status` / `stat` 是进程状态与会计信息，保持可读；`cmdline` 会泄露命令行
-/// 参数，`fd` 会泄露打开的文件，二者只对同主体或系统特权主体开放。
-const fn is_sensitive_sub(sub: u8) -> bool {
-    matches!(sub, PID_SUB_CMDLINE | PID_SUB_FD)
-}
-
-/// 判定主体能否读取目标进程的敏感条目
+/// 口径: **整个 `/proc/<pid>` 一套门**, 不再按子项开口子。Linux 在
+/// `proc_pid_permission` 里对 `proc_pid_*` 一族统一走
+/// `ptrace_may_access(PTRACE_MODE_READ_FSCREDS)`,`maps` 那次由
+/// `proc_mem_open(PTRACE_MODE_READ)` 在 open 时判定 —— 都是「同一个进程对象、
+/// 同一个判据」, 不存在「`status` 能读而 `cmdline` 不能」这种同目录不同门。
 ///
-/// 同主体或系统特权级放行；目标进程主体取不到、或双方都是未登记主体时
-/// 一律拒绝，不回退到“全员可读”。不能复用 `authorize::decide(FS_CAP_READ)`：
-/// 默认用户本就持有该能力，会把跨主体读取误判为允许。
-fn can_read_sensitive(pid: u32, reader: SubjectId) -> bool {
+/// 本工程没有 ptrace、没有 `dumpable` 标志、也没有 `CAP_SYS_PTRACE`, 等价的
+/// 判据只有两条: 同主体, 或系统特权级(`pwm` 级别 0, 见
+/// [`authorize::is_system_privileged`])。两者都不满足即拒绝,**不回落「全员
+/// 可读」**: 目标主体取不到(`pwm == 0` 的未登记进程)时, 只有特权主体能读 ——
+/// 否则任意 `pwm` 都没有的进程会互相读到对方。
+fn can_read_pid_entry(pid: u32, reader: SubjectId) -> bool {
     if authorize::is_system_privileged(reader) {
         return true;
     }
     process_get_pwm(pid).is_some_and(|target| target != 0 && target == reader.raw())
 }
 
-/// 节点是敏感文件且当前主体无权读取
-fn sensitive_denied(node: ProcfsNodeRef, reader: SubjectId) -> bool {
+/// 节点是动态 PID 文件且当前主体无权读取
+///
+/// 静态节点与 PID 目录本身不受这条门约束: 目录名、条目名是元数据, 与 Linux
+/// 一致 (`/proc/<pid>` 目录对所有人可枚举), 内容才需要判据。
+fn pid_entry_denied(node: ProcfsNodeRef, reader: SubjectId) -> bool {
     match node {
-        ProcfsNodeRef::PidFile { pid, sub } if is_sensitive_sub(sub) => {
-            !can_read_sensitive(pid, reader)
-        }
+        ProcfsNodeRef::PidFile { pid, .. } => !can_read_pid_entry(pid, reader),
         _ => false,
     }
 }
@@ -675,7 +679,7 @@ impl Inode for ProcfsInode {
             return Ok(0);
         }
         self.ensure_alive()?;
-        if sensitive_denied(self.node, SubjectId::new(pwm)) {
+        if pid_entry_denied(self.node, SubjectId::new(pwm)) {
             return Err(KernelError::PermissionDenied);
         }
         let offset = crate::functions::intcast::usize_from_u64(offset);
@@ -865,12 +869,14 @@ impl Inode for ProcfsInode {
                 ))
             }
             ProcfsNodeRef::PidDir { pid } => {
-                // `fd` 是敏感条目：无权主体连名字都不列出；`cmdline` / `comm`
-                // 仍列出，但 `fs_open` / 读写会在真正访问时返回 `PermissionDenied`
-                // （`comm` 的读本身不敏感，写才要求同主体）.
+                // 列表口径未随 PF-13 收紧: 条目名是元数据, Linux 也把整排名字
+                // 列给所有人; 无权主体能看见名字, 但 `fs_open` 对任一子项都会
+                // 返回 `PermissionDenied`。`fd` 是唯一连名字都不列出的子项 ——
+                // 这是 PF-4 的既有选择(数字索引会暴露「开了几个文件」), 本批
+                // 保持不动, 不把「列表」和「读内容」混成一套判据.
                 let can_see_fd = self
                     .subject
-                    .is_some_and(|subject| can_read_sensitive(pid, subject));
+                    .is_some_and(|subject| can_read_pid_entry(pid, subject));
                 let mut visible_subs = [0u8; PID_SUB_NAMES.len()];
                 let mut visible = 0usize;
                 for (idx, _) in PID_SUB_NAMES.iter().enumerate() {
@@ -979,7 +985,7 @@ impl FileSystem for ProcFs {
             return Err(KernelError::NotInitialized);
         }
         let (node, create_time) = resolve_node(rel_path)?;
-        if sensitive_denied(node, subject) {
+        if pid_entry_denied(node, subject) {
             return Err(KernelError::PermissionDenied);
         }
         let write_access = flags & (VfsOpenFlags::WRONLY.bits() | VfsOpenFlags::RDWR.bits()) != 0;

@@ -108,12 +108,13 @@ fn pf7_comm_write_is_subject_gated_and_roundtrips() {
         KernelError::InvalidArgument
     );
 
-    // 跨主体（未登记主体）写必须 EPERM，不能靠“目标存在”放行.
+    // 跨主体（未登记主体）写必须 EPERM，不能靠“目标存在”放行。PF-13 起
+    // 这条门提前到 `fs_open`：整个 `/proc/<pid>/*` 一套判据，异主体连打开
+    // 都拿不到句柄，`write` 侧那道检查成为纵深防线（inode 号还原路径没有
+    // open 阶段，仍要靠它）。
     let foreign = fs
         .fs_open(&path, VfsOpenFlags::WRONLY.bits(), SubjectId::new(0x9999))
-        .expect("comm 读不敏感，打开动作本身允许");
-    assert_eq!(
-        foreign.write(0, b"stolen", 0x9999).unwrap_err(),
-        KernelError::PermissionDenied
-    );
+        .err()
+        .expect("异主体不得以写方式打开 comm");
+    assert_eq!(foreign, KernelError::PermissionDenied);
 }

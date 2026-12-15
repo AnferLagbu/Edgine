@@ -250,6 +250,24 @@
   - 边界：不再有总长上限，但单次读仍受调用方缓冲限制（属正常部分读）；`stat` 的 size 仍是 0（procfs 不报文档长度，与 Linux 同形）；三态说明行各自是一份完整文档，`offset` 超过其长度返回 0；`PROCFS_READ_MAX` 现在只约束**定长文档**（status / cmdline / mounts 等），注释已同步。
   - 状态：[X]
 
+- **PF-13：`/proc/<pid>` 统一访问判据（PTRACE_MODE_READ 的等价物）**
+  - 描述：PF-4 是按「这条会不会泄露」逐项权衡，只把 `cmdline` / `fd` 上了门 —— `status` / `stat` / `comm` / `limits` / `maps` 谁都能读任意 pid。同一个 `/proc/<pid>` 目录下不同文件不同门，且被漏掉的那几项里 `maps` 恰恰泄露面最大（直接给出目标的地址空间布局，等于抹掉 ASLR 的收益）。本批改成**整目录一套门**，对齐 Linux 在 `proc_pid_permission` 里统一走 `ptrace_may_access(PTRACE_MODE_READ_FSCREDS)` 的形状。
+  - 判据：`can_read_pid_entry(pid, reader) = is_system_privileged(reader) || (pwm(target) != 0 && pwm(target) == reader)`。三条理由：①本工程没有 ptrace、没有 `dumpable`、也没有 `CAP_SYS_PTRACE`，可选维度只有「主体相同」与「特权级」；②`pwm(target) != 0` 这条不能省——省掉它等于让所有未登记主体互相可读，门就没了；③不复用 `authorize::decide(FS_CAP_READ)`：默认用户本就持有该能力，会把跨主体读取误判为允许（PF-4 已量过这条）。
+  - 接线：`is_sensitive_sub` 删除，`sensitive_denied` 改名 `pid_entry_denied`（判据不再看 `sub`），`can_read_sensitive` 改名 `can_read_pid_entry`。三个调用点自动跟随：`Inode::read`（句柄换主体时重新判，不能只判 open 一次）、`fs_open`（异主体连句柄都拿不到）、PID 目录 `readdir` 的 `fd` 可见性。`pread` 走 `read`，无需单独改。
+  - 列表口径**不变**：PID 目录仍只对无权主体隐藏 `fd`，其余名字照列。名字是元数据（Linux 也整排列出），把「列表」和「读内容」混成一套判据会让 `ls /proc/<pid>` 变成空目录，读者会误判「这个进程什么都没有」，比 EPERM 更糟。`fd` 单独隐藏是 PF-4 的既有选择（数字索引暴露「开了几个文件」），本批不动。
+  - `stat` 不受门约束：元数据（uid/gid/mode/节点号）与「能不能读内容」是两件事，Linux 的 `/proc/<pid>` 目录 stat 也是人人可看；`fs_stat` 保持原口径，只是 uid/gid 仍按目标主体解析。
+  - 测试：新增 `host-tests/tests/procfs_vfs_pf13_test.rs` 4 例——①**矩阵**：七个子项 × 三类主体（异主体 EPERM / 同主体放行 / 特权放行）；②目标主体未登记（`pwm == 0`）时任意非 0 主体被拒、特权放行；③**特权主体开的句柄被异主体读**必须 EPERM（句柄换主体要重判，`maps` 单列）；④列表口径不变（异主体看到 6 个名字、看不到 `fd`，目录本身可开）。同步改 PF-4 三处旧断言（`status` / `stat` / `comm` 由「异主体可读」改为 EPERM）与 PF-7 一处（异主体写 `comm` 从「open 成功、write 才 EPERM」改为 open 即 EPERM；`write_comm` 自身那道检查保留为纵深防线，inode 号还原路径没有 open 阶段仍要靠它）。
+  - 负控制（实测红）：把 `pid_entry_denied` 临时改回 PF-4 白名单（`!matches!(sub, CMDLINE | FD)` 直接放行），PF-13 矩阵三条红——`status：异主体必须 EPERM` 的读数是 `left: None / right: Some(PermissionDenied)`；列表口径那条**正确地仍绿**（它不该受判据收紧影响）。复原后 4/4 绿。
+  - 边界：`pwm == 0` 既是「未登记」也是「特权级 0」，于是「同主体」在 `pwm == 0` 双方之间不可区分——这与现有 PWM 模型一致（`init` 就是以 `pwm = 0` 创建），不是本批引入的语义；真正的多用户主体（`pwm != 0`）走同主体或特权两条路。e2e 探针不受影响：`init-test` 的 `pidmaps` 读的是自己 fork 的子进程，子进程 `store_pwm(parent)` 继承同一主体。
+  - 状态：[X]
+
+- **PF-14：`decode_pid_node_id` 的子项边界（`maps` 的 inode 号还原失效）**
+  - 描述：动态节点号 `0x8000_0000 | (pid << 4) | sub` 只有 `fs_resolve_path` 这一半是通的；反向的 `fs_resolve_inode` 走 `decode_pid_node_id`，其子项边界写成 `sub > PID_SUB_LIMITS`（`PID_SUB_LIMITS = 6`），而 `PID_SUB_MAPS = 7`。于是 `/proc/<pid>/maps` 的节点号**不能由 inode 号还原**——同一类缺陷 PF-4 已在 `sub = 0` 上修过一次（当时边界漏了目录本身），PF-12 加 `maps = 7` 时没有同步边界。
+  - 实测（PF-13 期间探测，非测试用例）：`fs_resolve_inode(0x8000_0000 | pid<<4 | 7, 0)` 返回 `None`，`… | 1`（status）返回 `Some`。
+  - 性质：**fail-closed**，不是权限门绕过——还原不出来就按不存在处理（`ENOENT`），不会读出错数据。但它意味着「句柄已开 → 记下 inode 号 → 事后按号还原」这条路对 `maps` 不通，`pread_inode` 一类按号访问拿不到 `maps`；同时也说明这张表在新增子项时没有定义性约束，容易再一次漏改。
+  - 方案（候选）：①把边界改成由 `PID_SUB_NAMES.len()` 派生，或引入 `PID_SUB_MAX = PID_SUB_NAMES.len() - 1` 让「加了子项忘了改边界」编译期/单测期就红；②补一条形状锁用例：对 `PID_SUB_NAMES` 逐个 `sub` 断言 `fs_resolve_path` 出的节点号能由 `fs_resolve_inode` 还原（表驱动，新增子项自动覆盖）。两者一起做最省心：单源常量 + 表驱动断言。
+  - 状态：[ ]（已登记，未开始；不阻塞 PF-13）
+
 ### 待办
 
 - **PF-1 收口记录**
@@ -271,6 +289,7 @@
   - 描述：`ProcfsInode` 保存打开主体，`cmdline` / `fd` 在 `fs_open`、`Inode::read`、`fs_pread_inode` 三个入口做“同主体或系统特权”判定，异主体返回 `PermissionDenied`；PID 目录 `readdir` 对无权主体不列出 `fd`；经 inode 号还原的 inode 拿不到打开主体，按 `None` 失败关闭；`stat` 的动态节点 `owner_pwm` / uid / gid 取目标进程主体，静态节点保持内核所有；`chmod` / `chown` 统一 `ReadOnlyFilesystem`。
   - 方案：复用 `authorize::is_system_privileged` 与 `subject::uid_of` / `gid_of`，不调用 `authorize::decide(FS_CAP_READ)`（默认用户持有该能力，会把跨主体读取误判为允许）；目标主体经 `process_get_pwm` 读取，取不到或双方都是未登记主体时拒绝，不回落“全员可读”。顺带修复 `decode_pid_node_id` 不接受 `sub=0` 的缺陷：此前 `/proc/<pid>` 目录节点号能由 `fs_resolve_path` 返回，却无法由 `fs_resolve_inode` 还原。新增 `host-tests/tests/procfs_vfs_pf4_test.rs` 4 个用例，并在 PF-3 解析用例补目录 inode 还原断言。七门槛：双架构构建 6/6、host 测试 1894 通过 0 失败、内核 host 单测 842 + 771 通过 0 失败、`audit full` `AUDIT2_RC=0`、独立 QEMU 2/2、双架构 rustdoc 通过。UEFI 腿在本机默认 40s 等待上限下两次超时（用户态探针尚未跑到 `[SCHED] SNAP END`），最终以 `UEFI_BOOT_TIMEOUT=90` 重跑完整审计通过；只放宽等待上限，判据未改。
   - 状态：[X]
+  - 后续：本条的 `cmdline` / `fd` 白名单口径已被 **PF-13** 取代（`/proc/<pid>/*` 统一判据），上面「只门这两项、`status` / `stat` / `comm` 公开」的描述是当时状态，勿据本条推断当前权限面；`stat` 不受门约束、`fd` 在列表里单独隐藏这两点仍沿用。
 
 - **PF-5 收口记录**
   - 描述：`init-common` 新增生产 `proc_mount()`，在 `switch_root_probe()` / `dev_mount()` 之后 `mkdir("/proc")`、`mount("procfs","/proc")` 并自证打开 `/proc/version`，失败打印固定 `[PROCFS] FAIL` 后继续；生产 `init` 与 `init-test` 都在 `/dev` 之后、标准流安装之前调用它。`init-test` 在 `install_stdio()` 之后新增无条件 `procfs_probe()`：直接经 `fs_open`/`fs_readdir`/`fs_read` 枚举 `/proc`，读取 `version` / `cpuinfo` / `mounts`，读取当前 PID 的 `status`（校验 `Name:`/`State:`/`Tgid:`/`Uid:`/`Gid:` 字段与真实 `Pid:`）、`cmdline`（校验 NUL 结尾）与 `fd`（校验 0/1/2），并做写 `version` 得 EROFS、打开不存在条目得 ENOENT 两条负控制。
@@ -359,6 +378,8 @@
 ### 变更历史
 
 > 本册只记录计划与决策，不把 `[X]` 当发布证据；PF-5 的双架构 e2e 与七门槛已完成，读数见下方收口记录。
+
+- 2026-12-15：PF-13 收口（`/proc/<pid>` 统一访问判据）。删除 PF-4 的白名单式门（`is_sensitive_sub` / `can_read_sensitive` / `sensitive_denied`），改为整目录一套判据 `can_read_pid_entry`（同主体或系统特权级），`fs_open` / `Inode::read` / PID 目录 `readdir` 三处跟随；PID 目录列表口径刻意不收（只隐藏 `fd`）、`stat` 不受门约束。新增 `procfs_vfs_pf13_test.rs` 4 例（七子项 × 三类主体矩阵、`pwm == 0` 目标、句柄换主体、列表口径），PF-4 三处与 PF-7 一处旧断言语义迁移；负控制实测三红一绿（列表那条正确地仍绿）。七门槛全绿（`audit full` 137 ✓ / 0 ✗，首轮 UEFI 腿按本机慢启动以 `UEFI_BOOT_TIMEOUT=90` 重跑，判据未改）。同批实测登记 PF-14：`decode_pid_node_id` 边界仍为 `PID_SUB_LIMITS = 6`，`maps`（`sub = 7`）的 inode 号还原不通（fail-closed，未修）。
 
 - 2026-12-13：PF-2 收口。静态树补齐 20 项，`ProcfsEntry` 改为父子模型；`/proc/mounts` 接真实 VFS 挂载表；`version` / `cpuinfo` / `uptime` / `stat` / `sys/cpu` 去除写死机器信息；新增 PF-2 host 用例；七门槛全绿。
 - 2026-12-13：PF-3 收口。`/proc/<pid>` 目录与 `status` / `cmdline` / `stat` / `fd` 按进程表动态生成，退出后消失；`ProcfsInode` 捕获 `create_time` 防 PID 复用串读；删除 `add_process` / `remove_process` 死接口；新增 PF-3 host 3 例与代际失配内核单测；七门槛全绿。

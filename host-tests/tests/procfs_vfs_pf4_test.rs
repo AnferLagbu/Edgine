@@ -89,14 +89,34 @@ fn sensitive_entries_require_same_subject_or_privilege() {
         KernelError::PermissionDenied
     );
 
-    // 非敏感条目对异主体保持可读；PF-7 的 comm 读同样不设主体门.
-    assert!(open(&fs, &format!("{pid}/status"), foreign).is_ok());
-    assert!(open(&fs, &format!("{pid}/stat"), foreign).is_ok());
-    assert!(open(&fs, &format!("{pid}/comm"), foreign).is_ok());
+    // PF-13 起整目录一套门：非敏感条目的「例外」不存在了，异主体读
+    // `status` / `stat` / `comm` 同样 EPERM（本用例一并钉住这次收紧）.
+    assert_eq!(
+        open(&fs, &format!("{pid}/status"), foreign)
+            .err()
+            .expect("异主体不得打开 status"),
+        KernelError::PermissionDenied
+    );
+    assert_eq!(
+        open(&fs, &format!("{pid}/stat"), foreign)
+            .err()
+            .expect("异主体不得打开 stat"),
+        KernelError::PermissionDenied
+    );
+    assert_eq!(
+        open(&fs, &format!("{pid}/comm"), foreign)
+            .err()
+            .expect("异主体不得打开 comm"),
+        KernelError::PermissionDenied
+    );
 
     // 同主体与系统特权主体放行。
     assert!(open(&fs, &format!("{pid}/cmdline"), same).is_ok());
     assert!(open(&fs, &format!("{pid}/fd"), privileged).is_ok());
+    assert!(
+        open(&fs, &format!("{pid}/status"), same).is_ok(),
+        "同主体读自己的 status 不受门约束"
+    );
 }
 
 #[test]
@@ -183,11 +203,17 @@ fn pread_inode_enforces_sensitivity_and_metadata_is_read_only() {
             .unwrap()
             > 0
     );
-    assert!(
+    assert_eq!(
         fs.fs_pread_inode(status_id, 0, &mut buf, SubjectId::new(0x7777))
+            .unwrap_err(),
+        KernelError::PermissionDenied,
+        "status 与 cmdline 同门（PF-13），按 inode 直接 pread 也不放行"
+    );
+    assert!(
+        fs.fs_pread_inode(status_id, 0, &mut buf, SubjectId::new(0x6666))
             .unwrap()
             > 0,
-        "status 不应对异主体关闭"
+        "同主体按 inode pread 自己的 status 应成功"
     );
 
     let inode = open(&fs, &format!("{}/status", proc.pid), SubjectId::new(0)).unwrap();
