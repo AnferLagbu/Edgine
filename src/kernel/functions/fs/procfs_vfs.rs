@@ -23,7 +23,9 @@ use alloc::sync::Arc;
 use core::sync::atomic::{AtomicBool, Ordering};
 
 use super::inode::Inode;
-use super::procfs_core::{PROCFS_DATA, ProcfsData};
+// `PROCFS_READ_MAX` 定义在 core 侧（`maps` 的截断标记要用它算正文上限），
+// 此处引用同一份，不复制数字。
+use super::procfs_core::{PROCFS_DATA, PROCFS_READ_MAX, ProcfsData};
 use super::vfs_manager::VFS_MANAGER;
 use super::vfs_types::{
     FileSystem, KernelError, KernelResult, SubjectId, VfsDirEntry, VfsFileType, VfsOpenFlags,
@@ -34,12 +36,6 @@ use crate::privileged::proc::MAX_PROCESSES;
 use crate::privileged::proc::api::{
     proc_get_create_time, proc_scan_pids, process_get_current_pid, process_get_pwm, process_with,
 };
-
-/// 单次渲染上限 — 动态 proc 文件按需渲染到该长度后再按 `offset` 切片.
-///
-/// procfs 文本都很短；64 KiB 足以覆盖 `slabinfo` 一类条目，同时避免把
-/// 调用方给出的巨大 `offset` 直接变成一次巨量分配。
-const PROCFS_READ_MAX: usize = 64 * 1024;
 
 /// 静态根节点号（与 PF-0 节点表一致）
 const PROCFS_ROOT_NODE: u32 = 1;

@@ -3573,6 +3573,11 @@ fn procfs_probe_self(
     if !first.is_ascii_hexdigit() {
         return Err(("self-maps-empty", i32::try_from(n).unwrap_or(-1)));
     }
+    // 截断标记只该在整份文本超单次读上限时出现。init 的 maps 只有几十行，
+    // 出现标记就说明上限算错（或标记位置依赖了调用方给的缓冲大小）。
+    if lc1c_contains(&buf[..n], "# 截断".as_bytes()) {
+        return Err(("self-maps-truncated", i32::try_from(n).unwrap_or(-1)));
+    }
     // 每行至少 `start-end` 的 17 字节形态：8 位地址 + `-` + 8 位地址.
     let data = &buf[nl + 1..n];
     if data.len() < 17 || data[8] != b'-' {
