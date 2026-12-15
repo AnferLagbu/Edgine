@@ -109,9 +109,11 @@ fn pid_directory_and_children_are_generated_from_process_table() {
     assert_eq!(pid_dir.node_id(), pid_node_id(pid, 0));
 
     let children = dir_names(&fs, &pid_name);
+    // PF-12 追加 `maps`：顺序即 `PID_SUB_*` 编号，新增子项必须追加在末尾，
+    // 否则既有节点的 `node_id` 会整体平移（那是 ABI 变化，不是加功能）。
     assert_eq!(
         children,
-        vec!["status", "cmdline", "stat", "fd", "comm", "limits"]
+        vec!["status", "cmdline", "stat", "fd", "comm", "limits", "maps"]
     );
 
     let status = open(&fs, &format!("{pid}/status"));

@@ -301,6 +301,29 @@ impl ProcfsData {
         *pos += len;
     }
 
+    /// 以小写十六进制写入 `u64`, 左侧补零到 `width` 位 (超容量截断).
+    ///
+    /// 用于 `maps` 的地址与偏移列: 定宽 8 位, 与 Linux 形状一致; 不做
+    /// `format!` (内核侧无分配).
+    fn write_hex_fixed(buf: &mut [u8], pos: &mut usize, val: u64, width: usize) {
+        let mut tmp = [b'0'; 16];
+        let mut v = val;
+        for i in (0..16).rev() {
+            let digit = (v & 0xF) as u8;
+            tmp[i] = if digit < 10 {
+                b'0' + digit
+            } else {
+                b'a' + digit - 10
+            };
+            v >>= 4;
+        }
+        let start = 16 - width.min(16);
+        let end = (*pos + width.min(16)).min(buf.len());
+        let len = end.saturating_sub(*pos);
+        buf[*pos..end].copy_from_slice(&tmp[start..start + len]);
+        *pos += len;
+    }
+
     /// 十进制位数；`0` 计 1 位.
     fn u64_dec_len(val: u64) -> usize {
         let mut digits = 1usize;
@@ -764,6 +787,7 @@ impl ProcfsData {
             "stat" => Some(Self::read_process_stat(pid, buf)),
             "comm" => Some(Self::read_process_comm(pid, buf)),
             "limits" => Some(Self::read_process_limits(pid, buf)),
+            "maps" => Some(Self::read_process_maps(pid, buf)),
             _ => None,
         }
     }
@@ -780,6 +804,94 @@ impl ProcfsData {
             crate::functions::intcast::low_i32_from_usize(pos)
         });
         result.unwrap_or(crate::functions::fs::KernelError::NoSuchProcess.as_i32())
+    }
+
+    /// 读取 `/proc/<pid>/maps` — 当前进程的 VMA 快照.
+    ///
+    /// 只对**当前**进程采集: 快照来源是 `vma_snapshot_current()`, 框架层没有
+    /// `pid → mm` 的入口, 跨进程 mm 读取属 PF-12b。对其它 pid 输出一行显式
+    /// 说明而不是空表 —— 空表会被读成「该进程没有映射」, 那是假读数。
+    ///
+    /// 列口径: `start-end perms offset inode label`。Linux 的 `dev` 列与文件
+    /// 路径列本工程未采集 (VMA 只存 inode 编号, 没有设备号与路径), 故**不印**
+    /// `00:00` 之类的占位; 首行注释声明缺哪一列, 读者不会把 5 列当 7 列解析。
+    fn read_process_maps(pid: u32, buf: &mut [u8]) -> i32 {
+        use crate::privileged::proc::api::process_get_current_pid;
+
+        let mut pos = 0usize;
+        if pid != process_get_current_pid() {
+            Self::write_str(
+                buf,
+                &mut pos,
+                "# maps 仅采集当前进程 (PF-12); 跨进程 mm 见 PF-12b\n",
+            );
+            return crate::functions::intcast::low_i32_from_usize(pos);
+        }
+        Self::write_str(
+            buf,
+            &mut pos,
+            "# start-end perms offset inode label (dev 与文件路径未采集)\n",
+        );
+        for vma in crate::privileged::mm::api::vma_snapshot_current() {
+            Self::write_hex_fixed(buf, &mut pos, vma.start, 8);
+            Self::write_str(buf, &mut pos, "-");
+            Self::write_hex_fixed(buf, &mut pos, vma.end, 8);
+            Self::write_str(buf, &mut pos, " ");
+            Self::write_maps_perms(buf, &mut pos, vma.flags_bits, vma.shared);
+            Self::write_str(buf, &mut pos, " ");
+            Self::write_hex_fixed(buf, &mut pos, vma.offset, 8);
+            Self::write_str(buf, &mut pos, " ");
+            let inode = u64::from(vma.inode_id.unwrap_or(0));
+            Self::write_pad(
+                buf,
+                &mut pos,
+                5usize.saturating_sub(Self::u64_dec_len(inode)),
+            );
+            Self::write_u64(buf, &mut pos, inode);
+            Self::write_str(buf, &mut pos, " ");
+            Self::write_str(buf, &mut pos, Self::vma_kind_label(vma.kind));
+            Self::write_str(buf, &mut pos, "\n");
+        }
+        crate::functions::intcast::low_i32_from_usize(pos)
+    }
+
+    /// 写 maps 的 perms 列: `r` = PRESENT, `w` = WRITABLE, `x` = 无 `NX`,
+    /// 末位 `p` / `s` 来自 VMA 的 `MAP_SHARED`. 位掩码用 `PageFlags` 常量
+    /// 判定, 不在 functions 层重复硬编码位值.
+    fn write_maps_perms(buf: &mut [u8], pos: &mut usize, flags_bits: u64, shared: bool) {
+        use crate::privileged::mm::PageFlags;
+
+        let flags = PageFlags::from_bits_truncate(flags_bits);
+        let mut perms = [b'-'; 4];
+        if flags.contains(PageFlags::PRESENT) {
+            perms[0] = b'r';
+        }
+        if flags.contains(PageFlags::WRITABLE) {
+            perms[1] = b'w';
+        }
+        if !flags.contains(PageFlags::NX) {
+            perms[2] = b'x';
+        }
+        perms[3] = if shared { b's' } else { b'p' };
+        let end = (*pos + perms.len()).min(buf.len());
+        let len = end - *pos;
+        buf[*pos..end].copy_from_slice(&perms[..len]);
+        *pos += len;
+    }
+
+    /// maps 的 label 列: 只按 `VmaType` 编码标注, 不伪造文件名.
+    fn vma_kind_label(kind: u8) -> &'static str {
+        match kind {
+            0 => "[anon]",
+            1 => "[file]",
+            2 => "[stack]",
+            3 => "[heap]",
+            4 => "[vdso]",
+            5 => "[vvar]",
+            6 => "[guard]",
+            7 => "[dev]",
+            _ => "[unknown]",
+        }
     }
 
     /// 读取 `/proc/<pid>/limits`

@@ -91,7 +91,7 @@
 | 36 | `/filesystems` | File | 1 | `read_filesystems` | PF-10 新增，运行时 FS 注册表 + `nodev` 判定 |
 | 37 | `/cmdline` | File | 1 | `read_boot_cmdline` | PF-11 新增，boot 层持久化的引导器原始命令行 |
 
-> 上表是 PF-0 基线快照。PF-1 已实现根、`/sys`、`/fs` 两个一级目录与根下 8 个静态文件；PF-2 已补齐全部 20 项（含 `/sys/klog`、`/sys/cpu`、`/sys/memory`、`/sys/config`、`config.json`、`/sys/klog/sinks`、`sinks.json`、`/fs/dcache`、`/fs/egfs`），节点号与父子关系按本表冻结。PF-7 增加节点 32–34（`/sys/kernel` 及 `hostname` / `domainname`）；PF-9 增加节点 35 `/self`；PF-10 增加节点 36 `/filesystems`；PF-11 增加节点 37 `/cmdline`，静态表共 26 项。
+> 上表是 PF-0 基线快照。PF-1 已实现根、`/sys`、`/fs` 两个一级目录与根下 8 个静态文件；PF-2 已补齐全部 20 项（含 `/sys/klog`、`/sys/cpu`、`/sys/memory`、`/sys/config`、`config.json`、`/sys/klog/sinks`、`sinks.json`、`/fs/dcache`、`/fs/egfs`），节点号与父子关系按本表冻结。PF-7 增加节点 32–34（`/sys/kernel` 及 `hostname` / `domainname`）；PF-9 增加节点 35 `/self`；PF-10 增加节点 36 `/filesystems`；PF-11 增加节点 37 `/cmdline`，静态表共 26 项。PF-12 增加的是**动态 PID 子项**（`sub = 7` 的 `maps`），不占静态表 —— 静态表仍是 26 项、余量 6 项。
 
 动态 PID 节点（不占静态表，节点号高位标记）：
 
@@ -104,6 +104,7 @@
 | `0x8000_0000 \| (pid << 4) \| 4` | `/proc/<pid>/fd` | File | `read_process_fd` | 权限门通过后才列出 |
 | `0x8000_0000 \| (pid << 4) \| 5` | `/proc/<pid>/comm` | File | `read_process_comm` | PF-7 可读可写，写限同主体/特权主体 |
 | `0x8000_0000 \| (pid << 4) \| 6` | `/proc/<pid>/limits` | File | `read_process_limits` | PF-9 新增，真实 `RlimitTable` 渲染 |
+| `0x8000_0000 \| (pid << 4) \| 7` | `/proc/<pid>/maps` | File | `read_process_maps` | PF-12 新增，只对当前进程采集 VMA 快照；跨进程 mm 见 PF-12b |
 
 - **PF-0：容量结论**
   - 描述：`PROCFS_MAX_ENTRIES = 32`、`PROCFS_MAX_NAME = 32`；PF-0 时静态树 20 项、静态表余量 12 项；PF-9 后静态树 24 项；PF-10 后静态树 25 项；PF-11 后静态树 26 项、余量 6 项。全内核 `MAX_PROCESSES = 256`，若 PID 条目进固定表，20 + 256 必然溢出。
@@ -191,6 +192,12 @@
   - 描述：补 `/proc/cmdline`，输出引导器真正给出的命令行原文；数据源必须是 boot 层同一次读取的结果，不从 `InitPath` 反推。
   - 方案：新增 `privileged::boot::cmdline`（`BootCmdline` 定长快照 + `OnceLock` 单写）；x86 MB1/MB2 把原文读取与 `rdinit=` 解析合并成一次读取（`BootCmdlineRead`），aarch64 由 `/chosen/bootargs` 同批留快照并经 entry 发布；procfs 增加静态节点 37。未捕获（`None`）与空命令行（`Some(EMPTY)`）必须区分，前者输出 `# boot cmdline not captured by loader`。
   - 测试：`cmdline` 内联单测 5 例（NUL 截止、空串、超限截断、恰好上限、`EMPTY` 常量）；MB2 内联用例改为同时钉原始字节与 `rdinit` 解析；host-tests 新增 `procfs_vfs_pf11_test.rs`，先在未发布状态读“未捕获”，再发布原文后逐字节比对；`init-test` 探针断言 `/proc/cmdline` 含 `rdinit=/bin/init-test` 且不含 `not captured`。
+  - 状态：[X]
+
+- **PF-12：当前进程映射读面（maps）**
+  - 描述：补 `/proc/<pid>/maps`，内容来自当前进程的真实 VMA 快照（`vma_snapshot_current()`），不编造行。**只对当前进程采集**：框架层没有 `pid → mm` 的入口，跨进程 mm 是 PF-12b 的范围；对其它 pid 输出一行显式范围说明，而不是空表（空表会被读成「该进程没有映射」）。
+  - 方案：`VmaInfo` 快照从 3 字段扩到 7 字段（新增 `kind: u8` / `offset: u64` / `inode_id: Option<u32>` / `shared: bool`，仍是 POD、无裸指针无锁）；`procfs_vfs` 增加动态子项 `PID_SUB_MAPS = 7`；`procfs_core::read_process_maps` 逐行渲染。**列口径 = `start-end perms offset inode label` 五列真值**：Linux 的 `dev` 列与文件路径列本工程没有数据源（VMA 只存 inode 编号，无设备号、无路径），故不印 `00:00` 之类的占位，改用首行注释 `# ... (dev 与文件路径未采集)` 声明缺哪两列 —— 宁可少两列并说明，也不让读者按 7 列解析。`perms` 用 `PageFlags` 常量判 `r`/`w`/`x`（`x` = 无 `NX`），第四位 `p`/`s` 取 `MAP_SHARED`；`label` 只按 `VmaType` 标注（`[anon]` / `[file]` / `[stack]` / `[heap]` / `[vdso]` / `[vvar]` / `[guard]` / `[dev]`），不伪造文件名。
+  - 测试：`mm::api` 内联单测 1 例（快照必须带上四个新字段，缺了就只能在上层编 offset/inode）；host-tests 新增 `procfs_vfs_pf12_test.rs` 2 例（PID 目录列出 `maps`、节点号 `0x8000_0000 | pid<<4 | 7`、只读 0444；非当前进程返回范围说明而不是伪造映射行）；`init-test` 探针增加 `/proc/self/maps` 段（首行口径声明存在、其后至少一行以 8 位十六进制地址 + `-` 开头、且不得出现范围说明行）。
   - 状态：[X]
 
 ### 待办

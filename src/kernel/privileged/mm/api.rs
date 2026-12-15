@@ -674,6 +674,15 @@ pub struct VmaInfo {
     pub end: u64,
     /// `PageFlags` 原始位掩码
     pub flags_bits: u64,
+    /// `VmaType` 的 `u8` 编码 (0 匿名 / 1 文件 / 2 栈 / 3 堆 / 4 vDSO /
+    /// 5 vvar / 6 保护页 / 7 设备)
+    pub kind: u8,
+    /// 文件映射在文件内的起始偏移 (匿名映射为 0)
+    pub offset: u64,
+    /// 文件映射的 inode 编号 (`None` = 无文件后端)
+    pub inode_id: Option<u32>,
+    /// 是否为 `MAP_SHARED` (false = `MAP_PRIVATE`)
+    pub shared: bool,
 }
 
 /// 采集指定 mm 全部 VMA 的 POD 快照 (保持 `vmas` 列表顺序).
@@ -685,6 +694,10 @@ fn snapshot_mm(mm: &super::vma::MmStruct) -> Vec<VmaInfo> {
             start: v.start as u64,
             end: v.end as u64,
             flags_bits: v.flags.bits(),
+            kind: v.kind as u8,
+            offset: v.offset,
+            inode_id: v.inode_id,
+            shared: v.shared,
         });
     }
     out
@@ -756,5 +769,30 @@ mod tests {
         assert_eq!(snap[1].start, 0x3000);
         assert_eq!(snap[1].end, 0x4000);
         assert_eq!(snap[1].flags_bits, PageFlags::PRESENT.bits());
+    }
+
+    /// PF-12: 快照必须带上 `maps` 行需要的四个字段, 不能只剩地址与标志 ——
+    /// 缺了就只能在 functions 层编 offset/inode, 那是假读数.
+    #[test]
+    fn test_vma_snapshot_carries_maps_fields() {
+        let mm = MmStruct::new();
+        let file_vma = Vma::file_backed(&crate::privileged::mm::vma::FileBackedVma {
+            start: 0x4000,
+            end: 0x6000,
+            flags: PageFlags::PRESENT | PageFlags::USER,
+            offset: 0x1200,
+            inode_id: 42,
+            pwm: 0,
+            mount_idx: None,
+            shared: true,
+        });
+        mm.vmas.lock().push(file_vma);
+
+        let snap = snapshot_mm(&mm);
+        assert_eq!(snap.len(), 1);
+        assert_eq!(snap[0].kind, VmaType::FileBacked as u8);
+        assert_eq!(snap[0].offset, 0x1200);
+        assert_eq!(snap[0].inode_id, Some(42));
+        assert!(snap[0].shared);
     }
 }

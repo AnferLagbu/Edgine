@@ -3369,7 +3369,7 @@ fn musl_dlopen_probe() {
 fn procfs_probe() {
     match procfs_probe_inner() {
         Ok(()) => line(|w| {
-            w.s("[PROCFS] PASS: ls+version+cpuinfo+mounts+filesystems+bootcmdline+status+cmdline+fd+neg+writable+self+limits");
+            w.s("[PROCFS] PASS: ls+version+cpuinfo+mounts+filesystems+bootcmdline+status+cmdline+fd+neg+writable+self+limits+maps");
         }),
         Err((tag, rc)) => line(|w| {
             w.s("[PROCFS] FAIL: ").s(tag).s(" rc=").d(i64::from(rc));
@@ -3553,6 +3553,30 @@ fn procfs_probe_self(
         || !lc1c_contains(&buf[..n], b"unlimited")
     {
         return Err(("self-limits-content", i32::try_from(n).unwrap_or(-1)));
+    }
+
+    // PF-12: `/proc/self/maps`。首行是列口径声明（缺 dev 与文件路径两列），
+    // 其后必须至少有一行真实映射：以十六进制地址开头、地址后紧跟 `-`。
+    // 空表与「仅采集当前进程」两种情形都要判红 —— 前者说明 VMA 快照没接上，
+    // 后者说明 pid 解析走到了跨进程分支（`self` 必须解析成当前 pid）。
+    let n = procfs_read(b"/proc/self/maps\0", buf, "read-self-maps")?;
+    if n == 0 {
+        return Err(("self-maps-len", 0));
+    }
+    if !lc1c_contains(&buf[..n], b"# start-end perms offset inode label") {
+        return Err(("self-maps-header", i32::try_from(n).unwrap_or(-1)));
+    }
+    let Some(nl) = buf[..n].iter().position(|b| *b == b'\n') else {
+        return Err(("self-maps-newline", 0));
+    };
+    let first = buf.get(nl + 1).copied().unwrap_or(0);
+    if !first.is_ascii_hexdigit() {
+        return Err(("self-maps-empty", i32::try_from(n).unwrap_or(-1)));
+    }
+    // 每行至少 `start-end` 的 17 字节形态：8 位地址 + `-` + 8 位地址.
+    let data = &buf[nl + 1..n];
+    if data.len() < 17 || data[8] != b'-' {
+        return Err(("self-maps-shape", i32::try_from(n).unwrap_or(-1)));
     }
 
     Ok(())

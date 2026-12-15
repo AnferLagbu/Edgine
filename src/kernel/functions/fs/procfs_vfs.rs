@@ -60,9 +60,11 @@ const PID_SUB_FD: u8 = 4;
 const PID_SUB_COMM: u8 = 5;
 /// PF-9 新增：`limits` 只读，直接渲染目标进程的真实 `RlimitTable`.
 const PID_SUB_LIMITS: u8 = 6;
+/// PF-12 新增：`maps` 只读，渲染当前进程的 VMA 快照（跨进程见 PF-12b）。
+const PID_SUB_MAPS: u8 = 7;
 
 /// PID 目录固定子项名，顺序与 `sub` 编号一致
-const PID_SUB_NAMES: [&str; 6] = ["status", "cmdline", "stat", "fd", "comm", "limits"];
+const PID_SUB_NAMES: [&str; 7] = ["status", "cmdline", "stat", "fd", "comm", "limits", "maps"];
 
 /// PF-9：`/proc/self` 静态符号链接节点号；目标在读取时解析为当前 PID.
 const PROC_SELF_NODE: u32 = 35;
@@ -421,6 +423,7 @@ fn pid_sub_for_name(name: &str) -> Option<u8> {
         "fd" => Some(PID_SUB_FD),
         "comm" => Some(PID_SUB_COMM),
         "limits" => Some(PID_SUB_LIMITS),
+        "maps" => Some(PID_SUB_MAPS),
         _ => None,
     }
 }
