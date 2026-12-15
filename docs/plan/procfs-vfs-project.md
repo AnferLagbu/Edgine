@@ -201,6 +201,23 @@
   - 截断口径：`maps` 是唯一长度随运行时状态增长的 procfs 节点（VMA 表是 `Vec`，无固定上限），而 `procfs_vfs::read` 的渲染 scratch 以 `PROCFS_READ_MAX = 64 KiB` 为上限 —— 超过它的部分此前是**静默丢弃**，读者看到的是「像 EOF」。现在超上限时在正文末尾写一行 `# 截断: 快照共 N 个 VMA / T 字节, 超出 procfs 单次读上限; 其后内容未采集`，两个数字都是第一遍量长度的真实读数。三条设计约束：①标记位置 = `上限 - 表头长度 - 标记长度`，**与调用方给的缓冲大小无关**（否则同一 `offset` 两次读到不同内容）；②按整行原子写入，任何一行要么整行写下、要么留给下一次读，不留半行；③`total ≤ 上限` 时不写标记 —— 小缓冲读到的短内容属正常部分读（`want` 随 `offset` 增长后自愈），不是截断。常量 `PROCFS_READ_MAX` 从 vfs 侧移到 core 侧并由 vfs 引用同一份，避免两处数字漂移。
   - 状态：[X]
 
+- **PF-12b：跨进程映射读面（maps · 锁序与生命周期登记）**
+  - 描述：让 `/proc/<pid>/maps` 对**其他**进程成立，替换 PF-12 的「仅当前进程」范围说明行。功能面只是取一份别人的 VMA 快照；真正的难点是拿到「别人的」`MmStruct` 既不制造 UAF、也不新增锁边。本条目先定口径与登记，再动代码。
+  - 候选与判决：
+    - 甲「表锁内直接快照」：`PROCESS_TABLE.processes`(7) → `MmStruct::vmas`(3) 是**降序**获取，`audit_deadlock_matrix` 的静态倒序检测必红，只能在 `exceptions` 里加第三条；且 `Vec` 分配落在进程表锁内。否决。
+    - 乙「表锁内只 retain、锁外快照」：闭包内 `p.mm.load(Acquire)` + `mm_retain`（对称原子自增，不是取锁，不产生锁边），出锁后 `snapshot_mm(&*mm)`，末尾 `mm_release`。**零新增锁边、零新增锁类、零 `exceptions`**，且与现有 `get_current_mm` 的两段式同形（`vma.rs:1602` 已是「先在锁内取指针、锁外取 `vmas`」）。采纳。
+    - 丙「只持 Process 引用」（复用 `functions/proc/process_vm.rs` 的 `ProcRef`：`process_try_inc_ref` / `process_dec_ref`）：PCB 存活**不蕴含**当前 mm 存活 —— `replace_user_space` 在 `mm.store` 之后对旧 mm 调 `mm_release`（`user_proc.rs:1178`），exec 换表会把旧 mm 释放，读者手里只剩已释放指针。否决。
+    - 丁「`vmas.try_lock()` fail-closed」：读契约没有重试语义，撞锁返回短读会被上层读成 EOF。否决。
+  - 前置改造（乙案成立的必要条件，必须与本批同做）：`replace_user_space` 的换表写**不在**进程表锁内（`user_proc.rs:322` 经 `UserProcRef` 直接写 `Process::mm`），于是「读者在锁内 load + retain」与「exec 写新 mm」并不互斥，读者仍可能 retain 到刚被 `mm_release` 掉的旧 mm。改法：只把这一处写收进 `PROCESS_TABLE.with_process_mut(pid, |p| p.mm.store(new_mm, Release))`；`mm_release(old_mm)`、`release_file_mappings`、`destroy_user_page_table` 全部留在锁外（进锁即成 7→3 降序）。锁内只有一次原子写，不分配、不取内层锁。
+  - 时序论证（同时写进代码 `SAFETY` 注释，不只留在文档）：读者在表锁内 load 到的指针，其 mm 的持有引用此刻尚未注销 ⇒ `ref_count ≥ 1` ⇒ 同一锁内的 `mm_retain` 自增作用在有效对象上；此后 exec 的 `mm_release` 至多把计数减到「读者这一份」，`Process::drop` 路径同理（`drop(table)` 先于 `Box::from_raw`，读者拿不到已摘除槽位的指针）。故读者持有的 `MmStruct` 在其自身 `mm_release` 前恒定有效。读者可能读到**换表前**的 VMA 快照，这是可接受的观测竞态而非内存安全问题，渲染侧注释需写明「不保证与 exec 原子」。
+  - 锁序登记（本批核心交付）：新增 2 个取锁点 —— 读侧 `vma_snapshot_pid` 取 `PROCESS_TABLE`(7) 一次后立即释放，锁内只有一次 load + 一次原子自增；写侧 `replace_user_space` 取同一把锁一次，锁内一次原子写。**新增锁边 0 条**（两处都不嵌套内层锁），`exceptions` 保持 2 条，`scripts/lock_class_order.json` 不改；`scripts/lock_order_static.baseline.json` 按新取锁点数量增量更新（属登记，不是放宽判据）。
+  - mm 指针写点登记表（全量；新增必须同步）：`vma.rs:1593`（`vma_attach_mm` 挂载，创建者持第 1 份）、`process.rs:624`（fork 继承，写子槽位后 `mm_retain`，子进程尚未发布）、`user_proc.rs:322`（`UserProcRef::store_mm`，exec 换表，**本批改为锁内**）、`user_proc.rs:1178`（exec 注销旧 mm；换表写在 `1172`）、`proc_ops.rs:903`（临时进程清空槽位，所有权已移交当前 PID，只清不 release）、`process.rs` 的 `Drop`（`mm_release` 自有 mm）。配套棘轮：新增 `scripts/mm_swap_points.json`（文件 / 符号 / 是否在进程表锁内 / 理由）与一条审计腿做**双向对账** —— 源码出现未登记的 `mm.store(` / `mm_retain(` / `mm_release(` 即红，清单里的点在源码中消失也红，清单缺失即红（fail-closed）。理由：漏掉一处换表入锁这类缺陷，在功能测试上完全不可见，只能靠「写点全集被清单钉死」兜。
+  - 读侧形态：`privileged::mm::api::vma_snapshot_pid(pid) -> Option<Vec<VmaInfo>>`；`with_process` 返回 `None`（槽位已摘除）、`mm` 为 null（内核线程 / 无用户地址空间）、有 mm 但 VMA 为空，三者必须区分——`read_process_maps` 分别渲染「进程已退出」/「该进程无用户地址空间」说明行，不伪造空表。pid 复用仍由 `ProcfsInode` 打开时捕获的 `proc_get_create_time` 兜住（PF-3 既有机制）。
+  - 权限口径：现有 `/proc/<pid>/status`、`cmdline` 的跨进程读取**没有** ptrace 类门（`read_process_status` 直接 `process_with`），PF-12b 沿用同一口径，不为 `maps` 单独造门；把「`/proc/<pid>` 统一访问判据（Linux 对应 `PTRACE_MODE_READ_FSCREDS`）」登记为独立待办，避免同一目录下不同文件不同门。
+  - 测试：内核单测——`vma_snapshot_pid` 对不存在 pid 返回 `None`、对当前 pid 与 `vma_snapshot_current()` 逐字段一致、retain/release 配平（判据取 `MmStruct::ref_count` 调用前后相等）；host-tests——非当前 pid 走真实快照而非范围说明行、已退出 pid 得 `NoSuchProcess` 而非空表；e2e——`init-test` fork 子进程后父读 `/proc/<child>/maps`，判据为「至少一行地址区间 + 无范围说明行 + 子进程退出后再读得说明行」。读者与目标 exec 的并发窗口在 QEMU 探针里无法稳定复现，**不假装能测**：以静态写点对账腿 + `SAFETY` 论证兜底，台账如实记这一点。
+  - 明确不做：`/proc/<pid>/statm`（全树无 RSS 记账，只能编数）、`maps` 的文件路径列（VMA 只存 inode 编号，无路径反查）、`offset` 分块渲染（属 PF-12c，需改 `offset` 语义与稳定行边界）。
+  - 状态：[ ]
+
 ### 待办
 
 - **PF-1 收口记录**
