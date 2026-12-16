@@ -265,8 +265,11 @@
   - 描述：动态节点号 `0x8000_0000 | (pid << 4) | sub` 只有 `fs_resolve_path` 这一半是通的；反向的 `fs_resolve_inode` 走 `decode_pid_node_id`，其子项边界写成 `sub > PID_SUB_LIMITS`（`PID_SUB_LIMITS = 6`），而 `PID_SUB_MAPS = 7`。于是 `/proc/<pid>/maps` 的节点号**不能由 inode 号还原**——同一类缺陷 PF-4 已在 `sub = 0` 上修过一次（当时边界漏了目录本身），PF-12 加 `maps = 7` 时没有同步边界。
   - 实测（PF-13 期间探测，非测试用例）：`fs_resolve_inode(0x8000_0000 | pid<<4 | 7, 0)` 返回 `None`，`… | 1`（status）返回 `Some`。
   - 性质：**fail-closed**，不是权限门绕过——还原不出来就按不存在处理（`ENOENT`），不会读出错数据。但它意味着「句柄已开 → 记下 inode 号 → 事后按号还原」这条路对 `maps` 不通，`pread_inode` 一类按号访问拿不到 `maps`；同时也说明这张表在新增子项时没有定义性约束，容易再一次漏改。
-  - 方案（候选）：①把边界改成由 `PID_SUB_NAMES.len()` 派生，或引入 `PID_SUB_MAX = PID_SUB_NAMES.len() - 1` 让「加了子项忘了改边界」编译期/单测期就红；②补一条形状锁用例：对 `PID_SUB_NAMES` 逐个 `sub` 断言 `fs_resolve_path` 出的节点号能由 `fs_resolve_inode` 还原（表驱动，新增子项自动覆盖）。两者一起做最省心：单源常量 + 表驱动断言。
-  - 状态：[ ]（已登记，未开始；不阻塞 PF-13）
+  - 方案（实做）：新增 `PID_SUB_MAX = low_u8_from_usize(PID_SUB_NAMES.len())`（子项编号从 1 起、按表顺序一一对应，故上界就是表长；草稿里写的 `len() - 1` 是差一错误——`status` 的 sub 是 1 不是 0，0 留给 PID 目录本身；`TryFrom` 在 const 上下文未稳定，故走 `functions::intcast` 的位级助手而不是 `as u8`——后者会被 clippy pedantic `cast_possible_truncation` 拦下，首跑实测红），`decode_pid_node_id` 的边界从 `sub > PID_SUB_LIMITS`（= 6，`limits` 的子项号）改为 `sub > PID_SUB_MAX`（= 7）。`PID_SUB_LIMITS` 仍是 `limits` 的子项号（`pid_sub_for_name` 在用），不再兼职上界；`decode_pid_node_id` 的 doctext 把 `1..=6` 同步为 `1..=PID_SUB_MAX`。新增 `host-tests/tests/procfs_vfs_pf14_test.rs` 一条表驱动形状锁：条目名从 PID 目录真实 `readdir`（特权主体，含 `fd`）读取，逐个断言 `fs_resolve_path` 给出的节点号等于 `0x8000_0000 | pid << 4 | sub`（sub = 序号 + 1）、能由 `fs_resolve_inode` 还原且往返后节点号一致、`fs_pread_inode` 成功；目录本身（`sub = 0`）同样验一遍。新增子项时只要在表里加名，这条自动覆盖，不再依赖手抄子项清单。
+  - 负控制（缺陷存在时实测红）：先写用例、代码未改时跑 → `2/maps: 路径解析出的节点号 0x80000027 必须能由 fs_resolve_inode 还原`，`1 failed`；只改边界后同一条 `1 passed`。
+  - 边界：本批只修「节点号还原」这一处边界。`maps` 经 `fs_resolve_inode` 还原出的 inode 是 `new_unattributed`（`subject: None`、`maps_pin: None`）：读时按当前 `pwm` 走 PF-13 统一门，并按 pid 重新取快照（PF-12c 的「inode 号还原路径不钉」口径不变）。
+  - 门槛读数：build 6/0；audit full 137 ✓ / 0 ✗（腿 19/19、未执行 0、QEMU 2/2、UEFI 90s 上限）；test-host 267 binary / 1920 passed（+1 binary / +1 用例）；test-kernel-host 1656 passed；rustdoc 双架构 exit 0；doc_paths OK（27 份）。
+  - 状态：[X]
 
 ### 待办
 
@@ -378,6 +381,8 @@
 ### 变更历史
 
 > 本册只记录计划与决策，不把 `[X]` 当发布证据；PF-5 的双架构 e2e 与七门槛已完成，读数见下方收口记录。
+
+- 2026-12-16：PF-14 收口（`decode_pid_node_id` 子项边界）。边界由手写的 `PID_SUB_LIMITS`（= 6）改为表长派生的 `PID_SUB_MAX = PID_SUB_NAMES.len()`（= 7），`/proc/<pid>/maps` 的节点号可由 `fs_resolve_inode` 还原；新增 `procfs_vfs_pf14_test.rs` 表驱动形状锁（名字取自真实 readdir，覆盖路径解析→节点号→inode 还原→按号 pread 的往返）。七门槛全绿（audit full 137 ✓ / 0 ✗，UEFI 90s 上限）；同行实测缺陷存在时用例真红（`0x80000027` 不能还原）。
 
 - 2026-12-15：PF-13 收口（`/proc/<pid>` 统一访问判据）。删除 PF-4 的白名单式门（`is_sensitive_sub` / `can_read_sensitive` / `sensitive_denied`），改为整目录一套判据 `can_read_pid_entry`（同主体或系统特权级），`fs_open` / `Inode::read` / PID 目录 `readdir` 三处跟随；PID 目录列表口径刻意不收（只隐藏 `fd`）、`stat` 不受门约束。新增 `procfs_vfs_pf13_test.rs` 4 例（七子项 × 三类主体矩阵、`pwm == 0` 目标、句柄换主体、列表口径），PF-4 三处与 PF-7 一处旧断言语义迁移；负控制实测三红一绿（列表那条正确地仍绿）。七门槛全绿（`audit full` 137 ✓ / 0 ✗，首轮 UEFI 腿按本机慢启动以 `UEFI_BOOT_TIMEOUT=90` 重跑，判据未改）。同批实测登记 PF-14：`decode_pid_node_id` 边界仍为 `PID_SUB_LIMITS = 6`，`maps`（`sub = 7`）的 inode 号还原不通（fail-closed，未修）。
 

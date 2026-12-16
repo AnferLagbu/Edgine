@@ -66,6 +66,16 @@ const PID_SUB_MAPS: u8 = 7;
 /// PID 目录固定子项名，顺序与 `sub` 编号一致
 const PID_SUB_NAMES: [&str; 7] = ["status", "cmdline", "stat", "fd", "comm", "limits", "maps"];
 
+/// 动态 PID 子项编号上界（含）：有效 `sub` 为 `0..=PID_SUB_MAX`，`0` 留给
+/// PID 目录本身，其余按 `PID_SUB_NAMES` 的顺序一一对应（编号从 1 起）。
+///
+/// 由名字表长度派生而不是另写一个字面量：PF-14 的 `maps`（`sub = 7`）还原
+/// 失败，正是边界手写成 `PID_SUB_LIMITS`（= 6，`limits` 的子项号）没跟表长
+/// 同步。新增子项只改表与 `pid_sub_for_name`，这里自动跟随。
+/// `TryFrom` 在 const 上下文尚未稳定，故用 `intcast` 的位级助手；子项号另有
+/// `PID_NODE_SUB_MASK`（4 位）约束，表长绝不会超出 `u8`。
+const PID_SUB_MAX: u8 = crate::functions::intcast::low_u8_from_usize(PID_SUB_NAMES.len());
+
 /// PF-9：`/proc/self` 静态符号链接节点号；目标在读取时解析为当前 PID.
 const PROC_SELF_NODE: u32 = 35;
 
@@ -125,15 +135,16 @@ const fn pid_node_id(pid: u32, sub: u8) -> u32 {
 
 /// 从动态节点号还原 `(pid, sub)`；静态节点号返回 `None`.
 ///
-/// `sub=0` 是 PID 目录本身，`1..=6` 是 `status` / `cmdline` / `stat` / `fd` /
-/// `comm` / `limits`；两者都必须能还原，否则 `fs_resolve_path` 给出的目录节点号将无法再打开。
+/// `sub=0` 是 PID 目录本身，`1..=PID_SUB_MAX` 是
+/// `status` / `cmdline` / `stat` / `fd` / `comm` / `limits` / `maps`；
+/// 两者都必须能还原，否则 `fs_resolve_path` 给出的节点号将无法再打开。
 fn decode_pid_node_id(id: u32) -> Option<(u32, u8)> {
     if id & PID_NODE_FLAG == 0 {
         return None;
     }
     let pid = (id >> PID_NODE_PID_SHIFT) & 0x07FF_FFFF;
     let sub = (id & PID_NODE_SUB_MASK) as u8;
-    if pid == 0 || pid as usize >= MAX_PROCESSES || sub > PID_SUB_LIMITS {
+    if pid == 0 || pid as usize >= MAX_PROCESSES || sub > PID_SUB_MAX {
         return None;
     }
     Some((pid, sub))
