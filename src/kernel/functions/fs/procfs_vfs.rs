@@ -647,25 +647,46 @@ impl ProcfsInode {
         }
     }
 
-    /// 校验动态节点的代际；静态节点恒通过.
+    /// 进程表里是否仍是节点打开时的那一代进程（PF-15 从 `ensure_alive` 抽出的判据）.
     ///
     /// `create_time == 0` 表示进程表不维护用户进程创建时间（例如内核线程或
     /// host 测试进程），此时退化为“PID 仍在表中”检查；用户进程正常路径
     /// 使用真实创建时间，PID 复用会被识别为代际变化。
-    fn ensure_alive(&self) -> KernelResult<()> {
+    fn generation_alive(&self) -> bool {
         let Some(pid) = self.node.pid() else {
-            return Ok(());
+            return true;
         };
         if self.create_time == 0 {
-            if process_with(pid, |_| ()).is_none() {
-                return Err(KernelError::NoSuchProcess);
-            }
-            return Ok(());
+            process_with(pid, |_| ()).is_some()
+        } else {
+            proc_get_create_time(pid) == self.create_time
         }
-        if proc_get_create_time(pid) != self.create_time {
-            return Err(KernelError::NoSuchProcess);
+    }
+
+    /// 钉住的 `maps` 句柄的读权限（PF-15）.
+    ///
+    /// - 目标仍在且仍是打开时那一代：沿用 PF-13 统一判据（每次 `read` 按本次
+    ///   读者与目标**当前**主体比），不弱化活进程的权限门；
+    /// - 目标已不在表或 PID 已被复用：表里查不到打开时的主体了，改用打开时
+    ///   随 `PinnedMm` 捕获并钉死的主体比（同主体或系统特权级放行）；
+    /// - 捕获主体为 0（打开时目标未登记主体）时非特权读者一律拒，不回落全员可读。
+    fn pinned_maps_denied(&self, reader: SubjectId, captured_pwm: u64) -> bool {
+        if authorize::is_system_privileged(reader) {
+            return false;
         }
-        Ok(())
+        if self.generation_alive() {
+            return pid_entry_denied(self.node, reader);
+        }
+        captured_pwm == 0 || captured_pwm != reader.raw()
+    }
+
+    /// 校验动态节点的代际；静态节点恒通过.
+    fn ensure_alive(&self) -> KernelResult<()> {
+        if self.generation_alive() {
+            Ok(())
+        } else {
+            Err(KernelError::NoSuchProcess)
+        }
     }
 
     /// 动态文件的读取键，如 `"42/status"`；调用前必须已通过 `ensure_alive`.
@@ -689,15 +710,16 @@ impl Inode for ProcfsInode {
         if buf.is_empty() {
             return Ok(0);
         }
-        self.ensure_alive()?;
-        if pid_entry_denied(self.node, SubjectId::new(pwm)) {
-            return Err(KernelError::PermissionDenied);
-        }
-        let offset = crate::functions::intcast::usize_from_u64(offset);
-        // `maps` 的长度随目标进程的 VMA 数量增长、没有上限，故按 `offset` 流式
-        // 窗口渲染（PF-12d）：只产出本次要的那一段，不经过下面的定长 scratch，
-        // 也就不受 `PROCFS_READ_MAX` 约束。偏移超过文档末尾照样返回 0（EOF）。
+        let reader = SubjectId::new(pwm);
+        // PF-15：打开成功的 `maps` 句柄自足 —— 目标被回收或 PID 被复用后，
+        // 进程表里已没有打开时那一代进程，但 `maps_pin` 仍钉着当时的
+        // `MmStruct` 与 VMA，读它不再需要 `ensure_alive`；权限也不能只看
+        // 目标当前状态，改由 `pinned_maps_denied` 按捕获的主体判。
         if let Some(pin) = self.maps_pin.as_ref() {
+            if self.pinned_maps_denied(reader, pin.owner_pwm()) {
+                return Err(KernelError::PermissionDenied);
+            }
+            let offset = crate::functions::intcast::usize_from_u64(offset);
             // PF-12c：打开时已钉住目标地址空间, 直接渲染钉住的那一份。这里不能再
             // 按 pid 重新解析 —— 目标 exec 之后会读到新进程的映射, 钉住就白做了。
             return Ok(ProcfsData::render_process_maps(
@@ -706,6 +728,14 @@ impl Inode for ProcfsInode {
                 buf,
             ));
         }
+        self.ensure_alive()?;
+        if pid_entry_denied(self.node, reader) {
+            return Err(KernelError::PermissionDenied);
+        }
+        let offset = crate::functions::intcast::usize_from_u64(offset);
+        // `maps` 的长度随目标进程的 VMA 数量增长、没有上限，故按 `offset` 流式
+        // 窗口渲染（PF-12d）：只产出本次要的那一段，不经过下面的定长 scratch，
+        // 也就不受 `PROCFS_READ_MAX` 约束。偏移超过文档末尾照样返回 0（EOF）。
         if let Some(pid) = Self::maps_pid_of(self.node) {
             // 打开时没钉住（进程已退出 / 无用户地址空间）才落到这里：按 pid 重新
             // 解析一次，由渲染侧如实给出说明行，而不是伪造空表。

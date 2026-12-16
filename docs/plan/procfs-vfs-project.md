@@ -271,6 +271,15 @@
   - 门槛读数：build 6/0；audit full 137 ✓ / 0 ✗（腿 19/19、未执行 0、QEMU 2/2、UEFI 90s 上限）；test-host 267 binary / 1920 passed（+1 binary / +1 用例）；test-kernel-host 1656 passed；rustdoc 双架构 exit 0；doc_paths OK（27 份）。
   - 状态：[X]
 
+- **PF-15：`/proc/<pid>/maps` 退出后读最后一眼（已打开的 fd 自足，甲案）**
+  - 描述：PF-12c 的 `PinnedMm` 已让 `MmStruct` 与 VMA 容器在目标回收后存活到 fd 关闭，但两条口子把读路径堵死：①`ProcfsInode::read` 开头统一 `ensure_alive()`，目标一从进程表摘除就返回 `NoSuchProcess`；②PF-13 的 `pid_entry_denied` 每次 `read` 按目标**当前** pwm 重判，回收后 `process_get_pwm(pid)` 拿不到主体，非特权读者一律 `PermissionDenied`。结果是「open 成功 → 目标回收 → 同一个 fd 再读」读回错误，钉住只保住了对象、没保住可读性。
+  - 方案（甲案：只改读路径，不做 `mm_users`/`mm_count` 两段生命周期）：`PinnedMm` 在 `pin_mm` 的同一次进程表锁闭包里一并捕获目标主体 `owner_pwm`（`owner_pwm()` 访问器，零新增锁边）；`ProcfsInode::read` 对 `maps_pin` 有值的句柄跳过 `ensure_alive()`（pin 本身就是存活性依据），权限改由 `pinned_maps_denied` 判：目标仍在且 `generation_alive()`（`create_time` 一致）时沿用 PF-13 的 `can_read_pid_entry` 口径；目标已不在表或 PID 已被复用（代际不同）时按捕获的 `owner_pwm` 判——系统特权级放行，非特权要求 `captured_pwm != 0 && reader == captured_pwm`（目标未登记主体时不回落全员可读）。`ensure_alive` 拆出 `generation_alive` 复用，非 pinned 的 `maps` 与其余子项（status/cmdline/...）的读路径与错误码完全不变；`MmStruct`、`Process::drop`、锁序清单、`scripts/mm_swap_points.json` 均未动。
+  - 测试：新增 `host-tests/tests/procfs_vfs_pf15_test.rs` 4 例——①回收后同一已打开 `maps` 句柄仍读打开时钉住的 VMA 区间、不出现三态说明行，且回收后新 open 返回 `FileNotFound`；②回收后按捕获主体重判：同主体可读、异主体 `PermissionDenied`、系统特权可读，捕获主体为 0 时非特权仍拒；③zombie 窗口（进程仍在表）的新 open 照旧可读；④非 `maps` 子项（`status`）已打开句柄在回收后仍 `NoSuchProcess`（不扩大放宽面）。
+  - 负控制（实测红）：先写用例、读路径未改时跑 `procfs_vfs_pf15_test` → 3 failed / 1 passed——`pinned_maps_reads_last_snapshot_after_target_reaped` 读数 `NoSuchProcess`，`pinned_maps_after_reap_rechecks_against_captured_subject` 同主体读取被拒，`zombie_window_new_open_still_reads_maps` 收割后读失败，`non_maps_fd_still_fails_after_reap` 正确保持绿（它不该受放宽影响）。改后 4/4 绿。
+  - 边界：①zombie 窗口新 open 照旧可读是刻意保留的调试窗口；「拒绝并连带收割僵尸」不做（收割权属父进程，会破坏 wait4/SIGCHLD 语义，读路径不得有副作用），僵尸长期挂 mm 的资源回收作为观察项登记台账；②`create_time == 0`（内核线程 / host 夹具）代际判定退化为「仍在表」，PID 复用识别只在有 `USER_PROC_MANAGER` 创建时间的用户进程上生效（沿用 PF-3 边界）；③只放宽已钉住 `maps` 的 `read`；`stat` 等其余操作仍按原代际门；inode 号还原路径（`new_unattributed`，无 pin）不享受，仍按当前 pwm 走 PF-13 门；④未改 e2e 探针：`init-test` 的 `pidmaps` 现有断言（fork 子进程读 maps、收割后新 open ENOENT）照旧，本轮不新增「同 fd 收割后再读」的 QEMU 探针（语义由 host 4 例覆盖）。
+  - 门槛读数：build 6/0；audit full 137 ✓ / 0 ✗（腿 19/19、P-49 11/11、未执行 0、QEMU 2/2、UEFI 90s 上限；首轮在 host-tests clippy 被 `redundant_closure_for_method_calls` 拦下，改方法引用后整轮重跑）；test-host 268 binary / 1924 passed（+1 binary / +4 用例）；test-kernel-host 1656 passed；rustdoc 双架构 exit 0；doc_paths OK（27 份）。
+  - 状态：[X]
+
 ### 待办
 
 - **PF-1 收口记录**
@@ -381,6 +390,8 @@
 ### 变更历史
 
 > 本册只记录计划与决策，不把 `[X]` 当发布证据；PF-5 的双架构 e2e 与七门槛已完成，读数见下方收口记录。
+
+- 2026-12-16：PF-15 收口（`/proc/<pid>/maps` 退出后读最后一眼，甲案）。`PinnedMm` 在 `pin_mm` 的同一次进程表锁闭包里捕获目标主体 `owner_pwm`；`ProcfsInode::read` 对已钉住的 `maps` 句柄跳过 `ensure_alive`，权限按「目标仍在且同代际 → PF-13 原判据；目标消失/代际变化 → 捕获的 `owner_pwm`（系统特权或同主体）」重判；非 pinned 的 maps、其它子项与 `stat` 不变，zombie 窗口新 open 照旧可读。新增 `procfs_vfs_pf15_test.rs` 4 例；负控制为先写用例未改读路径时 3 红 1 绿，改后 4/4 绿。七门槛全绿（见 PF-15 条目）。
 
 - 2026-12-16：PF-14 收口（`decode_pid_node_id` 子项边界）。边界由手写的 `PID_SUB_LIMITS`（= 6）改为表长派生的 `PID_SUB_MAX = PID_SUB_NAMES.len()`（= 7），`/proc/<pid>/maps` 的节点号可由 `fs_resolve_inode` 还原；新增 `procfs_vfs_pf14_test.rs` 表驱动形状锁（名字取自真实 readdir，覆盖路径解析→节点号→inode 还原→按号 pread 的往返）。七门槛全绿（audit full 137 ✓ / 0 ✗，UEFI 90s 上限）；同行实测缺陷存在时用例真红（`0x80000027` 不能还原）。
 

@@ -44,6 +44,12 @@ pub enum PidSnapshot {
 pub struct PinnedMm {
     /// 持有引用的 `MmStruct`; `Drop` 时注销这一份引用.
     mm: *mut MmStruct,
+    /// 钉住时目标进程的主体 pwm (PF-15).
+    ///
+    /// 进程被回收后, 进程表里已查不到这个主体; 但已打开的 `maps` fd 仍要按
+    /// 「本次读者是不是打开时的同主体」重判权限, 因此与 mm 引用在同一把进程表
+    /// 锁内一并捕获 (不会与回收交错成两份读数).
+    owner_pwm: u64,
 }
 
 impl PinnedMm {
@@ -54,6 +60,12 @@ impl PinnedMm {
         // 建立, 只在 `Drop` 里注销), 故 `self.mm` 指向的 `MmStruct` 有效;
         // `vma_snapshot_of` 只读 `vmas` (受其自身锁保护) 且不保留指针.
         unsafe { vma_snapshot_of(self.mm) }
+    }
+
+    /// 钉住时目标进程的主体 pwm; 目标未登记主体时为 0。
+    #[must_use]
+    pub fn owner_pwm(&self) -> u64 {
+        self.owner_pwm
     }
 }
 
@@ -103,6 +115,7 @@ pub enum MmPin {
 #[must_use]
 pub fn pin_mm(pid: u32) -> MmPin {
     let mut retained: *mut MmStruct = core::ptr::null_mut();
+    let mut owner_pwm: u64 = 0;
     let found = PROCESS_TABLE.with_process(pid, |p| {
         let ptr = p.mm.load(Ordering::Acquire);
         if !ptr.is_null() {
@@ -111,6 +124,7 @@ pub fn pin_mm(pid: u32) -> MmPin {
             // 不构造引用.
             unsafe { mm_retain(ptr) };
             retained = ptr;
+            owner_pwm = p.get_pwm();
         }
     });
     if found.is_none() {
@@ -119,7 +133,10 @@ pub fn pin_mm(pid: u32) -> MmPin {
     if retained.is_null() {
         return MmPin::NoAddressSpace;
     }
-    MmPin::Pinned(PinnedMm { mm: retained })
+    MmPin::Pinned(PinnedMm {
+        mm: retained,
+        owner_pwm,
+    })
 }
 
 /// 采集**指定 pid** 全部 VMA 的 POD 快照 (跨进程读面).
