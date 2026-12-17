@@ -260,3 +260,13 @@
 - 新增未实现 syscall/能力时，同步 `docs/plan/unimplemented-unwired-register.md`；`MM-01` 不重复登记。
 - `docs/plan/progress-active-tasks.md` 的活跃任务总表在首批施工提交时补本册一行；该表已有口径漂移，本册建册不触发整表重算。
 - 所有条目先 x86_64、后 aarch64；aarch64 未复跑前不得写“双架构通过”。
+
+## 9. 隐性缺陷追查补记
+
+- **`LC-0-d` aarch64 `eintr-poll` 偶发 `rc=0 ms=0`（IRQ 嵌套深度泄漏，已修复）**
+  - 现象：`LC-2-d` 收口期 `audit.sh full` 首次运行中，aarch64 `LC-0-d` 偶发 `[COMPAT] FAIL: eintr-poll rc=0 ms=0`（另一次为 `rc=0 ms=1`），复跑全绿；LC-2-d 自身双架构均通过。探针期望 300ms `poll` 被信号打断返回 `-EINTR`，而 `rc=0 ms=0` 说明 `poll` 在 `wait_until` 的守卫分支直接返回了 0 个就绪 fd（早先 30ms 后发信号的竞态只能产生 `rc=0 ms≈300` 或 `rc=-4 ms≈0`，解释不了该读数）。
+  - 取证：临时在 `wait_core::wait_until` 的 `timeout_ms == 300` 早退路径打印原因，aarch64 e2e 第二轮复现 `[WAITDBG] early-guard pid=5 irq=true cur=Some(5)` 与 `[COMPAT] FAIL: eintr-poll rc=0 ms=2`；证实是 `in_irq_context()` 误判为真。
+  - 根因：aarch64 `irq_handler`/`irq_handler_el0` 在 `irq_enter()` 之后调用 `handle_irq`，其出口 `run_pending_resched()` 可能在 `irq_exit()` 之前执行任务切换，原任务挂起的 `irq_exit` 使 per-CPU `IRQ_DEPTH` 保持 > 0；后续任务进入 `svc_handler` 时未像 x86_64 `syscall_dispatch_from_frame` 的 CPL3 入口那样调用 `irq_reset_process_context()` 归零，于是 `poll` 在 `wait_until` 的 `in_irq_context()` 守卫处把用户进程误判为中断上下文并立即返回 `Ok(0)`。
+  - 修复：aarch64 `svc_handler` 入口加入 `irq_reset_process_context()`（与 x86_64 CPL3 入口同义；仅归零泄漏的嵌套深度，不改等待语义）。
+  - 回归与读数：新增源码契约锁 `host-tests/tests/aarch64_svc_irq_context_test.rs`（aarch64 `svc_handler` 入口归零 + x86_64 CPL3 归零守卫，2/2 通过）；负控制摘掉 reset 行后该测试 RC=101 / 1 failed，按备份复原。运行期修复前带诊断在 aarch64 e2e 复现早退（见上），修复后 `./scripts/qemu_boot_test.sh aarch64` 连跑 3 轮 RC=0（主启动 + e2e 软观测共 6 次 boot 均无 `[COMPAT] FAIL`/`[WAITDBG]`）。
+  - 边界：本次修复覆盖 EL0 syscall 入口；不改变 `wait_until` 的守卫语义，未修改其它架构路径。

@@ -40,7 +40,9 @@
 # 用法:
 #   ./scripts/initramfs_boot_test.sh [x86_64|aarch64|all]   # 默认 all
 # 环境变量:
-#   INITRAMFS_BOOT_TIMEOUT  单次启动等待里程碑上限秒数 (默认 40)
+#   INITRAMFS_BOOT_TIMEOUT  单次启动等待里程碑上限秒数 (默认 120;
+#                           x86_64 全量 init 探针实测约 42s 才到 SNAP END,
+#                           40s 默认预算余量不足, 宿主波动即假红)
 #   INITRAMFS_BOOT_SMP      核数 (默认 2, 与线程组判据同口径)
 #
 # 退出码: 0 = 全部通过, 1 = 存在失败
@@ -55,7 +57,7 @@ PROJECT_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$PROJECT_ROOT"
 
 ARCH="${1:-all}"
-TIMEOUT="${INITRAMFS_BOOT_TIMEOUT:-40}"
+TIMEOUT="${INITRAMFS_BOOT_TIMEOUT:-120}" # 实测 x86_64 SNAP END 约 42s, 40s 余量不足
 SMP="${INITRAMFS_BOOT_SMP:-2}"
 RDINIT='rdinit=/bin/init-test'
 LOG_DIR="other/build/log"

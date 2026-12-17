@@ -597,6 +597,11 @@ pub fn kpti_enter_user_trampoline_high() -> u64 {
 // SAFETY: FFI 导出函数，通过 C ABI 与外部代码互操作
 #[unsafe(no_mangle)]
 pub extern "C" fn svc_handler(frame: &mut ExceptionFrame) -> u64 {
+    // EL0 入口不可能在中断上下文: 归零可能因 IRQ 内切换任务而泄漏的嵌套深度,
+    // 否则后续块 I/O 会被误判为 IRQ 上下文而拒绝睡眠等待 (与 x86_64
+    // `syscall_dispatch_from_frame` 的 CPL3 归零同义).
+    crate::privileged::sync::lockdep::irq_reset_process_context();
+
     // APS-05: 双核并发 EL0 观测 (有界诊断, 每核前若干次) —— EL0 syscall 入口.
     crate::privileged::syscall::observe_el0_syscall();
 
