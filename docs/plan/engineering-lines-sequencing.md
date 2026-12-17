@@ -88,7 +88,8 @@
 - **LC-2：glibc 兼容深度**
   - 描述：静态 glibc、dlopen 广度、多库/loader 搜索链、小型用户态四项。
   - 方案：顺序 `LC-2-a` 静态 glibc → `LC-2-b` dlopen 广度 → `LC-2-d` 多库/cache → `LC-2-c` coreutils/bash/python3 小型用户态；不把“hello 通过”当应用面。
-  - 状态：[]
+  - 状态：[~]
+  - 详情：`LC-2-a` 已收口（双架构静态 glibc 探针：TLS/brk/stdio/getrandom，QEMU 与七门槛全绿；详见 [linux-compat-maintenance.md](./linux-compat-maintenance.md)）；`LC-2-b`/`LC-2-d`/`LC-2-c` 待开。
 
 - **LC-3：平台 ABI 深度**
   - 描述：VDSO/hwcaps、clone3 高级字段、扩展 rseq、匿名共享内存。
@@ -334,3 +335,13 @@
   - 描述：musl 多级 `NEEDED` 链与 `LD_LIBRARY_PATH` 覆盖，承接 LC-1-c 的真实应用矩阵并闭合 LC-1。
   - 方案：双架构预编译主程序 + `libone.so` + `libtwo.so` 与同 SONAME 覆盖副本并记录哈希；默认库分放 `/lib` 与 `/usr/lib`，覆盖副本放 `/opt/lc1d/override`；init 两腿分别断言默认 101 与覆盖 202；QEMU 双架构 fail-closed；不改内核 loader。
   - 状态：[X]（双架构 QEMU 与七门槛均绿；宿主 ELF/门禁锁 `musl_chain_lc1d_test.rs` 2 例）
+
+- **F-9：LC-2-a**
+  - 描述：静态 glibc 双架构探针，隔离动态 loader 验证 TLS、`brk`、stdio 与 `getrandom` 路径。
+  - 方案：预编译无 `PT_INTERP`/`PT_DYNAMIC` 的静态 ET_EXEC 并记录来源/哈希；init 以独立 `fork/exec` 判定退出码并打印 `[GLIBC] STATIC` 标记；QEMU 双架构 fail-closed；宿主测试锁定 ELF 形态与门禁接线；不改内核。
+  - 状态：[X]（双架构 QEMU 与七门槛均绿；宿主 ELF/门禁锁 `glibc_static_lc2a_test.rs` 2 例）
+
+- **F-10：RF 根文件系统 FHS 对齐立项**
+  - 描述：登记 initramfs 与安装器的 FHS 差异，明确“测试根”与“产品根”分界；本轮只立项不改目录。
+  - 方案：先冻结目录清单，再在 A/B/C 目标布局中拍板；详见 [rootfs-fhs-alignment.md](./rootfs-fhs-alignment.md)。
+  - 状态：[X]（仅立项；RF-1..RF-5 待用户拍板后开工）

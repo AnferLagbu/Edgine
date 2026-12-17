@@ -317,7 +317,7 @@ GLIBC_LOADER_NAME = $(GLIBC_LOADER_SRC)
 # 预编译 fixture 显式声明为无源依赖目标，阻止 make 内置 `%: %.c` 用
 # x86_64-linux-gnu-gcc 在宿主重编（该交叉编译器在开发机不存在）。
 GLIBC_PREBUILT = $(addprefix $(GLIBC_FIXTURE_DIR)/,glibc_true glibc_hello glibc_g2 \
-	glibc_time glibc_pthread glibc_clone3 glibc_dlopen libdlprobe.so \
+	glibc_time glibc_pthread glibc_clone3 glibc_dlopen glibc_static libdlprobe.so \
 	$(GLIBC_LOADER_SRC))
 
 $(GLIBC_PREBUILT):
@@ -331,10 +331,11 @@ USER_GLIBC_TIME = $(USER_BUILD_DIR)/glibc_time.bin
 USER_GLIBC_PTHREAD = $(USER_BUILD_DIR)/glibc_pthread.bin
 USER_GLIBC_CLONE3 = $(USER_BUILD_DIR)/glibc_clone3.bin
 USER_GLIBC_DLOPEN = $(USER_BUILD_DIR)/glibc_dlopen.bin
+USER_GLIBC_STATIC = $(USER_BUILD_DIR)/glibc_static.bin
 USER_LIBDLPROBE = $(USER_BUILD_DIR)/libdlprobe.so
 USER_GLIBC_LOADER = $(USER_BUILD_DIR)/$(GLIBC_LOADER_NAME)
 USER_GLIBC_LIBC = $(USER_BUILD_DIR)/libc.so.6
-GLIBC_CPIO_DEPS = $(USER_GLIBC_TEST) $(USER_GLIBC_HELLO) $(USER_GLIBC_G2) $(USER_GLIBC_TIME) $(USER_GLIBC_PTHREAD) $(USER_GLIBC_CLONE3) $(USER_GLIBC_DLOPEN) $(USER_LIBDLPROBE) $(USER_GLIBC_LOADER) $(USER_GLIBC_LIBC)
+GLIBC_CPIO_DEPS = $(USER_GLIBC_TEST) $(USER_GLIBC_HELLO) $(USER_GLIBC_G2) $(USER_GLIBC_TIME) $(USER_GLIBC_PTHREAD) $(USER_GLIBC_CLONE3) $(USER_GLIBC_DLOPEN) $(USER_GLIBC_STATIC) $(USER_LIBDLPROBE) $(USER_GLIBC_LOADER) $(USER_GLIBC_LIBC)
 else
 USER_GLIBC_TEST =
 USER_GLIBC_HELLO =
@@ -343,6 +344,7 @@ USER_GLIBC_TIME =
 USER_GLIBC_PTHREAD =
 USER_GLIBC_CLONE3 =
 USER_GLIBC_DLOPEN =
+USER_GLIBC_STATIC =
 USER_LIBDLPROBE =
 USER_GLIBC_LOADER =
 USER_GLIBC_LIBC =
@@ -654,6 +656,10 @@ $(USER_GLIBC_CLONE3): $(GLIBC_FIXTURE_DIR)/glibc_clone3
 	@cp $< $@
 
 $(USER_GLIBC_DLOPEN): $(GLIBC_FIXTURE_DIR)/glibc_dlopen
+	@mkdir -p $(USER_BUILD_DIR)
+	@cp $< $@
+
+$(USER_GLIBC_STATIC): $(GLIBC_FIXTURE_DIR)/glibc_static
 	@mkdir -p $(USER_BUILD_DIR)
 	@cp $< $@
 

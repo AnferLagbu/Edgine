@@ -234,6 +234,8 @@ pub extern "C" fn _start() -> ! {
     probe_if_selftest!(selftest, dyn_negative_probe(););
     probe_if_selftest!(selftest, dyn_badfmt_probe(););
     probe_if_selftest!(selftest, glibc_probe(););
+    // LC-2-a: 静态 glibc 探针（不经 loader；TLS/brk/stdio/getrandom）.
+    probe_if_selftest!(selftest, glibc_static_probe(););
 
     // ── W-7/P4: 进程级 wasm 载体探针 ─────────────────────────────────────
     // cpio 载荷 `/bin/hello.wasm` → fork → execve 该路径 (命中 `\0asm` 分派,
@@ -4295,6 +4297,8 @@ const GLIBC_PTHREAD_PATH: &[u8] = b"/bin/glibc_pthread\0";
 const GLIBC_CLONE3_PATH: &[u8] = b"/bin/glibc_clone3\0";
 /// D7 L1: glibc `dlopen`/`dlsym`/`dlclose` 第二共享对象探针路径。
 const GLIBC_DLOPEN_PATH: &[u8] = b"/bin/glibc_dlopen\0";
+/// LC-2-a: 静态 glibc 探针路径（无 `PT_INTERP`/`PT_DYNAMIC`，不经动态 loader）。
+const GLIBC_STATIC_PATH: &[u8] = b"/bin/glibc_static\0";
 
 /// D7 G0/G1/G2/G3/G4 glibc 启动探针: fork → `execve` 载体 → 父进程按
 /// `wstatus == 0` 判定。`true` 只证明启动链能退出；`hello` 再证明 glibc stdio
@@ -4393,6 +4397,40 @@ fn glibc_exec(path: &[u8], pass: &str) -> bool {
         print_dec(reaped);
         print_char(b'\n');
         false
+    }
+}
+
+/// LC-2-a: 静态 glibc 探针。载体无解释器、无动态段，子进程自行验证
+/// TLS、`brk`、stdio 与 `getrandom` 并打印 `[STATIC] ...` / `[COMPAT]` 标记；
+/// 父进程仅按 `wait_pid_status` 与退出码判定，成功打印 `[GLIBC] STATIC PASS`。
+fn glibc_static_probe() {
+    if !file_present(GLIBC_STATIC_PATH) {
+        println("[GLIBC] STATIC SKIP: no carrier");
+        return;
+    }
+    let child = fork();
+    if child == 0 {
+        let argv: [*const u8; 2] = [GLIBC_STATIC_PATH.as_ptr().cast::<u8>(), core::ptr::null()];
+        let rc = proc_exec(GLIBC_STATIC_PATH, &argv, &[]);
+        print("[GLIBC] STATIC child exec rc=");
+        print_dec(rc);
+        print_char(b'\n');
+        proc_exit(3);
+    }
+    let Ok(pid) = i32::try_from(child) else {
+        println("[GLIBC] STATIC FAIL: fork");
+        return;
+    };
+    let mut status = 0i32;
+    let reaped = wait_pid_status(pid, &mut status);
+    if reaped == i64::from(pid) && status == 0 {
+        println("[GLIBC] STATIC PASS");
+    } else {
+        print("[GLIBC] STATIC FAIL: status=");
+        print_dec(i64::from(status));
+        print(" reap=");
+        print_dec(reaped);
+        print_char(b'\n');
     }
 }
 

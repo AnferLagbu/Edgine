@@ -40,6 +40,7 @@
 | musl 多库 | 双架构默认链 `/lib/libone.so` → `/usr/lib/libtwo.so` 返回 101；`LD_LIBRARY_PATH=/opt/lc1d/override` 两级同时覆盖返回 202，`[COMPAT] MUSL CHAIN` 全绿 | 多级 `NEEDED` 与默认/覆盖搜索链已通 |
 | glibc x86_64 | Fedora 45 glibc 2.44：`true`、`hello`、`G2`、`TIME`、`PTHREAD`、`CLONE3`、`DLOPEN` 全绿 | 定向 ABI 探针已通 |
 | glibc aarch64 | Debian 13 glibc 2.41：同一组七个探针全绿 | 双架构 glibc 定向 ABI 已通 |
+| glibc 静态 | 双架构静态 ET_EXEC 探针：TLS、`brk`、stdio、`getrandom` 全绿，`[COMPAT] GLIBC STATIC` 双架构通过 | 不经过 loader 的静态 glibc 路径已通 |
 | VDSO | `AT_SYSINFO_EHDR=0`，时间/CPU 路径全部 syscall fallback | 有意不实现，不是漏项 |
 | 匿名共享内存 | `MM-01` 已登记，`mmap` 匿名 `MAP_SHARED` 在构造 VMA 前显式 `ENOTSUP` | 维持 fail-closed，等真实载荷 |
 
@@ -51,7 +52,6 @@
 | `epoll_wait` 正超时 | 带有限超时的事件循环立刻超时 | `timeout > 0` 直接返回 0，只有 `-1` 真阻塞 |
 | `select` ABI | `select` 的 `nfds/fd_set/timeout` 参数被按 `poll` 解释 | `SYS_SELECT` 的 dispatch 直接把 `a0/a1/a2` 传给 `poll_syscall` |
 | `pselect6` | 真实 libc 的 `select` 包装可能直接落 `ENOSYS` | 只有 `SYS_PSELECT6` 常量，dispatch 表无入口 |
-| glibc 静态 | 静态 glibc 的 TLS/brk/stdio 未单独验证 | 当前 glibc 夹具全是动态链路 |
 | glibc 多库/dlopen 广度 | 只覆盖固定 loader + libc + 一个 `.so` | 无 `RTLD_GLOBAL`、构造/析构、TLS 卸载、多级 `NEEDED` |
 | glibc 真实应用 | 只有定向探针 | 无 coreutils/bash/python 级载荷 |
 | 平台深度 | VDSO/hwcaps/`AT_PLATFORM`、clone3 `set_tid/cgroup`、扩展 rseq 未覆盖 | 均为显式延后或 `ENOSYS`，需触发条件 |
@@ -146,8 +146,8 @@
 - **`LC-2-a` 静态 glibc**
   - 描述：用 Debian/Fedora 的静态 glibc 程序验证不经过动态 loader 的 TLS、`brk`、stdio、`getrandom` 路径。
   - 方案：优先选发行版自带的静态 `true` 或自编译 `-static` hello；x86_64 与 aarch64 各一份，记录来源与哈希。
-  - 状态：[]
-  - 详情：静态 glibc 是低成本隔离腿：失败时可直接排除 loader，把问题收敛到 syscall/TLS/内存；成功也不代表动态 glibc 已全覆盖。
+  - 状态：[X]
+  - 详情（2026-12-17，七门槛全绿）：① 夹具：`scripts/fixtures/dynamic-glibc-{x86_64,aarch64}/glibc_static` 为静态 ET_EXEC（无 `PT_INTERP`/`PT_DYNAMIC`/`SHT_DYNAMIC`、无 `NEEDED`），x86_64 741,840 B（SHA256 `9fe60ce8b3defc3fd9fbd49b90d8fc7435e13b1d8a3103ebaab9dbaaf865eec7`，宿主 GCC 16.2.1 + Fedora 45 `glibc-static 2.44-3.fc45` 的 `libc.a`），aarch64 599,288 B（SHA256 `93495b9e0dbcb17d5af65da9ebb6ae16f766d0a0bde4f2c0eedef48c59ccef3d`，Fedora 45 交叉 `gcc-aarch64-linux-gnu 16.2.1` + Debian 13 arm64 sysroot `libc6-dev 2.41-12+deb13u5`）；均用 `-O2 -static -s -no-pie -Wl,--build-id=none` 编译，`scripts/fixtures/build_glibc_static.sh` 可重建，CI 只复制预编译产物并核对 `SHA256SUMS`。② 探针 `glibc_static.c` 不经过动态 loader，依次验证 `__thread` TLS 初值/改写、`sbrk(0)`→`sbrk(64 KiB)` 扩展与页写入 + `malloc(64 KiB)`、`snprintf`/`fputs`/`fflush`/`printf` stdio 与 `getrandom(2)` 32 字节非零；子进程打印 `[STATIC] TLS/BRK/STDIO/GETRANDOM/PASS` 与 `[COMPAT] GLIBC STATIC PASS`，任一失败打印 FAIL 并退出 1。③ 打包与接线：`Makefile` 增 `USER_GLIBC_STATIC` 并接入 `GLIBC_CPIO_DEPS`，`make_initramfs_cpio.py` 归档 `bin/glibc_static`；init 新增 `glibc_static_probe()`，`fork/exec` 后按 `wait_pid_status == 0` 打印 `[GLIBC] STATIC PASS`（失败为 `[GLIBC] STATIC FAIL: status=... reap=...`）；`qemu_boot_test.sh` 双架构 fail-closed 要求四段 `[STATIC] ... PASS`、`[STATIC] PASS`、`[COMPAT] GLIBC STATIC PASS`、`[GLIBC] STATIC PASS` 同时出现，任一 `[STATIC] ... FAIL`/`[COMPAT] GLIBC STATIC FAIL`/`[GLIBC] STATIC FAIL` 即红。④ 宿主测试 `host-tests/tests/glibc_static_lc2a_test.rs` 2 例：解析双架构 ELF64 确认 `ET_EXEC`、`e_machine`、无 `PT_INTERP`/`PT_DYNAMIC`/`SHT_DYNAMIC`、体积 < 1 MiB 并核对 `SHA256SUMS`；锁定 cpio 条目、`Makefile` 复制规则、QEMU 标记计数与 init 接线。⑤ 负控制（真实 QEMU）：把 x86_64 载荷替换为强制 `GETRANDOM FAIL` 的静态变体后，QEMU 门禁 `RC=1` 并打印 `! [x86_64] 静态 glibc 探针未通过 (LC-2-a)`，串口同时出现 `[STATIC] GETRANDOM FAIL`/`[STATIC] FAIL`/`[COMPAT] GLIBC STATIC FAIL`/`[GLIBC] STATIC FAIL: status=256 reap=78`；恢复默认构建后复绿。⑥ 内核零改动：静态 glibc 直接走现有 ELF 装载、TLS、`brk`/`mmap` 与 `getrandom` syscall，不引入新内核接口。⑦ 验证：`./ci/build.sh all` 6/0；`ci/audit.sh full` RC=0（145 ✓ / 0 ✗、审计腿 19/19、P-49 11/11、未执行 0、QEMU 2/2、P-62 feature 4/4）；`make test-host` 270 binary / 1,928 passed；`./scripts/qemu_boot_test.sh all` 2/2（P-62 4/4）；`make test-kernel-host` 1,656 passed；`make -f Makefile.ci ci-rustdoc` 双架构 exit 0；文档四项检查全通过。边界：探针覆盖单线程 TLS 与四条路径，不等同于 glibc 真实应用；静态 glibc 与动态 glibc 版本不同（x86_64 2.44 / aarch64 2.41），不据此推断动态 loader 行为。
 
 - **`LC-2-b` glibc dlopen 广度**
   - 描述：在现有 `RTLD_NOW|RTLD_LOCAL` 基础上补 `RTLD_GLOBAL`、构造/析构、`dlclose` 后 TLS 卸载、缺失依赖、两个共享对象互相引用。

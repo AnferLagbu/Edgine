@@ -150,6 +150,8 @@ ARCHIVE_LAYOUT: tuple[tuple[str, str, str], ...] = (
     ("bin/glibc_pthread", "file", "glibc_pthread.bin"),
     ("bin/glibc_clone3", "file", "glibc_clone3.bin"),
     ("bin/glibc_dlopen", "file", "glibc_dlopen.bin"),
+    # LC-2-a: 静态 glibc 探针（无 PT_INTERP/PT_DYNAMIC，验证 TLS/brk/stdio/getrandom）.
+    ("bin/glibc_static", "file", "glibc_static.bin"),
     ("lib", "dir", ""),
     ("usr", "dir", ""),
     ("usr/lib", "dir", ""),

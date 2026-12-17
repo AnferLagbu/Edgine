@@ -6,6 +6,9 @@ syscall `g2`、时间路径 `time`、pthread/TLS `glibc_pthread`、clone3 高级
 `ld-linux-aarch64.so.1` + `libc.so.6`，把 D7 G0–G4/C1/L1 的验收面从 x86_64
 扩到 aarch64。
 
+LC-2-a 追加静态 glibc 探针 `glibc_static`：无 `PT_INTERP`/`PT_DYNAMIC`，不经过
+动态 loader，直接验证 TLS、`brk`、stdio 与 `getrandom` 路径。
+
 ## 来源与构建
 
 - `glibc_true`：Debian 13 (trixie) `coreutils 9.7-3` arm64 的 `/usr/bin/true`
@@ -30,6 +33,12 @@ syscall `g2`、时间路径 `time`、pthread/TLS `glibc_pthread`、clone3 高级
   编译，`NEEDED` 为空，导出 `probe_counter`/`probe_add`/`probe_get`
 - 解释器：Debian 13 `/lib/ld-linux-aarch64.so.1`（glibc 2.41）
 - libc：Debian 13 `/lib/aarch64-linux-gnu/libc.so.6`（glibc 2.41）
+- `glibc_static`（LC-2-a）：直接复用 `../dynamic-glibc-x86_64/glibc_static.c`，
+  用 Fedora 45 交叉 `gcc-aarch64-linux-gnu 16.2.1` + Debian 13 arm64 sysroot
+  （`libc6-dev 2.41-12+deb13u5` 的 `libc.a`）以
+  `-O2 -Wall -Wextra -static -s -no-pie -Wl,--build-id=none` 编译；无动态段，
+  验证 TLS、`brk`、stdio 与 `getrandom(2)`。重建脚本见
+  `../build_glibc_static.sh`。
 - 探针均 `strip --strip-all`；`glibc_true` 为 Debian 原始 stripped 产物。
 
 ## 读数
@@ -44,6 +53,7 @@ syscall `g2`、时间路径 `time`、pthread/TLS `glibc_pthread`、clone3 高级
 | `glibc_clone3` | 68,136 B | `39bf30a54ca108c5a9bd0cb044ac9f8518ac524572fbb724b397c9b65858d1a5` |
 | `glibc_dlopen` | 68,096 B | `047a745a79ba4fa5b3b6ecb6fa5ad60548c380d1719ec87a58efb094f947c13d` |
 | `libdlprobe.so` | 66,888 B | `2cc08c905349caf322b3b8521aa3e16ed69d1884af6d658c24b15d9967aff37c` |
+| `glibc_static` | 599,288 B | `93495b9e0dbcb17d5af65da9ebb6ae16f766d0a0bde4f2c0eedef48c59ccef3d` |
 | `ld-linux-aarch64.so.1` | 201,344 B | `8839358cf3489b3399256c8ad6daff5147e61023cc3dd584966dfb3eb1928035` |
 | `libc.so.6` | 1,716,616 B | `8ca3645e66bacafe8f1f0d3a1919ec2b1f3931ec99015beec432a88ec5a4704e` |
 
@@ -58,6 +68,7 @@ glibc_pthread: ET_DYN PIE, PT_INTERP=/lib/ld-linux-aarch64.so.1, NEEDED=libc.so.
 glibc_clone3: ET_DYN PIE, PT_INTERP=/lib/ld-linux-aarch64.so.1, NEEDED=libc.so.6
 glibc_dlopen: ET_DYN PIE, PT_INTERP=/lib/ld-linux-aarch64.so.1, NEEDED=libc.so.6
 libdlprobe.so: ET_DYN, SONAME=libdlprobe.so, NEEDED=<empty>
+glibc_static: ET_EXEC, 静态链接, PT_INTERP=<无>, PT_DYNAMIC=<无>, NEEDED=<无>
 ld-linux-aarch64.so.1: ET_DYN, BIND_NOW
 libc.so.6: ET_DYN, SONAME=libc.so.6
 ```
@@ -72,6 +83,7 @@ libc.so.6: ET_DYN, SONAME=libc.so.6
 /bin/glibc_pthread
 /bin/glibc_clone3
 /bin/glibc_dlopen
+/bin/glibc_static
 /lib/ld-linux-aarch64.so.1
 /lib/libc.so.6
 /lib64/libdlprobe.so
@@ -91,9 +103,14 @@ qemu-aarch64-static -L <sysroot> ./glibc_true
 qemu-aarch64-static -L <sysroot> ./glibc_hello
 qemu-aarch64-static -L <sysroot> ./glibc_time
 qemu-aarch64-static -L <sysroot> ./glibc_pthread
+qemu-aarch64-static ./glibc_static
 ```
 
-Edgine 内核腿由 init 的 `glibc_probe()` 分别执行上表七个 `/bin/glibc_*`，
+`glibc_static` 是静态链接，宿主 qemu-user 不需要 `-L`；期望五条 `[STATIC] ... PASS`。
+
+Edgine 内核腿由 init 的 `glibc_probe()` 分别执行前七个 `/bin/glibc_*`，
+LC-2-a 再由 `glibc_static_probe()` 单独执行 `/bin/glibc_static`；
 按 `wstatus == 0` 与各探针 `PASS` 行判定；QEMU aarch64 门禁要求
 `[GLIBC] PASS`/`HELLO PASS`/`G2 PASS`/`TIME PASS`/`PTHREAD PASS`/`CLONE3 PASS`/
-`DLOPEN PASS` 全部出现且无 `FAIL`。
+`DLOPEN PASS` 全部出现且无 `FAIL`；LC-2-a 还要求 `[STATIC] TLS/BRK/STDIO/GETRANDOM/PASS`
+与 `[COMPAT] GLIBC STATIC PASS`、`[GLIBC] STATIC PASS` 同时命中。
