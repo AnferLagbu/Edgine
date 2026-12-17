@@ -290,7 +290,7 @@
 - **描述**：把 B-04.1 的“QEMU 未点亮用户进程睡眠唤醒”和“未做错误/超时注入”两条证据缺口收口；不改 IF=0 内核线程轮询（属调度器/上下文切换项）。
 - **方案**：
   - **双盘测试拓扑**：`scripts/x86_64_ahci_qd_boot_test.sh` 增加 `wake` / `wake-fault` 模式；q35 ich9-ahci 的 `ide.1` 挂 128 MiB `ide-hd`（`ahci0-p1`），启动盘 `ide.0` 不节流；第二盘用启动期 `throttling.iops-total=20` 把单次完成拉到跨调度窗口。`-boot order=d` 固定从 CD 启动，避免格式化后的磁盘 MBR 抢先。
-  - **用户进程等待**：`SYS_AHCI_QD_WAKE = PRIVATE_BASE + 750` 在用户上下文对最后一块 AHCI 盘做 128 次单扇区读；`wait_ncq_batch` 不再用 `process_current_is_kernel()` 降级用户子进程，pid>4 走 `process_block_prepare` / `process_block_finish` 睡眠路径。`irq_reset_process_context()` 在 CPL3 入口与 `process_block_finish` 后归零 IRQ 嵌套深度，修复“IRQ handler 内切任务导致深度泄漏 → `-EBUSY`”。
+  - **用户进程等待**：`SYS_AHCI_QD_WAKE = PRIVATE_BASE + 750` 在用户上下文对最后一块 AHCI 盘做 128 次单扇区读；`wait_ncq_batch` 不再用 `process_current_is_kernel()` 降级用户子进程，pid>4 走 `process_block_prepare` / `process_block_finish` 睡眠路径。当时以 `irq_reset_process_context()` 在 CPL3 入口与 `process_block_finish` 后归零 IRQ 嵌套深度修复“IRQ handler 内切任务导致深度泄漏 → `-EBUSY`”；该边界兜底已在 LC-0-d 根治中移除（挂起重调度统一移至 `irq_exit()` 之后，嵌套内由 `in_irq_context()` 守卫延后消费；信号的停止等待/致命退出同样由 `do_signal_deliver -> bool` 标记后经冷路径 `finish_signal_post()` 在 `irq_exit()` 之后落定）。
   - **完成中断应答**：ISR 先经无锁 HBA 登记表应答 `PxIS.DHRS|SDBS`，再推进完成 epoch；避免电平 MSI 在慢 I/O 窗口形成 IRQ 风暴。`completion IRQ woke pid=` 前 64 次全部记录，之后每 1000 次记录一次。
   - **完成竞态负控制**：`SYS_AHCI_QD_RACE = PRIVATE_BASE + 752` 在 `process_block_prepare` 成功后人为推进完成 epoch，精确构造“完成落在 `ncq_batch_done` 检查与置 Blocked 之间”；等待循环必须靠 epoch 复核撤销阻塞并重新登记，随后同批 I/O 仍成功。
   - **错误/超时注入**：`SYS_AHCI_QD_FAULT = PRIVATE_BASE + 751` 在同一批 **全部完成之后** 强制按超时返回（`AHCI_FORCE_POST_COMPLETION_FAULT_ONCE`），驱动走 `recover_port`（COMRESET + 重新使能），整批返回 `-EIO`；不用在途强制超时（该形态在 QEMU 中会使 tag 失效并触发内核 `[FAULT]` 循环，已回退）。

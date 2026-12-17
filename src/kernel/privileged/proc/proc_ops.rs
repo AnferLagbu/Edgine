@@ -610,10 +610,6 @@ pub fn process_block_finish(pid: u32) {
     }
     Scheduler::schedule();
 
-    // 被唤醒后已回到进程上下文: 归零可能由 IRQ 内切换任务泄漏的嵌套深度,
-    // 否则同一进程的下一次块 I/O 会被误判为 IRQ 上下文而返回 Busy.
-    crate::privileged::sync::lockdep::irq_reset_process_context();
-
     let kill_requested = PROCESS_TABLE
         .with_process(pid, |p| {
             p.signal_pending_get() & (1u64 << super::signal::SIGKILL) != 0

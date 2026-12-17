@@ -597,11 +597,6 @@ pub fn kpti_enter_user_trampoline_high() -> u64 {
 // SAFETY: FFI 导出函数，通过 C ABI 与外部代码互操作
 #[unsafe(no_mangle)]
 pub extern "C" fn svc_handler(frame: &mut ExceptionFrame) -> u64 {
-    // EL0 入口不可能在中断上下文: 归零可能因 IRQ 内切换任务而泄漏的嵌套深度,
-    // 否则后续块 I/O 会被误判为 IRQ 上下文而拒绝睡眠等待 (与 x86_64
-    // `syscall_dispatch_from_frame` 的 CPL3 归零同义).
-    crate::privileged::sync::lockdep::irq_reset_process_context();
-
     // APS-05: 双核并发 EL0 观测 (有界诊断, 每核前若干次) —— EL0 syscall 入口.
     crate::privileged::syscall::observe_el0_syscall();
 
@@ -665,7 +660,11 @@ pub extern "C" fn svc_handler(frame: &mut ExceptionFrame) -> u64 {
     // 返回值写入 x0 后再做返回用户态前的信号投递: 投递会快照当前帧
     // (含此返回值), `rt_sigreturn` 恢复后 x0 即系统调用结果.
     frame.x0 = result.cast_unsigned();
-    crate::privileged::proc::do_signal_deliver(frame);
+    // 系统调用出口 IRQ_DEPTH 为 0: 立即落定停止等待/致命退出等收尾动作.
+    if crate::privileged::proc::do_signal_deliver(frame) {
+        let frame_addr = core::ptr::from_mut(&mut *frame).cast::<()>() as u64;
+        crate::privileged::proc::finish_signal_post(frame_addr);
+    }
     frame.x0
 }
 
@@ -681,22 +680,21 @@ pub extern "C" fn svc_handler(frame: &mut ExceptionFrame) -> u64 {
 /// `from_el0` 仅用于 Timer 诊断日志区分来源入口, 不改变任何路由或处置逻辑。
 ///
 /// A-10: 中断出口与系统调用出口共用同一信号投递检查点 —— EL0 来源的中断在
-/// 路由完成后先投递待处理信号, 再执行挂起重调度 (与 x86_64 `idt` 出口同序),
-/// 使纯用户态自旋的线程也能被 `SIGKILL`/handler 信号打断, 而不必等到下一次
-/// 进入内核. 内部路由返回"是否需要重调度", 由本函数统一在投递之后执行.
-fn handle_irq(from_el0: bool, frame: Option<&mut ExceptionFrame>) {
-    let need_resched = handle_irq_inner(from_el0);
+/// 路由完成后先投递待处理信号. 挂起重调度不在本函数内执行: 必须由入口包装在
+/// `irq_exit()` 之后调用, 保证 `IRQ_DEPTH` 归零后才允许任务切换.
+fn handle_irq(from_el0: bool, frame: Option<&mut ExceptionFrame>) -> bool {
+    handle_irq_inner(from_el0);
     if from_el0 && let Some(f) = frame {
-        crate::privileged::proc::do_signal_deliver(f);
-    }
-    if need_resched {
-        // 中断退出前执行挂起重调度 (须在 do_softirq / 信号投递之后)
-        crate::privileged::proc::cpu_queue::run_pending_resched();
+        // 信号投递只在本函数内改写用户帧/落停止状态; 停止等待或致命退出必须在
+        // 入口包装 `irq_exit()` 之后由 `finish_signal_post` 在深度 0 执行.
+        crate::privileged::proc::do_signal_deliver(f)
+    } else {
+        false
     }
 }
 
-/// `handle_irq` 的路由主体; 返回 `true` 表示出口需要执行挂起重调度.
-fn handle_irq_inner(from_el0: bool) -> bool {
+/// `handle_irq` 的路由主体.
+fn handle_irq_inner(from_el0: bool) {
     // 诊断计数器置于语句之前 (避免 items_after_statements)。
     static IRQ_COUNT: AtomicU64 = AtomicU64::new(0);
     static TIMER_COUNT: AtomicU64 = AtomicU64::new(0);
@@ -715,7 +713,7 @@ fn handle_irq_inner(from_el0: bool) -> bool {
 
     if intid >= 1020 {
         // 伪中断, 无需 EOI
-        return false;
+        return;
     }
 
     // ISSUE-RT-005 正向证据: `enter_user` / 调度恢复路径清 SPSR.I 后, EL0 期可
@@ -753,7 +751,7 @@ fn handle_irq_inner(from_el0: bool) -> bool {
             crate::klog_info!(Boot, "FREG recovery SGI failed: {}", result);
         }
         super::gic::end_of_interrupt(intid);
-        return false;
+        return;
     }
 
     // ── 跨核 TLB 失效 SGI 13 (aarch64 等价于 x86_64 向量 0xFD) ──────────
@@ -765,7 +763,7 @@ fn handle_irq_inner(from_el0: bool) -> bool {
         crate::privileged::smp::tlb_catch_up_local();
         crate::privileged::smp::tlb_probe_report();
         super::gic::end_of_interrupt(intid);
-        return false;
+        return;
     }
 
     // ── 跨核重新调度 SGI 14 (aarch64 等价于 x86_64 向量 0xFE) ───────────
@@ -774,8 +772,8 @@ fn handle_irq_inner(from_el0: bool) -> bool {
         // EOI 之后经统一调度点执行切换 (见 `run_pending_resched` 文档).
         crate::privileged::proc::cpu_queue::resched_ipi_handler();
         super::gic::end_of_interrupt(intid);
-        // 出口统一执行信号投递 + 挂起重调度 (见 `handle_irq`).
-        return true;
+        // 挂起重调度由入口包装在 irq_exit() 之后统一执行 (见 `irq_handler`).
+        return;
     }
 
     // Timer interrupt (PPI 30 = non-secure physical timer)
@@ -837,9 +835,6 @@ fn handle_irq_inner(from_el0: bool) -> bool {
     super::gic::end_of_interrupt(intid);
 
     crate::privileged::irq::do_softirq();
-
-    // 出口统一执行信号投递 + 挂起重调度 (须在 do_softirq 返回之后, 见其文档)
-    true
 }
 
 /// EL0 IRQ 处理器 (用户态中断入口)。
@@ -853,9 +848,16 @@ pub extern "C" fn irq_handler_el0(frame: &mut ExceptionFrame) {
     // `idt::irq_handler` 同构, 包裹共用的 `handle_irq`.
     #[cfg(any(debug_assertions, feature = "lockdep"))]
     crate::privileged::sync::lockdep::irq_enter();
-    handle_irq(true, Some(frame));
+    let signal_post = handle_irq(true, Some(frame));
     #[cfg(any(debug_assertions, feature = "lockdep"))]
     crate::privileged::sync::lockdep::irq_exit();
+    // 根治不变量: 信号停止/致命退出以及挂起重调度都必须在 irq_exit() 之后执行,
+    // 任务切换不携带未配对的 IRQ 嵌套深度.
+    if signal_post {
+        let frame_addr = core::ptr::from_mut(&mut *frame).cast::<()>() as u64;
+        crate::privileged::proc::finish_signal_post(frame_addr);
+    }
+    crate::privileged::proc::cpu_queue::run_pending_resched();
 }
 
 /// 默认同步异常处理 (`EL1h` / EL0)
@@ -1077,9 +1079,14 @@ pub extern "C" fn irq_handler(_frame: &ExceptionFrame) {
     #[cfg(any(debug_assertions, feature = "lockdep"))]
     crate::privileged::sync::lockdep::irq_enter();
     // EL1h 来源不投递用户信号 (无用户帧可改写).
-    handle_irq(false, None);
+    let signal_post = handle_irq(false, None);
     #[cfg(any(debug_assertions, feature = "lockdep"))]
     crate::privileged::sync::lockdep::irq_exit();
+    // 与 EL0 入口同构: irq_exit() 之后才消费信号收尾与挂起重调度.
+    if signal_post {
+        crate::privileged::proc::finish_signal_post(0);
+    }
+    crate::privileged::proc::cpu_queue::run_pending_resched();
 }
 
 /// 默认 FIQ 处理 (`EL1h`)

@@ -154,22 +154,23 @@ fn aarch64_svc_and_irq_exits_deliver_signals() {
         "A-10: EL1h IRQ 入口不携带用户帧"
     );
     let wrapper_start = src
-        .find("fn handle_irq(from_el0: bool")
+        .find("fn handle_irq(")
         .expect("必须存在 handle_irq 出口包装");
     let wrapper_block = &src[wrapper_start..];
     let wrapper_end = wrapper_block
         .find("\n}\n")
         .expect("handle_irq 包装必须闭合");
     let wrapper_block = &wrapper_block[..wrapper_end];
-    let deliver_pos = wrapper_block
-        .find("do_signal_deliver")
-        .expect("A-10: IRQ 出口必须投递信号");
-    let resched_pos = wrapper_block
-        .find("run_pending_resched")
-        .expect("A-10: IRQ 出口必须在投递后执行挂起重调度");
     assert!(
-        deliver_pos < resched_pos,
-        "A-10: 信号投递必须先于挂起重调度 (与 x86_64 idt 出口同序)"
+        wrapper_block.contains("do_signal_deliver"),
+        "A-10: IRQ 出口必须投递信号"
+    );
+    // 根治后挂起重调度移出 handle_irq, 由 IRQ 入口包装在 irq_exit() 之后执行;
+    // 信号投递仍位于 handle_irq 内, 因而先于包装尾部的重调度 (次序由
+    // irq_resched_outside_irq_context_test 锁定).
+    assert!(
+        !wrapper_block.contains("run_pending_resched"),
+        "A-10: handle_irq 内不得在 irq_exit() 前执行挂起重调度"
     );
 }
 

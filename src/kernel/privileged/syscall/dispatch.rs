@@ -93,13 +93,6 @@ pub unsafe extern "C" fn syscall_dispatch_from_frame(frame: *mut InterruptFrame)
         }
         let f = &mut *frame;
 
-        // CPL3 入口不可能在中断上下文: 归零可能因 IRQ 内切换任务而泄漏的
-        // 深度, 否则用户块 I/O 会被块层误判为 IRQ 上下文而拒绝睡眠等待.
-        #[cfg(target_arch = "x86_64")]
-        if f.cs & 3 == 3 {
-            crate::privileged::sync::lockdep::irq_reset_process_context();
-        }
-
         // P13: 停摆取样的出站落位 (见 forensic.rs §二十一). 只读原子, 不改语义.
         {
             let pid = crate::privileged::proc::scheduler::Scheduler::current().unwrap_or(0);
@@ -155,8 +148,12 @@ pub unsafe extern "C" fn syscall_dispatch_from_frame(frame: *mut InterruptFrame)
         let result = syscall_dispatch(syscall_num, a0, a1, a2, a3, a4, a5);
         f.rax = result.cast_unsigned();
 
-        // 返回用户态前检查待投递信号 (A-10: 两架构共用 `UserFrame` 抽象)
-        crate::privileged::proc::do_signal_deliver(f);
+        // 返回用户态前检查待投递信号 (A-10: 两架构共用 `UserFrame` 抽象).
+        // 系统调用出口 IRQ_DEPTH 为 0, 立即执行停止等待/致命退出等收尾动作.
+        if crate::privileged::proc::do_signal_deliver(f) {
+            let frame_addr = core::ptr::from_mut(&mut *f).cast::<()>() as u64;
+            crate::privileged::proc::finish_signal_post(frame_addr);
+        }
     }
 }
 

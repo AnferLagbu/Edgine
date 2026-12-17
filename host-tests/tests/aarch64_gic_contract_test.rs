@@ -249,7 +249,7 @@ fn test_el0_and_el1_irq_paths_share_sgi_dispatch() {
     );
     // A-10: EL0 中断出口必须执行信号投递 (与 x86_64 `idt` 出口同构),
     // 使纯用户态自旋的线程也能被信号打断。
-    let wrapper = slice_between(&src, "fn handle_irq(from_el0: bool", "\n}\n");
+    let wrapper = slice_between(&src, "fn handle_irq(", "\n}\n");
     assert!(
         wrapper.contains("do_signal_deliver"),
         "handle_irq 出口必须投递待处理信号 (EL0 来源)"

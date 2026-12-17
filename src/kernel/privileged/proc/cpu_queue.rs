@@ -203,7 +203,14 @@ pub fn mark_resched_pending_local() {
 /// 发生上下文切换, 本核将永远停在被切出的任务上, `running` 不复位 ⇒ 此后
 /// 本核所有 `do_softirq()` 直接返回, 重调度路径彻底失效 (ISSUE-RT-004 的
 /// 直接成因). 故调度点必须在 `do_softirq()` 完整返回之后.
+///
+/// 根治不变量: 仍处于任何 IRQ 嵌套内 (例如 `do_softirq()` 开中断期间的内层
+/// IRQ) 时不消费挂起标志, 留给最外层 IRQ 包装在 `irq_exit()` 之后调用本函数
+/// 时执行; 任务切换因此绝不携带未配对的 `IRQ_DEPTH`.
 pub fn run_pending_resched() {
+    if crate::privileged::sync::in_irq_context() {
+        return;
+    }
     if current_cpu_queue().take_need_reschedule() {
         super::scheduler::Scheduler::schedule();
     }

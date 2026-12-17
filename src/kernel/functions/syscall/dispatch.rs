@@ -1940,8 +1940,6 @@ fn ahci_diag_wake(count: u32) -> i64 {
     let mut buf = [0u8; 512];
     let mut done = 0i64;
     for index in 0..u64::from(count) {
-        // 一次 syscall 内多次阻塞 I/O: 定时 IRQ 可能再次泄漏嵌套深度.
-        crate::privileged::sync::lockdep::irq_reset_process_context();
         let sector = total.saturating_sub(u64::from(count) + 1) + index;
         let rc = crate::privileged::egdf::egdf_blk_read(drive, sector, &mut buf);
         crate::slog_info!(Driver, "[AHCI-QD] read lba={} rc={}", sector, rc);
@@ -1960,7 +1958,6 @@ fn ahci_diag_fault() -> i64 {
     let Some((_, drive)) = ahci_diag_last_two() else {
         return -38;
     };
-    crate::privileged::sync::lockdep::irq_reset_process_context();
     let total = crate::privileged::egdf::egdf_blk_total_sectors(drive);
     let mut buf = [0u8; 512];
     crate::functions::driver::storage::ahci::ahci_force_post_completion_fault_once();
@@ -1975,7 +1972,6 @@ fn ahci_diag_race() -> i64 {
     let Some((_, drive)) = ahci_diag_last_two() else {
         return -38;
     };
-    crate::privileged::sync::lockdep::irq_reset_process_context();
     let total = crate::privileged::egdf::egdf_blk_total_sectors(drive);
     let mut buf = [0u8; 512];
     crate::functions::driver::storage::ahci::ahci_force_completion_race_once();

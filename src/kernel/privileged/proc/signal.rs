@@ -858,10 +858,122 @@ pub fn signal_interrupts_wait(proc: &super::process::Process) -> bool {
 
 /// 执行信号的默认动作
 ///
+/// 信号投递后必须执行的收尾动作 (内部表示).
+///
+/// `do_signal_deliver` 可能运行在系统调用出口 (`IRQ_DEPTH == 0`) 或中断出口
+/// (`IRQ_DEPTH > 0`) 内. 停止态等待 (调度离去直到 `SIGCONT`) 与致命信号退出
+/// 都会发生任务切换, 因此不能内联在 `do_signal_deliver` 里执行 —— 由调用方在
+/// 系统调用深度 0 处, 或 IRQ 入口包装完成 `irq_exit()` 之后调用
+/// [`finish_signal_post`] 落定. 这样任务切换永不携带未配对的 per-CPU IRQ 嵌套深度.
+///
+/// 动作描述临时寄存到 per-CPU 槽位, `do_signal_deliver` 对外只返回一个
+/// `bool` 热路径标志; 无待落定动作的绝大多数系统调用/中断出口只多一条
+/// 布尔判别, 不携带复合返回值, 不触碰用户帧地址.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SignalPostAction {
+    /// 无需要延后的调度动作.
+    None,
+    /// 进程被作业控制信号停止: 在深度 0 处调度离去, 直到 `SIGCONT` 将其放回.
+    Stop,
+    /// 致命信号: 在深度 0 处生成 Core (如需) 并进入线程组退出调度.
+    Fatal {
+        /// 导致终止的信号编号.
+        sig: u8,
+        /// 是否属于 `Core` 默认动作.
+        core: bool,
+    },
+}
+
+/// per-CPU 待落定信号收尾槽位: 0 = 无, 1 = Stop, 否则
+/// `((sig as u32) << 2) | (2 | core as u32)`.
+static SIGNAL_POST_PENDING: [core::sync::atomic::AtomicU32; crate::privileged::config::MAX_CPUS] =
+    [const { core::sync::atomic::AtomicU32::new(0) }; crate::privileged::config::MAX_CPUS];
+
+/// 把待落定动作写入本 CPU 槽位 (仅在极少数停止/致命路径调用).
+fn stash_signal_post(action: SignalPostAction) {
+    let cpu = crate::privileged::smp::get_current_cpu() as usize;
+    if cpu >= crate::privileged::config::MAX_CPUS {
+        return;
+    }
+    let code = match action {
+        SignalPostAction::None => 0,
+        SignalPostAction::Stop => 1,
+        SignalPostAction::Fatal { sig, core } => ((u32::from(sig)) << 2) | 2 | u32::from(core),
+    };
+    SIGNAL_POST_PENDING[cpu].store(code, core::sync::atomic::Ordering::Relaxed);
+}
+
+/// 取出并清空本 CPU 待落定信号收尾动作.
+fn take_signal_post() -> SignalPostAction {
+    let cpu = crate::privileged::smp::get_current_cpu() as usize;
+    if cpu >= crate::privileged::config::MAX_CPUS {
+        return SignalPostAction::None;
+    }
+    let code = SIGNAL_POST_PENDING[cpu].swap(0, core::sync::atomic::Ordering::Relaxed);
+    match code {
+        0 => SignalPostAction::None,
+        1 => SignalPostAction::Stop,
+        _ => SignalPostAction::Fatal {
+            sig: ((code >> 2) & 0xFF) as u8,
+            core: code & 1 != 0,
+        },
+    }
+}
+
+/// 执行 [`do_signal_deliver`] 登记的待落定动作; 仅当它返回 `true` 时调用.
+///
+/// `frame_addr` 为触发本次投递的用户帧地址, 仅供 Core dump 使用. 停止态在此
+/// 循环调度直到被 `SIGCONT` 恢复; 致命信号在此完成可选 Core dump 并转入
+/// [`process_exit_group`](super::process_exit_group) 的退出调度, 不会返回调用方.
+/// 两种动作均不得在 `in_irq_context()` 为真时调用.
+///
+/// 冷路径独立函数, 不内联到每个系统调用/中断出口, 避免热路径代码膨胀.
+#[cold]
+#[inline(never)]
+pub fn finish_signal_post(frame_addr: u64) {
+    match take_signal_post() {
+        SignalPostAction::None => {}
+        SignalPostAction::Stop => wait_until_resumed(),
+        SignalPostAction::Fatal { sig, core } => {
+            let Some(pid) = super::scheduler::Scheduler::current() else {
+                return;
+            };
+            if core {
+                super::coredump_trait::current_coredump_sink().coredump(pid, sig, frame_addr);
+            }
+            terminate_from_fatal_signal(pid, sig);
+        }
+    }
+}
+
+/// 停止态等待: 仅允许在 IRQ 嵌套深度为 0 处调用.
+///
+/// 进程已被 `do_signal_default_action` 标记为 `Stopped` 并摘出运行队列; 此处
+/// 让出 CPU, 直到 `SIGCONT` 经 `resume_stopped` 将其放回可运行集, 调度返回时
+/// 状态已非 `Stopped`, 调用方沿原异常帧返回用户态 (或从 IRQ 包装返回).
+fn wait_until_resumed() {
+    let Some(pid) = super::scheduler::Scheduler::current() else {
+        return;
+    };
+    let Some(proc_ptr) = PROCESS_TABLE.get(pid) else {
+        return;
+    };
+    // SAFETY: 进程在表中期间不会释放; 本函数只读状态并调用调度器.
+    let proc = unsafe { &*proc_ptr };
+    while proc.get_state() == ProcessState::Stopped {
+        if super::scheduler::Scheduler::schedule().is_none() {
+            break;
+        }
+    }
+}
+
 /// 在 `do_signal_deliver` 中, 当 sigaction 为 `SIG_DFL` 时调用.
-pub fn do_signal_default_action(pid: Pid, sig: u8, frame_addr: u64) {
+///
+/// 返回的信号收尾动作 (`Stop` / `Fatal`) 由调用方在 IRQ 嵌套深度 0 处执行,
+/// 本函数自身不调度、不退出.
+pub fn do_signal_default_action(pid: Pid, sig: u8) -> SignalPostAction {
     match signal_default_action(sig) {
-        SignalDefaultAction::Ign => {}
+        SignalDefaultAction::Ign => SignalPostAction::None,
         SignalDefaultAction::Cont => {
             if let Some(proc_ptr) = PROCESS_TABLE.get(pid) {
                 // SAFETY: PROCESS_TABLE 保证指针有效
@@ -890,6 +1002,7 @@ pub fn do_signal_default_action(pid: Pid, sig: u8, frame_addr: u64) {
                     group_exited,
                 );
             }
+            SignalPostAction::None
         }
         SignalDefaultAction::Stop => {
             if let Some(proc_ptr) = PROCESS_TABLE.get(pid) {
@@ -903,7 +1016,8 @@ pub fn do_signal_default_action(pid: Pid, sig: u8, frame_addr: u64) {
                 // 才能被 `wait4(WUNTRACED)` 观测、被 `SIGCONT` 精确恢复.
                 // 拒绝路径 (Zombie/Terminated) 正是 L-2 记的那种"死 TCB 隐形态":
                 // 直写会让死 TCB 既不 Zombie 也不在可运行集, 这里改成写失败即不动.
-                if proc.set_state_safe(ProcessState::Stopped).is_ok() {
+                let stopped = proc.set_state_safe(ProcessState::Stopped).is_ok();
+                if stopped {
                     proc.stop_signal.store(u32::from(sig), Ordering::Release);
                     proc.jobctl
                         .fetch_or(super::types::JOBCTL_STOP_NOTIFY, Ordering::AcqRel);
@@ -926,14 +1040,17 @@ pub fn do_signal_default_action(pid: Pid, sig: u8, frame_addr: u64) {
                     state,
                     group_exited,
                 );
+                if stopped {
+                    SignalPostAction::Stop
+                } else {
+                    SignalPostAction::None
+                }
+            } else {
+                SignalPostAction::None
             }
         }
-        SignalDefaultAction::Core => {
-            // 生成 core dump (策略实现在 functions, 经 CoredumpSink 注入)
-            super::coredump_trait::current_coredump_sink().coredump(pid, sig, frame_addr);
-            terminate_from_fatal_signal(pid, sig);
-        }
-        SignalDefaultAction::Term => terminate_from_fatal_signal(pid, sig),
+        SignalDefaultAction::Core => SignalPostAction::Fatal { sig, core: true },
+        SignalDefaultAction::Term => SignalPostAction::Fatal { sig, core: false },
     }
 }
 
@@ -968,8 +1085,8 @@ fn terminate_from_fatal_signal(pid: Pid, sig: u8) {
 ///
 /// # Returns
 ///
-/// 返回 true 表示有信号被投递 (handler 已设置, 需要返回用户态执行).
-/// 返回 false 表示无待投递信号.
+/// 返回 true 表示 [`finish_signal_post`] 有待落定收尾动作 (停止等待/致命退出);
+/// 普通投递/忽略/无信号返回 false.
 ///
 /// 调用点: x86_64 系统调用出口 / 中断出口, aarch64 `svc_handler` 与 EL0
 /// 中断出口 —— 两架构、两条路径共用本函数, 差异由 [`UserFrame`] 收口.
@@ -984,7 +1101,6 @@ pub fn do_signal_deliver<F: UserFrame>(frame: &mut F) -> bool {
 
     // SAFETY: 当前进程一定有效
     let proc = unsafe { &*proc_ptr };
-    let frame_addr = core::ptr::from_mut(&mut *frame).cast::<()>() as u64;
 
     // D7 R1: 返回用户态前刷新 rseq CPU ID; 若有待投递信号, 先清除
     // `rseq_cs`, 避免 handler 看到悬垂临界区指针. 未注册时仅为一次原子读.
@@ -992,8 +1108,6 @@ pub fn do_signal_deliver<F: UserFrame>(frame: &mut F) -> bool {
     if signal_pick_next(proc).is_some() {
         let _ = super::rseq::clear_rseq_cs(proc);
     }
-
-    let mut delivered = false;
 
     while let Some(sig) = signal_pick_next(proc) {
         // 清除 pending 位
@@ -1007,37 +1121,38 @@ pub fn do_signal_deliver<F: UserFrame>(frame: &mut F) -> bool {
 
         match action {
             SIG_DFL => {
-                do_signal_default_action(pid, sig, frame_addr);
-                delivered = true;
-                // 如果进程被终止或停止, 不再投递更多信号
+                // 默认动作只落状态/返回收尾动作; 停止等待与致命退出由调用方在
+                // IRQ 嵌套深度 0 处执行 (`SignalPostAction::finish`), 避免在
+                // `irq_exit()` 前发生任务切换而泄漏 per-CPU `IRQ_DEPTH`.
+                let post = do_signal_default_action(pid, sig);
+                if !matches!(post, SignalPostAction::None) {
+                    stash_signal_post(post);
+                    return true;
+                }
+                // 如果进程已被其它路径终止/停止, 不再投递更多信号
                 let state = proc.state.load(Ordering::Acquire);
-                if state == ProcessState::Zombie as u32 || state == ProcessState::Blocked as u32 {
-                    break;
-                }
-                if state == ProcessState::Stopped as u32 {
-                    // 作业控制停止必须在此真正让出 CPU: 已摘出运行队列, 只剩
-                    // `SIGCONT` (`resume_stopped`) 能把它放回去. 被放回后
-                    // `schedule` 从本栈返回, 循环退出, 带着原用户帧返回用户态.
-                    while proc.get_state() == ProcessState::Stopped {
-                        if super::scheduler::Scheduler::schedule().is_none() {
-                            break;
-                        }
-                    }
+                if state == ProcessState::Zombie as u32
+                    || state == ProcessState::Blocked as u32
+                    || state == ProcessState::Stopped as u32
+                {
                     break;
                 }
             }
-            SIG_IGN => {
-                delivered = true;
-            }
+            SIG_IGN => {}
             handler_addr => {
-                delivered |= deliver_user_handler(pid, sig, proc, &mut *frame, handler_addr);
+                // 栈溢出等落点失败场景返回默认动作的收尾动作; 正常投递返回 None.
+                let post = deliver_user_handler(pid, sig, proc, &mut *frame, handler_addr);
+                if !matches!(post, SignalPostAction::None) {
+                    stash_signal_post(post);
+                    return true;
+                }
                 // 一次只投递一个 handler 信号 (sigreturn 后再投递下一个)
                 break;
             }
         }
     }
 
-    delivered
+    false
 }
 
 /// 计算信号帧在用户栈上的落点 (sigaltstack 优先, 否则主栈).
@@ -1152,19 +1267,18 @@ fn deliver_user_handler<F: UserFrame>(
     proc: &super::process::Process,
     frame: &mut F,
     handler_addr: u64,
-) -> bool {
+) -> SignalPostAction {
     let total =
         F::FRAME_HEADER_SIZE + core::mem::size_of::<ArchSignalFrame>() + SIGRETURN_TRAMPOLINE_SIZE;
     let Some(frame_rsp) = signal_frame_base::<F>(proc, frame.user_sp(), total) else {
-        // 栈溢出: 执行默认动作
-        let frame_addr = core::ptr::from_mut(&mut *frame).cast::<()>() as u64;
-        do_signal_default_action(pid, sig, frame_addr);
-        return true;
+        // 栈溢出: 转默认动作; 停止/致命收尾同样延后到深度 0 执行.
+        return do_signal_default_action(pid, sig);
     };
 
     let sigframe = frame.snapshot(sig);
     let user_cr3 = proc.cr3.load(Ordering::Acquire);
-    install_user_signal_frame::<F>(frame, frame_rsp, &sigframe, handler_addr, user_cr3)
+    let _ = install_user_signal_frame::<F>(frame, frame_rsp, &sigframe, handler_addr, user_cr3);
+    SignalPostAction::None
 }
 
 /// 从用户栈上的信号栈帧恢复异常帧 (`rt_sigreturn` 的两架构共享实现).

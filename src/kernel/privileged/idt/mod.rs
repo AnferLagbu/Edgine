@@ -466,9 +466,15 @@ pub unsafe extern "C" fn irq_handler(frame: *mut InterruptFrame) {
         // Lockdep: 标记进入中断上下文 (仅诊断构建; 默认 boot 零开销).
         #[cfg(any(debug_assertions, feature = "lockdep"))]
         crate::privileged::sync::lockdep::irq_enter();
-        manager.handle_irq(frame, vector);
+        let signal_post = manager.handle_irq(frame, vector);
         #[cfg(any(debug_assertions, feature = "lockdep"))]
         crate::privileged::sync::lockdep::irq_exit();
+        // 根治不变量: 信号收尾 (停止等待/致命退出) 与重调度都必须在 irq_exit()
+        // 之后执行, 任务切换不携带未配对的 IRQ 嵌套深度.
+        if signal_post {
+            crate::privileged::proc::finish_signal_post(frame as u64);
+        }
+        crate::privileged::proc::cpu_queue::run_pending_resched();
     }
 }
 

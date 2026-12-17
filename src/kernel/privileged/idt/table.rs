@@ -833,8 +833,18 @@ impl IdtManager {
             } else if (vector as usize) >= IRQ_BASE as usize
                 && (vector as usize) < IRQ_BASE as usize + 16
             {
-                // IRQ 处理
-                self.handle_irq(frame, vector);
+                // IRQ 处理. 异常入口不经过 idt::irq_handler 的包装, 此处补齐
+                // irq_enter/irq_exit 配对; 信号收尾与挂起重调度都在 irq_exit()
+                // 之后执行 (若嵌套在 IRQ 内则由 in_irq_context 守卫延后到最外层).
+                #[cfg(any(debug_assertions, feature = "lockdep"))]
+                crate::privileged::sync::lockdep::irq_enter();
+                let signal_post = self.handle_irq(frame, vector);
+                #[cfg(any(debug_assertions, feature = "lockdep"))]
+                crate::privileged::sync::lockdep::irq_exit();
+                if signal_post {
+                    crate::privileged::proc::finish_signal_post(frame as u64);
+                }
+                crate::privileged::proc::cpu_queue::run_pending_resched();
             } else {
                 // 其他向量 (syscall 0x80 等) 由各自处理器处理, 此处忽略
             }
@@ -997,7 +1007,7 @@ impl IdtManager {
     ///
     /// # Safety
     /// `frame` 必须指向中断入口构建的、结构完整且对齐的 `InterruptFrame`。
-    pub unsafe fn handle_irq(&self, frame: *mut InterruptFrame, vector: u8) {
+    pub unsafe fn handle_irq(&self, frame: *mut InterruptFrame, vector: u8) -> bool {
         // Phase 2 取证: 入口帧只读校验. 正常路径零副作用; 非法帧直接落串口后
         // halt, 不让它进入后续 iretq 变成静默 #UD.
         #[cfg(target_arch = "x86_64")]
@@ -1013,18 +1023,17 @@ impl IdtManager {
             crate::privileged::smp::tlb_catch_up_local();
             crate::privileged::smp::tlb_probe_report();
             Self::send_eoi_local();
-            return;
+            return false;
         }
         // 0xFE (reschedule): 接线既有 resched_ipi_handler 登记本核挂起重调度;
-        // reschedule 天然 fire-and-forget, 不等 ack. EOI 之后经统一调度点
-        // 执行切换 (本路径不进 do_softirq/信号投递).
+        // reschedule 天然 fire-and-forget, 不等 ack. EOI 之后由入口包装在
+        // irq_exit() 后统一消费挂起标志 (本路径不进 do_softirq/信号投递).
         if vector == 0xFE {
             crate::privileged::proc::cpu_queue::resched_ipi_handler();
             Self::send_eoi_local();
-            crate::privileged::proc::cpu_queue::run_pending_resched();
             #[cfg(target_arch = "x86_64")]
             Self::validate_irq_exit_ipi(frame);
-            return;
+            return false;
         }
 
         #[cfg(target_arch = "x86_64")]
@@ -1040,46 +1049,25 @@ impl IdtManager {
         if irq >= 16 {
             // 本地/MSI 分支: vector 由 LAPIC 直接投递 (tick 走 LVT Timer,
             // MSI 走 0x40+), 不经过 8259A. 跳过 spurious 检测, 直接查 handler 表.
-            self.stats.record_irq(irq);
-
-            let handler_opt = {
-                let state = self.state.lock();
-                let handler = state.irq_descriptors[irq as usize].handler;
-                if let Some(desc) = state.irq_descriptors.get(irq as usize) {
-                    desc.call_count.fetch_add(1, Ordering::Relaxed);
-                }
-                handler
-            };
-
-            if let Some(handler) = handler_opt {
-                handler(frame);
-            }
+            // SAFETY: frame 由中断入口 stub 传入, 指向完整对齐的 InterruptFrame; helper 只读取该帧并调用描述符已登记的 handler.
+            unsafe { self.dispatch_irq_descriptor(irq, frame, false) };
 
             // MSI EOI: LAPIC 路径
             Self::send_eoi_local();
 
             crate::privileged::irq::do_softirq();
 
-            // 信号投递 (同传统 IRQ 路径). IDT 中断帧仅 x86_64 实现 `UserFrame`
-            // (aarch64 的用户帧是 `ExceptionFrame`, 其出口在 exception.rs).
-            #[cfg(target_arch = "x86_64")]
-            // SAFETY: frame 有效
-            unsafe {
-                let f = &mut *frame;
-                if f.cs & 0x3 == 0x3 {
-                    crate::privileged::proc::do_signal_deliver(f);
-                }
-            }
+            // 信号投递 (同传统 IRQ 路径).
+            let signal_post = Self::deliver_idt_signal(frame);
 
-            // 中断退出前执行挂起重调度 (须在 do_softirq 返回之后)
-            crate::privileged::proc::cpu_queue::run_pending_resched();
+            // 信号收尾与挂起重调度由 irq_handler 在 irq_exit() 之后统一执行.
             #[cfg(target_arch = "x86_64")]
             {
                 // SAFETY: handle_irq 契约保证 frame 指向完整对齐的 InterruptFrame.
                 let f = unsafe { &*frame };
                 crate::privileged::idt::forensic::validate_irq_frame(b"irq-exit-msi", f);
             }
-            return;
+            return signal_post;
         }
 
         if irq < 16 {
@@ -1108,57 +1096,81 @@ impl IdtManager {
                         }
                     }
                     // master 假性: 不发送 EOI; 两者均跳过 handler / softirq
-                    return;
+                    return false;
                 }
             }
 
-            self.stats.record_irq(irq);
-
-            let handler_opt = {
-                let state = self.state.lock();
-                let handler = state.irq_descriptors[irq as usize].handler;
-                if let Some(desc) = state.irq_descriptors.get(irq as usize) {
-                    desc.call_count.fetch_add(1, Ordering::Relaxed);
-                }
-                handler
-            };
-
-            if let Some(handler) = handler_opt {
-                handler(frame);
-            } else {
-                // DP-3b: 无内核 handler 的 legacy IRQ 交给已绑定该线的用户态
-                // 驱动；`egdf_irq_notify` 在投递前先屏蔽该线，避免 EOI 后
-                // 电平设备仍拉高造成中断风暴。无匹配路由时返回 false。
-                let _ = crate::privileged::egdf::user_driver::egdf_irq_notify(u32::from(irq));
-            }
+            // SAFETY: frame 由中断入口 stub 传入, 指向完整对齐的 InterruptFrame; helper 只读取该帧并调用描述符已登记的 handler.
+            unsafe { self.dispatch_irq_descriptor(irq, frame, true) };
 
             Self::send_eoi_legacy(irq);
 
             crate::privileged::irq::do_softirq();
 
-            // 返回用户态前检查待投递信号 (IDT 路径仅 x86_64, 见上)
-            #[cfg(target_arch = "x86_64")]
-            // SAFETY: frame 有效, IRQ 处理完成, 即将 iretq
-            unsafe {
-                let f = &mut *frame;
-                // 仅在返回用户态时检查 (CS 低2位=3 表示用户态)
-                if f.cs & 0x3 == 0x3 {
-                    crate::privileged::proc::do_signal_deliver(f);
-                }
-            }
+            // 返回用户态前检查待投递信号 (IDT 路径仅 x86_64).
+            let signal_post = Self::deliver_idt_signal(frame);
 
-            // 中断退出前执行挂起重调度 (须在 do_softirq 返回之后)
-            crate::privileged::proc::cpu_queue::run_pending_resched();
+            // 信号收尾与挂起重调度由 irq_handler 在 irq_exit() 之后统一执行.
             #[cfg(target_arch = "x86_64")]
             {
                 // SAFETY: handle_irq 契约保证 frame 指向完整对齐的 InterruptFrame.
                 let f = unsafe { &*frame };
                 crate::privileged::idt::forensic::validate_irq_frame(b"irq-exit-legacy", f);
             }
+            signal_post
         } else {
             // MSI 向量 (0x40-0x7F → irq 0x10-0x3F): 通过 ISR_TABLE 分发
             crate::privileged::irqline::dispatch_irq(vector);
             Self::send_eoi_local();
+            false
+        }
+    }
+
+    /// 记录 IRQ 统计并调用描述符 handler; `notify_egdf` 时无内核 handler 的
+    /// legacy IRQ 转交用户态驱动通知.
+    ///
+    /// # Safety
+    /// `frame` 必须指向中断入口构建的完整对齐 `InterruptFrame`.
+    unsafe fn dispatch_irq_descriptor(
+        &self,
+        irq: u8,
+        frame: *mut InterruptFrame,
+        notify_egdf: bool,
+    ) {
+        self.stats.record_irq(irq);
+
+        let handler_opt = {
+            let state = self.state.lock();
+            let handler = state.irq_descriptors[irq as usize].handler;
+            if let Some(desc) = state.irq_descriptors.get(irq as usize) {
+                desc.call_count.fetch_add(1, Ordering::Relaxed);
+            }
+            handler
+        };
+
+        if let Some(handler) = handler_opt {
+            handler(frame);
+        } else if notify_egdf {
+            // DP-3b: 无内核 handler 的 legacy IRQ 交给已绑定该线的用户态
+            // 驱动；`egdf_irq_notify` 在投递前先屏蔽该线，避免 EOI 后
+            // 电平设备仍拉高造成中断风暴。无匹配路由时返回 false。
+            let _ = crate::privileged::egdf::user_driver::egdf_irq_notify(u32::from(irq));
+        }
+    }
+
+    /// 在返回用户态前投递待处理信号; 返回 true 表示有收尾动作待
+    /// `irq_exit()` 之后由 [`crate::privileged::proc::finish_signal_post`] 落定.
+    fn deliver_idt_signal(frame: *mut InterruptFrame) -> bool {
+        #[cfg(target_arch = "x86_64")]
+        // SAFETY: frame 由 handle_irq 的异常入口帧指针传入, 指向完整对齐的 InterruptFrame; 仅在返回用户态时读取 cs 并投递信号.
+        unsafe {
+            let f = &mut *frame;
+            f.cs & 0x3 == 0x3 && crate::privileged::proc::do_signal_deliver(f)
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            let _ = frame;
+            false
         }
     }
 
