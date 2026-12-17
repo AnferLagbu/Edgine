@@ -92,6 +92,45 @@ LC2D_GLIBC_DEFAULT_LIBS = (
     "liblc2d_route.so",
 )
 
+# LC-2-c: 发行版 coreutils/bash/python3 的 Debian 闭包依赖库（7 个）。
+# libc/loader/libm/libz 复用上面既有条目；本组按架构落在 loader 默认库目录。
+LC2C_GLIBC_EXTRA_LIBS = (
+    "libselinux.so.1",
+    "libcap.so.2",
+    "libacl.so.1",
+    "libattr.so.1",
+    "libpcre2-8.so.0",
+    "libtinfo.so.6",
+    "libexpat.so.1",
+)
+
+# LC-2-c: python3.13 -c 启动与运行所需的最小 stdlib 子集（22 个 .py 源文件）。
+# 与 scripts/fixtures/build_glibc_lc2c.sh 的 PY_STDLIB_FILES 保持同源。
+LC2C_PY_STDLIB_FILES = (
+    "collections/__init__.py",
+    "copyreg.py",
+    "encodings/aliases.py",
+    "encodings/__init__.py",
+    "encodings/utf_8.py",
+    "enum.py",
+    "functools.py",
+    "json/decoder.py",
+    "json/encoder.py",
+    "json/__init__.py",
+    "json/scanner.py",
+    "keyword.py",
+    "linecache.py",
+    "operator.py",
+    "os.py",
+    "reprlib.py",
+    "re/_casefix.py",
+    "re/_compiler.py",
+    "re/_constants.py",
+    "re/__init__.py",
+    "re/_parser.py",
+    "types.py",
+)
+
 # 归档布局: (条目名, 类型, 源文件名). 顺序即归档内顺序, 固定以保证确定性.
 # 目录条目的源文件名为空串; 文件的源文件名缺失即跳过 (两架构产物集不同),
 # 唯 `init` 必需 —— 它是 PID 1 的载体, 缺了整条 initramfs 启动路径无意义.
@@ -111,6 +150,14 @@ ARCHIVE_LAYOUT: tuple[tuple[str, str, str], ...] = (
     # 把基准载体误判成安装失败。
     ("bench.dat", "file", "bench.dat"),
     ("bin", "dir", ""),
+    # LC-2-c: 发行版 glibc 小型用户态程序（coreutils 五件直接 exec；
+    # bash/python 主 ELF 超过 1 MiB 可加载前缀预算，由探针显式经 loader 启动）.
+    ("bin/ls", "file", "lc2c/bin/ls"),
+    ("bin/cat", "file", "lc2c/bin/cat"),
+    ("bin/cp", "file", "lc2c/bin/cp"),
+    ("bin/mv", "file", "lc2c/bin/mv"),
+    ("bin/rm", "file", "lc2c/bin/rm"),
+    ("bin/bash", "file", "lc2c/bin/bash"),
     # D3 乙: 测试 init 独立 crate; 只有 `--selftest-payload` 打包才收录, 生产镜像
     # 不带测试二进制. 生产 `/init` 见到 `bin/selftest` 时 execve 到本条目.
     ("bin/init-test", "file", "init-test.bin"),
@@ -187,7 +234,20 @@ ARCHIVE_LAYOUT: tuple[tuple[str, str, str], ...] = (
     ("bin/glibc_cache", "file", "glibc_cache.bin"),
     ("lib", "dir", ""),
     ("usr", "dir", ""),
+    ("usr/bin", "dir", ""),
     ("usr/lib", "dir", ""),
+    # LC-2-c: Python 3.13 解释器与最小 stdlib 目录树.
+    ("usr/bin/python3.13", "file", "lc2c/usr/bin/python3.13"),
+    ("usr/lib/python3.13", "dir", ""),
+    ("usr/lib/python3.13/collections", "dir", ""),
+    ("usr/lib/python3.13/encodings", "dir", ""),
+    ("usr/lib/python3.13/json", "dir", ""),
+    ("usr/lib/python3.13/re", "dir", ""),
+    ("usr/lib/python3.13/lib-dynload", "dir", ""),
+    *(
+        (f"usr/lib/python3.13/{rel}", "file", f"lc2c/usr/lib/python3.13/{rel}")
+        for rel in LC2C_PY_STDLIB_FILES
+    ),
     ("opt", "dir", ""),
     ("opt/lc1d", "dir", ""),
     ("opt/lc1d/override", "dir", ""),
@@ -245,6 +305,16 @@ ARCHIVE_LAYOUT: tuple[tuple[str, str, str], ...] = (
     ("opt/lc2d/cachelib/liblc2d_cache.so", "file", "liblc2d_cache.so"),
     ("opt/lc2d/runpath/liblc2d_route.so", "file", "liblc2d_route_runpath.so"),
     ("opt/lc2d/override/liblc2d_route.so", "file", "liblc2d_route_override.so"),
+    # LC-2-c: coreutils/bash/python 的 7 个 Debian 闭包依赖库；
+    # x86_64 落 /lib64，aarch64 落 /lib（另一组源缺失即跳过）.
+    *(
+        (f"lib64/{lib}", "file", f"lc2c/lib64/{lib}")
+        for lib in LC2C_GLIBC_EXTRA_LIBS
+    ),
+    *(
+        (f"lib/{lib}", "file", f"lc2c/lib/{lib}")
+        for lib in LC2C_GLIBC_EXTRA_LIBS
+    ),
 )
 # 必需条目 (源文件缺失即失败)
 REQUIRED_SRC = "init.bin"
@@ -340,10 +410,12 @@ def collect_entries(
     other_arch_paths = {
         "x86_64": {"lib/ld-linux-aarch64.so.1", "lib/libc.so.6"}
         | {f"lib/{name}" for name in LC2B_GLIBC_LIBS}
-        | {f"lib/{name}" for name in LC2D_GLIBC_DEFAULT_LIBS},
+        | {f"lib/{name}" for name in LC2D_GLIBC_DEFAULT_LIBS}
+        | {f"lib/{name}" for name in LC2C_GLIBC_EXTRA_LIBS},
         "aarch64": {"lib64/ld-linux-x86-64.so.2", "lib64/libc.so.6"}
         | {f"lib64/{name}" for name in LC2B_GLIBC_LIBS}
-        | {f"lib64/{name}" for name in LC2D_GLIBC_DEFAULT_LIBS},
+        | {f"lib64/{name}" for name in LC2D_GLIBC_DEFAULT_LIBS}
+        | {f"lib64/{name}" for name in LC2C_GLIBC_EXTRA_LIBS},
     }
     for name, kind, src in ARCHIVE_LAYOUT:
         if name in other_arch_paths.get(arch, set()):

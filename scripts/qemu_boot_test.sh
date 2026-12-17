@@ -32,10 +32,11 @@ source scripts/boot_module.sh
 
 ARCH="${1:-all}"
 RDINIT='rdinit=/bin/init-test'
-TIMEOUT_QEMU="${TIMEOUT_QEMU:-60}"
-# 60s 是 D7 A1 后的实测冷启动余量: 40s 会在 x86_64 的 `[dhcpv6-policy] PASS`
-# 之前截断 (A1 的 glibc 七探针 + DHCPv6 策略五腿把 x86 串口推到 40s 之后;
-# aarch64 仍在 40s 内). 25s 更早, 会截在 DHCPv6 配置面之前.
+TIMEOUT_QEMU="${TIMEOUT_QEMU:-120}"
+# 120s 是 LC-2-c 后 x86_64 的实测整轮余量: 40s 会在 glibc 七探针后截断,
+# 60s 会在 LC-2-c 的 coreutils/bash/python3 七程序及后续 `[SCHED] SNAP END`/
+# `[dhcpv6-policy] PASS` 之前截断 (实测 LC-2-c 汇总约 83.6s、DHCPv6 约 87.8s).
+# aarch64 仍在 15s 内完成, 但双架构共用一个保守上限以便 x86 TCG 抖动有裕度.
 # 门禁强度: 默认 fail-closed —— 任一里程碑缺失即整轮 RC=1.
 # 旧默认 1 源自「x86_64 e1000 初始化挂起」(ISSUE-RT-001) 时期的放宽, 该病灶现已被
 # 本脚本的 e1000 / DHCP 里程碑回归覆盖, 放宽只剩副作用: 残缺轮以 `n/m 通过` + RC=0
@@ -954,6 +955,22 @@ if [ "$ARCH" = "all" ] || [ "$ARCH" = "x86_64" ]; then
                 warn "[x86_64] busybox applet/Lua/devfs 未全量通过: $lc1c_pass/8 (LC-1-c)"
                 [ "$FAIL_OK" = "0" ] && RESULT=1
             fi
+            # LC-2-c: 发行版 glibc 小型用户态 (coreutils 五件 + bash + python3 最小 stdlib).
+            # 七个应用逐一 PASS + 汇总 PASS + 无 LC2C FAIL 才放行 (fail-closed).
+            lc2c_pass=0
+            for lc2c_app in LS CAT CP MV RM BASH PY; do
+                if grep -aq "\[COMPAT\] LC2C $lc2c_app PASS" "$X64_LOG"; then
+                    lc2c_pass=$((lc2c_pass + 1))
+                fi
+            done
+            if [ "$lc2c_pass" -eq 7 ] \
+                && grep -aq "\[COMPAT\] LC2C PASS: coreutils bash python3" "$X64_LOG" \
+                && ! grep -aq "\[COMPAT\] LC2C .*FAIL" "$X64_LOG"; then
+                ok "[x86_64] glibc 小型用户态 coreutils/bash/python3 全量通过 (LC-2-c)"
+            else
+                warn "[x86_64] glibc 小型用户态未全量通过: $lc2c_pass/7 (LC-2-c)"
+                [ "$FAIL_OK" = "0" ] && RESULT=1
+            fi
             if ! grep -aq "\[WASM\] FAIL" "$X64_LOG" \
                 && { grep -aq "\[WASM\] SKIP:" "$X64_LOG" || grep -aq "\[WASM\] PASS:" "$X64_LOG"; }; then
                 ok "[x86_64] wasm 探针载体态合规 (SKIP/PASS, 无 FAIL) (W-7)"
@@ -1364,6 +1381,22 @@ if [ "$ARCH" = "all" ] || [ "$ARCH" = "aarch64" ]; then
                 ok "[aarch64] busybox 七 applet + 动态 Lua + devfs 枚举全量通过 (LC-1-c)"
             else
                 warn "[aarch64] busybox applet/Lua/devfs 未全量通过: $lc1c_pass/8 (LC-1-c)"
+                [ "$FAIL_OK" = "0" ] && RESULT=1
+            fi
+            # LC-2-c: 发行版 glibc 小型用户态 (coreutils 五件 + bash + python3 最小 stdlib).
+            # 七个应用逐一 PASS + 汇总 PASS + 无 LC2C FAIL 才放行 (fail-closed).
+            lc2c_pass=0
+            for lc2c_app in LS CAT CP MV RM BASH PY; do
+                if grep -aq "\[COMPAT\] LC2C $lc2c_app PASS" "$A64_LOG"; then
+                    lc2c_pass=$((lc2c_pass + 1))
+                fi
+            done
+            if [ "$lc2c_pass" -eq 7 ] \
+                && grep -aq "\[COMPAT\] LC2C PASS: coreutils bash python3" "$A64_LOG" \
+                && ! grep -aq "\[COMPAT\] LC2C .*FAIL" "$A64_LOG"; then
+                ok "[aarch64] glibc 小型用户态 coreutils/bash/python3 全量通过 (LC-2-c)"
+            else
+                warn "[aarch64] glibc 小型用户态未全量通过: $lc2c_pass/7 (LC-2-c)"
                 [ "$FAIL_OK" = "0" ] && RESULT=1
             fi
             if ! grep -aq "\[WASM\] FAIL" "$A64_LOG" \

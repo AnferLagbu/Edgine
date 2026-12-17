@@ -496,25 +496,13 @@ pub fn validate_user_writable_aligned<T>(ptr: u64) -> bool {
 /// 逐页确认 `[start, end)` 在当前进程用户页表中已映射.
 #[cfg(not(feature = "host-test"))]
 fn user_range_mapped(start: u64, end: u64) -> bool {
-    use crate::privileged::config::memory::PAGE_SIZE;
-    use crate::privileged::mm::{VirtAddr, Vmm, get_current_pml4};
-
-    // 取当前任务用户页表根 (KPTI 下由内核视图根按互指标记解析回用户根).
-    let root = get_current_pml4();
-    if root == 0 {
+    // 读方向预检: 匿名 VMA 内尚未触碰的页按需缺页映射为零页; 已驻留页仍逐页
+    // 确认用户页表可见. 这样 `read`/`write`/`getdents` 等访问 malloc 大块匿名
+    // 缓冲 (glibc mmap arena) 的路径与 Linux uaccess 缺页语义一致.
+    let Ok(len) = usize::try_from(end - start) else {
         return false;
-    }
-    let mut va = start & !(PAGE_SIZE - 1);
-    while va < end {
-        if Vmm::translate_in_pml4(root, VirtAddr(va)).is_none() {
-            return false;
-        }
-        let Some(next) = va.checked_add(PAGE_SIZE) else {
-            return false;
-        };
-        va = next;
-    }
-    true
+    };
+    crate::privileged::mm::page_fault::prepare_user_read_range(start, len)
 }
 
 /// host-test 构建无页表硬件模型, 映射面恒真 (契约锁只覆盖区间/回绕判据).

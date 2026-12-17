@@ -305,6 +305,11 @@ DYN_CPIO_DEPS = $(USER_DYNTEST) $(USER_DYN_BAD) $(USER_DYN_BADFMT) $(USER_DYN_LO
 # D7 G0/G1/G2/G3/G4/C1/L1 glibc fixture: x86_64 跑真实 glibc `true`/`hello`、启动 syscall、
 # 时间路径、pthread/TLS、clone3 与 dlopen 探针，aarch64 暂无载体 (探针打印 SKIP).
 GLIBC_FIXTURE_DIR = scripts/fixtures/dynamic-glibc-$(ARCH)
+# LC-2-c: 双架构发行版 glibc 小型用户态载荷（coreutils/bash/python3 最小 stdlib）.
+# 单独成树（bin/lib64|lib/usr），构建时整体复制到 $(USER_BUILD_DIR)/lc2c,
+# 由 cpio 布局按源相对路径 lc2c/... 收录；不混入上面的扁平夹具目录.
+LC2C_FIXTURE_DIR = scripts/fixtures/lc2c-glibc-$(ARCH)
+LC2C_FIXTURE_FILES := $(shell find $(LC2C_FIXTURE_DIR) -type f 2>/dev/null)
 # D7 A1: aarch64 与 x86_64 的 loader 文件名不同；其余七件同名。
 ifeq ($(ARCH),x86_64)
 GLIBC_LOADER_SRC = ld-linux-x86-64.so.2
@@ -362,6 +367,8 @@ USER_LIBLC2D_CACHE = $(USER_BUILD_DIR)/liblc2d_cache.so
 USER_GLIBC_LD_CACHE = $(USER_BUILD_DIR)/ld.so.cache
 USER_GLIBC_LOADER = $(USER_BUILD_DIR)/$(GLIBC_LOADER_NAME)
 USER_GLIBC_LIBC = $(USER_BUILD_DIR)/libc.so.6
+USER_LC2C_STAMP = $(USER_BUILD_DIR)/lc2c/.copied
+LC2C_CPIO_DEPS = $(USER_LC2C_STAMP)
 GLIBC_CPIO_DEPS = $(USER_GLIBC_TEST) $(USER_GLIBC_HELLO) $(USER_GLIBC_G2) $(USER_GLIBC_TIME) $(USER_GLIBC_PTHREAD) $(USER_GLIBC_CLONE3) $(USER_GLIBC_DLOPEN) $(USER_GLIBC_STATIC) $(USER_LIBDLPROBE) $(USER_LIBDLGLOBAL) $(USER_LIBDLCONSUMER) $(USER_LIBDLCTOR_DEP) $(USER_LIBDLCTOR) $(USER_LIBDLTLS) $(USER_LIBDLMISSING) $(USER_LIBDLMUTUALA) $(USER_LIBDLMUTUALB) $(USER_GLIBC_SEARCH) $(USER_GLIBC_RUNPATH) $(USER_GLIBC_RPATH) $(USER_GLIBC_CACHE) $(USER_GLIBC_LIBM) $(USER_GLIBC_LIBZ) $(USER_LIBLC2D_LEAF) $(USER_LIBLC2D_MID) $(USER_LIBLC2D_TOP) $(USER_LIBLC2D_ROUTE) $(USER_LIBLC2D_ROUTE_RUNPATH) $(USER_LIBLC2D_ROUTE_OVERRIDE) $(USER_LIBLC2D_CACHE) $(USER_GLIBC_LD_CACHE) $(USER_GLIBC_LOADER) $(USER_GLIBC_LIBC)
 else
 USER_GLIBC_TEST =
@@ -397,6 +404,8 @@ USER_LIBLC2D_CACHE =
 USER_GLIBC_LD_CACHE =
 USER_GLIBC_LOADER =
 USER_GLIBC_LIBC =
+USER_LC2C_STAMP =
+LC2C_CPIO_DEPS =
 GLIBC_CPIO_DEPS =
 endif
 # exec 魔数派发探针载荷 (确定性最小 wasm 模块 `_start: () -> ()`), 由 initramfs 打为
@@ -811,6 +820,14 @@ $(USER_GLIBC_LOADER): $(GLIBC_FIXTURE_DIR)/$(GLIBC_LOADER_SRC)
 $(USER_GLIBC_LIBC): $(GLIBC_FIXTURE_DIR)/libc.so.6
 	@mkdir -p $(USER_BUILD_DIR)
 	@cp $< $@
+
+# LC-2-c: 将发行版小型用户态夹具整树复制到 user/lc2c，保留 FHS 子目录.
+$(USER_LC2C_STAMP): $(LC2C_FIXTURE_FILES)
+	@test -d $(LC2C_FIXTURE_DIR) || { echo "缺少 LC-2-c 夹具目录: $(LC2C_FIXTURE_DIR)" >&2; exit 1; }
+	@rm -rf $(USER_BUILD_DIR)/lc2c
+	@mkdir -p $(USER_BUILD_DIR)/lc2c
+	@cp -a $(LC2C_FIXTURE_DIR)/. $(USER_BUILD_DIR)/lc2c/
+	@touch $@
 endif
 
 $(USER_CPIO): $(USER_BUILD_DIR)/init.bin $(USER_BUILD_DIR)/init-test.bin \
@@ -819,7 +836,7 @@ $(USER_CPIO): $(USER_BUILD_DIR)/init.bin $(USER_BUILD_DIR)/init-test.bin \
               $(USER_BUILD_DIR)/proctest.bin $(USER_BUILD_DIR)/exectest.bin \
               $(USER_BUILD_DIR)/wasmrun.bin \
               $(USER_BUILD_DIR)/reboottest.bin \
-              $(USER_PROBE_WASM) $(USER_WASI_DEMO) $(USER_WASI_P3) $(DYN_CPIO_DEPS) $(GLIBC_CPIO_DEPS) $(MK_CPIO_PY) \
+              $(USER_PROBE_WASM) $(USER_WASI_DEMO) $(USER_WASI_P3) $(DYN_CPIO_DEPS) $(GLIBC_CPIO_DEPS) $(LC2C_CPIO_DEPS) $(MK_CPIO_PY) \
               $(SELFTEST_STAMP)
 	@mkdir -p $(USER_BUILD_DIR)
 	@python3 $(MK_CPIO_PY) --arch $(ARCH) --src $(USER_BUILD_DIR) --out $@ \

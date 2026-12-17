@@ -136,7 +136,7 @@ impl RamFsData {
     }
 
     fn block_is_free(&self, block_num: u32) -> bool {
-        if block_num as usize >= RAMFS_MAX_BLOCKS {
+        if block_num == 0 || block_num as usize >= RAMFS_MAX_BLOCKS {
             return false;
         }
         let byte_idx = (block_num / 8) as usize;
@@ -145,7 +145,7 @@ impl RamFsData {
     }
 
     fn block_set_used(&mut self, block_num: u32) {
-        if block_num as usize >= RAMFS_MAX_BLOCKS {
+        if block_num == 0 || block_num as usize >= RAMFS_MAX_BLOCKS {
             return;
         }
         let byte_idx = (block_num / 8) as usize;
@@ -155,7 +155,7 @@ impl RamFsData {
     }
 
     fn block_set_free(&mut self, block_num: u32) {
-        if block_num as usize >= RAMFS_MAX_BLOCKS {
+        if block_num == 0 || block_num as usize >= RAMFS_MAX_BLOCKS {
             return;
         }
         let byte_idx = (block_num / 8) as usize;
@@ -279,7 +279,7 @@ impl RamFsData {
         block_bitmap: &mut [u8],
         free_blocks: &AtomicU32,
     ) -> u32 {
-        for i in 0..RAMFS_MAX_BLOCKS {
+        for i in 1..RAMFS_MAX_BLOCKS {
             let byte_idx = i / 8;
             let bit_idx = i % 8;
             if (block_bitmap[byte_idx] & (1 << bit_idx)) == 0 {
@@ -299,7 +299,7 @@ impl RamFsData {
     }
 
     fn block_alloc(&mut self) -> u32 {
-        for i in 0..RAMFS_MAX_BLOCKS {
+        for i in 1..RAMFS_MAX_BLOCKS {
             if self.block_is_free(crate::functions::intcast::low_u32_from_usize(i)) {
                 self.block_set_used(crate::functions::intcast::low_u32_from_usize(i));
                 // 页池分配失败时回滚, 返回 u32::MAX (与原「无可用块」语义一致)
@@ -516,8 +516,11 @@ impl RamFsData {
             crate::functions::intcast::low_u32_from_usize(RAMFS_MAX_NODES - 1),
             Ordering::SeqCst,
         );
+        // 块号 0 保留: `direct_blocks`/间接表均以 0 表示「未分配」, 若把 0 号
+        // 数据块分给文件或根目录, `get_or_alloc_block` 会把它当成空洞重新分配并
+        // 清零, 覆盖原内容 (根目录块 0 被 readdir 触发换块后根条目全部丢失).
         self.free_blocks.store(
-            crate::functions::intcast::low_u32_from_usize(RAMFS_MAX_BLOCKS),
+            crate::functions::intcast::low_u32_from_usize(RAMFS_MAX_BLOCKS - 1),
             Ordering::SeqCst,
         );
         self.root_node = 1;
@@ -1885,6 +1888,36 @@ mod tests {
         assert_eq!(
             fs.set_times(RAMFS_MAX_NODES as u32, 1, 1, 7),
             KernelError::FileNotFound.as_i32()
+        );
+    }
+
+    /// 根目录数据块不得落在块号 0 (0 是 `direct_blocks` 的「未分配」哨兵):
+    /// 读取根目录 (getdents) 不得触发重新分配空块并让根条目整体消失.
+    #[test]
+    fn test_root_dir_block_is_nonzero_and_read_preserves_entries() {
+        let mut fs = RamFsData::new();
+        assert_eq!(fs.mount("/"), 0);
+        let root = fs.root_node as usize;
+        let root_block = fs.nodes[root].direct_blocks[0];
+        assert_ne!(root_block, 0, "根目录块号不能为 0 (未分配哨兵冲突)");
+
+        // 建一个根下文件, 再以读取目录内容的方式读根节点: 修复前 get_or_alloc_block
+        // 会把块 0 当作未分配合成新块, 根条目随即全部不可见.
+        assert!(fs.create_file("/", "alpha", 0).is_some());
+        assert!(fs.resolve_path("/alpha").is_some());
+        let mut off = 0u64;
+        let mut buf = [0u8; 4096];
+        let n = fs.read(fs.root_node, &mut off, &mut buf, 0);
+        assert!(n > 0, "读取根目录应有条目数据");
+        assert!(
+            buf[..usize::try_from(n).unwrap()]
+                .windows(5)
+                .any(|w| w == b"alpha"),
+            "读取根目录必须仍包含 alpha 条目"
+        );
+        assert!(
+            fs.resolve_path("/alpha").is_some(),
+            "读取根目录后条目仍应可解析"
         );
     }
 }

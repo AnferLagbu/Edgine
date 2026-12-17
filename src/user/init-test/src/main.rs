@@ -260,6 +260,13 @@ pub extern "C" fn _start() -> ! {
     // scripts/wasmi_wasi_test.sh 消费 `P3 done fails=0` + exit=0.
     probe_if_selftest!(selftest, wasi_p3_probe(););
 
+    // LC-2-c: 发行版 coreutils 子集 + bash -c + python3 -c 真实程序组合.
+    // 必须排在 wasm/wasmi 专项探针之后：`wasmi_boot_test.sh` 与
+    // `wasmi_wasi_test.sh` 的默认 90s 门禁只等本组 wasm 里程碑，而本探针
+    // 在 x86_64 TCG 上运行 Python 需十余秒，排在前面会把专项门禁拖到超时；
+    // 同时也仍须在 runtime_probes 的忙等子进程 fork 之前同步完成.
+    probe_if_selftest!(selftest, lc2c_real_probe(););
+
     // ── #108 丙: aarch64 缺页 / COW 恢复路径真链探针 ─────────────────────
     // 必须在 busy 忙等子进程 fork 之前同步完成: 三腿都靠父进程 wait4 收割子进程,
     // 且 `reuse` 腿要求子进程页表**已拆除** (持有计数回到 1) 才成立.
@@ -4538,6 +4545,210 @@ fn glibc_search_probe() {
         print(" cache_missing=");
         print_dec(i64::from(s_cache_missing));
         print_char(b'\n');
+    }
+}
+
+/// LC-2-c: 发行版 glibc 小型用户态载荷路径。
+///
+/// 载荷来自 Debian 13 (trixie) 原生包：coreutils 9.7（ls/cat/cp/mv/rm）、
+/// bash 5.2、python3.13 最小 stdlib 子集；双架构共用同一探针与验收口径.
+const LC2C_LS: &[u8] = b"/bin/ls\0";
+const LC2C_CAT: &[u8] = b"/bin/cat\0";
+const LC2C_CP: &[u8] = b"/bin/cp\0";
+const LC2C_MV: &[u8] = b"/bin/mv\0";
+const LC2C_RM: &[u8] = b"/bin/rm\0";
+const LC2C_BASH: &[u8] = b"/bin/bash\0";
+const LC2C_PYTHON: &[u8] = b"/usr/bin/python3.13\0";
+const LC2C_DIR: &[u8] = b"/tmp/lc2c\0";
+const LC2C_INPUT: &[u8] = b"/tmp/lc2c/input.txt\0";
+const LC2C_COPY: &[u8] = b"/tmp/lc2c/copy.txt\0";
+const LC2C_MOVED: &[u8] = b"/tmp/lc2c/moved.txt\0";
+const LC2C_BASH_OUT: &[u8] = b"/tmp/lc2c/bash.out\0";
+const LC2C_LS_OUT: &[u8] = b"/tmp/lc2c_ls.out\0";
+const LC2C_CAT_OUT: &[u8] = b"/tmp/lc2c_cat.out\0";
+const LC2C_BASH_STDOUT: &[u8] = b"/tmp/lc2c_bash.out\0";
+const LC2C_PY_OUT: &[u8] = b"/tmp/lc2c_py.out\0";
+const LC2C_INPUT_DATA: &[u8] = b"alpha\nbeta\ngamma\n";
+const LC2C_ARG_ONE: &[u8] = b"-1\0";
+const LC2C_ARG_DASH_C: &[u8] = b"-c\0";
+const LC2C_BASH_SCRIPT: &[u8] = b"x=lc2c; n=$((20+22)); echo \"$x-$n\" > /tmp/lc2c/bash.out\0";
+const LC2C_PY_CODE: &[u8] = b"import json, math, os; print(\"LC2C-PY\", math.gcd(84, 36), json.dumps({\"k\": sum(range(5))}, sort_keys=True), int(os.getpid() > 0))\0";
+const LC2C_PY_ENV_HOME: &[u8] = b"PYTHONHOME=/usr\0";
+const LC2C_PY_ENV_NO_PYC: &[u8] = b"PYTHONDONTWRITEBYTECODE=1\0";
+const LC2C_PY_ENV_PATH: &[u8] = b"PATH=/usr/bin:/bin\0";
+
+/// LC-2-c: 跑一个真实 glibc 程序并可选重定向 stdout；`envp` 为空切片即空环境.
+fn lc2c_run(path: &[u8], argv: &[*const u8], out_path: Option<&[u8]>, envp: &[*const u8]) -> i32 {
+    let child = fork();
+    if child == 0 {
+        if let Some(out) = out_path {
+            let fd = fs_open(out, O_WRONLY | O_CREAT | O_TRUNC, 0o644);
+            if fd < 0 {
+                proc_exit(90);
+            }
+            if dup2_fd(fd, 1) != 1 {
+                proc_exit(91);
+            }
+            if fd > 2 {
+                let _ = fs_close(fd);
+            }
+        }
+        let _ = proc_exec(path, argv, envp);
+        proc_exit(92);
+    }
+    let Ok(pid) = i32::try_from(child) else {
+        return -1;
+    };
+    let mut status = 0i32;
+    let reaped = wait_pid_status(pid, &mut status);
+    if reaped == i64::from(pid) { status } else { -1 }
+}
+
+/// LC-2-c: 经显式 loader 调用主 ELF 超过 1 MiB 可加载前缀预算的发行版程序.
+///
+/// `/bin/bash`（约 1.3 MiB）与 `/usr/bin/python3.13`（约 6.6 MiB）直接 exec 会
+/// 被 ELF 可加载前缀预算拒绝；以 loader 为主程序、目标程序为其 `argv[1]` 是
+/// Linux `ld.so` 的既有调用形态，loader 用 `mmap` 映射各 `PT_LOAD`，不触发内核
+/// 前缀读取上限.
+fn lc2c_loader_run(
+    program: &[u8],
+    payload: &[u8],
+    out_path: Option<&[u8]>,
+    envp: &[*const u8],
+) -> i32 {
+    let launch: [*const u8; 5] = [
+        GLIBC_LOADER_EXEC_PATH.as_ptr().cast::<u8>(),
+        program.as_ptr().cast::<u8>(),
+        LC2C_ARG_DASH_C.as_ptr().cast::<u8>(),
+        payload.as_ptr().cast::<u8>(),
+        core::ptr::null(),
+    ];
+    lc2c_run(GLIBC_LOADER_EXEC_PATH, &launch, out_path, envp)
+}
+
+fn lc2c_report(name: &str, rc: i32, ok: bool, out_path: Option<&[u8]>) {
+    line(|w| {
+        w.s("[COMPAT] LC2C ").s(name);
+        if ok {
+            w.s(" PASS");
+            return;
+        }
+        w.s(" FAIL rc=").d(i64::from(rc));
+        if let Some(path) = out_path {
+            let mut buf = [0u8; 160];
+            if let Some(len) = lc1c_read(path, &mut buf) {
+                w.s(" out=");
+                for &byte in &buf[..len] {
+                    w.c(byte);
+                }
+            }
+        }
+    });
+}
+
+fn lc2c_setup() -> bool {
+    let _ = fs_mkdir(b"/tmp\0");
+    let _ = fs_mkdir(LC2C_DIR);
+    for path in [
+        LC2C_LS_OUT,
+        LC2C_CAT_OUT,
+        LC2C_BASH_OUT,
+        LC2C_BASH_STDOUT,
+        LC2C_PY_OUT,
+        LC2C_COPY,
+        LC2C_MOVED,
+    ] {
+        let _ = fs_unlink(path);
+    }
+    lc1c_write(LC2C_INPUT, LC2C_INPUT_DATA)
+}
+
+/// LC-2-c: 真实程序组合端到端探针.
+///
+/// 验收口径：每个程序能启动、完成一个真实任务（输出/文件效果可验证）、
+/// 正常退出（exit 0）；coreutils 五件走直接 `exec`（内核 `PT_INTERP` 路径），
+/// bash/python3 走显式 loader（loader `mmap` 路径）。逐项打印
+/// `[COMPAT] LC2C <APP> PASS|FAIL`，最后打印汇总行.
+fn lc2c_real_probe() {
+    if !file_present(LC2C_LS) {
+        println("[COMPAT] LC2C SKIP: no carrier");
+        return;
+    }
+    if !lc2c_setup() {
+        println("[COMPAT] LC2C FAIL: setup");
+        return;
+    }
+
+    let ls_argv = [
+        LC2C_LS.as_ptr().cast::<u8>(),
+        LC2C_ARG_ONE.as_ptr().cast::<u8>(),
+        LC2C_DIR.as_ptr().cast::<u8>(),
+        core::ptr::null(),
+    ];
+    let s_ls = lc2c_run(LC2C_LS, &ls_argv, Some(LC2C_LS_OUT), &[]);
+    let ls_ok = s_ls == 0 && lc1c_file_contains(LC2C_LS_OUT, b"input.txt");
+    lc2c_report("LS", s_ls, ls_ok, Some(LC2C_LS_OUT));
+
+    let cat_argv = [
+        LC2C_CAT.as_ptr().cast::<u8>(),
+        LC2C_INPUT.as_ptr().cast::<u8>(),
+        core::ptr::null(),
+    ];
+    let s_cat = lc2c_run(LC2C_CAT, &cat_argv, Some(LC2C_CAT_OUT), &[]);
+    let cat_ok = s_cat == 0 && lc1c_file_equals(LC2C_CAT_OUT, LC2C_INPUT_DATA);
+    lc2c_report("CAT", s_cat, cat_ok, Some(LC2C_CAT_OUT));
+
+    let cp_argv = [
+        LC2C_CP.as_ptr().cast::<u8>(),
+        LC2C_INPUT.as_ptr().cast::<u8>(),
+        LC2C_COPY.as_ptr().cast::<u8>(),
+        core::ptr::null(),
+    ];
+    let s_cp = lc2c_run(LC2C_CP, &cp_argv, None, &[]);
+    let cp_ok = s_cp == 0
+        && lc1c_file_equals(LC2C_COPY, LC2C_INPUT_DATA)
+        && lc1c_file_equals(LC2C_INPUT, LC2C_INPUT_DATA);
+    lc2c_report("CP", s_cp, cp_ok, None);
+
+    let mv_argv = [
+        LC2C_MV.as_ptr().cast::<u8>(),
+        LC2C_COPY.as_ptr().cast::<u8>(),
+        LC2C_MOVED.as_ptr().cast::<u8>(),
+        core::ptr::null(),
+    ];
+    let s_mv = lc2c_run(LC2C_MV, &mv_argv, None, &[]);
+    let mv_ok =
+        s_mv == 0 && lc1c_file_equals(LC2C_MOVED, LC2C_INPUT_DATA) && !file_present(LC2C_COPY);
+    lc2c_report("MV", s_mv, mv_ok, None);
+
+    let rm_argv = [
+        LC2C_RM.as_ptr().cast::<u8>(),
+        LC2C_MOVED.as_ptr().cast::<u8>(),
+        core::ptr::null(),
+    ];
+    let s_rm = lc2c_run(LC2C_RM, &rm_argv, None, &[]);
+    let rm_ok = s_rm == 0 && !file_present(LC2C_MOVED);
+    lc2c_report("RM", s_rm, rm_ok, None);
+
+    let s_bash = lc2c_loader_run(LC2C_BASH, LC2C_BASH_SCRIPT, None, &[]);
+    let bash_ok = s_bash == 0 && lc1c_file_equals(LC2C_BASH_OUT, b"lc2c-42\n");
+    lc2c_report("BASH", s_bash, bash_ok, Some(LC2C_BASH_OUT));
+
+    let py_env: [*const u8; 4] = [
+        LC2C_PY_ENV_HOME.as_ptr().cast::<u8>(),
+        LC2C_PY_ENV_NO_PYC.as_ptr().cast::<u8>(),
+        LC2C_PY_ENV_PATH.as_ptr().cast::<u8>(),
+        core::ptr::null(),
+    ];
+    let s_py = lc2c_loader_run(LC2C_PYTHON, LC2C_PY_CODE, Some(LC2C_PY_OUT), &py_env);
+    let py_ok = s_py == 0 && lc1c_file_equals(LC2C_PY_OUT, b"LC2C-PY 12 {\"k\": 10} 1\n");
+    lc2c_report("PY", s_py, py_ok, Some(LC2C_PY_OUT));
+
+    let all_ok = ls_ok && cat_ok && cp_ok && mv_ok && rm_ok && bash_ok && py_ok;
+    if all_ok {
+        println("[COMPAT] LC2C PASS: coreutils bash python3");
+    } else {
+        println("[COMPAT] LC2C FAIL");
     }
 }
 

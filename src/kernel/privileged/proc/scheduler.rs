@@ -497,6 +497,14 @@ struct PlacementOutcome {
     landed: bool,
     /// 唤醒抢占判据 `eligible && vd_new < vd_current` 是否成立.
     need_resched: bool,
+    /// 屏障延迟投送时，占用者核的索引.
+    ///
+    /// 占用者核可能已切到 idle 并停在 `hlt`/`wfi`，不会自行再次进入
+    /// `schedule()`；仅把状态翻成 `Ready` 并交给 `reap_off_cpu` 补投，会
+    /// 让任务一直带着 `eevdf_on_cpu == true` 留在半落地状态（tick 恢复网
+    /// 也因屏障在位而不收）。调用方必须在释放 rq 锁后对此核 `resched_cpu`，
+    /// 迫使占用者核进入 `schedule()` 入口执行 `reap_off_cpu` 并补投.
+    kick_cpu: Option<u32>,
 }
 
 impl PlacementOutcome {
@@ -504,7 +512,17 @@ impl PlacementOutcome {
     const FAILED: Self = Self {
         landed: false,
         need_resched: false,
+        kick_cpu: None,
     };
+
+    /// 搬定已完成 (已入树或经屏障延迟投送).
+    const fn delivered(need_resched: bool) -> Self {
+        Self {
+            landed: true,
+            need_resched,
+            kick_cpu: None,
+        }
+    }
 }
 
 /// 全局调度器 — 持有 PWM 级 CPU 带宽配额表与进程数上限表, 并跟踪初始化状态。
@@ -1133,10 +1151,7 @@ impl Scheduler {
             dst.note_wakeup();
         }
         claim.commit(dst_cpu);
-        PlacementOutcome {
-            landed: true,
-            need_resched,
-        }
+        PlacementOutcome::delivered(need_resched)
     }
 
     /// P-21 投送屏障闸门: `Process::eevdf_on_cpu` 在位 ⇒ 该任务正占用某个核 (其
@@ -1196,14 +1211,45 @@ impl Scheduler {
         });
         match still_on_cpu {
             // 屏障仍在位: 已在本临界区把状态翻成 Ready, 落地交占用者核 reap 补投.
+            // 同时找出占用者核，令调用方在锁外踢它一次：它可能正停在 idle
+            // 的 hlt/wfi 上，不会主动进入 schedule() 来 reap 这次补投.
             Some(true) => Some(PlacementOutcome {
                 landed: true,
                 need_resched: false,
+                kick_cpu: Self::on_cpu_owner(pid),
             }),
             // 屏障已在本快照之后被清除: 由调用方把任务投进目的核的树.
             Some(false) => None,
             // pid 已从进程表消失: 无权投送, 认领凭证 Drop 自动回滚归属.
             None => Some(PlacementOutcome::FAILED),
+        }
+    }
+
+    /// 查找 `eevdf_on_cpu` 任务的占用者核.
+    ///
+    /// 占用者要么仍是该核 `current`（`schedule()` 尚未切走），要么已写入
+    /// 该核 `prev`（上下文已切走、`reap_off_cpu` 尚未消费）。两者都查不到
+    /// 时，占用者核正处在 `reap_off_cpu` 的 `prev.swap(0)` 之后、清屏障
+    /// 之前；该路径已持有/在等进程表锁，会在本次 `place_barrier` 释放
+    /// 表锁后继续完成清位与补投，无需再发 IPI.
+    fn on_cpu_owner(pid: Pid) -> Option<u32> {
+        let online = crate::privileged::smp::get_cpu_count();
+        for cpu in 0..online {
+            let pc = per_cpu_for(cpu);
+            if pc.current.load(Ordering::SeqCst) == pid || pc.prev.load(Ordering::SeqCst) == pid {
+                return Some(cpu);
+            }
+        }
+        None
+    }
+
+    /// 屏障延迟投送后叫醒占用者核执行 `reap_off_cpu`.
+    ///
+    /// 必须在 `eevdf_place_on` 返回、rq 锁释放之后调用：`resched_cpu` 发送的
+    /// IPI 会让目标核的退出路径进入 `schedule()`，进而争用 rq 锁.
+    fn kick_barrier_owner(outcome: PlacementOutcome) {
+        if let Some(cpu) = outcome.kick_cpu {
+            crate::privileged::proc::cpu_queue::resched_cpu(cpu);
         }
     }
 
@@ -2337,6 +2383,7 @@ impl Scheduler {
                     crate::privileged::smp::get_current_cpu(),
                     PlacementKind::Wake,
                 );
+                Self::kick_barrier_owner(outcome);
                 if !outcome.landed {
                     return;
                 }
@@ -2651,7 +2698,8 @@ impl Scheduler {
         // 搬定结果不在这里分支: 新子进程尚未入过队, 失败只可能是"它已被别的路径
         // 放上了某个队列" (幂等) 或任务已终 —— 两种情形下目标核仍需一次重调度提名,
         // 多发一个 IPI 无代价, 少了 IPI 则会拖到下一轮 tick.
-        Self::eevdf_enqueue_to(pid, target, PlacementKind::Wake);
+        let outcome = Self::eevdf_enqueue_to(pid, target, PlacementKind::Wake);
+        Self::kick_barrier_owner(outcome);
         if target != this_cpu {
             // 有界诊断 (仅前若干次): 供 `-smp 2` 验证观测跨核投送.
             static MIGRATE_LOG: AtomicU64 = AtomicU64::new(0);
@@ -3042,6 +3090,7 @@ impl Scheduler {
         let dst_cpu = crate::privileged::smp::get_current_cpu();
         for &pid in &orphans[..orphan_count] {
             let outcome = Self::eevdf_place_on(pid, dst_cpu, PlacementKind::Requeue);
+            Self::kick_barrier_owner(outcome);
             if outcome.landed
                 && ORPHAN_RECOVERED.fetch_add(1, Ordering::Relaxed) < ORPHAN_REPORT_BUDGET
             {

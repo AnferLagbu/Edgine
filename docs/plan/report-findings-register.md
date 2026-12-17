@@ -129,13 +129,13 @@ D7 系列 14 份 + `t7` + `k08` + `mm-m4` + `mm-frame-ownership` + `elf-load-rea
 | 6 | `comment-promise-inventory.md` §二、§三–§七 | 142 条 `SIMPLIFIED` 三段缺失；承诺/缺口注释无机器索引；清单 A–E | R3-1 | `check_comment_promises.py` 建索引；138 条 / 55 行缺口入册；10 处高风险补第三段；61 条未三段冻结为基线，新增即红 |
 | 7 | `codebase-entropy-and-ai-maintenance-assessment.md` §3.3、§4.2、§4.6 | 公开面零引用、模板化 SAFETY/陈旧路径、假装成功的错误处理 | R3-1、R3-2、R3-3、R3-5 | 零引用 INFO 395 项按 R3-2 保留/不删；注释索引与路径检查入 R3-1/R3-5；`let _ =` effectful 丢弃按 R3-3 基线冻结 |
 | 8 | `hardcoded-capacity-limits-assessment.md` §二–§四、§八 | A 类文件名 `.min()` 静默截断；B 类 fd/mount/`/dev`/socket 容量过紧；C 类 4 组同名常量多值 | `R4-2-D1` | 0.1 不做批量扩容或常量重命名；发布说明不宣称“无限容量”；真实应用撞上截断/容量失败时按 D1 触发 |
-| 9 | `simplified-implementations-stability-assessment.md` §二、§三、§五 | Page Cache 64 桶 × 16 条；Swap 4096 槽 + 256 项 LRU；无 DMA zone/IOMMU 前提 | R1-5；`R4-2-D2` | DMA/IOMMU 按 SEC-4 降级宣称；page cache/swap 容量不在 0.1 扩容、不宣称性能容量，按 D2 触发 |
+| 9 | `simplified-implementations-stability-assessment.md` §二、§三、§五 | Page Cache 64 桶 × 16 条；Swap 4096 槽 + 256 项 LRU；无 DMA zone/IOMMU 前提 | R1-5；`R4-2-D2` | DMA/IOMMU 按 SEC-4 降级宣称；page cache 已按 `R4-2-D2` 触发条件由 LC-2-c 真实 Python 载荷触发扩容（128 桶 × 64 条 = 8192 页/32 MiB），swap 容量仍保持债务、不宣称性能容量 |
 | 10 | `zero-ref-pub-fn-disposition-verdict.md` 读数基线、丙路线、裁定 | 442 项零引用 `pub fn` 是“已实现未接线”，不是可批量删除垃圾；降可见性不降 INFO，零引用 `pub(crate)` 触发 dead_code | R3-2 | 当前 INFO 395 / HIGH 0 / CRITICAL 0；四态结论为接线 0、保留 395、删除 0、降级 0；台账 446→395 且 matched 395 / stale 0 / missing 0 |
 
 ### 4.1 新增承接条目（不阻塞 0.1）
 
 - **`R4-2-D1` 容量上限债务**：来源 `hardcoded-capacity-limits-assessment.md` §二 A 类 / §三 B 类 / §四 C 类。0.1 不做批量扩容、不统一重命名同名常量；验收只要求已宣称路径的容量失败闭合（`ENOSPC`/`EMFILE`/`ENAMETOOLONG` 不被静默吞掉）。触发：真实外部应用出现文件名静默截断、fd/挂载点/`/dev`/socket 容量失败，或 0.2 容量治理立项。 **状态**：债务（不阻塞 0.1，触发即立 0.2 条目）。
-- **`R4-2-D2` 简化实现容量债务**：来源 `simplified-implementations-stability-assessment.md` §二 Page Cache 64 × 16、§三 Swap 4096 槽 + 256 项 LRU。0.1 不扩容、不宣称 page cache/swap 的容量或性能；两者失败闭合语义保留。触发：编译/解压/大文件拷贝撞破 page cache，或 swap 压力测试出现可复现容量失败；届时按报告方案单独立项。 **状态**：债务（不阻塞 0.1，触发即立 0.2 条目）。
+- **`R4-2-D2` 简化实现容量债务**：来源 `simplified-implementations-stability-assessment.md` §二 Page Cache 64 × 16、§三 Swap 4096 槽 + 256 项 LRU。page cache 部分已由 LC-2-c 的 `python3.13` 真实载荷触发（单文件约 6.6 MiB 加 loader/glibc/库超过旧 1024 页/4 MiB 几何，缺页返回 OOM），已按触发即立项口径扩容为 128 桶 × 64 条 = 8192 页/32 MiB 上限，并在 LC-2-c 双架构 QEMU 与宿主契约测试中锁定；swap 4096 槽 + 256 项 LRU 仍为债务，不宣称容量或性能，失败闭合语义保留。触发：swap 压力测试出现可复现容量失败或大文件/解压继续撞破 32 MiB page cache；届时按报告方案单独立项。 **状态**：page cache 部分已收口（LC-2-c）；swap 部分仍为债务（不阻塞 0.1，触发即立 0.2 条目）。
 - **`R4-2-D3` panic 全量棘轮债务**：来源 `panic-reachability-assessment.md` §三、§五。R1-5 只收口 0.1 对外承诺相关的已识别路径（SEC-2 结构锁、SEC-3 非 panic 句柄、release `overflow-checks`）；报告要求的全量 AST 棘轮与“新增 panic 源即红”未在 0.1 落地，0.1 不宣称“无 panic”。触发：0.2 立项或出现新的用户态可达 panic；落地时必须带阳性样本，避免再出现“检查从未可能触发”的假绿腿。 **状态**：债务（不阻塞 0.1，触发即立 0.2 条目）。
 
 ## 维护规则

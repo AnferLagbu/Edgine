@@ -77,6 +77,45 @@ fn pmm_buddy_merge_after_free() {
     pmm.free_pages(b, ORDER9_PAGES);
 }
 
+/// 超过 buddy 最大块 (2MB) 的连续分配必须 fail-closed, 不得截断成 2MB 交差.
+///
+/// 判别力: 旧实现经策略 `count_to_order` 把 513+ 页截断为 order-9, 返回仅 512 页
+/// 的块却让调用方按请求大小使用 —— LC-2-c 盘上安装 6.8MB Python ELF 时
+/// `GlobalAlloc` 拿到 2MB 块按 6.8MB 清零, 写穿相邻物理页覆盖 `SOCKET_STORAGE`,
+/// 触发 DHCP 掉配置与 `socket_egress` #GP.
+#[test]
+fn pmm_alloc_pages_over_max_order_fails_closed() {
+    let pmm = setup_pmm(0);
+    let free_before = pmm.get_free_pages();
+    assert!(
+        pmm.alloc_pages(ORDER9_PAGES + 1).is_none(),
+        "超过 buddy 最大块的请求必须返回 None"
+    );
+    assert_eq!(
+        pmm.get_free_pages(),
+        free_before,
+        "拒绝超限分配不得改变空闲页数"
+    );
+    // 拒绝后池状态未损坏: 最大块仍可分配并正常归还
+    let blk = pmm
+        .alloc_pages(ORDER9_PAGES)
+        .expect("超限拒绝后仍应能分配 order-9 块");
+    pmm.free_pages(blk, ORDER9_PAGES);
+    assert_eq!(pmm.get_free_pages(), free_before);
+
+    // 超限归还不做部分释放 (避免只归还 2MB 把剩余页漏在已分配态)
+    let blk = pmm.alloc_pages(ORDER9_PAGES).expect("再次分配 order-9");
+    let after_alloc = pmm.get_free_pages();
+    pmm.free_pages(blk, ORDER9_PAGES + 1);
+    assert_eq!(
+        pmm.get_free_pages(),
+        after_alloc,
+        "超限 free_pages 必须整体拒绝, 不得释放 2MB 子块"
+    );
+    pmm.free_pages(blk, ORDER9_PAGES);
+    assert_eq!(pmm.get_free_pages(), free_before);
+}
+
 #[test]
 fn pmm_reserve_after_kernel_respected() {
     // init_bitmap 预留 4MB: 分配不得落入 [KERNEL_END, KERNEL_END+4MB)

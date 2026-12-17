@@ -244,6 +244,48 @@ pub struct EgfsSpa {
 
 // SAFETY (Framekernel P2.2.2): EgfsSpa 全部字段 (Mutex<T>, Atomic*, Vec) 自动 Send + Sync。
 
+/// 把 `buf` 按 512 字节扇区写入，尾部不足 `need` 的部分补零.
+///
+/// `need` 必须是 512 的倍数。完整扇区直接借用 `buf` 下发；只有最后一个不完整
+/// 扇区及 4K 对齐补零尾部使用 512 字节栈缓冲，**不分配与文件等大的 padded**.
+/// 这样大文件写入不依赖超过 buddy 最大连续块 (2MB) 的堆分配.
+fn write_padded_sectors<F>(base_sector: u64, buf: &[u8], need: usize, mut write: F) -> i32
+where
+    F: FnMut(u64, u32, &[u8]) -> i32,
+{
+    if !need.is_multiple_of(512) {
+        return KernelError::InvalidArgument.as_i32();
+    }
+    let data_bytes = buf.len().min(need);
+    let full_sectors = data_bytes / 512;
+    if full_sectors > 0 {
+        let full_bytes = full_sectors * 512;
+        let rc = write(
+            base_sector,
+            crate::functions::intcast::low_u32_from_usize(full_sectors),
+            &buf[..full_bytes],
+        );
+        if rc != 0 {
+            return rc;
+        }
+    }
+    let mut written = full_sectors * 512;
+    while written < need {
+        let mut sector_buf = [0u8; 512];
+        let avail = data_bytes.saturating_sub(written).min(512);
+        if avail > 0 {
+            sector_buf[..avail].copy_from_slice(&buf[written..written + avail]);
+        }
+        let sector = base_sector + (written / 512) as u64;
+        let rc = write(sector, 1, &sector_buf);
+        if rc != 0 {
+            return rc;
+        }
+        written += 512;
+    }
+    0
+}
+
 impl EgfsSpa {
     /// 构造未初始化的空池: 状态 Uninit, 计数与时间戳归零.
     #[must_use]
@@ -571,16 +613,15 @@ impl EgfsSpa {
                     let count = dva.asize.div_ceil(512);
                     // 块设备按整扇区写: 逻辑长度不是 512 倍数时补零到块物理尺寸,
                     // 否则 write_sectors 的缓冲区下界校验会拒写 (数据丢失级).
+                    // 完整扇区直接引用 buf; 仅尾部 (最多一个 4K 块) 用 512 字节栈缓冲补零,
+                    // 不为整个文件分配 padded —— LC-2-c 真实 Python ELF 6.8MB 会请求
+                    // >2MB 的 GlobalAlloc 连续物理块, 超出 buddy MAX_BUDDY_ORDER(2MB)
+                    // 上限, 旧路径分配被截断后按 6.8MB 清零写穿相邻物理页 (包括
+                    // SOCKET_STORAGE), 表现为 DHCP 掉配置 + socket_egress #GP.
                     let need = crate::functions::intcast::usize_from_u64(u64::from(count) * 512);
-                    let mut padded = Vec::new();
-                    let payload: &[u8] = if buf.len() >= need {
-                        buf
-                    } else {
-                        padded.resize(need, 0);
-                        padded[..buf.len()].copy_from_slice(buf);
-                        &padded
-                    };
-                    let result = vdev.write_sectors(sector, count, payload);
+                    let result = write_padded_sectors(sector, buf, need, |sec, cnt, data| {
+                        vdev.write_sectors(sec, cnt, data)
+                    });
                     if result != 0 {
                         return result;
                     }
@@ -759,5 +800,47 @@ mod tests {
         let mut ub = EgfsUberblock::null();
         ub.magic = 0xDEADBEEF;
         assert!(!ub.is_valid(), "wrong magic should be invalid");
+    }
+
+    /// 尾部不足/4K 对齐补零只走 512B 缓冲，且完整扇区原样下发、扇区号连续.
+    #[test]
+    fn test_write_padded_sectors_tail_zero_fill() {
+        let buf: Vec<u8> = (0..4097).map(|i| (i % 251) as u8).collect();
+        let mut writes = Vec::new();
+        let mut collected = Vec::new();
+        let rc = write_padded_sectors(10, &buf, 8192, |sec, count, data| {
+            assert_eq!(data.len(), count as usize * 512);
+            writes.push((sec, count, data.len()));
+            collected.extend_from_slice(data);
+            0
+        });
+        assert_eq!(rc, 0);
+        assert_eq!(writes[0], (10, 8, 4096), "完整扇区应一次直传");
+        assert_eq!(
+            writes.len(),
+            9,
+            "4097B 在 8192B 物理块内 = 1 整段 + 8 尾扇区"
+        );
+        let mut expect_sector = 10u64;
+        for (sec, count, _) in &writes {
+            assert_eq!(*sec, expect_sector);
+            expect_sector += u64::from(*count);
+        }
+        assert_eq!(collected.len(), 8192);
+        assert_eq!(&collected[..4097], &buf[..]);
+        assert!(collected[4097..].iter().all(|&b| b == 0), "尾部应补零");
+    }
+
+    /// 恰好整块长度时只下发一次，不进入尾扇区循环.
+    #[test]
+    fn test_write_padded_sectors_exact_block() {
+        let buf: Vec<u8> = core::iter::repeat_n(0x5A, 8192).collect();
+        let mut writes = Vec::new();
+        let rc = write_padded_sectors(0, &buf, 8192, |sec, count, data| {
+            writes.push((sec, count, data.len()));
+            0
+        });
+        assert_eq!(rc, 0);
+        assert_eq!(writes, alloc::vec![(0, 16, 8192)]);
     }
 }

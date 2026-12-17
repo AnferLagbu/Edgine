@@ -88,8 +88,8 @@
 - **LC-2：glibc 兼容深度**
   - 描述：静态 glibc、dlopen 广度、多库/loader 搜索链、小型用户态四项。
   - 方案：顺序 `LC-2-a` 静态 glibc → `LC-2-b` dlopen 广度 → `LC-2-d` 多库/cache → `LC-2-c` coreutils/bash/python3 小型用户态；不把“hello 通过”当应用面。
-  - 状态：[~]
-  - 详情：`LC-2-a`、`LC-2-b` 与 `LC-2-d` 已收口（`LC-2-b`：双架构 glibc dlopen 五场景 `RTLD_GLOBAL`/构造析构/TLS 卸载/缺失依赖/互相引用；`LC-2-d`：双架构默认路径/`libm`/`libz`/多级 NEEDED/`RUNPATH`/`RPATH`/`LD_LIBRARY_PATH`/`ld.so.cache` 与 loader `--inhibit-cache` 正反对照；均经真实 QEMU 负控制、宿主测试与七门槛全绿；详见 [linux-compat-maintenance.md](./linux-compat-maintenance.md)）；`LC-2-c` 待开。
+  - 状态：[X]
+  - 详情：`LC-2-a`、`LC-2-b`、`LC-2-c` 与 `LC-2-d` 四项均已收口（`LC-2-b`：双架构 glibc dlopen 五场景 `RTLD_GLOBAL`/构造析构/TLS 卸载/缺失依赖/互相引用；`LC-2-c`：双架构 Debian trixie coreutils 五件 + `bash -c` + `python3.13 -c` 最小 stdlib 任务，配套修复 uaccess 按需补页、statx 类型位、page cache 与 ramfs 容量；`LC-2-d`：双架构默认路径/`libm`/`libz`/多级 NEEDED/`RUNPATH`/`RPATH`/`LD_LIBRARY_PATH`/`ld.so.cache` 与 loader `--inhibit-cache` 正反对照；均经真实 QEMU 负控制、宿主测试与七门槛全绿；详见 [linux-compat-maintenance.md](./linux-compat-maintenance.md)）。
 
 - **LC-3：平台 ABI 深度**
   - 描述：VDSO/hwcaps、clone3 高级字段、扩展 rseq、匿名共享内存。

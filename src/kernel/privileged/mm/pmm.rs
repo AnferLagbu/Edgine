@@ -2512,6 +2512,20 @@ impl PhysicalMemoryManager {
         }
         let order = count_to_order(count);
         let npages = 1usize << order as usize;
+        // fail-closed: buddy 最大阶受 `MAX_BUDDY_ORDER` 限制, 策略 `count_to_order`
+        // 对超界请求会截断到该阶. 若截断后的块小于请求页数, 绝不能按请求大小把
+        // 它交给调用方 —— 否则调用方按 `count` 写会覆盖相邻物理页 (LC-2-c python
+        // 6.8MB 全文件写触发: GlobalAlloc 拿到 2MB 块却按 6.8MB 清零, 覆写
+        // SOCKET_STORAGE → socket 判别值损坏 → socket_egress #GP).
+        if npages < count {
+            klog_pmm!(
+                "[PMM] alloc_pages denied: count={} exceeds buddy max block {} pages",
+                count,
+                npages
+            );
+            self.failed_allocs.fetch_add(1, Ordering::Relaxed);
+            return None;
+        }
 
         // T-02: 分配前策略决策
         // buddy 就绪后使用缓存的 free_pages 统计值, 避免每次分配都遍历 bitmap;
@@ -2583,6 +2597,16 @@ impl PhysicalMemoryManager {
         }
         let order = count_to_order(count);
         let npages = 1usize << order as usize;
+        // 与 `alloc_pages` 同契约: 超过 buddy 最大块的请求/归还都不做部分处理,
+        // 否则只归还 2MB 会把剩余页永久漏在已分配态, 或把未经本路径分配的块交回.
+        if npages < count {
+            klog_pmm!(
+                "[PMM] free_pages rejected: count={} exceeds buddy max block {} pages",
+                count,
+                npages
+            );
+            return;
+        }
         let flags = self.acquire_lock();
         if order == 0 {
             // 单页路径与 free_page 同语义: 计数归零才归还

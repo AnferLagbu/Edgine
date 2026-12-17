@@ -126,9 +126,15 @@ impl PageCacheEntry {
 // ============================================================================
 
 /// 哈希桶数量 (2 的幂)
-const PCACHE_HASH_BUCKETS: usize = 64;
+///
+/// 容量债务 R4-2-D2 的触发项: LC-2-c 真实 Python 3.13 可执行体 ~6.6 MiB
+/// (约 1700 页) 加 glibc/扩展库一次映射超过 2500 页; 旧几何 64×16=1024 页
+/// (4 MiB) 在缺页装载中必撞桶满, `handle_file_fault` 返回 `Oom` 并让用户态
+/// 在合法代码页上取指 #PF 终止. 扩为 128×64=8192 页 (32 MiB 上限) 留足
+/// 多进程/多库同驻余量; 其余 fail-closed 与引用计数契约不变.
+const PCACHE_HASH_BUCKETS: usize = 128;
 /// 每桶最大条目数
-const PCACHE_BUCKET_CAPACITY: usize = 16;
+const PCACHE_BUCKET_CAPACITY: usize = 64;
 
 struct PageCacheBucket {
     entries: [PageCacheEntry; PCACHE_BUCKET_CAPACITY],
@@ -138,24 +144,7 @@ struct PageCacheBucket {
 impl PageCacheBucket {
     const fn new() -> Self {
         Self {
-            entries: [
-                PageCacheEntry::empty(),
-                PageCacheEntry::empty(),
-                PageCacheEntry::empty(),
-                PageCacheEntry::empty(),
-                PageCacheEntry::empty(),
-                PageCacheEntry::empty(),
-                PageCacheEntry::empty(),
-                PageCacheEntry::empty(),
-                PageCacheEntry::empty(),
-                PageCacheEntry::empty(),
-                PageCacheEntry::empty(),
-                PageCacheEntry::empty(),
-                PageCacheEntry::empty(),
-                PageCacheEntry::empty(),
-                PageCacheEntry::empty(),
-                PageCacheEntry::empty(),
-            ],
+            entries: [const { PageCacheEntry::empty() }; PCACHE_BUCKET_CAPACITY],
             count: 0,
         }
     }

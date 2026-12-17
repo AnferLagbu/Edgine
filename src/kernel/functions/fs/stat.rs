@@ -100,14 +100,19 @@ const S_IFDIR: u32 = 0o040_000;
 const S_IFCHR: u32 = 0o020_000;
 const S_IFLNK: u32 = 0o120_000;
 
-fn linux_stat_from_vfs(s: &VfsStat) -> LinuxStat {
+/// 组装 Linux `st_mode` (文件类型位 | 权限位), 供 `stat` 与 `statx` 共用.
+fn linux_mode_from_vfs(s: &VfsStat) -> u32 {
     let type_bits = match VfsFileType::from_u8(s.file_type) {
         Some(VfsFileType::Dir) => S_IFDIR,
         Some(VfsFileType::Dev) => S_IFCHR,
         Some(VfsFileType::Symlink) => S_IFLNK,
         _ => S_IFREG,
     };
-    let mode = type_bits | (u32::from(s.perm) & !S_IFMT);
+    type_bits | (u32::from(s.perm) & !S_IFMT)
+}
+
+fn linux_stat_from_vfs(s: &VfsStat) -> LinuxStat {
+    let mode = linux_mode_from_vfs(s);
     let size = i64::from(s.size);
     let blocks = (size + 511) / 512;
 
@@ -370,8 +375,9 @@ impl Statx {
             nlink: 1,
             uid: s.uid,
             gid: s.gid,
-            // SIMPLIFIED: 透传 VfsStat.mode (含类型/权限位, 语义随 VFS); 影响面 = 模式位随 VFS 透传; 触发条件 = VFS 模式语义变更时
-            mode: s.mode,
+            // VfsStat.mode 只带权限位, 与 `stat(2)` 一样必须补上 S_IFMT 类型位:
+            // glibc `ls` 走 statx 判目录, 缺 S_IFDIR 会把目录当普通文件打印操作数.
+            mode: u16::try_from(linux_mode_from_vfs(s)).unwrap_or(u16::MAX),
             spare0: [0],
             ino: u64::from(s.node_id),
             size: u64::from(s.size),
@@ -522,5 +528,29 @@ mod tests {
         assert_eq!(stat.st_atim.tv_sec, 1);
         assert_eq!(stat.st_mtim.tv_sec, 2);
         assert_eq!(stat.st_ctim.tv_sec, 3);
+    }
+
+    #[test]
+    fn statx_mode_carries_file_type_bits() {
+        // glibc `ls` 通过 statx 判定目录类型; VfsStat.mode 只带权限位, 若 statx
+        // 直接透传就会把目录当普通文件打印操作数 (LC-2-c 真实失败点).
+        let dir = VfsStat {
+            perm: 0o755,
+            file_type: VfsFileType::Dir.as_u8(),
+            ..VfsStat::default()
+        };
+        assert_eq!(u32::from(Statx::from_vfs_stat(&dir).mode), 0o040_755);
+        let file = VfsStat {
+            perm: 0o644,
+            file_type: VfsFileType::File.as_u8(),
+            ..VfsStat::default()
+        };
+        assert_eq!(u32::from(Statx::from_vfs_stat(&file).mode), 0o100_644);
+        let link = VfsStat {
+            perm: 0o777,
+            file_type: VfsFileType::Symlink.as_u8(),
+            ..VfsStat::default()
+        };
+        assert_eq!(u32::from(Statx::from_vfs_stat(&link).mode), 0o120_777);
     }
 }
