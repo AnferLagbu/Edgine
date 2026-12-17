@@ -135,3 +135,14 @@ boot_disk*
 !scripts/fixtures/dynamic-glibc-aarch64/libdlprobe.so
 !scripts/fixtures/dynamic-musl-x86_64/libdlprobe.so
 !scripts/fixtures/dynamic-musl-aarch64/libdlprobe.so
+
+# ===== LC-1-d fixture 多级依赖链共享对象 =====
+# 与 libdlprobe.so 同理：刻意入仓的预编译测试载荷，不受 `*.so` 忽略影响。
+!scripts/fixtures/dynamic-musl-x86_64/libone.so
+!scripts/fixtures/dynamic-musl-x86_64/libtwo.so
+!scripts/fixtures/dynamic-musl-x86_64/libone_override.so
+!scripts/fixtures/dynamic-musl-x86_64/libtwo_override.so
+!scripts/fixtures/dynamic-musl-aarch64/libone.so
+!scripts/fixtures/dynamic-musl-aarch64/libtwo.so
+!scripts/fixtures/dynamic-musl-aarch64/libone_override.so
+!scripts/fixtures/dynamic-musl-aarch64/libtwo_override.so

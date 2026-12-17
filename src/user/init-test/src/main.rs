@@ -227,6 +227,8 @@ pub extern "C" fn _start() -> ! {
     probe_if_selftest!(selftest, musl_pthread_probe(););
     // LC-1-b: 真实 musl 动态 dlopen 探针 (单级 .so/符号查找/缺失符号/重装载).
     probe_if_selftest!(selftest, musl_dlopen_probe(););
+    // LC-1-d: musl 多级 NEEDED 链与 LD_LIBRARY_PATH 覆盖.
+    probe_if_selftest!(selftest, musl_chain_probe(););
     // LC-1-c: 真实 busybox 七类 applet + 独立 Lua 解释器组合路径.
     probe_if_selftest!(selftest, lc1c_applet_probe(););
     probe_if_selftest!(selftest, dyn_negative_probe(););
@@ -3355,6 +3357,72 @@ fn musl_dlopen_probe() {
         print_dec(i64::from(status));
         print(" reap=");
         print_dec(reaped);
+        print_char(b'\n');
+    }
+}
+
+/// LC-1-d: `/bin/musl_chain` 是真实 musl 动态程序，直接 `NEEDED=libone.so`
+/// （默认由 `/lib` 解析），`libone.so` 再 `NEEDED=libtwo.so`（默认由
+/// `/usr/lib` 解析）。父进程跑两腿：默认环境期望 101；注入
+/// `LD_LIBRARY_PATH=/opt/lc1d/override` 并传 `override` 参数时期望 202
+/// （只有一级、二级都从覆盖目录装载才可能得到 202）。两腿都退出 0 才打印
+/// `[MUSL] CHAIN PASS`，子程序自行打印默认/覆盖两枚 `[COMPAT]` 标记。
+const MUSL_CHAIN_PATH: &[u8] = b"/bin/musl_chain\0";
+const MUSL_CHAIN_OVERRIDE_ARG: &[u8] = b"override\0";
+const MUSL_CHAIN_OVERRIDE_ENV: &[u8] = b"LD_LIBRARY_PATH=/opt/lc1d/override\0";
+
+fn musl_chain_run(use_override: bool) -> i32 {
+    let child = fork();
+    if child == 0 {
+        let argv: [*const u8; 3] = if use_override {
+            [
+                MUSL_CHAIN_PATH.as_ptr().cast::<u8>(),
+                MUSL_CHAIN_OVERRIDE_ARG.as_ptr().cast::<u8>(),
+                core::ptr::null(),
+            ]
+        } else {
+            [
+                MUSL_CHAIN_PATH.as_ptr().cast::<u8>(),
+                core::ptr::null(),
+                core::ptr::null(),
+            ]
+        };
+        let envp: [*const u8; 2] = if use_override {
+            [
+                MUSL_CHAIN_OVERRIDE_ENV.as_ptr().cast::<u8>(),
+                core::ptr::null(),
+            ]
+        } else {
+            [core::ptr::null(), core::ptr::null()]
+        };
+        let rc = proc_exec(MUSL_CHAIN_PATH, &argv, &envp);
+        print("[MUSL] CHAIN child exec rc=");
+        print_dec(rc);
+        print_char(b'\n');
+        proc_exit(3);
+    }
+    let Ok(pid) = i32::try_from(child) else {
+        return -1;
+    };
+    let mut status = 0i32;
+    let reaped = wait_pid_status(pid, &mut status);
+    if reaped == i64::from(pid) { status } else { -1 }
+}
+
+fn musl_chain_probe() {
+    if !file_present(MUSL_CHAIN_PATH) {
+        println("[MUSL] CHAIN SKIP: no carrier");
+        return;
+    }
+    let default_status = musl_chain_run(false);
+    let override_status = musl_chain_run(true);
+    if default_status == 0 && override_status == 0 {
+        println("[MUSL] CHAIN PASS");
+    } else {
+        print("[MUSL] CHAIN FAIL: default=");
+        print_dec(i64::from(default_status));
+        print(" override=");
+        print_dec(i64::from(override_status));
         print_char(b'\n');
     }
 }

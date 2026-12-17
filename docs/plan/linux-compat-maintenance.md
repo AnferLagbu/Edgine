@@ -37,6 +37,7 @@
 | musl 静态 | Zig 0.13 外部 hello，x86_64/aarch64 均 `hello from external musl` + `[EXEC] PASS` | 双架构静态装载链路已通 |
 | musl 动态 | x86_64 `hello_dyn` + Alpine loader；aarch64 Alpine busybox 动态 PIE；均 `[DYN] PASS` | 双架构动态装载主链路已通 |
 | musl 失败路径 | `missing interp -> ENOENT`、`bad interp`、`relative interp -> ENOEXEC`、`malformed interp` 均 `NEG/FMT PASS` | 解释器缺失/畸形路径已覆盖 |
+| musl 多库 | 双架构默认链 `/lib/libone.so` → `/usr/lib/libtwo.so` 返回 101；`LD_LIBRARY_PATH=/opt/lc1d/override` 两级同时覆盖返回 202，`[COMPAT] MUSL CHAIN` 全绿 | 多级 `NEEDED` 与默认/覆盖搜索链已通 |
 | glibc x86_64 | Fedora 45 glibc 2.44：`true`、`hello`、`G2`、`TIME`、`PTHREAD`、`CLONE3`、`DLOPEN` 全绿 | 定向 ABI 探针已通 |
 | glibc aarch64 | Debian 13 glibc 2.41：同一组七个探针全绿 | 双架构 glibc 定向 ABI 已通 |
 | VDSO | `AT_SYSINFO_EHDR=0`，时间/CPU 路径全部 syscall fallback | 有意不实现，不是漏项 |
@@ -50,7 +51,6 @@
 | `epoll_wait` 正超时 | 带有限超时的事件循环立刻超时 | `timeout > 0` 直接返回 0，只有 `-1` 真阻塞 |
 | `select` ABI | `select` 的 `nfds/fd_set/timeout` 参数被按 `poll` 解释 | `SYS_SELECT` 的 dispatch 直接把 `a0/a1/a2` 传给 `poll_syscall` |
 | `pselect6` | 真实 libc 的 `select` 包装可能直接落 `ENOSYS` | 只有 `SYS_PSELECT6` 常量，dispatch 表无入口 |
-| musl pthread/dlopen | musl 真实多线程/动态插件未验收 | `LC-1-a` 已收口 pthread；`LC-1-b` 已收口单级 `.so` dlopen；真实 applet/多库仍由 `LC-1-c`/`LC-1-d` 承担 |
 | glibc 静态 | 静态 glibc 的 TLS/brk/stdio 未单独验证 | 当前 glibc 夹具全是动态链路 |
 | glibc 多库/dlopen 广度 | 只覆盖固定 loader + libc + 一个 `.so` | 无 `RTLD_GLOBAL`、构造/析构、TLS 卸载、多级 `NEEDED` |
 | glibc 真实应用 | 只有定向探针 | 无 coreutils/bash/python 级载荷 |
@@ -138,8 +138,8 @@
 - **`LC-1-d` musl 多库与 rootfs 布局**
   - 描述：构造“主程序 → 一级 `.so` → 二级 `.so`”的最小依赖链，验证 musl loader 在真实路径布局下的 `NEEDED` 解析。
   - 方案：库放在 `/lib` 与 `/usr/lib` 两个默认路径；同时测试 `LD_LIBRARY_PATH` 覆盖；不修改内核 loader 逻辑，只验证用户态 loader + VFS 的组合。
-  - 状态：[]
-  - 详情：内核侧只保证 `openat/stat/readlink/mmap/read` 语义；若失败，先判 VFS 还是 loader，不把库搜索逻辑塞进内核。
+  - 状态：[X]
+  - 详情（2026-12-17，七门槛全绿）：① 夹具：双架构 `musl_chain`、`libone.so`、`libtwo.so`、`libone_override.so`、`libtwo_override.so`；`musl_chain` 的 `PT_INTERP=/lib/ld-musl-<arch>.so.1`、`NEEDED=libc.musl-<arch>.so.1, libone.so`，`libone.so`/`libone_override.so` 同 `SONAME=libone.so` 且只 `NEEDED=libtwo.so`，`libtwo.so`/`libtwo_override.so` 同 `SONAME=libtwo.so` 且只 `NEEDED=libc.musl-<arch>.so.1`（实际调用 libc `strlen`）。默认库与覆盖副本用 `1+100=101`、`2+200=202` 的返回值区分；只覆盖一级为 102、只覆盖二级为 201，均判失败。构建脚本 `scripts/fixtures/build_musl_chain.sh` 用 Zig 0.13 的 musl 头文件/crt/lld，CI 只复制预编译产物并核对 `SHA256SUMS`。② 打包与接线：`Makefile` 增 `USER_MUSL_CHAIN`/`USER_MUSL_LIBONE`/`USER_MUSL_LIBTWO`/`USER_MUSL_LIBONE_OVERRIDE`/`USER_MUSL_LIBTWO_OVERRIDE` 并接入 `DYN_CPIO_DEPS`；`make_initramfs_cpio.py` 归档 `bin/musl_chain`、`/lib/libone.so`、`/usr/lib/libtwo.so`、`/opt/lc1d/override/{libone,libtwo}.so` 及 `usr`/`usr/lib`/`opt/lc1d/override` 目录；init 新增 `musl_chain_probe()` 两腿独立 `fork/exec`：默认环境期望 101，覆盖腿注入 `LD_LIBRARY_PATH=/opt/lc1d/override` 并传 `override` 期望 202，子进程分别打印 `[COMPAT] MUSL CHAIN default|override PASS`，父进程按两腿 `wstatus==0` 打印 `[MUSL] CHAIN PASS`。③ 门禁：`qemu_boot_test.sh` 双架构 fail-closed 要求两条 `[COMPAT]` PASS 与 `[MUSL] CHAIN PASS` 同时出现，任一 `[COMPAT] MUSL CHAIN FAIL` / `[MUSL] CHAIN FAIL` 即红；宿主测试 `host-tests/tests/musl_chain_lc1d_test.rs` 2 例（解析双架构 ELF64 的 `PT_INTERP`/`NEEDED`/`SONAME` 与 `SHA256SUMS`；锁定 cpio 条目与双架构门禁标记计数）。④ 负控制（宿主 qemu-user）：删 `/usr/lib/libtwo.so` 时 loader 报 `Error loading shared library libtwo.so` rc=127；覆盖目录只放一级库时得到 102（期望 202）并打印 `[COMPAT] MUSL CHAIN FAIL` rc=1，证明 202 必须来自两级都命中覆盖目录。⑤ 内核零改动：现有 VFS `openat/stat/mmap/read` 与 Alpine musl loader 的 `/lib`、`/usr/lib`、`LD_LIBRARY_PATH` 搜索链直接通过；搜索逻辑留在用户态加载器，不塞进内核。⑥ 验证：`./ci/build.sh all` 6/0；`ci/audit.sh full` RC=0（145 ✓ / 0 ✗、审计腿 19/19、P-49 11/11、未执行 0、QEMU 2/2、P-62 feature 4/4）；`make test-host` 269 binary / 1,926 passed；`./scripts/qemu_boot_test.sh all` 2/2；`make test-kernel-host` 1,656 passed；`make -f Makefile.ci ci-rustdoc` 双架构 exit 0；文档检查全通过。边界：只验证 musl 默认两路径与 `LD_LIBRARY_PATH`；`/etc/ld-musl-*.path`、RPATH/RUNPATH、glibc `/etc/ld.so.cache` 等留给 `LC-2-d`；initramfs 不支持 symlink，仍以同字节副本落盘。
 
 ### 3.3 `LC-2` glibc 兼容深度
 

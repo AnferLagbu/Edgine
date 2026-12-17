@@ -82,7 +82,8 @@
 - **LC-1：musl 真实应用**
   - 描述：pthread、dlopen、Alpine 多 applet、多库/rootfs 布局四项。
   - 方案：先 `LC-1-a` pthread 与 `LC-1-b` dlopen，再 `LC-1-c`/`LC-1-d`；夹具预编译、记录来源/哈希；每项 x86_64 先绿，再 aarch64；串口 `[COMPAT]` fail-closed。
-  - 状态：[]
+  - 状态：[X]
+  - 详情：`LC-1-a`..`LC-1-d` 四项均已收口，双架构 QEMU 与七门槛全绿；详见 [linux-compat-maintenance.md](./linux-compat-maintenance.md)。
 
 - **LC-2：glibc 兼容深度**
   - 描述：静态 glibc、dlopen 广度、多库/loader 搜索链、小型用户态四项。
@@ -328,3 +329,8 @@
   - 描述：真实 busybox 七 applet 与独立动态 Lua 的组合路径，承接 LC-1-a/LC-1-b 的 musl 基线。
   - 方案：预编译双架构 busybox/Lua 并记录哈希；init 逐 applet `fork/exec`、输出落文件后做内容断言；每个程序独立打 `[COMPAT] APP <name> PASS`；修掉 getdents64 编号/ABI、stat errno、open mode、ramfs 容量与目录偏移语义。
   - 状态：[X]（双架构 QEMU LC-1-c 8/8、RC=0；七门槛全绿，详见 LC-1-c 详情）
+
+- **F-8：LC-1-d**
+  - 描述：musl 多级 `NEEDED` 链与 `LD_LIBRARY_PATH` 覆盖，承接 LC-1-c 的真实应用矩阵并闭合 LC-1。
+  - 方案：双架构预编译主程序 + `libone.so` + `libtwo.so` 与同 SONAME 覆盖副本并记录哈希；默认库分放 `/lib` 与 `/usr/lib`，覆盖副本放 `/opt/lc1d/override`；init 两腿分别断言默认 101 与覆盖 202；QEMU 双架构 fail-closed；不改内核 loader。
+  - 状态：[X]（双架构 QEMU 与七门槛均绿；宿主 ELF/门禁锁 `musl_chain_lc1d_test.rs` 2 例）

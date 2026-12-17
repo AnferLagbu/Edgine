@@ -61,3 +61,19 @@ applet 单独打印 `[COMPAT] APP <name> PASS`。
 的 musl 头文件/crt 构建，链接本目录的上游 `libc.musl-aarch64.so.1`；只保留
 `NEEDED=libc.musl-aarch64.so.1`。上游 tarball 与 SHA256 见 x86_64 同目录说明
 （`7d5ea1b9...`）。预编译夹具复制进 initramfs，CI 不联网。
+
+## LC-1-d：musl 多级 NEEDED 链与 LD_LIBRARY_PATH
+
+`musl_chain` 是真实 musl 动态程序，`PT_INTERP=/lib/ld-musl-aarch64.so.1`，
+直接 `NEEDED=libc.musl-aarch64.so.1, libone.so`。`libone.so`（SONAME `libone.so`）
+只 `NEEDED=libtwo.so`；`libtwo.so`（SONAME `libtwo.so`）只 `NEEDED=libc.musl-aarch64.so.1`
+并调用 libc `strlen`。initramfs 布局为 `/lib/libone.so` 与 `/usr/lib/libtwo.so`，
+主程序按默认两级合计返回 101。
+
+`libone_override.so` / `libtwo_override.so` 与默认库同 SONAME，合计返回 202；
+initramfs 将其放在 `/opt/lc1d/override/`，父进程注入
+`LD_LIBRARY_PATH=/opt/lc1d/override` 后运行 `musl_chain override`，只有一级与二级
+都命中覆盖目录才得到 202（只覆盖一级为 102，只覆盖二级为 201，均判失败）。
+
+构建方式见 `scripts/fixtures/build_musl_chain.sh`（Zig 0.13 的 musl 头文件/crt/lld，
+不把 Zig 或构建期网络带入 CI）；预编译产物与哈希见同目录 `SHA256SUMS`。

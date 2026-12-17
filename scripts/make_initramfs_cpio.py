@@ -134,6 +134,13 @@ ARCHIVE_LAYOUT: tuple[tuple[str, str, str], ...] = (
     # LC-1-c: 真实 busybox applet 组与独立 Lua 解释器.
     ("bin/busybox", "file", "busybox.bin"),
     ("bin/lua", "file", "lua.bin"),
+    # LC-1-d: 多级 NEEDED 链（主程序 → /lib/libone.so → /usr/lib/libtwo.so）
+    # 与 LD_LIBRARY_PATH 覆盖副本（/opt/lc1d/override）。
+    ("bin/musl_chain", "file", "musl_chain.bin"),
+    ("lib/libone.so", "file", "libone-musl.so"),
+    ("usr/lib/libtwo.so", "file", "libtwo-musl.so"),
+    ("opt/lc1d/override/libone.so", "file", "libone-override-musl.so"),
+    ("opt/lc1d/override/libtwo.so", "file", "libtwo-override-musl.so"),
     # D7 G0/G1/G2/G3/G4: 真实 glibc 动态 true/hello/启动 syscall/时间路径/pthread 探针 +
     # 上游 ld-linux/libc（x86_64 专用；源缺失跳过）.
     ("bin/glibc_true", "file", "glibc_true.bin"),
@@ -144,6 +151,11 @@ ARCHIVE_LAYOUT: tuple[tuple[str, str, str], ...] = (
     ("bin/glibc_clone3", "file", "glibc_clone3.bin"),
     ("bin/glibc_dlopen", "file", "glibc_dlopen.bin"),
     ("lib", "dir", ""),
+    ("usr", "dir", ""),
+    ("usr/lib", "dir", ""),
+    ("opt", "dir", ""),
+    ("opt/lc1d", "dir", ""),
+    ("opt/lc1d/override", "dir", ""),
     ("lib/ld-musl-x86_64.so.1", "file", "ld-musl-x86_64.so.1"),
     ("lib/libc.musl-x86_64.so.1", "file", "libc.musl-x86_64.so.1"),
     ("lib/ld-musl-aarch64.so.1", "file", "ld-musl-aarch64.so.1"),

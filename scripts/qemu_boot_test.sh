@@ -872,6 +872,19 @@ if [ "$ARCH" = "all" ] || [ "$ARCH" = "x86_64" ]; then
                 warn "[x86_64] 动态 musl dlopen 探针未通过 (LC-1-b)"
                 [ "$FAIL_OK" = "0" ] && RESULT=1
             fi
+            # LC-1-d: musl 多级 NEEDED 链 + LD_LIBRARY_PATH 覆盖. 默认腿与覆盖腿
+            # 必须各自打印 COMPAT PASS，父进程打印 MUSL CHAIN PASS；缺一或任一
+            # FAIL 即阻断（默认 101、覆盖 202 由子程序精确判别）。
+            if grep -aq "\[COMPAT\] MUSL CHAIN default PASS" "$X64_LOG" \
+                && grep -aq "\[COMPAT\] MUSL CHAIN override PASS" "$X64_LOG" \
+                && grep -aq "\[MUSL\] CHAIN PASS" "$X64_LOG" \
+                && ! grep -aq "\[COMPAT\] MUSL CHAIN FAIL" "$X64_LOG" \
+                && ! grep -aq "\[MUSL\] CHAIN FAIL" "$X64_LOG"; then
+                ok "[x86_64] 动态 musl 多级 NEEDED 链与 LD_LIBRARY_PATH 覆盖通过 (LC-1-d)"
+            else
+                warn "[x86_64] 动态 musl 多级 NEEDED 链探针未通过 (LC-1-d)"
+                [ "$FAIL_OK" = "0" ] && RESULT=1
+            fi
             # LC-1-c: 七类 busybox applet + 独立动态 Lua 解释器. 每个 applet
             # 都必须独立打印 `[COMPAT] APP <name> PASS`; 缺一即 fail-closed,
             # 不接受“busybox 能启动”代替 applet 全量. 探针行走单次 write,
@@ -1228,6 +1241,17 @@ if [ "$ARCH" = "all" ] || [ "$ARCH" = "aarch64" ]; then
                 ok "[aarch64] 动态 musl dlopen/dlsym/dlclose/重装载通过 (LC-1-b)"
             else
                 warn "[aarch64] 动态 musl dlopen 探针未通过 (LC-1-b)"
+                [ "$FAIL_OK" = "0" ] && RESULT=1
+            fi
+            # LC-1-d: 与 x86_64 同口径，默认 101 + 覆盖 202 两腿都要 PASS。
+            if grep -aq "\[COMPAT\] MUSL CHAIN default PASS" "$A64_LOG" \
+                && grep -aq "\[COMPAT\] MUSL CHAIN override PASS" "$A64_LOG" \
+                && grep -aq "\[MUSL\] CHAIN PASS" "$A64_LOG" \
+                && ! grep -aq "\[COMPAT\] MUSL CHAIN FAIL" "$A64_LOG" \
+                && ! grep -aq "\[MUSL\] CHAIN FAIL" "$A64_LOG"; then
+                ok "[aarch64] 动态 musl 多级 NEEDED 链与 LD_LIBRARY_PATH 覆盖通过 (LC-1-d)"
+            else
+                warn "[aarch64] 动态 musl 多级 NEEDED 链探针未通过 (LC-1-d)"
                 [ "$FAIL_OK" = "0" ] && RESULT=1
             fi
             # LC-1-c: 与 x86_64 同口径, 七 applet + 动态 Lua 缺一即阻断.
