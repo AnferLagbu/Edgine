@@ -342,6 +342,6 @@
   - 状态：[X]（双架构 QEMU 与七门槛均绿；宿主 ELF/门禁锁 `glibc_static_lc2a_test.rs` 2 例）
 
 - **F-10：RF 根文件系统 FHS 对齐立项**
-  - 描述：登记 initramfs 与安装器的 FHS 差异，明确“测试根”与“产品根”分界；本轮只立项不改目录。
-  - 方案：先冻结目录清单，再在 A/B/C 目标布局中拍板；详见 [rootfs-fhs-alignment.md](./rootfs-fhs-alignment.md)。
-  - 状态：[X]（仅立项；RF-1..RF-5 待用户拍板后开工）
+  - 描述：登记 initramfs 与安装器的 FHS 差异，明确“测试根”与“产品根”分界；LC 线全部收口前只立项不改目录。
+  - 方案：RF 排在 LC 线（LC-1..LC-3 及 LC 线验收）全部完成之后启动；届时先冻结目录清单，再在 A/B/C 目标布局中拍板；详见 [rootfs-fhs-alignment.md](./rootfs-fhs-alignment.md)。
+  - 状态：[X]（仅立项；RF-1..RF-5 等 LC 线全部收口后开工）
