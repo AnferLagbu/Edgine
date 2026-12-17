@@ -9,6 +9,11 @@ syscall `g2`、时间路径 `time`、pthread/TLS `glibc_pthread`、clone3 高级
 LC-2-a 追加静态 glibc 探针 `glibc_static`：无 `PT_INTERP`/`PT_DYNAMIC`，不经过
 动态 loader，直接验证 TLS、`brk`、stdio 与 `getrandom` 路径。
 
+LC-2-b 扩展 `glibc_dlopen` 并追加八个无 libc 依赖的共享对象，覆盖
+`RTLD_GLOBAL` 符号提升、构造/析构顺序、`dlclose` 后 TLS 卸载、缺失依赖与两个
+共享对象互相 `DT_NEEDED`；aarch64 的新共享对象默认搜索目录为 `/lib`，由探针内
+`LC2B_LIB_DIR` 与 x86_64 保持同一源码。
+
 ## 来源与构建
 
 - `glibc_true`：Debian 13 (trixie) `coreutils 9.7-3` arm64 的 `/usr/bin/true`
@@ -31,6 +36,12 @@ LC-2-a 追加静态 glibc 探针 `glibc_static`：无 `PT_INTERP`/`PT_DYNAMIC`�
 - `libdlprobe.so`：`libdlprobe.c` 用
   `-O2 -s -fPIC -fno-stack-protector -shared -nostdlib -Wl,-soname,libdlprobe.so`
   编译，`NEEDED` 为空，导出 `probe_counter`/`probe_add`/`probe_get`
+- LC-2-b 的 `glibc_dlopen` 与八个共享对象（`libdlglobal.so`、`libdlconsumer.so`、
+  `libdlctor_dep.so`、`libdlctor.so`、`libdltls.so`、`libdlmissing.so`、
+  `libdlmutuala.so`、`libdlmutualb.so`）直接复用
+  `../dynamic-glibc-x86_64/*.c` 与 `../build_glibc_dlopen.sh` 交叉编译；主程序
+  加 `-Wl,--export-dynamic`，缺失依赖桩 `libdlmissingdep.so.1` 只在临时构建目录
+  生成，不入仓也不进 initramfs
 - 解释器：Debian 13 `/lib/ld-linux-aarch64.so.1`（glibc 2.41）
 - libc：Debian 13 `/lib/aarch64-linux-gnu/libc.so.6`（glibc 2.41）
 - `glibc_static`（LC-2-a）：直接复用 `../dynamic-glibc-x86_64/glibc_static.c`，
@@ -51,8 +62,16 @@ LC-2-a 追加静态 glibc 探针 `glibc_static`：无 `PT_INTERP`/`PT_DYNAMIC`�
 | `glibc_time` | 68,112 B | `ef84e4b1d40654eb52b5bc39e32534f8e79e175a07cae2299edc4fc634539182` |
 | `glibc_pthread` | 68,208 B | `3ec65429d31bf7a4255b5fca2813bc9fc5ce993327365d475923daf782d19ce5` |
 | `glibc_clone3` | 68,136 B | `39bf30a54ca108c5a9bd0cb044ac9f8518ac524572fbb724b397c9b65858d1a5` |
-| `glibc_dlopen` | 68,096 B | `047a745a79ba4fa5b3b6ecb6fa5ad60548c380d1719ec87a58efb094f947c13d` |
+| `glibc_dlopen` | 68,024 B | `2e76e4c115ff79eed9fcc03e0d98a19785d88d26c3fc5c6e23469a3555db4f12` |
 | `libdlprobe.so` | 66,888 B | `2cc08c905349caf322b3b8521aa3e16ed69d1884af6d658c24b15d9967aff37c` |
+| `libdlglobal.so` | 66,656 B | `c7fa50bec6e9d8a65bd4e4809e171eb899cec7a917ec7c0939eeb2c5dec8ff8f` |
+| `libdlconsumer.so` | 66,800 B | `685cf4ba896ebfec183e77b8a82ac21f0691b093cb7ccdcf93f3d1384de5a65b` |
+| `libdlctor_dep.so` | 67,104 B | `bab0f8970c892cc2e5bc99221da676715012a14ef97e2721eb40c253ee70b995` |
+| `libdlctor.so` | 67,096 B | `b66e4fd427dbd0fe562eca84c71bab396f881cd4ff100e634649f468a353ce4f` |
+| `libdltls.so` | 66,880 B | `41f61f446b68e9246c6c0db28b60e762be1c6aa948a47c2a70cb2554844665ec` |
+| `libdlmissing.so` | 66,800 B | `52cbf7adbea2ba57ac43d13984458422a2ab4476fdc509c27c38c6661922323d` |
+| `libdlmutuala.so` | 66,800 B | `acade6a2a26807827cb255f82bead83facaee691db28979a477cb2e810f4b93c` |
+| `libdlmutualb.so` | 66,800 B | `3c5134f89ca9c0b9c035b279f7ef3c69b9e9f968d1dcddc9b980dfa4e09fc6c0` |
 | `glibc_static` | 599,288 B | `93495b9e0dbcb17d5af65da9ebb6ae16f766d0a0bde4f2c0eedef48c59ccef3d` |
 | `ld-linux-aarch64.so.1` | 201,344 B | `8839358cf3489b3399256c8ad6daff5147e61023cc3dd584966dfb3eb1928035` |
 | `libc.so.6` | 1,716,616 B | `8ca3645e66bacafe8f1f0d3a1919ec2b1f3931ec99015beec432a88ec5a4704e` |
@@ -68,6 +87,14 @@ glibc_pthread: ET_DYN PIE, PT_INTERP=/lib/ld-linux-aarch64.so.1, NEEDED=libc.so.
 glibc_clone3: ET_DYN PIE, PT_INTERP=/lib/ld-linux-aarch64.so.1, NEEDED=libc.so.6
 glibc_dlopen: ET_DYN PIE, PT_INTERP=/lib/ld-linux-aarch64.so.1, NEEDED=libc.so.6
 libdlprobe.so: ET_DYN, SONAME=libdlprobe.so, NEEDED=<empty>
+libdlglobal.so: ET_DYN, SONAME=libdlglobal.so, NEEDED=<empty>
+libdlconsumer.so: ET_DYN, SONAME=libdlconsumer.so, NEEDED=<empty>, U=probe_global_value
+libdlctor_dep.so: ET_DYN, SONAME=libdlctor_dep.so, NEEDED=<empty>
+libdlctor.so: ET_DYN, SONAME=libdlctor.so, NEEDED=libdlctor_dep.so
+libdltls.so: ET_DYN, SONAME=libdltls.so, NEEDED=<empty>, TLSDESC
+libdlmissing.so: ET_DYN, SONAME=libdlmissing.so, NEEDED=libdlmissingdep.so.1
+libdlmutuala.so: ET_DYN, SONAME=libdlmutuala.so, NEEDED=libdlmutualb.so
+libdlmutualb.so: ET_DYN, SONAME=libdlmutualb.so, NEEDED=libdlmutuala.so
 glibc_static: ET_EXEC, 静态链接, PT_INTERP=<无>, PT_DYNAMIC=<无>, NEEDED=<无>
 ld-linux-aarch64.so.1: ET_DYN, BIND_NOW
 libc.so.6: ET_DYN, SONAME=libc.so.6
@@ -86,11 +113,20 @@ libc.so.6: ET_DYN, SONAME=libc.so.6
 /bin/glibc_static
 /lib/ld-linux-aarch64.so.1
 /lib/libc.so.6
+/lib/libdlglobal.so
+/lib/libdlconsumer.so
+/lib/libdlctor_dep.so
+/lib/libdlctor.so
+/lib/libdltls.so
+/lib/libdlmissing.so
+/lib/libdlmutuala.so
+/lib/libdlmutualb.so
 /lib64/libdlprobe.so
 ```
 
-aarch64 glibc 的默认库搜索路径是 `/lib`，故 libc 与 loader 同放 `/lib`；
-`glibc_dlopen` 的绝对路径 `/lib64/libdlprobe.so` 与 x86_64 保持一致。
+aarch64 glibc 的默认库搜索路径是 `/lib`，故 libc、loader 与 LC-2-b 的八个共享
+对象同放 `/lib`；`glibc_dlopen` 的 L1 绝对路径 `/lib64/libdlprobe.so` 与 x86_64
+保持一致。
 
 ## 复现
 
@@ -114,3 +150,8 @@ LC-2-a 再由 `glibc_static_probe()` 单独执行 `/bin/glibc_static`；
 `[GLIBC] PASS`/`HELLO PASS`/`G2 PASS`/`TIME PASS`/`PTHREAD PASS`/`CLONE3 PASS`/
 `DLOPEN PASS` 全部出现且无 `FAIL`；LC-2-a 还要求 `[STATIC] TLS/BRK/STDIO/GETRANDOM/PASS`
 与 `[COMPAT] GLIBC STATIC PASS`、`[GLIBC] STATIC PASS` 同时命中。
+
+LC-2-b 由同一 `/bin/glibc_dlopen` 顺序执行五个新场景，逐条断言
+`[COMPAT] GLIBC DLOPEN GLOBAL|CTOR_DTOR|TLS_UNLOAD|MISSING_DEP|MUTUAL PASS`，
+任一 `[COMPAT] GLIBC DLOPEN .* FAIL` 或 `[DLOPEN] FAIL` 即阻断；L1 原有
+`[DLOPEN] PASS` 仍须命中，不把“进程还活着”当成功。

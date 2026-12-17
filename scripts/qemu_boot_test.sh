@@ -850,6 +850,19 @@ if [ "$ARCH" = "all" ] || [ "$ARCH" = "x86_64" ]; then
                 warn "[x86_64] glibc 动态 true/hello + G2 syscall + G3 时间 + G4 pthread + C1 clone3 未通过 (D7 G0/G1/G2/G3/G4/C1)"
                 [ "$FAIL_OK" = "0" ] && RESULT=1
             fi
+            # LC-2-b: glibc dlopen 广度五场景。每个场景独立 POS 标记，
+            # 任一 COMPAT FAIL 或旧 [DLOPEN] FAIL 一律阻断.
+            if grep -aq "\[COMPAT\] GLIBC DLOPEN GLOBAL PASS" "$X64_LOG" \
+                && grep -aq "\[COMPAT\] GLIBC DLOPEN CTOR_DTOR PASS" "$X64_LOG" \
+                && grep -aq "\[COMPAT\] GLIBC DLOPEN TLS_UNLOAD PASS" "$X64_LOG" \
+                && grep -aq "\[COMPAT\] GLIBC DLOPEN MISSING_DEP PASS" "$X64_LOG" \
+                && grep -aq "\[COMPAT\] GLIBC DLOPEN MUTUAL PASS" "$X64_LOG" \
+                && ! grep -aq "\[COMPAT\] GLIBC DLOPEN .* FAIL" "$X64_LOG"; then
+                ok "[x86_64] glibc dlopen RTLD_GLOBAL/构造析构/TLS 卸载/缺失依赖/互相引用通过 (LC-2-b)"
+            else
+                warn "[x86_64] glibc dlopen 广度未通过 (LC-2-b)"
+                [ "$FAIL_OK" = "0" ] && RESULT=1
+            fi
             # LC-2-a: 静态 glibc 探针（无 PT_INTERP/PT_DYNAMIC）。必须同时看到
             # 子进程四段 PASS、静态总 PASS、COMPAT 标记与父进程 STATIC PASS；
             # 任一 STATIC/COMPAT/GLIBC STATIC FAIL 一律阻断.
@@ -1238,6 +1251,18 @@ if [ "$ARCH" = "all" ] || [ "$ARCH" = "aarch64" ]; then
                 ok "[aarch64] glibc 动态 true/hello + G2 syscall + G3 时间 + G4 pthread + C1 clone3 + L1 dlopen 通过 (D7 A1/G0/G1/G2/G3/G4/C1/L1)"
             else
                 warn "[aarch64] glibc 动态 true/hello + G2 syscall + G3 时间 + G4 pthread + C1 clone3 + L1 dlopen 未通过 (D7 A1)"
+                [ "$FAIL_OK" = "0" ] && RESULT=1
+            fi
+            # LC-2-b: glibc dlopen 广度五场景，与 x86_64 同口径 fail-closed.
+            if grep -aq "\[COMPAT\] GLIBC DLOPEN GLOBAL PASS" "$A64_LOG" \
+                && grep -aq "\[COMPAT\] GLIBC DLOPEN CTOR_DTOR PASS" "$A64_LOG" \
+                && grep -aq "\[COMPAT\] GLIBC DLOPEN TLS_UNLOAD PASS" "$A64_LOG" \
+                && grep -aq "\[COMPAT\] GLIBC DLOPEN MISSING_DEP PASS" "$A64_LOG" \
+                && grep -aq "\[COMPAT\] GLIBC DLOPEN MUTUAL PASS" "$A64_LOG" \
+                && ! grep -aq "\[COMPAT\] GLIBC DLOPEN .* FAIL" "$A64_LOG"; then
+                ok "[aarch64] glibc dlopen RTLD_GLOBAL/构造析构/TLS 卸载/缺失依赖/互相引用通过 (LC-2-b)"
+            else
+                warn "[aarch64] glibc dlopen 广度未通过 (LC-2-b)"
                 [ "$FAIL_OK" = "0" ] && RESULT=1
             fi
             # LC-2-a: 静态 glibc 探针，与 x86_64 同口径 fail-closed.

@@ -68,6 +68,19 @@ S_IFMT = 0o170_000
 PERM_DIR = 0o0755
 PERM_EXEC = 0o0755
 
+# LC-2-b: glibc dlopen 广度的八个共享对象。x86_64 loader 默认搜索 /lib64，
+# aarch64 loader 默认搜索 /lib；两套条目按架构互斥收录（见 collect_entries）。
+LC2B_GLIBC_LIBS = (
+    "libdlglobal.so",
+    "libdlconsumer.so",
+    "libdlctor_dep.so",
+    "libdlctor.so",
+    "libdltls.so",
+    "libdlmissing.so",
+    "libdlmutuala.so",
+    "libdlmutualb.so",
+)
+
 # 归档布局: (条目名, 类型, 源文件名). 顺序即归档内顺序, 固定以保证确定性.
 # 目录条目的源文件名为空串; 文件的源文件名缺失即跳过 (两架构产物集不同),
 # 唯 `init` 必需 —— 它是 PID 1 的载体, 缺了整条 initramfs 启动路径无意义.
@@ -172,6 +185,24 @@ ARCHIVE_LAYOUT: tuple[tuple[str, str, str], ...] = (
     ("lib/libc.so.6", "file", "libc.so.6"),
     # D7 L1: dlopen 探针的第二个共享对象；绝对路径 /lib64/libdlprobe.so.
     ("lib64/libdlprobe.so", "file", "libdlprobe.so"),
+    # LC-2-b: glibc dlopen 广度共享对象；x86_64 放 loader 默认搜索路径 /lib64.
+    ("lib64/libdlglobal.so", "file", "libdlglobal.so"),
+    ("lib64/libdlconsumer.so", "file", "libdlconsumer.so"),
+    ("lib64/libdlctor_dep.so", "file", "libdlctor_dep.so"),
+    ("lib64/libdlctor.so", "file", "libdlctor.so"),
+    ("lib64/libdltls.so", "file", "libdltls.so"),
+    ("lib64/libdlmissing.so", "file", "libdlmissing.so"),
+    ("lib64/libdlmutuala.so", "file", "libdlmutuala.so"),
+    ("lib64/libdlmutualb.so", "file", "libdlmutualb.so"),
+    # LC-2-b: aarch64 loader 默认搜索 /lib，依赖对象也必须同在此目录.
+    ("lib/libdlglobal.so", "file", "libdlglobal.so"),
+    ("lib/libdlconsumer.so", "file", "libdlconsumer.so"),
+    ("lib/libdlctor_dep.so", "file", "libdlctor_dep.so"),
+    ("lib/libdlctor.so", "file", "libdlctor.so"),
+    ("lib/libdltls.so", "file", "libdltls.so"),
+    ("lib/libdlmissing.so", "file", "libdlmissing.so"),
+    ("lib/libdlmutuala.so", "file", "libdlmutuala.so"),
+    ("lib/libdlmutualb.so", "file", "libdlmutualb.so"),
 )
 # 必需条目 (源文件缺失即失败)
 REQUIRED_SRC = "init.bin"
@@ -265,8 +296,10 @@ def collect_entries(
     entries: list[tuple[str, int, bytes]] = []
     skipped: list[str] = []
     other_arch_paths = {
-        "x86_64": {"lib/ld-linux-aarch64.so.1", "lib/libc.so.6"},
-        "aarch64": {"lib64/ld-linux-x86-64.so.2", "lib64/libc.so.6"},
+        "x86_64": {"lib/ld-linux-aarch64.so.1", "lib/libc.so.6"}
+        | {f"lib/{name}" for name in LC2B_GLIBC_LIBS},
+        "aarch64": {"lib64/ld-linux-x86-64.so.2", "lib64/libc.so.6"}
+        | {f"lib64/{name}" for name in LC2B_GLIBC_LIBS},
     }
     for name, kind, src in ARCHIVE_LAYOUT:
         if name in other_arch_paths.get(arch, set()):

@@ -146,3 +146,22 @@ boot_disk*
 !scripts/fixtures/dynamic-musl-aarch64/libtwo.so
 !scripts/fixtures/dynamic-musl-aarch64/libone_override.so
 !scripts/fixtures/dynamic-musl-aarch64/libtwo_override.so
+
+# ===== LC-2-b fixture dlopen 广度共享对象 =====
+# 同上：刻意入仓的预编译测试载荷，不受 `*.so` 忽略影响。
+!scripts/fixtures/dynamic-glibc-x86_64/libdlglobal.so
+!scripts/fixtures/dynamic-glibc-x86_64/libdlconsumer.so
+!scripts/fixtures/dynamic-glibc-x86_64/libdlctor_dep.so
+!scripts/fixtures/dynamic-glibc-x86_64/libdlctor.so
+!scripts/fixtures/dynamic-glibc-x86_64/libdltls.so
+!scripts/fixtures/dynamic-glibc-x86_64/libdlmissing.so
+!scripts/fixtures/dynamic-glibc-x86_64/libdlmutuala.so
+!scripts/fixtures/dynamic-glibc-x86_64/libdlmutualb.so
+!scripts/fixtures/dynamic-glibc-aarch64/libdlglobal.so
+!scripts/fixtures/dynamic-glibc-aarch64/libdlconsumer.so
+!scripts/fixtures/dynamic-glibc-aarch64/libdlctor_dep.so
+!scripts/fixtures/dynamic-glibc-aarch64/libdlctor.so
+!scripts/fixtures/dynamic-glibc-aarch64/libdltls.so
+!scripts/fixtures/dynamic-glibc-aarch64/libdlmissing.so
+!scripts/fixtures/dynamic-glibc-aarch64/libdlmutuala.so
+!scripts/fixtures/dynamic-glibc-aarch64/libdlmutualb.so
