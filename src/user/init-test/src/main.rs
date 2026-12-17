@@ -234,6 +234,8 @@ pub extern "C" fn _start() -> ! {
     probe_if_selftest!(selftest, dyn_negative_probe(););
     probe_if_selftest!(selftest, dyn_badfmt_probe(););
     probe_if_selftest!(selftest, glibc_probe(););
+    // LC-2-d: glibc 默认路径/libm+libz/多级 NEEDED/RUNPATH/RPATH/cache 搜索链.
+    probe_if_selftest!(selftest, glibc_search_probe(););
     // LC-2-a: 静态 glibc 探针（不经 loader；TLS/brk/stdio/getrandom）.
     probe_if_selftest!(selftest, glibc_static_probe(););
 
@@ -4299,6 +4301,23 @@ const GLIBC_CLONE3_PATH: &[u8] = b"/bin/glibc_clone3\0";
 const GLIBC_DLOPEN_PATH: &[u8] = b"/bin/glibc_dlopen\0";
 /// LC-2-a: 静态 glibc 探针路径（无 `PT_INTERP`/`PT_DYNAMIC`，不经动态 loader）。
 const GLIBC_STATIC_PATH: &[u8] = b"/bin/glibc_static\0";
+/// LC-2-d: 默认路径/`libm`/`libz`/多级 `NEEDED` 探针路径。
+const GLIBC_SEARCH_PATH: &[u8] = b"/bin/glibc_search\0";
+/// LC-2-d: `DT_RUNPATH` 与 `LD_LIBRARY_PATH` 优先级探针路径。
+const GLIBC_RUNPATH_PATH: &[u8] = b"/bin/glibc_runpath\0";
+/// LC-2-d: 传统 `DT_RPATH` 优先级探针路径。
+const GLIBC_RPATH_PATH: &[u8] = b"/bin/glibc_rpath\0";
+/// LC-2-d: 仅命中 `/etc/ld.so.cache` 的库探针路径。
+const GLIBC_CACHE_PATH: &[u8] = b"/bin/glibc_cache\0";
+/// LC-2-d: loader 自身路径（用于 `--inhibit-cache` 正反对照腿）。
+#[cfg(target_arch = "x86_64")]
+const GLIBC_LOADER_EXEC_PATH: &[u8] = b"/lib64/ld-linux-x86-64.so.2\0";
+#[cfg(target_arch = "aarch64")]
+const GLIBC_LOADER_EXEC_PATH: &[u8] = b"/lib/ld-linux-aarch64.so.1\0";
+const LC2D_OVERRIDE_ENV: &[u8] = b"LD_LIBRARY_PATH=/opt/lc2d/override\0";
+const LC2D_ARG_RUNPATH: &[u8] = b"runpath\0";
+const LC2D_ARG_LDPATH: &[u8] = b"ldpath\0";
+const LC2D_INHIBIT_CACHE: &[u8] = b"--inhibit-cache\0";
 
 /// D7 G0/G1/G2/G3/G4 glibc 启动探针: fork → `execve` 载体 → 父进程按
 /// `wstatus == 0` 判定。`true` 只证明启动链能退出；`hello` 再证明 glibc stdio
@@ -4397,6 +4416,128 @@ fn glibc_exec(path: &[u8], pass: &str) -> bool {
         print_dec(reaped);
         print_char(b'\n');
         false
+    }
+}
+
+/// LC-2-d: 跑一个 glibc 搜索链探针子进程；可选 argv[1] 与覆盖环境
+/// `LD_LIBRARY_PATH=/opt/lc2d/override`。返回子进程退出状态（失败 -1）.
+fn glibc_search_run(path: &[u8], arg: Option<&[u8]>, use_override_env: bool) -> i32 {
+    let child = fork();
+    if child == 0 {
+        let argv: [*const u8; 3] = match arg {
+            Some(a) => [
+                path.as_ptr().cast::<u8>(),
+                a.as_ptr().cast::<u8>(),
+                core::ptr::null(),
+            ],
+            None => [
+                path.as_ptr().cast::<u8>(),
+                core::ptr::null(),
+                core::ptr::null(),
+            ],
+        };
+        let envp: [*const u8; 2] = if use_override_env {
+            [LC2D_OVERRIDE_ENV.as_ptr().cast::<u8>(), core::ptr::null()]
+        } else {
+            [core::ptr::null(), core::ptr::null()]
+        };
+        let rc = proc_exec(path, &argv, &envp);
+        print("[GLIBC] SEARCH child exec rc=");
+        print_dec(rc);
+        print_char(b'\n');
+        proc_exit(3);
+    }
+    let Ok(pid) = i32::try_from(child) else {
+        return -1;
+    };
+    let mut status = 0i32;
+    let reaped = wait_pid_status(pid, &mut status);
+    if reaped == i64::from(pid) { status } else { -1 }
+}
+
+/// LC-2-d: 直接以 loader 为可执行文件跑 `--inhibit-cache <program>`.
+/// 控制腿跑 `glibc_search` 必须成功（证明直跑 loader 与禁 cache 本身可用）；
+/// 负控制腿跑 `glibc_cache` 必须失败（该库只在 cache 中）.
+fn glibc_loader_inhibit_cache_run(program: &[u8]) -> i32 {
+    let child = fork();
+    if child == 0 {
+        let argv: [*const u8; 4] = [
+            GLIBC_LOADER_EXEC_PATH.as_ptr().cast::<u8>(),
+            LC2D_INHIBIT_CACHE.as_ptr().cast::<u8>(),
+            program.as_ptr().cast::<u8>(),
+            core::ptr::null(),
+        ];
+        let rc = proc_exec(GLIBC_LOADER_EXEC_PATH, &argv, &[]);
+        print("[GLIBC] SEARCH loader exec rc=");
+        print_dec(rc);
+        print_char(b'\n');
+        proc_exit(3);
+    }
+    let Ok(pid) = i32::try_from(child) else {
+        return -1;
+    };
+    let mut status = 0i32;
+    let reaped = wait_pid_status(pid, &mut status);
+    if reaped == i64::from(pid) { status } else { -1 }
+}
+
+/// LC-2-d: glibc 多库与 loader 搜索链端到端探针.
+///
+/// 子进程各自打印 `[COMPAT] GLIBC SEARCH <case> PASS`：
+///   `DEFAULT/LIBM_Z/MULTI_NEEDED`  `glibc_search`（默认路径）
+///   `RUNPATH/LD_LIBRARY_PATH`      `glibc_runpath`（`RUNPATH` 与 env 优先级）
+///   `RPATH/RPATH_PRECEDENCE`       `glibc_rpath`（`DT_RPATH` 优先于 env）
+///   `CACHE`                        `glibc_cache`（仅 cache 命中）
+/// 另用 loader `--inhibit-cache` 做正反对照：禁 cache 跑 `glibc_search` 必须
+/// 成功；跑 `glibc_cache` 必须失败，父进程据此打印 `CACHE_MISSING` PASS。
+fn glibc_search_probe() {
+    if !file_present(GLIBC_SEARCH_PATH) {
+        println("[GLIBC] SEARCH SKIP: no carrier");
+        return;
+    }
+    let s_search = glibc_search_run(GLIBC_SEARCH_PATH, None, false);
+    let s_runpath = glibc_search_run(GLIBC_RUNPATH_PATH, Some(LC2D_ARG_RUNPATH), false);
+    let s_ldpath = glibc_search_run(GLIBC_RUNPATH_PATH, Some(LC2D_ARG_LDPATH), true);
+    let s_rpath = glibc_search_run(GLIBC_RPATH_PATH, None, false);
+    let s_rpath_ldpath = glibc_search_run(GLIBC_RPATH_PATH, Some(LC2D_ARG_LDPATH), true);
+    let s_cache = glibc_search_run(GLIBC_CACHE_PATH, None, false);
+    let s_loader_control = glibc_loader_inhibit_cache_run(GLIBC_SEARCH_PATH);
+    let s_cache_missing = glibc_loader_inhibit_cache_run(GLIBC_CACHE_PATH);
+
+    let cache_missing_ok = s_cache_missing != 0;
+    if cache_missing_ok {
+        println("[GLIBC] SEARCH CACHE_MISSING PASS");
+    } else {
+        println("[GLIBC] SEARCH CACHE_MISSING FAIL: inhibit-cache unexpectedly loaded");
+    }
+    if s_search == 0
+        && s_runpath == 0
+        && s_ldpath == 0
+        && s_rpath == 0
+        && s_rpath_ldpath == 0
+        && s_cache == 0
+        && s_loader_control == 0
+        && cache_missing_ok
+    {
+        println("[GLIBC] SEARCH PASS");
+    } else {
+        print("[GLIBC] SEARCH FAIL: search=");
+        print_dec(i64::from(s_search));
+        print(" runpath=");
+        print_dec(i64::from(s_runpath));
+        print(" ldpath=");
+        print_dec(i64::from(s_ldpath));
+        print(" rpath=");
+        print_dec(i64::from(s_rpath));
+        print(" rpath_ldpath=");
+        print_dec(i64::from(s_rpath_ldpath));
+        print(" cache=");
+        print_dec(i64::from(s_cache));
+        print(" loader_control=");
+        print_dec(i64::from(s_loader_control));
+        print(" cache_missing=");
+        print_dec(i64::from(s_cache_missing));
+        print_char(b'\n');
     }
 }
 

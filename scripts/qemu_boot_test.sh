@@ -863,6 +863,26 @@ if [ "$ARCH" = "all" ] || [ "$ARCH" = "x86_64" ]; then
                 warn "[x86_64] glibc dlopen 广度未通过 (LC-2-b)"
                 [ "$FAIL_OK" = "0" ] && RESULT=1
             fi
+            # LC-2-d: glibc 多库与 loader 搜索链。默认路径/libm+libz/多级 NEEDED、
+            # RUNPATH、LD_LIBRARY_PATH、RPATH、cache 命中与禁 cache 负控制全部命中
+            # 才算通过；任一 COMPAT 或父级 FAIL 一律阻断.
+            if grep -aq "\[COMPAT\] GLIBC SEARCH DEFAULT PASS" "$X64_LOG" \
+                && grep -aq "\[COMPAT\] GLIBC SEARCH LIBM_Z PASS" "$X64_LOG" \
+                && grep -aq "\[COMPAT\] GLIBC SEARCH MULTI_NEEDED PASS" "$X64_LOG" \
+                && grep -aq "\[COMPAT\] GLIBC SEARCH RUNPATH PASS" "$X64_LOG" \
+                && grep -aq "\[COMPAT\] GLIBC SEARCH LD_LIBRARY_PATH PASS" "$X64_LOG" \
+                && grep -aq "\[COMPAT\] GLIBC SEARCH RPATH PASS" "$X64_LOG" \
+                && grep -aq "\[COMPAT\] GLIBC SEARCH RPATH_PRECEDENCE PASS" "$X64_LOG" \
+                && grep -aq "\[COMPAT\] GLIBC SEARCH CACHE PASS" "$X64_LOG" \
+                && grep -aq "\[GLIBC\] SEARCH CACHE_MISSING PASS" "$X64_LOG" \
+                && grep -aq "\[GLIBC\] SEARCH PASS" "$X64_LOG" \
+                && ! grep -aq "\[COMPAT\] GLIBC SEARCH .* FAIL" "$X64_LOG" \
+                && ! grep -aq "\[GLIBC\] SEARCH FAIL" "$X64_LOG"; then
+                ok "[x86_64] glibc 多库/默认路径/多级 NEEDED/RUNPATH/RPATH/LD_LIBRARY_PATH/cache 通过 (LC-2-d)"
+            else
+                warn "[x86_64] glibc 多库与 loader 搜索链未通过 (LC-2-d)"
+                [ "$FAIL_OK" = "0" ] && RESULT=1
+            fi
             # LC-2-a: 静态 glibc 探针（无 PT_INTERP/PT_DYNAMIC）。必须同时看到
             # 子进程四段 PASS、静态总 PASS、COMPAT 标记与父进程 STATIC PASS；
             # 任一 STATIC/COMPAT/GLIBC STATIC FAIL 一律阻断.
@@ -1263,6 +1283,24 @@ if [ "$ARCH" = "all" ] || [ "$ARCH" = "aarch64" ]; then
                 ok "[aarch64] glibc dlopen RTLD_GLOBAL/构造析构/TLS 卸载/缺失依赖/互相引用通过 (LC-2-b)"
             else
                 warn "[aarch64] glibc dlopen 广度未通过 (LC-2-b)"
+                [ "$FAIL_OK" = "0" ] && RESULT=1
+            fi
+            # LC-2-d: 与 x86_64 同口径 fail-closed.
+            if grep -aq "\[COMPAT\] GLIBC SEARCH DEFAULT PASS" "$A64_LOG" \
+                && grep -aq "\[COMPAT\] GLIBC SEARCH LIBM_Z PASS" "$A64_LOG" \
+                && grep -aq "\[COMPAT\] GLIBC SEARCH MULTI_NEEDED PASS" "$A64_LOG" \
+                && grep -aq "\[COMPAT\] GLIBC SEARCH RUNPATH PASS" "$A64_LOG" \
+                && grep -aq "\[COMPAT\] GLIBC SEARCH LD_LIBRARY_PATH PASS" "$A64_LOG" \
+                && grep -aq "\[COMPAT\] GLIBC SEARCH RPATH PASS" "$A64_LOG" \
+                && grep -aq "\[COMPAT\] GLIBC SEARCH RPATH_PRECEDENCE PASS" "$A64_LOG" \
+                && grep -aq "\[COMPAT\] GLIBC SEARCH CACHE PASS" "$A64_LOG" \
+                && grep -aq "\[GLIBC\] SEARCH CACHE_MISSING PASS" "$A64_LOG" \
+                && grep -aq "\[GLIBC\] SEARCH PASS" "$A64_LOG" \
+                && ! grep -aq "\[COMPAT\] GLIBC SEARCH .* FAIL" "$A64_LOG" \
+                && ! grep -aq "\[GLIBC\] SEARCH FAIL" "$A64_LOG"; then
+                ok "[aarch64] glibc 多库/默认路径/多级 NEEDED/RUNPATH/RPATH/LD_LIBRARY_PATH/cache 通过 (LC-2-d)"
+            else
+                warn "[aarch64] glibc 多库与 loader 搜索链未通过 (LC-2-d)"
                 [ "$FAIL_OK" = "0" ] && RESULT=1
             fi
             # LC-2-a: 静态 glibc 探针，与 x86_64 同口径 fail-closed.

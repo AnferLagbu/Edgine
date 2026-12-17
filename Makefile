@@ -319,7 +319,10 @@ GLIBC_LOADER_NAME = $(GLIBC_LOADER_SRC)
 GLIBC_PREBUILT = $(addprefix $(GLIBC_FIXTURE_DIR)/,glibc_true glibc_hello glibc_g2 \
 	glibc_time glibc_pthread glibc_clone3 glibc_dlopen glibc_static libdlprobe.so \
 	libdlglobal.so libdlconsumer.so libdlctor_dep.so libdlctor.so libdltls.so \
-	libdlmissing.so libdlmutuala.so libdlmutualb.so \
+	libdlmissing.so libdlmutuala.so libdlmutualb.so glibc_search glibc_runpath \
+	glibc_rpath glibc_cache libm.so.6 libz.so.1 liblc2d_leaf.so liblc2d_mid.so \
+	liblc2d_top.so liblc2d_route.so liblc2d_route_runpath.so \
+	liblc2d_route_override.so liblc2d_cache.so \
 	$(GLIBC_LOADER_SRC))
 
 $(GLIBC_PREBUILT):
@@ -343,9 +346,23 @@ USER_LIBDLTLS = $(USER_BUILD_DIR)/libdltls.so
 USER_LIBDLMISSING = $(USER_BUILD_DIR)/libdlmissing.so
 USER_LIBDLMUTUALA = $(USER_BUILD_DIR)/libdlmutuala.so
 USER_LIBDLMUTUALB = $(USER_BUILD_DIR)/libdlmutualb.so
+USER_GLIBC_SEARCH = $(USER_BUILD_DIR)/glibc_search.bin
+USER_GLIBC_RUNPATH = $(USER_BUILD_DIR)/glibc_runpath.bin
+USER_GLIBC_RPATH = $(USER_BUILD_DIR)/glibc_rpath.bin
+USER_GLIBC_CACHE = $(USER_BUILD_DIR)/glibc_cache.bin
+USER_GLIBC_LIBM = $(USER_BUILD_DIR)/libm.so.6
+USER_GLIBC_LIBZ = $(USER_BUILD_DIR)/libz.so.1
+USER_LIBLC2D_LEAF = $(USER_BUILD_DIR)/liblc2d_leaf.so
+USER_LIBLC2D_MID = $(USER_BUILD_DIR)/liblc2d_mid.so
+USER_LIBLC2D_TOP = $(USER_BUILD_DIR)/liblc2d_top.so
+USER_LIBLC2D_ROUTE = $(USER_BUILD_DIR)/liblc2d_route.so
+USER_LIBLC2D_ROUTE_RUNPATH = $(USER_BUILD_DIR)/liblc2d_route_runpath.so
+USER_LIBLC2D_ROUTE_OVERRIDE = $(USER_BUILD_DIR)/liblc2d_route_override.so
+USER_LIBLC2D_CACHE = $(USER_BUILD_DIR)/liblc2d_cache.so
+USER_GLIBC_LD_CACHE = $(USER_BUILD_DIR)/ld.so.cache
 USER_GLIBC_LOADER = $(USER_BUILD_DIR)/$(GLIBC_LOADER_NAME)
 USER_GLIBC_LIBC = $(USER_BUILD_DIR)/libc.so.6
-GLIBC_CPIO_DEPS = $(USER_GLIBC_TEST) $(USER_GLIBC_HELLO) $(USER_GLIBC_G2) $(USER_GLIBC_TIME) $(USER_GLIBC_PTHREAD) $(USER_GLIBC_CLONE3) $(USER_GLIBC_DLOPEN) $(USER_GLIBC_STATIC) $(USER_LIBDLPROBE) $(USER_LIBDLGLOBAL) $(USER_LIBDLCONSUMER) $(USER_LIBDLCTOR_DEP) $(USER_LIBDLCTOR) $(USER_LIBDLTLS) $(USER_LIBDLMISSING) $(USER_LIBDLMUTUALA) $(USER_LIBDLMUTUALB) $(USER_GLIBC_LOADER) $(USER_GLIBC_LIBC)
+GLIBC_CPIO_DEPS = $(USER_GLIBC_TEST) $(USER_GLIBC_HELLO) $(USER_GLIBC_G2) $(USER_GLIBC_TIME) $(USER_GLIBC_PTHREAD) $(USER_GLIBC_CLONE3) $(USER_GLIBC_DLOPEN) $(USER_GLIBC_STATIC) $(USER_LIBDLPROBE) $(USER_LIBDLGLOBAL) $(USER_LIBDLCONSUMER) $(USER_LIBDLCTOR_DEP) $(USER_LIBDLCTOR) $(USER_LIBDLTLS) $(USER_LIBDLMISSING) $(USER_LIBDLMUTUALA) $(USER_LIBDLMUTUALB) $(USER_GLIBC_SEARCH) $(USER_GLIBC_RUNPATH) $(USER_GLIBC_RPATH) $(USER_GLIBC_CACHE) $(USER_GLIBC_LIBM) $(USER_GLIBC_LIBZ) $(USER_LIBLC2D_LEAF) $(USER_LIBLC2D_MID) $(USER_LIBLC2D_TOP) $(USER_LIBLC2D_ROUTE) $(USER_LIBLC2D_ROUTE_RUNPATH) $(USER_LIBLC2D_ROUTE_OVERRIDE) $(USER_LIBLC2D_CACHE) $(USER_GLIBC_LD_CACHE) $(USER_GLIBC_LOADER) $(USER_GLIBC_LIBC)
 else
 USER_GLIBC_TEST =
 USER_GLIBC_HELLO =
@@ -364,6 +381,20 @@ USER_LIBDLTLS =
 USER_LIBDLMISSING =
 USER_LIBDLMUTUALA =
 USER_LIBDLMUTUALB =
+USER_GLIBC_SEARCH =
+USER_GLIBC_RUNPATH =
+USER_GLIBC_RPATH =
+USER_GLIBC_CACHE =
+USER_GLIBC_LIBM =
+USER_GLIBC_LIBZ =
+USER_LIBLC2D_LEAF =
+USER_LIBLC2D_MID =
+USER_LIBLC2D_TOP =
+USER_LIBLC2D_ROUTE =
+USER_LIBLC2D_ROUTE_RUNPATH =
+USER_LIBLC2D_ROUTE_OVERRIDE =
+USER_LIBLC2D_CACHE =
+USER_GLIBC_LD_CACHE =
 USER_GLIBC_LOADER =
 USER_GLIBC_LIBC =
 GLIBC_CPIO_DEPS =
@@ -714,6 +745,62 @@ $(USER_LIBDLMUTUALA): $(GLIBC_FIXTURE_DIR)/libdlmutuala.so
 	@cp $< $@
 
 $(USER_LIBDLMUTUALB): $(GLIBC_FIXTURE_DIR)/libdlmutualb.so
+	@mkdir -p $(USER_BUILD_DIR)
+	@cp $< $@
+
+$(USER_GLIBC_SEARCH): $(GLIBC_FIXTURE_DIR)/glibc_search
+	@mkdir -p $(USER_BUILD_DIR)
+	@cp $< $@
+
+$(USER_GLIBC_RUNPATH): $(GLIBC_FIXTURE_DIR)/glibc_runpath
+	@mkdir -p $(USER_BUILD_DIR)
+	@cp $< $@
+
+$(USER_GLIBC_RPATH): $(GLIBC_FIXTURE_DIR)/glibc_rpath
+	@mkdir -p $(USER_BUILD_DIR)
+	@cp $< $@
+
+$(USER_GLIBC_CACHE): $(GLIBC_FIXTURE_DIR)/glibc_cache
+	@mkdir -p $(USER_BUILD_DIR)
+	@cp $< $@
+
+$(USER_GLIBC_LIBM): $(GLIBC_FIXTURE_DIR)/libm.so.6
+	@mkdir -p $(USER_BUILD_DIR)
+	@cp $< $@
+
+$(USER_GLIBC_LIBZ): $(GLIBC_FIXTURE_DIR)/libz.so.1
+	@mkdir -p $(USER_BUILD_DIR)
+	@cp $< $@
+
+$(USER_LIBLC2D_LEAF): $(GLIBC_FIXTURE_DIR)/liblc2d_leaf.so
+	@mkdir -p $(USER_BUILD_DIR)
+	@cp $< $@
+
+$(USER_LIBLC2D_MID): $(GLIBC_FIXTURE_DIR)/liblc2d_mid.so
+	@mkdir -p $(USER_BUILD_DIR)
+	@cp $< $@
+
+$(USER_LIBLC2D_TOP): $(GLIBC_FIXTURE_DIR)/liblc2d_top.so
+	@mkdir -p $(USER_BUILD_DIR)
+	@cp $< $@
+
+$(USER_LIBLC2D_ROUTE): $(GLIBC_FIXTURE_DIR)/liblc2d_route.so
+	@mkdir -p $(USER_BUILD_DIR)
+	@cp $< $@
+
+$(USER_LIBLC2D_ROUTE_RUNPATH): $(GLIBC_FIXTURE_DIR)/liblc2d_route_runpath.so
+	@mkdir -p $(USER_BUILD_DIR)
+	@cp $< $@
+
+$(USER_LIBLC2D_ROUTE_OVERRIDE): $(GLIBC_FIXTURE_DIR)/liblc2d_route_override.so
+	@mkdir -p $(USER_BUILD_DIR)
+	@cp $< $@
+
+$(USER_LIBLC2D_CACHE): $(GLIBC_FIXTURE_DIR)/liblc2d_cache.so
+	@mkdir -p $(USER_BUILD_DIR)
+	@cp $< $@
+
+$(USER_GLIBC_LD_CACHE): $(GLIBC_FIXTURE_DIR)/ld.so.cache
 	@mkdir -p $(USER_BUILD_DIR)
 	@cp $< $@
 

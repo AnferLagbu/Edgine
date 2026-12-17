@@ -81,6 +81,17 @@ LC2B_GLIBC_LIBS = (
     "libdlmutualb.so",
 )
 
+# LC-2-d: glibc 默认库路径上的真实 libm/libz 与多级 NEEDED / 路径判别库。
+# 两架构默认搜索目录不同（x86_64 /lib64，aarch64 /lib），按架构互斥收录。
+LC2D_GLIBC_DEFAULT_LIBS = (
+    "libm.so.6",
+    "libz.so.1",
+    "liblc2d_leaf.so",
+    "liblc2d_mid.so",
+    "liblc2d_top.so",
+    "liblc2d_route.so",
+)
+
 # 归档布局: (条目名, 类型, 源文件名). 顺序即归档内顺序, 固定以保证确定性.
 # 目录条目的源文件名为空串; 文件的源文件名缺失即跳过 (两架构产物集不同),
 # 唯 `init` 必需 —— 它是 PID 1 的载体, 缺了整条 initramfs 启动路径无意义.
@@ -91,6 +102,10 @@ ARCHIVE_LAYOUT: tuple[tuple[str, str, str], ...] = (
     # 有盘时磁盘根另有 installer 建的 `/dev`, mkdir EEXIST 复用. 放在 init 之后:
     # 生成器自测钉住「根条目 . 在前、init 紧随」(PID 1 载体优先解析).
     ("dev", "dir", ""),
+    # LC-2-d: glibc loader 的 /etc/ld.so.cache；由 build_glibc_search.sh
+    # 按目标架构 ldconfig 生成，只登记 /opt/lc2d/cachelib 的 cache 库.
+    ("etc", "dir", ""),
+    ("etc/ld.so.cache", "file", "ld.so.cache"),
     # B-05: 系统级基准数据文件。仅 bench 腿在重打 cpio 前创建 4 MiB
     # `bench.dat`；普通构建缺失即跳过。放在大目录之前，避免尾段安装回归
     # 把基准载体误判成安装失败。
@@ -165,12 +180,21 @@ ARCHIVE_LAYOUT: tuple[tuple[str, str, str], ...] = (
     ("bin/glibc_dlopen", "file", "glibc_dlopen.bin"),
     # LC-2-a: 静态 glibc 探针（无 PT_INTERP/PT_DYNAMIC，验证 TLS/brk/stdio/getrandom）.
     ("bin/glibc_static", "file", "glibc_static.bin"),
+    # LC-2-d: 默认路径/libm+libz/多级 NEEDED/RUNPATH/RPATH/cache 探针.
+    ("bin/glibc_search", "file", "glibc_search.bin"),
+    ("bin/glibc_runpath", "file", "glibc_runpath.bin"),
+    ("bin/glibc_rpath", "file", "glibc_rpath.bin"),
+    ("bin/glibc_cache", "file", "glibc_cache.bin"),
     ("lib", "dir", ""),
     ("usr", "dir", ""),
     ("usr/lib", "dir", ""),
     ("opt", "dir", ""),
     ("opt/lc1d", "dir", ""),
     ("opt/lc1d/override", "dir", ""),
+    ("opt/lc2d", "dir", ""),
+    ("opt/lc2d/cachelib", "dir", ""),
+    ("opt/lc2d/runpath", "dir", ""),
+    ("opt/lc2d/override", "dir", ""),
     ("lib/ld-musl-x86_64.so.1", "file", "ld-musl-x86_64.so.1"),
     ("lib/libc.musl-x86_64.so.1", "file", "libc.musl-x86_64.so.1"),
     ("lib/ld-musl-aarch64.so.1", "file", "ld-musl-aarch64.so.1"),
@@ -203,6 +227,24 @@ ARCHIVE_LAYOUT: tuple[tuple[str, str, str], ...] = (
     ("lib/libdlmissing.so", "file", "libdlmissing.so"),
     ("lib/libdlmutuala.so", "file", "libdlmutuala.so"),
     ("lib/libdlmutualb.so", "file", "libdlmutualb.so"),
+    # LC-2-d: x86_64 默认路径上的真实 libm/libz 与多级 NEEDED / 判别库.
+    ("lib64/libm.so.6", "file", "libm.so.6"),
+    ("lib64/libz.so.1", "file", "libz.so.1"),
+    ("lib64/liblc2d_leaf.so", "file", "liblc2d_leaf.so"),
+    ("lib64/liblc2d_mid.so", "file", "liblc2d_mid.so"),
+    ("lib64/liblc2d_top.so", "file", "liblc2d_top.so"),
+    ("lib64/liblc2d_route.so", "file", "liblc2d_route.so"),
+    # LC-2-d: aarch64 默认路径 /lib 的同组库.
+    ("lib/libm.so.6", "file", "libm.so.6"),
+    ("lib/libz.so.1", "file", "libz.so.1"),
+    ("lib/liblc2d_leaf.so", "file", "liblc2d_leaf.so"),
+    ("lib/liblc2d_mid.so", "file", "liblc2d_mid.so"),
+    ("lib/liblc2d_top.so", "file", "liblc2d_top.so"),
+    ("lib/liblc2d_route.so", "file", "liblc2d_route.so"),
+    # LC-2-d: 非默认路径的三份判别副本；cache 库只放 cachelib 并登记 cache.
+    ("opt/lc2d/cachelib/liblc2d_cache.so", "file", "liblc2d_cache.so"),
+    ("opt/lc2d/runpath/liblc2d_route.so", "file", "liblc2d_route_runpath.so"),
+    ("opt/lc2d/override/liblc2d_route.so", "file", "liblc2d_route_override.so"),
 )
 # 必需条目 (源文件缺失即失败)
 REQUIRED_SRC = "init.bin"
@@ -297,9 +339,11 @@ def collect_entries(
     skipped: list[str] = []
     other_arch_paths = {
         "x86_64": {"lib/ld-linux-aarch64.so.1", "lib/libc.so.6"}
-        | {f"lib/{name}" for name in LC2B_GLIBC_LIBS},
+        | {f"lib/{name}" for name in LC2B_GLIBC_LIBS}
+        | {f"lib/{name}" for name in LC2D_GLIBC_DEFAULT_LIBS},
         "aarch64": {"lib64/ld-linux-x86-64.so.2", "lib64/libc.so.6"}
-        | {f"lib64/{name}" for name in LC2B_GLIBC_LIBS},
+        | {f"lib64/{name}" for name in LC2B_GLIBC_LIBS}
+        | {f"lib64/{name}" for name in LC2D_GLIBC_DEFAULT_LIBS},
     }
     for name, kind, src in ARCHIVE_LAYOUT:
         if name in other_arch_paths.get(arch, set()):

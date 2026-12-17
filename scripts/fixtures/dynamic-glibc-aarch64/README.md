@@ -14,6 +14,11 @@ LC-2-b 扩展 `glibc_dlopen` 并追加八个无 libc 依赖的共享对象，覆
 共享对象互相 `DT_NEEDED`；aarch64 的新共享对象默认搜索目录为 `/lib`，由探针内
 `LC2B_LIB_DIR` 与 x86_64 保持同一源码。
 
+LC-2-d 追加 `glibc_search`/`glibc_runpath`/`glibc_rpath`/`glibc_cache` 与真实
+`libm.so.6`/`libz.so.1`、三级 NEEDED 链及 `/etc/ld.so.cache`，覆盖默认路径
+fallback、多级 `NEEDED`、`DT_RUNPATH`/`DT_RPATH` 与 `LD_LIBRARY_PATH` 优先级、
+cache 命中以及 loader `--inhibit-cache` 正反对照；aarch64 默认路径为 `/lib`。
+
 ## 来源与构建
 
 - `glibc_true`：Debian 13 (trixie) `coreutils 9.7-3` arm64 的 `/usr/bin/true`
@@ -42,6 +47,24 @@ LC-2-b 扩展 `glibc_dlopen` 并追加八个无 libc 依赖的共享对象，覆
   `../dynamic-glibc-x86_64/*.c` 与 `../build_glibc_dlopen.sh` 交叉编译；主程序
   加 `-Wl,--export-dynamic`，缺失依赖桩 `libdlmissingdep.so.1` 只在临时构建目录
   生成，不入仓也不进 initramfs
+- LC-2-d 夹具（`../build_glibc_search.sh` 交叉构建，源码复用
+  `../dynamic-glibc-x86_64/` 同名 `.c`）：
+  - `glibc_search`：无 RPATH/RUNPATH，`NEEDED=libm.so.6, libz.so.1,
+    liblc2d_top.so, libc.so.6`；验证 `cos`/`sqrt`、`zlibVersion`/`crc32`
+    与三级链 `top -> mid -> leaf`（`top()==121`）
+  - `glibc_runpath`：`DT_RUNPATH=/opt/lc2d/runpath`，默认命中 301，
+    `LD_LIBRARY_PATH=/opt/lc2d/override` 时命中 401
+  - `glibc_rpath`：传统 `DT_RPATH=/opt/lc2d/runpath`，默认与注入
+    `LD_LIBRARY_PATH=/opt/lc2d/override` 均命中 301（RPATH 优先于 env）
+  - `glibc_cache`：只 `NEEDED=liblc2d_cache.so`（只登记在 `/etc/ld.so.cache`）
+  - `libm.so.6`：Debian 13 `/usr/lib/aarch64-linux-gnu/libm.so.6`（glibc 2.41，
+    591,960 B）；`libz.so.1`：Debian 13 arm64 `zlib1g 1.3.1`（133,600 B）
+  - `liblc2d_leaf.so` / `liblc2d_mid.so` / `liblc2d_top.so`：默认 `/lib` 三级
+    NEEDED 链；`liblc2d_route*.so` 同 `SONAME=liblc2d_route.so`，返回值
+    201/301/401；`liblc2d_cache.so` 返回值 501
+  - `ld.so.cache`：`qemu-aarch64-static -L <sysroot>` 调 Debian arm64
+    `ldconfig -r` 生成，只登记 `/opt/lc2d/cachelib/liblc2d_cache.so`（及
+    libc/loader）
 - 解释器：Debian 13 `/lib/ld-linux-aarch64.so.1`（glibc 2.41）
 - libc：Debian 13 `/lib/aarch64-linux-gnu/libc.so.6`（glibc 2.41）
 - `glibc_static`（LC-2-a）：直接复用 `../dynamic-glibc-x86_64/glibc_static.c`，
@@ -73,6 +96,20 @@ LC-2-b 扩展 `glibc_dlopen` 并追加八个无 libc 依赖的共享对象，覆
 | `libdlmutuala.so` | 66,800 B | `acade6a2a26807827cb255f82bead83facaee691db28979a477cb2e810f4b93c` |
 | `libdlmutualb.so` | 66,800 B | `3c5134f89ca9c0b9c035b279f7ef3c69b9e9f968d1dcddc9b980dfa4e09fc6c0` |
 | `glibc_static` | 599,288 B | `93495b9e0dbcb17d5af65da9ebb6ae16f766d0a0bde4f2c0eedef48c59ccef3d` |
+| `glibc_search` | 68,000 B | `3b2b9d1224ba6eef1ec8d8669c3da57dbacb9dbdaf5a1daa4d22572d981fe3af` |
+| `glibc_runpath` | 67,984 B | `9798dd65be42d5a2ae394ad9ccbdb3582c8e65b809e538895ebe93b930bb97fc` |
+| `glibc_rpath` | 67,984 B | `207c1ce186da6fb3b22a545152c400bc38da66a6cb33d5c2a491c8ae1fa0c511` |
+| `glibc_cache` | 67,984 B | `642440c851354ce53485e64dd16069f743c6be70d4c08fdcff068bb6162d67a7` |
+| `libm.so.6` | 591,960 B | `a8afb2d1f4a0c5e14c0fc82f794ec839eafe29738907aa92895410f57630bbe2` |
+| `libz.so.1` | 133,600 B | `ac4b7f163145ca73ddba8e657cc35c5b5380ce01f75cbf3b65f8deeebd9c1e72` |
+| `liblc2d_leaf.so` | 66,656 B | `3ce1cd66ab8417659a2c84e4c4d095858617903ef13e2617aed6a4ffe27c6833` |
+| `liblc2d_mid.so` | 66,800 B | `af39a119b003db2ec19934d895e64f2c1397e5f56632fa349939f93eeba20053` |
+| `liblc2d_top.so` | 66,800 B | `36a69c67c3feb23467de81da1aa2d9c2de54629a5785cfe69a14c9587eb66790` |
+| `liblc2d_route.so` | 66,656 B | `d0c54863633f91e8744918b57a66b0891477a5370ff7ebdb656f26b7b506b64f` |
+| `liblc2d_route_runpath.so` | 66,656 B | `8b6feb74d3b058f7224abfc4a9469e2f5aa92f31fb6ffa7551714b6aa38a183f` |
+| `liblc2d_route_override.so` | 66,656 B | `24a3831afca76c6cea1c6333101250f633bfaeb55b67bd491268b0a58a1646c5` |
+| `liblc2d_cache.so` | 66,656 B | `22f146948e44f1d1098ac39fca57eb3ff255afde24b420c736c229789d592479` |
+| `ld.so.cache` | 291 B | `08000e0e9fbc5f0f62d5fb48da5b84d4a643227cf88507b0c0cdfc83fb981aab` |
 | `ld-linux-aarch64.so.1` | 201,344 B | `8839358cf3489b3399256c8ad6daff5147e61023cc3dd584966dfb3eb1928035` |
 | `libc.so.6` | 1,716,616 B | `8ca3645e66bacafe8f1f0d3a1919ec2b1f3931ec99015beec432a88ec5a4704e` |
 
@@ -96,6 +133,16 @@ libdlmissing.so: ET_DYN, SONAME=libdlmissing.so, NEEDED=libdlmissingdep.so.1
 libdlmutuala.so: ET_DYN, SONAME=libdlmutuala.so, NEEDED=libdlmutualb.so
 libdlmutualb.so: ET_DYN, SONAME=libdlmutualb.so, NEEDED=libdlmutuala.so
 glibc_static: ET_EXEC, 静态链接, PT_INTERP=<无>, PT_DYNAMIC=<无>, NEEDED=<无>
+glibc_search: ET_DYN PIE, PT_INTERP=/lib/ld-linux-aarch64.so.1, NEEDED=libm.so.6/libz.so.1/liblc2d_top.so/libc.so.6, RPATH/RUNPATH=<无>
+glibc_runpath: ET_DYN PIE, NEEDED=liblc2d_route.so/libc.so.6, RUNPATH=/opt/lc2d/runpath
+glibc_rpath: ET_DYN PIE, NEEDED=liblc2d_route.so/libc.so.6, RPATH=/opt/lc2d/runpath
+glibc_cache: ET_DYN PIE, NEEDED=liblc2d_cache.so/libc.so.6, RPATH/RUNPATH=<无>
+liblc2d_leaf.so: SONAME=liblc2d_leaf.so, NEEDED=<empty>
+liblc2d_mid.so: SONAME=liblc2d_mid.so, NEEDED=liblc2d_leaf.so
+liblc2d_top.so: SONAME=liblc2d_top.so, NEEDED=liblc2d_mid.so
+liblc2d_route*.so: SONAME=liblc2d_route.so, NEEDED=<empty>, 返回值 201/301/401
+liblc2d_cache.so: SONAME=liblc2d_cache.so, NEEDED=<empty>, 返回值 501
+ld.so.cache: magic=glibc-ld.so.cache1.1, 只登记 /opt/lc2d/cachelib/liblc2d_cache.so
 ld-linux-aarch64.so.1: ET_DYN, BIND_NOW
 libc.so.6: ET_DYN, SONAME=libc.so.6
 ```
@@ -111,6 +158,11 @@ libc.so.6: ET_DYN, SONAME=libc.so.6
 /bin/glibc_clone3
 /bin/glibc_dlopen
 /bin/glibc_static
+/bin/glibc_search
+/bin/glibc_runpath
+/bin/glibc_rpath
+/bin/glibc_cache
+/etc/ld.so.cache
 /lib/ld-linux-aarch64.so.1
 /lib/libc.so.6
 /lib/libdlglobal.so
@@ -121,12 +173,23 @@ libc.so.6: ET_DYN, SONAME=libc.so.6
 /lib/libdlmissing.so
 /lib/libdlmutuala.so
 /lib/libdlmutualb.so
+/lib/libm.so.6
+/lib/libz.so.1
+/lib/liblc2d_leaf.so
+/lib/liblc2d_mid.so
+/lib/liblc2d_top.so
+/lib/liblc2d_route.so
+/opt/lc2d/cachelib/liblc2d_cache.so
+/opt/lc2d/runpath/liblc2d_route.so
+/opt/lc2d/override/liblc2d_route.so
 /lib64/libdlprobe.so
 ```
 
-aarch64 glibc 的默认库搜索路径是 `/lib`，故 libc、loader 与 LC-2-b 的八个共享
-对象同放 `/lib`；`glibc_dlopen` 的 L1 绝对路径 `/lib64/libdlprobe.so` 与 x86_64
-保持一致。
+aarch64 glibc 的默认库搜索路径是 `/lib`，故 libc、loader、`libm`/`libz`、三级
+NEEDED 链、route 默认副本与 LC-2-b 的八个共享对象同放 `/lib`；`glibc_dlopen`
+的 L1 绝对路径 `/lib64/libdlprobe.so` 与 x86_64 保持一致。LC-2-d 的
+`/etc/ld.so.cache` 只登记 `/opt/lc2d/cachelib/liblc2d_cache.so`（及 libc/loader），
+不登记默认路径上的库，确保默认路径与 RPATH/RUNPATH 腿不靠 cache 伪装命中。
 
 ## 复现
 
@@ -155,3 +218,12 @@ LC-2-b 由同一 `/bin/glibc_dlopen` 顺序执行五个新场景，逐条断言
 `[COMPAT] GLIBC DLOPEN GLOBAL|CTOR_DTOR|TLS_UNLOAD|MISSING_DEP|MUTUAL PASS`，
 任一 `[COMPAT] GLIBC DLOPEN .* FAIL` 或 `[DLOPEN] FAIL` 即阻断；L1 原有
 `[DLOPEN] PASS` 仍须命中，不把“进程还活着”当成功。
+
+LC-2-d 由 `glibc_search_probe()` 依次执行四个探针并做 loader
+`--inhibit-cache` 正反对照：逐条断言 `[COMPAT] GLIBC SEARCH
+DEFAULT|LIBM_Z|MULTI_NEEDED|RUNPATH|LD_LIBRARY_PATH|RPATH|RPATH_PRECEDENCE|
+CACHE PASS`、`[GLIBC] SEARCH CACHE_MISSING PASS` 与 `[GLIBC] SEARCH PASS`
+全部命中，任一 `[COMPAT] GLIBC SEARCH .* FAIL` 或 `[GLIBC] SEARCH FAIL` 即阻断。
+正对照 `--inhibit-cache /bin/glibc_search` 必须成功，负对照
+`--inhibit-cache /bin/glibc_cache` 必须失败（cache-only 库在默认路径不可见），
+不把 loader 直跑失败误判成负控制通过。

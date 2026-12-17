@@ -165,3 +165,18 @@ boot_disk*
 !scripts/fixtures/dynamic-glibc-aarch64/libdlmissing.so
 !scripts/fixtures/dynamic-glibc-aarch64/libdlmutuala.so
 !scripts/fixtures/dynamic-glibc-aarch64/libdlmutualb.so
+# LC-2-d glibc 多库与 loader 搜索链夹具的共享对象.
+!scripts/fixtures/dynamic-glibc-x86_64/liblc2d_leaf.so
+!scripts/fixtures/dynamic-glibc-x86_64/liblc2d_mid.so
+!scripts/fixtures/dynamic-glibc-x86_64/liblc2d_top.so
+!scripts/fixtures/dynamic-glibc-x86_64/liblc2d_route.so
+!scripts/fixtures/dynamic-glibc-x86_64/liblc2d_route_runpath.so
+!scripts/fixtures/dynamic-glibc-x86_64/liblc2d_route_override.so
+!scripts/fixtures/dynamic-glibc-x86_64/liblc2d_cache.so
+!scripts/fixtures/dynamic-glibc-aarch64/liblc2d_leaf.so
+!scripts/fixtures/dynamic-glibc-aarch64/liblc2d_mid.so
+!scripts/fixtures/dynamic-glibc-aarch64/liblc2d_top.so
+!scripts/fixtures/dynamic-glibc-aarch64/liblc2d_route.so
+!scripts/fixtures/dynamic-glibc-aarch64/liblc2d_route_runpath.so
+!scripts/fixtures/dynamic-glibc-aarch64/liblc2d_route_override.so
+!scripts/fixtures/dynamic-glibc-aarch64/liblc2d_cache.so
