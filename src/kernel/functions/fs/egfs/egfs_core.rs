@@ -162,7 +162,7 @@ impl Egfs {
         self.data.is_read_only()
     }
 
-    /// 是否为待升级的 v1 只读挂载.
+    /// 是否为旧版 v1 只读挂载.
     #[must_use]
     pub fn is_legacy_v1(&self) -> bool {
         self.data.is_legacy_v1()
@@ -208,14 +208,6 @@ impl Egfs {
             return Err(rc_to_error(rc));
         }
         u64::try_from(rc).map_err(|_| EgfsError::InvalidArgument)
-    }
-
-    /// 只读副本离线升级为 v2 元数据格式.
-    ///
-    /// # Errors
-    /// 非 v1 只读挂载或落盘失败时返回对应错误.
-    pub fn upgrade_v1_to_v2(&self) -> Result<(), EgfsError> {
-        self.data.upgrade_v1_to_v2().map_err(map_kernel_error)
     }
 
     /// 设置扩展属性 (真实值存储, 名字上限 255B、值上限 64 KiB).

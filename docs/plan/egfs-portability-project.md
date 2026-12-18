@@ -140,7 +140,7 @@
 ---
 
 ### E2：盘上 v2 与快照持久化
-**状态**：[X]（已完成：HVM2/特性位、持久快照与克隆表、真实 xattr、v1 只读与离线升级）
+**状态**：[X]（已完成：HVM2/特性位、持久快照与克隆表、真实 xattr、v1 只读兼容）
 
 **目标**：快照从“内存会话状态”变成“盘上文件系统对象”；元数据格式可演进。
 
@@ -158,8 +158,6 @@
    - `rollback` 原子切换数据集根；有可写打开句柄返回 `EBUSY`。
 4. xattr：
    - 真实值存储，不再存 `u64` 哈希；名字最大 255B，值最大 64 KiB；独立 xattr 表/对象。
-5. `tools/egfs-upgrade`：
-   - 离线 v1 → v2；升级前 `fsck`，升级后保留 v1 备份；不做自动原地升级。
 
 **测试**
 
@@ -167,7 +165,6 @@
 - clone 后源快照 `ref_count` 增加；destroy 有克隆引用返回 `EBUSY`。
 - v1 镜像只读挂载通过；v2 未知 `incompat` 拒绝挂载。
 - xattr set/get 往返，值可逆；大值/长名边界。
-- v1→v2 升级工具 roundtrip。
 
 **出口**：快照持久化、可重启恢复；v1 不被静默改写；xattr 可移植。
 
@@ -175,10 +172,9 @@
 
 - `metadata.rs`：实现固定 656 字节 `HVM2` 头部（对象/目录/xattr/快照/克隆数据集五根块指针）、Fletcher4 头校验和与 `feature_compat/ro_compat/incompat` 策略；新增 `EDST` v1 克隆数据集表编解码与逐记录校验和。
 - `snapshot.rs`：快照表 `ESNP` v1 持久化 `next_snap_id`/`entry_count` 与 300 字节记录（含 `root_bp`、`ref_count`、`origin_snap`、`state`、`flags`、记录校验和）；名称校验、重名/表满拒绝、两阶段销毁（DELETING → 回收）与挂载回收 DELETING 落地。
-- `egfs_data.rs`：v2 同步把对象表、目录、xattr、快照表与克隆数据集表在同一 txg 提交；挂载恢复快照管理器与克隆数据集；`snapshot_create/destroy/rollback/clone` 持久化，`rollback` 有可写句柄返回 `EBUSY`；xattr 改为真实值（名字 ≤255B、值 ≤64KiB、缓冲不足返回 `ERANGE`）；v1 只读挂载不静默改写，未知 incompat 拒绝挂载、未知 ro_compat 强制只读；`upgrade_v1_to_v2` 离线升级入口；`rollback` 后清空 ARC 条目防止旧映射缓存误命中。
-- `arc.rs`：新增 `reset_entries()` 供回滚失效缓存；`dataset.rs` 新增 `activate_read_only()`；`portable/error.rs` 新增 `ReadOnly`；`egfs_core.rs` 新增版本/只读、快照、克隆、xattr 与升级核心 API。
-- `tools/egfs-upgrade`：包装 `host-tests` 的 `egfs-upgrade` CLI，只写新建目标镜像、拒绝覆盖与同路径、源 v1 镜像保留为备份，升级前后做结构校验与 v2 重挂验证。
-- 验收：新增 `host-tests/tests/egfs_v2_test.rs` 六项测试（快照 create/list/destroy/rollback/clone 跨重启、克隆引用计数与 `EBUSY`、两阶段销毁与回滚重启、v1 只读挂载、未知特性位策略、xattr 真实值/边界/持久化、v1→v2 升级与 CLI roundtrip）；现有 EGFS host 套件通过。
+- `egfs_data.rs`：v2 同步把对象表、目录、xattr、快照表与克隆数据集表在同一 txg 提交；挂载恢复快照管理器与克隆数据集；`snapshot_create/destroy/rollback/clone` 持久化，`rollback` 有可写句柄返回 `EBUSY`；xattr 改为真实值（名字 ≤255B、值 ≤64KiB、缓冲不足返回 `ERANGE`）；v1 只读挂载不静默改写，未知 incompat 拒绝挂载、未知 ro_compat 强制只读；`rollback` 后清空 ARC 条目防止旧映射缓存误命中。
+- `arc.rs`：新增 `reset_entries()` 供回滚失效缓存；`dataset.rs` 新增 `activate_read_only()`；`portable/error.rs` 新增 `ReadOnly`；`egfs_core.rs` 新增版本/只读、快照、克隆与 xattr 核心 API。
+- 验收：新增 `host-tests/tests/egfs_v2_test.rs` 五项测试（快照 create/list/destroy/rollback/clone 跨重启、克隆引用计数与 `EBUSY`、两阶段销毁与回滚重启、v1 只读挂载、未知特性位策略、xattr 真实值/边界/持久化）；现有 EGFS host 套件通过。
 
 ---
 
@@ -375,7 +371,7 @@ E0 设计冻结
 
 | 风险 | 触发点 | 缓解 |
 |---|---|---|
-| v1→v2 数据损坏 | 原地改写元数据 | 只读挂载 + 离线升级 + 备份；禁止自动升级 |
+| v1→v2 数据损坏 | 原地改写元数据 | v1 仅只读挂载，禁止自动升级；项目未发布，不提供升级工具 |
 | 全局单例重构回归 | `get_egfs` 调用方多、热插拔/FREG 耦合 | E1 先适配器包装，逐步切调用方；每步跑 Edgine 回归 |
 | ZIL 回放不幂等 | 记录是“操作”而非“结果” | 记录结果状态；`seq` 排序；重复记录跳过；掉电测试 |
 | 快照回收竞态 | destroy 与 clone/打开句柄并发 | 两阶段 DELETING + refcount；`fsck` 收尾；rollback `EBUSY` |

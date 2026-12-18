@@ -1,4 +1,4 @@
-//! EGFS E2 验收: v2 元数据、快照持久化、真实 xattr 与 v1 只读/离线升级.
+//! EGFS E2 验收: v2 元数据、快照持久化、真实 xattr 与 v1 只读兼容.
 
 use std::fs::OpenOptions;
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -309,9 +309,8 @@ fn downgrade_meta_to_hvm1(block: &mut [u8]) {
 }
 
 #[test]
-fn v1_image_mounts_read_only_and_upgrade_copy_preserves_backup() {
+fn v1_image_mounts_read_only_without_silent_rewrite() {
     let src = temp_path("v1_src");
-    let dst = temp_path("v1_upgraded");
     let dev = Arc::new(FileBlockDevice::create(&src, SECTORS).expect("创建镜像失败"));
     let meta_off = {
         let fs = Egfs::format(dev.clone()).expect("格式化失败");
@@ -346,105 +345,16 @@ fn v1_image_mounts_read_only_and_upgrade_copy_preserves_backup() {
         // 同步必须是 no-op, 不得静默把 v1 原地改写.
         fs.sync().expect("只读同步应为 no-op");
     }
-    std::fs::copy(&src, &dst).expect("复制镜像失败");
-    {
-        let dev = Arc::new(FileBlockDevice::open(&dst).expect("打开副本失败"));
-        let fs = Egfs::open(dev).expect("打开副本失败");
-        fs.upgrade_v1_to_v2().expect("离线升级失败");
-    }
-    {
-        let dev = Arc::new(FileBlockDevice::open(&dst).expect("重新打开升级副本失败"));
-        let fs = Egfs::open(dev).expect("升级后重挂失败");
-        assert_eq!(fs.format_version(), 2);
-        assert!(!fs.is_read_only());
-        assert_eq!(
-            read_all(&fs, "/keep").expect("升级后读取失败"),
-            b"legacy-data"
-        );
-    }
-    // 源镜像仍是 v1 备份.
+    // 盘上头部仍应为 HVM1.
     {
         let mut file = OpenOptions::new()
             .read(true)
             .open(&src)
-            .expect("打开源备份失败");
+            .expect("打开源镜像失败");
         let mut block = vec![0u8; 4096];
         file.seek(SeekFrom::Start(meta_off)).expect("定位失败");
         file.read_exact(&mut block).expect("读取失败");
         assert_eq!(&block[..4], b"HVM1");
     }
     let _ = std::fs::remove_file(src);
-    let _ = std::fs::remove_file(dst);
-}
-#[test]
-fn upgrade_cli_roundtrip_preserves_source_and_refuses_overwrite() {
-    let src = temp_path("cli_v1_src");
-    let dst = temp_path("cli_v2_dst");
-    let dev = Arc::new(FileBlockDevice::create(&src, SECTORS).expect("创建镜像失败"));
-    let meta_off = {
-        let fs = Egfs::format(dev.clone()).expect("格式化失败");
-        create_file_with(&fs, "/cli", b"cli-data");
-        fs.sync().expect("同步失败");
-        let off = metadata_offset(&fs);
-        drop(fs);
-        drop(dev);
-        off
-    };
-    {
-        let mut file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(&src)
-            .expect("打开镜像失败");
-        let mut block = vec![0u8; 4096];
-        file.seek(SeekFrom::Start(meta_off)).expect("定位失败");
-        file.read_exact(&mut block).expect("读取失败");
-        downgrade_meta_to_hvm1(&mut block);
-        file.seek(SeekFrom::Start(meta_off)).expect("定位失败");
-        file.write_all(&block).expect("写回失败");
-        file.sync_all().expect("刷盘失败");
-    }
-    let output = std::process::Command::new(env!("CARGO_BIN_EXE_egfs-upgrade"))
-        .arg(&src)
-        .arg(&dst)
-        .output()
-        .expect("启动升级 CLI 失败");
-    assert!(
-        output.status.success(),
-        "升级 CLI 应成功: {}{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
-    assert!(dst.is_file(), "应生成目标 v2 镜像");
-    {
-        let mut file = OpenOptions::new()
-            .read(true)
-            .open(&src)
-            .expect("打开源备份失败");
-        let mut block = vec![0u8; 4096];
-        file.seek(SeekFrom::Start(meta_off)).expect("定位失败");
-        file.read_exact(&mut block).expect("读取失败");
-        assert_eq!(&block[..4], b"HVM1", "源镜像必须保持 v1 作为备份");
-    }
-    {
-        let dev = Arc::new(FileBlockDevice::open(&dst).expect("打开目标失败"));
-        let fs = Egfs::open(dev).expect("目标应可挂载");
-        assert_eq!(fs.format_version(), 2);
-        assert!(!fs.is_read_only());
-        assert_eq!(read_all(&fs, "/cli").expect("目标读取失败"), b"cli-data");
-    }
-    let again = std::process::Command::new(env!("CARGO_BIN_EXE_egfs-upgrade"))
-        .arg(&src)
-        .arg(&dst)
-        .output()
-        .expect("启动升级 CLI 失败");
-    assert!(!again.status.success(), "目标已存在时不得覆盖");
-    let same = std::process::Command::new(env!("CARGO_BIN_EXE_egfs-upgrade"))
-        .arg(&src)
-        .arg(&src)
-        .output()
-        .expect("启动升级 CLI 失败");
-    assert!(!same.status.success(), "同路径必须拒绝");
-    let _ = std::fs::remove_file(src);
-    let _ = std::fs::remove_file(dst);
 }

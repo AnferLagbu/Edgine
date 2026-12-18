@@ -381,7 +381,7 @@ impl EgfsData {
         self.read_only.load(Ordering::Acquire)
     }
 
-    /// 是否为等待离线升级的 v1 (HVM1) 只读挂载.
+    /// 是否为旧版 v1 (HVM1) 只读挂载.
     pub fn is_legacy_v1(&self) -> bool {
         self.format_version() == 1
     }
@@ -2128,43 +2128,6 @@ impl EgfsData {
             }
         }
         crate::functions::intcast::low_i32_from_u64(ds_id)
-    }
-
-    /// 离线升级入口: 将只读挂载的 v1 副本改写为 v2 元数据并提交新 uberblock.
-    ///
-    /// 仅允许对 v1 只读实例调用; 原 v1 镜像是否保留由调用方/tool 负责.
-    ///
-    /// # Errors
-    /// 未初始化、非磁盘/非 v1 实例返回参数类错误; 元数据序列化或落盘失败返回 I/O 错误.
-    pub fn upgrade_v1_to_v2(&self) -> Result<(), KernelError> {
-        if !self.is_initialized() {
-            return Err(KernelError::NotInitialized);
-        }
-        if !self.is_disk_mode() || !self.is_legacy_v1() {
-            return Err(KernelError::InvalidArgument);
-        }
-        let txg = self.spa.advance_txg();
-        let Some(meta_bp) = self.serialize_dataset_metadata(txg) else {
-            return Err(KernelError::Io);
-        };
-        {
-            let mut ub = self.spa.uberblock.lock();
-            ub.txg = txg;
-            ub.timestamp = crate::arch!(timestamp());
-            ub.alloc_watermark = self.spa.alloc_watermark();
-            ub.root_bp = meta_bp;
-        }
-        self.zil.sync(txg);
-        if self.spa.write_uberblock_to_disk() != 0 {
-            return Err(KernelError::Io);
-        }
-        let mut datasets = self.datasets.lock();
-        *datasets[0].root_bp.lock() = meta_bp;
-        datasets[0].writeable = true;
-        datasets[0].activate();
-        self.format_version.store(2, Ordering::Release);
-        self.read_only.store(false, Ordering::Release);
-        Ok(())
     }
 
     fn map_snapshot_error(err: EgfsSnapshotError) -> i32 {

@@ -1,9 +1,0 @@
-#!/bin/bash
-# egfs-upgrade — EGFS 离线 v1 -> v2 升级 CLI 包装.
-#
-# 用法: tools/egfs-upgrade <源 v1 镜像> <目标 v2 镜像>
-# 只写新建目标镜像, 源镜像保留为 v1 备份; 不执行原地升级.
-set -euo pipefail
-
-ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-exec cargo run --quiet --manifest-path "$ROOT/host-tests/Cargo.toml" --bin egfs-upgrade -- "$@"
