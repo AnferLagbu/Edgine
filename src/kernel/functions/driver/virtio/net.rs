@@ -551,6 +551,8 @@ impl VirtioNetDriver {
         );
         self.tx_vq.reclaim_desc(desc_idx);
         if !completed {
+            // 设备可能仍在读该 DMA 页, 不归还物理页以免复用造成设备写新所有者内存.
+            dma.abandon();
             slog_warn!(Driver, "virtio-net: TX 超时");
             return Err(VirtioNetError);
         }

@@ -306,7 +306,8 @@ impl EgfsService {
             return 0;
         }
         let mut lo: u32 = part_start;
-        let mut hi: u32 = 0xFFFF;
+        // 探测上界取设备真实扇区数, 不再硬编码 0xFFFF (原值把可用容量误截到约 32 MiB).
+        let mut hi = u32::try_from(device.sector_count()).unwrap_or(u32::MAX);
         let mut buf = [0u8; 512];
         let mut last_ok = lo;
         while lo < hi {

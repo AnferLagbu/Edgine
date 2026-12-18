@@ -3,7 +3,7 @@
 use crate::functions::fs::egfs::bp::EgfsBlockPointer;
 use crate::functions::fs::egfs::spa::HV_POOL_BLOCK_SIZE;
 use crate::functions::sync::irq_lock::IrqSpinLock as Mutex;
-use alloc::vec::Vec;
+use alloc::collections::BTreeMap;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 /// DMU 对象编号空间的保留编号 0.
@@ -254,8 +254,8 @@ impl EgfsDmuObject {
 
 /// DMU 对象集: 持有全部对象并负责编号分配与生命周期管理.
 pub struct EgfsObjSet {
-    /// 对象表 (受锁保护).
-    pub objects: Mutex<Vec<EgfsDmuObject>>,
+    /// 稀疏对象表: 对象编号到对象的映射 (受锁保护, 按编号有序支持对数级查找).
+    pub objects: Mutex<BTreeMap<u64, EgfsDmuObject>>,
     /// 下一个可分配的对象编号.
     pub next_obj_id: AtomicU64,
     /// 根目录对象编号.
@@ -264,14 +264,14 @@ pub struct EgfsObjSet {
     pub initialized: AtomicBool,
 }
 
-// SAFETY (Framekernel P2.2.2): EgfsObjSet 全部字段 (Mutex<T>, Atomic*, Vec) 自动 Send + Sync。
+// SAFETY (Framekernel P2.2.2): EgfsObjSet 全部字段 (Mutex<T>, Atomic*, BTreeMap) 自动 Send + Sync。
 
 impl EgfsObjSet {
     /// 构造空对象集, 根对象编号取 [`HV_DMU_OBJ_ROOT`].
     #[must_use]
     pub fn new() -> Self {
         Self {
-            objects: Mutex::new(Vec::new()),
+            objects: Mutex::new(BTreeMap::new()),
             next_obj_id: AtomicU64::new(HV_DMU_OBJ_ROOT + 1),
             root_obj: HV_DMU_OBJ_ROOT,
             initialized: AtomicBool::new(false),
@@ -284,50 +284,62 @@ impl EgfsObjSet {
         objs.clear();
         let mut root = EgfsDmuObject::new_dir(HV_DMU_OBJ_ROOT, owner_subject);
         root.birth_txg = 1;
-        objs.push(root);
-        let zap = EgfsDmuObject::new_zap(HV_DMU_OBJ_META);
-        objs.push(zap);
+        objs.insert(HV_DMU_OBJ_ROOT, root);
+        objs.insert(HV_DMU_OBJ_META, EgfsDmuObject::new_zap(HV_DMU_OBJ_META));
         self.next_obj_id
-            .store(HV_DMU_OBJ_ROOT + 2, Ordering::Release);
+            .store(HV_DMU_OBJ_ROOT + 1, Ordering::Release);
         self.initialized.store(true, Ordering::Release);
+    }
+
+    fn build_obj(obj_id: u64, obj_type: EgfsObjType, owner_subject: u64) -> Option<EgfsDmuObject> {
+        match obj_type {
+            EgfsObjType::File => Some(EgfsDmuObject::new_file(obj_id, owner_subject)),
+            EgfsObjType::Dir => Some(EgfsDmuObject::new_dir(obj_id, owner_subject)),
+            EgfsObjType::Zap | EgfsObjType::ZapMicro => Some(EgfsDmuObject::new_zap(obj_id)),
+            EgfsObjType::Symlink => Some(EgfsDmuObject::new_symlink(obj_id, owner_subject)),
+            _ => None,
+        }
     }
 
     /// 按类型分配新对象编号并插入对象表; 不支持的类型返回 `None`.
     pub fn alloc_obj(&self, obj_type: EgfsObjType, owner_subject: u64) -> Option<u64> {
         let obj_id = self.next_obj_id.fetch_add(1, Ordering::AcqRel);
-        let obj = match obj_type {
-            EgfsObjType::File => EgfsDmuObject::new_file(obj_id, owner_subject),
-            EgfsObjType::Dir => EgfsDmuObject::new_dir(obj_id, owner_subject),
-            EgfsObjType::Zap | EgfsObjType::ZapMicro => EgfsDmuObject::new_zap(obj_id),
-            EgfsObjType::Symlink => EgfsDmuObject::new_symlink(obj_id, owner_subject),
-            _ => return None,
-        };
-        self.objects.lock().push(obj);
+        let obj = Self::build_obj(obj_id, obj_type, owner_subject)?;
+        self.objects.lock().insert(obj_id, obj);
         Some(obj_id)
     }
 
-    /// 释放指定对象: 置 unused 并递减链接数; 对象不存在返回 false.
-    pub fn free_obj(&self, obj_id: u64) -> bool {
-        let mut objs = self.objects.lock();
-        if let Some(obj) = objs.iter_mut().find(|o| o.obj_id == obj_id) {
-            obj.used = false;
-            obj.link_count = obj.link_count.saturating_sub(1);
-            if obj.link_count == 0 {
-                obj.used = false;
-            }
-            true
-        } else {
-            false
+    /// 在指定对象编号处分配对象 (支持稀疏对象号); 编号保留或已存在返回 false.
+    pub fn alloc_obj_at(&self, obj_id: u64, obj_type: EgfsObjType, owner_subject: u64) -> bool {
+        if obj_id <= HV_DMU_OBJ_ROOT || obj_id == u64::MAX {
+            return false;
         }
+        let Some(obj) = Self::build_obj(obj_id, obj_type, owner_subject) else {
+            return false;
+        };
+        let mut objs = self.objects.lock();
+        if objs.contains_key(&obj_id) {
+            return false;
+        }
+        objs.insert(obj_id, obj);
+        self.next_obj_id.fetch_max(obj_id + 1, Ordering::AcqRel);
+        true
+    }
+
+    /// 释放指定对象并移出稀疏对象表; 对象不存在返回 false.
+    pub fn free_obj(&self, obj_id: u64) -> bool {
+        self.objects.lock().remove(&obj_id).is_some()
     }
 
     /// 按编号取对象副本; 不存在或已释放返回 `None`.
+    #[must_use]
     pub fn get_obj(&self, obj_id: u64) -> Option<EgfsDmuObject> {
         let objs = self.objects.lock();
-        objs.iter().find(|o| o.obj_id == obj_id && o.used).copied()
+        objs.get(&obj_id).filter(|o| o.used).copied()
     }
 
     /// 按编号取对象副本 (语义同 [`EgfsObjSet::get_obj`], 保留可变访问命名).
+    #[must_use]
     pub fn get_obj_mut(&self, obj_id: u64) -> Option<EgfsDmuObject> {
         self.get_obj(obj_id)
     }
@@ -335,22 +347,22 @@ impl EgfsObjSet {
     /// 用给定对象覆盖同编号的现有对象; 对象不存在返回 false.
     pub fn update_obj(&self, obj: &EgfsDmuObject) -> bool {
         let mut objs = self.objects.lock();
-        objs.iter_mut()
-            .find(|o| o.obj_id == obj.obj_id)
-            .is_some_and(|existing| {
-                *existing = *obj;
-                true
-            })
+        objs.get_mut(&obj.obj_id).is_some_and(|existing| {
+            *existing = *obj;
+            true
+        })
     }
 
     /// 取根目录对象副本.
+    #[must_use]
     pub fn get_root(&self) -> Option<EgfsDmuObject> {
         self.get_obj(self.root_obj)
     }
 
     /// 统计仍在使用的对象个数.
+    #[must_use]
     pub fn obj_count(&self) -> u64 {
-        self.objects.lock().iter().filter(|o| o.used).count() as u64
+        self.objects.lock().len() as u64
     }
 }
 
@@ -452,5 +464,22 @@ mod tests {
         };
         obj.cow_bp(old_bp, 20);
         assert_eq!(obj.birth_txg, 20, "birth_txg should be 20 after cow");
+    }
+    /// 稀疏对象号分配后应按编号直接定位且推进下一个编号.
+    #[test]
+    fn test_dmu_objset_sparse_ids() {
+        let os = EgfsObjSet::new();
+        os.init(0);
+        assert!(os.alloc_obj_at(1_000_003, EgfsObjType::File, 0));
+        assert!(!os.alloc_obj_at(1_000_003, EgfsObjType::Dir, 0));
+        assert_eq!(os.obj_count(), 3);
+        let Some(obj) = os.get_obj(1_000_003) else {
+            panic!("sparse object must be found");
+        };
+        assert_eq!(obj.obj_id, 1_000_003);
+        assert!(
+            os.next_obj_id.load(Ordering::Acquire) > 1_000_003,
+            "next_obj_id must advance past sparse id"
+        );
     }
 }

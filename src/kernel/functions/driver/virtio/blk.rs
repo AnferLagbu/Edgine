@@ -497,6 +497,7 @@ impl VirtioBlkDriver {
             || self.vq.pop_used().is_some(),
         );
         if !completed {
+            dma.abandon();
             self.vq.reclaim_desc(desc_status);
             self.vq.reclaim_desc(desc_req);
             slog_warn!(Driver, "virtio-blk: Flush 请求超时");
@@ -539,7 +540,14 @@ impl VirtioBlkDriver {
         dma.write_u32(4, 0);
         dma.write_u64(8, lba.to_le());
 
-        self.submit_and_wait(dma_phys, req_size, data_size, status_size, req_type, &dma)?;
+        self.submit_and_wait(
+            dma_phys,
+            req_size,
+            data_size,
+            status_size,
+            req_type,
+            &mut dma,
+        )?;
 
         // 读操作: 从 DMA 缓冲区拷贝到调用方
         let mut tmp = [0u8; BLK_SECTOR_SIZE];
@@ -577,7 +585,7 @@ impl VirtioBlkDriver {
             data_size,
             status_size,
             VIRTIO_BLK_T_OUT,
-            &dma,
+            &mut dma,
         )
     }
 
@@ -592,7 +600,7 @@ impl VirtioBlkDriver {
         data_size: usize,
         status_size: usize,
         req_type: u32,
-        dma: &DmaBuffer,
+        dma: &mut DmaBuffer,
     ) -> Result<(), VirtioBlkError> {
         // ── 准备描述符链 ──
         let desc_req = self.vq.prepare_desc(
@@ -641,6 +649,7 @@ impl VirtioBlkDriver {
             || self.vq.pop_used().is_some(),
         );
         if !completed {
+            dma.abandon();
             self.vq.reclaim_desc(desc_status);
             self.vq.reclaim_desc(desc_data);
             self.vq.reclaim_desc(desc_req);

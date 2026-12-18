@@ -8,6 +8,8 @@
 pub mod arc;
 /// ARC 的缓存接口抽象, 统一替换策略的调用面.
 pub mod arc_trait;
+/// 多级块指针树: 文件数据与元数据流的 COW 间接块索引.
+pub mod block_tree;
 /// 块指针: DVA、校验/压缩类型与出生事务组.
 pub mod bp;
 /// 校验和算法与统一的 `Checksum` 接口.

@@ -66,6 +66,8 @@ pub struct EgfsUberblock {
     pub pool_guid: u64,
     /// 最近一次 checkpoint 的事务组编号; 0 表示无.
     pub checkpoint_txg: u64,
+    /// 已持久化的分配水位 (字节偏移; 之后的新分配不得低于该值).
+    pub alloc_watermark: u64,
     /// 覆盖本块其余字段的 4×64 位 Fletcher4 校验和.
     pub checksum: [u64; 4],
     /// 魔数; 等于 `HV_SPA_MAGIC` 时才视为有效.
@@ -87,6 +89,7 @@ impl EgfsUberblock {
             root_dataset_obj: 0,
             pool_guid: 0,
             checkpoint_txg: 0,
+            alloc_watermark: 0,
             checksum: [0; 4],
             magic: 0,
             subject_domain_id: 0,
@@ -143,6 +146,8 @@ impl EgfsUberblock {
         off += 8;
         let checkpoint_txg = u64::from_le_bytes(bytes[off..off + 8].try_into().ok()?);
         off += 8;
+        let alloc_watermark = u64::from_le_bytes(bytes[off..off + 8].try_into().ok()?);
+        off += 8;
         let mut checksum = [0u64; 4];
         for i in 0..4 {
             checksum[i] = u64::from_le_bytes(bytes[off + i * 8..off + i * 8 + 8].try_into().ok()?);
@@ -158,6 +163,7 @@ impl EgfsUberblock {
             root_dataset_obj,
             pool_guid,
             checkpoint_txg,
+            alloc_watermark,
             checksum,
             magic,
             subject_domain_id,
@@ -220,6 +226,8 @@ pub struct EgfsSpa {
     pub arc: EgfsArc,
     /// 当前事务组编号.
     pub txg_current: AtomicU64,
+    /// 已持久化的分配水位 (当前单 vdev 的字节偏移).
+    pub alloc_watermark: AtomicU64,
     /// 是否正在同步事务组.
     pub txg_syncing: AtomicBool,
     /// 累计分配次数.
@@ -300,6 +308,7 @@ impl EgfsSpa {
             metaslabs: Mutex::new(Vec::new()),
             arc: EgfsArc::new(),
             txg_current: AtomicU64::new(0),
+            alloc_watermark: AtomicU64::new(0),
             txg_syncing: AtomicBool::new(false),
             alloc_count: AtomicU64::new(0),
             free_count: AtomicU64::new(0),
@@ -368,6 +377,7 @@ impl EgfsSpa {
         }
         self.arc.init_bytes(HV_ARC_DEFAULT_BYTES);
         self.txg_current.store(1, Ordering::Release);
+        self.alloc_watermark.store(0, Ordering::Release);
         self.state
             .store(EgfsPoolState::Active as u8, Ordering::Release);
         self.initialized.store(true, Ordering::Release);
@@ -432,7 +442,30 @@ impl EgfsSpa {
         true
     }
 
-    /// 在可用 metaslab 中按权重挑选最合适者, 分配对齐块并返回块指针.
+    /// 冷恢复时按持久化水位占用首 vdev 中水位以下的块, 并更新内存水位.
+    pub fn restore_alloc_watermark(&self, watermark: u64) {
+        let first_vdev_id = {
+            let vdevs = self.vdevs.lock();
+            vdevs.first().map(|v| v.config.vdev_id)
+        };
+        {
+            let mut ms_list = self.metaslabs.lock();
+            for ms in ms_list.iter_mut() {
+                if Some(ms.vdev_id) == first_vdev_id {
+                    ms.reserve_below(watermark);
+                }
+            }
+        }
+        self.alloc_watermark.store(watermark, Ordering::Release);
+    }
+
+    /// 返回当前已持久化的分配水位 (字节偏移).
+    #[must_use]
+    pub fn alloc_watermark(&self) -> u64 {
+        self.alloc_watermark.load(Ordering::Acquire)
+    }
+
+    /// 在可用 metaslab 中顺序挑选首个可用者, 分配对齐块并返回块指针.
     pub fn allocate(
         &self,
         size: u64,
@@ -442,8 +475,9 @@ impl EgfsSpa {
     ) -> Option<EgfsBlockPointer> {
         let rounded = size.div_ceil(HV_POOL_BLOCK_SIZE) * HV_POOL_BLOCK_SIZE;
         let mut ms_list = self.metaslabs.lock();
+        // 顺序优先选择编号最小的可用 metaslab, 使物理分配单调前进;
+        // 配合持久化分配水位即可在冷恢复后从水位之后继续分配.
         let mut best_vdev_id: u16 = 0;
-        let mut best_weight: u64 = 0;
         let mut best_ms_idx: Option<usize> = None;
         for (i, ms) in ms_list.iter().enumerate() {
             if !ms.is_available() {
@@ -452,15 +486,38 @@ impl EgfsSpa {
             if ms.free_space.load(Ordering::Relaxed) < rounded {
                 continue;
             }
-            if ms.weight > best_weight {
-                best_weight = ms.weight;
-                best_vdev_id = ms.vdev_id;
-                best_ms_idx = Some(i);
-            }
+            best_vdev_id = ms.vdev_id;
+            best_ms_idx = Some(i);
+            break;
         }
-        let ms_idx = best_ms_idx?;
-        let offset = ms_list[ms_idx].alloc(rounded)?;
+        let Some(ms_idx) = best_ms_idx else {
+            let total_free: u64 = ms_list
+                .iter()
+                .map(|m| m.free_space.load(Ordering::Relaxed))
+                .sum();
+            crate::slog_err!(
+                FS,
+                "[EGFS] allocate failed: size={} rounded={} ms_count={} total_free={}",
+                size,
+                rounded,
+                ms_list.len(),
+                total_free
+            );
+            return None;
+        };
+        let Some(offset) = ms_list[ms_idx].alloc(rounded) else {
+            crate::slog_err!(
+                FS,
+                "[EGFS] ms alloc failed: ms={} free={} rounded={}",
+                ms_idx,
+                ms_list[ms_idx].free_space.load(Ordering::Relaxed),
+                rounded
+            );
+            return None;
+        };
         drop(ms_list);
+        self.alloc_watermark
+            .fetch_max(offset.saturating_add(rounded), Ordering::AcqRel);
         let dva = EgfsDva::new(
             best_vdev_id,
             offset,
@@ -802,6 +859,7 @@ mod tests {
             root_dataset_obj: 0,
             pool_guid: 0xABCD,
             checkpoint_txg: 0,
+            alloc_watermark: 0,
             checksum: [0; 4],
             magic: HV_SPA_MAGIC,
             subject_domain_id: 0,

@@ -96,6 +96,21 @@ impl Egfs {
         }
     }
 
+    /// 调整文件描述符当前偏移 (`whence`: 0=SET, 1=CUR, 2=END), 返回新偏移.
+    ///
+    /// # Errors
+    /// 描述符或 `whence` 无效、或对象不存在时返回对应 [`EgfsError`].
+    pub fn seek_file(&self, fd: u32, offset: i64, whence: u32) -> Result<u64, EgfsError> {
+        let rc = self.data.seek(fd, offset, whence);
+        if rc < 0 {
+            return Err(match i32::try_from(rc) {
+                Ok(code) => rc_to_error(code),
+                Err(_) => EgfsError::InvalidArgument,
+            });
+        }
+        u64::try_from(rc).map_err(|_| EgfsError::InvalidArgument)
+    }
+
     /// 关闭描述符.
     ///
     /// # Errors

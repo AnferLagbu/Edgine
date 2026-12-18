@@ -113,6 +113,31 @@ impl EgfsMetaslab {
         Some(offset)
     }
 
+    /// 将本 metaslab 中位于绝对偏移 `watermark` 之前的块全部标记为已占用.
+    ///
+    /// 冷恢复时由持久化分配水位调用, 使首次适配分配从水位之后继续, 避免
+    /// COW 分配重新落到仍然存活的块上; 水位以上保持空闲.
+    pub fn reserve_below(&mut self, watermark: u64) {
+        if watermark <= self.start || self.max_block == 0 {
+            return;
+        }
+        let end = self.start.saturating_add(self.size);
+        let clamped = watermark.min(end);
+        let blocks =
+            crate::functions::intcast::low_u32_from_u64((clamped - self.start) / HV_MS_BLOCK_SIZE)
+                .min(self.max_block);
+        for b in 0..blocks {
+            self.clear_bit(b);
+        }
+        let occupied = u64::from(blocks) * HV_MS_BLOCK_SIZE;
+        self.allocated.fetch_add(occupied, Ordering::Relaxed);
+        self.free_space.fetch_sub(occupied, Ordering::Relaxed);
+        self.update_weight();
+        if self.free_space.load(Ordering::Relaxed) == 0 {
+            self.state = EgfsMsState::Full;
+        }
+    }
+
     /// 释放 `[offset, offset + size)` 区间, 将覆盖的块重新标记为空闲.
     ///
     /// 越界的块标记会被忽略; `offset` 小于区间起点时按起点处理。

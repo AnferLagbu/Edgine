@@ -2009,10 +2009,12 @@ mod tests {
         let zap = EgfsZap::with_capacity(2);
         assert!(zap.insert("a", b"1"));
         assert!(zap.insert("b", b"2"));
-        // 内核实现: 容量满后一切 insert 均拒 (含已存在键的更新)
-        assert!(!zap.insert("c", b"3"));
-        assert!(!zap.insert("a", b"x"));
-        assert_eq!(zap.len(), 2);
+        // 索引层已改为可增长 ZAP: 初始容量满后继续插入自动扩容, 且允许更新已有键
+        assert!(zap.insert("c", b"3"));
+        assert!(zap.insert("a", b"x"));
+        assert_eq!(zap.len(), 3);
+        assert_eq!(zap.lookup("c"), Some(b"3".to_vec()));
+        assert_eq!(zap.lookup("a"), Some(b"x".to_vec()));
     }
 
     #[test]
@@ -2106,8 +2108,8 @@ mod tests {
         let f = dmu
             .alloc_obj(EgfsObjType::File, 0x100)
             .expect("File 分配成功");
-        // init 后 next_obj_id = root+2 = 4
-        assert!(f >= 4);
+        // init 显式插入 meta(1) 与 root(2), next_obj_id = root+1 = 3
+        assert!(f >= 3);
         assert_eq!(
             dmu.get_obj(f).expect("已分配对象可查").obj_type,
             EgfsObjType::File

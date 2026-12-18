@@ -3,14 +3,15 @@
 
 use crate::functions::fs::KernelError;
 use crate::functions::fs::egfs::arc::{EgfsArcBufType, EgfsArcKey};
+use crate::functions::fs::egfs::block_tree::{self, HV_BTREE_BLOCK_BYTES};
 use crate::functions::fs::egfs::bp::{EgfsBlockPointer, EgfsCksumType, EgfsCompType};
-use crate::functions::fs::egfs::compress;
 use crate::functions::fs::egfs::dataset::EgfsDataset;
 use crate::functions::fs::egfs::dmu::{EgfsDmuObject, EgfsObjType, HV_DMU_OBJ_ROOT};
 use crate::functions::fs::egfs::portable::block::EgfsBlockDevice;
 use crate::functions::fs::egfs::snapshot::EgfsSnapshotManager;
 use crate::functions::fs::egfs::spa::{EgfsPoolState, EgfsSpa, HV_POOL_BLOCK_SIZE};
 use crate::functions::fs::egfs::txg::EgfsTxgGroup;
+use crate::functions::fs::egfs::zap::EgfsZap;
 use crate::functions::fs::egfs::zil::{EgfsZil, EgfsZilRecord};
 use crate::functions::sync::irq_lock::IrqSpinLock as Mutex;
 use alloc::sync::Arc;
@@ -84,12 +85,13 @@ pub struct EgfsData {
 // SAFETY (Framekernel P2.2.2): EgfsData 全部字段 (Mutex<T>, Atomic*, EgfsSpa/EgfsZil/EgfsSnapshotManager)
 // 都自动实现 Send + Sync, 无需 unsafe impl。
 
-/// 待序列化的数据集元数据快照: (对象清单, 目录条目清单, 下一个对象编号).
-type SerializeSnapshot = (
-    Vec<EgfsDmuObject>,
-    Vec<(alloc::string::String, Vec<u8>)>,
-    u64,
-);
+/// 待序列化的数据集元数据快照: 对象清单、目录 ZAP 编码、目录条目数与下一个对象编号.
+struct SerializeSnapshot {
+    objects: Vec<EgfsDmuObject>,
+    dir_encoded: Vec<u8>,
+    entry_count: u32,
+    next_id: u64,
+}
 
 impl Default for EgfsData {
     fn default() -> Self {
@@ -276,6 +278,9 @@ impl EgfsData {
             *stored = ub;
         }
         self.spa.txg_current.store(ub.txg, Ordering::Release);
+        // 冷恢复时把已持久化的分配水位重新占用到 metaslab 位图, 防止后续
+        // COW 分配从低位重新开始覆盖仍然存活的数据块/元数据块.
+        self.spa.restore_alloc_watermark(ub.alloc_watermark);
         self.spa.formatted.store(true, Ordering::Release);
         self.spa.disk_present.store(true, Ordering::Release);
         self.mode.store(EgfsMode::Disk as u8, Ordering::Release);
@@ -412,9 +417,7 @@ impl EgfsData {
 
     /// 从描述符当前偏移读取数据并推进偏移, 返回实际读取字节数.
     ///
-    /// B-05: 按 4 KiB 文件块循环, 每块只向 SPA 读所需区间; 大 `count` 不再
-    /// 触发“整文件块指针重读”. 每个块读在 vdev 锁外等待, 多线程可形成
-    /// 多请求在途.
+    /// 按 4 KiB 逻辑块经间接块树定位, 每块从 ARC 或盘上读取后只复制所需子区间.
     pub fn read(&self, fd: u32, buf: &mut [u8], count: u32) -> i32 {
         let (obj_id, offset) = {
             let fds = self.fds.lock();
@@ -440,14 +443,15 @@ impl EgfsData {
         if to_read == 0 {
             return 0;
         }
-        let block_size = crate::functions::intcast::usize_from_u64(HV_POOL_BLOCK_SIZE);
+        let block_size = HV_BTREE_BLOCK_BYTES;
         let mut done = 0usize;
         while done < to_read {
             let cur = offset + done as u64;
-            let block_offset = (cur / HV_POOL_BLOCK_SIZE) * HV_POOL_BLOCK_SIZE;
+            let logical = cur / HV_POOL_BLOCK_SIZE;
+            let block_offset = logical * HV_POOL_BLOCK_SIZE;
             let intra = crate::functions::intcast::usize_from_u64(cur - block_offset);
             let chunk = (to_read - done).min(block_size.saturating_sub(intra));
-            let block_key = EgfsArcKey::new(0, (obj_id << 40) | block_offset, obj.birth_txg);
+            let block_key = Self::data_arc_key(obj_id, logical);
             buf[done..done + chunk].fill(0);
             if let Some(data) = self.spa.arc.lookup_slice(&block_key) {
                 let src_end = intra.saturating_add(chunk).min(data.len());
@@ -455,21 +459,12 @@ impl EgfsData {
                 if copied > 0 {
                     buf[done..done + copied].copy_from_slice(&data[intra..src_end]);
                 }
-            } else if self.is_disk_mode() && !obj.bp.is_null() {
-                let block_len = block_size
-                    .min(crate::functions::intcast::usize_from_u64(
-                        obj.size.saturating_sub(block_offset),
-                    ))
-                    .min(crate::functions::intcast::usize_from_u64(u64::from(
-                        obj.bp.prop.physical_size,
-                    )));
-                let mut disk_buf = vec![0u8; block_len];
-                if block_len > 0
-                    && self
-                        .spa
-                        .read_bp_range(&obj.bp, block_offset, block_len, &mut disk_buf)
-                        == 0
-                {
+            } else if self.is_disk_mode()
+                && !obj.bp.is_null()
+                && let Some(data_bp) = block_tree::lookup_block(&self.spa, &obj.bp, logical)
+            {
+                let mut disk_buf = vec![0u8; block_size];
+                if self.spa.read_bp(&data_bp, &mut disk_buf) == 0 {
                     let src_end = intra.saturating_add(chunk).min(disk_buf.len());
                     let copied = src_end.saturating_sub(intra);
                     if copied > 0 {
@@ -489,7 +484,16 @@ impl EgfsData {
         crate::functions::intcast::low_i32_from_usize(to_read)
     }
 
+    /// 构造文件数据块的 ARC 键 (数据块以 4 KiB 对齐, 键跨写入稳定).
+    fn data_arc_key(obj_id: u64, logical: u64) -> EgfsArcKey {
+        // 低 28 位给逻辑块号 (单文件 1 TiB), 高位给对象号; 出生 txg 固定 0 使覆盖写命中同一键.
+        EgfsArcKey::new(0, (obj_id << 28) | (logical & 0x0FFF_FFFF), 0)
+    }
+
     /// 向描述符当前偏移写入数据并推进偏移, 返回实际写入字节数.
+    ///
+    /// 磁盘模式按 4 KiB 逻辑块拆分: 部分块先读旧数据做读改写, 再沿间接块树 COW
+    /// 替换根指针; 支持跨块写入、稀疏高位偏移与多级间接块.
     pub fn write(&self, fd: u32, buf: &[u8], count: u32) -> i32 {
         let (obj_id, offset, flags) = {
             let fds = self.fds.lock();
@@ -502,7 +506,7 @@ impl EgfsData {
         if flags & 0x0001 != 0 && flags & 0x0002 == 0 {
             return KernelError::PermissionDenied.as_i32();
         }
-        let mut obj = {
+        let obj = {
             let datasets = self.datasets.lock();
             match datasets[0].objset.get_obj(obj_id) {
                 Some(o) => o,
@@ -514,31 +518,86 @@ impl EgfsData {
             return 0;
         }
         let txg = self.spa.current_txg();
-        let cksum_type = EgfsCksumType::Fletcher4;
-        let comp_type = EgfsCompType::Off;
-        let compressed = compress::compress(&buf[..to_write], comp_type);
-        let write_data = compressed.as_deref().unwrap_or(&buf[..to_write]);
-        let Some(new_bp) = self
-            .spa
-            .allocate(write_data.len() as u64, cksum_type, comp_type, txg)
-        else {
-            return KernelError::NoSpace.as_i32();
-        };
-        if self.is_disk_mode() && self.spa.write_bp(&new_bp, write_data) != 0 {
-            self.spa.free(&new_bp, txg);
-            return KernelError::Io.as_i32();
+        let block_size = HV_BTREE_BLOCK_BYTES;
+        let mut new_root = obj.bp;
+        let mut new_nblocks = obj.nblocks;
+        let mut done = 0usize;
+        // 新文件首写走整块树直写快路径: 顺序写全部叶子再自底向上建间接层,
+        // 避免逐 4 KiB 块 COW 重复复制路径造成的 O(深度) 写放大与临时空间膨胀.
+        if self.is_disk_mode() && new_root.is_null() && offset == 0 {
+            let Some(root) = block_tree::write_stream(&self.spa, &buf[..to_write], txg) else {
+                return KernelError::NoSpace.as_i32();
+            };
+            new_root = root;
+            new_nblocks = (to_write as u64).div_ceil(HV_POOL_BLOCK_SIZE);
+            done = to_write;
         }
-        obj.cow_bp(new_bp, txg);
+        while done < to_write {
+            let cur = offset + done as u64;
+            let logical = cur / HV_POOL_BLOCK_SIZE;
+            let intra = crate::functions::intcast::usize_from_u64(cur % HV_POOL_BLOCK_SIZE);
+            let chunk = (to_write - done).min(block_size - intra);
+            let key = Self::data_arc_key(obj_id, logical);
+            let mut block_buf = vec![0u8; block_size];
+            let full_overwrite = intra == 0 && chunk == block_size;
+            if self.is_disk_mode() {
+                let existing = if new_root.is_null() {
+                    None
+                } else {
+                    block_tree::lookup_block(&self.spa, &new_root, logical)
+                };
+                if let Some(bp) = existing {
+                    if !full_overwrite && self.spa.read_bp(&bp, &mut block_buf) != 0 {
+                        return KernelError::Io.as_i32();
+                    }
+                } else {
+                    new_nblocks = new_nblocks.saturating_add(1);
+                }
+                block_buf[intra..intra + chunk].copy_from_slice(&buf[done..done + chunk]);
+                let Some(updated) =
+                    block_tree::write_block(&self.spa, &new_root, logical, &block_buf, txg)
+                else {
+                    return KernelError::NoSpace.as_i32();
+                };
+                new_root = updated;
+                self.spa.arc.insert(key, &block_buf, EgfsArcBufType::Data);
+            } else {
+                if let Some(cached) = self.spa.arc.lookup_slice(&key) {
+                    let n = cached.len().min(block_size);
+                    block_buf[..n].copy_from_slice(&cached[..n]);
+                } else {
+                    new_nblocks = new_nblocks.saturating_add(1);
+                }
+                block_buf[intra..intra + chunk].copy_from_slice(&buf[done..done + chunk]);
+                self.spa.arc.insert(key, &block_buf, EgfsArcBufType::Data);
+            }
+            done += chunk;
+        }
+        self.finish_write(fd, obj, new_root, new_nblocks, txg, (offset, to_write));
+        crate::functions::intcast::low_i32_from_usize(to_write)
+    }
+
+    /// 提交一次写入后的对象元数据、事务组脏记录与文件偏移推进.
+    fn finish_write(
+        &self,
+        fd: u32,
+        mut obj: EgfsDmuObject,
+        new_root: EgfsBlockPointer,
+        new_nblocks: u64,
+        txg: u64,
+        range: (u64, usize),
+    ) {
+        let (offset, to_write) = range;
+        if self.is_disk_mode() {
+            obj.cow_bp(new_root, txg);
+        } else {
+            obj.birth_txg = txg;
+            obj.dirty = true;
+        }
+        obj.nblocks = new_nblocks;
         obj.size = (offset + to_write as u64).max(obj.size);
         // Framekernel P2.2.2: 使用 safe timestamp() 替代 extern "C" timer_get_ticks
         obj.mtime = crate::arch!(timestamp());
-        if !self.is_disk_mode() {
-            let block_offset = (offset / HV_POOL_BLOCK_SIZE) * HV_POOL_BLOCK_SIZE;
-            let arc_key = EgfsArcKey::new(0, (obj_id << 40) | block_offset, txg);
-            self.spa
-                .arc
-                .insert(arc_key, &buf[..to_write], EgfsArcBufType::Data);
-        }
         {
             let datasets = self.datasets.lock();
             datasets[0].objset.update_obj(&obj);
@@ -551,7 +610,7 @@ impl EgfsData {
         }
         self.zil.add_record(EgfsZilRecord::new_write(
             txg,
-            obj_id,
+            obj.obj_id,
             offset,
             crate::functions::intcast::low_u32_from_usize(to_write),
         ));
@@ -559,7 +618,6 @@ impl EgfsData {
             let mut fds = self.fds.lock();
             fds[fd as usize].offset += to_write as u64;
         }
-        crate::functions::intcast::low_i32_from_usize(to_write)
     }
 
     /// 创建目录, 成功返回 0.
@@ -1130,6 +1188,7 @@ impl EgfsData {
             let mut ub = self.spa.uberblock.lock();
             ub.txg = txg;
             ub.timestamp = crate::arch!(timestamp());
+            ub.alloc_watermark = self.spa.alloc_watermark();
             if let Some(bp) = meta_bp {
                 ub.root_bp = bp;
             }
@@ -1150,44 +1209,95 @@ impl EgfsData {
         rc
     }
 
-    /// 序列化数据集元数据为块指针 (仅磁盘模式有效, 失败返回 `None`)
+    /// 序列化数据集元数据为块指针 (仅磁盘模式有效, 失败返回 `None`).
+    ///
+    /// 对象表与目录 ZAP 各自写成多级块树, 小头部保存两组根指针与长度; 不再把整份
+    /// 元数据塞进单个块指针, 也不再依赖固定对象/条目上限之外的布局假设.
     fn serialize_dataset_metadata(&self, txg: u64) -> Option<EgfsBlockPointer> {
-        let (objects, dir_entries, next_id) = self.collect_serialize_snapshot()?;
-        let total = Self::metadata_total_size(&objects, &dir_entries);
-        let buf = Self::encode_metadata(&objects, &dir_entries, next_id, total)?;
-
         if !self.is_disk_mode() {
             return None;
         }
-        let bp = self.spa.allocate(
-            buf.len() as u64,
-            EgfsCksumType::Fletcher4,
-            EgfsCompType::Off,
+        let Some(snap) = self.collect_serialize_snapshot() else {
+            crate::slog_err!(FS, "[EGFS] serialize: snapshot failed");
+            return None;
+        };
+        let Some(obj_buf) = Self::encode_object_table(&snap.objects) else {
+            crate::slog_err!(FS, "[EGFS] serialize: encode object table failed");
+            return None;
+        };
+        let Some(obj_bp) = block_tree::write_stream(&self.spa, &obj_buf, txg) else {
+            crate::slog_err!(
+                FS,
+                "[EGFS] serialize: object tree write failed ({} bytes)",
+                obj_buf.len()
+            );
+            return None;
+        };
+        let Some(dir_bp) = block_tree::write_stream(&self.spa, &snap.dir_encoded, txg) else {
+            crate::slog_err!(
+                FS,
+                "[EGFS] serialize: dir tree write failed ({} bytes)",
+                snap.dir_encoded.len()
+            );
+            return None;
+        };
+
+        let mut meta = vec![0u8; HV_BTREE_BLOCK_BYTES];
+        meta[..4].copy_from_slice(b"HVM1");
+        if !Self::write_le32(&mut meta, 4, 1)
+            || !Self::write_le32(&mut meta, 8, u32::try_from(snap.objects.len()).ok()?)
+            || !Self::write_le32(&mut meta, 12, snap.entry_count)
+            || !Self::write_le64(&mut meta, 16, snap.next_id)
+            || !Self::write_le32(&mut meta, 24, u32::try_from(obj_buf.len()).ok()?)
+            || !Self::write_le32(&mut meta, 28, u32::try_from(snap.dir_encoded.len()).ok()?)
+        {
+            crate::slog_err!(FS, "[EGFS] serialize: metadata header encode failed");
+            return None;
+        }
+        let bp_bytes = EgfsBlockPointer::BYTES;
+        let obj_start = 32usize;
+        let dir_start = obj_start + bp_bytes;
+        meta[obj_start..dir_start].copy_from_slice(obj_bp.as_bytes());
+        meta[dir_start..dir_start + bp_bytes].copy_from_slice(dir_bp.as_bytes());
+
+        let Some(bp) = self.spa.allocate(
+            meta.len() as u64,
+            crate::functions::fs::egfs::bp::EgfsCksumType::Fletcher4,
+            crate::functions::fs::egfs::bp::EgfsCompType::Off,
             txg,
-        )?;
-        if self.spa.write_bp(&bp, &buf) != 0 {
+        ) else {
+            crate::slog_err!(FS, "[EGFS] serialize: meta allocate failed");
+            return None;
+        };
+        let write_rc = self.spa.write_bp(&bp, &meta);
+        if write_rc != 0 {
             self.spa.free(&bp, txg);
+            crate::slog_err!(FS, "[EGFS] serialize: meta write failed rc={}", write_rc);
             return None;
         }
         Some(bp)
     }
 
-    /// 收集待序列化的对象/目录条目快照 (超出安全上限返回 `None`)
+    /// 收集待序列化的对象/目录条目快照 (超出安全上限返回 `None`).
     fn collect_serialize_snapshot(&self) -> Option<SerializeSnapshot> {
         const MAX_SERIALIZE_OBJECTS: usize = 65536;
         const MAX_SERIALIZE_ENTRIES: usize = 65536;
 
-        let (objects, dir_entries, next_id) = {
+        let (objects, dir_encoded, next_id) = {
             let datasets = self.datasets.lock();
             let ds = &datasets[0];
             let objs = ds.objset.objects.lock();
-            let obj_clones: Vec<EgfsDmuObject> = objs.iter().filter(|o| o.used).copied().collect();
-            let dir_list = ds.dir_zap.entries();
+            let obj_clones: Vec<EgfsDmuObject> =
+                objs.values().filter(|o| o.used).copied().collect();
+            drop(objs);
+            let encoded = ds.dir_zap.encode()?;
             let next = ds.objset.next_obj_id.load(Ordering::Acquire);
-            (obj_clones, dir_list, next)
+            (obj_clones, encoded, next)
         };
-
-        if objects.len() > MAX_SERIALIZE_OBJECTS || dir_entries.len() > MAX_SERIALIZE_ENTRIES {
+        let entry_count = u32::from_le_bytes(dir_encoded.get(8..12)?.try_into().ok()?);
+        if objects.len() > MAX_SERIALIZE_OBJECTS
+            || usize::try_from(entry_count).ok()? > MAX_SERIALIZE_ENTRIES
+        {
             crate::slog_err!(
                 FS,
                 "[EGFS] serialize: object/entry count exceeds safety limit"
@@ -1195,88 +1305,29 @@ impl EgfsData {
             return None;
         }
 
-        Some((objects, dir_entries, next_id))
-    }
-
-    /// 计算元数据序列化缓冲区的总字节数
-    fn metadata_total_size(
-        objects: &[EgfsDmuObject],
-        dir_entries: &[(alloc::string::String, Vec<u8>)],
-    ) -> u32 {
-        const OBJ_RECORD_SIZE: usize = 222;
-
-        let mut total = 32u32;
-        for _ in objects {
-            total += crate::functions::intcast::low_u32_from_usize(OBJ_RECORD_SIZE);
-        }
-        for (name, _) in dir_entries {
-            total += 2 + crate::functions::intcast::low_u32_from_usize(name.len()) + 8;
-        }
-        total
-    }
-
-    /// 将元数据头、对象记录与目录条目编码进缓冲区 (失败返回 `None`)
-    fn encode_metadata(
-        objects: &[EgfsDmuObject],
-        dir_entries: &[(alloc::string::String, Vec<u8>)],
-        next_id: u64,
-        total: u32,
-    ) -> Option<Vec<u8>> {
-        let mut buf = vec![0u8; total as usize];
-        buf[0] = b'H';
-        buf[1] = b'V';
-        buf[2] = b'M';
-        buf[3] = b'1';
-        if !Self::write_metadata_header(
-            &mut buf,
-            crate::functions::intcast::low_u32_from_usize(objects.len()),
-            crate::functions::intcast::low_u32_from_usize(dir_entries.len()),
+        Some(SerializeSnapshot {
+            objects,
+            dir_encoded,
+            entry_count,
             next_id,
-            total,
-        ) {
-            return None;
-        }
+        })
+    }
 
-        let mut off = 32usize;
+    /// 将对象清单编码为连续记录流.
+    fn encode_object_table(objects: &[EgfsDmuObject]) -> Option<Vec<u8>> {
+        const OBJ_RECORD_SIZE: usize = 202;
+        let total = objects.len().checked_mul(OBJ_RECORD_SIZE)?;
+        let mut buf = vec![0u8; total];
+        let mut off = 0usize;
         for obj in objects {
             off = Self::write_object_record(&mut buf, off, obj)?;
         }
-        for (name, value) in dir_entries {
-            off = Self::write_dir_entry_record(&mut buf, off, name, value)?;
-        }
-
         Some(buf)
-    }
-
-    /// 写入元数据头 (版本/对象数/条目数/`next_id`/总长), 越界返回 `false`
-    fn write_metadata_header(
-        buf: &mut [u8],
-        obj_count: u32,
-        entry_count: u32,
-        next_id: u64,
-        total: u32,
-    ) -> bool {
-        if !Self::write_le32(buf, 4, 1) {
-            return false;
-        }
-        if !Self::write_le32(buf, 8, obj_count) {
-            return false;
-        }
-        if !Self::write_le32(buf, 12, entry_count) {
-            return false;
-        }
-        if !Self::write_le64(buf, 16, next_id) {
-            return false;
-        }
-        if !Self::write_le32(buf, 24, total) {
-            return false;
-        }
-        true
     }
 
     /// 写入单条对象记录, 返回下一个写入偏移; 越界返回 `None`
     fn write_object_record(buf: &mut [u8], mut off: usize, obj: &EgfsDmuObject) -> Option<usize> {
-        const OBJ_RECORD_SIZE: usize = 222;
+        const OBJ_RECORD_SIZE: usize = 202;
 
         if off + OBJ_RECORD_SIZE > buf.len() {
             return None;
@@ -1349,124 +1400,126 @@ impl EgfsData {
         Some(off)
     }
 
-    /// 写入单条目录条目记录, 返回下一个写入偏移; 越界或值形态非法返回 `None`
-    ///
-    /// 值 = 目录项绑定的对象号 (小端 u64, 与 `EgfsZap::insert_u64` 同形). 读侧
-    /// `parse_dir_entry_record` 一直按对象号解析, 故写侧丢值会让冷恢复后所有名字
-    /// 绑到对象 0 —— 名字还在而文件全打不开.
-    fn write_dir_entry_record(
-        buf: &mut [u8],
-        mut off: usize,
-        name: &str,
-        value: &[u8],
-    ) -> Option<usize> {
-        let name_bytes = name.as_bytes();
-        if off + 2 + name_bytes.len() + 8 > buf.len() {
-            return None;
-        }
-        let obj_id = u64::from_le_bytes(*value.first_chunk::<8>()?);
-        if !Self::write_le16(
-            buf,
-            off,
-            crate::functions::intcast::low_u16_from_usize(name_bytes.len()),
-        ) {
-            return None;
-        }
-        off += 2;
-        buf[off..off + name_bytes.len()].copy_from_slice(name_bytes);
-        off += name_bytes.len();
-        if !Self::write_le64(buf, off, obj_id) {
-            return None;
-        }
-        off += 8;
-        Some(off)
-    }
-
-    /// 从块指针反序列化数据集元数据, 成功返回 `true`
+    /// 从块指针反序列化数据集元数据, 成功返回 `true`.
     fn deserialize_dataset_metadata(&self, bp: &EgfsBlockPointer) -> bool {
+        const MAX_DESERIALIZE_OBJECTS: usize = 65536;
+        const MAX_DESERIALIZE_ENTRIES: usize = 65536;
         if bp.is_null() || !self.is_disk_mode() {
             return false;
         }
-        let mut buf = vec![0u8; bp.prop.physical_size as usize];
-        if self.spa.read_bp(bp, &mut buf) != 0 {
-            return false;
-        }
-        if buf.len() < 32 {
-            return false;
-        }
-        if buf[0] != b'H' || buf[1] != b'V' || buf[2] != b'M' || buf[3] != b'1' {
-            return false;
-        }
-
-        let Some((obj_count, zap_count, next_obj_id)) = Self::parse_metadata_header(&buf) else {
+        let Ok(phys) = usize::try_from(bp.prop.physical_size) else {
             return false;
         };
-
-        self.restore_metadata(&buf, obj_count, zap_count, next_obj_id)
-    }
-
-    /// 解析元数据头部的计数与 `next_obj_id` (含上限与长度校验)
-    fn parse_metadata_header(buf: &[u8]) -> Option<(usize, usize, u64)> {
-        const OBJ_RECORD_SIZE: usize = 222;
-        const MAX_DESERIALIZE_OBJECTS: usize = 65536;
-        const MAX_DESERIALIZE_ENTRIES: usize = 65536;
-
-        let obj_count = Self::read_le32(buf, 8)? as usize;
-        let zap_count = Self::read_le32(buf, 12)? as usize;
-        let next_obj_id = Self::read_le64(buf, 16)?;
-
-        if obj_count > MAX_DESERIALIZE_OBJECTS || zap_count > MAX_DESERIALIZE_ENTRIES {
+        if phys < 32 + 2 * EgfsBlockPointer::BYTES {
+            return false;
+        }
+        let mut meta = vec![0u8; phys];
+        if self.spa.read_bp(bp, &mut meta) != 0 {
+            return false;
+        }
+        if meta.len() < 32 || &meta[..4] != b"HVM1" {
+            return false;
+        }
+        let Some(obj_count) = Self::read_le32(&meta, 8) else {
+            return false;
+        };
+        let Some(entry_count) = Self::read_le32(&meta, 12) else {
+            return false;
+        };
+        let Some(next_obj_id) = Self::read_le64(&meta, 16) else {
+            return false;
+        };
+        let Some(obj_len) = Self::read_le32(&meta, 24) else {
+            return false;
+        };
+        let Some(dir_len) = Self::read_le32(&meta, 28) else {
+            return false;
+        };
+        let (Ok(obj_count), Ok(entry_count)) =
+            (usize::try_from(obj_count), usize::try_from(entry_count))
+        else {
+            return false;
+        };
+        if obj_count > MAX_DESERIALIZE_OBJECTS || entry_count > MAX_DESERIALIZE_ENTRIES {
             crate::slog_err!(
                 FS,
                 "[EGFS] deserialize: count exceeds safety limit, possible corruption"
             );
-            return None;
+            return false;
         }
-
-        let expected_min =
-            32u64 + obj_count as u64 * OBJ_RECORD_SIZE as u64 + zap_count as u64 * (2 + 8);
-        if (buf.len() as u64) < expected_min {
+        let bp_bytes = EgfsBlockPointer::BYTES;
+        let obj_start = 32usize;
+        let dir_start = obj_start + bp_bytes;
+        let Some(obj_bp) = EgfsBlockPointer::from_bytes(&meta[obj_start..dir_start]) else {
+            return false;
+        };
+        let Some(dir_bp) = EgfsBlockPointer::from_bytes(&meta[dir_start..dir_start + bp_bytes])
+        else {
+            return false;
+        };
+        let Ok(obj_len) = usize::try_from(obj_len) else {
+            return false;
+        };
+        let Ok(dir_len) = usize::try_from(dir_len) else {
+            return false;
+        };
+        let Some(obj_buf) = block_tree::read_stream(&self.spa, &obj_bp, obj_len) else {
+            return false;
+        };
+        let Some(dir_buf) = block_tree::read_stream(&self.spa, &dir_bp, dir_len) else {
+            return false;
+        };
+        let Some(objects) = Self::decode_object_table(&obj_buf, obj_count) else {
+            return false;
+        };
+        let Some(dir_zap) = EgfsZap::decode(&dir_buf) else {
             crate::slog_err!(
                 FS,
-                "[EGFS] deserialize: buffer too small for declared counts"
+                "[EGFS] deserialize: directory ZAP decode failed, possible corruption"
             );
-            return None;
+            return false;
+        };
+        if dir_zap.len() != entry_count {
+            return false;
         }
-
-        Some((obj_count, zap_count, next_obj_id))
+        self.restore_metadata(objects, &dir_zap, next_obj_id)
     }
 
-    /// 用反序列化结果替换对象表与目录索引
+    /// 解码对象记录流, 返回对象清单; 记录数或字段非法返回 `None`.
+    fn decode_object_table(buf: &[u8], obj_count: usize) -> Option<Vec<EgfsDmuObject>> {
+        let mut objects = Vec::with_capacity(obj_count);
+        let mut off = 0usize;
+        for _ in 0..obj_count {
+            let (obj, next_off) = Self::parse_object_record(buf, off)?;
+            objects.push(obj);
+            off = next_off;
+        }
+        (off == buf.len()).then_some(objects)
+    }
+
+    /// 用反序列化结果替换对象表与目录索引.
     fn restore_metadata(
         &self,
-        buf: &[u8],
-        obj_count: usize,
-        zap_count: usize,
+        objects: Vec<EgfsDmuObject>,
+        dir_zap: &EgfsZap,
         next_obj_id: u64,
     ) -> bool {
         let datasets = self.datasets.lock();
         let ds = &datasets[0];
-        let mut objs = ds.objset.objects.lock();
-        objs.clear();
-
-        let mut off = 32usize;
-        for _ in 0..obj_count {
-            let Some((obj, next_off)) = Self::parse_object_record(buf, off) else {
-                return false;
-            };
-            objs.push(obj);
-            off = next_off;
+        {
+            let mut objs = ds.objset.objects.lock();
+            objs.clear();
+            for obj in objects {
+                objs.insert(obj.obj_id, obj);
+            }
         }
-
         ds.objset.next_obj_id.store(next_obj_id, Ordering::Release);
 
         ds.dir_zap.clear();
-        for _ in 0..zap_count {
-            let Some((name, obj_id, next_off)) = Self::parse_dir_entry_record(buf, off) else {
+        for (name, value) in dir_zap.entries() {
+            if !ds.dir_zap.insert(&name, &value) {
                 return false;
-            };
-            ds.dir_zap.insert_u64(name, obj_id);
-            off = next_off;
+            }
         }
 
         // 只翻状态位: 此处调 init 会重建根目录对象并复位 next_obj_id, 抹掉刚恢复的表.
@@ -1477,7 +1530,7 @@ impl EgfsData {
 
     /// 解析单条对象记录, 返回 (对象, 下一个偏移); 越界或字段缺失返回 `None`
     fn parse_object_record(buf: &[u8], mut off: usize) -> Option<(EgfsDmuObject, usize)> {
-        const OBJ_RECORD_SIZE: usize = 222;
+        const OBJ_RECORD_SIZE: usize = 202;
 
         if off + OBJ_RECORD_SIZE > buf.len() {
             return None;
@@ -1546,32 +1599,6 @@ impl EgfsData {
             used,
         };
         Some((obj, off))
-    }
-
-    /// 解析单条目录条目记录, 返回 (名字, 对象号, 下一个偏移); 失败返回 `None`
-    fn parse_dir_entry_record(buf: &[u8], mut off: usize) -> Option<(&str, u64, usize)> {
-        const MAX_NAME_LEN: usize = 4096;
-
-        if off + 2 > buf.len() {
-            return None;
-        }
-        let name_len = Self::read_le16(buf, off)? as usize;
-        off += 2;
-        if name_len > MAX_NAME_LEN {
-            crate::slog_err!(
-                FS,
-                "[EGFS] deserialize: name length exceeds limit, possible corruption"
-            );
-            return None;
-        }
-        if off + name_len + 8 > buf.len() {
-            return None;
-        }
-        let name = core::str::from_utf8(&buf[off..off + name_len]).unwrap_or("?");
-        off += name_len;
-        let obj_id = Self::read_le64(buf, off)?;
-        off += 8;
-        Some((name, obj_id, off))
     }
 
     fn write_le16(buf: &mut [u8], off: usize, v: u16) -> bool {

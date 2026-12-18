@@ -314,10 +314,12 @@ pub struct DmaBuffer {
     phys: u64,
     /// 缓冲区虚拟地址 (内核读写使用)
     virt: *mut u8,
-    /// 分配的页数 (Drop 时用于释放, 当前 PMM 未提供释放接口)
+    /// 分配的页数 (Drop 时用于释放)
     pages: usize,
     /// 缓冲区总大小 (字节)
     size: usize,
+    /// 设备仍可能 DMA 访问时为 false, Drop 不归还物理页
+    reclaim_on_drop: bool,
 }
 
 // SAFETY: DmaBuffer 拥有 PMM 分配的独占页; 单一所有者
@@ -352,7 +354,13 @@ impl DmaBuffer {
             virt,
             pages,
             size,
+            reclaim_on_drop: true,
         })
+    }
+
+    /// 标记缓冲区已被设备放弃 (超时等场景): Drop 时不再归还物理页, 防止设备继续 DMA 写已复用页.
+    pub fn abandon(&mut self) {
+        self.reclaim_on_drop = false;
     }
 
     /// 物理地址 (用于 `VirtQueue` 描述符)
@@ -470,9 +478,18 @@ impl DmaBuffer {
 
 impl Drop for DmaBuffer {
     fn drop(&mut self) {
-        // 当前 PMM 不提供 pmm_free_pages, 缓冲区生命周期由系统管理.
-        // 占位: PMM 增量后接入实际释放. self.pages 记录分配页数供将来使用.
-        let _ = self.pages;
+        // SAFETY: pmm_free_pages 由 PMM 层导出, 签名与 C ABI 一致; self.phys 来自
+        // 本缓冲区 new() 的 pmm_alloc_pages, self.pages 为同次分配的页数且只在此处释放.
+        unsafe extern "C" {
+            fn pmm_free_pages(addr: *mut u8, count: u64);
+        }
+        if !self.reclaim_on_drop {
+            return;
+        }
+        // SAFETY: 传入地址与页数来自本缓冲区独占分配, reclaim_on_drop 保证只释放一次.
+        unsafe {
+            pmm_free_pages(self.phys as *mut u8, self.pages as u64);
+        }
     }
 }
 
