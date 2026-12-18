@@ -296,6 +296,28 @@ impl EgfsArc {
         self.initialized.store(true, Ordering::Release);
     }
 
+    /// 清空所有缓存条目与幽灵链表, 保留当前容量配置与累计命中/淘汰统计.
+    ///
+    /// 用于回滚等会改变数据集逻辑到物理块映射的操作, 防止旧映射下的缓存块被误命中.
+    pub fn reset_entries(&self) {
+        let mut inner = self.inner.lock();
+        inner.buffers.clear();
+        inner.mru.clear();
+        inner.mfu.clear();
+        inner.ghost_mru.clear();
+        inner.ghost_mfu.clear();
+        for bucket in &mut inner.hash_table {
+            bucket.clear();
+        }
+        self.stats.size.store(0, Ordering::Relaxed);
+        self.stats.mru_size.store(0, Ordering::Relaxed);
+        self.stats.mfu_size.store(0, Ordering::Relaxed);
+        self.stats.ghost_mru_size.store(0, Ordering::Relaxed);
+        self.stats.ghost_mfu_size.store(0, Ordering::Relaxed);
+        self.stats.data_size.store(0, Ordering::Relaxed);
+        self.stats.meta_size.store(0, Ordering::Relaxed);
+    }
+
     /// 按键查缓存; 命中返回数据共享句柄并更新命中/访问计数, 未命中返回 `None`.
     pub fn lookup(&self, key: &EgfsArcKey) -> Option<Arc<[u8]>> {
         let mut inner = self.inner.lock();

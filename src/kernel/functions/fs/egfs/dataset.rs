@@ -189,6 +189,13 @@ impl EgfsDataset {
         self.mounted.store(true, Ordering::Release);
     }
 
+    /// 恢复既有对象集后转为只读挂载状态 (不重建根目录对象).
+    pub fn activate_read_only(&self) {
+        self.state
+            .store(EgfsDsState::ReadOnly as u8, Ordering::Release);
+        self.mounted.store(true, Ordering::Release);
+    }
+
     /// 是否处于 Active 状态.
     pub fn is_active(&self) -> bool {
         self.state.load(Ordering::Acquire) == EgfsDsState::Active as u8

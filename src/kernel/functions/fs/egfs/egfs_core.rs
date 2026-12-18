@@ -149,11 +149,124 @@ impl Egfs {
             Err(rc_to_error(rc))
         }
     }
+
+    /// 当前盘上元数据格式版本 (0=未格式化, 1=HVM1, 2=HVM2).
+    #[must_use]
+    pub fn format_version(&self) -> u32 {
+        self.data.format_version()
+    }
+
+    /// 当前挂载是否只读.
+    #[must_use]
+    pub fn is_read_only(&self) -> bool {
+        self.data.is_read_only()
+    }
+
+    /// 是否为待升级的 v1 只读挂载.
+    #[must_use]
+    pub fn is_legacy_v1(&self) -> bool {
+        self.data.is_legacy_v1()
+    }
+
+    /// 创建快照并返回快照 ID.
+    ///
+    /// # Errors
+    /// 未初始化/只读/重名/表满或落盘失败时返回对应错误.
+    pub fn snapshot_create(&self, name: &str) -> Result<u64, EgfsError> {
+        let rc = self.data.snapshot_create(name);
+        if rc < 0 {
+            return Err(rc_to_error(rc));
+        }
+        u64::try_from(rc).map_err(|_| EgfsError::InvalidArgument)
+    }
+
+    /// 销毁快照.
+    ///
+    /// # Errors
+    /// 快照不存在、被克隆引用或落盘失败时返回对应错误.
+    pub fn snapshot_destroy(&self, snap_id: u64) -> Result<(), EgfsError> {
+        let rc = self.data.snapshot_destroy(snap_id);
+        (rc == 0).then_some(()).ok_or_else(|| rc_to_error(rc))
+    }
+
+    /// 回滚到指定快照.
+    ///
+    /// # Errors
+    /// 存在可写句柄、快照缺失或元数据恢复失败时返回对应错误.
+    pub fn snapshot_rollback(&self, snap_id: u64) -> Result<(), EgfsError> {
+        let rc = self.data.snapshot_rollback(snap_id);
+        (rc == 0).then_some(()).ok_or_else(|| rc_to_error(rc))
+    }
+
+    /// 从快照创建克隆数据集, 返回新数据集编号.
+    ///
+    /// # Errors
+    /// 快照不存在、名称重复或落盘失败时返回对应错误.
+    pub fn clone_create(&self, snap_id: u64, name: &str) -> Result<u64, EgfsError> {
+        let rc = self.data.clone_create(snap_id, name);
+        if rc < 0 {
+            return Err(rc_to_error(rc));
+        }
+        u64::try_from(rc).map_err(|_| EgfsError::InvalidArgument)
+    }
+
+    /// 只读副本离线升级为 v2 元数据格式.
+    ///
+    /// # Errors
+    /// 非 v1 只读挂载或落盘失败时返回对应错误.
+    pub fn upgrade_v1_to_v2(&self) -> Result<(), EgfsError> {
+        self.data.upgrade_v1_to_v2().map_err(map_kernel_error)
+    }
+
+    /// 设置扩展属性 (真实值存储, 名字上限 255B、值上限 64 KiB).
+    ///
+    /// # Errors
+    /// 只读挂载、名字非法、值超限或目标不存在时返回对应错误.
+    pub fn set_xattr(&self, path: &str, name: &str, value: &[u8]) -> Result<(), EgfsError> {
+        let rc = self.data.setxattr(path, name, value, 0);
+        (rc == 0).then_some(()).ok_or_else(|| rc_to_error(rc))
+    }
+
+    /// 读取扩展属性; 缓冲不足返回 `Other(-34)` (ERANGE).
+    ///
+    /// # Errors
+    /// 属性不存在、名字非法或缓冲不足时返回对应错误.
+    pub fn get_xattr(&self, path: &str, name: &str, buf: &mut [u8]) -> Result<usize, EgfsError> {
+        let rc = self.data.getxattr(path, name, buf, 0);
+        if rc < 0 {
+            return Err(rc_to_error(rc));
+        }
+        usize::try_from(rc).map_err(|_| EgfsError::InvalidArgument)
+    }
+
+    /// 列出扩展属性名 (NUL 分隔); 缓冲不足返回 `Other(-34)` (ERANGE).
+    ///
+    /// # Errors
+    /// 目标不存在或缓冲不足时返回对应错误.
+    pub fn list_xattr(&self, path: &str, buf: &mut [u8]) -> Result<usize, EgfsError> {
+        let rc = self.data.listxattr(path, buf, 0);
+        if rc < 0 {
+            return Err(rc_to_error(rc));
+        }
+        usize::try_from(rc).map_err(|_| EgfsError::InvalidArgument)
+    }
+
+    /// 删除扩展属性.
+    ///
+    /// # Errors
+    /// 只读挂载、名字非法或属性不存在时返回对应错误.
+    pub fn remove_xattr(&self, path: &str, name: &str) -> Result<(), EgfsError> {
+        let rc = self.data.removexattr(path, name, 0);
+        (rc == 0).then_some(()).ok_or_else(|| rc_to_error(rc))
+    }
 }
 
 fn rc_to_error(rc: i32) -> EgfsError {
     if rc < 0 {
-        map_kernel_error(KernelError::from_i32(-rc))
+        match KernelError::from_i32(-rc) {
+            KernelError::Other(code) => EgfsError::Other(-code),
+            err => map_kernel_error(err),
+        }
     } else {
         EgfsError::Io
     }
@@ -162,6 +275,7 @@ fn rc_to_error(rc: i32) -> EgfsError {
 fn map_kernel_error(err: KernelError) -> EgfsError {
     match err {
         KernelError::PermissionDenied => EgfsError::PermissionDenied,
+        KernelError::ReadOnlyFilesystem => EgfsError::ReadOnly,
         KernelError::Io => EgfsError::Io,
         KernelError::FileNotFound => EgfsError::NotFound,
         KernelError::BadFd => EgfsError::BadFd,

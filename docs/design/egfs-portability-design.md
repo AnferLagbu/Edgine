@@ -162,6 +162,7 @@ impl Egfs {
   - `feature_*`
   - `format_version`
 - 对象/目录计数上限继续保留；解析时先校验长度与计数，再遍历。
+- 克隆数据集表（`EDST`）随数据集元数据一起提交，记录 `ds_id`、名称、`root_bp`、`origin_snap`、`birth_txg`、已用空间与可写位；挂载时按 `root_bp` 恢复克隆数据集，保证源快照 `ref_count` 与克隆引用跨重启一致。
 - xattr 改为**真实值存储**：名字最大 255 字节，值最大 64 KiB，独立 xattr record/对象；不再把值压成 `u64` 哈希。`getxattr` 必须可逆。
 
 ### 4.4 快照表

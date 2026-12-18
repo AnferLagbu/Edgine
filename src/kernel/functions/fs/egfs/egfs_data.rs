@@ -5,10 +5,14 @@ use crate::functions::fs::KernelError;
 use crate::functions::fs::egfs::arc::{EgfsArcBufType, EgfsArcKey};
 use crate::functions::fs::egfs::block_tree::{self, HV_BTREE_BLOCK_BYTES};
 use crate::functions::fs::egfs::bp::{EgfsBlockPointer, EgfsCksumType, EgfsCompType};
-use crate::functions::fs::egfs::dataset::EgfsDataset;
+use crate::functions::fs::egfs::dataset::{EgfsDataset, HV_DS_MAX_DATASETS};
 use crate::functions::fs::egfs::dmu::{EgfsDmuObject, EgfsObjType, HV_DMU_OBJ_ROOT};
+use crate::functions::fs::egfs::metadata::{
+    EgfsCloneDatasetRecord, EgfsMetadataHeaderV2, HV_META_HEADER_BYTES, HV_META_MAGIC_V1,
+    HV_META_MAGIC_V2, decode_clone_datasets, encode_clone_datasets,
+};
 use crate::functions::fs::egfs::portable::block::EgfsBlockDevice;
-use crate::functions::fs::egfs::snapshot::EgfsSnapshotManager;
+use crate::functions::fs::egfs::snapshot::{EgfsSnapshot, EgfsSnapshotError, EgfsSnapshotManager};
 use crate::functions::fs::egfs::spa::{EgfsPoolState, EgfsSpa, HV_POOL_BLOCK_SIZE};
 use crate::functions::fs::egfs::txg::EgfsTxgGroup;
 use crate::functions::fs::egfs::zap::EgfsZap;
@@ -80,6 +84,10 @@ pub struct EgfsData {
     pub root_ds_id: AtomicU64,
     /// 当前运行模式 (`EgfsMode` 编码).
     pub mode: AtomicU8,
+    /// 当前盘上元数据格式版本 (0=未格式化, 1=HVM1, 2=HVM2).
+    pub format_version: AtomicU32,
+    /// 当前是否只读挂载.
+    pub read_only: AtomicBool,
 }
 
 // SAFETY (Framekernel P2.2.2): EgfsData 全部字段 (Mutex<T>, Atomic*, EgfsSpa/EgfsZil/EgfsSnapshotManager)
@@ -89,8 +97,26 @@ pub struct EgfsData {
 struct SerializeSnapshot {
     objects: Vec<EgfsDmuObject>,
     dir_encoded: Vec<u8>,
+    xattr_encoded: Vec<u8>,
     entry_count: u32,
+    xattr_count: u32,
+    snap_table: Vec<u8>,
+    snap_count: u32,
+    dataset_table: Vec<u8>,
+    dataset_count: u32,
     next_id: u64,
+}
+
+/// 单次元数据解析结果: 数据集内容、快照表原始字节与挂载策略.
+struct ParsedMetadata {
+    objects: Vec<EgfsDmuObject>,
+    dir_zap: EgfsZap,
+    xattr_zap: EgfsZap,
+    next_obj_id: u64,
+    format_version: u32,
+    read_only: bool,
+    snapshots: Option<(Vec<EgfsSnapshot>, u64)>,
+    clone_datasets: Vec<EgfsCloneDatasetRecord>,
 }
 
 impl Default for EgfsData {
@@ -124,6 +150,8 @@ impl EgfsData {
             initialized: AtomicBool::new(false),
             root_ds_id: AtomicU64::new(0),
             mode: AtomicU8::new(EgfsMode::Memory as u8),
+            format_version: AtomicU32::new(0),
+            read_only: AtomicBool::new(false),
         }
     }
 
@@ -137,6 +165,9 @@ impl EgfsData {
         crate::slog_warn!(FS, "[EGFS] Hard reset: rebuilding objset (explicit)");
         self.initialized.store(false, Ordering::Release);
         self.mounted.store(false, Ordering::Release);
+        self.format_version.store(0, Ordering::Release);
+        self.read_only.store(false, Ordering::Release);
+        self.snap_mgr.reset();
         self.spa.init("edgine-pool");
         {
             let mut datasets = self.datasets.lock();
@@ -183,6 +214,9 @@ impl EgfsData {
         if !self.format_on_device(device, 0, 0, asize) {
             return false;
         }
+        self.format_version.store(2, Ordering::Release);
+        self.read_only.store(false, Ordering::Release);
+        self.snap_mgr.reset();
         self.setup_zil_datasets();
         self.root_ds_id.store(0, Ordering::Release);
         self.current_dir.store(HV_DMU_OBJ_ROOT, Ordering::Release);
@@ -291,6 +325,7 @@ impl EgfsData {
             *txg_guard = Some(txg_group);
         }
         self.zil.init();
+        self.snap_mgr.reset();
         {
             let mut datasets = self.datasets.lock();
             let root_ds = EgfsDataset::new(0, "root", 0);
@@ -301,11 +336,14 @@ impl EgfsData {
             if root_bp.is_null() {
                 let datasets = self.datasets.lock();
                 datasets[0].init(0);
+                drop(datasets);
+                self.format_version.store(2, Ordering::Release);
+                self.read_only.store(false, Ordering::Release);
             } else if self.deserialize_dataset_metadata(&root_bp) {
                 crate::slog_info!(FS, "[EGFS] MOUNT: Restored dataset from uberblock");
             } else {
-                let datasets = self.datasets.lock();
-                datasets[0].init(0);
+                crate::slog_err!(FS, "[EGFS] MOUNT: 元数据解析失败或特性位不兼容, 拒绝挂载");
+                return false;
             }
         }
         self.root_ds_id.store(0, Ordering::Release);
@@ -333,6 +371,26 @@ impl EgfsData {
         self.mode.load(Ordering::Acquire) == EgfsMode::Disk as u8
     }
 
+    /// 当前盘上元数据格式版本 (0=未格式化, 1=HVM1, 2=HVM2).
+    pub fn format_version(&self) -> u32 {
+        self.format_version.load(Ordering::Acquire)
+    }
+
+    /// 当前挂载是否只读.
+    pub fn is_read_only(&self) -> bool {
+        self.read_only.load(Ordering::Acquire)
+    }
+
+    /// 是否为等待离线升级的 v1 (HVM1) 只读挂载.
+    pub fn is_legacy_v1(&self) -> bool {
+        self.format_version() == 1
+    }
+
+    fn reject_if_read_only(&self) -> Option<i32> {
+        self.is_read_only()
+            .then(|| KernelError::ReadOnlyFilesystem.as_i32())
+    }
+
     fn alloc_fd(&self) -> Option<usize> {
         let mut fds = self.fds.lock();
         for i in 0..EGFS_MAX_FDS {
@@ -356,6 +414,11 @@ impl EgfsData {
     pub fn open(&self, path: &str, flags: u32, pwm: u64) -> Result<i32, KernelError> {
         if !self.is_initialized() {
             return Err(KernelError::NotInitialized);
+        }
+        if flags & 0x0100 != 0
+            && let Some(code) = self.reject_if_read_only()
+        {
+            return Err(KernelError::from_i32(-code));
         }
         let name = path.trim_start_matches('/');
         let obj_id = {
@@ -495,6 +558,9 @@ impl EgfsData {
     /// 磁盘模式按 4 KiB 逻辑块拆分: 部分块先读旧数据做读改写, 再沿间接块树 COW
     /// 替换根指针; 支持跨块写入、稀疏高位偏移与多级间接块.
     pub fn write(&self, fd: u32, buf: &[u8], count: u32) -> i32 {
+        if let Some(code) = self.reject_if_read_only() {
+            return code;
+        }
         let (obj_id, offset, flags) = {
             let fds = self.fds.lock();
             let idx = fd as usize;
@@ -625,6 +691,9 @@ impl EgfsData {
         if !self.is_initialized() {
             return KernelError::NotInitialized.as_i32();
         }
+        if let Some(code) = self.reject_if_read_only() {
+            return code;
+        }
         let name = path.trim_start_matches('/');
         let datasets = self.datasets.lock();
         let ds = &datasets[0];
@@ -644,6 +713,9 @@ impl EgfsData {
     pub fn unlink(&self, path: &str, _pwm: u64) -> i32 {
         if !self.is_initialized() {
             return KernelError::NotInitialized.as_i32();
+        }
+        if let Some(code) = self.reject_if_read_only() {
+            return code;
         }
         let name = path.trim_start_matches('/');
         let obj_id = {
@@ -696,6 +768,9 @@ impl EgfsData {
         if !self.is_initialized() {
             return KernelError::NotInitialized.as_i32();
         }
+        if let Some(code) = self.reject_if_read_only() {
+            return code;
+        }
         let name = path.trim_start_matches('/');
 
         let mut datasets = self.datasets.lock();
@@ -729,6 +804,9 @@ impl EgfsData {
     pub fn chown_ext(&self, path: &str, owner_subject: u64, group_subject: u64, _pwm: u64) -> i32 {
         if !self.is_initialized() {
             return KernelError::NotInitialized.as_i32();
+        }
+        if let Some(code) = self.reject_if_read_only() {
+            return code;
         }
         let name = path.trim_start_matches('/');
 
@@ -775,6 +853,9 @@ impl EgfsData {
         if !self.is_initialized() {
             return Err(KernelError::NotInitialized);
         }
+        if let Some(code) = self.reject_if_read_only() {
+            return Err(KernelError::from_i32(-code));
+        }
         let name = path.trim_start_matches('/');
 
         let mut datasets = self.datasets.lock();
@@ -807,6 +888,9 @@ impl EgfsData {
     pub fn rename(&self, old_path: &str, new_path: &str, _pwm: u64) -> i32 {
         if !self.is_initialized() {
             return KernelError::NotInitialized.as_i32();
+        }
+        if let Some(code) = self.reject_if_read_only() {
+            return code;
         }
         let old_name = old_path.trim_start_matches('/');
         let new_name = new_path.trim_start_matches('/');
@@ -844,6 +928,9 @@ impl EgfsData {
     pub fn symlink(&self, target: &str, linkpath: &str, pwm: u64) -> i32 {
         if !self.is_initialized() {
             return KernelError::NotInitialized.as_i32();
+        }
+        if let Some(code) = self.reject_if_read_only() {
+            return code;
         }
         let link_name = linkpath.trim_start_matches('/');
 
@@ -905,6 +992,9 @@ impl EgfsData {
     pub fn link(&self, old_path: &str, new_path: &str, _pwm: u64) -> i32 {
         if !self.is_initialized() {
             return KernelError::NotInitialized.as_i32();
+        }
+        if let Some(code) = self.reject_if_read_only() {
+            return code;
         }
         let old_name = old_path.trim_start_matches('/');
         let new_name = new_path.trim_start_matches('/');
@@ -1003,167 +1093,136 @@ impl EgfsData {
         KernelError::Io.as_i32()
     }
 
-    /// 设置扩展属性
+    /// 解析已存在的路径到对象编号.
+    fn resolve_existing_object(&self, path: &str) -> Result<u64, KernelError> {
+        if !self.is_initialized() {
+            return Err(KernelError::NotInitialized);
+        }
+        let obj_name = path.trim_start_matches('/');
+        let datasets = self.datasets.lock();
+        let obj_id = datasets[0]
+            .lookup(obj_name)
+            .ok_or(KernelError::FileNotFound)?;
+        if datasets[0].objset.get_obj(obj_id).is_none() {
+            return Err(KernelError::FileNotFound);
+        }
+        Ok(obj_id)
+    }
+
+    fn xattr_key(obj_id: u64, name: &str) -> alloc::string::String {
+        alloc::format!("{obj_id}:{name}")
+    }
+
+    fn validate_xattr_name(name: &str) -> Result<(), KernelError> {
+        if name.is_empty() || name.as_bytes().contains(&0) {
+            return Err(KernelError::InvalidArgument);
+        }
+        if name.len() > 255 {
+            return Err(KernelError::NameTooLong);
+        }
+        Ok(())
+    }
+
+    /// 设置扩展属性 (真实值存入独立 xattr 表); 成功返回 0.
     pub fn setxattr(&self, path: &str, name: &str, value: &[u8], _pwm: u64) -> i32 {
-        if !self.is_initialized() {
-            return KernelError::NotInitialized.as_i32();
+        if let Some(code) = self.reject_if_read_only() {
+            return code;
         }
-        let obj_name = path.trim_start_matches('/');
-
-        let obj_id = {
-            let datasets = self.datasets.lock();
-            match datasets[0].lookup(obj_name) {
-                Some(id) => id,
-                None => return KernelError::FileNotFound.as_i32(),
-            }
+        if let Err(err) = Self::validate_xattr_name(name) {
+            return err.as_i32();
+        }
+        if value.len() > 64 * 1024 {
+            return KernelError::NoSpace.as_i32();
+        }
+        let obj_id = match self.resolve_existing_object(path) {
+            Ok(id) => id,
+            Err(err) => return err.as_i32(),
         };
-
-        {
-            let mut datasets = self.datasets.lock();
-            let ds = &mut datasets[0];
-
-            if let Some(mut obj) = ds.objset.get_obj_mut(obj_id) {
-                let name_hash = Self::hash_xattr_name(name);
-                if name_hash < 4 {
-                    let mut hash = [0u64; 4];
-                    hash.copy_from_slice(&obj.data_hash);
-                    hash[name_hash] = Self::hash_xattr_value(value);
-                    obj.data_hash = hash;
-                    obj.dirty = true;
-                    ds.objset.update_obj(&obj);
-                    return 0;
-                }
-            }
+        let key = Self::xattr_key(obj_id, name);
+        let datasets = self.datasets.lock();
+        if datasets[0].xattr_zap.insert(&key, value) {
+            0
+        } else {
+            KernelError::NoSpace.as_i32()
         }
-
-        KernelError::NotSupported.as_i32()
     }
 
-    /// 获取扩展属性
+    /// 获取扩展属性; 缓冲不足返回 `-ERANGE` (-34).
     pub fn getxattr(&self, path: &str, name: &str, buf: &mut [u8], _pwm: u64) -> i32 {
-        if !self.is_initialized() {
-            return KernelError::NotInitialized.as_i32();
+        if let Err(err) = Self::validate_xattr_name(name) {
+            return err.as_i32();
         }
-        let obj_name = path.trim_start_matches('/');
-
-        let obj_id = {
-            let datasets = self.datasets.lock();
-            match datasets[0].lookup(obj_name) {
-                Some(id) => id,
-                None => return KernelError::FileNotFound.as_i32(),
-            }
+        let obj_id = match self.resolve_existing_object(path) {
+            Ok(id) => id,
+            Err(err) => return err.as_i32(),
         };
-
-        let obj = {
+        let key = Self::xattr_key(obj_id, name);
+        let value = {
             let datasets = self.datasets.lock();
-            match datasets[0].objset.get_obj(obj_id) {
-                Some(o) => o,
-                None => return KernelError::FileNotFound.as_i32(),
-            }
+            datasets[0].xattr_zap.lookup(&key)
         };
-
-        let name_hash = Self::hash_xattr_name(name);
-        if name_hash < 4 {
-            let value_hash = obj.data_hash[name_hash];
-            if value_hash != 0 {
-                let hash_bytes = value_hash.to_le_bytes();
-                let to_copy = hash_bytes.len().min(buf.len());
-                buf[..to_copy].copy_from_slice(&hash_bytes[..to_copy]);
-                return crate::functions::intcast::low_i32_from_usize(to_copy);
-            }
+        let Some(value) = value else {
+            return KernelError::FileNotFound.as_i32();
+        };
+        if buf.len() < value.len() {
+            return -34;
         }
-
-        KernelError::FileNotFound.as_i32()
+        buf[..value.len()].copy_from_slice(&value);
+        crate::functions::intcast::low_i32_from_usize(value.len())
     }
 
-    /// 列出扩展属性
+    /// 列出对象全部扩展属性名 (NUL 分隔); 缓冲不足返回 `-ERANGE` (-34).
     pub fn listxattr(&self, path: &str, buf: &mut [u8], _pwm: u64) -> i32 {
-        if !self.is_initialized() {
-            return KernelError::NotInitialized.as_i32();
-        }
-        let obj_name = path.trim_start_matches('/');
-
-        let obj_id = {
-            let datasets = self.datasets.lock();
-            match datasets[0].lookup(obj_name) {
-                Some(id) => id,
-                None => return KernelError::FileNotFound.as_i32(),
-            }
+        let obj_id = match self.resolve_existing_object(path) {
+            Ok(id) => id,
+            Err(err) => return err.as_i32(),
         };
-
-        let obj = {
+        let prefix = alloc::format!("{obj_id}:");
+        let (names, total) = {
             let datasets = self.datasets.lock();
-            match datasets[0].objset.get_obj(obj_id) {
-                Some(o) => o,
-                None => return KernelError::FileNotFound.as_i32(),
-            }
-        };
-
-        let mut offset = 0;
-        for (i, hash) in obj.data_hash.iter().enumerate() {
-            if *hash != 0 {
-                let attr_name = alloc::format!("user.attr{i}\0");
-                let name_bytes = attr_name.as_bytes();
-                if offset + name_bytes.len() <= buf.len() {
-                    buf[offset..offset + name_bytes.len()].copy_from_slice(name_bytes);
-                    offset += name_bytes.len();
+            let mut names = Vec::new();
+            let mut total = 0usize;
+            for key in datasets[0].xattr_zap.keys() {
+                if let Some(name) = key.strip_prefix(&prefix) {
+                    total = total.saturating_add(name.len() + 1);
+                    names.push(alloc::string::String::from(name));
                 }
             }
+            names.sort();
+            (names, total)
+        };
+        if buf.len() < total {
+            return -34;
         }
-
+        let mut offset = 0usize;
+        for name in names {
+            let bytes = name.as_bytes();
+            buf[offset..offset + bytes.len()].copy_from_slice(bytes);
+            buf[offset + bytes.len()] = 0;
+            offset += bytes.len() + 1;
+        }
         crate::functions::intcast::low_i32_from_usize(offset)
     }
 
-    /// 删除扩展属性
+    /// 删除扩展属性; 不存在返回 `FileNotFound`.
     pub fn removexattr(&self, path: &str, name: &str, _pwm: u64) -> i32 {
-        if !self.is_initialized() {
-            return KernelError::NotInitialized.as_i32();
+        if let Some(code) = self.reject_if_read_only() {
+            return code;
         }
-        let obj_name = path.trim_start_matches('/');
-
-        let obj_id = {
-            let datasets = self.datasets.lock();
-            match datasets[0].lookup(obj_name) {
-                Some(id) => id,
-                None => return KernelError::FileNotFound.as_i32(),
-            }
+        if let Err(err) = Self::validate_xattr_name(name) {
+            return err.as_i32();
+        }
+        let obj_id = match self.resolve_existing_object(path) {
+            Ok(id) => id,
+            Err(err) => return err.as_i32(),
         };
-
-        {
-            let mut datasets = self.datasets.lock();
-            let ds = &mut datasets[0];
-
-            if let Some(mut obj) = ds.objset.get_obj_mut(obj_id) {
-                let name_hash = Self::hash_xattr_name(name);
-                if name_hash < 4 {
-                    let mut hash = [0u64; 4];
-                    hash.copy_from_slice(&obj.data_hash);
-                    hash[name_hash] = 0;
-                    obj.data_hash = hash;
-                    obj.dirty = true;
-                    ds.objset.update_obj(&obj);
-                    return 0;
-                }
-            }
+        let key = Self::xattr_key(obj_id, name);
+        let datasets = self.datasets.lock();
+        if datasets[0].xattr_zap.remove(&key) {
+            0
+        } else {
+            KernelError::FileNotFound.as_i32()
         }
-
-        KernelError::NotSupported.as_i32()
-    }
-
-    fn hash_xattr_name(name: &str) -> usize {
-        let mut hash: u64 = 5381;
-        for byte in name.bytes() {
-            hash = ((hash << 5).wrapping_add(hash)).wrapping_add(u64::from(byte));
-        }
-        (hash % 4) as usize
-    }
-
-    fn hash_xattr_value(value: &[u8]) -> u64 {
-        let mut hash: u64 = 5381;
-        for byte in value {
-            hash = ((hash << 5).wrapping_add(hash)).wrapping_add(u64::from(*byte));
-        }
-        hash
     }
 
     /// 同步所有未提交数据 (提交事务组并落盘), 成功返回 0.
@@ -1173,6 +1232,10 @@ impl EgfsData {
     pub fn sync(&self) -> i32 {
         if !self.is_initialized() {
             return KernelError::NotInitialized.as_i32();
+        }
+        // 只读挂载来自 v1 或未知 ro_compat 特性位: 绝不能借同步流程改写盘上格式.
+        if self.is_read_only() {
+            return 0;
         }
         let txg = self.spa.advance_txg();
         let meta_bp = self.serialize_dataset_metadata(txg);
@@ -1199,6 +1262,13 @@ impl EgfsData {
         } else {
             0
         };
+        if rc == 0
+            && self.is_disk_mode()
+            && let Some(bp) = meta_bp
+        {
+            let datasets = self.datasets.lock();
+            *datasets[0].root_bp.lock() = bp;
+        }
         {
             let mut txg_guard = self.txg_group.lock();
             if let Some(ref mut txg_group) = *txg_guard {
@@ -1211,65 +1281,80 @@ impl EgfsData {
 
     /// 序列化数据集元数据为块指针 (仅磁盘模式有效, 失败返回 `None`).
     ///
-    /// 对象表与目录 ZAP 各自写成多级块树, 小头部保存两组根指针与长度; 不再把整份
-    /// 元数据塞进单个块指针, 也不再依赖固定对象/条目上限之外的布局假设.
+    /// v2 头部保存对象表、目录、xattr 表与快照表四组流根指针; 各流独立走 COW
+    /// 多级块树, 快照表与数据集元数据在同一 txg 提交.
     fn serialize_dataset_metadata(&self, txg: u64) -> Option<EgfsBlockPointer> {
         if !self.is_disk_mode() {
             return None;
         }
         let Some(snap) = self.collect_serialize_snapshot() else {
-            crate::slog_err!(FS, "[EGFS] serialize: snapshot failed");
+            crate::slog_err!(FS, "[EGFS] serialize: snapshot collect failed");
             return None;
         };
         let Some(obj_buf) = Self::encode_object_table(&snap.objects) else {
             crate::slog_err!(FS, "[EGFS] serialize: encode object table failed");
             return None;
         };
-        let Some(obj_bp) = block_tree::write_stream(&self.spa, &obj_buf, txg) else {
-            crate::slog_err!(
-                FS,
-                "[EGFS] serialize: object tree write failed ({} bytes)",
-                obj_buf.len()
-            );
-            return None;
+        let obj_bp = self.write_meta_stream(&obj_buf, txg, "object")?;
+        let dir_bp = self.write_meta_stream(&snap.dir_encoded, txg, "dir")?;
+        let xattr_bp = self.write_meta_stream(&snap.xattr_encoded, txg, "xattr")?;
+        let snap_bp = self.write_meta_stream(&snap.snap_table, txg, "snapshot")?;
+        let dataset_bp = if snap.dataset_table.is_empty() {
+            EgfsBlockPointer::null()
+        } else {
+            self.write_meta_stream(&snap.dataset_table, txg, "dataset")?
         };
-        let Some(dir_bp) = block_tree::write_stream(&self.spa, &snap.dir_encoded, txg) else {
-            crate::slog_err!(
-                FS,
-                "[EGFS] serialize: dir tree write failed ({} bytes)",
-                snap.dir_encoded.len()
-            );
-            return None;
-        };
+
+        let mut header = EgfsMetadataHeaderV2::new();
+        header.obj_count = u32::try_from(snap.objects.len()).ok()?;
+        header.entry_count = snap.entry_count;
+        header.next_obj_id = snap.next_id;
+        header.obj_len = u32::try_from(obj_buf.len()).ok()?;
+        header.dir_len = u32::try_from(snap.dir_encoded.len()).ok()?;
+        header.xattr_len = u32::try_from(snap.xattr_encoded.len()).ok()?;
+        header.snap_len = u32::try_from(snap.snap_table.len()).ok()?;
+        header.dataset_len = u32::try_from(snap.dataset_table.len()).ok()?;
+        header.xattr_count = snap.xattr_count;
+        header.snap_count = snap.snap_count;
+        header.dataset_count = snap.dataset_count;
+        header.obj_bp = obj_bp;
+        header.dir_bp = dir_bp;
+        header.xattr_bp = xattr_bp;
+        header.snap_bp = snap_bp;
+        header.dataset_bp = dataset_bp;
 
         let mut meta = vec![0u8; HV_BTREE_BLOCK_BYTES];
-        meta[..4].copy_from_slice(b"HVM1");
-        if !Self::write_le32(&mut meta, 4, 1)
-            || !Self::write_le32(&mut meta, 8, u32::try_from(snap.objects.len()).ok()?)
-            || !Self::write_le32(&mut meta, 12, snap.entry_count)
-            || !Self::write_le64(&mut meta, 16, snap.next_id)
-            || !Self::write_le32(&mut meta, 24, u32::try_from(obj_buf.len()).ok()?)
-            || !Self::write_le32(&mut meta, 28, u32::try_from(snap.dir_encoded.len()).ok()?)
-        {
-            crate::slog_err!(FS, "[EGFS] serialize: metadata header encode failed");
+        if !header.encode_into(&mut meta) {
+            crate::slog_err!(FS, "[EGFS] serialize: v2 metadata header encode failed");
             return None;
         }
-        let bp_bytes = EgfsBlockPointer::BYTES;
-        let obj_start = 32usize;
-        let dir_start = obj_start + bp_bytes;
-        meta[obj_start..dir_start].copy_from_slice(obj_bp.as_bytes());
-        meta[dir_start..dir_start + bp_bytes].copy_from_slice(dir_bp.as_bytes());
+        self.write_meta_block(&meta, txg)
+    }
 
+    fn write_meta_stream(&self, bytes: &[u8], txg: u64, label: &str) -> Option<EgfsBlockPointer> {
+        let bp = block_tree::write_stream(&self.spa, bytes, txg);
+        if bp.is_none() {
+            crate::slog_err!(
+                FS,
+                "[EGFS] serialize: {} tree write failed ({} bytes)",
+                label,
+                bytes.len()
+            );
+        }
+        bp
+    }
+
+    fn write_meta_block(&self, meta: &[u8], txg: u64) -> Option<EgfsBlockPointer> {
         let Some(bp) = self.spa.allocate(
             meta.len() as u64,
-            crate::functions::fs::egfs::bp::EgfsCksumType::Fletcher4,
-            crate::functions::fs::egfs::bp::EgfsCompType::Off,
+            EgfsCksumType::Fletcher4,
+            EgfsCompType::Off,
             txg,
         ) else {
             crate::slog_err!(FS, "[EGFS] serialize: meta allocate failed");
             return None;
         };
-        let write_rc = self.spa.write_bp(&bp, &meta);
+        let write_rc = self.spa.write_bp(&bp, meta);
         if write_rc != 0 {
             self.spa.free(&bp, txg);
             crate::slog_err!(FS, "[EGFS] serialize: meta write failed rc={}", write_rc);
@@ -1278,23 +1363,38 @@ impl EgfsData {
         Some(bp)
     }
 
-    /// 收集待序列化的对象/目录条目快照 (超出安全上限返回 `None`).
+    /// 收集待序列化的对象/目录/xattr/快照表快照 (超出安全上限返回 `None`).
     fn collect_serialize_snapshot(&self) -> Option<SerializeSnapshot> {
         const MAX_SERIALIZE_OBJECTS: usize = 65536;
         const MAX_SERIALIZE_ENTRIES: usize = 65536;
 
-        let (objects, dir_encoded, next_id) = {
+        let (objects, dir_encoded, xattr_encoded, next_id, clone_records) = {
             let datasets = self.datasets.lock();
             let ds = &datasets[0];
             let objs = ds.objset.objects.lock();
             let obj_clones: Vec<EgfsDmuObject> =
                 objs.values().filter(|o| o.used).copied().collect();
             drop(objs);
-            let encoded = ds.dir_zap.encode()?;
+            let dir = ds.dir_zap.encode()?;
+            let xattr = ds.xattr_zap.encode()?;
             let next = ds.objset.next_obj_id.load(Ordering::Acquire);
-            (obj_clones, encoded, next)
+            let clones: Vec<EgfsCloneDatasetRecord> = datasets
+                .iter()
+                .skip(1)
+                .map(|clone| EgfsCloneDatasetRecord {
+                    ds_id: clone.ds_id,
+                    name: clone.name,
+                    root_bp: *clone.root_bp.lock(),
+                    origin_snap: clone.snapshot_origin.unwrap_or(0),
+                    birth_txg: clone.birth_txg.load(Ordering::Acquire),
+                    used_space: clone.used_space.load(Ordering::Acquire),
+                    writeable: clone.writeable,
+                })
+                .collect();
+            (obj_clones, dir, xattr, next, clones)
         };
         let entry_count = u32::from_le_bytes(dir_encoded.get(8..12)?.try_into().ok()?);
+        let xattr_count = u32::from_le_bytes(xattr_encoded.get(8..12)?.try_into().ok()?);
         if objects.len() > MAX_SERIALIZE_OBJECTS
             || usize::try_from(entry_count).ok()? > MAX_SERIALIZE_ENTRIES
         {
@@ -1304,11 +1404,24 @@ impl EgfsData {
             );
             return None;
         }
-
+        let snap_table = self.snap_mgr.encode_table()?;
+        let snap_count = u32::try_from(self.snap_mgr.snapshots.lock().len()).ok()?;
+        let dataset_count = u32::try_from(clone_records.len()).ok()?;
+        let dataset_table = if clone_records.is_empty() {
+            Vec::new()
+        } else {
+            encode_clone_datasets(&clone_records)?
+        };
         Some(SerializeSnapshot {
             objects,
             dir_encoded,
+            xattr_encoded,
             entry_count,
+            xattr_count,
+            snap_table,
+            snap_count,
+            dataset_table,
+            dataset_count,
             next_id,
         })
     }
@@ -1402,87 +1515,247 @@ impl EgfsData {
 
     /// 从块指针反序列化数据集元数据, 成功返回 `true`.
     fn deserialize_dataset_metadata(&self, bp: &EgfsBlockPointer) -> bool {
-        const MAX_DESERIALIZE_OBJECTS: usize = 65536;
-        const MAX_DESERIALIZE_ENTRIES: usize = 65536;
-        if bp.is_null() || !self.is_disk_mode() {
-            return false;
-        }
-        let Ok(phys) = usize::try_from(bp.prop.physical_size) else {
+        let Some(parsed) = self.parse_dataset_metadata(bp) else {
             return false;
         };
-        if phys < 32 + 2 * EgfsBlockPointer::BYTES {
+        let ParsedMetadata {
+            objects,
+            dir_zap,
+            xattr_zap,
+            next_obj_id,
+            format_version,
+            read_only,
+            snapshots,
+            clone_datasets,
+        } = parsed;
+        let mut parsed_clones = Vec::with_capacity(clone_datasets.len());
+        for record in &clone_datasets {
+            let Some(clone_meta) = self.parse_dataset_metadata(&record.root_bp) else {
+                crate::slog_err!(FS, "[EGFS] MOUNT: 克隆数据集元数据解析失败");
+                return false;
+            };
+            parsed_clones.push((record.clone(), clone_meta));
+        }
+        if !self.restore_metadata(objects, &dir_zap, &xattr_zap, next_obj_id, bp, !read_only) {
             return false;
+        }
+        if let Some((snaps, next_id)) = snapshots {
+            let purged = self.snap_mgr.install_decoded(snaps, next_id);
+            if purged > 0 {
+                crate::slog_info!(FS, "[EGFS] MOUNT: 回收 {} 条 DELETING 快照记录", purged);
+            }
+        } else {
+            self.snap_mgr.reset();
+        }
+        if !self.restore_clone_datasets(parsed_clones, read_only) {
+            return false;
+        }
+        self.format_version.store(format_version, Ordering::Release);
+        self.read_only.store(read_only, Ordering::Release);
+        true
+    }
+
+    fn restore_clone_datasets(
+        &self,
+        parsed_clones: Vec<(EgfsCloneDatasetRecord, ParsedMetadata)>,
+        read_only: bool,
+    ) -> bool {
+        let mut rebuilt = Vec::with_capacity(parsed_clones.len());
+        for (record, meta) in parsed_clones {
+            let name = record.get_name();
+            if name.is_empty() || record.ds_id == 0 {
+                return false;
+            }
+            let mut ds = EgfsDataset::new(record.ds_id, name, 0);
+            ds.snapshot_origin = (record.origin_snap != 0).then_some(record.origin_snap);
+            ds.birth_txg.store(record.birth_txg, Ordering::Release);
+            ds.used_space.store(record.used_space, Ordering::Release);
+            if !Self::populate_dataset(
+                &mut ds,
+                meta.objects,
+                &meta.dir_zap,
+                &meta.xattr_zap,
+                meta.next_obj_id,
+                record.root_bp,
+                record.writeable && !read_only,
+            ) {
+                return false;
+            }
+            rebuilt.push(ds);
+        }
+        let mut datasets = self.datasets.lock();
+        datasets.truncate(1);
+        datasets.extend(rebuilt);
+        true
+    }
+
+    /// 解析块指针指向的 v1/v2 元数据块, 不修改任何运行时状态.
+    fn parse_dataset_metadata(&self, bp: &EgfsBlockPointer) -> Option<ParsedMetadata> {
+        if bp.is_null() || !self.is_disk_mode() {
+            return None;
+        }
+        let phys = usize::try_from(bp.prop.physical_size).ok()?;
+        if phys < 32 + 2 * EgfsBlockPointer::BYTES {
+            return None;
         }
         let mut meta = vec![0u8; phys];
-        if self.spa.read_bp(bp, &mut meta) != 0 {
-            return false;
+        if self.spa.read_bp(bp, &mut meta) != 0 || meta.len() < 4 {
+            return None;
         }
-        if meta.len() < 32 || &meta[..4] != b"HVM1" {
-            return false;
+        if &meta[..4] == HV_META_MAGIC_V2 {
+            self.parse_v2_metadata(&meta)
+        } else if &meta[..4] == HV_META_MAGIC_V1 {
+            self.parse_v1_metadata(&meta)
+        } else {
+            None
         }
-        let Some(obj_count) = Self::read_le32(&meta, 8) else {
-            return false;
-        };
-        let Some(entry_count) = Self::read_le32(&meta, 12) else {
-            return false;
-        };
-        let Some(next_obj_id) = Self::read_le64(&meta, 16) else {
-            return false;
-        };
-        let Some(obj_len) = Self::read_le32(&meta, 24) else {
-            return false;
-        };
-        let Some(dir_len) = Self::read_le32(&meta, 28) else {
-            return false;
-        };
-        let (Ok(obj_count), Ok(entry_count)) =
-            (usize::try_from(obj_count), usize::try_from(entry_count))
-        else {
-            return false;
-        };
+    }
+
+    /// 解析 v1 旧 `HVM1` 元数据 (只读挂载, 不原地改写).
+    fn parse_v1_metadata(&self, meta: &[u8]) -> Option<ParsedMetadata> {
+        if meta.len() < 32 + 2 * EgfsBlockPointer::BYTES {
+            return None;
+        }
+        let obj_count = usize::try_from(Self::read_le32(meta, 8)?).ok()?;
+        let entry_count = usize::try_from(Self::read_le32(meta, 12)?).ok()?;
+        let next_obj_id = Self::read_le64(meta, 16)?;
+        let obj_len = Self::read_le32(meta, 24)?;
+        let dir_len = Self::read_le32(meta, 28)?;
+        let bp_bytes = EgfsBlockPointer::BYTES;
+        let obj_start = 32usize;
+        let dir_start = obj_start + bp_bytes;
+        let obj_bp = EgfsBlockPointer::from_bytes(&meta[obj_start..dir_start])?;
+        let dir_bp = EgfsBlockPointer::from_bytes(&meta[dir_start..dir_start + bp_bytes])?;
+        let (objects, dir_zap) =
+            self.read_object_and_dir(&obj_bp, obj_len, &dir_bp, dir_len, obj_count, entry_count)?;
+        Some(ParsedMetadata {
+            objects,
+            dir_zap,
+            xattr_zap: EgfsZap::new(),
+            next_obj_id,
+            format_version: 1,
+            read_only: true,
+            snapshots: None,
+            clone_datasets: Vec::new(),
+        })
+    }
+
+    /// 解析 v2 `HVM2` 元数据并校验特性位策略.
+    fn parse_v2_metadata(&self, meta: &[u8]) -> Option<ParsedMetadata> {
+        if meta.len() < HV_META_HEADER_BYTES {
+            return None;
+        }
+        let header = EgfsMetadataHeaderV2::decode(meta)?;
+        if header.has_unknown_incompat() {
+            crate::slog_err!(
+                FS,
+                "[EGFS] deserialize: 未知 incompat 特性位 0x{:x}, 拒绝挂载",
+                header.feature_incompat
+            );
+            return None;
+        }
+        let obj_count = usize::try_from(header.obj_count).ok()?;
+        let entry_count = usize::try_from(header.entry_count).ok()?;
+        let (objects, dir_zap) = self.read_object_and_dir(
+            &header.obj_bp,
+            header.obj_len,
+            &header.dir_bp,
+            header.dir_len,
+            obj_count,
+            entry_count,
+        )?;
+        let xattr_zap = self.read_v2_xattr(&header)?;
+        let snapshots = Some(self.read_v2_snapshots(&header)?);
+        let clone_datasets = self.read_v2_clone_datasets(&header)?;
+        Some(ParsedMetadata {
+            objects,
+            dir_zap,
+            xattr_zap,
+            next_obj_id: header.next_obj_id,
+            format_version: 2,
+            read_only: header.needs_read_only_mount(),
+            snapshots,
+            clone_datasets,
+        })
+    }
+
+    fn read_v2_xattr(&self, header: &EgfsMetadataHeaderV2) -> Option<EgfsZap> {
+        if header.xattr_len == 0 {
+            return Some(EgfsZap::new());
+        }
+        let buf = block_tree::read_stream(
+            &self.spa,
+            &header.xattr_bp,
+            usize::try_from(header.xattr_len).ok()?,
+        )?;
+        let zap = EgfsZap::decode(&buf)?;
+        (u32::try_from(zap.len()).ok()? == header.xattr_count).then_some(zap)
+    }
+
+    fn read_v2_snapshots(&self, header: &EgfsMetadataHeaderV2) -> Option<(Vec<EgfsSnapshot>, u64)> {
+        if header.snap_len == 0 {
+            return None;
+        }
+        let buf = block_tree::read_stream(
+            &self.spa,
+            &header.snap_bp,
+            usize::try_from(header.snap_len).ok()?,
+        )?;
+        let (snaps, next_id) = EgfsSnapshotManager::decode_table(&buf)?;
+        if u32::try_from(snaps.len()).ok()? != header.snap_count {
+            return None;
+        }
+        Some((snaps, next_id))
+    }
+
+    fn read_v2_clone_datasets(
+        &self,
+        header: &EgfsMetadataHeaderV2,
+    ) -> Option<Vec<EgfsCloneDatasetRecord>> {
+        if header.dataset_len == 0 {
+            return (header.dataset_count == 0).then(Vec::new);
+        }
+        let buf = block_tree::read_stream(
+            &self.spa,
+            &header.dataset_bp,
+            usize::try_from(header.dataset_len).ok()?,
+        )?;
+        let records = decode_clone_datasets(&buf)?;
+        if u32::try_from(records.len()).ok()? != header.dataset_count {
+            return None;
+        }
+        Some(records)
+    }
+
+    fn read_object_and_dir(
+        &self,
+        obj_bp: &EgfsBlockPointer,
+        obj_len: u32,
+        dir_bp: &EgfsBlockPointer,
+        dir_len: u32,
+        obj_count: usize,
+        entry_count: usize,
+    ) -> Option<(Vec<EgfsDmuObject>, EgfsZap)> {
+        const MAX_DESERIALIZE_OBJECTS: usize = 65536;
+        const MAX_DESERIALIZE_ENTRIES: usize = 65536;
         if obj_count > MAX_DESERIALIZE_OBJECTS || entry_count > MAX_DESERIALIZE_ENTRIES {
             crate::slog_err!(
                 FS,
                 "[EGFS] deserialize: count exceeds safety limit, possible corruption"
             );
-            return false;
+            return None;
         }
-        let bp_bytes = EgfsBlockPointer::BYTES;
-        let obj_start = 32usize;
-        let dir_start = obj_start + bp_bytes;
-        let Some(obj_bp) = EgfsBlockPointer::from_bytes(&meta[obj_start..dir_start]) else {
-            return false;
-        };
-        let Some(dir_bp) = EgfsBlockPointer::from_bytes(&meta[dir_start..dir_start + bp_bytes])
-        else {
-            return false;
-        };
-        let Ok(obj_len) = usize::try_from(obj_len) else {
-            return false;
-        };
-        let Ok(dir_len) = usize::try_from(dir_len) else {
-            return false;
-        };
-        let Some(obj_buf) = block_tree::read_stream(&self.spa, &obj_bp, obj_len) else {
-            return false;
-        };
-        let Some(dir_buf) = block_tree::read_stream(&self.spa, &dir_bp, dir_len) else {
-            return false;
-        };
-        let Some(objects) = Self::decode_object_table(&obj_buf, obj_count) else {
-            return false;
-        };
-        let Some(dir_zap) = EgfsZap::decode(&dir_buf) else {
+        let obj_buf = block_tree::read_stream(&self.spa, obj_bp, usize::try_from(obj_len).ok()?)?;
+        let dir_buf = block_tree::read_stream(&self.spa, dir_bp, usize::try_from(dir_len).ok()?)?;
+        let objects = Self::decode_object_table(&obj_buf, obj_count)?;
+        let dir_zap = EgfsZap::decode(&dir_buf).or_else(|| {
             crate::slog_err!(
                 FS,
                 "[EGFS] deserialize: directory ZAP decode failed, possible corruption"
             );
-            return false;
-        };
-        if dir_zap.len() != entry_count {
-            return false;
-        }
-        self.restore_metadata(objects, &dir_zap, next_obj_id)
+            None
+        })?;
+        (dir_zap.len() == entry_count).then_some((objects, dir_zap))
     }
 
     /// 解码对象记录流, 返回对象清单; 记录数或字段非法返回 `None`.
@@ -1497,15 +1770,38 @@ impl EgfsData {
         (off == buf.len()).then_some(objects)
     }
 
-    /// 用反序列化结果替换对象表与目录索引.
+    /// 用反序列化结果替换对象表、目录索引、xattr 表与根指针.
     fn restore_metadata(
         &self,
         objects: Vec<EgfsDmuObject>,
         dir_zap: &EgfsZap,
+        xattr_zap: &EgfsZap,
         next_obj_id: u64,
+        root_bp: &EgfsBlockPointer,
+        writeable: bool,
     ) -> bool {
-        let datasets = self.datasets.lock();
-        let ds = &datasets[0];
+        let mut datasets = self.datasets.lock();
+        let ds = &mut datasets[0];
+        Self::populate_dataset(
+            ds,
+            objects,
+            dir_zap,
+            xattr_zap,
+            next_obj_id,
+            *root_bp,
+            writeable,
+        )
+    }
+
+    fn populate_dataset(
+        ds: &mut EgfsDataset,
+        objects: Vec<EgfsDmuObject>,
+        dir_zap: &EgfsZap,
+        xattr_zap: &EgfsZap,
+        next_obj_id: u64,
+        root_bp: EgfsBlockPointer,
+        writeable: bool,
+    ) -> bool {
         {
             let mut objs = ds.objset.objects.lock();
             objs.clear();
@@ -1514,17 +1810,27 @@ impl EgfsData {
             }
         }
         ds.objset.next_obj_id.store(next_obj_id, Ordering::Release);
-
         ds.dir_zap.clear();
         for (name, value) in dir_zap.entries() {
             if !ds.dir_zap.insert(&name, &value) {
                 return false;
             }
         }
-
+        ds.xattr_zap.clear();
+        for (name, value) in xattr_zap.entries() {
+            if !ds.xattr_zap.insert(&name, &value) {
+                return false;
+            }
+        }
+        *ds.root_bp.lock() = root_bp;
         // 只翻状态位: 此处调 init 会重建根目录对象并复位 next_obj_id, 抹掉刚恢复的表.
-        ds.activate();
-
+        if writeable {
+            ds.writeable = true;
+            ds.activate();
+        } else {
+            ds.writeable = false;
+            ds.activate_read_only();
+        }
         true
     }
 
@@ -1674,57 +1980,223 @@ impl EgfsData {
         ]))
     }
 
-    /// 创建快照
+    /// 创建快照; 磁盘模式下先提交当前数据再提交含快照表的元数据.
     pub fn snapshot_create(&self, name: &str) -> i32 {
         if !self.is_initialized() {
             return KernelError::NotInitialized.as_i32();
         }
-        let datasets = self.datasets.lock();
-        let ds = &datasets[0];
-        let txg = self.spa.current_txg();
-        crate::functions::intcast::low_i32_from_u64(self.snap_mgr.create_snapshot(ds, name, txg))
-    }
-
-    /// 销毁快照
-    pub fn snapshot_destroy(&self, snap_id: u64) -> i32 {
-        if self.snap_mgr.destroy_snapshot(snap_id) {
-            0
-        } else {
-            KernelError::FileNotFound.as_i32()
+        if let Some(code) = self.reject_if_read_only() {
+            return code;
         }
+        if self.is_disk_mode() {
+            let rc = self.sync();
+            if rc != 0 {
+                return rc;
+            }
+        }
+        let result = {
+            let datasets = self.datasets.lock();
+            self.snap_mgr
+                .create_snapshot_checked(&datasets[0], name, self.spa.current_txg())
+        };
+        let snap_id = match result {
+            Ok(id) => id,
+            Err(err) => return Self::map_snapshot_error(err),
+        };
+        if self.is_disk_mode() {
+            let rc = self.sync();
+            if rc != 0 {
+                return rc;
+            }
+        }
+        crate::functions::intcast::low_i32_from_u64(snap_id)
     }
 
-    /// 回滚快照
+    /// 销毁快照; 被克隆引用返回 `Busy` (-16).
+    pub fn snapshot_destroy(&self, snap_id: u64) -> i32 {
+        if !self.is_initialized() {
+            return KernelError::NotInitialized.as_i32();
+        }
+        if let Some(code) = self.reject_if_read_only() {
+            return code;
+        }
+        let Some(snap) = self.snap_mgr.get_snapshot(snap_id) else {
+            return KernelError::FileNotFound.as_i32();
+        };
+        if let Err(err) = self.snap_mgr.mark_deleting(snap_id, snap.ds_id) {
+            return Self::map_snapshot_error(err);
+        }
+        // 磁盘模式按两阶段提交: 先持久化 DELETING 阶段, 再回收并提交表项移除.
+        if self.is_disk_mode() {
+            let rc = self.sync();
+            if rc != 0 {
+                return rc;
+            }
+        }
+        self.snap_mgr.reclaim_deleting();
+        if self.is_disk_mode() {
+            let rc = self.sync();
+            if rc != 0 {
+                return rc;
+            }
+        }
+        0
+    }
+
+    /// 回滚快照; 存在可写打开句柄时返回 `Busy` (-16).
     pub fn snapshot_rollback(&self, snap_id: u64) -> i32 {
         if !self.is_initialized() {
             return KernelError::NotInitialized.as_i32();
         }
+        if let Some(code) = self.reject_if_read_only() {
+            return code;
+        }
+        let Some(snap) = self.snap_mgr.get_snapshot(snap_id) else {
+            return KernelError::FileNotFound.as_i32();
+        };
+        if self.has_writable_handles(snap.ds_id) {
+            return KernelError::Busy.as_i32();
+        }
+        if self.is_disk_mode() && !snap.root_bp.is_null() {
+            if !self.restore_dataset_from_bp(&snap.root_bp, true) {
+                return KernelError::Io.as_i32();
+            }
+            {
+                let datasets = self.datasets.lock();
+                datasets[0]
+                    .used_space
+                    .store(snap.used_space, Ordering::Release);
+            }
+            self.spa.arc.reset_entries();
+            return self.sync();
+        }
         let datasets = self.datasets.lock();
-        let ds = &datasets[0];
-        if self.snap_mgr.rollback(snap_id, ds) {
+        if self.snap_mgr.rollback(snap_id, &datasets[0]) {
             0
         } else {
             KernelError::Io.as_i32()
         }
     }
 
-    /// 从快照创建克隆
+    /// 从快照创建克隆数据集; 不存在返回 `Io` (-5), 名称重复/表满返回对应错误.
     pub fn clone_create(&self, snap_id: u64, name: &str) -> i32 {
         if !self.is_initialized() {
             return KernelError::NotInitialized.as_i32();
         }
+        if let Some(code) = self.reject_if_read_only() {
+            return code;
+        }
+        let Some(snap) = self.snap_mgr.get_snapshot(snap_id) else {
+            return KernelError::Io.as_i32();
+        };
+        let parsed = if self.is_disk_mode() && !snap.root_bp.is_null() {
+            match self.parse_dataset_metadata(&snap.root_bp) {
+                Some(p) => Some(p),
+                None => return KernelError::Io.as_i32(),
+            }
+        } else {
+            None
+        };
         let ds_id = { self.datasets.lock().len() as u64 };
+        if usize::try_from(ds_id).is_ok_and(|id| id >= HV_DS_MAX_DATASETS) {
+            return KernelError::NoSpace.as_i32();
+        }
         let txg = self.spa.current_txg();
-        self.snap_mgr
-            .create_clone(snap_id, ds_id, name, txg)
-            .map_or_else(
-                || KernelError::Io.as_i32(),
-                |ds| {
-                    ds.init(0);
-                    self.datasets.lock().push(ds);
-                    crate::functions::intcast::low_i32_from_u64(ds_id)
-                },
-            )
+        let Some(mut ds) = self.snap_mgr.create_clone(snap_id, ds_id, name, txg) else {
+            return KernelError::Io.as_i32();
+        };
+        if let Some(parsed) = parsed {
+            if !Self::populate_dataset(
+                &mut ds,
+                parsed.objects,
+                &parsed.dir_zap,
+                &parsed.xattr_zap,
+                parsed.next_obj_id,
+                snap.root_bp,
+                true,
+            ) {
+                return KernelError::Io.as_i32();
+            }
+        } else {
+            ds.init(0);
+        }
+        self.datasets.lock().push(ds);
+        if self.is_disk_mode() {
+            let rc = self.sync();
+            if rc != 0 {
+                return rc;
+            }
+        }
+        crate::functions::intcast::low_i32_from_u64(ds_id)
+    }
+
+    /// 离线升级入口: 将只读挂载的 v1 副本改写为 v2 元数据并提交新 uberblock.
+    ///
+    /// 仅允许对 v1 只读实例调用; 原 v1 镜像是否保留由调用方/tool 负责.
+    ///
+    /// # Errors
+    /// 未初始化、非磁盘/非 v1 实例返回参数类错误; 元数据序列化或落盘失败返回 I/O 错误.
+    pub fn upgrade_v1_to_v2(&self) -> Result<(), KernelError> {
+        if !self.is_initialized() {
+            return Err(KernelError::NotInitialized);
+        }
+        if !self.is_disk_mode() || !self.is_legacy_v1() {
+            return Err(KernelError::InvalidArgument);
+        }
+        let txg = self.spa.advance_txg();
+        let Some(meta_bp) = self.serialize_dataset_metadata(txg) else {
+            return Err(KernelError::Io);
+        };
+        {
+            let mut ub = self.spa.uberblock.lock();
+            ub.txg = txg;
+            ub.timestamp = crate::arch!(timestamp());
+            ub.alloc_watermark = self.spa.alloc_watermark();
+            ub.root_bp = meta_bp;
+        }
+        self.zil.sync(txg);
+        if self.spa.write_uberblock_to_disk() != 0 {
+            return Err(KernelError::Io);
+        }
+        let mut datasets = self.datasets.lock();
+        *datasets[0].root_bp.lock() = meta_bp;
+        datasets[0].writeable = true;
+        datasets[0].activate();
+        self.format_version.store(2, Ordering::Release);
+        self.read_only.store(false, Ordering::Release);
+        Ok(())
+    }
+
+    fn map_snapshot_error(err: EgfsSnapshotError) -> i32 {
+        match err {
+            EgfsSnapshotError::InvalidName => KernelError::InvalidArgument.as_i32(),
+            EgfsSnapshotError::AlreadyExists => KernelError::AlreadyExists.as_i32(),
+            EgfsSnapshotError::TableFull => KernelError::NoSpace.as_i32(),
+            EgfsSnapshotError::NotFound | EgfsSnapshotError::DatasetMismatch => {
+                KernelError::FileNotFound.as_i32()
+            }
+            EgfsSnapshotError::Busy => KernelError::Busy.as_i32(),
+        }
+    }
+
+    fn has_writable_handles(&self, ds_id: u64) -> bool {
+        let fds = self.fds.lock();
+        fds.iter()
+            .any(|fd| fd.used && fd.ds_id == ds_id && (fd.flags & 0x0003) != 0)
+    }
+
+    fn restore_dataset_from_bp(&self, bp: &EgfsBlockPointer, writeable: bool) -> bool {
+        let Some(parsed) = self.parse_dataset_metadata(bp) else {
+            return false;
+        };
+        self.restore_metadata(
+            parsed.objects,
+            &parsed.dir_zap,
+            &parsed.xattr_zap,
+            parsed.next_obj_id,
+            bp,
+            writeable,
+        )
     }
 
     /// 调整描述符偏移 (`whence` 语义同 lseek), 返回新偏移.

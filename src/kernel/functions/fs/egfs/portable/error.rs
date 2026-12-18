@@ -23,6 +23,8 @@ pub enum EgfsError {
     NotEmpty,
     /// 权限不足.
     PermissionDenied,
+    /// 文件系统只读.
+    ReadOnly,
     /// 文件描述符无效.
     BadFd,
     /// 已无可用描述符.
@@ -45,6 +47,7 @@ impl EgfsError {
     pub const fn as_i32(self) -> i32 {
         match self {
             Self::PermissionDenied => -1,
+            Self::ReadOnly => -30,
             Self::NotFound => -2,
             Self::Io => -5,
             Self::BadFd => -9,

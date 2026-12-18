@@ -483,7 +483,7 @@ fn assert_cold_read(good_drive: u16) {
     let phys = usize::try_from(ub.root_bp.prop.physical_size).expect("测试值必须能无损收窄");
     let mut meta = vec![0u8; phys];
     assert_eq!(cold.read_bp(&ub.root_bp, &mut meta), 0);
-    assert_eq!(&meta[..4], b"HVM1", "元数据 blob magic 应在盘上");
+    assert_eq!(&meta[..4], b"HVM2", "元数据 blob magic 应在盘上");
 }
 
 /// D5-g: 磁盘模式 VFS 全链 — `fs_create` → write → sync → 冷挂载 → 按名打开读回。

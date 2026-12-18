@@ -38,6 +38,8 @@ pub mod egfs_service;
 pub mod entry;
 /// Edgine 块设备适配器.
 pub mod kernel_device;
+/// 元数据头部 v2 格式、版本与特性位.
+pub mod metadata;
 /// 分配空间单元 (metaslab): 空闲管理与统计.
 pub mod metaslab;
 /// 可移植层: 块设备接口与 OS 无关约定.

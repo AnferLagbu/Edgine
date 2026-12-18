@@ -225,7 +225,7 @@
 - **EG-3：E2 盘上 v2 与快照持久化**
   - 描述：`HVM2`、feature flags、快照表持久化、xattr 真实值、v1 只读兼容、v1→v2 离线升级工具。
   - 方案：快照 create/list/destroy/rollback/clone + 重启恢复；clone refcount、`EBUSY`、未知 incompat 拒绝；host roundtrip。
-  - 状态：[]
+  - 状态：[X]
 
 - **EG-4：E3 ZIL 写入、回放、fsck/scrub**
   - 描述：ZIL 真正写盘并在 mount 时幂等回放；`egfs-fsck`/`egfs-scrub`；`FileVdev` failpoint + 1000 随机掉电点。
