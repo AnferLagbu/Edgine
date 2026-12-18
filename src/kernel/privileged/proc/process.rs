@@ -250,6 +250,14 @@ pub struct Process {
     /// 且任务属于 `per_cpu_for(该索引).eevdf_rq` 的可运行集 (树上, 或正被该核拣出在
     /// 跑 —— 语义同 Linux 的 `task_cpu(p)` 配合 `on_rq`).
     pub eevdf_rq_cpu: AtomicU32,
+    /// 最近一次把本任务 `vruntime` 落到某核 EEVDF 时基的 CPU 索引;
+    /// [`NO_RQ_CPU`] 表示尚未记录 (新建任务或经引导路径直达用户态).
+    ///
+    /// 与 [`Process::eevdf_rq_cpu`] 区分: 后者是当前记账归属 (休眠/阻塞时清成
+    /// `NO_RQ_CPU`), 本字段在离队后仍保留 `vruntime` 所属的虚拟时基, 供跨核唤醒
+    /// 判断是否需要把别核时基的负 lag 封顶到目的队列的 `V` —— 否则两条互不相交的
+    /// 虚拟时间轴会直接比较, 使任务在目的核永久不合格.
+    pub eevdf_last_cpu: AtomicU32,
     /// 投送屏障: 本任务正**占用某个核** (已上核运行, 或其上下文尚未保存完成),
     /// 不得被任何搬动者投进运行队列.
     ///
@@ -537,6 +545,7 @@ impl Process {
             eevdf_sum_exec_runtime: AtomicU64::new(0),
             eevdf_on_rq: AtomicBool::new(false),
             eevdf_rq_cpu: AtomicU32::new(super::process::NO_RQ_CPU),
+            eevdf_last_cpu: AtomicU32::new(super::process::NO_RQ_CPU),
             eevdf_on_cpu: AtomicBool::new(false),
             eevdf_placed_once: AtomicBool::new(false),
             eevdf_vdeadline: AtomicU64::new(0),

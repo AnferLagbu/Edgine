@@ -714,3 +714,12 @@ C 组另一线索：同一构建下 `[tcp] Listening` 的内核时间戳在 7.68
 - **根因**：`scheduler.rs::place_barrier` 跨核唤醒目标任务时，若目标任务 `eevdf_on_cpu == true`，只把状态翻为 `Ready` 并把投送交给占用者核的 `reap_off_cpu`；但占用者核可能已切到 idle 停在 `sti; hlt/wfi`，不会主动进入 `schedule()` 执行 reap。目标任务于是永久停在“Ready + on_cpu”，`tick_recover_orphans` 跳过它，tick 定时唤醒丢失。
 - **修复**：`PlacementOutcome` 增加 `kick_cpu: Option<u32>` 与 `delivered()`；`place_barrier` 在延迟投送分支记录 `on_cpu_owner(pid)`；新增 `on_cpu_owner(pid)` 遍历 per-CPU `current/prev`；`unblock_inner` / `add_to_run_queue` / `tick_recover_orphans` 在 rq 锁释放后调用 `kick_barrier_owner` → `cpu_queue::resched_cpu(cpu)`，叫醒占用者核进入调度。
 - **回归锁**：新增宿主回归 `host-tests/tests/sched_barrier_owner_wake_test.rs`（3 例，含负控制）；修复后 x86_64 QEMU 单跑通过，`ci/audit.sh full` 的 QEMU 双架构与线程组压力腿通过。
+
+## 8. 补充（2026-12-18，E1.5 收尾）：跨核 EEVDF 唤醒时基背离导致 net6 探针饥饿
+
+- **现象**：`x86_64` e2e 偶发改就绪超时 180s；现场 `[net6] TX ok` 后约 6.9s 进入 `[STALL] no-syscall`，CPU0 持续跑 busy 子进程 pid116，CPU1 停在 idle pid2，pid5 的 syscall ring 重复 `recvfrom`/`nanosleep`，`[net6] FAIL: recv() timeout` 直到约 77s 后才打印，拖过 TCP 监听就绪预算。
+- **根因**：两条互不相交的 per-CPU EEVDF 虚拟时基被直接比较。`tick_sleep_wake` 在哪个核的 tick 扫到到期任务，就在哪个核调用 `unblock`；原实现无条件把 Normal Wake 投到 `get_current_cpu()`。pid5 上一轮在 CPU1 时基上积累的 `vr≈4.32B` 被投进 `V≈3.11B` 的 CPU0 忙核后，入队 `V_after≈3.71B < vr`，永久落在 `vr <= V` 合格前缀之外；CPU1 空闲时 `load_balance` 的 `rank_steal_candidates` 只看源核 `eligible_pids`，也偷不走它。`vr > V` 的负 lag 欠账与另一核时基绝对值叠加，形成“忙核无限优先、空闲核干等”。
+- **修复**：
+  - `unblock_inner` 的 Normal Wake 仍留在 tick 核经 `eevdf_enqueue_to` 搬定，不在唤醒热路径新增远端队列锁、跨核 IPI 或额外进程表查询（否则 lockdep 下每次唤醒多出锁获取，TCG 启动会超过 120s）。`Process` 新增 `eevdf_last_cpu` 记录 `vruntime` 所属时基（与易失的 `eevdf_rq_cpu` 分离）；`place_locked` 在同一次 `PROCESS_TABLE` 快照中带出 `last_cpu`，对跨核 Wake（`last_cpu != NO_RQ_CPU && last_cpu != dst_cpu`）用 `cap_cross_cpu_wake_vruntime` 把落点封顶到目的队列非空时的 `V_before`，保证入队即 `placed <= V_after`、落入源核合格前缀；同核 Wake 仍按 E-01 保留负 lag，失败/同核走原语义。
+  - `steal_locked` 在目的核完全空闲（`W == 0`）且正常候选为空时走 `idle_steal_candidates`，从源树最左端兜底偷取，不再被源核合格前缀挡住；空闲核不再永久空转。
+- **回归锁**：新增宿主回归 `host-tests/tests/eevdf_cross_cpu_wake_test.rs`（5 例：无封顶复现不合格、封顶后合格、空队列/已合格边界、源码契约、负控制）；修复后 x86_64 QEMU 单跑通过，net6 `TX ok` 到 `FAIL` 回到约 1.8s。

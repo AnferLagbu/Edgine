@@ -32,8 +32,9 @@ use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, Ordering};
 use super::eevdf::{
     DL_MAX_UTILIZATION_PCT, DeadlineParams, DlRunQueue, EevdfObsSnapshot, EevdfRunQueue,
     EevdfTaskView, LOAD_BALANCE_THRESHOLD, PlacementKind, PlacementLedger, PlacementPlan,
-    calc_vruntime_delta_virt, clamp_requested_slice, effective_slice_real, is_eligible,
-    nice_to_weight, plan_placement, slice_virt_of, virtual_deadline,
+    calc_vruntime_delta_virt, cap_cross_cpu_wake_vruntime, clamp_requested_slice,
+    effective_slice_real, is_eligible, nice_to_weight, plan_placement, slice_virt_of,
+    virtual_deadline,
 };
 use super::process::{MIGRATE_PENDING, NO_RQ_CPU, PROCESS_TABLE, Process};
 use super::types::{BlockReason, Pid, ProcessContext, ProcessId, ProcessPriority, ProcessState};
@@ -1043,9 +1044,21 @@ impl Scheduler {
                 p.eevdf_slice_left.load(Ordering::Acquire),
                 p.eevdf_vdeadline.load(Ordering::Acquire),
                 p.eevdf_requested_slice.load(Ordering::Acquire),
+                p.eevdf_last_cpu.load(Ordering::Acquire),
             )
         });
-        let Some((state, exiting, vr, weight, on_rq, on_cpu, slice_left, vd, requested_raw)) = snap
+        let Some((
+            state,
+            exiting,
+            vr,
+            weight,
+            on_rq,
+            on_cpu,
+            slice_left,
+            vd,
+            requested_raw,
+            last_cpu,
+        )) = snap
         else {
             return PlacementOutcome::FAILED;
         };
@@ -1079,7 +1092,7 @@ impl Scheduler {
             kind
         };
         let requested = (requested_raw != 0).then_some(requested_raw);
-        let plan = plan_placement(
+        let mut plan = plan_placement(
             kind,
             vr,
             weight,
@@ -1091,6 +1104,7 @@ impl Scheduler {
                 includes_self: already_here,
             },
         );
+        let record_domain = Self::align_wake_plan(kind, dst_cpu, last_cpu, &mut plan, dst);
         // P-21 投送屏障: 任务正占用某个核时只搬状态, 不动任何一棵树.
         if let Some(outcome) = Self::place_barrier(pid, on_cpu, owner_landing, &plan) {
             return outcome;
@@ -1130,6 +1144,24 @@ impl Scheduler {
         } else {
             0
         };
+        Self::commit_placed_state(pid, placed, new_vd, &plan, is_wake, wake_ns, record_domain);
+        if is_wake {
+            dst.note_wakeup();
+        }
+        claim.commit(dst_cpu);
+        PlacementOutcome::delivered(need_resched)
+    }
+
+    /// 将搬定结果回写任务控制块的调度字段 (IC1 落点 / 截止期 / 切片 / 时基核).
+    fn commit_placed_state(
+        pid: Pid,
+        placed: u64,
+        new_vd: u64,
+        plan: &PlacementPlan,
+        is_wake: bool,
+        wake_ns: u64,
+        record_domain: Option<u32>,
+    ) {
         PROCESS_TABLE.with_process(pid, |p| {
             let _ = p.set_state_safe(ProcessState::Ready);
             // IC1: 落点必须回写任务自身 vruntime —— 只钳树键而不回写正是旧模型
@@ -1146,12 +1178,28 @@ impl Scheduler {
                 p.eevdf_slice_virt.store(slice_virt, Ordering::Release);
                 p.eevdf_slice_left.store(slice_real, Ordering::Release);
             }
+            let _ = record_domain.map(|cpu| p.eevdf_last_cpu.store(cpu, Ordering::Release));
         });
-        if is_wake {
-            dst.note_wakeup();
+    }
+
+    /// 跨核 Wake 的虚拟时基对齐: 任务 `vr` 来自上一核时基, 与目的队列 `V` 不可
+    /// 直接比较; 目的队列非空且落点高于 `V_before` 时封顶到 `V_before`, 保证入队
+    /// 后 `placed <= V_after` 仍合格. 同核 Wake 不改, 按 E-01 保留负 lag.
+    ///
+    /// 返回需回写 `Process::eevdf_last_cpu` 时基核的候选 (`None` = 保持原值).
+    fn align_wake_plan(
+        kind: PlacementKind,
+        dst_cpu: u32,
+        last_cpu: u32,
+        plan: &mut PlacementPlan,
+        dst: &EevdfRunQueue,
+    ) -> Option<u32> {
+        if kind == PlacementKind::Wake && last_cpu != NO_RQ_CPU && last_cpu != dst_cpu {
+            let dst_weight = dst.runnable_weight();
+            let dst_avg = dst.avg_vruntime();
+            plan.vruntime = cap_cross_cpu_wake_vruntime(plan.vruntime, dst_weight, dst_avg);
         }
-        claim.commit(dst_cpu);
-        PlacementOutcome::delivered(need_resched)
+        (kind == PlacementKind::Wake || last_cpu == NO_RQ_CPU).then_some(dst_cpu)
     }
 
     /// P-21 投送屏障闸门: `Process::eevdf_on_cpu` 在位 ⇒ 该任务正占用某个核 (其
@@ -1332,6 +1380,10 @@ impl Scheduler {
             // 归属由凭证 Drop 原样回滚成 `NO_RQ_CPU` —— 这里正是旧写法漏回滚的位置.
             let _ = PROCESS_TABLE.with_process(pid, |p| {
                 p.eevdf_on_rq.store(false, Ordering::Release);
+                if p.eevdf_last_cpu.load(Ordering::Acquire) == NO_RQ_CPU {
+                    p.eevdf_last_cpu
+                        .store(crate::privileged::smp::get_current_cpu(), Ordering::Release);
+                }
             });
             return;
         }
@@ -1348,6 +1400,9 @@ impl Scheduler {
         rq.dequeue(pid, weight, on_rq);
         PROCESS_TABLE.with_process(pid, |p| {
             p.eevdf_on_rq.store(false, Ordering::Release);
+            if p.eevdf_last_cpu.load(Ordering::Acquire) == NO_RQ_CPU {
+                p.eevdf_last_cpu.store(src_cpu, Ordering::Release);
+            }
         });
         claim.commit(NO_RQ_CPU);
     }
@@ -2373,59 +2428,21 @@ impl Scheduler {
 
         match sched_policy {
             Some((SchedPolicy::Normal, _, _)) => {
-                // 统一走搬定入口: 睡眠信用钳制 (Wake) + 落点钳制 (IC1) + 回写
-                // vruntime / 切片 / 截止期 + 记账凭证 + 置 Ready.
-                //
-                // 失败 ⇒ 保持原状态直接返回: 不动唤醒不变式 (本核无新可运行任务,
-                // 不需要重调度), 且下一轮电平重扫/超时重投会再次尝试.
+                // 统一走搬定入口: 跨核唤醒由 place_locked 的时基封顶保证入队即
+                // 合格, 仍投到本核 (tick 核) 以保持唤醒热路径单次进程表快照、
+                // 零远端队列锁与零跨核 IPI.
                 let outcome = Self::eevdf_enqueue_to(
                     pid,
                     crate::privileged::smp::get_current_cpu(),
                     PlacementKind::Wake,
                 );
                 Self::kick_barrier_owner(outcome);
-                if !outcome.landed {
-                    return;
-                }
-                // 唤醒抢占判据 (vd 比较) 未通过 ⇒ 不入队即返回, 不打扰在跑的
-                // current; 通过则继续走底部 `mark_resched_pending_local` 入口.
-                if !outcome.need_resched {
+                if !outcome.landed || !outcome.need_resched {
                     return;
                 }
             }
             Some((SchedPolicy::Fifo | SchedPolicy::Rr, _, _)) => {
-                PROCESS_TABLE.with_process(pid, |proc| {
-                    let _ = proc.set_state_safe(ProcessState::Ready);
-                });
-                let (prio, pol) = PROCESS_TABLE
-                    .with_process(pid, |p| (p.get_rt_priority(), p.get_sched_policy()))
-                    .unwrap_or((0, SchedPolicy::Normal));
-
-                let mut rt_q = per_cpu().rt_queue.lock();
-                let mut inserted = false;
-                for i in 0..rt_q.len() {
-                    if rt_q[i].rt_priority < prio {
-                        rt_q.insert(
-                            i,
-                            RtTaskInfo {
-                                pid,
-                                rt_priority: prio,
-                                policy: pol,
-                                time_slice_remaining: RT_TIME_SLICE,
-                            },
-                        );
-                        inserted = true;
-                        break;
-                    }
-                }
-                if !inserted {
-                    rt_q.push_back(RtTaskInfo {
-                        pid,
-                        rt_priority: prio,
-                        policy: pol,
-                        time_slice_remaining: RT_TIME_SLICE,
-                    });
-                }
+                Self::enqueue_rt_wake(pid);
             }
             Some((SchedPolicy::Deadline, dl_abs, util)) => {
                 PROCESS_TABLE.with_process(pid, |proc| {
@@ -2443,6 +2460,41 @@ impl Scheduler {
         // 被投到 idle 核后, 睡眠进程永不恢复). 中断上下文下只置标志, 由 IRQ 退出
         // 路径 `run_pending_resched` 完成切换 (见 `cpu_queue::mark_resched_pending_local`).
         crate::privileged::proc::cpu_queue::mark_resched_pending_local();
+    }
+
+    /// FIFO/RR 唤醒投送: 置 Ready 后按优先级插入本核 RT 队列.
+    fn enqueue_rt_wake(pid: Pid) {
+        PROCESS_TABLE.with_process(pid, |proc| {
+            let _ = proc.set_state_safe(ProcessState::Ready);
+        });
+        let (prio, pol) = PROCESS_TABLE
+            .with_process(pid, |p| (p.get_rt_priority(), p.get_sched_policy()))
+            .unwrap_or((0, SchedPolicy::Normal));
+        let mut rt_q = per_cpu().rt_queue.lock();
+        let mut inserted = false;
+        for i in 0..rt_q.len() {
+            if rt_q[i].rt_priority < prio {
+                rt_q.insert(
+                    i,
+                    RtTaskInfo {
+                        pid,
+                        rt_priority: prio,
+                        policy: pol,
+                        time_slice_remaining: RT_TIME_SLICE,
+                    },
+                );
+                inserted = true;
+                break;
+            }
+        }
+        if !inserted {
+            rt_q.push_back(RtTaskInfo {
+                pid,
+                rt_priority: prio,
+                policy: pol,
+                time_slice_remaining: RT_TIME_SLICE,
+            });
+        }
     }
 
     /// 导出调度运行期观测快照 (K-07b 批3) —— 逐核串口输出账目、`lag` 与计数器.
@@ -3256,6 +3308,15 @@ impl Scheduler {
         best_cpu
     }
 
+    /// 判定 `cpu` 是否处于空闲态: 已建立调度身份 (`current == idle != 0`) 且
+    /// EEVDF 队列无待运行任务.
+    fn is_cpu_idle(cpu: u32) -> bool {
+        let sched = per_cpu_for(cpu);
+        let cur = sched.current.load(Ordering::SeqCst);
+        let idle = sched.idle.load(Ordering::SeqCst);
+        cur != 0 && cur == idle && sched.eevdf_rq.lock().is_empty()
+    }
+
     /// 在 allowed cpuset 内为 `pid` 挑选一个**空闲核**作为投送目标.
     ///
     /// 判据: 该核已建立调度身份 (`current == idle != 0`) 且 EEVDF 无待运行任务;
@@ -3273,10 +3334,7 @@ impl Scheduler {
             if cpu == hint || !Self::is_cpu_allowed(pid, cpu) {
                 continue;
             }
-            let sched = per_cpu_for(cpu);
-            let cur = sched.current.load(Ordering::SeqCst);
-            let idle = sched.idle.load(Ordering::SeqCst);
-            if cur != 0 && cur == idle && sched.eevdf_rq.lock().is_empty() {
+            if Self::is_cpu_idle(cpu) {
                 return cpu;
             }
         }
@@ -3388,6 +3446,22 @@ impl Scheduler {
         ranked
     }
 
+    /// 空核兜底候选: 按源树 `(vr, pid)` 升序取最左端至多 `LOAD_BALANCE_MAX_MOVE`
+    /// 个, 不做合格前缀过滤. 只由 `dst.runnable_weight() == 0` 的
+    /// [`Self::steal_locked`] 调用.
+    fn idle_steal_candidates(src: &EevdfRunQueue, out: &mut [(u64, Pid)]) -> usize {
+        let limit = out.len().min(LOAD_BALANCE_MAX_MOVE);
+        let mut n = 0usize;
+        for &(vr, pid) in &src.tree {
+            if n >= limit {
+                break;
+            }
+            out[n] = (vr, pid);
+            n += 1;
+        }
+        n
+    }
+
     /// 在同时持有 `src_cpu`/`dst_cpu` 两把 rq 锁的临界区内, 从源队列偷至多
     /// [`LOAD_BALANCE_MAX_MOVE`] 个任务到目的队列; 返回实际搬动数.
     ///
@@ -3404,7 +3478,14 @@ impl Scheduler {
         dst: &mut EevdfRunQueue,
     ) -> usize {
         let mut ranked: [(u64, Pid); LOAD_BALANCE_MAX_MOVE] = [(0, 0); LOAD_BALANCE_MAX_MOVE];
-        let n = Self::rank_steal_candidates(src, &mut ranked);
+        let mut n = Self::rank_steal_candidates(src, &mut ranked);
+        // 目的核完全空闲 (W=0) 时不能被源核合格前缀挡住: 欠账任务在源核
+        // `vr > V` 进不了 eligible 前缀, 但把 CPU 空着不跑任何任务只会让
+        // 跨核时基背离永久化. 此时放开候选到源核树最左端 (最接近合格),
+        // 迁到空核后独占队列, V 即自身 vr, 立即可运行.
+        if n == 0 && dst.runnable_weight() == 0 {
+            n = Self::idle_steal_candidates(src, &mut ranked);
+        }
         let mut moved = 0usize;
         for &(_, pid) in &ranked[..n] {
             // 非阻塞认领: 已被他人认领者直接放过. 等待即死锁 —— 那个认领者正在等的

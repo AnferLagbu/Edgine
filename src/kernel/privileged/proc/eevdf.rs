@@ -1029,6 +1029,23 @@ pub fn wake_vruntime(vr_raw: u64, avg_before: u64, slice_virt: u64) -> u64 {
     vr_raw.max(avg_before.saturating_sub(slice_virt))
 }
 
+/// 跨核 Wake 的时基封顶: 目的队列非空时把计划落点压到 `[.., V_before]`。
+///
+/// E-01 的 `wake_vruntime` 只在同一虚拟时间轴上保留负 lag; 跨核唤醒时任务
+/// 的 `vr_raw` 来自另一条队列时基, 与目的核 `V_before` 不可直接比较 ——
+/// 绝对值偏高会在目的核变成无界负 lag, 被 `vr <= V` 的合格前缀永久排除。
+/// 目的队列为空 (`total_weight == 0`) 时没有自有 `V`, 原样返回让任务自建时基;
+/// 同核唤醒不调用本函数, 仍按 E-01 保留负 lag。
+#[inline]
+#[must_use]
+pub fn cap_cross_cpu_wake_vruntime(vruntime: u64, total_weight: u64, avg_vruntime: u64) -> u64 {
+    if total_weight == 0 {
+        vruntime
+    } else {
+        vruntime.min(avg_vruntime)
+    }
+}
+
 // ============================================================================
 // EEVDF 入队语义三分 (E-05a)
 // ============================================================================
