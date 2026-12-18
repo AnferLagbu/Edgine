@@ -180,6 +180,18 @@ fn config_init_does_not_duplicate_table_banner() {
         "config::init() 已打印精简摘要, 不得再自动输出 ASCII 表格造成重复横幅"
     );
     assert!(
+        body.contains("Edgine configuration: cpus={}/{} irq={} proc={} threads={}/{} page={} apic={} ioapic={}"),
+        "config::init() 必须以普通 key=value 日志行输出配置摘要"
+    );
+    assert!(
+        body.contains("capabilities: smp={} preempt={} kaslr={} kpti={} freg={}"),
+        "config::init() 必须保留 capabilities 普通日志行供门禁断言"
+    );
+    assert!(
+        !body.contains("====") && !body.contains("  CPUs:") && !body.contains("  Caps:"),
+        "config::init() 不得退回多行对齐表格或 ==== 横幅"
+    );
+    assert!(
         src.contains("pub fn print_config_table()"),
         "按需诊断入口 print_config_table 应保留"
     );

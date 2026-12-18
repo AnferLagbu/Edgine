@@ -207,37 +207,31 @@ fn on_off(b: bool) -> &'static str {
 ///
 /// 应作为 `kernel_main` 的第一动作调用, 早于任何依赖
 /// `MAX_CPUS`/`MAX_PROCESSES`/等常量的子系统.
+///
+/// 启动摘要固定为两行普通 `key=value` 日志 (配置 + capabilities), 不打印边框表格;
+/// 完整 ASCII 表格仍由 `print_config_table()` 按需诊断输出.
 pub fn init() {
     use crate::klog_info;
 
     let summary = get_config_summary();
     let caps = summary.capabilities;
 
-    klog_info!(Boot, "==== Edgine Configuration ====");
     klog_info!(
         Boot,
-        "  CPUs:    {} / {}",
+        "Edgine configuration: cpus={}/{} irq={} proc={} threads={}/{} page={} apic={} ioapic={}",
         summary.actual_cpus,
-        summary.max_cpus
-    );
-    klog_info!(Boot, "  IRQs:    {}", summary.max_irqs);
-    klog_info!(Boot, "  Procs:   {}", summary.max_processes);
-    klog_info!(
-        Boot,
-        "  Threads: {} (max {} per proc)",
+        summary.max_cpus,
+        summary.max_irqs,
+        summary.max_processes,
         summary.max_threads,
-        MAX_THREADS_PER_PROCESS
-    );
-    klog_info!(Boot, "  Page:    {} bytes", summary.page_size);
-    klog_info!(
-        Boot,
-        "  APIC:    {}   IOAPIC: {}",
+        MAX_THREADS_PER_PROCESS,
+        summary.page_size,
         on_off(summary.apic_enabled),
         on_off(summary.ioapic_enabled)
     );
     klog_info!(
         Boot,
-        "  Caps:    smp={} preempt={} kaslr={} kpti={} freg={}",
+        "capabilities: smp={} preempt={} kaslr={} kpti={} freg={}",
         on_off(caps.sched.smp),
         on_off(caps.sched.preempt),
         on_off(caps.mem.kaslr),
@@ -251,18 +245,14 @@ pub fn init() {
     let errors = if let Some(h) = current_config_validate_hook() {
         h.validate_system_config()
     } else {
-        klog_info!(Boot, "==== ConfigValidateHook 未注册, 跳过启动校验 ====");
+        klog_info!(Boot, "ConfigValidateHook 未注册, 跳过启动校验");
         0
     };
 
     if errors == 0 {
-        klog_info!(Boot, "==== Configuration OK ====");
+        klog_info!(Boot, "Configuration OK");
     } else {
-        klog_info!(
-            Boot,
-            "==== Configuration: {} error(s) (see above) ====",
-            errors
-        );
+        klog_info!(Boot, "Configuration: {} error(s) (see above)", errors);
     }
 
     // 演进 6: 软校验子系统初始化状态 (PCI/网络/...)
@@ -274,7 +264,7 @@ pub fn init() {
     if driver_errors > 0 {
         klog_info!(
             Boot,
-            "==== Drivers: {} subsystem(s) uninitialized (deferred to late init) ====",
+            "Drivers: {} subsystem(s) uninitialized (deferred to late init)",
             driver_errors
         );
     }
