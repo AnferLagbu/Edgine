@@ -44,7 +44,8 @@ use edgine::kernel::functions::fs::SubjectId;
 use edgine::kernel::functions::fs::egfs::bp::{
     EgfsBlockPointer, EgfsCksumType, EgfsCompType, EgfsDva,
 };
-use edgine::kernel::functions::fs::egfs::egfs_data::{EgfsData, get_egfs};
+use edgine::kernel::functions::fs::egfs::egfs_data::EgfsData;
+use edgine::kernel::functions::fs::egfs::entry::get_egfs;
 use edgine::kernel::functions::fs::egfs::spa::{EgfsSpa, EgfsUberblock};
 use edgine::kernel::functions::fs::egfs::vdev::EgfsVdevConfig;
 use edgine::kernel::privileged::egdf::{BlockDevice, EGDF_DEVICES, egdf_register_block_dev};

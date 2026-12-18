@@ -28,6 +28,8 @@ pub mod egfs_core;
 pub mod egfs_data;
 /// inode 元数据: 属性与数据块引用.
 pub mod egfs_inode;
+/// Edgine 服务适配器: 单例、磁盘扫描、热插拔与 `FileSystem` 实现.
+pub mod egfs_service;
 /// 模块入口: 文件系统实例的挂载与统一访问 (文件名沿用 `egfs.rs`, 模块名取 `entry` 以避免
 /// 模块名与父模块同名).
 #[path = "egfs.rs"]

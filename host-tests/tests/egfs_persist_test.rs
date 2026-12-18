@@ -15,7 +15,7 @@
 //! 幂等不破坏数据". pwm 参数使用注册身份 (`identity::get_table().create(..., 0)`,
 //! creator=0 得最高特权级).
 
-use edgine::kernel::functions::fs::egfs::egfs_data::get_egfs;
+use edgine::kernel::functions::fs::egfs::entry::get_egfs;
 use edgine::kernel::privileged::sgeg::identity;
 use std::sync::OnceLock;
 

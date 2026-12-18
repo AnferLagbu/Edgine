@@ -20,12 +20,13 @@
 //!
 //! ## 测试组织
 //! 集成测试置于 `tests/` 目录, 由 Cargo 自动发现. 通过
-//! `use edgine::kernel::functions::fs::egfs::egfs_data::get_egfs` 访问内核
+//! `use edgine::kernel::functions::fs::egfs::entry::get_egfs` 访问内核
 //! 暴露的 EGFS API.
 
 use edgine::kernel::functions::fs::SubjectId;
 use edgine::kernel::functions::fs::egfs::dataset::EgfsDataset;
-use edgine::kernel::functions::fs::egfs::egfs_data::{EgfsData, get_egfs};
+use edgine::kernel::functions::fs::egfs::egfs_data::EgfsData;
+use edgine::kernel::functions::fs::egfs::entry::get_egfs;
 use edgine::kernel::privileged::error::KernelError;
 use edgine::kernel::privileged::sgeg::identity;
 use std::sync::{Mutex, Once, OnceLock};

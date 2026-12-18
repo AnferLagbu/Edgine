@@ -478,8 +478,7 @@ fn boot_rootfs_and_probes() {
             let r = crate::functions::fs::api::vfs_mount_safe("/disk", "egfs");
             if r == 0 {
                 let n_drives = crate::functions::fs::egfs::entry::get_egfs()
-                    .drives_discovered
-                    .lock()
+                    .drives_discovered()
                     .len() as u64;
                 if n_drives > 1 {
                     crate::klog_boot_info!("EGFS mounted at /disk ({} drives)", n_drives);

@@ -54,6 +54,11 @@ impl Egfs {
         &self.data
     }
 
+    /// 从已有核心状态构造实例, 供 Edgine 服务适配器内置单例使用.
+    pub(crate) fn from_data(data: EgfsData) -> Self {
+        Self { data }
+    }
+
     /// 以 `flags` 打开/创建路径, 返回非负描述符编号.
     ///
     /// # Errors

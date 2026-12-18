@@ -33,6 +33,8 @@ const BOOT_SCRIPT: &str = "../scripts/aarch64_egfs_disk_boot_test.sh";
 const AUDIT_SCRIPT: &str = "../ci/audit.sh";
 const LIB: &str = "../src/kernel/boot.rs";
 const EGFS_DATA: &str = "../src/kernel/functions/fs/egfs/egfs_data.rs";
+/// EGFS Edgine 适配器 (磁盘扫描/自动格式化日志产出方).
+const EGFS_SERVICE: &str = "../src/kernel/functions/fs/egfs/egfs_service.rs";
 const VIRTIO_BLK: &str = "../src/kernel/functions/driver/virtio/blk.rs";
 const VIRTIO_MOD: &str = "../src/kernel/functions/driver/virtio/mod.rs";
 const INIT: &str = "../src/kernel/functions/init.rs";
@@ -86,7 +88,7 @@ fn test_boot_markers_are_derived_from_kernel_producers() {
         (ROOT_MEM, LIB, "boot.rs"),
         (MOUNT_FAIL, LIB, "boot.rs"),
         (FORMAT_DONE, EGFS_DATA, "egfs_data.rs"),
-        (FORMAT_FIRST, EGFS_DATA, "egfs_data.rs"),
+        (FORMAT_FIRST, EGFS_SERVICE, "egfs_service.rs"),
         (BLK_TIMEOUT, VIRTIO_BLK, "blk.rs"),
         (EL0, INIT, "init.rs"),
         (DISK_ROOT_INSTALLED, INIT, "init.rs"),

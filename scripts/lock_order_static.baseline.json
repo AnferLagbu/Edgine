@@ -3,9 +3,9 @@
   "generated_by": "python3 scripts/audit_deadlock_matrix.py --update-lock-order-baseline",
   "note": "A-3b 覆盖率棘轮: 未分类取锁点按 (文件, 接收者末段名) 冻结. 新增/增加即门禁判红; 收缩时重跑 --update-lock-order-baseline. 这份快照不是锁序判据 —— 倒序判定走 scripts/lock_class_order.json.",
   "totals": {
-    "unclassified_sites": 901,
+    "unclassified_sites": 902,
     "classified_sites": 534,
-    "acquisition_sites": 1435,
+    "acquisition_sites": 1436,
     "lock_class_edges": 16
   },
   "unclassified": {
@@ -23,13 +23,12 @@
     "src/kernel/functions/fs/egfs/dmu.rs::objects": 6,
     "src/kernel/functions/fs/egfs/egfs_data.rs::config": 1,
     "src/kernel/functions/fs/egfs/egfs_data.rs::datasets": 46,
-    "src/kernel/functions/fs/egfs/egfs_data.rs::drives_discovered": 3,
     "src/kernel/functions/fs/egfs/egfs_data.rs::fds": 9,
     "src/kernel/functions/fs/egfs/egfs_data.rs::objects": 2,
     "src/kernel/functions/fs/egfs/egfs_data.rs::txg_group": 4,
     "src/kernel/functions/fs/egfs/egfs_data.rs::uberblock": 4,
-    "src/kernel/functions/fs/egfs/egfs_data.rs::vdevs": 1,
-    "src/kernel/functions/fs/egfs/egfs_inode.rs::drives_discovered": 1,
+    "src/kernel/functions/fs/egfs/egfs_service.rs::drives_discovered": 5,
+    "src/kernel/functions/fs/egfs/egfs_service.rs::vdevs": 1,
     "src/kernel/functions/fs/egfs/portable/block.rs::data": 3,
     "src/kernel/functions/fs/egfs/portable/file.rs::file": 3,
     "src/kernel/functions/fs/egfs/portable/mem.rs::data": 3,

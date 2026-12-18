@@ -48,7 +48,7 @@ fn egfs_overrides_fs_sync() {
     // 拆分后 FileSystem impl 在 egfs_inode.rs (原在 egfs.rs)
     let src = read_src("src/kernel/functions/fs/egfs/egfs_inode.rs");
     let impl_block = src
-        .rsplit_once("impl crate::functions::fs::FileSystem for EgfsData")
+        .rsplit_once("impl crate::functions::fs::FileSystem for EgfsService")
         .map_or("", |(_, b)| b);
     assert!(
         impl_block.contains("fn fs_sync("),
@@ -182,7 +182,7 @@ fn egfs_sync_returns_ioerror_on_nonzero() {
     // 拆分后 FileSystem impl 在 egfs_inode.rs
     let src = read_src("src/kernel/functions/fs/egfs/egfs_inode.rs");
     let impl_block = src
-        .rsplit_once("impl crate::functions::fs::FileSystem for EgfsData")
+        .rsplit_once("impl crate::functions::fs::FileSystem for EgfsService")
         .map_or("", |(_, b)| b);
     // r == 0 → Ok(()); != 0 → Err(Io)
     let sync_block = impl_block.split_once("fn fs_sync(").map_or("", |(_, b)| b);

@@ -7,7 +7,6 @@ use crate::functions::fs::egfs::bp::{EgfsBlockPointer, EgfsCksumType, EgfsCompTy
 use crate::functions::fs::egfs::compress;
 use crate::functions::fs::egfs::dataset::EgfsDataset;
 use crate::functions::fs::egfs::dmu::{EgfsDmuObject, EgfsObjType, HV_DMU_OBJ_ROOT};
-use crate::functions::fs::egfs::kernel_device::KernelBlockDevice;
 use crate::functions::fs::egfs::portable::block::EgfsBlockDevice;
 use crate::functions::fs::egfs::snapshot::EgfsSnapshotManager;
 use crate::functions::fs::egfs::spa::{EgfsPoolState, EgfsSpa, HV_POOL_BLOCK_SIZE};
@@ -18,27 +17,6 @@ use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
-
-use crate::functions::sync::once::OnceCell;
-
-fn egfs_save() {}
-fn egfs_restore() {
-    let egfs = get_egfs();
-    egfs.initialized.store(false, Ordering::Release);
-    egfs.mounted.store(false, Ordering::Release);
-    egfs.spa.init("edgine-pool");
-    egfs.setup_zil_datasets();
-    egfs.root_ds_id.store(0, Ordering::Release);
-    egfs.current_dir.store(HV_DMU_OBJ_ROOT, Ordering::Release);
-    egfs.mounted.store(true, Ordering::Release);
-    egfs.initialized.store(true, Ordering::Release);
-    crate::slog_info!(FS, "[EGFS] Recovery: domain restored");
-}
-fn egfs_reset() {
-    crate::slog_warn!(FS, "[EGFS] Recovery: domain hard reset");
-    // J-03 (2026-09-08, G-10 方案 C): 空壳实装 — 显式重建 objset, 供FREG硬重置恢复路径
-    get_egfs().reset();
-}
 
 /// 打开文件描述符表容量.
 pub const EGFS_MAX_FDS: usize = 256;
@@ -70,7 +48,7 @@ pub enum EgfsMode {
     Disk = 1,
 }
 
-/// EGFS 全局状态: 存储池、事务组、数据集、快照、意图日志与描述符表.
+/// EGFS 核心实例状态: 存储池、事务组、数据集、快照、意图日志与描述符表.
 ///
 /// SIMPLIFIED: 本 FS 层不自带访问判定 (与 ramfs 同口径), `pwm` 只用于记录对象属主;
 /// 影响面: SGEG v2 落地前 EGFS 无访问控制, 任何身份可读写改他人对象;
@@ -101,27 +79,10 @@ pub struct EgfsData {
     pub root_ds_id: AtomicU64,
     /// 当前运行模式 (`EgfsMode` 编码).
     pub mode: AtomicU8,
-    /// 已发现的 Edgine/EGFS 磁盘驱动器列表 (`drive_id`, `partition_start_lba`)
-    pub drives_discovered: Mutex<Vec<(u8, u32)>>,
-    /// 当前使用的磁盘驱动器号.
-    pub disk_drive: AtomicU8,
-    /// 当前磁盘分区起始 LBA.
-    pub partition_start: AtomicU32,
 }
 
 // SAFETY (Framekernel P2.2.2): EgfsData 全部字段 (Mutex<T>, Atomic*, EgfsSpa/EgfsZil/EgfsSnapshotManager)
 // 都自动实现 Send + Sync, 无需 unsafe impl。
-
-static EGFS_DATA: OnceCell<EgfsData> = OnceCell::new();
-
-/// 取得 EGFS 全局状态单例 (首次调用时惰性初始化).
-///
-/// 仅作为 Edgine 适配器兼容入口保留; 可移植核心应使用实例化接口 `Egfs::open/format`.
-pub fn get_egfs() -> &'static EgfsData {
-    EGFS_DATA.get_or_init(|slot| {
-        slot.write(EgfsData::new());
-    })
-}
 
 /// 待序列化的数据集元数据快照: (对象清单, 目录条目清单, 下一个对象编号).
 type SerializeSnapshot = (
@@ -161,151 +122,7 @@ impl EgfsData {
             initialized: AtomicBool::new(false),
             root_ds_id: AtomicU64::new(0),
             mode: AtomicU8::new(EgfsMode::Memory as u8),
-            drives_discovered: Mutex::new(Vec::new()),
-            disk_drive: AtomicU8::new(0),
-            partition_start: AtomicU32::new(0),
         }
-    }
-
-    /// 扫描所有已注册的块设备，返回检测到的驱动器列表 (`drive_id`, `partition_start_lba`)
-    /// 对于已格式化的磁盘读取 `Edgine` 签名，对于空白磁盘使用默认分区起始偏移
-    fn scan_all_drives() -> Vec<(u8, u32)> {
-        let mut discovered = Vec::new();
-        // 扫描 0..8 号驱动器 (足够覆盖当前硬件)
-        for drive in 0..8u8 {
-            let device = KernelBlockDevice::new(drive);
-            if device.sector_count() == 0 {
-                continue;
-            }
-            let mut cfg = [0u8; 512];
-            let r = device.read_sectors(2046, 1, &mut cfg);
-            // 检查 Edgine/EGFS 签名扇区 (LBA 2046)
-            let part_start =
-                if r >= 0 && cfg[0] == b'A' && cfg[1] == b'N' && cfg[2] == b'T' && cfg[3] == b'X' {
-                    u32::from_le_bytes([cfg[4], cfg[5], cfg[6], cfg[7]])
-                } else {
-                    16384u32 // BOOT_PART_SECTORS 默认值 (空白磁盘)
-                };
-            discovered.push((drive, part_start));
-        }
-        crate::slog_info!(
-            FS,
-            "[EGFS] scan: {} block device(s) in registry, {} drive(s) available",
-            KernelBlockDevice::device_count(),
-            discovered.len()
-        );
-        discovered
-    }
-
-    /// 首次初始化: 探测并挂载磁盘 (磁盘模式) 或建立内存数据集, 幂等.
-    pub fn init(&self) {
-        // J-03 (2026-09-08, G-10 方案 C): init 幂等化 — 重复 init 不再重建 objset.
-        // 原行为: 重复 init 经 setup_zil_datasets → EgfsObjSet::init 清空 objects,
-        // 静默清空磁盘数据 (挂载重试/热插拔重建/FREG故障恢复场景灾难性).
-        // 显式重建改经 reset() (FREG恢复钩子 egfs_reset/egfs_restore 调用).
-        if self.is_initialized() {
-            crate::slog_info!(
-                FS,
-                "[EGFS] init() skipped: already initialized (idempotent, data preserved)"
-            );
-            return;
-        }
-        crate::slog_info!(FS, "[EGFS] Initializing...");
-
-        // Step 1: 扫描所有块设备, 发现 Edgine/EGFS 磁盘
-        let discovered = Self::scan_all_drives();
-        let has_any_disk = !discovered.is_empty();
-
-        self.spa.disk_present.store(has_any_disk, Ordering::Release);
-        {
-            let mut list = self.drives_discovered.lock();
-            list.clone_from(&discovered);
-        }
-
-        // 初始化 SPA (根据是否有磁盘选择 disk / memory 模式)
-        self.spa.init("edgine-pool");
-
-        if has_any_disk {
-            // Step 2: 尝试从已发现的磁盘挂载 EGFS (uberblock 验证)
-            let first = discovered[0];
-            self.disk_drive.store(first.0, Ordering::Release);
-            let mut mounted_any = false;
-
-            for (drive_id, part_start) in &discovered {
-                self.disk_drive.store(*drive_id, Ordering::Release);
-                self.partition_start.store(*part_start, Ordering::Release);
-
-                if self.mount_drive(*drive_id, *part_start) {
-                    mounted_any = true;
-                }
-            }
-
-            if !mounted_any {
-                // Step 3: 格式化第一个磁盘 (全新 EGFS)
-                crate::slog_warn!(
-                    FS,
-                    "[EGFS] No valid uberblock found, formatting first drive..."
-                );
-                let (drive_id, part_start) = discovered[0];
-                self.disk_drive.store(drive_id, Ordering::Release);
-                self.format_drive(drive_id, part_start);
-
-                // 其余磁盘也添加为 vdev
-                for (drive_id, part_start) in &discovered[1..] {
-                    self.disk_drive.store(*drive_id, Ordering::Release);
-                    let mut vdev_cfg = crate::functions::fs::egfs::vdev::EgfsVdevConfig::new_disk(
-                        u16::from(*drive_id),
-                        "disk",
-                        12,
-                    );
-                    vdev_cfg.asize = Self::probe_partition_size_for_drive(*drive_id, *part_start);
-                    vdev_cfg.partition_start = *part_start;
-                    self.spa.add_vdev(vdev_cfg);
-                }
-            }
-
-            // 恢复到 primary drive
-            self.disk_drive.store(discovered[0].0, Ordering::Release);
-            self.partition_start
-                .store(discovered[0].1, Ordering::Release);
-            crate::slog_info!(
-                FS,
-                "[EGFS] Initialized: pool=edgine-pool (disk, {} drive(s))",
-                discovered.len()
-            );
-        } else {
-            crate::slog_info!(FS, "[EGFS] No disk, running in memory mode");
-            self.spa
-                .add_vdev(crate::functions::fs::egfs::vdev::EgfsVdevConfig::new_disk(
-                    0, "ata0", 12,
-                ));
-        }
-
-        // mount_drive 成功时已建立 txg/zil/datasets 并恢复盘上元数据 (它把 initialized
-        // 置真); 重做会 push 出第二个 root 数据集, 并把 txg 从盘上值回退到 1 ⇒ 新写入
-        // 落回旧槽位. 只有格式化路径与内存模式需要在这里补齐.
-        if !self.is_initialized() {
-            self.setup_zil_datasets();
-        }
-        self.root_ds_id.store(0, Ordering::Release);
-        self.current_dir.store(HV_DMU_OBJ_ROOT, Ordering::Release);
-        self.mounted.store(true, Ordering::Release);
-        self.initialized.store(true, Ordering::Release);
-        if !self.is_disk_mode() {
-            self.mode.store(EgfsMode::Memory as u8, Ordering::Release);
-        }
-        if !has_any_disk {
-            crate::slog_info!(FS, "[EGFS] Initialized: pool=edgine-pool (memory)");
-        }
-
-        crate::privileged::freg::recovery::recovery_domain_register(
-            "egfs",
-            2,
-            &[],
-            egfs_save,
-            egfs_restore,
-            egfs_reset,
-        );
     }
 
     /// J-03 (2026-09-08, G-10 方案 C): 显式重建 objset — 供FREG恢复钩子
@@ -331,7 +148,7 @@ impl EgfsData {
         crate::slog_info!(FS, "[EGFS] Reset complete: objset rebuilt");
     }
 
-    fn setup_zil_datasets(&self) {
+    pub(crate) fn setup_zil_datasets(&self) {
         {
             let mut txg_guard = self.txg_group.lock();
             let mut txg_group = EgfsTxgGroup::new();
@@ -355,19 +172,6 @@ impl EgfsData {
         }
     }
 
-    /// 格式化指定驱动器: 建立存储池元数据并使用给定分区起始偏移.
-    pub fn format_drive(&self, drive_id: u8, part_start: u32) {
-        let device = KernelBlockDevice::new(drive_id);
-        if device.sector_count() == 0 {
-            crate::slog_warn!(FS, "[EGFS] FORMAT: No disk present");
-            self.spa.disk_present.store(false, Ordering::Release);
-            self.spa.formatted.store(false, Ordering::Release);
-            return;
-        }
-        let asize = Self::probe_partition_size_for_drive(drive_id, part_start);
-        self.format_on_device(Arc::new(device), drive_id, part_start, asize);
-    }
-
     /// 以注入块设备格式化新实例 (可移植核心入口, 分区从 LBA 0 开始).
     ///
     /// 成功后实例已挂载并可直接进行文件读写; 失败返回 `false`.
@@ -385,7 +189,7 @@ impl EgfsData {
         true
     }
 
-    fn format_on_device(
+    pub(crate) fn format_on_device(
         &self,
         device: Arc<dyn EgfsBlockDevice>,
         drive_id: u8,
@@ -398,8 +202,6 @@ impl EgfsData {
             self.spa.formatted.store(false, Ordering::Release);
             return false;
         }
-        // 读取 Edgine 配置扇区获取 EGFS 分区起始 LBA
-        self.partition_start.store(part_start, Ordering::Release);
         crate::slog_info!(
             FS,
             "[EGFS] FORMAT: Writing fresh EGFS v2 to disk (partition @LBA {})...",
@@ -430,113 +232,6 @@ impl EgfsData {
         true
     }
 
-    /// 热插拔: 新磁盘插入后将其添加为 vdev。
-    ///
-    /// 自动探测 `Edgine` 签名以获取 `partition_start。如果磁盘未格式化则使用默认值`。
-    /// 返回 true 表示成功添加。
-    pub fn hotplug_add_disk(&self, drive: u8) -> bool {
-        if KernelBlockDevice::new(drive).sector_count() == 0 {
-            crate::slog_warn!(FS, "[EGFS] HOTPLUG: drive not present, skip");
-            return false;
-        }
-
-        // 检查是否已存在该驱动
-        {
-            let discovered = self.drives_discovered.lock();
-            if discovered.iter().any(|(d, _)| *d == drive) {
-                crate::slog_info!(FS, "[EGFS] HOTPLUG: drive already known, skip");
-                return false;
-            }
-        }
-
-        let part_start = {
-            let mut cfg = [0u8; 512];
-            let r = KernelBlockDevice::new(drive).read_sectors(2046, 1, &mut cfg);
-            if r >= 0 && cfg[0] == b'A' && cfg[1] == b'N' && cfg[2] == b'T' && cfg[3] == b'X' {
-                u32::from_le_bytes([cfg[4], cfg[5], cfg[6], cfg[7]])
-            } else {
-                16384u32
-            }
-        };
-
-        let mut vdev_cfg = crate::functions::fs::egfs::vdev::EgfsVdevConfig::new_disk(
-            u16::from(drive),
-            "disk",
-            12,
-        );
-        vdev_cfg.asize = Self::probe_partition_size_for_drive(drive, part_start);
-        vdev_cfg.partition_start = part_start;
-        self.spa.add_vdev(vdev_cfg);
-
-        {
-            let mut list = self.drives_discovered.lock();
-            list.push((drive, part_start));
-        }
-
-        crate::slog_info!(FS, "[EGFS] HOTPLUG: disk added (drive={})", drive);
-        true
-    }
-
-    /// 热插拔: 磁盘移除后将对应 vdev 标记为离线。
-    ///
-    /// 不移除 vdev (保持 uberblock 一致性)，仅标记状态为 Removed，
-    /// 后续 I/O 将跳过该设备。
-    /// 返回 true 表示找到并标记成功。
-    pub fn hotplug_remove_disk(&self, drive: u8) -> bool {
-        let mut vdevs = self.spa.vdevs.lock();
-        if let Some(vdev) = vdevs
-            .iter_mut()
-            .find(|v| v.config.vdev_id == u16::from(drive))
-        {
-            vdev.state = crate::functions::fs::egfs::vdev::EgfsVdevState::Removed;
-            crate::slog_info!(FS, "[EGFS] HOTPLUG: disk removed (drive={})", drive);
-            return true;
-        }
-        crate::slog_warn!(
-            FS,
-            "[EGFS] HOTPLUG: disk not found in vdevs (drive={})",
-            drive
-        );
-        false
-    }
-
-    fn probe_partition_size_for_drive(drive_id: u8, part_start: u32) -> u64 {
-        let device = KernelBlockDevice::new(drive_id);
-        if device.sector_count() == 0 {
-            return 0;
-        }
-        let mut lo: u32 = part_start;
-        let mut hi: u32 = 0xFFFF;
-        let mut buf = [0u8; 512];
-        let mut last_ok = lo;
-        while lo < hi {
-            let mid = lo + (hi - lo) / 2;
-            if device.read_sectors(u64::from(mid), 1, &mut buf) >= 0 {
-                last_ok = mid;
-                lo = mid + 1;
-            } else {
-                hi = mid;
-            }
-        }
-        if last_ok > part_start {
-            (u64::from(last_ok) - u64::from(part_start)) * 512
-        } else {
-            crate::functions::fs::egfs::vdev::EgfsVdev::probe_disk_size(
-                &crate::functions::fs::egfs::kernel_device::KernelBlockDevice::new(drive_id),
-            )
-        }
-    }
-
-    /// 以给定分区起始偏移挂载指定驱动器, 成功返回 true.
-    pub fn mount_drive(&self, drive_id: u8, part_start: u32) -> bool {
-        let device = KernelBlockDevice::new(drive_id);
-        if device.sector_count() == 0 {
-            return false;
-        }
-        let asize = Self::probe_partition_size_for_drive(drive_id, part_start);
-        self.mount_on_device(Arc::new(device), drive_id, part_start, asize)
-    }
-
     /// 以注入块设备挂载实例 (可移植核心入口, 分区从 LBA 0 开始).
     ///
     /// 需要设备上已有有效 uberblock; 无有效 uberblock 返回 `false`.
@@ -546,7 +241,7 @@ impl EgfsData {
         self.mount_on_device(device, 0, 0, asize)
     }
 
-    fn mount_on_device(
+    pub(crate) fn mount_on_device(
         &self,
         device: Arc<dyn EgfsBlockDevice>,
         drive_id: u8,
@@ -556,7 +251,6 @@ impl EgfsData {
         if device.sector_count() == 0 {
             return false;
         }
-        self.partition_start.store(part_start, Ordering::Release);
         // vdev 必须先于 uberblock 读注册: SPA 扇区 I/O 的 drive 唯一权威来源是 vdev 列表,
         // 未注册即无 drive ⇒ 128 个槽位全读失败 → 每次启动误判空盘并重新格式化.
         let mut vdev_cfg = crate::functions::fs::egfs::vdev::EgfsVdevConfig::new_disk(

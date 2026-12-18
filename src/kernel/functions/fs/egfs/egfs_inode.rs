@@ -1,7 +1,7 @@
 #![deny(unsafe_code)]
 #![deny(missing_docs)]
 
-use super::egfs_data::{EgfsData, get_egfs};
+use super::egfs_service::{EgfsService, get_egfs};
 use crate::functions::fs::inode::Inode;
 use crate::functions::fs::{
     KernelError, KernelResult, SubjectId, VfsFileType, VfsSeekWhence, VfsStat,
@@ -136,7 +136,7 @@ impl Inode for EgfsInode {
 // E6-4: FileSystem trait 实现
 // ============================================================================
 
-impl crate::functions::fs::FileSystem for EgfsData {
+impl crate::functions::fs::FileSystem for EgfsService {
     fn name(&self) -> &'static str {
         "egfs"
     }
@@ -158,12 +158,7 @@ impl crate::functions::fs::FileSystem for EgfsData {
     fn fs_format(&self) -> crate::functions::fs::KernelResult<()> {
         // DECISION-K 项 6: 封装原 privileged fsformat 路径的字段级访问,
         // 磁盘选择策略 (已发现驱动器优先, 回退启动盘) 归 functions.
-        let (drive_id, part_start) = self.drives_discovered.lock().first().copied().unwrap_or((
-            self.disk_drive.load(core::sync::atomic::Ordering::Acquire),
-            self.partition_start
-                .load(core::sync::atomic::Ordering::Acquire),
-        ));
-        self.format_drive(drive_id, part_start);
+        self.format_primary_drive();
         if self.is_disk_mode() {
             Ok(())
         } else {

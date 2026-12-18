@@ -60,7 +60,7 @@
 - **P1 / E1：核心去耦**
   - 描述：核心可在 host 上独立编译运行，脱离 Edgine 驱动、全局单例、SGEG/FREG。
   - 方案：新增 `functions/fs/egfs/portable/`（`EgfsBlockDevice`、`EgfsIoError`、`EgfsError`、锁抽象与 host `MemVdev`/`FileVdev`）；`EgfsVdev` 持有注入设备；核心提供 `Egfs::open/format` 实例 API，`EgfsService` 留在 Edgine 适配器持有 `OnceCell`。
-  - 状态：[]
+  - 状态：[X]
 
 - **P2 / E1.5：索引层**
   - 描述：把 `Vec` 对象表、固定 ZAP、单 BP 改为可扩展索引。
@@ -112,6 +112,11 @@
 - **P1 / E1-c 可移植设备与核心实例 API**
   - 描述：`portable/` 新增 `error.rs`（OS 无关 `EgfsError`）、`lock.rs`（内核 `IrqSpinLock` / host `std::sync::Mutex` 抽象）、`mem.rs`（`MemBlockDevice`）与 host 侧 `file.rs`（`FileBlockDevice` 镜像）；`egfs_core.rs` 新增 `Egfs::format/open` 实例 API，`EgfsData` 支持 `new()` 与注入块设备的格式化/挂载；新增 `host-tests/tests/egfs_core_mount_test.rs`，验证内存盘与镜像文件上的 format/open/目录/读写/重挂持久化。
   - 方案：下一步把 `EgfsData` 的 Edgine 磁盘扫描、FREG 注册与 `get_egfs()` 单例收进 `EgfsService` 适配器，核心只保留实例状态与注入设备路径。
+  - 状态：[X]
+
+- **P1 / E1-d Edgine 适配器收口**
+  - 描述：新增 `egfs_service.rs`，由 `EgfsService` 持有 `Egfs` 核心实例、全局 `OnceCell`、磁盘发现与分区状态；原 `EgfsData` 上的磁盘扫描、初始化、格式化/挂载驱动器、热插拔、分区容量探测、FREG 回调与 `get_egfs()` 单例全部迁入适配器；`FileSystem` 实现改挂在 `EgfsService`，经 `Deref` 暴露核心数据面；host 测试的 `get_egfs` 导入切到 `egfs::entry`。
+  - 方案：E1 出口达成；下一步按依赖进入 E1.5 索引层最小实现，`spa.rs` 的 `add_vdev` 兼容入口留待后续评估。
   - 状态：[X]
 
 - **P1 源码调研**
