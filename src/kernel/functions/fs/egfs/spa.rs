@@ -5,10 +5,12 @@ use crate::functions::fs::egfs::arc::{EgfsArc, HV_ARC_DEFAULT_BYTES};
 use crate::functions::fs::egfs::bp::{EgfsBlockPointer, EgfsCksumType, EgfsCompType, HV_DVA_MAX};
 use crate::functions::fs::egfs::checksum::EgfsChecksum;
 use crate::functions::fs::egfs::dva::EgfsDva;
+use crate::functions::fs::egfs::kernel_device::KernelBlockDevice;
 use crate::functions::fs::egfs::metaslab::EgfsMetaslab;
+use crate::functions::fs::egfs::portable::block::EgfsBlockDevice;
 use crate::functions::fs::egfs::vdev::{EgfsVdev, EgfsVdevConfig, EgfsVdevState};
 use crate::functions::sync::irq_lock::IrqSpinLock as Mutex;
-use crate::privileged::driver::block;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 
@@ -327,35 +329,33 @@ impl EgfsSpa {
     /// 唯一权威来源是已注册的 vdev 列表: 未注册 vdev 时返回 `None`, 由调用方显式失败.
     /// 不得回落 drive 0 —— 0 号全局下标未必是块设备, 静默兜底会把 I/O 打到错设备上;
     /// 分区偏移亦取自同一 vdev, 避免多盘循环把独立计数器漂移到非首盘.
-    fn sector_io_target(&self) -> Option<(u8, u32)> {
-        self.vdevs.lock().first().map(|v| {
-            (
-                crate::functions::intcast::low_u8_from_u16(v.config.vdev_id),
-                v.config.partition_start,
-            )
-        })
+    fn sector_io_target(&self) -> Option<(Arc<dyn EgfsBlockDevice>, u32)> {
+        self.vdevs
+            .lock()
+            .first()
+            .map(|v| (v.device(), v.config.partition_start))
     }
 
     fn read_sector(&self, sector: u32, buf: &mut [u8]) -> i32 {
         if buf.len() < 512 {
             return KernelError::InvalidArgument.as_i32();
         }
-        let Some((drive, part_start)) = self.sector_io_target() else {
+        let Some((device, part_start)) = self.sector_io_target() else {
             return KernelError::NotInitialized.as_i32();
         };
         let phys = sector + part_start;
-        block::hdd_read_sector(drive, u64::from(phys), buf)
+        device.read_sectors(u64::from(phys), 1, &mut buf[..512])
     }
 
     fn write_sector(&self, sector: u32, buf: &[u8]) -> i32 {
         if buf.len() < 512 {
             return KernelError::InvalidArgument.as_i32();
         }
-        let Some((drive, part_start)) = self.sector_io_target() else {
+        let Some((device, part_start)) = self.sector_io_target() else {
             return KernelError::NotInitialized.as_i32();
         };
         let phys = sector + part_start;
-        block::hdd_write_sector(drive, u64::from(phys), buf)
+        device.write_sectors(u64::from(phys), 1, &buf[..512])
     }
 
     /// 以给定名称初始化池: 生成 GUID、激活 ARC、置 Active 并写入首个 uberblock.
@@ -385,6 +385,16 @@ impl EgfsSpa {
     /// 同一 `vdev_id` 重复加入为幂等 no-op (返回 `true`): mount 失败转 format 时
     /// 两条路径都会注册同一驱动器, 重复 push 会令 metaslab 与空闲计数翻倍.
     pub fn add_vdev(&self, config: EgfsVdevConfig) -> bool {
+        let drive = crate::functions::intcast::low_u8_from_u16(config.vdev_id);
+        self.add_vdev_with_device(config, Arc::new(KernelBlockDevice::new(drive)))
+    }
+
+    /// 以注入的块设备后端加入 vdev; 供 host/跨 OS 适配器使用.
+    pub fn add_vdev_with_device(
+        &self,
+        config: EgfsVdevConfig,
+        device: Arc<dyn EgfsBlockDevice>,
+    ) -> bool {
         let mut vdevs = self.vdevs.lock();
         if vdevs.iter().any(|v| v.config.vdev_id == config.vdev_id) {
             return true;
@@ -393,7 +403,7 @@ impl EgfsSpa {
         if vdevs.len() >= max_vdevs as usize {
             return false;
         }
-        let mut vdev = EgfsVdev::new(config);
+        let mut vdev = EgfsVdev::new(config, device);
         vdev.state = EgfsVdevState::Healthy;
         let vdev_id = vdev.config.vdev_id;
         let asize = vdev.config.asize;
@@ -542,14 +552,14 @@ impl EgfsSpa {
 
     /// 在 vdev 锁外读一个 DVA 的逻辑区间; 返回 0 或负 errno.
     fn read_dva(&self, dva: EgfsDva, offset: u64, len: usize, buf: &mut [u8]) -> i32 {
-        let config = {
+        let target = {
             let vdevs = self.vdevs.lock();
             vdevs
                 .iter()
                 .find(|v| v.config.vdev_id == dva.vdev_id)
-                .map(|v| v.config.clone())
+                .map(|v| (v.config.clone(), v.device()))
         };
-        let Some(config) = config else {
+        let Some((config, device)) = target else {
             return KernelError::NoDevice.as_i32();
         };
         let Some(abs) = dva.offset.checked_add(offset) else {
@@ -568,7 +578,8 @@ impl EgfsSpa {
             _ => return KernelError::InvalidArgument.as_i32(),
         };
         if delta == 0 && len.is_multiple_of(512) {
-            return EgfsVdev::read_sectors_with_config(
+            return EgfsVdev::read_sectors_with_device(
+                device.as_ref(),
                 &config,
                 start_sector,
                 count,
@@ -579,7 +590,13 @@ impl EgfsSpa {
             return KernelError::InvalidArgument.as_i32();
         };
         let mut tmp = alloc::vec![0u8; need];
-        let rc = EgfsVdev::read_sectors_with_config(&config, start_sector, count, &mut tmp);
+        let rc = EgfsVdev::read_sectors_with_device(
+            device.as_ref(),
+            &config,
+            start_sector,
+            count,
+            &mut tmp,
+        );
         if rc != 0 {
             return rc;
         }
@@ -667,8 +684,8 @@ impl EgfsSpa {
         // 必须再下发一次持久化屏障, 才能把 sync 成功与设备缓存分离.
         let flush_rc = self
             .sector_io_target()
-            .map_or(KernelError::NotInitialized.as_i32(), |(drive, _)| {
-                block::hdd_flush(drive)
+            .map_or(KernelError::NotInitialized.as_i32(), |(device, _)| {
+                device.flush()
             });
         if flush_rc != 0 {
             crate::slog_err!(

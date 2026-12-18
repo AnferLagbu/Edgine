@@ -30,8 +30,12 @@ pub mod egfs_inode;
 /// 模块名与父模块同名).
 #[path = "egfs.rs"]
 pub mod entry;
+/// Edgine 块设备适配器.
+pub mod kernel_device;
 /// 分配空间单元 (metaslab): 空闲管理与统计.
 pub mod metaslab;
+/// 可移植层: 块设备接口与 OS 无关约定.
+pub mod portable;
 /// RAID-Z 级别的数据/校验分条布局与重建.
 pub mod raidz;
 /// 快照的创建、查询与销毁.

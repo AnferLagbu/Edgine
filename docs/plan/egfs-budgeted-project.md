@@ -99,6 +99,11 @@
   - 方案：跑文档路径检查与 `ci/audit.sh full` 后提交。
   - 状态：[]
 
+- **P1 / E1-a 块设备注入边界第一片**
+  - 描述：新增 `portable/block.rs` 定义 `EgfsBlockDevice` 与负 errno 约定；新增 `kernel_device.rs` 内核适配器；`EgfsVdev` 持有注入设备，`EgfsSpa` 新增 `add_vdev_with_device`，vdev/spa 的读写/屏障已走 trait。
+  - 方案：后续把 `egfs_data.rs` 的扫描/热插拔 I/O 迁到适配器入口，并把核心从全局单例拆为实例。
+  - 状态：[X]
+
 - **P1 源码调研**
   - 描述：按 AGENTS §10 读完 `egfs_data.rs`、`spa.rs`、`vdev.rs`、`dmu.rs` 的调用面，确定 `portable/` 最小接口。
   - 方案：先建 trait 与适配器，逐点替换 `block::hdd_*` 调用。

@@ -468,7 +468,9 @@ impl EgfsData {
         if last_ok > part_start {
             (u64::from(last_ok) - u64::from(part_start)) * 512
         } else {
-            crate::functions::fs::egfs::vdev::EgfsVdev::probe_disk_size(drive_id)
+            crate::functions::fs::egfs::vdev::EgfsVdev::probe_disk_size(
+                &crate::functions::fs::egfs::kernel_device::KernelBlockDevice::new(drive_id),
+            )
         }
     }
 

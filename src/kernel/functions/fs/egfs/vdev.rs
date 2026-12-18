@@ -1,7 +1,8 @@
 #![deny(unsafe_code)]
 #![deny(missing_docs)]
+use super::portable::block::EgfsBlockDevice;
 use crate::functions::fs::KernelError;
-use crate::privileged::driver::block;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 /// 单个存储池可注册的 vdev 上限.
@@ -118,6 +119,8 @@ impl EgfsVdevConfig {
 
 /// vdev 运行时实例: 配置、健康状态、子成员关系与读写计数.
 pub struct EgfsVdev {
+    /// 注入的块设备后端.
+    device: Arc<dyn EgfsBlockDevice>,
     /// 静态配置.
     pub config: EgfsVdevConfig,
     /// 当前状态.
@@ -144,10 +147,11 @@ pub struct EgfsVdev {
 // SAFETY (Framekernel P2.2.2): EgfsVdev 全部字段 (Mutex<T>, Atomic*, [T; N]) 自动 Send + Sync。
 
 impl EgfsVdev {
-    /// 以配置构造 vdev, 初始状态为已关闭.
+    /// 以配置和块设备后端构造 vdev, 初始状态为已关闭.
     #[must_use]
-    pub fn new(config: EgfsVdevConfig) -> Self {
+    pub fn new(config: EgfsVdevConfig, device: Arc<dyn EgfsBlockDevice>) -> Self {
         Self {
+            device,
             config,
             state: EgfsVdevState::Closed,
             parent_id: None,
@@ -161,17 +165,12 @@ impl EgfsVdev {
         }
     }
 
-    /// 探测指定驱动器的容量 (字节): 优先读注册表, 回退二分扫描, 失败取默认值.
+    /// 探测块设备容量 (字节): 优先取设备容量, 回退二分扫描, 失败取默认值.
     #[must_use]
-    pub fn probe_disk_size(drive: u8) -> u64 {
-        if !block::hdd_is_present(drive) {
-            return 0;
-        }
-
-        // 优先采用 BlockDevice 的 total_sectors (避免二分查找)
-        let from_registry = block::hdd_total_sectors(drive);
-        if from_registry > 0 {
-            return from_registry * 512;
+    pub fn probe_disk_size(device: &dyn EgfsBlockDevice) -> u64 {
+        let sectors = device.sector_count();
+        if sectors > 0 {
+            return sectors.saturating_mul(512);
         }
 
         // 回退方案: 二分查找最高可读扇区
@@ -180,7 +179,7 @@ impl EgfsVdev {
         let mut buf = [0u8; 512];
         while lo < hi {
             let mid = lo + (hi - lo) / 2;
-            if block::hdd_read_sector(drive, u64::from(mid), &mut buf) >= 0 {
+            if device.read_sectors(u64::from(mid), 1, &mut buf) >= 0 {
                 lo = mid + 1;
             } else {
                 hi = mid;
@@ -212,15 +211,10 @@ impl EgfsVdev {
     /// 打开 vdev: 单盘探测到设备则置健康并回填容量/扇区数, 否则置无法打开.
     pub fn open(&mut self) {
         if self.config.vdev_type == HV_VDEV_TYPE_DISK {
-            let present = block::hdd_is_present(crate::functions::intcast::low_u8_from_u16(
-                self.config.vdev_id,
-            ));
-            if present {
+            if self.device.sector_count() > 0 {
                 self.state = EgfsVdevState::Healthy;
                 if self.config.asize == 0 {
-                    self.config.asize = Self::probe_disk_size(
-                        crate::functions::intcast::low_u8_from_u16(self.config.vdev_id),
-                    );
+                    self.config.asize = Self::probe_disk_size(self.device.as_ref());
                 }
                 if self.config.asize > 0 {
                     self.config.sector_count = self.config.asize / 512;
@@ -233,9 +227,10 @@ impl EgfsVdev {
 
     /// 按扇区读取数据 (扣除分区偏移), 缓冲区不足返回 `InvalidArgument`.
     ///
-    /// 多扇区走 EGDF 批量入口, 由块队列按驱动能力分块提交; 调用方必须在
-    /// vdev 锁外调用本函数 (B-05), 否则一次 I/O 会阻塞同池所有 vdev 的读.
-    pub fn read_sectors_with_config(
+    /// 多扇区走块设备批量入口; 调用方必须在 vdev 锁外调用本函数 (B-05),
+    /// 否则一次 I/O 会阻塞同池所有 vdev 的读.
+    pub fn read_sectors_with_device(
+        device: &dyn EgfsBlockDevice,
         config: &EgfsVdevConfig,
         sector: u64,
         count: u32,
@@ -247,16 +242,13 @@ impl EgfsVdev {
             return KernelError::InvalidArgument.as_i32();
         }
         let part_start = u64::from(config.partition_start);
-        let drive = crate::functions::intcast::low_u8_from_u16(config.vdev_id);
-        match crate::privileged::egdf::egdf_blk_read_sectors(
-            drive,
-            part_start + sector,
-            count,
-            &mut buf[..need],
-        ) {
-            Ok(()) => 0,
-            Err(error) => error.as_i32(),
-        }
+        device.read_sectors(part_start + sector, count, &mut buf[..need])
+    }
+
+    /// 返回块设备句柄的共享引用, 供 SPA 在锁外执行 I/O.
+    #[must_use]
+    pub fn device(&self) -> Arc<dyn EgfsBlockDevice> {
+        Arc::clone(&self.device)
     }
 
     /// 记录一次成功读; 由调用方在锁外 I/O 成功后重新取锁调用.
@@ -266,7 +258,7 @@ impl EgfsVdev {
 
     /// 按扇区写入数据 (扣除分区偏移), 缓冲区不足返回 `InvalidArgument`.
     ///
-    /// 多扇区走 EGDF 批量入口; B-05 只做批量提交, 写路径仍由
+    /// 多扇区走块设备批量入口; B-05 只做批量提交, 写路径仍由
     /// `spa.write_bp` 在 vdev 锁内等待, 未异步化.
     pub fn write_sectors(&mut self, sector: u64, count: u32, buf: &[u8]) -> i32 {
         let need_bytes = u64::from(count) * 512;
@@ -275,18 +267,12 @@ impl EgfsVdev {
             return KernelError::InvalidArgument.as_i32();
         }
         let part_start = u64::from(self.config.partition_start);
-        let drive = crate::functions::intcast::low_u8_from_u16(self.config.vdev_id);
-        match crate::privileged::egdf::egdf_blk_write_sectors(
-            drive,
-            part_start + sector,
-            count,
-            &buf[..need],
-        ) {
-            Ok(()) => {
-                self.total_writes = self.total_writes.saturating_add(1);
-                0
-            }
-            Err(error) => error.as_i32(),
+        let rc = self
+            .device
+            .write_sectors(part_start + sector, count, &buf[..need]);
+        if rc == 0 {
+            self.total_writes = self.total_writes.saturating_add(1);
         }
+        rc
     }
 }
