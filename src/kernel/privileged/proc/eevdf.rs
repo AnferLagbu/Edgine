@@ -475,13 +475,14 @@ impl EevdfRunQueue {
         placed
     }
 
-    /// 跨核迁移的记账入口 (**原样携带**, IE5)。
+    /// 跨核迁移的记账入口: 插入调用方**已换算时基**的落点。
     ///
-    /// 与 [`Self::enqueue`] 的唯一差别: 落点**不做** IC1 钳制。迁移不是唤醒 ——
-    /// 目的核 floor 是另一条时间轴的局部下界, 用它改写迁移落点会凭空制造
-    /// `Σ w * vr` 漂移 (`w * (placed - vr)`), 源/目的两核账目变化不再互为相反数,
-    /// IE5 的迁移守恒当场失效。任务的 `vr` 已在源核按同一虚拟时基推进, 原样入驻
-    /// 目的核后由 EEVDF 的 lag 自然补偿 —— 这正是对迁移期间少得服务的偿还。
+    /// 与 [`Self::enqueue`] 的差别: 落点**不做** IC1 `floor` 二次钳制。目的核
+    /// `floor` 是本地运行历史的局部下界, 不是源核时基的换算基准; 迁移落点只能
+    /// 经 [`rebase_cross_cpu_vruntime`] 按相对 lag 有界换算后给出 (源核平均 `V`
+    /// 与目的核平均 `V` 不同, 原始绝对 `vr` 不可直接入驻). 队列层按给定落点
+    /// 记账, 才有 `Σw` 两核守恒与"源/目的变化互为相反数"(以换算后落点计);
+    /// 若再按目的核 `floor` 改写, 会破坏刚建立的有界 lag 与可调度性。
     ///
     /// 迁移只搬树节点 (`steal_locked` 已排除本核 current 与 `eevdf_on_cpu` 在位的
     /// 任务); 幂等性仍以结构真相为准: 先摘除目的核可能残留的任意记录再重投。
@@ -1029,20 +1030,35 @@ pub fn wake_vruntime(vr_raw: u64, avg_before: u64, slice_virt: u64) -> u64 {
     vr_raw.max(avg_before.saturating_sub(slice_virt))
 }
 
-/// 跨核 Wake 的时基封顶: 目的队列非空时把计划落点压到 `[.., V_before]`。
+/// 跨核虚拟时基换算: 把源时基的 `vruntime` 换到目的时基, 并只保留有界 lag。
 ///
-/// E-01 的 `wake_vruntime` 只在同一虚拟时间轴上保留负 lag; 跨核唤醒时任务
-/// 的 `vr_raw` 来自另一条队列时基, 与目的核 `V_before` 不可直接比较 ——
-/// 绝对值偏高会在目的核变成无界负 lag, 被 `vr <= V` 的合格前缀永久排除。
-/// 目的队列为空 (`total_weight == 0`) 时没有自有 `V`, 原样返回让任务自建时基;
-/// 同核唤醒不调用本函数, 仍按 E-01 保留负 lag。
+/// EEVDF 的 `vruntime` 只相对所在队列的加权平均 `V` 有意义: 绝对差值跨核
+/// 不可比较. 这里令 `lag = V_src - vr` (正值 = 领先/有信用, 负值 = 欠账),
+/// 截断到 `[ -max_debt, +max_credit ]`, 再换算为 `V_dst - lag`:
+///
+/// - 正 lag 最多保留 `max_credit`: 跨核唤醒时取一个虚拟切片, 不把另一条
+///   时基上的陈旧睡眠信用整笔带入;
+/// - 负 lag 最多保留 `max_debt`: 跨核唤醒为 0 (丢弃过期欠账, 入队即合格),
+///   跨核迁移取一个虚拟切片 (保留有界欠账, 不会永久落到合格前缀之外);
+/// - 源核 `vr` 远低于/高于源 `V` 时也不会产生无界信用或永久不合格。
+///
+/// 目的队列为空 (`W == 0`) 时没有可用的 `V`, 调用方直接采用原落点作为新
+/// 时基起点; 同核事件不调用本函数, 仍按 E-01 保留原语义。
 #[inline]
 #[must_use]
-pub fn cap_cross_cpu_wake_vruntime(vruntime: u64, total_weight: u64, avg_vruntime: u64) -> u64 {
-    if total_weight == 0 {
-        vruntime
+pub fn rebase_cross_cpu_vruntime(
+    vruntime: u64,
+    src_avg: u64,
+    dst_avg: u64,
+    max_credit: u64,
+    max_debt: u64,
+) -> u64 {
+    if vruntime <= src_avg {
+        let credit = (src_avg - vruntime).min(max_credit);
+        dst_avg.saturating_sub(credit)
     } else {
-        vruntime.min(avg_vruntime)
+        let debt = (vruntime - src_avg).min(max_debt);
+        dst_avg.saturating_add(debt)
     }
 }
 
@@ -1052,15 +1068,16 @@ pub fn cap_cross_cpu_wake_vruntime(vruntime: u64, total_weight: u64, avg_vruntim
 
 /// 入队语义: 决定落点钳制与切片是否重建。
 ///
-/// 三分口径冻结于 E-01 参考模型: `Wake` 重置切片并钳制睡眠信用; `Requeue`
-/// 只在本轮切片耗尽时补充; `Migrate` 原样携带全部字段。
+/// 三分口径源自 E-01 参考模型: `Wake` 重置切片并钳制睡眠信用; `Requeue`
+/// 只在本轮切片耗尽时补充; `Migrate` 携带切片/`vd`, 落点由调用方先做跨核
+/// 时基换算与有界 lag 截断, 队列层不再按目的核局部 `floor` 二次改写。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PlacementKind {
     /// 唤醒 / 新任务: 睡眠信用钳制 + 重建切片与截止期。
     Wake,
     /// 原样重投 (prev 收尾 / 屏障补投): 切片未耗尽时携带原值, 耗尽时重建。
     Requeue,
-    /// 跨核迁移: 原样携带 `vr` / 切片 / `vd`, 不钳制也不重建。
+    /// 跨核迁移: 携带切片 / `vd`; 落点由调用方按有界 lag 换算, 不按 floor 钳制。
     Migrate,
 }
 

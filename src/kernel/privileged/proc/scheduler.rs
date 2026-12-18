@@ -32,12 +32,53 @@ use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, Ordering};
 use super::eevdf::{
     DL_MAX_UTILIZATION_PCT, DeadlineParams, DlRunQueue, EevdfObsSnapshot, EevdfRunQueue,
     EevdfTaskView, LOAD_BALANCE_THRESHOLD, PlacementKind, PlacementLedger, PlacementPlan,
-    calc_vruntime_delta_virt, cap_cross_cpu_wake_vruntime, clamp_requested_slice,
-    effective_slice_real, is_eligible, nice_to_weight, plan_placement, slice_virt_of,
-    virtual_deadline,
+    calc_vruntime_delta_virt, clamp_requested_slice, effective_slice_real, is_eligible,
+    nice_to_weight, plan_placement, rebase_cross_cpu_vruntime, slice_virt_of, virtual_deadline,
 };
 use super::process::{MIGRATE_PENDING, NO_RQ_CPU, PROCESS_TABLE, Process};
 use super::types::{BlockReason, Pid, ProcessContext, ProcessId, ProcessPriority, ProcessState};
+
+/// 跨核落点换算所需的快照参数（避免唤醒热路径额外查进程表或远端锁）.
+#[derive(Clone, Copy)]
+struct PlacementRebase {
+    kind: PlacementKind,
+    dst_cpu: u32,
+    source_cpu: u32,
+    source_avg: u64,
+    raw_vr: u64,
+    task_slice_virt: u64,
+    on_cpu: bool,
+    owner_landing: bool,
+}
+
+/// 落点入树后的统一回写载荷（IC1 落点/切片/时基核/时基 V 快照）.
+#[derive(Clone, Copy)]
+struct PlacementWriteback {
+    pid: Pid,
+    placed: u64,
+    new_vd: u64,
+    plan: PlacementPlan,
+    is_wake: bool,
+    wake_ns: u64,
+    dst_cpu: u32,
+    placed_avg: u64,
+}
+
+/// 搬定准入与记账快照（持 rq 锁下一次读齐, 决策中途不再查进程表）.
+struct PlacementSnapshot {
+    state: ProcessState,
+    exiting: bool,
+    vr: u64,
+    weight: u64,
+    on_rq: bool,
+    on_cpu: bool,
+    slice_left: u64,
+    vd: u64,
+    requested_raw: u64,
+    last_cpu: u32,
+    last_avg: u64,
+    task_slice_virt: u64,
+}
 
 // === E2: unsafe 集中化 — 裸子模块 ===
 //
@@ -1027,60 +1068,21 @@ impl Scheduler {
     ) -> PlacementOutcome {
         let pid = claim.pid;
         let src_cpu = claim.prev_cpu;
-        // 锁序 `eevdf_rq -> PROCESS_TABLE` (与本文件其余调度路径一致).
-        //
-        // 快照里没有 `policy`: 可调度性 (policy == Normal) 的准入判据属于
-        // `pick_eevdf_task` / `steal_locked`, 搬定层只管"任务在一棵树上 + 账随任务走".
-        // 在两层各卡一次 policy 会令 RT 降级入队 (见 `schedule()` 的 `_ =>` 分支)
-        // 与唤醒投送静默失效.
-        let snap = PROCESS_TABLE.with_process(pid, |p| {
-            (
-                p.get_state(),
-                p.exiting.load(Ordering::Acquire),
-                p.eevdf_vruntime.load(Ordering::Acquire),
-                p.eevdf_weight.load(Ordering::Acquire),
-                p.eevdf_on_rq.load(Ordering::Acquire),
-                p.eevdf_on_cpu.load(Ordering::Acquire),
-                p.eevdf_slice_left.load(Ordering::Acquire),
-                p.eevdf_vdeadline.load(Ordering::Acquire),
-                p.eevdf_requested_slice.load(Ordering::Acquire),
-                p.eevdf_last_cpu.load(Ordering::Acquire),
-            )
-        });
-        let Some((
-            state,
-            exiting,
-            vr,
-            weight,
-            on_rq,
-            on_cpu,
-            slice_left,
-            vd,
-            requested_raw,
-            last_cpu,
-        )) = snap
-        else {
+        let Some(s) = Self::placement_snapshot(pid) else {
             return PlacementOutcome::FAILED;
         };
-        // 退出中的任务与 Zombie 同价: 退出是单向的, 任何投送都只会把它塞回
-        // 可运行集 (reap-timeout 的 `[REDISPATCH] via=requeue` 形态).
-        let gone = exiting || state == ProcessState::Zombie || state == ProcessState::Terminated;
+        // 退出中的任务与 Zombie 同价; P-78: 源核 running 账里的任务已拣中, 跨核搬动一律拒绝.
+        let gone =
+            s.exiting || s.state == ProcessState::Zombie || s.state == ProcessState::Terminated;
+        let weight = s.weight;
+        let on_rq = s.on_rq;
         if gone {
             return PlacementOutcome::FAILED;
         }
-        // P-78: 已被源核拣中 (`pick_eevdf_task` 已把它从树搬进 running 账) 的任务
-        // 不得跨核搬动. 拣中与 `schedule()` 写入 `eevdf_on_cpu`/`current` 之间是
-        // 一个无屏障、无在核判据的窗口: 此时投送屏障看不见它 (on_cpu 还是 false),
-        // 在核核查也看不见它 (current 尚未写入), 而源核已经决定切到它. 把它搬走
-        // 等于源核照旧上核、目的核再从树拣一次 —— 两核交叠同一块进程内核栈.
-        // running 账是"已拣中"的唯一凭证, 跨核搬动一律拒绝 (任务留在源核收尾).
         if src.as_ref().is_some_and(|rq| rq.is_running(pid)) {
             return PlacementOutcome::FAILED;
         }
-        // E-05a 三分语义: 已在**任一**可运行队列记账的 Wake 降级为 Requeue ——
-        // 重复唤醒是 no-op, 不得再次重置切片预算 (E-01: Wake 只对不在可运行集的
-        // 睡眠任务生效). 源核在册也算"已可运行", 否则跨核重复投送会把一次纯搬动
-        // 误当唤醒, 白送睡眠信用与新切片.
+        // E-05a: 已在任一可运行队列记账的 Wake 降级为 Requeue (否则重复唤醒白送新切片).
         let already_here = dst.is_on_tree(pid) || dst.is_running(pid);
         let already_queued = already_here
             || src
@@ -1091,12 +1093,12 @@ impl Scheduler {
         } else {
             kind
         };
-        let requested = (requested_raw != 0).then_some(requested_raw);
+        let requested = (s.requested_raw != 0).then_some(s.requested_raw);
         let mut plan = plan_placement(
             kind,
-            vr,
+            s.vr,
             weight,
-            slice_left,
+            s.slice_left,
             requested,
             PlacementLedger {
                 total_weight: dst.runnable_weight(),
@@ -1104,47 +1106,61 @@ impl Scheduler {
                 includes_self: already_here,
             },
         );
-        let record_domain = Self::align_wake_plan(kind, dst_cpu, last_cpu, &mut plan, dst);
+        let source_cpu = if src.is_some() { src_cpu } else { s.last_cpu };
+        let source_avg = src.as_ref().map_or(s.last_avg, |rq| rq.avg_vruntime());
+        Self::align_cross_cpu_plan(
+            PlacementRebase {
+                kind,
+                dst_cpu,
+                source_cpu,
+                source_avg,
+                raw_vr: s.vr,
+                task_slice_virt: s.task_slice_virt,
+                on_cpu: s.on_cpu,
+                owner_landing,
+            },
+            &mut plan,
+            dst,
+        );
         // P-21 投送屏障: 任务正占用某个核时只搬状态, 不动任何一棵树.
-        if let Some(outcome) = Self::place_barrier(pid, on_cpu, owner_landing, &plan) {
+        if let Some(outcome) = Self::place_barrier(pid, s.on_cpu, owner_landing, &plan) {
             return outcome;
         }
-        // 兜底: 非 `schedule()` 路径写入的 `per_cpu.current` (boot / AP 首发经
-        // `set_current`) 不带屏障, 故仍按归属核查在核判据 (语义同 Linux 不迁移
-        // `->on_cpu` 任务); 屏障在位时上面的分支已拦住, 这里只补那个缺口.
+        // 兜底核查非 `schedule()` 路径写入的 `current` (boot/AP 首发无屏障).
         let on_current = per_cpu_for(dst_cpu).current.load(Ordering::SeqCst) == pid
             || (src_cpu != NO_RQ_CPU && per_cpu_for(src_cpu).current.load(Ordering::SeqCst) == pid);
         if on_current {
             return PlacementOutcome::FAILED;
         }
+        // 跨核源时基含 `src` 在树上与 `src == None` 的休眠后唤醒两种形态.
+        let cross_core = source_cpu != NO_RQ_CPU && source_cpu != dst_cpu;
         let placed = match src {
-            // 跨核: 源撤账摘节点, 目的重新记账投节点 —— 两核权重和守恒.
+            // 跨核: 源撤账摘节点, 目的按已换算落点记账; 不再按目的 floor 二次改写.
             Some(src_rq) => {
                 src_rq.dequeue(pid, weight, on_rq);
-                dst.enqueue(pid, plan.vruntime, weight, false)
+                dst.migrate(pid, plan.vruntime, weight)
             }
-            // 同核 (或原本不在队): 幂等移动, 记账凭证原样带走.
+            // 跨核唤醒 (任务已不在源队): 同样走换算后的迁移记账入口.
+            None if cross_core => dst.migrate(pid, plan.vruntime, weight),
+            // 同核 (或首次落点): 幂等移动, 记账凭证原样带走.
             None => dst.enqueue(pid, plan.vruntime, weight, on_rq),
         };
-        let new_vd = if let Some((_, slice_virt)) = plan.slice {
-            virtual_deadline(placed, slice_virt)
-        } else {
-            // 携带语义: 队列 floor 钳制抬高落点时同步平移截止期, 保持 `vd - vr`
-            // 恒定 (IE6 的剩余切片关系不受 IC1 对齐破坏).
-            vd.saturating_add(placed.saturating_sub(vr))
-        };
+        let placed_avg = dst.avg_vruntime();
+        let new_vd = Self::placed_vdeadline(&plan, placed, s.vd, s.vr);
         // E-05a 唤醒抢占: 仅 Wake 语义参与判决, 且用入队后的 W/S 判合格.
         let need_resched =
             kind == PlacementKind::Wake && Self::wake_preempts(dst_cpu, pid, placed, new_vd, dst);
-        // K-07b 批3 观测面: Wake 时间戳在持锁期内落盘, 等待时延 = 首次上核 - 本值.
-        // 快照读取只用于诊断, 不参与调度决策.
         let is_wake = kind == PlacementKind::Wake;
-        let wake_ns = if is_wake {
-            crate::privileged::timer::tick::get_uptime_ns()
-        } else {
-            0
-        };
-        Self::commit_placed_state(pid, placed, new_vd, &plan, is_wake, wake_ns, record_domain);
+        Self::commit_placed_state(PlacementWriteback {
+            pid,
+            placed,
+            new_vd,
+            plan,
+            is_wake,
+            wake_ns: Self::wake_timestamp(kind),
+            dst_cpu,
+            placed_avg,
+        });
         if is_wake {
             dst.note_wakeup();
         }
@@ -1152,54 +1168,105 @@ impl Scheduler {
         PlacementOutcome::delivered(need_resched)
     }
 
+    /// 持 rq 锁下读取搬定准入与记账快照 (锁序 `eevdf_rq -> PROCESS_TABLE`).
+    ///
+    /// 快照里没有 `policy`: 可调度性准入归 `pick_eevdf_task` / `steal_locked`,
+    /// 搬定层只管"任务在一棵树上 + 账随任务走".
+    fn placement_snapshot(pid: Pid) -> Option<PlacementSnapshot> {
+        PROCESS_TABLE.with_process(pid, |p| PlacementSnapshot {
+            state: p.get_state(),
+            exiting: p.exiting.load(Ordering::Acquire),
+            vr: p.eevdf_vruntime.load(Ordering::Acquire),
+            weight: p.eevdf_weight.load(Ordering::Acquire),
+            on_rq: p.eevdf_on_rq.load(Ordering::Acquire),
+            on_cpu: p.eevdf_on_cpu.load(Ordering::Acquire),
+            slice_left: p.eevdf_slice_left.load(Ordering::Acquire),
+            vd: p.eevdf_vdeadline.load(Ordering::Acquire),
+            requested_raw: p.eevdf_requested_slice.load(Ordering::Acquire),
+            last_cpu: p.eevdf_last_cpu.load(Ordering::Acquire),
+            last_avg: p.eevdf_last_avg.load(Ordering::Acquire),
+            task_slice_virt: p.eevdf_slice_virt.load(Ordering::Acquire),
+        })
+    }
+
+    /// 落点变化后的虚拟截止期: 新切片直接另算; 携带旧切片时平移 `vd - vr`.
+    fn placed_vdeadline(plan: &PlacementPlan, placed: u64, vd: u64, raw_vr: u64) -> u64 {
+        if let Some((_, slice_virt)) = plan.slice {
+            virtual_deadline(placed, slice_virt)
+        } else {
+            placed.saturating_add(vd.saturating_sub(raw_vr))
+        }
+    }
+
+    /// Wake 投递时间戳观测值 (仅 Wake 采样, 非 Wake 返回 0).
+    fn wake_timestamp(kind: PlacementKind) -> u64 {
+        if kind == PlacementKind::Wake {
+            crate::privileged::timer::tick::get_uptime_ns()
+        } else {
+            0
+        }
+    }
+
     /// 将搬定结果回写任务控制块的调度字段 (IC1 落点 / 截止期 / 切片 / 时基核).
-    fn commit_placed_state(
-        pid: Pid,
-        placed: u64,
-        new_vd: u64,
-        plan: &PlacementPlan,
-        is_wake: bool,
-        wake_ns: u64,
-        record_domain: Option<u32>,
-    ) {
-        PROCESS_TABLE.with_process(pid, |p| {
+    fn commit_placed_state(wb: PlacementWriteback) {
+        PROCESS_TABLE.with_process(wb.pid, |p| {
             let _ = p.set_state_safe(ProcessState::Ready);
             // IC1: 落点必须回写任务自身 vruntime —— 只钳树键而不回写正是旧模型
             // "运行任务 vr 与队列 floor 分属两域" 的起点 (S-1 饥饿根).
-            p.eevdf_vruntime.store(placed, Ordering::Release);
+            p.eevdf_vruntime.store(wb.placed, Ordering::Release);
             p.eevdf_on_rq.store(true, Ordering::Release);
             p.eevdf_placed_once.store(true, Ordering::Release);
-            p.eevdf_vdeadline.store(new_vd, Ordering::Release);
-            if is_wake {
-                p.eevdf_wake_ns.store(wake_ns, Ordering::Release);
+            p.eevdf_vdeadline.store(wb.new_vd, Ordering::Release);
+            if wb.is_wake {
+                p.eevdf_wake_ns.store(wb.wake_ns, Ordering::Release);
             }
-            if let Some((slice_real, slice_virt)) = plan.slice {
+            if let Some((slice_real, slice_virt)) = wb.plan.slice {
                 p.eevdf_slice_real.store(slice_real, Ordering::Release);
                 p.eevdf_slice_virt.store(slice_virt, Ordering::Release);
                 p.eevdf_slice_left.store(slice_real, Ordering::Release);
             }
-            let _ = record_domain.map(|cpu| p.eevdf_last_cpu.store(cpu, Ordering::Release));
+            // 入队成功后该 `vruntime` 已属于目的核时基: 无论 Wake/Requeue/首次落点,
+            // 时基核与目的队 `V` 快照都随记账一起更新.
+            p.eevdf_last_cpu.store(wb.dst_cpu, Ordering::Release);
+            p.eevdf_last_avg.store(wb.placed_avg, Ordering::Release);
         });
     }
 
-    /// 跨核 Wake 的虚拟时基对齐: 任务 `vr` 来自上一核时基, 与目的队列 `V` 不可
-    /// 直接比较; 目的队列非空且落点高于 `V_before` 时封顶到 `V_before`, 保证入队
-    /// 后 `placed <= V_after` 仍合格. 同核 Wake 不改, 按 E-01 保留负 lag.
+    /// 跨核落点的虚拟时基换算: 把任务源时基的 `vr` 按相对 lag 有界换算到
+    /// 目的队列 `V`; 同核不换算, 仍保留 E-01 的原始负 lag 语义。
     ///
-    /// 返回需回写 `Process::eevdf_last_cpu` 时基核的候选 (`None` = 保持原值).
-    fn align_wake_plan(
-        kind: PlacementKind,
-        dst_cpu: u32,
-        last_cpu: u32,
-        plan: &mut PlacementPlan,
-        dst: &EevdfRunQueue,
-    ) -> Option<u32> {
-        if kind == PlacementKind::Wake && last_cpu != NO_RQ_CPU && last_cpu != dst_cpu {
-            let dst_weight = dst.runnable_weight();
-            let dst_avg = dst.avg_vruntime();
-            plan.vruntime = cap_cross_cpu_wake_vruntime(plan.vruntime, dst_weight, dst_avg);
+    /// - 跨核 Wake: 正 lag 截到一个新切片 (睡眠信用上限), 负 lag 截到 0
+    ///   (丢弃过期欠账), 保证目的队列非空时 `placed <= V_before`, 入队即合格;
+    /// - 跨核 Requeue/Migrate: 正负 lag 都截到当前切片, 保留有界公平性且
+    ///   欠账任务最多落后一个切片, 不会永久落在合格前缀之外;
+    /// - 目的队列为空 (`W == 0`): 无自有 `V`, 保留原落点让其成为新时基起点;
+    /// - 投送屏障延迟支: 由占用者本核按其原时基补投, 不按当前 tick 核换算。
+    fn align_cross_cpu_plan(ctx: PlacementRebase, plan: &mut PlacementPlan, dst: &EevdfRunQueue) {
+        if ctx.source_cpu == NO_RQ_CPU || ctx.source_cpu == ctx.dst_cpu {
+            return;
         }
-        (kind == PlacementKind::Wake || last_cpu == NO_RQ_CPU).then_some(dst_cpu)
+        if ctx.on_cpu && !ctx.owner_landing {
+            plan.vruntime = ctx.raw_vr;
+            return;
+        }
+        if dst.runnable_weight() == 0 {
+            return;
+        }
+        let bound = plan
+            .slice
+            .map_or(ctx.task_slice_virt, |(_, slice_virt)| slice_virt);
+        let max_debt = if ctx.kind == PlacementKind::Wake {
+            0
+        } else {
+            bound
+        };
+        plan.vruntime = rebase_cross_cpu_vruntime(
+            ctx.raw_vr,
+            ctx.source_avg,
+            dst.avg_vruntime(),
+            bound,
+            max_debt,
+        );
     }
 
     /// P-21 投送屏障闸门: `Process::eevdf_on_cpu` 在位 ⇒ 该任务正占用某个核 (其
@@ -1389,6 +1456,8 @@ impl Scheduler {
         }
         let src_cpu = claim.prev_cpu;
         let mut rq = per_cpu_for(src_cpu).eevdf_rq.lock();
+        // 离队前取源时基平均 V (含本任务), 与 vr 一起组成可供跨核换算的相对 lag.
+        let src_avg = rq.avg_vruntime();
         let (weight, on_rq) = PROCESS_TABLE
             .with_process(pid, |p| {
                 (
@@ -1400,9 +1469,8 @@ impl Scheduler {
         rq.dequeue(pid, weight, on_rq);
         PROCESS_TABLE.with_process(pid, |p| {
             p.eevdf_on_rq.store(false, Ordering::Release);
-            if p.eevdf_last_cpu.load(Ordering::Acquire) == NO_RQ_CPU {
-                p.eevdf_last_cpu.store(src_cpu, Ordering::Release);
-            }
+            p.eevdf_last_cpu.store(src_cpu, Ordering::Release);
+            p.eevdf_last_avg.store(src_avg, Ordering::Release);
         });
         claim.commit(NO_RQ_CPU);
     }
@@ -2428,16 +2496,19 @@ impl Scheduler {
 
         match sched_policy {
             Some((SchedPolicy::Normal, _, _)) => {
-                // 统一走搬定入口: 跨核唤醒由 place_locked 的时基封顶保证入队即
-                // 合格, 仍投到本核 (tick 核) 以保持唤醒热路径单次进程表快照、
-                // 零远端队列锁与零跨核 IPI.
+                // 统一走搬定入口: 跨核唤醒由 place_locked 的有界 lag 时基换算
+                // 保证入队即合格, 仍投到本核 (tick 核) 以保持唤醒热路径单次
+                // 进程表快照、零远端队列锁与零跨核 IPI.
                 let outcome = Self::eevdf_enqueue_to(
                     pid,
                     crate::privileged::smp::get_current_cpu(),
                     PlacementKind::Wake,
                 );
                 Self::kick_barrier_owner(outcome);
-                if !outcome.landed || !outcome.need_resched {
+                if !outcome.landed {
+                    return;
+                }
+                if !outcome.need_resched {
                     return;
                 }
             }
@@ -3466,8 +3537,9 @@ impl Scheduler {
     /// [`LOAD_BALANCE_MAX_MOVE`] 个任务到目的队列; 返回实际搬动数.
     ///
     /// 候选取合格前缀内最不急迫者 ([`Self::rank_steal_candidates`]); 搬动走
-    /// `Migrate` 语义: `vr` / 切片 / `vd` 原样携带, 目的核落点不做 IC1 钳制
-    /// (IE5: 两核 `tree_weight`/`tree_sum_w_vr` 变化互为相反数)。
+    /// `Migrate` 语义: `vr` 先经源/目的时基有界 lag 换算, 切片与剩余预算随任务
+    /// 携带, 目的核不再按 floor 二次钳制 (两核 `tree_weight` 守恒, 目的
+    /// `tree_sum_w_vr` 按换算后的落点记账)。
     ///
     /// 只由 [`Self::load_balance`] 按升序双持锁后调用 (锁序前提不在此处重建).
     /// 锁序 `eevdf_rq -> PROCESS_TABLE` 与本文件其余调度路径一致.
@@ -3501,7 +3573,7 @@ impl Scheduler {
             {
                 continue;
             }
-            let (state, exiting, policy, vr, weight, on_rq, on_cpu, vd) = PROCESS_TABLE
+            let (state, exiting, policy, vr, weight, on_rq, on_cpu, vd, slice_virt) = PROCESS_TABLE
                 .with_process(pid, |p| {
                     (
                         p.get_state(),
@@ -3512,6 +3584,7 @@ impl Scheduler {
                         p.eevdf_on_rq.load(Ordering::Acquire),
                         p.eevdf_on_cpu.load(Ordering::Acquire),
                         p.eevdf_vdeadline.load(Ordering::Acquire),
+                        p.eevdf_slice_virt.load(Ordering::Acquire),
                     )
                 })
                 .unwrap_or((
@@ -3522,6 +3595,7 @@ impl Scheduler {
                     0,
                     false,
                     false,
+                    0,
                     0,
                 ));
             // 投送屏障 (P-21): 被偷者若仍占用某个核 (上下文未保存完), 搬进本核队列
@@ -3544,18 +3618,31 @@ impl Scheduler {
                 claim.commit(NO_RQ_CPU);
                 continue;
             }
-            // 跨核迁移 = 记账随任务一起搬走: 源核撤账摘节点, 目的核按原落点记账,
-            // 两核权重和与加权虚拟时间和守恒 (IE5). 目的核 floor 是另一条时间轴
-            // 的局部下界, 用它改写落点会凭空制造 `w * (placed - vr)` 的 S 漂移.
+            // 跨核迁移 = 记账随任务一起搬走: 两个核的 `vr` 是互不相交的时基,
+            // 先取源核 `V` (离队前含本任务) 与目的核 `V`, 把相对 lag 截断到
+            // ±当前虚拟切片后换算成目的时基落点; 目的核 floor 不再二次改写.
+            let src_avg = src.avg_vruntime();
+            let dst_weight = dst.runnable_weight();
+            let rebased = if dst_weight == 0 {
+                vr
+            } else {
+                rebase_cross_cpu_vruntime(vr, src_avg, dst.avg_vruntime(), slice_virt, slice_virt)
+            };
+            let remaining = vd.saturating_sub(vr);
             src.dequeue(pid, weight, on_rq);
-            let placed = dst.migrate(pid, vr, weight);
+            let placed = dst.migrate(pid, rebased, weight);
+            let placed_avg = dst.avg_vruntime();
+            let new_vd = placed.saturating_add(remaining);
             PROCESS_TABLE.with_process(pid, |p| {
-                // IC1: 落点回写任务自身 vruntime (原样携带, `placed == vr`).
+                // IC1: 换算后的落点回写任务自身 vruntime.
                 p.eevdf_vruntime.store(placed, Ordering::Release);
                 p.eevdf_on_rq.store(true, Ordering::Release);
                 p.eevdf_placed_once.store(true, Ordering::Release);
-                // Migrate 携带 vd: 不重建本轮切片, 截止期与剩余预算随任务同行.
-                p.eevdf_vdeadline.store(vd, Ordering::Release);
+                // Migrate 携带切片剩余预算: 不重建本轮切片, 截止期随落点平移.
+                p.eevdf_vdeadline.store(new_vd, Ordering::Release);
+                // 落点现在属于目的核时基, 时基核与 `V` 快照一起更新.
+                p.eevdf_last_cpu.store(dst_cpu, Ordering::Release);
+                p.eevdf_last_avg.store(placed_avg, Ordering::Release);
             });
             claim.commit(dst_cpu);
             moved += 1;

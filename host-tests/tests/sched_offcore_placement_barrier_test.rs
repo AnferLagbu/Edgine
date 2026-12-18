@@ -204,15 +204,17 @@ fn barrier_is_cleared_only_in_reap_off_cpu() {
 fn placement_delivers_state_but_not_tree_under_barrier() {
     let sched = code_only(&read_src(SCHED));
     let place = code_only(&fn_body(&sched, "fn place_locked"));
+    let snap = code_only(&fn_body(&sched, "fn placement_snapshot"));
     assert!(
-        has(&place, "p.eevdf_on_cpu.load(Ordering::Acquire)"),
-        "P-21: 快照必须读屏障 —— 只读 `eevdf_rq_cpu` 的在核判据对 `NO_RQ_CPU` 的离核\
+        has(&snap, "p.eevdf_on_cpu.load(Ordering::Acquire)")
+            && has(&place, "Self::placement_snapshot(pid)"),
+        "P-21: 搬定快照必须读屏障 —— 只读 `eevdf_rq_cpu` 的在核判据对 `NO_RQ_CPU` 的离核\
          任务失明 (实测的单一成因窗口)"
     );
     assert!(
         before(
             &place,
-            "Self::place_barrier(pid, on_cpu, owner_landing, &plan)",
+            "Self::place_barrier(pid, s.on_cpu, owner_landing, &plan)",
             "let placed = match src"
         ),
         "P-21: 拒投分支必须在真正入树的搬移之前"

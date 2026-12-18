@@ -254,10 +254,14 @@ pub struct Process {
     /// [`NO_RQ_CPU`] 表示尚未记录 (新建任务或经引导路径直达用户态).
     ///
     /// 与 [`Process::eevdf_rq_cpu`] 区分: 后者是当前记账归属 (休眠/阻塞时清成
-    /// `NO_RQ_CPU`), 本字段在离队后仍保留 `vruntime` 所属的虚拟时基, 供跨核唤醒
-    /// 判断是否需要把别核时基的负 lag 封顶到目的队列的 `V` —— 否则两条互不相交的
-    /// 虚拟时间轴会直接比较, 使任务在目的核永久不合格.
+    /// `NO_RQ_CPU`), 本字段在离队后仍保留 `vruntime` 所属的虚拟时基, 供跨核唤醒/
+    /// 迁移判断并换算到目的队列的 `V` —— 否则两条互不相交的虚拟时间轴会直接比较,
+    /// 使任务在目的核永久不合格.
     pub eevdf_last_cpu: AtomicU32,
+    /// 最近一次 `vruntime` 离开或落入某个时基时该核队列的加权平均 `V` 快照;
+    /// 与 [`Process::eevdf_last_cpu`] 配对, 供跨核唤醒在不读取远端 rq 锁的前提下
+    /// 把旧时基的相对 lag 换算到目的核 (`rebase_cross_cpu_vruntime`).
+    pub eevdf_last_avg: AtomicU64,
     /// 投送屏障: 本任务正**占用某个核** (已上核运行, 或其上下文尚未保存完成),
     /// 不得被任何搬动者投进运行队列.
     ///
@@ -546,6 +550,7 @@ impl Process {
             eevdf_on_rq: AtomicBool::new(false),
             eevdf_rq_cpu: AtomicU32::new(super::process::NO_RQ_CPU),
             eevdf_last_cpu: AtomicU32::new(super::process::NO_RQ_CPU),
+            eevdf_last_avg: AtomicU64::new(0),
             eevdf_on_cpu: AtomicBool::new(false),
             eevdf_placed_once: AtomicBool::new(false),
             eevdf_vdeadline: AtomicU64::new(0),

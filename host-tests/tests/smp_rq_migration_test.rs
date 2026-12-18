@@ -251,10 +251,12 @@ fn test_wake_path_never_flips_state_before_placement() {
         unblock.contains("if!outcome.landed{"),
         "unblock 未根据搬定结果决定后续 (失败被静默忽略)"
     );
-    // 成功路径的 Ready 由持锁主体写.
+    // 成功路径的 Ready 由持锁主体统一回写 (commit_placed_state) 写.
     let place = fn_body(&sched, "fnplace_locked(").expect("place_locked 不存在");
+    let commit = fn_body(&sched, "fncommit_placed_state(").expect("commit_placed_state 不存在");
     assert!(
-        place.contains("set_state_safe(ProcessState::Ready)"),
+        place.contains("Self::commit_placed_state(PlacementWriteback{")
+            && commit.contains("set_state_safe(ProcessState::Ready)"),
         "搬定成功却不置 Ready: 唤醒语义丢失"
     );
     // 搬定层不得再卡 policy 准入 (准入归 pick_eevdf_task / steal_locked):
@@ -379,8 +381,8 @@ fn test_enqueue_is_single_entry_under_ascending_double_lock() {
         "steal_locked 自行加锁: 锁序前提被绕过"
     );
     assert!(
-        steal.contains("src.dequeue(pid,weight,on_rq);letplaced=dst.migrate(pid,vr,weight);"),
-        "摘源 + 原样投目的未在同一段持锁期内闭合 (归属真空窗口或 IE5 守恒被破坏)"
+        steal.contains("src.dequeue(pid,weight,on_rq);letplaced=dst.migrate(pid,rebased,weight);"),
+        "摘源 + 有界 lag 换算后的投目的未在同一段持锁期内闭合 (归属真空窗口或时基守恒被破坏)"
     );
     assert!(
         steal.contains("Self::rank_steal_candidates(src,&mutranked)"),
@@ -406,12 +408,16 @@ fn test_steal_uses_eligible_prefix_and_migrate_entry() {
         "候选排序结果未进入搬动循环"
     );
     assert!(
-        steal.contains("dst.migrate(pid,vr,weight)"),
-        "迁移未走原样携带入口 (IE5 守恒失效)"
+        steal.contains(
+            "rebase_cross_cpu_vruntime(vr,src_avg,dst.avg_vruntime(),slice_virt,slice_virt)"
+        ) && steal.contains("dst.migrate(pid,rebased,weight)"),
+        "迁移未先按有界 lag 换算再走 migrate 入口"
     );
     assert!(
-        steal.contains("p.eevdf_vdeadline.store(vd,Ordering::Release)"),
-        "迁移未携带虚拟截止期"
+        steal.contains("letremaining=vd.saturating_sub(vr)")
+            && steal.contains("letnew_vd=placed.saturating_add(remaining)")
+            && steal.contains("p.eevdf_vdeadline.store(new_vd,Ordering::Release)"),
+        "迁移未随新落点平移并携带剩余虚拟截止期"
     );
     assert!(
         !steal.contains("p.eevdf_slice_real.store(")

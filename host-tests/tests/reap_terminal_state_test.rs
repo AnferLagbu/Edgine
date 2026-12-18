@@ -267,7 +267,7 @@ fn steal_excludes_exiting(sched: &str) -> bool {
     let Some(body) = fn_body(sched, "fnsteal_locked(") else {
         return false;
     };
-    body.contains("let(state,exiting,policy,vr,weight,on_rq,on_cpu,vd)=PROCESS_TABLE")
+    body.contains("let(state,exiting,policy,vr,weight,on_rq,on_cpu,vd,")
         && body.contains("state!=ProcessState::Terminated&&!exiting&&policy==SchedPolicy::Normal")
 }
 
@@ -277,11 +277,15 @@ fn steal_excludes_exiting(sched: &str) -> bool {
 
 /// `place_locked` 的 gone 判据: 退出中与 Zombie/Terminated 同价.
 fn placement_rejects_exiting(sched: &str) -> bool {
+    let Some(snap) = fn_body(sched, "fnplacement_snapshot(") else {
+        return false;
+    };
     let Some(body) = fn_body(sched, "fnplace_locked(") else {
         return false;
     };
-    body.contains("p.exiting.load(Ordering::Acquire),p.eevdf_vruntime.load(Ordering::Acquire)")
-        && body.contains("letgone=exiting||state==ProcessState::Zombie")
+    snap.contains("exiting:p.exiting.load(Ordering::Acquire)")
+        && snap.contains("vr:p.eevdf_vruntime.load(Ordering::Acquire)")
+        && body.contains("letgone=s.exiting||s.state==ProcessState::Zombie")
 }
 
 /// `reap_off_cpu` 的补投支: 退出中的 prev 不得回填.

@@ -27,7 +27,10 @@
 //!   (`current.vr <= candidate.vr` 时保持 current).
 //! - Wake: `vr = max(vr_raw, V_before - slice_virt)`; 睡眠信用上界 = 一个
 //!   `slice_virt`. 若 `vr_raw > V_before`, 保留负 lag (欠账), 不制造信用.
-//! - Migrate: 原样携带 `vr/slice_real/slice_virt/slice_left/vd`, 不做落点钳制.
+//! - Migrate（模型/队列层）: 接收调用方给定的 `vr`, 携带
+//!   `slice_real/slice_virt/slice_left/vd` 且不做目的核 floor 钳制; 生产调度器
+//!   跨核时先经 `rebase_cross_cpu_vruntime` 换算时基再调用队列 `migrate`
+//!   （见 docs/plan/eevdf-cross-cpu-lag-migration.md）.
 //! - 偷取候选 (E-05b): 合格前缀窗口内取有效 `vd` 最大者 (最不急迫); 欠账任务
 //!   (`lag < 0`) 的额度已用尽, 不参与迁移.
 //! - Requeue: `slice_left > 0` 时原样重投; `slice_left == 0` 时按默认/请求切片
@@ -509,7 +512,8 @@ impl Model {
         false
     }
 
-    /// 跨核迁移 (源必须是树节点): 原样携带 `vr/切片/vd`, 仅搬树账.
+    /// 跨核迁移 (源必须是树节点): 按调用方给定 `vr` 与原有切片/`vd` 仅搬树账;
+    /// 跨核时基有界 lag 换算由调度器调用前完成.
     pub fn migrate(&mut self, from: usize, to: usize, pid: u32) -> bool {
         if from == to || from >= self.rqs.len() || to >= self.rqs.len() {
             return false;

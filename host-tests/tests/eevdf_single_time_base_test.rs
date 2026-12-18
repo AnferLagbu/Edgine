@@ -129,19 +129,26 @@ fn floor_has_only_monotonic_writer() {
 fn enqueue_placement_is_written_back_to_task() {
     let sched = read_src(SCHED);
     let body = code_only(&fn_body(&sched, "fn place_locked"));
-    // 同核/首次投送透传记账凭证; 跨核投送必然已在源核撤账, 目的核恒为新记账.
+    // 同核/首次投送透传记账凭证走 enqueue; 跨核投送已先换算时基, 走不做
+    // 目的 floor 二次钳制的 migrate 入口.
     assert!(
         has(&body, "dst.enqueue(pid, plan.vruntime, weight, on_rq)")
-            && has(&body, "dst.enqueue(pid, plan.vruntime, weight, false)"),
-        "IC1/IC4: 入队必须把记账凭证透传到队列 (同核带凭证 / 跨核恒新记账)"
+            && has(&body, "dst.migrate(pid, plan.vruntime, weight)"),
+        "IC1/IC4: 同核入队必须透传记账凭证, 跨核必须走时基换算后的 migrate 入口"
     );
+    let commit = code_only(&fn_body(&sched, "fn commit_placed_state"));
     assert!(
-        has(&body, "p.eevdf_vruntime.store(placed"),
+        has(&commit, "p.eevdf_vruntime.store(wb.placed"),
         "IC1: 队列返回的落点必须回写 Process::eevdf_vruntime"
     );
     assert!(
-        has(&body, "p.eevdf_on_rq.store(true"),
+        has(&commit, "p.eevdf_on_rq.store(true"),
         "IC4: 入队必须置记账凭证"
+    );
+    assert!(
+        has(&commit, "p.eevdf_last_cpu.store(wb.dst_cpu")
+            && has(&commit, "p.eevdf_last_avg.store(wb.placed_avg"),
+        "跨核/同核落点完成后必须把时基核与目的队列 V 快照随落点回写"
     );
     // 入口只能有一条: 委托给搬定主体, 不得自带第二套投送逻辑.
     let to = code_only(&fn_body(&sched, "fn eevdf_enqueue_to"));
@@ -261,9 +268,10 @@ fn load_balance_transfers_accounting() {
     let steal = fn_body(&sched, "fn steal_locked");
     assert!(
         has(&steal, "src.dequeue(pid, weight, on_rq)")
-            && has(&steal, "dst.migrate(pid, vr, weight)"),
-        "IC4/IE5: 偷取必须从源核撤账, 并按原落点给目的核记账 (Migrate 不得套目的核 floor, \
-         否则两核权重和与加权虚拟时间和发散, 均衡判定失真)"
+            && has(&steal, "rebase_cross_cpu_vruntime(")
+            && has(&steal, "dst.migrate(pid, rebased, weight)"),
+        "IC4: 偷取必须从源核撤账, 先按有界 lag 换算时基, 再以 migrate 给目的核记账 \
+         (不得套目的核 floor 二次钳制)"
     );
     assert!(
         has(&steal, "claim.commit(dst_cpu)"),
