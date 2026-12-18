@@ -10,6 +10,10 @@ use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 pub const HV_ARC_DEFAULT_SIZE: usize = 256;
 /// ARC 容量上限 (条目数).
 pub const HV_ARC_MAX_SIZE: usize = 4096;
+/// ARC 默认字节预算 (4 MiB).
+pub const HV_ARC_DEFAULT_BYTES: usize = 4 * 1024 * 1024;
+/// ARC 字节预算上限 (256 MiB).
+pub const HV_ARC_MAX_BYTES: usize = 256 * 1024 * 1024;
 /// 数据缓冲区大小 (字节).
 pub const HV_ARC_BUF_SIZE: usize = 4096;
 /// 元数据缓冲区大小 (字节).
@@ -212,6 +216,7 @@ struct EgfsArcInner {
     buffers: Vec<Option<EgfsArcBuf>>,
     hash_table: Vec<Vec<usize>>,
     max_size: usize,
+    max_bytes: usize,
     p: usize,
 }
 
@@ -238,6 +243,7 @@ impl EgfsArc {
                 buffers: Vec::new(),
                 hash_table: (0..HV_ARC_HASH_BUCKETS).map(|_| Vec::new()).collect(),
                 max_size: HV_ARC_DEFAULT_SIZE,
+                max_bytes: HV_ARC_DEFAULT_BYTES,
                 p: 0,
             }),
             stats: EgfsArcStats::new(),
@@ -263,6 +269,30 @@ impl EgfsArc {
             bucket.clear();
         }
         inner.p = max / 2;
+        self.initialized.store(true, Ordering::Release);
+    }
+
+    /// 按字节预算初始化并清空缓存; 0 取 [`HV_ARC_DEFAULT_BYTES`], 上限 [`HV_ARC_MAX_BYTES`].
+    ///
+    /// 字节预算是主要容量约束; 条目上限放宽到 [`HV_ARC_MAX_SIZE`], 防止小条目耗尽管理内存.
+    pub fn init_bytes(&self, max_bytes: usize) {
+        let max = if max_bytes == 0 {
+            HV_ARC_DEFAULT_BYTES
+        } else {
+            max_bytes.min(HV_ARC_MAX_BYTES)
+        };
+        let mut inner = self.inner.lock();
+        inner.max_bytes = max;
+        inner.max_size = HV_ARC_MAX_SIZE;
+        inner.buffers.clear();
+        inner.mru.clear();
+        inner.mfu.clear();
+        inner.ghost_mru.clear();
+        inner.ghost_mfu.clear();
+        for bucket in &mut inner.hash_table {
+            bucket.clear();
+        }
+        inner.p = HV_ARC_MAX_SIZE / 2;
         self.initialized.store(true, Ordering::Release);
     }
 
@@ -353,7 +383,9 @@ impl EgfsArc {
     ) -> Option<Arc<[u8]>> {
         let mut inner = self.inner.lock();
         self.remove_key(&mut inner, &key);
-        self.evict_if_needed(&mut inner, data.len());
+        if !self.evict_if_needed(&mut inner, data.len()) {
+            return None;
+        }
         let mut buf = EgfsArcBuf::new(key, data, buf_type);
         buf.state = EgfsArcState::Mru;
         let slot_idx = inner.buffers.iter().position(core::option::Option::is_none);
@@ -410,9 +442,19 @@ impl EgfsArc {
         }
     }
 
-    fn evict_if_needed(&self, inner: &mut EgfsArcInner, _incoming_size: usize) {
-        while inner.mru.len() + inner.mfu.len() + 1 > inner.max_size {
-            if inner.mru.len() > inner.p {
+    fn evict_if_needed(&self, inner: &mut EgfsArcInner, incoming_size: usize) -> bool {
+        if incoming_size > inner.max_bytes {
+            return false;
+        }
+        let mut current_bytes =
+            crate::functions::intcast::usize_from_u64(self.stats.size.load(Ordering::Relaxed));
+        while inner.mru.len() + inner.mfu.len() + 1 > inner.max_size
+            || current_bytes.saturating_add(incoming_size) > inner.max_bytes
+        {
+            let before_entries = inner.mru.len() + inner.mfu.len();
+            let evict_mru =
+                !inner.mru.is_empty() && (inner.mru.len() > inner.p || inner.mfu.is_empty());
+            if evict_mru {
                 if let Some(idx) = inner.mru.pop_front()
                     && let Some(buf) = inner.buffers[idx].take()
                 {
@@ -449,7 +491,13 @@ impl EgfsArc {
             if inner.ghost_mfu.len() > inner.max_size {
                 inner.ghost_mfu.pop_front();
             }
+            current_bytes =
+                crate::functions::intcast::usize_from_u64(self.stats.size.load(Ordering::Relaxed));
+            if inner.mru.len() + inner.mfu.len() == before_entries {
+                return false;
+            }
         }
+        true
     }
 
     /// 按键递减对应缓冲区的引用计数; 键不存在时无操作.
@@ -547,9 +595,14 @@ impl EgfsArc {
         self.stats.evicts.load(Ordering::Acquire)
     }
 
-    /// 最大容量
+    /// 最大容量 (条目数)
     pub fn max_size(&self) -> u64 {
         self.inner.lock().max_size as u64
+    }
+
+    /// 最大字节预算
+    pub fn max_bytes(&self) -> u64 {
+        self.inner.lock().max_bytes as u64
     }
 }
 
@@ -646,6 +699,52 @@ mod tests {
         assert!(
             dirty_count > 0,
             "should have dirty entries after mark_dirty"
+        );
+    }
+    /// 字节预算超限时应淘汰旧条目, 当前字节数不得超过预算.
+    #[test]
+    fn test_arc_byte_budget_evicts() {
+        let arc = EgfsArc::new();
+        arc.init_bytes(128);
+        for i in 0..4u64 {
+            let _ = arc.insert(
+                EgfsArcKey::new(0, i * 4096, 1),
+                &[i as u8; 64],
+                EgfsArcBufType::Data,
+            );
+        }
+        assert!(
+            arc.current_size() <= 128,
+            "current bytes must stay within budget"
+        );
+        assert!(arc.evict_count() >= 1, "byte budget must trigger eviction");
+    }
+
+    /// 单条超过字节预算的插入必须被拒绝, 已有缓存保持不变.
+    #[test]
+    fn test_arc_byte_budget_rejects_oversized() {
+        let arc = EgfsArc::new();
+        arc.init_bytes(64);
+        assert!(
+            arc.insert(
+                EgfsArcKey::new(0, 0, 1),
+                &[0xAAu8; 32],
+                EgfsArcBufType::Data
+            )
+            .is_some()
+        );
+        assert!(
+            arc.insert(
+                EgfsArcKey::new(0, 4096, 1),
+                &[0xBBu8; 65],
+                EgfsArcBufType::Data
+            )
+            .is_none()
+        );
+        assert_eq!(
+            arc.current_size(),
+            32,
+            "oversized insert must not evict existing entry"
         );
     }
 }

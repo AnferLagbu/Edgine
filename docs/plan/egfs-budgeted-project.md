@@ -1,0 +1,117 @@
+# EGFS 有界资源与按需付费工程
+
+> 本计划把 [egfs-budgeted-design.md](../design/egfs-budgeted-design.md) 落成可执行批次：先冻结设计口径，再从核心去耦、索引与持久化、崩溃恢复、资源预算和跨 OS 适配逐批推进。
+
+## 工程计划 A: EGFS 有界资源与按需付费
+
+### 背景
+
+- **定位缺口**
+  - 描述：现有 [`egfs-portability-project.md`](./egfs-portability-project.md) 只规定可移植性与可靠性；没有把“近似 ZFS 语义但少付 ZFS 代价”和按需付费写成可验收约束，实施时容易做成 ZFS 简化版或特性拼盘。
+  - 方案：以 [egfs-budgeted-design.md](../design/egfs-budgeted-design.md) 为设计立场，新增本计划跟踪资源预算与差异化能力；E1–E6 仍由可移植性计划持有。
+  - 状态：[X]
+
+- **内存与写放大风险**
+  - 描述：现有 `EgfsArc` 以条目数封顶而非字节预算，挂载时整份元数据反序列化常驻；去重 DDT 不在主路径但代码仍在；完整 ZFS 的 ARC/DDT 代价不能照搬。
+  - 方案：M 轨独立治理字节预算、按需元数据、dirty/ZIL 上限与压力回收；去重保持不默认、不进主路径。
+  - 状态：[]
+
+### 目标
+
+- **ZFS 级语义、显式代价**
+  - 描述：保留 COW、端到端校验、TXG 提交点、持久快照与 ZIL 回放；同时所有常驻资源有明确预算与可观测指标。
+  - 方案：以 P0 文档冻结为起点，按 P1 核心去耦 → P2 索引层 → P3 盘上 v2/快照 → P4 事务与恢复 → M 轨资源预算 → P6 控制面 → P7 FUSE 的顺序推进。
+  - 状态：[]
+
+- **按需付费**
+  - 描述：按数据集启用校验算法、压缩、同步写与快照策略，未启用特性不产生常驻结构。
+  - 方案：在 v2 元数据中落 `compat/ro_compat/incompat` 特性位与数据集档位；关闭路径保持零额外分配。
+  - 状态：[]
+
+- **可验证正确性**
+  - 描述：崩溃一致性通过块设备注入矩阵验证，不靠正常路径测试代替。
+  - 方案：`EgfsBlockDevice` 后端支持掉电/部分写/乱序 flush 注入，数据、元数据、ZIL、uberblock 四类位置各采样。
+  - 状态：[]
+
+### 现状
+
+- **设计文档已落地**
+  - 描述：`docs/design/egfs-budgeted-design.md` 已写入有界资源、按需付费与取舍边界；可移植性设计已链接该立场。
+  - 方案：下一步实施 E1 与 M 轨。
+  - 状态：[X]
+
+- **ARC 字节预算第一片已落地**
+  - 描述：`EgfsArc` 增加 `max_bytes`、`init_bytes` 与字节淘汰/超大单条拒绝；`spa.rs` 初始化改为默认 4 MiB 字节预算；新增两条内核单测覆盖字节淘汰与超大拒绝。
+  - 方案：后续补元数据按需加载、压力收缩入口与预算可配置面。
+  - 状态：[X]
+
+- **其余代码尚未开工**
+  - 描述：`src/kernel/functions/fs/egfs/` 仍为 Edgine 耦合实现；无 `portable/`，无持久快照/索引；ARC 仅完成字节预算第一片。
+  - 方案：先做 P1/E1 核心去耦，再做 P2/E1.5 索引。
+  - 状态：[]
+
+### 方案
+
+- **P0：设计冻结与文档**
+  - 描述：写回设计立场并建立本计划，更新可移植性计划的启动状态。
+  - 方案：新增 `docs/design/egfs-budgeted-design.md`、本计划，链接到 `egfs-portability-design.md`；不改 `AGENTS.md`。
+  - 状态：[X]
+
+- **P1 / E1：核心去耦**
+  - 描述：核心可在 host 上独立编译运行，脱离 Edgine 驱动、全局单例、SGEG/FREG。
+  - 方案：新增 `functions/fs/egfs/portable/`（`EgfsBlockDevice`、`EgfsIoError`、`EgfsError`、锁抽象与 host `MemVdev`/`FileVdev`）；`EgfsVdev` 持有注入设备；核心提供 `Egfs::open/format` 实例 API，`EgfsService` 留在 Edgine 适配器持有 `OnceCell`。
+  - 状态：[]
+
+- **P2 / E1.5：索引层**
+  - 描述：把 `Vec` 对象表、固定 ZAP、单 BP 改为可扩展索引。
+  - 方案：持久对象表 + 稀疏索引；可增长 ZAP；多级间接块树与 COW 路径；metaslab 配持久 spacemap 与旧块回收。
+  - 状态：[]
+
+- **P3 / E2：盘上 v2、快照与 xattr**
+  - 描述：快照从内存表变为持久对象，元数据可演进。
+  - 方案：`HVM2` + feature 位；持久快照表与两阶段销毁；真实值 xattr；v1 只读挂载与离线 `egfs-upgrade`。
+  - 状态：[]
+
+- **P4 / E3：事务、ZIL 与恢复**
+  - 描述：txg 提交点、持久 WAL 回放与 fsck/scrub 闭合。
+  - 方案：txg 四阶段显式化；`zil_persist` 接入写路径和挂载回放；幂等记录；fsck/scrub；掉电注入测试。
+  - 状态：[]
+
+- **P5 / M：资源预算**
+  - 描述：字节预算 ARC、按需元数据、dirty/ZIL 上限与压力回收。
+  - 方案：对现有 `EgfsArc` 增加字节计数、高/低水位与 `shrink(need_bytes)`；挂载只读根与快照表头；增加预算配置与统计指标；把 `spa.rs` 的固定 `arc.init(256)` 改为字节预算入口。
+  - 状态：[]
+
+- **P6 / E4：控制面与 UAPI**
+  - 描述：快照控制走目录 fd `ioctl` 与 CLI，退役 `EG_SNAPSHOT_*`。
+  - 方案：共享 UAPI 结构；`EGFS_IOC_SNAPSHOT_*`；外部 Linux 程序零私有号依赖。
+  - 状态：[]
+
+- **P7 / E5：Linux FUSE 适配**
+  - 描述：同一 v2 镜像在 Edgine 与 Linux 双向挂载。
+  - 方案：用户态 `egfs-fuse`，文件/loop 块后端，先保证 mount、读写、快照、xattr 正确。
+  - 状态：[]
+
+### 待办
+
+- **P0 文档落地**
+  - 描述：设计册、计划册与链接更新提交。
+  - 方案：跑文档路径检查与 `ci/audit.sh full` 后提交。
+  - 状态：[]
+
+- **P1 源码调研**
+  - 描述：按 AGENTS §10 读完 `egfs_data.rs`、`spa.rs`、`vdev.rs`、`dmu.rs` 的调用面，确定 `portable/` 最小接口。
+  - 方案：先建 trait 与适配器，逐点替换 `block::hdd_*` 调用。
+  - 状态：[]
+
+### 决策记录
+
+- **DECISION-101**
+  - 描述：采用“有界资源 + 按需付费 + 可验证正确性”作为 EGFS 差异化主线，不追求完整 ZFS 功能面。
+  - 方案：取舍理由见 [egfs-budgeted-design.md](../design/egfs-budgeted-design.md)；完整 zpool/RAIDZ/加密/远程复制与默认去重不进入第一波。
+  - 状态：[X]
+
+- **DECISION-102**
+  - 描述：资源预算作为独立 M 轨，从 P1 并行并在 P4 前完成基础版。
+  - 方案：避免内存治理被推迟到收口阶段；预算配置随挂载参数与指标暴露。
+  - 状态：[X]

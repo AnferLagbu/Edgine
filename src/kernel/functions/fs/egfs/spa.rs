@@ -1,7 +1,7 @@
 #![deny(unsafe_code)]
 #![deny(missing_docs)]
 use crate::functions::fs::KernelError;
-use crate::functions::fs::egfs::arc::EgfsArc;
+use crate::functions::fs::egfs::arc::{EgfsArc, HV_ARC_DEFAULT_BYTES};
 use crate::functions::fs::egfs::bp::{EgfsBlockPointer, EgfsCksumType, EgfsCompType, HV_DVA_MAX};
 use crate::functions::fs::egfs::checksum::EgfsChecksum;
 use crate::functions::fs::egfs::dva::EgfsDva;
@@ -366,7 +366,7 @@ impl EgfsSpa {
             new_cfg.guid = Self::generate_guid();
             *cfg = new_cfg;
         }
-        self.arc.init(256);
+        self.arc.init_bytes(HV_ARC_DEFAULT_BYTES);
         self.txg_current.store(1, Ordering::Release);
         self.state
             .store(EgfsPoolState::Active as u8, Ordering::Release);

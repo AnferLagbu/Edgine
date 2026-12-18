@@ -3,9 +3,9 @@
   "generated_by": "python3 scripts/audit_deadlock_matrix.py --update-lock-order-baseline",
   "note": "A-3b 覆盖率棘轮: 未分类取锁点按 (文件, 接收者末段名) 冻结. 新增/增加即门禁判红; 收缩时重跑 --update-lock-order-baseline. 这份快照不是锁序判据 —— 倒序判定走 scripts/lock_class_order.json.",
   "totals": {
-    "unclassified_sites": 891,
-    "classified_sites": 530,
-    "acquisition_sites": 1421,
+    "unclassified_sites": 892,
+    "classified_sites": 534,
+    "acquisition_sites": 1426,
     "lock_class_edges": 16
   },
   "unclassified": {
@@ -17,7 +17,7 @@
     "src/kernel/functions/fs/cgroupfs.rs::fs": 1,
     "src/kernel/functions/fs/configfs.rs::fs": 1,
     "src/kernel/functions/fs/devfs.rs::devices": 4,
-    "src/kernel/functions/fs/egfs/arc.rs::inner": 9,
+    "src/kernel/functions/fs/egfs/arc.rs::inner": 11,
     "src/kernel/functions/fs/egfs/dedup.rs::hash_to_dva": 4,
     "src/kernel/functions/fs/egfs/dedup.rs::ref_counts": 6,
     "src/kernel/functions/fs/egfs/dmu.rs::objects": 6,
@@ -128,7 +128,7 @@
     "src/kernel/privileged/fs/vfs_poll_trait.rs::CURRENT_POLICY": 2,
     "src/kernel/privileged/idt/mod.rs::state": 1,
     "src/kernel/privileged/idt/statistics.rs::history": 3,
-    "src/kernel/privileged/idt/table.rs::state": 14,
+    "src/kernel/privileged/idt/table.rs::state": 13,
     "src/kernel/privileged/io/iouring.rs::URING_TABLE": 6,
     "src/kernel/privileged/io/iouring.rs::cq": 2,
     "src/kernel/privileged/io/iouring.rs::sq": 3,

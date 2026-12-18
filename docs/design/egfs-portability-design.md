@@ -19,6 +19,7 @@
 3. **不依赖 EG 特有功能**：权限用 POSIX uid/gid/mode/xattr，不用 PWM/域标签作为正确性前提。
 4. **好用可靠**：快照语义清楚，崩溃后可恢复，能离线 `fsck`，能在线 `scrub`，有跨 OS 测试。
 5. **控制面可移植**：快照是 EGFS 的文件系统操作，不是 Edgine syscall；外部 Linux 程序零私有号依赖。
+6. **有界资源与按需付费**：在近似 ZFS 语义下把缓存、元数据、dirty 与 ZIL 纳入显式预算，按数据集启用特性；设计立场见 [egfs-budgeted-design.md](./egfs-budgeted-design.md)。
 
 ### 1.2 非目标
 
