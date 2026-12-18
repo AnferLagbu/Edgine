@@ -22,6 +22,8 @@ pub mod dedup;
 pub mod dmu;
 /// 数据虚拟地址 (vdev + 偏移 + 长度) 的表示与编解码.
 pub mod dva;
+/// 可移植核心实例 API (`Egfs::open/format`).
+pub mod egfs_core;
 /// 文件描述符、打开模式与文件数据读写.
 pub mod egfs_data;
 /// inode 元数据: 属性与数据块引用.

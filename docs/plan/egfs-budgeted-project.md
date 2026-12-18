@@ -109,6 +109,11 @@
   - 方案：下一步在 `egfs_data` 之上拆出可实例化的 `Egfs` 核心，并把 Edgine 的驱动发现/恢复注册留在适配器。
   - 状态：[X]
 
+- **P1 / E1-c 可移植设备与核心实例 API**
+  - 描述：`portable/` 新增 `error.rs`（OS 无关 `EgfsError`）、`lock.rs`（内核 `IrqSpinLock` / host `std::sync::Mutex` 抽象）、`mem.rs`（`MemBlockDevice`）与 host 侧 `file.rs`（`FileBlockDevice` 镜像）；`egfs_core.rs` 新增 `Egfs::format/open` 实例 API，`EgfsData` 支持 `new()` 与注入块设备的格式化/挂载；新增 `host-tests/tests/egfs_core_mount_test.rs`，验证内存盘与镜像文件上的 format/open/目录/读写/重挂持久化。
+  - 方案：下一步把 `EgfsData` 的 Edgine 磁盘扫描、FREG 注册与 `get_egfs()` 单例收进 `EgfsService` 适配器，核心只保留实例状态与注入设备路径。
+  - 状态：[X]
+
 - **P1 源码调研**
   - 描述：按 AGENTS §10 读完 `egfs_data.rs`、`spa.rs`、`vdev.rs`、`dmu.rs` 的调用面，确定 `portable/` 最小接口。
   - 方案：先建 trait 与适配器，逐点替换 `block::hdd_*` 调用。

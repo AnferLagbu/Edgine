@@ -14,6 +14,7 @@ use crate::functions::fs::egfs::spa::{EgfsPoolState, EgfsSpa, HV_POOL_BLOCK_SIZE
 use crate::functions::fs::egfs::txg::EgfsTxgGroup;
 use crate::functions::fs::egfs::zil::{EgfsZil, EgfsZilRecord};
 use crate::functions::sync::irq_lock::IrqSpinLock as Mutex;
+use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
@@ -114,9 +115,31 @@ pub struct EgfsData {
 static EGFS_DATA: OnceCell<EgfsData> = OnceCell::new();
 
 /// 取得 EGFS 全局状态单例 (首次调用时惰性初始化).
+///
+/// 仅作为 Edgine 适配器兼容入口保留; 可移植核心应使用实例化接口 `Egfs::open/format`.
 pub fn get_egfs() -> &'static EgfsData {
     EGFS_DATA.get_or_init(|slot| {
-        slot.write(EgfsData {
+        slot.write(EgfsData::new());
+    })
+}
+
+/// 待序列化的数据集元数据快照: (对象清单, 目录条目清单, 下一个对象编号).
+type SerializeSnapshot = (
+    Vec<EgfsDmuObject>,
+    Vec<(alloc::string::String, Vec<u8>)>,
+    u64,
+);
+
+impl Default for EgfsData {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl EgfsData {
+    /// 创建独立的 EGFS 状态实例, 不依赖全局单例或任何块设备.
+    pub fn new() -> Self {
+        EgfsData {
             spa: EgfsSpa::new(),
             txg_group: Mutex::new(None),
             datasets: Mutex::new(Vec::new()),
@@ -141,18 +164,9 @@ pub fn get_egfs() -> &'static EgfsData {
             drives_discovered: Mutex::new(Vec::new()),
             disk_drive: AtomicU8::new(0),
             partition_start: AtomicU32::new(0),
-        });
-    })
-}
+        }
+    }
 
-/// 待序列化的数据集元数据快照: (对象清单, 目录条目清单, 下一个对象编号).
-type SerializeSnapshot = (
-    Vec<EgfsDmuObject>,
-    Vec<(alloc::string::String, Vec<u8>)>,
-    u64,
-);
-
-impl EgfsData {
     /// 扫描所有已注册的块设备，返回检测到的驱动器列表 (`drive_id`, `partition_start_lba`)
     /// 对于已格式化的磁盘读取 `Edgine` 签名，对于空白磁盘使用默认分区起始偏移
     fn scan_all_drives() -> Vec<(u8, u32)> {
@@ -343,11 +357,46 @@ impl EgfsData {
 
     /// 格式化指定驱动器: 建立存储池元数据并使用给定分区起始偏移.
     pub fn format_drive(&self, drive_id: u8, part_start: u32) {
-        if KernelBlockDevice::new(drive_id).sector_count() == 0 {
+        let device = KernelBlockDevice::new(drive_id);
+        if device.sector_count() == 0 {
             crate::slog_warn!(FS, "[EGFS] FORMAT: No disk present");
             self.spa.disk_present.store(false, Ordering::Release);
             self.spa.formatted.store(false, Ordering::Release);
             return;
+        }
+        let asize = Self::probe_partition_size_for_drive(drive_id, part_start);
+        self.format_on_device(Arc::new(device), drive_id, part_start, asize);
+    }
+
+    /// 以注入块设备格式化新实例 (可移植核心入口, 分区从 LBA 0 开始).
+    ///
+    /// 成功后实例已挂载并可直接进行文件读写; 失败返回 `false`.
+    pub fn format_with_device(&self, device: Arc<dyn EgfsBlockDevice>) -> bool {
+        let asize = device.sector_count().saturating_mul(512);
+        self.spa.init("egfs-core");
+        if !self.format_on_device(device, 0, 0, asize) {
+            return false;
+        }
+        self.setup_zil_datasets();
+        self.root_ds_id.store(0, Ordering::Release);
+        self.current_dir.store(HV_DMU_OBJ_ROOT, Ordering::Release);
+        self.mounted.store(true, Ordering::Release);
+        self.initialized.store(true, Ordering::Release);
+        true
+    }
+
+    fn format_on_device(
+        &self,
+        device: Arc<dyn EgfsBlockDevice>,
+        drive_id: u8,
+        part_start: u32,
+        asize: u64,
+    ) -> bool {
+        if device.sector_count() == 0 {
+            crate::slog_warn!(FS, "[EGFS] FORMAT: No disk present");
+            self.spa.disk_present.store(false, Ordering::Release);
+            self.spa.formatted.store(false, Ordering::Release);
+            return false;
         }
         // 读取 Edgine 配置扇区获取 EGFS 分区起始 LBA
         self.partition_start.store(part_start, Ordering::Release);
@@ -362,9 +411,9 @@ impl EgfsData {
             "disk",
             12,
         );
-        vdev_cfg.asize = Self::probe_partition_size_for_drive(drive_id, part_start);
+        vdev_cfg.asize = asize;
         vdev_cfg.partition_start = part_start;
-        self.spa.add_vdev(vdev_cfg);
+        self.spa.add_vdev_with_device(vdev_cfg, device);
         self.mode.store(EgfsMode::Disk as u8, Ordering::Release);
         let rc = self.spa.write_uberblock_to_disk();
         if rc != 0 {
@@ -374,10 +423,11 @@ impl EgfsData {
                 rc
             );
             self.spa.formatted.store(false, Ordering::Release);
-            return;
+            return false;
         }
         self.spa.formatted.store(true, Ordering::Release);
         crate::slog_info!(FS, "[EGFS] FORMAT: Complete");
+        true
     }
 
     /// 热插拔: 新磁盘插入后将其添加为 vdev。
@@ -479,7 +529,31 @@ impl EgfsData {
 
     /// 以给定分区起始偏移挂载指定驱动器, 成功返回 true.
     pub fn mount_drive(&self, drive_id: u8, part_start: u32) -> bool {
-        if KernelBlockDevice::new(drive_id).sector_count() == 0 {
+        let device = KernelBlockDevice::new(drive_id);
+        if device.sector_count() == 0 {
+            return false;
+        }
+        let asize = Self::probe_partition_size_for_drive(drive_id, part_start);
+        self.mount_on_device(Arc::new(device), drive_id, part_start, asize)
+    }
+
+    /// 以注入块设备挂载实例 (可移植核心入口, 分区从 LBA 0 开始).
+    ///
+    /// 需要设备上已有有效 uberblock; 无有效 uberblock 返回 `false`.
+    pub fn mount_with_device(&self, device: Arc<dyn EgfsBlockDevice>) -> bool {
+        let asize = device.sector_count().saturating_mul(512);
+        self.spa.init("egfs-core");
+        self.mount_on_device(device, 0, 0, asize)
+    }
+
+    fn mount_on_device(
+        &self,
+        device: Arc<dyn EgfsBlockDevice>,
+        drive_id: u8,
+        part_start: u32,
+        asize: u64,
+    ) -> bool {
+        if device.sector_count() == 0 {
             return false;
         }
         self.partition_start.store(part_start, Ordering::Release);
@@ -490,9 +564,9 @@ impl EgfsData {
             "disk",
             12,
         );
-        vdev_cfg.asize = Self::probe_partition_size_for_drive(drive_id, part_start);
+        vdev_cfg.asize = asize;
         vdev_cfg.partition_start = part_start;
-        self.spa.add_vdev(vdev_cfg);
+        self.spa.add_vdev_with_device(vdev_cfg, device);
         crate::slog_info!(
             FS,
             "[EGFS] MOUNT: Reading uberblock from disk (partition @LBA {})...",
