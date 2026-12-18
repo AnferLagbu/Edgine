@@ -104,6 +104,11 @@
   - 方案：后续把 `egfs_data.rs` 的扫描/热插拔 I/O 迁到适配器入口，并把核心从全局单例拆为实例。
   - 状态：[X]
 
+- **P1 / E1-b egfs_data 块访问迁到适配器**
+  - 描述：`egfs_data.rs` 的磁盘扫描、签名探测、容量探测、格式化与热插拔不再直调 `block::*`，统一经 `KernelBlockDevice` 与 `EgfsBlockDevice`；`kernel_device.rs` 增加设备计数诊断入口。
+  - 方案：下一步在 `egfs_data` 之上拆出可实例化的 `Egfs` 核心，并把 Edgine 的驱动发现/恢复注册留在适配器。
+  - 状态：[X]
+
 - **P1 源码调研**
   - 描述：按 AGENTS §10 读完 `egfs_data.rs`、`spa.rs`、`vdev.rs`、`dmu.rs` 的调用面，确定 `portable/` 最小接口。
   - 方案：先建 trait 与适配器，逐点替换 `block::hdd_*` 调用。

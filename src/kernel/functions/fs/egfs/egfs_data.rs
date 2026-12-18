@@ -7,12 +7,13 @@ use crate::functions::fs::egfs::bp::{EgfsBlockPointer, EgfsCksumType, EgfsCompTy
 use crate::functions::fs::egfs::compress;
 use crate::functions::fs::egfs::dataset::EgfsDataset;
 use crate::functions::fs::egfs::dmu::{EgfsDmuObject, EgfsObjType, HV_DMU_OBJ_ROOT};
+use crate::functions::fs::egfs::kernel_device::KernelBlockDevice;
+use crate::functions::fs::egfs::portable::block::EgfsBlockDevice;
 use crate::functions::fs::egfs::snapshot::EgfsSnapshotManager;
 use crate::functions::fs::egfs::spa::{EgfsPoolState, EgfsSpa, HV_POOL_BLOCK_SIZE};
 use crate::functions::fs::egfs::txg::EgfsTxgGroup;
 use crate::functions::fs::egfs::zil::{EgfsZil, EgfsZilRecord};
 use crate::functions::sync::irq_lock::IrqSpinLock as Mutex;
-use crate::privileged::driver::block;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
@@ -158,11 +159,12 @@ impl EgfsData {
         let mut discovered = Vec::new();
         // 扫描 0..8 号驱动器 (足够覆盖当前硬件)
         for drive in 0..8u8 {
-            if !block::hdd_is_present(drive) {
+            let device = KernelBlockDevice::new(drive);
+            if device.sector_count() == 0 {
                 continue;
             }
             let mut cfg = [0u8; 512];
-            let r = block::hdd_read_sector(drive, 2046, &mut cfg);
+            let r = device.read_sectors(2046, 1, &mut cfg);
             // 检查 Edgine/EGFS 签名扇区 (LBA 2046)
             let part_start =
                 if r >= 0 && cfg[0] == b'A' && cfg[1] == b'N' && cfg[2] == b'T' && cfg[3] == b'X' {
@@ -175,7 +177,7 @@ impl EgfsData {
         crate::slog_info!(
             FS,
             "[EGFS] scan: {} block device(s) in registry, {} drive(s) available",
-            block::block_device_count(),
+            KernelBlockDevice::device_count(),
             discovered.len()
         );
         discovered
@@ -341,7 +343,7 @@ impl EgfsData {
 
     /// 格式化指定驱动器: 建立存储池元数据并使用给定分区起始偏移.
     pub fn format_drive(&self, drive_id: u8, part_start: u32) {
-        if !block::hdd_is_present(drive_id) {
+        if KernelBlockDevice::new(drive_id).sector_count() == 0 {
             crate::slog_warn!(FS, "[EGFS] FORMAT: No disk present");
             self.spa.disk_present.store(false, Ordering::Release);
             self.spa.formatted.store(false, Ordering::Release);
@@ -383,7 +385,7 @@ impl EgfsData {
     /// 自动探测 `Edgine` 签名以获取 `partition_start。如果磁盘未格式化则使用默认值`。
     /// 返回 true 表示成功添加。
     pub fn hotplug_add_disk(&self, drive: u8) -> bool {
-        if !block::hdd_is_present(drive) {
+        if KernelBlockDevice::new(drive).sector_count() == 0 {
             crate::slog_warn!(FS, "[EGFS] HOTPLUG: drive not present, skip");
             return false;
         }
@@ -399,7 +401,7 @@ impl EgfsData {
 
         let part_start = {
             let mut cfg = [0u8; 512];
-            let r = block::hdd_read_sector(drive, 2046, &mut cfg);
+            let r = KernelBlockDevice::new(drive).read_sectors(2046, 1, &mut cfg);
             if r >= 0 && cfg[0] == b'A' && cfg[1] == b'N' && cfg[2] == b'T' && cfg[3] == b'X' {
                 u32::from_le_bytes([cfg[4], cfg[5], cfg[6], cfg[7]])
             } else {
@@ -449,7 +451,8 @@ impl EgfsData {
     }
 
     fn probe_partition_size_for_drive(drive_id: u8, part_start: u32) -> u64 {
-        if !block::hdd_is_present(drive_id) {
+        let device = KernelBlockDevice::new(drive_id);
+        if device.sector_count() == 0 {
             return 0;
         }
         let mut lo: u32 = part_start;
@@ -458,7 +461,7 @@ impl EgfsData {
         let mut last_ok = lo;
         while lo < hi {
             let mid = lo + (hi - lo) / 2;
-            if block::hdd_read_sector(drive_id, u64::from(mid), &mut buf) >= 0 {
+            if device.read_sectors(u64::from(mid), 1, &mut buf) >= 0 {
                 last_ok = mid;
                 lo = mid + 1;
             } else {
@@ -476,7 +479,7 @@ impl EgfsData {
 
     /// 以给定分区起始偏移挂载指定驱动器, 成功返回 true.
     pub fn mount_drive(&self, drive_id: u8, part_start: u32) -> bool {
-        if !block::hdd_is_present(drive_id) {
+        if KernelBlockDevice::new(drive_id).sector_count() == 0 {
             return false;
         }
         self.partition_start.store(part_start, Ordering::Release);

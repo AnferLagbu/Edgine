@@ -16,6 +16,12 @@ impl KernelBlockDevice {
     pub fn new(drive: u8) -> Self {
         Self { drive }
     }
+
+    /// 当前注册表中的块设备数量 (仅用于诊断日志).
+    #[must_use]
+    pub fn device_count() -> usize {
+        block::block_device_count()
+    }
 }
 
 impl EgfsBlockDevice for KernelBlockDevice {
