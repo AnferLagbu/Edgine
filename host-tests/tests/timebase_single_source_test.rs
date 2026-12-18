@@ -28,7 +28,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-const LIB: &str = "../src/kernel/lib.rs";
+const LIB: &str = "../src/kernel/boot.rs";
 const CPU: &str = "../src/kernel/privileged/cpu/mod.rs";
 const TICK: &str = "../src/kernel/privileged/timer/tick.rs";
 const CALIB: &str = "../src/kernel/privileged/timer/calibration.rs";

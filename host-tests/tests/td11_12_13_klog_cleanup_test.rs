@@ -20,7 +20,7 @@ const KLOG: &str = "../src/kernel/privileged/klog/mod.rs";
 const HANDLERS: &str = "../src/kernel/privileged/idt/handlers.rs";
 // P-64 第十六批: `idt/idt.rs` 因 clippy `module_inception` 更名 `idt/table.rs`.
 const IDT: &str = "../src/kernel/privileged/idt/table.rs";
-const KERNEL_LIB: &str = "../src/kernel/lib.rs";
+const KERNEL_LIB: &str = "../src/kernel/boot.rs";
 
 fn read(p: &str) -> String {
     fs::read_to_string(p).unwrap_or_else(|e| panic!("read {p}: {e}"))

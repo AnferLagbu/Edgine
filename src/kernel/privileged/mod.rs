@@ -177,10 +177,13 @@ pub mod process_cleanup;
 // ============================================================================
 
 /// 通用日志宏 — 指定级别与分类.
+///
+/// 与 `klog_fmt!` 同口径走 [`klog::log_filtered`], 使 `klog_set_level`
+/// 对 functions 层的历史 `slog_*` 调用点同样生效.
 #[macro_export]
 macro_rules! slog {
     ($lvl:ident, $cat:ident, $($arg:tt)*) => {
-        $crate::privileged::klog::log(
+        $crate::privileged::klog::log_filtered(
             $crate::privileged::klog::LogLevel::$lvl,
             $crate::privileged::klog::LogCategory::$cat,
             format_args!($($arg)*),

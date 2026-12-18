@@ -173,7 +173,7 @@ x86_64 侧关键里程碑为 `VFS ready` → `e1000: 初始化完成` → `Enter
 
 严格零嵌入把「用户态内容落在哪」整个交给了引导器：GRUB / U-Boot 把 cpio 放在**它自己选的**物理地址上，与内核的固定布局（映像 + kmalloc 堆窗 + PMM 元数据六区）之间没有任何协商机制。因此内核既不能假设载体落在窗外，也不能靠事后补预留消解冲突——对已置位区调 `reserve_range` 只返回 `Err(overlap)`，读起来像保护生效，实际载荷仍与堆共址，堆一旦分配到那一段就把归档覆写掉。现在的口径是 memblock 式两段式：**先登记，再在位图建立时统一置位并搬移**（[early_reserve.rs](../../src/kernel/privileged/mm/early_reserve.rs)），交付区不再走事后补预留那条路径。
 
-登记方共四类，都在 [lib.rs](../../src/kernel/lib.rs#L646-L679) 里、`pmm_init_bitmap` 之前完成：
+登记方共四类，都在 [boot.rs](../../src/kernel/boot.rs#L61-L107) 里、`pmm_init_bitmap` 之前完成：
 
 | 区 | 架构 | 标签 | 与引导窗相交时 |
 |---|---|---|---|
@@ -185,7 +185,7 @@ x86_64 侧关键里程碑为 `VFS ready` → `e1000: 初始化完成` → `Enter
 
 「引导窗」= `[RAM_BASE, early_current)`，即内核映像 + 固定堆窗（`GAP_SIZE` 2 MiB + `KMALLOC_HEAP_SIZE` 8 MiB + `BITMAP_GAP_SIZE` 2 MiB）+ 元数据六区的全部所有地。**元数据六区与搬移目的址都经同一个预留感知分配器落位**（`early_alloc_run`）：它从 `early_current` 起扫整张预留表（含只预留不搬移的固件区），返回第一个零交集的连续段；六区跨度由布局函数 `layout_meta_at` 自身量出（与落位同一份算术，没有「每页多少字节」的经验常数），落位后再由 `verify_meta_layout` 复核「整段在 RAM 内 + 与任何登记区零交集」，违反即停机（[pmm.rs](../../src/kernel/privileged/mm/pmm.rs)）。这取代了此前「按每页固定字节数估窗口、再迭代躲开可搬移源区」的启发式——那种写法一旦六区新增按页计费的元数据就会低估，回到「先清零、后搬移只剩零页」的静默覆写（UEFI 4 GiB 实测 initrd 被抹）。表容量单源 `MAX_EARLY_REGIONS = MAX_FIRMWARE_REGIONS + 8`（[early_reserve.rs](../../src/kernel/privileged/mm/early_reserve.rs#L35) / [limits.rs](../../src/kernel/privileged/constants/limits.rs#L27)）；**表满 / 零长度 / 索引越界一律启动期 fail-closed 停机**，不静默丢条目——丢一条就等于该区被当空闲页分配出去。
 
-四步次序本身是不变式，由 [initramfs_carrier_k07b_test.rs](../../host-tests/tests/initramfs_carrier_k07b_test.rs) 钉住：登记 → 位图（含搬移与置位）→ 载体发布 → kmalloc。任一步换序都有一条静默失效通道：登记晚于位图则交付区不被置位；载体发布早于位图则发布的是搬移**前**的原址（[lib.rs](../../src/kernel/lib.rs#L710-L721) 读回的是表内最终 base）；kmalloc 早于位图则堆首 `HeapHeader` 直接写在归档上——实测 GRUB 把模块放在 `0x6B2000`，正落在堆窗内。`BootInfo` 保留引导器交付的原始事实，消费者一律经 [initrd_blob()](../../src/kernel/privileged/boot/mod.rs#L300) 取当前有效区。
+四步次序本身是不变式，由 [initramfs_carrier_k07b_test.rs](../../host-tests/tests/initramfs_carrier_k07b_test.rs) 钉住：登记 → 位图（含搬移与置位）→ 载体发布 → kmalloc。任一步换序都有一条静默失效通道：登记晚于位图则交付区不被置位；载体发布早于位图则发布的是搬移**前**的原址（[boot.rs](../../src/kernel/boot.rs#L138-L149) 读回的是表内最终 base）；kmalloc 早于位图则堆首 `HeapHeader` 直接写在归档上——实测 GRUB 把模块放在 `0x6B2000`，正落在堆窗内。`BootInfo` 保留引导器交付的原始事实，消费者一律经 [initrd_blob()](../../src/kernel/privileged/boot/mod.rs#L300) 取当前有效区。
 
 ### x86_64 内存图与 ACPI 表的权威来源
 

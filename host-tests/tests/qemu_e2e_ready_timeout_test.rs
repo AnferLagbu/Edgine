@@ -2,8 +2,8 @@
 // 回归锁: x86_64 e2e 就绪等待默认预算必须覆盖 init 全量探针的实际耗时.
 //
 // 缺陷: x86_64 init 在打印 `[tcp] Listening on 0.0.0.0:80` 前执行全量探针
-// (含 glibc/DHCPv6/网络语义腿), 实测 guest 时间 50–57s (不含 GRUB 引导),
-// 默认 60s 仅剩数秒余量, 宿主负载稍高即报 "端到端就绪超时" 假红 (失败日志里
+// (含 glibc/DHCPv6/网络语义腿), 实测 guest 时间 50–110s (不同宿主, 不含 GRUB 引导),
+// 早期默认 60s 仅剩数秒余量, 宿主负载稍高即报 "端到端就绪超时" 假红 (失败日志里
 // 两个就绪标记其实随后都已出现). 默认预算应保留足够覆盖宿主波动的余量.
 
 use std::fs;
@@ -42,7 +42,7 @@ fn x86_e2e_ready_timeout_default_has_margin_over_observed_boot() {
     let timeout = default_timeout(&qemu_script(), "E2E_READY_TIMEOUT");
     assert!(
         timeout >= 90,
-        "x86_64 e2e 就绪超时默认值 {timeout}s 过小: 实测需约 50–57s guest 探针 + 引导器开销, 至少应留到 90s (当前取 120s)"
+        "x86_64 e2e 就绪超时默认值 {timeout}s 过小: 实测需约 50–110s guest 探针 + 引导器开销, 至少应留到 90s (当前取 180s)"
     );
 }
 

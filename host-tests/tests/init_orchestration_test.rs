@@ -27,7 +27,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-const KERNEL_LIB: &str = "../src/kernel/lib.rs";
+const KERNEL_LIB: &str = "../src/kernel/boot.rs";
+const TEST_BOOT_LIB: &str = "../src/kernel/test_boot.rs";
 const SCHED_OPS: &str = "../src/kernel/privileged/proc/sched_ops.rs";
 const PROC_MECHANISM: &str = "../src/kernel/privileged/proc/mechanism.rs";
 const TIMER_MOD: &str = "../src/kernel/privileged/timer/mod.rs";
@@ -545,7 +546,7 @@ fn test_signal_policy_registered_only_by_proc_init() {
 /// “SMP 完成后所有核已用 runtime 根”。
 #[test]
 fn test_kernel_test_retire_precedes_smp_init() {
-    let lib = code_text(&read(KERNEL_LIB));
+    let lib = code_text(&read(TEST_BOOT_LIB));
     let start = lib
         .find("fn kernel_init_test_arch()")
         .expect("kernel_init_test_arch 必须存在");

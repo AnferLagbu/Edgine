@@ -22,6 +22,8 @@ const VMM_AARCH64: &str = "../src/kernel/privileged/mm/vmm_aarch64.rs";
 const IOMEM: &str = "../src/kernel/privileged/iomem.rs";
 const PMM: &str = "../src/kernel/privileged/mm/pmm.rs";
 const LIB: &str = "../src/kernel/lib.rs";
+const BOOT: &str = "../src/kernel/boot.rs";
+const TEST_BOOT: &str = "../src/kernel/test_boot.rs";
 
 fn read(path: &str) -> String {
     fs::read_to_string(path).unwrap_or_else(|e| panic!("read {path}: {e}"))
@@ -175,7 +177,12 @@ fn test_pmm_metadata_mapping_uses_phys_to_virt() {
 /// 故此处 fail-closed 锁定「每个 `heap_start` 都必须含 `KERNEL_BASE +`」.
 #[test]
 fn test_kmalloc_heap_base_goes_through_kernel_base() {
-    let n = norm(&read(LIB));
+    let n = norm(&format!(
+        "{}\n{}\n{}",
+        read(LIB),
+        read(BOOT),
+        read(TEST_BOOT)
+    ));
     let mut search = n.as_str();
     let mut found = 0usize;
 
@@ -184,7 +191,7 @@ fn test_kmalloc_heap_base_goes_through_kernel_base() {
         let window = &tail[..tail.len().min(160)];
         assert!(
             window.contains("KERNEL_BASE + boot_info.kernel_end + GAP_SIZE"),
-            "lib.rs 的 heap_start 必须为 `KERNEL_BASE + boot_info.kernel_end + GAP_SIZE` \
+            "启动模块的 heap_start 必须为 `KERNEL_BASE + boot_info.kernel_end + GAP_SIZE` \
              (双架构统一, 不得直取物理地址): {window}"
         );
         found += 1;
@@ -193,14 +200,14 @@ fn test_kmalloc_heap_base_goes_through_kernel_base() {
 
     assert!(
         found >= 2,
-        "lib.rs 应有两处 heap_start (kernel_test 路径 + 真机路径), 实测 {found} 处"
+        "启动模块应有两处 heap_start (kernel_test 路径 + 真机路径), 实测 {found} 处"
     );
 
     // 间隙值改由 GAP_SIZE 单源承担 (与 reserved_after_kernel 共用同一常量), 故数值不变式
     // 锁在声明处: 两条路径各一份, 值必须仍是 2 MiB.
     assert!(
         n.matches("const GAP_SIZE: u64 = 0x0020_0000;").count() >= 2,
-        "lib.rs 两条路径的 `GAP_SIZE` 必须各声明为 0x0020_0000 (2 MiB), 实测 {} 处",
+        "启动模块两条路径的 `GAP_SIZE` 必须各声明为 0x0020_0000 (2 MiB), 实测 {} 处",
         n.matches("const GAP_SIZE: u64 = 0x0020_0000;").count()
     );
 }

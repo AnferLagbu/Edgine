@@ -33,7 +33,7 @@
 
 use std::fs;
 
-const LIB: &str = "../src/kernel/lib.rs";
+const LIB: &str = "../src/kernel/boot.rs";
 const IDT_TYPES: &str = "../src/kernel/privileged/idt/types.rs";
 const IDT_MOD: &str = "../src/kernel/privileged/idt/mod.rs";
 const ISR_ASM: &str = "../src/kernel/privileged/boot/isr.asm";

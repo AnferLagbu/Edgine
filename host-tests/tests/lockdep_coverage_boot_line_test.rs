@@ -22,7 +22,7 @@
 use std::fs;
 use std::path::PathBuf;
 
-const LIB: &str = "src/kernel/lib.rs";
+const LIB: &str = "src/kernel/boot.rs";
 const QEMU: &str = "scripts/qemu_boot_test.sh";
 
 fn repo_root() -> PathBuf {

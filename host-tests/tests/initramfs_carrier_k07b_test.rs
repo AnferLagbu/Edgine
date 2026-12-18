@@ -40,7 +40,7 @@ const KERNEL_CARGO: &str = "src/kernel/Cargo.toml";
 const FUNC_CARGO: &str = "src/kernel/functions/Cargo.toml";
 const CPIO_SH: &str = "scripts/initramfs_boot_test.sh";
 const AUDIT_SH: &str = "ci/audit.sh";
-const LIB_RS: &str = "src/kernel/lib.rs";
+const LIB_RS: &str = "src/kernel/boot.rs";
 const MEDIUM_SH: &str = "scripts/make_boot_medium.sh";
 
 /// 归档必须覆盖的用户态程序 (与 `ARCHIVE_LAYOUT` 同源).

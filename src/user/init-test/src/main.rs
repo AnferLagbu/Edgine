@@ -1980,7 +1980,11 @@ fn compat_epoll_leg() -> bool {
     true
 }
 
-/// EINTR 腿: 子进程 30ms 后 `tgkill(SIGUSR1)` 打断父进程的长超时 `poll`.
+/// EINTR 腿: 子进程 150ms 后 `tgkill(SIGUSR1)` 打断父进程的长超时 `poll`.
+///
+/// 原延迟 30ms 在 QEMU TCG 抖动下可能早于父进程进入 `poll` 就发出信号, 形成
+/// `rc=0 ms≈300` 的探针假红 (信号先被处理, 之后 poll 正常睡满 300ms); 放宽到
+/// 150ms 后仍落在 5–400ms 判窗内, 只扩大「父进程先进入等待」的余量.
 fn compat_eintr_leg() -> bool {
     const SIG_EINTR: i32 = 10; // SIGUSR1
     let Some((read_fd, write_fd)) = compat_pipe() else {
@@ -1999,7 +2003,7 @@ fn compat_eintr_leg() -> bool {
     if child == 0 {
         let delay = Timespec {
             tv_sec: 0,
-            tv_nsec: 30_000_000,
+            tv_nsec: 150_000_000,
         };
         let _ = nanosleep(&delay);
         let _ = tgkill(tgid, thread_id, SIG_EINTR);

@@ -20,7 +20,7 @@
 
 macro_rules! klog_pmm {
     ($($arg:tt)*) => {
-        $crate::klog_ffi!(klog_ffi_info, $($arg)*)
+        $crate::klog_info!(Memory, $($arg)*)
     };
 }
 

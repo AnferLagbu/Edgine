@@ -38,7 +38,7 @@
 
 macro_rules! klog_slab {
     ($($arg:tt)*) => {
-        $crate::klog_ffi!(klog_ffi_info, $($arg)*)
+        $crate::klog_info!(Memory, $($arg)*)
     };
 }
 

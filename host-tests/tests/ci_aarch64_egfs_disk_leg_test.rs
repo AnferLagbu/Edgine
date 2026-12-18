@@ -31,7 +31,7 @@ use std::fs;
 
 const BOOT_SCRIPT: &str = "../scripts/aarch64_egfs_disk_boot_test.sh";
 const AUDIT_SCRIPT: &str = "../ci/audit.sh";
-const LIB: &str = "../src/kernel/lib.rs";
+const LIB: &str = "../src/kernel/boot.rs";
 const EGFS_DATA: &str = "../src/kernel/functions/fs/egfs/egfs_data.rs";
 const VIRTIO_BLK: &str = "../src/kernel/functions/driver/virtio/blk.rs";
 const VIRTIO_MOD: &str = "../src/kernel/functions/driver/virtio/mod.rs";
@@ -82,9 +82,9 @@ fn assert_before(hay: &str, a: &str, b: &str) {
 fn test_boot_markers_are_derived_from_kernel_producers() {
     let script = read(BOOT_SCRIPT);
     for (marker, producer, path) in [
-        (DISK_MOUNT, LIB, "lib.rs"),
-        (ROOT_MEM, LIB, "lib.rs"),
-        (MOUNT_FAIL, LIB, "lib.rs"),
+        (DISK_MOUNT, LIB, "boot.rs"),
+        (ROOT_MEM, LIB, "boot.rs"),
+        (MOUNT_FAIL, LIB, "boot.rs"),
         (FORMAT_DONE, EGFS_DATA, "egfs_data.rs"),
         (FORMAT_FIRST, EGFS_DATA, "egfs_data.rs"),
         (BLK_TIMEOUT, VIRTIO_BLK, "blk.rs"),

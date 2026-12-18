@@ -85,7 +85,7 @@ fn sec6_irq_registration_has_phase_gate_and_unregister() {
         "SEC-6: 缺少关闭注册窗口的入口"
     );
 
-    let lib = read("../src/kernel/lib.rs");
+    let lib = read("../src/kernel/boot.rs");
     let seal = lib
         .find("irqline::close_registration()")
         .expect("SEC-6: 启动路径未调用 close_registration");

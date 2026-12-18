@@ -63,7 +63,7 @@ use raw::update_current_process_ptr;
 
 macro_rules! klog_sched_warn {
     ($($arg:tt)*) => {
-        $crate::klog_ffi!(klog_ffi_warn, $($arg)*)
+        $crate::klog_warn!(Process, $($arg)*)
     };
 }
 

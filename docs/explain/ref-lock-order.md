@@ -159,7 +159,7 @@ high-half access denied (pid=` 与尾部 `8)` 被内核日志分开。整行原�
 与换行合成一次 `write`，使一行落进一个持锁段。
 
 有意留在锁外的写出方：`serial_write_bytes`（它是锁内 sink 广播的写出原语，`IrqSpinLock`
-不可重入，在临界区内再取即本核自旋死锁）、`src/kernel/lib.rs` 的 panic 路径与 early
+不可重入，在临界区内再取即本核自旋死锁）、`src/kernel/panic.rs` 的 panic 路径与 `src/kernel/boot.rs` 的 early
 boot（SMP AP 上线、NUMA、cgroup/session 初始化）。panic 可能正发生在持锁期间，此时
 取锁会自旋不返，所以这些路径宁可牺牲行原子也要保证能落地——它们的输出交错只可能出现在
 崩溃转储里，而崩溃转储本来就是逐行独立可读的。

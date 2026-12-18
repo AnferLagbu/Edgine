@@ -47,7 +47,7 @@ use crate::privileged::glue::CStrExt;
 
 macro_rules! klog_pwm {
     ($($arg:tt)*) => {
-        $crate::klog_ffi!(klog_ffi_warn, $($arg)*)
+        $crate::klog_warn!(Security, $($arg)*)
     };
 }
 

@@ -12,7 +12,7 @@
 //! 6. **跨模块一致性校验** — 防止下游模块因重复定义产生 OOB
 //! 7. **特性能力查询** — 编译期 `cfg` 与运行时 `KernelCapabilities`
 //! 8. **procfs 接口** — 用户态通过 `/proc/sys/config` 读取
-//! 9. **启动期 ASCII 表格输出** — 通过 `print_config_table()`
+//! 9. **ASCII 表格输出** — 通过 `print_config_table()` 按需诊断打印
 //!
 //! ## 架构
 //!
@@ -114,10 +114,10 @@ pub use kaslr::{
 // ASCII 表格打印 (演进 3)
 // ============================================================================
 
-/// 以 ASCII 表格形式输出当前内核配置, 适用于串口启动日志
-/// 与 dmesg 抓取。
+/// 以 ASCII 表格形式输出当前内核配置, 供诊断与测试显式调用。
 ///
-/// 输出宽度固定 56 列, 与内核其他启动表对齐。
+/// 输出宽度固定 56 列; `init()` 的启动摘要已覆盖同一信息,
+/// 不在启动路径自动打印, 避免重复横幅。
 pub fn print_config_table() {
     use crate::klog_info;
 
@@ -278,9 +278,6 @@ pub fn init() {
             driver_errors
         );
     }
-
-    // 演进 3: 启动期同步打印 ASCII 表格 (便于截图与 dmesg 抓取)
-    print_config_table();
 
     // 演进 10: 编码 ConfigSummary → boot_image (崩溃后取证用)
     boot_image::encode_boot_image();

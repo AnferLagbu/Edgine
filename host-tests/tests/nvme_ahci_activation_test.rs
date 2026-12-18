@@ -183,10 +183,10 @@ fn test_functions_storage_init_uses_block_devices() {
 #[test]
 fn test_lib_rs_orchestrates_functions_storage_init() {
     // crate root (合法双向编排者) 必须调用 functions storage_init (x86_64 门控)
-    let src = fs::read_to_string("../src/kernel/lib.rs").expect("read lib.rs failed");
+    let src = fs::read_to_string("../src/kernel/boot.rs").expect("read boot.rs failed");
     assert!(
         src.contains("functions::driver::storage::storage_init"),
-        "crate root lib.rs 未编排 functions storage_init"
+        "crate root boot.rs 未编排 functions storage_init"
     );
 }
 

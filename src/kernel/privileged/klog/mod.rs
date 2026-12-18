@@ -97,30 +97,31 @@ impl core::fmt::Write for CursorWriter<'_> {
     }
 }
 
-/// 按 C ABI sink 符号写出日志的兼容宏 — 转发至安全入口 [`log`]。
+/// 按 C ABI sink 符号写出日志的兼容宏 — 转发至安全入口 [`log_filtered`]。
 ///
 /// 历史实现于宏内展开 `unsafe extern "C"` 声明 + `unsafe { ... }` 调用, 当宏在
 /// `unsafe fn` 体内 (如 GIC / GDT 初始化) 展开时, 该 unsafe 块会被判为「嵌套冗余」
 /// (`unused_unsafe`), 而整体删除又会破坏非嵌套展开点 —— 故改由安全入口统一落地。
-/// `klog_ffi_info` / `klog_ffi_warn` 自身仍作为 C ABI 入口保留 (供 FFI 调用方直接使用)。
+/// 宏形态与普通日志宏同口径保留 `MIN_LEVEL` 过滤; `klog_ffi_info` / `klog_ffi_warn`
+/// 等 C ABI 符号仍保留, 供真正的外部 FFI 调用方直接使用。
 #[macro_export]
 macro_rules! klog_ffi {
     (klog_ffi_info, $($arg:tt)*) => {
-        $crate::privileged::klog::log(
+        $crate::privileged::klog::log_filtered(
             $crate::privileged::klog::LogLevel::Info,
             $crate::privileged::klog::LogCategory::Kernel,
             format_args!($($arg)*),
         )
     };
     (klog_ffi_warn, $($arg:tt)*) => {
-        $crate::privileged::klog::log(
+        $crate::privileged::klog::log_filtered(
             $crate::privileged::klog::LogLevel::Warn,
             $crate::privileged::klog::LogCategory::Kernel,
             format_args!($($arg)*),
         )
     };
     (klog_ffi_error, $($arg:tt)*) => {
-        $crate::privileged::klog::log(
+        $crate::privileged::klog::log_filtered(
             $crate::privileged::klog::LogLevel::Error,
             $crate::privileged::klog::LogCategory::Kernel,
             format_args!($($arg)*),
@@ -753,11 +754,11 @@ pub enum LogCategory {
 impl LogLevel {
     fn prefix(&self) -> &[u8] {
         match self {
-            Self::Debug => b"[DBG] ",
+            Self::Debug => b"[DBG ]",
             Self::Info => b"[INFO]",
             Self::Note => b"[NOTE]",
             Self::Warn => b"[WARN]",
-            Self::Error => b"[ERR] ",
+            Self::Error => b"[ERR ]",
             Self::Crit => b"[CRIT]",
         }
     }
@@ -948,14 +949,14 @@ pub fn log_filtered(level: LogLevel, cat: LogCategory, args: core::fmt::Argument
     log(level, cat, args);
 }
 
-/// Safe 便捷函数: Info 级别
+/// Safe 便捷函数: Info 级别 (保留 `MIN_LEVEL` 过滤).
 pub fn log_info(cat: LogCategory, args: core::fmt::Arguments<'_>) {
-    log(LogLevel::Info, cat, args);
+    log_filtered(LogLevel::Info, cat, args);
 }
 
-/// Safe 便捷函数: Error 级别
+/// Safe 便捷函数: Error 级别 (保留 `MIN_LEVEL` 过滤).
 pub fn log_err(cat: LogCategory, args: core::fmt::Arguments<'_>) {
-    log(LogLevel::Error, cat, args);
+    log_filtered(LogLevel::Error, cat, args);
 }
 
 /// 设置日志最低输出级别 (低于该级别的日志被丢弃).

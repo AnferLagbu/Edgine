@@ -22,14 +22,14 @@ fn read_src(rel: &str) -> String {
 fn line_of(src: &str, needle: &str) -> usize {
     src.lines()
         .position(|l| l.contains(needle))
-        .unwrap_or_else(|| panic!("lib.rs 未找到标记 '{needle}'"))
+        .unwrap_or_else(|| panic!("boot.rs 未找到标记 '{needle}'"))
 }
 
 #[test]
 fn registration_precedes_interrupt_late_init() {
     // DECISION-K 注册点前置: 注册 (5.75) 必须在 interrupt_late_init (6) 之前
     // (匹配实际调用语句, 排除注释中的 "interrupt_late_init")
-    let src = read_src("src/kernel/lib.rs");
+    let src = read_src("src/kernel/boot.rs");
     let reg_line = line_of(&src, "register_default_ipc_strategy");
     // 标记不含尾随 "()": 该调用语句按 100 列被 rustfmt 折行时, 括号会被拆到下一行,
     // 含 "()" 的标记会随折行失效 (而 "Arch>::" 前缀已足以排除注释中的 interrupt_late_init).
@@ -43,10 +43,10 @@ fn registration_precedes_interrupt_late_init() {
 
 #[test]
 fn registration_has_contract_comment() {
-    let src = read_src("src/kernel/lib.rs");
+    let src = read_src("src/kernel/boot.rs");
     assert!(
         src.contains("IPC 策略注册契约点") && src.contains("DECISION-K"),
-        "lib.rs 注册点必须带 'IPC 策略注册契约点' + DECISION-K 注释 (启动契约化)"
+        "boot.rs 注册点必须带 'IPC 策略注册契约点' + DECISION-K 注释 (启动契约化)"
     );
 }
 

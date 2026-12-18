@@ -146,7 +146,7 @@ fn klog_cstr_slice_borrows_caller_buffer() {
 
 #[test]
 fn panic_halt_noreturn_is_satisfied_by_0x82_retarget() {
-    let lib = code_only(&read_src("src/kernel/lib.rs"));
+    let lib = code_only(&read_src("src/kernel/panic.rs"));
     let body = function_body(&lib, "fn panic_halt() -> !");
     assert!(
         body.contains("options(noreturn)"),
@@ -205,7 +205,7 @@ fn r6_markers_are_cleared() {
         "src/kernel/privileged/mm/slab.rs",
         "src/kernel/privileged/mm/vmm_x86_64.rs",
         "src/kernel/privileged/klog/mod.rs",
-        "src/kernel/lib.rs",
+        "src/kernel/panic.rs",
         "src/kernel/privileged/proc/elf/mod.rs",
     ] {
         let raw = read_src(rel);
