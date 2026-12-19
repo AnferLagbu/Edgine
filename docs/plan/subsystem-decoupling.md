@@ -218,3 +218,10 @@ S-1 另需 host 契约锁与新增 public API 的中文文档（F8）; 新册须
 - **状态**: [X] (读数: build all 6/0 · audit full **RC=0**（QEMU 2/2 + EGFS 三相 + UEFI,
   未执行腿数 0）· test-host **203 套 1599 passed 0 failed** · test-kernel-host **1375 passed
   0 failed** · ci-rustdoc 双架构 exit 0; fs 子树内 `privileged::sgeg` 引用仅剩 authorize/subject 两文件)
+
+## 九、基线变更记录
+
+- **EGFS E4 退役旧快照私有 syscall 处理器**：删除 `src/kernel/functions/fs/snapshot.rs`，其
+  `use crate::functions::syscall::types::Errno;` 声明级边随之消失，`functions::fs → functions::syscall`
+  计数由 2 降为 1；`scripts/audit_coupling.baseline.json` 经 `--update-baseline` 重铸为
+  `functions fs ↔ syscall 1/1`（总引用 20 → 19），无新环、无新增耦合。

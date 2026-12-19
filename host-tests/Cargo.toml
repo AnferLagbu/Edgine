@@ -41,3 +41,5 @@ serde_json = "1.0"
 edgine = { path = "../src/rust", features = ["host-test"] }
 # sockopt ABI 常量单源 (与内核/userlib 共用, plan socket-option-constants-unification 方案 A).
 edgine-abi = { path = "../src/rust/edgine-abi" }
+# EGFS 控制面 UAPI 单一权威源（UAPI/ioctl 矩阵测试共用）.
+egfs-uapi = { path = "../src/rust/egfs-uapi" }

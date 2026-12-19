@@ -20,6 +20,10 @@ name = "edgine-abi"
 version = "0.1.0"
 
 [[package]]
+name = "egfs-uapi"
+version = "0.1.0"
+
+[[package]]
 name = "exectest"
 version = "0.1.0"
 dependencies = [
@@ -101,6 +105,7 @@ name = "userlib"
 version = "0.1.0"
 dependencies = [
  "edgine-abi",
+ "egfs-uapi",
 ]
 
 [[package]]

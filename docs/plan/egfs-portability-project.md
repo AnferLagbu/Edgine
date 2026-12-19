@@ -226,7 +226,7 @@
 ---
 
 ### E4：UAPI、Edgine ioctl 与私有 syscall 退役
-**状态**：[]（已启动，按 M 轨与 E 工作包顺序推进）
+**状态**：[X]（已完成：`egfs-uapi` + C 头、目录 fd ioctl 分发与权限/错误码、`egfs snapshot` CLI、旧私有号与旧处理器真删、UAPI/ioctl 矩阵与 ABI 边界锁更新）
 
 **目标**：快照控制面从 `EG_SNAPSHOT_*` 迁到 `EGFS_IOC_*`；外部 Linux 程序零私有号。
 
@@ -251,7 +251,7 @@
 
 - ioctl 矩阵：create/list/destroy/rollback/clone，正常 + `EEXIST/ENOENT/ENOSPC/EBUSY/EINVAL/EPERM`。
 - 目录 fd 权限；非目录 fd 返回 `ENOTDIR`。
-- `rg "EG_SNAPSHOT" src host-tests` 零命中。
+- `rg "\bEG_SNAPSHOT(_|\b)" src host-tests` 零命中（避免与 `MAX_FREG_SNAPSHOTS` 子串混淆）。
 - 外部 Linux 程序访问 EGFS 快照只走 ioctl/CLI，不触发私有号。
 
 **出口**：快照控制面可移植；旧 syscall 真删；ABI 边界锁更新。
@@ -372,7 +372,7 @@ E0 设计冻结
 | v2 快照持久化 | create → umount → mount → list | 快照仍在；`snap_id` 不复用；clone refcount 正确 |
 | 掉电恢复 | failpoint + 1000 随机点 | 已提交 txg 不丢；未提交块可回收；`fsck` 干净 |
 | 控制面 | ioctl 矩阵 | 正常/错误码齐全；目录 fd 权限正确 |
-| 私有号退役 | `rg EG_SNAPSHOT` | 代码/测试零命中；外部程序零私有号 |
+| 私有号退役 | `rg "\bEG_SNAPSHOT(_|\b)"` | 代码/测试零命中；外部程序零私有号 |
 | 跨 OS | Edgine ↔ Linux FUSE | 同一镜像双向读写、快照可见 |
 | 真实块设备 / U 盘 | E5.5 手工门禁 | 显式 by-id 目标可格式化、挂载、读写、拔盘重挂载；`fsck` 干净；根盘误选被拒绝 |
 | 回归 | `./ci/build.sh all`、`make test-kernel-host`、`bash ci/audit.sh full` | 全绿；ABI 边界测试更新 |

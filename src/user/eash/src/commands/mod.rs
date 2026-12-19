@@ -1,5 +1,6 @@
 //! 命令注册与路由 (Command Registry & Dispatch)
 
+pub mod egfs;
 pub mod fileops;
 pub mod general;
 pub mod identity;
@@ -209,6 +210,12 @@ pub(crate) static TABLE: &[Entry] = &[
         category: "file",
         help_line: "  save     写入文本到文件      save <file> <text>",
         func: fileops::save,
+    },
+    Entry {
+        name: "egfs",
+        category: "file",
+        help_line: "  egfs     EGFS 快照管理       egfs snapshot <cmd> ...",
+        func: egfs::egfs,
     },
     // 身份
     Entry {

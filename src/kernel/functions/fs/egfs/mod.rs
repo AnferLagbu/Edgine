@@ -59,6 +59,8 @@ pub mod spa;
 pub mod spacemap;
 /// 事务组 (TXG): 写事务聚合与同步状态机.
 pub mod txg;
+/// 快照控制面 ioctl 分发（共享 UAPI → 核心快照方法）.
+pub mod uapi;
 /// 虚拟设备 (vdev): 底层设备状态与扇区读写.
 pub mod vdev;
 /// ZFS 属性处理器 (ZAP): 键值属性存储.

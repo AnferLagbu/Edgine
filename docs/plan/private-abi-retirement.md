@@ -120,7 +120,7 @@ SGEG 的能力不靠 syscall 命名空间表达，而是靠内核内部机制：
 | 网络 | `EG_ROUTE_ADD`、`ROUTE_DEL`、`ROUTE_QUERY`、`EG_NF_ADD_RULE`、`NF_DEL_RULE`、`EG_GETADDRINFO`、`EG_DHCPV6_SET_POLICY`、`GET_POLICY` | netlink `RTM_*` / nftables；`getaddrinfo` 是 libc 用户态；DHCPv6 是用户态客户端 |
 | 资源与调试 | `EG_CGROUP_CREATE`、`DESTROY`、`ATTACH`、`SET_LIMIT`、`GET_STAT`、`EG_PM`、`EG_FTRACE_*`、`EG_KGDB_ENTER`、`EG_TICKLESS`、`EG_TIMESYNC`、`EG_CET`、`EG_UEFI`、`EG_SECURE_BOOT`、`EG_TPM`、`EG_IO_URING_SUBMIT`、`SYS_SGEG_SCHED_SNAPSHOT` | cgroupfs、`/sys/power/state`、debugfs/tracefs、kgdb、启动参数 / sysfs、`clock_adjtime` / `adjtimex`、`arch_prctl`、efivarfs、TPM 字符设备、原生 io_uring、tracefs |
 | 栈保护 | `EG_GET_CANARY`（747） | `auxv` 的 `AT_RANDOM` / libc 自身 TLS canary；不应是 syscall |
-| EGFS 快照 | `EG_SNAPSHOT_CREATE`、`DESTROY`、`ROLLBACK`、`CLONE`（895–898） | 转为 EGFS 自己的可移植控制面（`ioctl` UAPI 或用户态管理工具），不占 Edgine 私有 syscall |
+| EGFS 快照 | `EG_SNAPSHOT_CREATE`、`DESTROY`、`ROLLBACK`、`CLONE`（895–898） | **已迁移**（E4：`egfs-uapi` + `EGFS_IOC_SNAPSHOT_*` + `egfs snapshot` CLI）；私有号常量、dispatch 与旧处理器已真删 |
 | WASM | `EG_WASM_LOAD`、`RUN`、`GET_INFO`、`UNLOAD`（766–769） | 用户态 wasmi / WASI；**已于 2026-11-27（P4）随内核侧解释器一并真删**，见 [wasm-userspace-migration.md](./wasm-userspace-migration.md) P4 |
 
 ---
@@ -172,12 +172,12 @@ SGEG 的能力不靠 syscall 命名空间表达，而是靠内核内部机制：
 - 这批依赖设备模型与 VFS 布局，工作量大于 R1。
 
 ### R2.5：EGFS 控制面与可移植性
-**状态**：[~]（0.1 后置；触发条件见节首）
+**状态**：[~]（控制面与私有号已收口：E4 已落地 `egfs-uapi`、目录 fd `ioctl` 与 `egfs snapshot` CLI，`EG_SNAPSHOT_*` 四个私有号已真删；剩余 E5 Linux FUSE 与 E6 收口）
 
-- 先定 EGFS 控制面 UAPI（建议文件/目录 `ioctl`）与快照语义。
+- 先定 EGFS 控制面 UAPI（共享 `src/rust/egfs-uapi` + C 头）与快照语义。
 - 实现 EGFS 核心的 OS 适配边界：块设备、VFS、时钟、随机、锁；清掉对 SGEG / FREG 的硬依赖。
 - 补日志重放、fsck / scrub、盘上格式版本文档。
-- 控制面落地后，删 `EG_SNAPSHOT_*` 四个私有号；EGFS 不保留任何 EG 私有 syscall。
+- 控制面已落地，`EG_SNAPSHOT_*` 四个私有号已从 `types.rs` / `dispatch.rs` / 旧处理器与用户库删除；EGFS 不保留任何 EG 私有 syscall。
 
 ### R3：网络、资源、调试、安全
 **状态**：[~]（0.1 后置；触发条件见节首）

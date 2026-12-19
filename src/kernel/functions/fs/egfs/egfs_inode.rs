@@ -95,7 +95,28 @@ impl Inode for EgfsInode {
     }
 
     fn is_dir(&self) -> bool {
-        false
+        get_egfs()
+            .stat(&self.rel_path, 0)
+            .is_some_and(|obj| obj.is_dir())
+    }
+
+    fn io_control(&self, cmd: u32, arg: usize, pwm: u64) -> KernelResult<usize> {
+        if !super::uapi::is_egfs_ioctl(cmd) {
+            return Err(KernelError::NotSupported);
+        }
+        let egfs = get_egfs();
+        let Some(obj) = egfs.stat(&self.rel_path, pwm) else {
+            return Err(KernelError::FileNotFound);
+        };
+        if !obj.is_dir() {
+            return Err(KernelError::NotADirectory);
+        }
+        super::uapi::dispatch_ioctl(
+            egfs,
+            cmd,
+            crate::functions::intcast::u64_from_usize(arg),
+            pwm,
+        )
     }
 
     // B06-08: 显式覆盖 chmod/chown (委托给底层 EgfsData, 底层支持路径级权限修改)

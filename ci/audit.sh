@@ -678,9 +678,10 @@ for target in x86_64-unknown-none aarch64-unknown-none; do
     fi
 done
 
-# src/rust 壳与 edgine-abi 都跑 host target: 壳是 host-tests 引用的 rlib 门面,
-# edgine-abi 是内核态/用户态共享的常量单源 (零依赖), 两者都不含裸机专属顶层约束.
-for SHELL_MANIFEST in src/rust/Cargo.toml src/rust/edgine-abi/Cargo.toml; do
+# src/rust 壳、edgine-abi 与 egfs-uapi 都跑 host target: 壳是 host-tests 引用的
+# rlib 门面, edgine-abi 与 egfs-uapi 是内核态/用户态共享的常量与 UAPI 单源
+# (零依赖), 均不含裸机专属顶层约束.
+for SHELL_MANIFEST in src/rust/Cargo.toml src/rust/edgine-abi/Cargo.toml src/rust/egfs-uapi/Cargo.toml; do
     set +e
     SHELL_CLIPPY_OUT=$(cargo clippy --manifest-path "$SHELL_MANIFEST" --release --no-deps \
         --target-dir other/target -- -D warnings -D clippy::pedantic 2>&1)
@@ -737,7 +738,7 @@ if cargo fmt --manifest-path src/kernel/Cargo.toml -p kernel -p kernel-privilege
 else
     err "fmt: src/kernel/Cargo.toml 存在格式漂移 — 运行 cargo fmt --manifest-path src/kernel/Cargo.toml -p kernel -p kernel-privileged -p kernel-functions 修复"
 fi
-for FMT_MANIFEST in host-tests/Cargo.toml src/rust/Cargo.toml src/user/Cargo.toml; do
+for FMT_MANIFEST in host-tests/Cargo.toml src/rust/Cargo.toml src/rust/egfs-uapi/Cargo.toml src/user/Cargo.toml; do
     if cargo fmt --manifest-path "$FMT_MANIFEST" -- --check; then
         ok "fmt: ${FMT_MANIFEST} 通过"
     else

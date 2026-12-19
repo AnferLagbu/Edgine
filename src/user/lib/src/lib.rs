@@ -2,6 +2,8 @@
 
 pub mod fs;
 pub mod heap;
+/// EGFS 控制面 UAPI（ioctl 请求号与结构布局，与内核/FUSE 共用）.
+pub use egfs_uapi;
 pub mod io;
 pub mod str;
 pub mod sys;

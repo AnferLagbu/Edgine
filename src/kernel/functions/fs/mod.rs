@@ -75,8 +75,6 @@ pub mod select;
 pub mod sendfile;
 /// 统一 fd 对象模型: signalfd 信号接收对象
 pub mod signalfd;
-/// 快照 (snapshot) 系统调用处理器
-pub mod snapshot;
 pub mod stat;
 /// 主体解析单点 (L2)
 pub mod subject;

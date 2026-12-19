@@ -660,7 +660,6 @@ fn dispatch_fs_adv(num: u64, args: [u64; 6]) -> Option<i64> {
 /// 扩展属性与快照类系统调用
 fn dispatch_fs_xattr_snapshot(num: u64, args: [u64; 6]) -> Option<i64> {
     use crate::functions::syscall::types::{
-        EG_SNAPSHOT_CLONE, EG_SNAPSHOT_CREATE, EG_SNAPSHOT_DESTROY, EG_SNAPSHOT_ROLLBACK,
         SYS_GETXATTR, SYS_LISTXATTR, SYS_REMOVEXATTR, SYS_SETXATTR,
     };
     let [a0, a1, a2, a3, a4, a5] = args;
@@ -688,16 +687,6 @@ fn dispatch_fs_xattr_snapshot(num: u64, args: [u64; 6]) -> Option<i64> {
             a4,
         )),
         SYS_REMOVEXATTR => as_ret(crate::functions::fs::xattr::removexattr_syscall(a0, a1, a4)),
-
-        // 快照
-        EG_SNAPSHOT_CREATE => as_ret(crate::functions::fs::snapshot::snapshot_create_syscall(a0)),
-        EG_SNAPSHOT_DESTROY => as_ret(crate::functions::fs::snapshot::snapshot_destroy_syscall(a0)),
-        EG_SNAPSHOT_ROLLBACK => as_ret(crate::functions::fs::snapshot::snapshot_rollback_syscall(
-            a0,
-        )),
-        EG_SNAPSHOT_CLONE => as_ret(crate::functions::fs::snapshot::snapshot_clone_syscall(
-            a0, a1,
-        )),
 
         _ => return None,
     })
@@ -2035,7 +2024,7 @@ fn dispatch_other(num: u64, args: [u64; 6]) -> Option<i64> {
         // 编排调用而 `*_syscall()` 无任何调用者, 形成「门面 + privileged 直调」双路径;
         // 收口后门面成为访问该机制的唯一入口 (AGENTS.md §4.1).
         // 行为差异: 原 privileged `dispatch!` 宏会额外输出一行 klog 调试轨迹, 与
-        // 已迁移的 EG_SNAPSHOT_* / SYS_KEXEC_LOAD 一致不再保留.
+        // 已迁移的 SYS_KEXEC_LOAD 一致不再保留.
         EG_CET => crate::functions::proc::shadow_stack::cet_syscall(a0, a1, a2),
         EG_TICKLESS => crate::functions::timer::tickless::tickless_syscall(a0, a1, a2),
         EG_TIMESYNC => crate::functions::timer::time_sync::timesync_syscall(a0, a1, a2),

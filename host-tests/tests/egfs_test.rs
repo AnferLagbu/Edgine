@@ -735,12 +735,12 @@ fn egfs_snapshot_clone() {
     });
 
     test!(clone_from_nonexistent_snapshot, {
-        // 内核差异: clone 不存在的快照返回 Io (-5, EIO), 测试版 mock 为 -1
+        // 快照控制面错误码统一: 不存在的源快照返回 FileNotFound (-2, ENOENT)
         let r = egfs.clone_create(99999, "bad_clone");
         assert_eq_egfs!(
             r,
-            -5,
-            "clone from nonexistent snapshot should fail with -5 (Io)"
+            -2,
+            "clone from nonexistent snapshot should fail with -2 (ENOENT)"
         );
     });
 

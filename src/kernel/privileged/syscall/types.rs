@@ -952,19 +952,8 @@ pub const EG_EGDF_DRIVER: u64 = edgine_abi::egdf::EG_EGDF_DRIVER;
 // listxattr — 列出扩展属性
 // removexattr — 删除扩展属性
 
-// ==================== D13: 快照 (snapshot) ====================
-
 /// `io_uring_submit_sqe` — 提交单个 SQE (简化版)
 pub const EG_IO_URING_SUBMIT: u64 = edgine_abi::linux_syscall::PRIVATE_BASE + 815;
-
-/// `snapshot_create` — 创建快照
-pub const EG_SNAPSHOT_CREATE: u64 = edgine_abi::linux_syscall::PRIVATE_BASE + 895;
-/// `snapshot_destroy` — 销毁快照
-pub const EG_SNAPSHOT_DESTROY: u64 = edgine_abi::linux_syscall::PRIVATE_BASE + 896;
-/// `snapshot_rollback` — 回滚快照
-pub const EG_SNAPSHOT_ROLLBACK: u64 = edgine_abi::linux_syscall::PRIVATE_BASE + 897;
-/// `snapshot_clone` — 从快照创建克隆
-pub const EG_SNAPSHOT_CLONE: u64 = edgine_abi::linux_syscall::PRIVATE_BASE + 898;
 
 // ==================== POSIX errno (使用 Linux 风格: 返回值 = -errno) ====================
 //
@@ -1283,10 +1272,6 @@ const _: () = {
         EG_TICKLESS,
         EG_TIMESYNC,
         EG_UEFI,
-        EG_SNAPSHOT_CREATE,
-        EG_SNAPSHOT_DESTROY,
-        EG_SNAPSHOT_ROLLBACK,
-        EG_SNAPSHOT_CLONE,
     ];
     let mut i = 0;
     while i < PRIVATE_NUMS.len() {

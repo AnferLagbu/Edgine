@@ -1,0 +1,15 @@
+[package]
+name = "egfs-uapi"
+version = "0.1.0"
+edition = "2024"
+license = "MPL-2.0"
+description = "EGFS 内核态/用户态共享控制面 UAPI（ioctl 请求号与结构布局，零依赖）"
+
+[lib]
+path = "src/lib.rs"
+
+# 独立 package: 不隶属任何 workspace,
+# 被 kernel-functions、userlib、host-tests 以及 FUSE 适配器以 path 依赖引用.
+[workspace]
+
+[dependencies]

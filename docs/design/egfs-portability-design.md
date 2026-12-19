@@ -255,46 +255,73 @@ impl Egfs {
 
 ### 6.1 ioctl 接口
 
-控制面定义在共享 UAPI 头（`egfs_uapi.h` 或等价 Rust `repr(C)` 结构）：
+控制面单一权威定义在共享 crate `src/rust/egfs-uapi`（Rust `repr(C)` 结构 +
+`_IOC` 请求号），对应 C 头为 `src/rust/egfs-uapi/include/egfs_uapi.h`。
+`EGFS_IOC_TYPE = 0xE6`，`EGFS_UAPI_VERSION = 1`：
 
 ```c
-#define EGFS_IOCTL_MAGIC 0xE6
+#define EGFS_UAPI_VERSION 1
+#define EGFS_IOC_TYPE 0xE6
+#define EGFS_SNAPSHOT_NAME_MAX 128
 
-struct egfs_snapshot_create {
-    uint32_t version;      /* = 1 */
-    uint32_t flags;        /* READONLY 等 */
-    char     name[128];
-    uint64_t snap_id;      /* out */
+struct egfs_snapshot_create {   /* 4+4+128+8 = 144 */
+    uint32_t version;
+    uint32_t flags;             /* 必须为 0 */
+    uint8_t  name[128];         /* NUL 结尾 */
+    uint64_t snap_id;           /* out */
 };
 
-struct egfs_snapshot_id {
+struct egfs_snapshot_destroy {  /* 同为 rollback 结构, 16 字节 */
     uint32_t version;
     uint32_t flags;
     uint64_t snap_id;
 };
 
-struct egfs_snapshot_list {
+struct egfs_snapshot_clone {    /* 4+4+8+128+8 = 152 */
     uint32_t version;
-    uint32_t count;        /* in: 容量；out: 实际数量 */
-    uint64_t ids[];        /* 变长数组，按 id 排序 */
+    uint32_t flags;
+    uint64_t snap_id;           /* in: 源快照 */
+    uint8_t  name[128];         /* in: 新数据集名 */
+    uint64_t dataset_id;        /* out */
+};
+
+struct egfs_snapshot_info {     /* 192 字节 */
+    uint64_t snap_id, ds_id, birth_txg, used_space, ref_count, origin_snap;
+    uint8_t  name[128];
+    uint32_t flags;             /* bit0 clone, bit1 live */
+    uint32_t state;             /* 0 live, 1 deleting */
+    uint32_t reserved[2];
+};
+
+struct egfs_snapshot_list {     /* 24 字节 */
+    uint32_t version;
+    uint32_t flags;
+    uint32_t count;             /* in: 容量; out: 实际写入条数 */
+    uint32_t total;             /* out: 存活快照总数 */
+    uint64_t entries;           /* 指向 egfs_snapshot_info 数组 */
 };
 ```
 
 | ioctl | 作用对象 | 语义 |
 |---|---|---|
-| `EGFS_IOC_SNAPSHOT_CREATE` | 目录 fd | 创建快照；`name` 为空/重复返回 `EINVAL`/`EEXIST` |
+| `EGFS_IOC_SNAPSHOT_CREATE` | 目录 fd | 创建快照；`name` 为空/非法/重名返回 `EINVAL`/`EEXIST` |
 | `EGFS_IOC_SNAPSHOT_DESTROY` | 目录 fd | 删除指定 `snap_id`；有克隆引用返回 `EBUSY` |
 | `EGFS_IOC_SNAPSHOT_ROLLBACK` | 目录 fd | 回滚到 `snap_id`；有可写打开句柄返回 `EBUSY` |
 | `EGFS_IOC_SNAPSHOT_CLONE` | 目录 fd | 从 `snap_id` 创建克隆数据集；返回新 `ds_id` |
-| `EGFS_IOC_SNAPSHOT_LIST` | 目录 fd | 返回 id 数组；缓冲区不足返回 `ENOBUFS` |
+| `EGFS_IOC_SNAPSHOT_LIST` | 目录 fd | 写入最多 `count` 条信息并回填 `count`/`total`；`count=0` 只查总数，不返回 `ENOBUFS` |
 
-- 所有结构以 `version` 开头；后续扩展用 `flags` + 尾部可变区域，不改变已有字段偏移。
-- `ioctl` 在目录 fd 上执行，权限按目录的写权限检查；`rollback` 额外要求 `CAP_SYS_ADMIN` 或数据集 owner。
-- 错误码映射：`EEXIST`、`ENOENT`、`ENOSPC`、`EBUSY`、`EINVAL`、`EPERM`、`EIO`、`EOPNOTSUPP`。
+- 所有结构以 `version` 开头；后续扩展用 `flags` + 保留字段，不改变已有字段偏移。
+- `ioctl` 在目录 fd 上执行；非目录 fd 返回 `ENOTDIR`。权限按目录的写权限
+  （根数据集属主或 `FS_CAP_WRITE`）检查；`rollback` 额外要求 `CAP_SYS_ADMIN`
+  或数据集 owner。
+- 错误码映射：`EEXIST`、`ENOENT`、`ENOSPC`、`EBUSY`、`EINVAL`、`EPERM`、
+  `EFAULT`、`ENOTDIR`、`EIO`、`EOPNOTSUPP`。
 
 ### 6.2 CLI
 
-`egfs snapshot create|list|destroy|rollback|clone <mountpoint>` 作为 `ioctl` 的薄封装；FUSE 场景下 CLI 与 daemon 共用同一 UAPI，必要时通过控制 socket 转发。
+`egfs snapshot create|list|destroy|rollback|clone ... [mountpoint]` 作为 `ioctl`
+的薄封装，缺省 mountpoint 为 `/disk`；FUSE 场景下 CLI 与 daemon 共用同一 UAPI，
+必要时通过控制 socket 转发。
 
 ### 6.3 与旧 syscall 的关系
 

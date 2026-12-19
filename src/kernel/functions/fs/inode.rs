@@ -80,6 +80,15 @@ pub trait Inode: Send + Sync {
     /// 是否为目录
     fn is_dir(&self) -> bool;
 
+    /// 对象控制 (ioctl); 默认不支持, 由文件系统 Inode 按需覆盖.
+    ///
+    /// # Errors
+    /// 命令号不支持返回 `NotSupported` (调用方回落默认 ioctl 策略);
+    /// 参数非法、目标类型不符或权限不足时返回对应 `KernelError`.
+    fn io_control(&self, _cmd: u32, _arg: usize, _pwm: u64) -> KernelResult<usize> {
+        Err(KernelError::NotSupported)
+    }
+
     /// 是否为终端设备 (`/dev/tty` / `/dev/console`).
     ///
     /// 供 tty 专属 ioctl (如 `VT_ACTIVATE`) 做准入判定; 默认非终端.

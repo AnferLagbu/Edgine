@@ -127,9 +127,14 @@ version = "0.1.0"
 dependencies = [
  "edgine",
  "edgine-abi",
+ "egfs-uapi",
  "serde",
  "serde_json",
 ]
+
+[[package]]
+name = "egfs-uapi"
+version = "0.1.0"
 
 [[package]]
 name = "fiat-crypto"
@@ -185,6 +190,7 @@ version = "0.1.0"
 dependencies = [
  "bitflags 2.12.1",
  "edgine-abi",
+ "egfs-uapi",
  "kernel-privileged",
  "smoltcp",
  "zerocopy",

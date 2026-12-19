@@ -51,7 +51,8 @@ fn x86_only_legacy_numbers_use_private_legacy_segment() {
 
 #[test]
 fn private_numbers_pass_through() {
-    for old in [400u64, 423, 464, 500, 720, 766, 812, 816] {
+    // 当前仍在役的私有号代表集; EGFS 快照四号已迁至 ioctl UAPI, 不再列入.
+    for old in [400u64, 423, 464, 500, 720, 812, 816] {
         let nr = PRIVATE_BASE + old;
         assert_eq!(canonical_to_aarch64(nr), nr);
         assert_eq!(aarch64_to_canonical(nr), nr);

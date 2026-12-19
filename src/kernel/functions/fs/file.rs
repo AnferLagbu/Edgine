@@ -17,7 +17,7 @@
 use alloc::sync::Arc;
 
 use super::inode::Inode;
-use super::vfs_types::{KernelError, KernelResult, VfsFileType};
+use super::vfs_types::{KernelResult, VfsFileType};
 
 bitflags::bitflags! {
     /// poll 就绪事件位 — 数值与 Linux `<poll.h>` 对齐
@@ -159,6 +159,8 @@ pub struct RegularFile {
     inode: Arc<dyn Inode>,
     /// 对象类型 — 构造时由 `stat` 派生 (失败按普通文件)
     file_type: VfsFileType,
+    /// 打开时绑定的权限主体 (供 ioctl 权限判定)
+    pwm: u64,
 }
 
 impl RegularFile {
@@ -170,7 +172,11 @@ impl RegularFile {
             .ok()
             .and_then(|stat| VfsFileType::from_u8(stat.file_type))
             .unwrap_or(VfsFileType::File);
-        Self { inode, file_type }
+        Self {
+            inode,
+            file_type,
+            pwm,
+        }
     }
 }
 
@@ -189,11 +195,9 @@ impl File for RegularFile {
     }
 
     fn io_control(&self, cmd: u32, arg: usize) -> KernelResult<usize> {
-        // SIMPLIFIED: 常规文件不实现设备类 ioctl, 统一返回 NotSupported,
-        // 由 syscall 层回落终端/默认策略; 影响面 = 文件类 ioctl 保持既有
-        // ENOTTY 语义; 何时需扩展: FS_IOC_* 子集接入时.
-        let _ = (cmd, arg);
-        Err(KernelError::NotSupported)
+        // 委派给 Inode; 未实现控制面的文件系统返回 NotSupported,
+        // 由 syscall 层回落终端/默认策略 (保持既有 ENOTTY 语义).
+        self.inode.io_control(cmd, arg, self.pwm)
     }
 
     fn file_type(&self) -> VfsFileType {

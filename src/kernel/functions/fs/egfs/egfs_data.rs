@@ -859,7 +859,12 @@ impl EgfsData {
         let name = path.trim_start_matches('/');
         let existing = {
             let datasets = self.datasets.lock();
-            datasets[0].lookup_lazy(&self.spa, name)
+            if name.is_empty() {
+                // 平坦命名空间无 "" 目录项, 挂载根对应数据集根对象.
+                datasets[0].get_root_lazy(&self.spa).map(|obj| obj.obj_id)
+            } else {
+                datasets[0].lookup_lazy(&self.spa, name)
+            }
         };
         let obj_id = if let Some(id) = existing {
             let budget_rc = self.prepare_metadata_budget(&EgfsMetaProjection::default());
@@ -913,7 +918,9 @@ impl EgfsData {
             fds[fd_idx].offset = if flags & 0x0400 != 0 { obj.size } else { 0 };
             fds[fd_idx].flags = flags;
         }
-        self.zil.add_record(EgfsZilRecord::new_create(0, 0, name));
+        if !name.is_empty() {
+            self.zil.add_record(EgfsZilRecord::new_create(0, 0, name));
+        }
         Ok(crate::functions::intcast::low_i32_from_usize(fd_idx))
     }
 
@@ -3303,6 +3310,24 @@ impl EgfsData {
         crate::functions::intcast::low_i32_from_u64(snap_id)
     }
 
+    /// 枚举当前根数据集全部存活快照副本.
+    pub fn snapshot_list(&self) -> Vec<EgfsSnapshot> {
+        if !self.is_initialized() {
+            return Vec::new();
+        }
+        let ds_id = self.root_ds_id.load(Ordering::Acquire);
+        self.snap_mgr.list_snapshots(ds_id)
+    }
+
+    /// 根数据集属主主体标识 (供控制面属主权限判定).
+    #[must_use]
+    pub fn root_dataset_owner(&self) -> u64 {
+        self.datasets
+            .lock()
+            .first()
+            .map_or(0, |ds| ds.props.owner_subject)
+    }
+
     /// 销毁快照; 被克隆引用返回 `Busy` (-16).
     pub fn snapshot_destroy(&self, snap_id: u64) -> i32 {
         if !self.is_initialized() {
@@ -3386,9 +3411,15 @@ impl EgfsData {
         if let Some(code) = self.reject_if_read_only() {
             return code;
         }
+        if let Err(err) = EgfsSnapshotManager::validate_name(name) {
+            return Self::map_snapshot_error(err);
+        }
         let Some(snap) = self.snap_mgr.get_snapshot(snap_id) else {
-            return KernelError::Io.as_i32();
+            return KernelError::FileNotFound.as_i32();
         };
+        if self.datasets.lock().iter().any(|ds| ds.get_name() == name) {
+            return KernelError::AlreadyExists.as_i32();
+        }
         let ds_id = { self.datasets.lock().len() as u64 };
         if usize::try_from(ds_id).is_ok_and(|id| id >= HV_DS_MAX_DATASETS) {
             return KernelError::NoSpace.as_i32();
