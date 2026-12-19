@@ -98,7 +98,7 @@
 ---
 
 ### E1.5：索引层最小实现（E2 前置）
-**状态**：[X]（已完成：稀疏对象表、可增长 ZAP、多级 COW 块树与冷恢复分配水位落地）
+**状态**：[X]（已完成：稀疏对象表、可增长 ZAP、多级 COW 块树、冷恢复分配水位、持久 spacemap 与旧 COW 块回收落地）
 
 **目标**：先把“当前不是索引式”这件事修掉，避免 v2 元数据和快照表建在 `Vec` + 固定 ZAP + 单 BP 上。
 
@@ -135,7 +135,8 @@
 - `block_tree.rs`：新增多级 COW 块指针树（`level=0` 数据块、`level>0` 间接块、空洞空指针），供文件数据与对象表/目录流共用。
 - `egfs_data.rs`：文件读写按 4 KiB 逻辑块经块树定位与路径 COW，ARC 键改按对象号与逻辑块号稳定寻址；同步落盘对象表与目录表；顺带修正对象记录 202 字节布局。
 - `spa.rs` / `metaslab.rs`：uberblock 持久化分配水位，冷恢复时把水位以下块重新标记占用并按 metaslab 顺序继续分配，避免重挂载后的 COW 写覆盖存活块（由 `egfs_index_test` 冷恢复覆盖写回归捕获）。
-- 验收：新增 `host-tests/tests/egfs_index_test.rs` 五项测试（10 万变长 ZAP 条目、百万步长稀疏对象号、200 KiB 多级块树跨块覆盖与冷恢复、2 GiB 稀疏偏移、300 项长名目录持久化）；内核 `egfs::` 93 单测与现有 EGFS host 套件通过。
+- `spacemap.rs` / `spa.rs` / `metaslab.rs` / `block_tree.rs` / `egfs_data.rs`：标签区之后、metaslab 之前保留每 vdev 双槽 spacemap 区，按 `(txg, seq)` 与 Fletcher4 校验持久化精确位图；同步先写提交前位图再写中间/最终 uberblock，挂载按同 txg 位图恢复（缺失回退水位）；COW 替换路径、整树重写与最后硬链接删除登记延迟回收，无快照/克隆引用时提交后释放并刷新位图；快照期间保留旧块，回滚保守丢弃队列防止误释放恢复根引用的块。
+- 验收：新增 `host-tests/tests/egfs_index_test.rs` 五项测试（10 万变长 ZAP 条目、百万步长稀疏对象号、200 KiB 多级块树跨块覆盖与冷恢复、2 GiB 稀疏偏移、300 项长名目录持久化）与 `host-tests/tests/egfs_spacemap_test.rs`（覆盖写/删除回收、冷挂载位图复用、快照保护与销毁回收、回滚安全）；内核 `egfs::` 单测与现有 EGFS host 套件通过。
 
 ---
 

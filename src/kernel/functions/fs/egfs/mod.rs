@@ -54,6 +54,8 @@ pub mod scrub;
 pub mod snapshot;
 /// 存储池抽象 (SPA): 配置、vdev 与事务组的聚合.
 pub mod spa;
+/// 持久化 spacemap: metaslab 空闲位图的双槽校验快照.
+pub mod spacemap;
 /// 事务组 (TXG): 写事务聚合与同步状态机.
 pub mod txg;
 /// 虚拟设备 (vdev): 底层设备状态与扇区读写.

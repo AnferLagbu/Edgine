@@ -8,6 +8,9 @@ use crate::functions::fs::egfs::dva::EgfsDva;
 use crate::functions::fs::egfs::kernel_device::KernelBlockDevice;
 use crate::functions::fs::egfs::metaslab::EgfsMetaslab;
 use crate::functions::fs::egfs::portable::block::{EgfsBlockDevice, EgfsFailPoint};
+use crate::functions::fs::egfs::spacemap::{
+    self, EgfsSpacemapSnapshot, HV_SPACEMAP_SLOTS, SpacemapRecord,
+};
 use crate::functions::fs::egfs::vdev::{EgfsVdev, EgfsVdevConfig, EgfsVdevState};
 use crate::functions::sync::irq_lock::IrqSpinLock as Mutex;
 use alloc::sync::Arc;
@@ -216,6 +219,12 @@ impl EgfsSpaConfig {
     }
 }
 
+/// 待释放项: 单块仅释放该节点 (COW 替换路径), 整树递归释放全部节点.
+struct EgfsDeferredFree {
+    bp: EgfsBlockPointer,
+    whole_tree: bool,
+}
+
 /// 存储池抽象 (SPA), 聚合配置、vdev、metaslab、ARC 与事务组状态.
 pub struct EgfsSpa {
     /// 池配置, 由自旋锁保护.
@@ -256,6 +265,8 @@ pub struct EgfsSpa {
     pub scrub_in_progress: AtomicBool,
     /// 最近一次 scrub 覆盖的事务组.
     pub scrub_last_txg: AtomicU64,
+    /// 等待提交后回收的旧块/旧树队列.
+    deferred_frees: Mutex<Vec<EgfsDeferredFree>>,
 }
 
 // SAFETY (Framekernel P2.2.2): EgfsSpa 全部字段 (Mutex<T>, Atomic*, Vec) 自动 Send + Sync。
@@ -326,6 +337,7 @@ impl EgfsSpa {
             last_sync_time: AtomicU64::new(0),
             scrub_in_progress: AtomicBool::new(false),
             scrub_last_txg: AtomicU64::new(0),
+            deferred_frees: Mutex::new(Vec::new()),
         }
     }
 
@@ -384,6 +396,7 @@ impl EgfsSpa {
         self.arc.init_bytes(HV_ARC_DEFAULT_BYTES);
         self.txg_current.store(1, Ordering::Release);
         self.alloc_watermark.store(0, Ordering::Release);
+        self.deferred_frees.lock().clear();
         self.state
             .store(EgfsPoolState::Active as u8, Ordering::Release);
         self.initialized.store(true, Ordering::Release);
@@ -425,17 +438,19 @@ impl EgfsSpa {
         let asize = vdev.config.asize;
         vdevs.push(vdev);
         drop(vdevs);
-        if asize > 0 {
+        if let Some(layout) = spacemap::spacemap_layout(asize) {
             let mut ms_list = self.metaslabs.lock();
-            let n_ms =
-                crate::functions::intcast::low_u32_from_u64(asize.div_ceil(HV_POOL_METASLAB_SIZE));
+            let base = layout.metaslab_start;
+            let available = asize.saturating_sub(base);
+            let n_ms = crate::functions::intcast::low_u32_from_u64(
+                available.div_ceil(HV_POOL_METASLAB_SIZE),
+            );
             for i in 0..n_ms {
-                let ms_start = u64::from(i) * HV_POOL_METASLAB_SIZE + HV_VDEV_LABEL_SIZE;
-                let ms_size = if i < n_ms - 1 {
-                    HV_POOL_METASLAB_SIZE
-                } else {
-                    asize - ms_start + HV_VDEV_LABEL_SIZE
-                };
+                let ms_start = base + u64::from(i) * HV_POOL_METASLAB_SIZE;
+                let ms_size = HV_POOL_METASLAB_SIZE.min(asize.saturating_sub(ms_start));
+                if ms_size == 0 {
+                    break;
+                }
                 let ms = EgfsMetaslab::new(
                     crate::functions::intcast::low_u32_from_usize(ms_list.len()),
                     vdev_id,
@@ -446,6 +461,240 @@ impl EgfsSpa {
             }
         }
         true
+    }
+
+    fn vdev_region_target(
+        &self,
+        vdev_id: u16,
+    ) -> Option<(EgfsVdevConfig, Arc<dyn EgfsBlockDevice>)> {
+        let vdevs = self.vdevs.lock();
+        vdevs
+            .iter()
+            .find(|v| v.config.vdev_id == vdev_id)
+            .map(|v| (v.config.clone(), v.device()))
+    }
+
+    fn read_vdev_region(&self, vdev_id: u16, offset: u64, buf: &mut [u8]) -> i32 {
+        let Some((config, device)) = self.vdev_region_target(vdev_id) else {
+            return KernelError::NoDevice.as_i32();
+        };
+        if !offset.is_multiple_of(512) || !buf.len().is_multiple_of(512) || buf.is_empty() {
+            return KernelError::InvalidArgument.as_i32();
+        }
+        let Ok(count) = u32::try_from(buf.len() / 512) else {
+            return KernelError::InvalidArgument.as_i32();
+        };
+        let sector = u64::from(config.partition_start) + offset / 512;
+        device.read_sectors(sector, count, buf)
+    }
+
+    fn write_vdev_region(&self, vdev_id: u16, offset: u64, buf: &[u8]) -> i32 {
+        let Some((config, device)) = self.vdev_region_target(vdev_id) else {
+            return KernelError::NoDevice.as_i32();
+        };
+        if !offset.is_multiple_of(512) || !buf.len().is_multiple_of(512) || buf.is_empty() {
+            return KernelError::InvalidArgument.as_i32();
+        }
+        let Ok(count) = u32::try_from(buf.len() / 512) else {
+            return KernelError::InvalidArgument.as_i32();
+        };
+        let sector = u64::from(config.partition_start) + offset / 512;
+        device.write_sectors(sector, count, buf)
+    }
+
+    /// 将当前全部 vdev 的 metaslab 位图写入各自保留区的双槽 spacemap.
+    ///
+    /// `seq` 同时决定槽位奇偶; 提交前与提交后两次写入使用不同 seq, 使掉电时
+    /// 总能选到与 uberblock txg 匹配且语义安全的一份位图.
+    pub fn write_spacemaps_to_disk(&self, txg: u64, seq: u64) -> i32 {
+        let pool_guid = { self.uberblock.lock().pool_guid };
+        let vdevs: Vec<(u16, u64)> = {
+            let guard = self.vdevs.lock();
+            guard
+                .iter()
+                .map(|v| (v.config.vdev_id, v.config.asize))
+                .collect()
+        };
+        for (vdev_id, asize) in vdevs {
+            let Some(layout) = spacemap::spacemap_layout(asize) else {
+                return KernelError::NoSpace.as_i32();
+            };
+            let records: Vec<SpacemapRecord> = {
+                let ms_list = self.metaslabs.lock();
+                spacemap::collect_records(&ms_list, vdev_id)
+            };
+            let Ok(slot_bytes) = usize::try_from(layout.slot_bytes) else {
+                return KernelError::NoSpace.as_i32();
+            };
+            let Some(encoded) =
+                spacemap::encode_spacemap(vdev_id, pool_guid, txg, seq, &records, slot_bytes)
+            else {
+                crate::slog_err!(
+                    FS,
+                    "[EGFS] spacemap 编码失败: vdev={} txg={} records={}",
+                    vdev_id,
+                    txg,
+                    records.len()
+                );
+                return KernelError::NoSpace.as_i32();
+            };
+            let slot = (seq % HV_SPACEMAP_SLOTS) * layout.slot_bytes;
+            let offset = layout.area_offset.saturating_add(slot);
+            let rc = self.write_vdev_region(vdev_id, offset, &encoded);
+            if rc != 0 {
+                crate::slog_err!(
+                    FS,
+                    "[EGFS] spacemap 写盘失败: vdev={} txg={} offset={} rc={}",
+                    vdev_id,
+                    txg,
+                    offset,
+                    rc
+                );
+                return rc;
+            }
+        }
+        0
+    }
+
+    /// 从各 vdev 保留区按 txg 精确恢复 metaslab 位图.
+    ///
+    /// 要求所有 vdev 都存在 `txg == committed_txg` 的有效快照且记录与当前
+    /// metaslab 布局逐项一致; 任一不满足返回 `false`, 由调用方回退水位模式.
+    pub fn load_spacemaps_from_disk(&self, committed_txg: u64, pool_guid: u64) -> bool {
+        let vdevs: Vec<(u16, u64)> = {
+            let guard = self.vdevs.lock();
+            guard
+                .iter()
+                .map(|v| (v.config.vdev_id, v.config.asize))
+                .collect()
+        };
+        if vdevs.is_empty() {
+            return false;
+        }
+        let vdev_count = vdevs.len();
+        let mut snapshots: Vec<EgfsSpacemapSnapshot> = Vec::new();
+        for (vdev_id, asize) in vdevs {
+            let Some(layout) = spacemap::spacemap_layout(asize) else {
+                return false;
+            };
+            let Ok(slot_bytes) = usize::try_from(layout.slot_bytes) else {
+                return false;
+            };
+            let mut best: Option<EgfsSpacemapSnapshot> = None;
+            for slot_idx in 0..HV_SPACEMAP_SLOTS {
+                let offset = layout
+                    .area_offset
+                    .saturating_add(slot_idx.saturating_mul(layout.slot_bytes));
+                let mut slot = alloc::vec![0u8; slot_bytes];
+                if self.read_vdev_region(vdev_id, offset, &mut slot) != 0 {
+                    continue;
+                }
+                let Some(snapshot) = spacemap::decode_spacemap(&slot) else {
+                    continue;
+                };
+                if snapshot.vdev_id != vdev_id
+                    || snapshot.pool_guid != pool_guid
+                    || snapshot.txg > committed_txg
+                {
+                    continue;
+                }
+                if best
+                    .as_ref()
+                    .is_none_or(|cur| (snapshot.txg, snapshot.seq) > (cur.txg, cur.seq))
+                {
+                    best = Some(snapshot);
+                }
+            }
+            match best {
+                Some(snapshot) if snapshot.txg == committed_txg => snapshots.push(snapshot),
+                _ => return false,
+            }
+        }
+        // 先完整校验布局与位图长度, 通过后再一次性改位图, 避免半恢复状态.
+        let mut ms_list = self.metaslabs.lock();
+        if snapshots.len() != vdev_count {
+            return false;
+        }
+        let mut matched = alloc::vec![false; ms_list.len()];
+        let mut updates: Vec<(usize, SpacemapRecord)> = Vec::new();
+        for snapshot in snapshots {
+            for record in snapshot.records {
+                let Some(idx) = ms_list.iter().position(|ms| {
+                    ms.vdev_id == record.vdev_id
+                        && ms.start == record.start
+                        && ms.size == record.size
+                        && ms.max_block == record.max_block
+                }) else {
+                    return false;
+                };
+                if matched[idx] {
+                    return false;
+                }
+                let words = (record.max_block as usize).div_ceil(64);
+                if record.bitmap.len() != words || ms_list[idx].bitmap.len() != words {
+                    return false;
+                }
+                matched[idx] = true;
+                updates.push((idx, record));
+            }
+        }
+        if !matched.iter().all(|&v| v) {
+            return false;
+        }
+        for (idx, record) in updates {
+            if !ms_list[idx].restore_bitmap(&record.bitmap, record.max_block) {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// 登记一个已过期的单块, 等待提交后回收.
+    pub fn defer_free_block(&self, bp: &EgfsBlockPointer) {
+        if bp.is_null() || bp.is_hole() {
+            return;
+        }
+        self.deferred_frees.lock().push(EgfsDeferredFree {
+            bp: *bp,
+            whole_tree: false,
+        });
+    }
+
+    /// 登记一棵已过期的整树, 等待提交后递归回收.
+    pub fn defer_free_tree(&self, root: &EgfsBlockPointer) {
+        if root.is_null() || root.is_hole() {
+            return;
+        }
+        self.deferred_frees.lock().push(EgfsDeferredFree {
+            bp: *root,
+            whole_tree: true,
+        });
+    }
+
+    /// 丢弃尚未回收的延迟释放队列 (例如回滚使旧根重新成为当前根时).
+    pub fn discard_deferred_frees(&self) {
+        self.deferred_frees.lock().clear();
+    }
+
+    /// 回收全部已登记的旧块/旧树; 仅在对应提交已落盘且无快照/克隆引用时调用.
+    pub fn release_deferred_frees(&self) -> usize {
+        let pending = {
+            let mut guard = self.deferred_frees.lock();
+            core::mem::take(&mut *guard)
+        };
+        let txg = self.current_txg();
+        let mut released = 0usize;
+        for item in pending {
+            if item.whole_tree {
+                released = released.saturating_add(
+                    crate::functions::fs::egfs::block_tree::free_bp_tree(self, &item.bp, txg),
+                );
+            } else {
+                self.free(&item.bp, txg);
+                released = released.saturating_add(1);
+            }
+        }
+        released
     }
 
     /// 冷恢复时按持久化水位占用首 vdev 中水位以下的块, 并更新内存水位.
@@ -483,20 +732,22 @@ impl EgfsSpa {
         let mut ms_list = self.metaslabs.lock();
         // 顺序优先选择编号最小的可用 metaslab, 使物理分配单调前进;
         // 配合持久化分配水位即可在冷恢复后从水位之后继续分配.
-        let mut best_vdev_id: u16 = 0;
-        let mut best_ms_idx: Option<usize> = None;
-        for (i, ms) in ms_list.iter().enumerate() {
-            if !ms.is_available() {
-                continue;
+        let mut selected: Option<(usize, u16, u64)> = None;
+        let candidates = ms_list.len();
+        for i in 0..candidates {
+            {
+                let ms = &ms_list[i];
+                if !ms.is_available() || ms.free_space.load(Ordering::Relaxed) < rounded {
+                    continue;
+                }
             }
-            if ms.free_space.load(Ordering::Relaxed) < rounded {
-                continue;
+            let vdev_id = ms_list[i].vdev_id;
+            if let Some(offset) = ms_list[i].alloc(rounded) {
+                selected = Some((i, vdev_id, offset));
+                break;
             }
-            best_vdev_id = ms.vdev_id;
-            best_ms_idx = Some(i);
-            break;
         }
-        let Some(ms_idx) = best_ms_idx else {
+        let Some((ms_idx, best_vdev_id, offset)) = selected else {
             let total_free: u64 = ms_list
                 .iter()
                 .map(|m| m.free_space.load(Ordering::Relaxed))
@@ -511,16 +762,7 @@ impl EgfsSpa {
             );
             return None;
         };
-        let Some(offset) = ms_list[ms_idx].alloc(rounded) else {
-            crate::slog_err!(
-                FS,
-                "[EGFS] ms alloc failed: ms={} free={} rounded={}",
-                ms_idx,
-                ms_list[ms_idx].free_space.load(Ordering::Relaxed),
-                rounded
-            );
-            return None;
-        };
+        let _ = ms_idx;
         drop(ms_list);
         self.alloc_watermark
             .fetch_max(offset.saturating_add(rounded), Ordering::AcqRel);

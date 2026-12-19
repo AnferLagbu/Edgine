@@ -70,7 +70,15 @@ impl EgfsMetaslab {
         let bitmap_len = (nblocks as usize).div_ceil(64);
         let mut bitmap = Vec::with_capacity(bitmap_len);
         bitmap.resize(bitmap_len, !0u64);
-        let free = size;
+        // 尾字中超出 max_block 的位清零, 使持久化位图与内存比较稳定一致.
+        let tail_bits = nblocks % 64;
+        if tail_bits != 0
+            && let Some(last) = bitmap.last_mut()
+        {
+            *last &= (1u64 << tail_bits) - 1;
+        }
+        let capacity = u64::from(nblocks) * HV_MS_BLOCK_SIZE;
+        let free = capacity;
         Self {
             id,
             vdev_id,
@@ -79,7 +87,7 @@ impl EgfsMetaslab {
             state: EgfsMsState::Active,
             allocated: AtomicU64::new(0),
             freed: AtomicU64::new(0),
-            space: AtomicU64::new(size),
+            space: AtomicU64::new(capacity),
             free_space: AtomicU64::new(free),
             bitmap,
             max_block: nblocks,
@@ -130,8 +138,10 @@ impl EgfsMetaslab {
             self.clear_bit(b);
         }
         let occupied = u64::from(blocks) * HV_MS_BLOCK_SIZE;
+        let free = self.free_space.load(Ordering::Relaxed);
         self.allocated.fetch_add(occupied, Ordering::Relaxed);
-        self.free_space.fetch_sub(occupied, Ordering::Relaxed);
+        self.free_space
+            .store(free.saturating_sub(occupied), Ordering::Relaxed);
         self.update_weight();
         if self.free_space.load(Ordering::Relaxed) == 0 {
             self.state = EgfsMsState::Full;
@@ -142,19 +152,80 @@ impl EgfsMetaslab {
     ///
     /// 越界的块标记会被忽略; `offset` 小于区间起点时按起点处理。
     pub fn free(&mut self, offset: u64, size: u64) {
-        let rel = offset.saturating_sub(self.start);
+        if size == 0 || offset < self.start {
+            return;
+        }
+        let end = self.start.saturating_add(self.size);
+        if offset >= end {
+            return;
+        }
+        let rel = offset - self.start;
         let start_block = crate::functions::intcast::low_u32_from_u64(rel / HV_MS_BLOCK_SIZE);
-        let nblocks = crate::functions::intcast::low_u32_from_u64(size.div_ceil(HV_MS_BLOCK_SIZE));
-        for b in start_block..start_block + nblocks {
-            if (b as usize) < self.max_block as usize {
+        let end_rel = offset.saturating_add(size).min(end) - self.start;
+        let end_block =
+            crate::functions::intcast::low_u32_from_u64(end_rel.div_ceil(HV_MS_BLOCK_SIZE))
+                .min(self.max_block);
+        let mut freed_blocks = 0u64;
+        for b in start_block..end_block {
+            if !self.get_bit(b) {
                 self.set_bit(b);
+                freed_blocks += 1;
             }
         }
-        self.freed
-            .fetch_add(u64::from(nblocks) * HV_MS_BLOCK_SIZE, Ordering::Relaxed);
-        self.free_space
-            .fetch_add(u64::from(nblocks) * HV_MS_BLOCK_SIZE, Ordering::Relaxed);
+        if freed_blocks == 0 {
+            return;
+        }
+        let freed_bytes = freed_blocks * HV_MS_BLOCK_SIZE;
+        self.freed.fetch_add(freed_bytes, Ordering::Relaxed);
+        let cap = u64::from(self.max_block) * HV_MS_BLOCK_SIZE;
+        let free = self
+            .free_space
+            .load(Ordering::Relaxed)
+            .saturating_add(freed_bytes)
+            .min(cap);
+        self.free_space.store(free, Ordering::Relaxed);
         self.update_weight();
+        self.sync();
+    }
+
+    /// 用持久化位图替换当前分配状态; 位图长度或块数不匹配返回 `false`.
+    ///
+    /// 成功后按位图重算空闲字节、权重与状态, 供冷挂载恢复精确的 spacemap.
+    pub fn restore_bitmap(&mut self, bitmap: &[u64], max_block: u32) -> bool {
+        if max_block != self.max_block || bitmap.len() != self.bitmap.len() {
+            return false;
+        }
+        let mut free_blocks = 0u64;
+        for (idx, mut word) in bitmap.iter().copied().enumerate() {
+            let base = idx * 64;
+            let remaining = (self.max_block as usize).saturating_sub(base);
+            if remaining < 64 {
+                let keep = remaining.min(64);
+                let mask = if keep == 64 {
+                    !0u64
+                } else if keep == 0 {
+                    0
+                } else {
+                    (1u64 << keep) - 1
+                };
+                word &= mask;
+            }
+            free_blocks += u64::from(word.count_ones());
+        }
+        self.bitmap.clear();
+        self.bitmap.extend_from_slice(bitmap);
+        // 清掉尾字越界位, 保证后续导出与比较稳定.
+        let tail_bits = self.max_block % 64;
+        if tail_bits != 0
+            && let Some(last) = self.bitmap.last_mut()
+        {
+            *last &= (1u64 << tail_bits) - 1;
+        }
+        let free = free_blocks * HV_MS_BLOCK_SIZE;
+        self.free_space.store(free, Ordering::Relaxed);
+        self.update_weight();
+        self.sync();
+        true
     }
 
     fn find_contiguous(&self, nblocks: u32) -> Option<u32> {

@@ -172,7 +172,11 @@ fn cow_update(
     txg: u64,
 ) -> Option<EgfsBlockPointer> {
     if level == 0 {
-        return write_leaf(spa, data, txg);
+        let new_leaf = write_leaf(spa, data, txg)?;
+        if let Some(old_bp) = old {
+            spa.defer_free_block(old_bp);
+        }
+        return Some(new_leaf);
     }
     let mut children = read_children(spa, old, level)?;
     let stride = capacity_blocks(level - 1);
@@ -184,7 +188,11 @@ fn cow_update(
     };
     let child_new = cow_update(spa, child_old, level - 1, logical % stride, data, txg)?;
     children[idx] = child_new;
-    write_indirect(spa, &children, level, txg)
+    let new_indirect = write_indirect(spa, &children, level, txg)?;
+    if let Some(old_bp) = old {
+        spa.defer_free_block(old_bp);
+    }
+    Some(new_indirect)
 }
 
 /// 将 `logical` 对应的 4 KiB 叶子块写入块树, 返回新的根块指针.
@@ -242,6 +250,30 @@ pub fn write_stream(spa: &EgfsSpa, bytes: &[u8], txg: u64) -> Option<EgfsBlockPo
         nodes = next;
     }
     nodes.first().copied()
+}
+
+/// 递归释放一棵不再被任何根引用的块树, 返回释放的块数.
+///
+/// 仅用于整棵树都已过期的场景 (旧元数据流、最后硬链接删除后的文件树);
+/// COW 路径上被替换的单个间接块不得按整树释放, 因为其兄弟子树仍被新树共享.
+pub fn free_bp_tree(spa: &EgfsSpa, root: &EgfsBlockPointer, txg: u64) -> usize {
+    fn walk(spa: &EgfsSpa, bp: &EgfsBlockPointer, depth: usize, txg: u64) -> usize {
+        if bp.is_null() || bp.is_hole() || depth > usize::from(HV_BTREE_MAX_LEVEL) + 1 {
+            return 0;
+        }
+        let mut freed = 0usize;
+        if bp.prop.level > 0
+            && bp.prop.level <= HV_BTREE_MAX_LEVEL
+            && let Some(children) = read_children(spa, Some(bp), bp.prop.level)
+        {
+            for child in &children {
+                freed = freed.saturating_add(walk(spa, child, depth + 1, txg));
+            }
+        }
+        spa.free(bp, txg);
+        freed.saturating_add(1)
+    }
+    walk(spa, root, 0, txg)
 }
 
 /// 读取由 [`write_stream`] 写出的完整字节流 (按 `len` 截断); 读取失败返回 `None`.

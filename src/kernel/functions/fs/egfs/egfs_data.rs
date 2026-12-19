@@ -378,6 +378,16 @@ impl EgfsData {
         vdev_cfg.partition_start = part_start;
         self.spa.add_vdev_with_device(vdev_cfg, device);
         self.mode.store(EgfsMode::Disk as u8, Ordering::Release);
+        let map_rc = self.spa.write_spacemaps_to_disk(1, 2);
+        if map_rc != 0 {
+            crate::slog_err!(
+                FS,
+                "[EGFS] FORMAT: 初始 spacemap 落盘失败 rc={}, 池不可持久化",
+                map_rc
+            );
+            self.spa.formatted.store(false, Ordering::Release);
+            return false;
+        }
         let rc = self.spa.write_uberblock_to_disk();
         if rc != 0 {
             crate::slog_err!(
@@ -446,9 +456,21 @@ impl EgfsData {
             *stored = ub;
         }
         self.spa.txg_current.store(ub.txg, Ordering::Release);
-        // 冷恢复时把已持久化的分配水位重新占用到 metaslab 位图, 防止后续
-        // COW 分配从低位重新开始覆盖仍然存活的数据块/元数据块.
-        self.spa.restore_alloc_watermark(ub.alloc_watermark);
+        // 优先用与 uberblock 同 txg 的持久 spacemap 精确恢复位图; 仅当盘上
+        // 旧格式没有 spacemap (或 ZIL 回放抬升了 txg 而快照缺失) 时回退水位模式.
+        let map_restored = self.spa.load_spacemaps_from_disk(ub.txg, ub.pool_guid);
+        if map_restored {
+            self.spa
+                .alloc_watermark
+                .store(ub.alloc_watermark, Ordering::Release);
+        } else {
+            self.spa.restore_alloc_watermark(ub.alloc_watermark);
+        }
+        self.finish_mount(&ub, replayed)
+    }
+
+    /// 完成挂载收尾: 恢复 txg/ZIL/数据集状态, 必要时持久化 ZIL 回放结果并置位就绪.
+    fn finish_mount(&self, ub: &EgfsUberblock, replayed: bool) -> bool {
         self.spa.formatted.store(true, Ordering::Release);
         self.spa.disk_present.store(true, Ordering::Release);
         self.mode.store(EgfsMode::Disk as u8, Ordering::Release);
@@ -483,12 +505,19 @@ impl EgfsData {
         }
         self.root_ds_id.store(0, Ordering::Release);
         self.current_dir.store(HV_DMU_OBJ_ROOT, Ordering::Release);
-        if replayed
-            && !self.is_read_only()
-            && self.is_disk_mode()
-            && self.spa.write_uberblock_to_disk() != 0
-        {
-            crate::slog_warn!(FS, "[EGFS] MOUNT: ZIL 回放结果落盘失败, 挂载继续");
+        if replayed && !self.is_read_only() && self.is_disk_mode() {
+            let post_seq = ub.txg.saturating_mul(2).saturating_add(1);
+            let map_rc = self.spa.write_spacemaps_to_disk(ub.txg, post_seq);
+            if map_rc != 0 {
+                crate::slog_warn!(
+                    FS,
+                    "[EGFS] MOUNT: ZIL 回放后 spacemap 落盘失败 rc={}, 挂载继续",
+                    map_rc
+                );
+            }
+            if self.spa.write_uberblock_to_disk() != 0 {
+                crate::slog_warn!(FS, "[EGFS] MOUNT: ZIL 回放结果落盘失败, 挂载继续");
+            }
         }
         self.dirty_bytes.store(0, Ordering::Release);
         self.mounted.store(true, Ordering::Release);
@@ -945,22 +974,37 @@ impl EgfsData {
         let Some(obj_id) = obj_id else {
             return KernelError::FileNotFound.as_i32();
         };
-        let obj = {
+        let mut obj = {
             let datasets = self.datasets.lock();
             match datasets[0].objset.get_obj(obj_id) {
                 Some(o) => o,
                 None => return KernelError::FileNotFound.as_i32(),
             }
         };
-        {
-            let datasets = self.datasets.lock();
-            if !datasets[0].unlink(name) {
-                return KernelError::Io.as_i32();
+        let free_tree = {
+            let mut datasets = self.datasets.lock();
+            let ds = &mut datasets[0];
+            if obj.link_count > 1 && obj.obj_type != EgfsObjType::Dir {
+                obj.link_count -= 1;
+                obj.dirty = true;
+                if !ds.objset.update_obj(&obj) {
+                    return KernelError::Io.as_i32();
+                }
+                if !ds.dir_zap.remove(name) {
+                    return KernelError::Io.as_i32();
+                }
+                false
+            } else {
+                if !ds.unlink(name) {
+                    return KernelError::Io.as_i32();
+                }
+                !obj.bp.is_null()
             }
-        }
+        };
         let txg = self.spa.current_txg();
-        if !obj.bp.is_null() {
-            self.spa.free(&obj.bp, txg);
+        if free_tree {
+            // 旧块树延迟到提交成功后再回收; 有快照/克隆引用时由 sync 保留队列.
+            self.spa.defer_free_tree(&obj.bp);
         }
         self.zil.add_record(EgfsZilRecord::new_remove(txg, 0, name));
         0
@@ -1479,42 +1523,92 @@ impl EgfsData {
             );
             return KernelError::Io.as_i32();
         }
+        let mut old_root_for_reclaim = EgfsBlockPointer::null();
         if self.is_disk_mode()
             && let Some(bp) = meta_bp
         {
-            let (old_txg, old_root, old_watermark, old_head, prev_off) = {
-                let ub = self.spa.uberblock.lock();
-                (
-                    ub.txg,
-                    ub.root_bp,
-                    ub.alloc_watermark,
-                    ub.zil_head_bp,
-                    ub.zil_head_bp.get_dva(0).map_or(0, |dva| dva.offset),
-                )
-            };
-            let Some(zbp) = self.write_zil_commit_block(txg, &bp, prev_off) else {
-                crate::slog_err!(FS, "[EGFS] sync: ZIL 提交块写入失败 (txg={})", txg);
+            let Some(old_root) = self.commit_pre_uberblock(txg, &bp) else {
                 return KernelError::Io.as_i32();
             };
-            // 中间 uberblock: 推进 txg 与 zil_head, 但根元数据仍指向旧版本;
-            // 若最终 uberblock 未落盘, 挂载可经 zil_head 找到提交记录并重放.
-            {
-                let mut ub = self.spa.uberblock.lock();
-                ub.txg = txg;
-                ub.zil_head_bp = zbp;
-            }
-            if self.spa.write_uberblock_to_disk() != 0 {
-                let mut ub = self.spa.uberblock.lock();
-                ub.txg = old_txg;
-                ub.root_bp = old_root;
-                ub.alloc_watermark = old_watermark;
-                ub.zil_head_bp = old_head;
-                drop(ub);
-                self.spa.txg_current.store(old_txg, Ordering::Release);
-                return KernelError::Io.as_i32();
-            }
-            *self.zil.log_bp.lock() = zbp;
+            old_root_for_reclaim = old_root;
         }
+        let rc = self.commit_final_uberblock(txg, meta_bp);
+        if rc == 0 {
+            self.zil.sync(txg);
+            self.dirty_bytes.store(0, Ordering::Release);
+            if self.is_disk_mode()
+                && let Some(bp) = meta_bp
+            {
+                self.reclaim_after_commit(bp, old_root_for_reclaim, txg);
+            }
+        } else if self.is_disk_mode() {
+            // 最终提交失败: 内存 uberblock 保持在中间态 (旧根 + 新 zil_head),
+            // 让下次挂载按 ZIL 重放恢复本次事务.
+            let mut ub = self.spa.uberblock.lock();
+            ub.alloc_watermark = self.spa.alloc_watermark();
+        }
+        {
+            let mut txg_guard = self.txg_group.lock();
+            if let Some(ref mut txg_group) = *txg_guard {
+                txg_group.transition();
+            }
+        }
+        self.spa.arc.flush_dirty();
+        rc
+    }
+
+    /// 写 ZIL 提交块与提交前 spacemap, 再写中间 uberblock; 失败时回滚内存状态.
+    fn commit_pre_uberblock(&self, txg: u64, bp: &EgfsBlockPointer) -> Option<EgfsBlockPointer> {
+        let (old_txg, old_root, old_watermark, old_head, prev_off) = {
+            let ub = self.spa.uberblock.lock();
+            (
+                ub.txg,
+                ub.root_bp,
+                ub.alloc_watermark,
+                ub.zil_head_bp,
+                ub.zil_head_bp.get_dva(0).map_or(0, |dva| dva.offset),
+            )
+        };
+        let Some(zbp) = self.write_zil_commit_block(txg, bp, prev_off) else {
+            crate::slog_err!(FS, "[EGFS] sync: ZIL 提交块写入失败 (txg={})", txg);
+            return None;
+        };
+        // 提交前 spacemap: 必须早于任何 txg=T 的 uberblock 落盘, 保证
+        // 中间态/ZIL 回放恢复出的新根所分配的块不会被当成空闲块复用.
+        let pre_seq = txg.saturating_mul(2);
+        let map_rc = self.spa.write_spacemaps_to_disk(txg, pre_seq);
+        if map_rc != 0 {
+            crate::slog_err!(
+                FS,
+                "[EGFS] sync: 提交前 spacemap 写入失败 (txg={}) rc={}",
+                txg,
+                map_rc
+            );
+            return None;
+        }
+        // 中间 uberblock: 推进 txg 与 zil_head, 但根元数据仍指向旧版本;
+        // 若最终 uberblock 未落盘, 挂载可经 zil_head 找到提交记录并重放.
+        {
+            let mut ub = self.spa.uberblock.lock();
+            ub.txg = txg;
+            ub.zil_head_bp = zbp;
+        }
+        if self.spa.write_uberblock_to_disk() != 0 {
+            let mut ub = self.spa.uberblock.lock();
+            ub.txg = old_txg;
+            ub.root_bp = old_root;
+            ub.alloc_watermark = old_watermark;
+            ub.zil_head_bp = old_head;
+            drop(ub);
+            self.spa.txg_current.store(old_txg, Ordering::Release);
+            return None;
+        }
+        *self.zil.log_bp.lock() = zbp;
+        Some(old_root)
+    }
+
+    /// 更新最终 uberblock 并落盘 (内存模式不写盘).
+    fn commit_final_uberblock(&self, txg: u64, meta_bp: Option<EgfsBlockPointer>) -> i32 {
         {
             let mut ub = self.spa.uberblock.lock();
             ub.txg = txg;
@@ -1524,35 +1618,39 @@ impl EgfsData {
                 ub.root_bp = bp;
             }
         }
-        let rc = if self.is_disk_mode() {
+        if self.is_disk_mode() {
             self.spa.write_uberblock_to_disk()
         } else {
             0
-        };
-        if rc == 0 {
-            self.zil.sync(txg);
-            self.dirty_bytes.store(0, Ordering::Release);
-            if self.is_disk_mode()
-                && let Some(bp) = meta_bp
-            {
-                let datasets = self.datasets.lock();
-                *datasets[0].root_bp.lock() = bp;
-            }
-        } else if self.is_disk_mode() {
-            // 最终提交失败: 内存 uberblock 保持在中间态 (旧根 + 新 zil_head),
-            // 让下次挂载按 ZIL 重放恢复本次事务.
-            let mut ub = self.spa.uberblock.lock();
-            ub.alloc_watermark = self.spa.alloc_watermark();
         }
-        let _ = rc;
+    }
+
+    /// 提交成功后切换当前根, 并在无快照/克隆引用时回收过期块并刷新 spacemap.
+    fn reclaim_after_commit(&self, bp: EgfsBlockPointer, old_root: EgfsBlockPointer, txg: u64) {
         {
-            let mut txg_guard = self.txg_group.lock();
-            if let Some(ref mut txg_group) = *txg_guard {
-                txg_group.transition();
+            let datasets = self.datasets.lock();
+            *datasets[0].root_bp.lock() = bp;
+        }
+        self.defer_old_metadata_root(&old_root);
+        let reclaimable = {
+            let datasets = self.datasets.lock();
+            datasets.len() == 1 && self.snap_mgr.list_snapshots(0).is_empty()
+        };
+        if reclaimable {
+            let released = self.spa.release_deferred_frees();
+            if released > 0 {
+                crate::slog_debug!(FS, "[EGFS] sync: 回收过期块 {} 个 (txg={})", released, txg);
+            }
+            let post_seq = txg.saturating_mul(2).saturating_add(1);
+            let map_rc = self.spa.write_spacemaps_to_disk(txg, post_seq);
+            if map_rc != 0 {
+                crate::slog_warn!(
+                    FS,
+                    "[EGFS] sync: 提交后 spacemap 更新失败 rc={} (下次同步重试)",
+                    map_rc
+                );
             }
         }
-        self.spa.arc.flush_dirty();
-        rc
     }
 
     /// 遍历当前 uberblock 可达的元数据、对象数据与快照块树并验证校验和.
@@ -2099,6 +2197,42 @@ impl EgfsData {
         }
         changed |= self.repair_snapshot_refcounts(&origin_counts);
         if changed { self.sync() } else { 0 }
+    }
+
+    /// 把已提交的旧根元数据块及其五条元数据流登记为延迟回收.
+    ///
+    /// 旧根可能仍被快照或克隆引用, 因此只入队, 是否真正释放由提交后的
+    /// 引用检查决定; 元数据流每次同步均整树重写, 不与新根共享子树.
+    fn defer_old_metadata_root(&self, old_root: &EgfsBlockPointer) {
+        if old_root.is_null() || old_root.is_hole() {
+            return;
+        }
+        let phys = usize::try_from(old_root.prop.physical_size).unwrap_or(0);
+        if phys == 0 || phys > HV_BTREE_BLOCK_BYTES {
+            return;
+        }
+        let mut meta = vec![0u8; phys];
+        if self.spa.read_bp(old_root, &mut meta) != 0
+            || meta.len() < 4
+            || &meta[..4] != HV_META_MAGIC_V2
+        {
+            return;
+        }
+        let Some(header) = EgfsMetadataHeaderV2::decode(&meta) else {
+            return;
+        };
+        self.spa.defer_free_block(old_root);
+        for bp in [
+            &header.obj_bp,
+            &header.dir_bp,
+            &header.xattr_bp,
+            &header.snap_bp,
+            &header.dataset_bp,
+        ] {
+            if !bp.is_null() && !bp.is_hole() {
+                self.spa.defer_free_tree(bp);
+            }
+        }
     }
 
     /// 序列化数据集元数据为块指针 (仅磁盘模式有效, 失败返回 `None`).
@@ -2934,6 +3068,9 @@ impl EgfsData {
                     .store(snap.used_space, Ordering::Release);
             }
             self.spa.arc.reset_entries();
+            // 回滚让快照旧根重新成为当前根: 先前登记的 COW 旧路径可能正被它引用,
+            // 无法仅凭引用计数判断, 保守丢弃队列 (宁可暂时泄漏也不得误释放).
+            self.spa.discard_deferred_frees();
             return self.sync();
         }
         let datasets = self.datasets.lock();
