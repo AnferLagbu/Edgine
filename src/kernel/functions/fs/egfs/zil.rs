@@ -41,6 +41,8 @@ pub enum EgfsZilRecordType {
     DedupRef = 12,
     /// 减少去重引用.
     DedupUnref = 13,
+    /// 元数据事务提交标记 (载荷保存根元数据块指针与分配水位).
+    Commit = 14,
 }
 
 #[derive(Debug, Clone)]
@@ -256,6 +258,38 @@ impl EgfsZilRecord {
             seq: 0,
         }
     }
+
+    /// 构造元数据提交记录: `name` 区保存根元数据块指针与提交后的分配水位.
+    #[must_use]
+    pub fn new_commit(txg: u64, meta_bp: &EgfsBlockPointer, alloc_watermark: u64) -> Self {
+        let mut name = [0u8; 128];
+        name[..EgfsBlockPointer::BYTES].copy_from_slice(meta_bp.as_bytes());
+        let wm_off = EgfsBlockPointer::BYTES;
+        name[wm_off..wm_off + 8].copy_from_slice(&alloc_watermark.to_le_bytes());
+        Self {
+            rec_type: EgfsZilRecordType::Commit,
+            txg,
+            obj_id: 0,
+            parent_obj: 0,
+            offset: 0,
+            size: 0,
+            name,
+            data_hash: [0; 4],
+            seq: 0,
+        }
+    }
+
+    /// 解码提交记录载荷, 返回 `(根元数据块指针, 分配水位)`.
+    #[must_use]
+    pub fn decode_commit(&self) -> Option<(EgfsBlockPointer, u64)> {
+        if self.rec_type != EgfsZilRecordType::Commit {
+            return None;
+        }
+        let bp = EgfsBlockPointer::from_bytes(&self.name[..EgfsBlockPointer::BYTES])?;
+        let wm_off = EgfsBlockPointer::BYTES;
+        let wm = u64::from_le_bytes(self.name[wm_off..wm_off + 8].try_into().ok()?);
+        Some((bp, wm))
+    }
 }
 
 /// ZIL 意图日志: 暂存未提交记录并在事务组提交时批量落盘.
@@ -364,6 +398,16 @@ impl EgfsZil {
         let committed = self.committed_seq.load(Ordering::Acquire);
         let current = self.current_seq.load(Ordering::Acquire);
         current > committed
+    }
+
+    /// 收集待提交记录副本并把事务组号统一标记为本次提交 `txg`.
+    #[must_use]
+    pub fn records_for_commit(&self, txg: u64) -> Vec<EgfsZilRecord> {
+        let mut records = self.records.lock().clone();
+        for record in &mut records {
+            record.txg = txg;
+        }
+        records
     }
 
     /// 当前待提交记录条数.

@@ -58,6 +58,8 @@ pub struct EgfsUberblock {
     pub txg: u64,
     /// 指向对象集根块树的块指针.
     pub root_bp: EgfsBlockPointer,
+    /// 最近一次写入的 ZIL 提交块指针 (空表示无).
+    pub zil_head_bp: EgfsBlockPointer,
     /// 写入该 uberblock 的时间戳 (秒).
     pub timestamp: u64,
     /// 根数据集对象号.
@@ -85,6 +87,7 @@ impl EgfsUberblock {
         Self {
             txg: 0,
             root_bp: EgfsBlockPointer::null(),
+            zil_head_bp: EgfsBlockPointer::null(),
             timestamp: 0,
             root_dataset_obj: 0,
             pool_guid: 0,
@@ -138,6 +141,8 @@ impl EgfsUberblock {
         off += 8;
         let root_bp = EgfsBlockPointer::from_bytes(&bytes[off..off + EgfsBlockPointer::BYTES])?;
         off += EgfsBlockPointer::BYTES;
+        let zil_head_bp = EgfsBlockPointer::from_bytes(&bytes[off..off + EgfsBlockPointer::BYTES])?;
+        off += EgfsBlockPointer::BYTES;
         let timestamp = u64::from_le_bytes(bytes[off..off + 8].try_into().ok()?);
         off += 8;
         let root_dataset_obj = u64::from_le_bytes(bytes[off..off + 8].try_into().ok()?);
@@ -159,6 +164,7 @@ impl EgfsUberblock {
         Some(Self {
             txg,
             root_bp,
+            zil_head_bp,
             timestamp,
             root_dataset_obj,
             pool_guid,
@@ -711,14 +717,14 @@ impl EgfsSpa {
     /// 成功返回 0; uberblock 无效或扇区写失败时返回错误码并打印诊断,
     /// 且**不**推进 `last_sync_time` (避免失败被读成"已同步").
     pub fn write_uberblock_to_disk(&self) -> i32 {
-        let ub = self.uberblock.lock();
+        let mut ub = self.uberblock.lock();
         if !ub.is_valid() {
             crate::slog_err!(FS, "[EGFS] uberblock 落盘失败: magic 无效 (池未初始化)");
             return KernelError::NotInitialized.as_i32();
         }
-        let mut copy = *ub;
+        ub.compute_checksum();
+        let copy = *ub;
         drop(ub);
-        copy.compute_checksum();
         let ub_bytes = copy.as_bytes();
         let ub_sector =
             crate::functions::intcast::low_u32_from_u64(self.txg_current.load(Ordering::Relaxed))
@@ -758,10 +764,13 @@ impl EgfsSpa {
         0
     }
 
-    /// 从最新槽位向前扫描, 返回首个 magic 与校验和均有效的 uberblock.
+    /// 从全部槽位中扫描, 返回 magic 与校验和均有效且 txg 最大的 uberblock.
+    ///
+    /// 环形槽位回绕后高编号槽位可能是旧事务组, 不能简单取首个有效槽位.
     pub fn read_uberblock_from_disk(&self) -> Option<EgfsUberblock> {
-        for i in (0..crate::functions::intcast::low_u32_from_usize(HV_UBERBLOCK_COUNT)).rev() {
-            let sector = HV_UBERBLOCK_SECTOR + i;
+        let mut best: Option<EgfsUberblock> = None;
+        for i in 0..HV_UBERBLOCK_COUNT {
+            let sector = HV_UBERBLOCK_SECTOR + crate::functions::intcast::low_u32_from_usize(i);
             let mut sector_buf = [0u8; 512];
             if self.read_sector(sector, &mut sector_buf) != 0 {
                 continue;
@@ -769,11 +778,11 @@ impl EgfsSpa {
             let Some(ub) = EgfsUberblock::from_bytes_unaligned(&sector_buf) else {
                 continue;
             };
-            if ub.is_valid() && ub.verify_checksum() {
-                return Some(ub);
+            if ub.is_valid() && ub.verify_checksum() && best.is_none_or(|prev| ub.txg >= prev.txg) {
+                best = Some(ub);
             }
         }
-        None
+        best
     }
 
     /// 把当前 uberblock 同步落盘, 返回底层错误码 (0 表示成功).
@@ -855,6 +864,7 @@ mod tests {
         let mut ub = EgfsUberblock {
             txg: 1,
             root_bp: EgfsBlockPointer::null(),
+            zil_head_bp: EgfsBlockPointer::null(),
             timestamp: 100,
             root_dataset_obj: 0,
             pool_guid: 0xABCD,

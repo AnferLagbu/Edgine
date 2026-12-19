@@ -94,6 +94,7 @@ fn write_indirect(
         txg,
     )?;
     bp.prop.level = level;
+    bp.compute_checksum(&buf);
     if spa.write_bp(&bp, &buf) != 0 {
         spa.free(&bp, txg);
         return None;
@@ -106,7 +107,7 @@ fn write_leaf(spa: &EgfsSpa, data: &[u8], txg: u64) -> Option<EgfsBlockPointer> 
     if data.len() != HV_BTREE_BLOCK_BYTES {
         return None;
     }
-    let Some(bp) = spa.allocate(
+    let Some(mut bp) = spa.allocate(
         HV_BTREE_BLOCK_BYTES as u64,
         EgfsCksumType::Fletcher4,
         EgfsCompType::Off,
@@ -115,6 +116,7 @@ fn write_leaf(spa: &EgfsSpa, data: &[u8], txg: u64) -> Option<EgfsBlockPointer> 
         crate::slog_err!(FS, "[EGFS] block_tree: leaf allocate failed");
         return None;
     };
+    bp.compute_checksum(data);
     let rc = spa.write_bp(&bp, data);
     if rc != 0 {
         spa.free(&bp, txg);

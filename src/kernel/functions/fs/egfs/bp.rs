@@ -1,5 +1,6 @@
 #![deny(unsafe_code)]
 #![deny(missing_docs)]
+use crate::functions::fs::egfs::checksum::EgfsChecksum;
 /// 块指针中可容纳的 DVA 槽位数 (即镜像副本数上限).
 pub const HV_DVA_MAX: usize = 2;
 /// 块指针校验和的字节数 (4 个 64 位字).
@@ -337,6 +338,20 @@ impl EgfsBlockPointer {
     #[must_use]
     pub fn as_bytes(&self) -> &[u8] {
         zerocopy::IntoBytes::as_bytes(self)
+    }
+
+    /// 按块属性中的校验算法计算 `data` 的校验和并写入块指针.
+    pub fn compute_checksum(&mut self, data: &[u8]) {
+        self.checksum = EgfsChecksum::compute(self.prop.cksum_type(), data).value;
+    }
+
+    /// 按块属性中的校验算法校验 `data` 与块指针保存的校验和是否一致.
+    #[must_use]
+    pub fn verify_checksum(&self, data: &[u8]) -> bool {
+        if self.prop.cksum_type() == EgfsCksumType::Off {
+            return true;
+        }
+        EgfsChecksum::compute(self.prop.cksum_type(), data).value == self.checksum
     }
 
     /// E6-6: safe 反序列化, 手动构建替代 unsafe `copy_nonoverlapping`

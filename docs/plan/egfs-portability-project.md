@@ -179,7 +179,7 @@
 ---
 
 ### E3：ZIL 写入、挂载回放、fsck/scrub
-**状态**：[]（已启动，按 M 轨与 E 工作包顺序推进）
+**状态**：[~]（阶段一已完成：ZIL 写盘与挂载回放、块校验和、在线 scrub/fsck API 与主机测试；离线工具/repair 与掉电矩阵待补）
 
 **目标**：把 `zil_persist.rs` 从“有布局、无调用者”变成真正的 WAL；补崩溃恢复。
 
@@ -209,6 +209,16 @@
 - `fsck` 对构造的目录/快照引用不一致能检测；`--repair` 后复检干净。
 
 **出口**：掉电后能回放；`fsck`/`scrub` 可用；不再出现“WAL 写了但没人重放”。
+
+### E3 阶段性完成记录
+
+- `zil.rs` / `zil_persist.rs`：记录类型 14 `Commit` 携带根元数据 BP 与分配水位；支持带 `next_block` 的 block 序列化与 `read_zil_block` 校验解析；对外暴露单块容量常量。
+- `spa.rs`：`EgfsUberblock` 增加 `zil_head_bp`；`read_uberblock_from_disk` 改为扫描全部 128 槽位取最高有效 txg；`write_uberblock_to_disk` 同步维护内存校验和。
+- `egfs_data.rs`：`sync()` 写 `Commit` ZIL block 与中间/最终两步 uberblock；`mount_on_device` 从 `zil_head_bp` 链式扫描并回放未提交提交记录，成功后落盘 uberblock；坏 ZIL block 停止回放并回退旧根。
+- 块校验和：`EgfsBlockPointer::compute_checksum/verify_checksum`；块树叶子/间接块、元数据根块与 ZIL block 写入时计算 Fletcher4 校验和。
+- `scrub.rs`：新增 `EgfsScrubReport` / `EgfsFsckReport` 与块树递归校验遍历；`Egfs::scrub()`、`Egfs::fsck()` 遍历根元数据、对象数据、快照/克隆块树并报告坏块。
+- 测试：新增 `host-tests/tests/egfs_e3_test.rs` 三项（最终 uberblock 丢失时 ZIL 回放与幂等重挂、坏 ZIL 块回退旧根、Commit 记录序列化 roundtrip、干净/篡改数据块下的 scrub/fsck 报告）。
+- 待补：`tools/egfs-fsck` / `tools/egfs-scrub` 离线 CLI、`--repair` 前元数据快照、引用计数/孤儿块修复、`FileVdev` failpoint 与 1000 随机掉电点。
 
 ---
 

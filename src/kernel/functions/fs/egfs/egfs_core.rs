@@ -8,6 +8,7 @@
 use super::egfs_data::EgfsData;
 use super::portable::block::EgfsBlockDevice;
 use super::portable::error::EgfsError;
+use super::scrub::{EgfsFsckReport, EgfsScrubReport};
 use crate::functions::fs::KernelError;
 use alloc::sync::Arc;
 
@@ -166,6 +167,18 @@ impl Egfs {
     #[must_use]
     pub fn is_legacy_v1(&self) -> bool {
         self.data.is_legacy_v1()
+    }
+
+    /// 扫描当前池可达块树并返回 scrub 报告.
+    #[must_use]
+    pub fn scrub(&self) -> EgfsScrubReport {
+        self.data.scrub_disk()
+    }
+
+    /// 执行在线一致性检查并返回 fsck 报告.
+    #[must_use]
+    pub fn fsck(&self) -> EgfsFsckReport {
+        self.data.fsck_disk()
     }
 
     /// 创建快照并返回快照 ID.

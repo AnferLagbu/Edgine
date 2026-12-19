@@ -51,7 +51,7 @@
 | 快照只在内存 | `snapshot.rs` 的 `snapshots: Mutex<Vec<EgfsSnapshot>>`；`egfs_data.rs` 的 `snap_mgr` 没有序列化/反序列化路径 | 重启后快照全丢，无法作为持久文件系统能力 |
 | 文件块索引未实现 | `EgfsDmuObject.bp` 只有单个根；`EgfsBlockPointer.level` 定义但未被遍历；`write()` 每次 `cow_bp(new_bp)` 直接替换根 | 多块文件会丢前一块；当前只能算“单块文件 + 大 size 字段”，不是可用文件系统 |
 | 元数据格式缺版本/特性位 | `encode_metadata` 的 `HVM1` 只有 4 字节 magic + 计数 + `next_obj_id`；没有 format version、feature flags、endianness 标记 | 无法安全演进，也无法让 Linux 适配器判断兼容性 |
-| ZIL 未接线 | `zil_persist.rs` 有 block/record 布局与 CRC，但 `rg zil_persist` 在内核侧零调用者；`mount_drive` 只 `zil.init()`，不重放 | 掉电后可能停在半写状态；`fsck` 也没有可依赖的 WAL |
+| ZIL 已接线（E3 阶段一） | 提交路径写 ZIL block 并把 `zil_head_bp` 写入 uberblock；挂载扫描最高 txg 槽位并经 `zil_head_bp` 回放未提交提交记录 | 坏 ZIL block 拒绝并回退旧根；fsck/scrub 离线工具、修复与掉电矩阵仍待补齐 |
 | xattr 不可逆 | `sgeg-design.md` 已记录：`setxattr` 只接受 4 个名字槽位，值压成 `u64` 哈希存 `data_hash`，`getxattr` 返回哈希 | 不符合可移植 POSIX xattr 语义；Linux 侧无法互操作 |
 | 控制面是私有 syscall | `EG_SNAPSHOT_*` 895–898 走 `types.rs` / dispatch / 用户库 | 外部 Linux 程序无法使用；EGFS 离开 Edgine 就没有快照入口 |
 | 热插拔/FREG 耦合 | `egfs.rs` 热插拔监听直接 `get_egfs()`；`egfs_data.rs` `init()` 注册 FREG recovery domain | 这些应留在 Edgine 适配器；核心不应知道热插拔或 FREG |
@@ -188,10 +188,11 @@ impl Egfs {
 ### 4.5 ZIL
 
 - 复用 `zil_persist.rs` 的 4 KiB block：64B header + 256B record + trailer；block CRC 覆盖 record 区。
-- v2 记录增加 `seq` 与 `txg` 的显式排序；记录类型保持现有 1..=13。
-- `zil_head_bp` 指向最近一个有效 block；block 内 `next_block` 形成链；回放从 head 向后扫描，遇到 magic/CRC 失败即停。
-- 只回放 `txg > uberblock.txg` 的记录；`txg <= uberblock.txg` 的已进入根元数据，跳过。
-- 回放必须幂等：记录描述“结果状态”，不是“操作过程”；重复回放同一记录不产生第二次副作用。ext4 fast commit 的幂等性原则可借鉴。
+- 记录增加 `seq` 与 `txg` 的显式排序；业务记录类型保持 1..=13，新增类型 14 `Commit` 保存根元数据块指针与提交后的分配水位。
+- `zil_head_bp` 指向最近一个有效 block；block 内 `next_block` 保存上一 ZIL block 的 DVA 偏移；回放从 head 向旧块扫描，遇到 magic/CRC 失败即停。
+- 提交顺序：写元数据流块 → 写 `Commit` ZIL block → 写中间 uberblock（推进 txg 与 `zil_head_bp`，根仍指向旧版本）→ 写最终 uberblock（根指向新版本）。最终写失败或掉电时，挂载从 `zil_head_bp` 找到 `Commit` 记录并恢复新根。
+- 回放只接受 `txg >= uberblock.txg` 且（`txg > uberblock.txg` 或根指针不同）的 `Commit` 记录；记录描述“结果状态”，重复回放同一记录不会产生第二次副作用。回放成功后挂载会重新落盘 uberblock 完成提交。
+- 坏 ZIL block 或 CRC 失败时停止回放并回退到当前 uberblock 的旧根，不静默应用半截日志。
 
 ### 4.6 索引结构
 
@@ -305,22 +306,21 @@ struct egfs_snapshot_list {
 
 ### 7.1 提交顺序
 
-1. 写数据块（COW 到新位置）。
-2. 写元数据块（对象表、目录、快照表、xattr）。
-3. 追加 ZIL 记录并写盘。
-4. `flush` 设备。
-5. 写 uberblock 到下一个环形槽。
-6. `flush` 设备；返回成功。
+1. 写数据块与元数据流块（COW 到新位置，块指针记录校验和）。
+2. 写含 `Commit` 记录的 ZIL block。
+3. `flush` 设备。
+4. 写中间 uberblock（推进 txg 与 `zil_head_bp`，根仍为旧版本）并 `flush`。
+5. 写最终 uberblock（根指向新版本）并 `flush`；返回成功。
 
-任何一步失败：uberblock 不推进，旧根仍有效；未提交的 COW 块在 `fsck` 中回收。
+任何一步失败：最终 uberblock 不推进时，中间 uberblock + ZIL `Commit` 记录仍可在挂载时恢复本次事务；坏 ZIL 则回退旧根。未提交的 COW 块留待 fsck/空间回收处理。
 
 ### 7.2 挂载回放
 
-1. 扫描 uberblock 环，选最高有效 txg。
-2. 读 `zil_head_bp`，链式扫描有效 ZIL block。
-3. 校验 block CRC、记录 CRC、`seq` 单调性、`txg` 范围。
-4. 按 `seq` 回放 `txg > uberblock.txg` 的记录；重复记录跳过。
-5. 回放完成后提交新 uberblock，推进 `zil_head`；失败则拒绝挂载或只读挂载。
+1. 扫描 uberblock 全部 128 个槽位，选最高有效 txg（环形回绕后高槽位可能是旧事务组）。
+2. 读 `zil_head_bp`，经 `next_block` 向旧块扫描有效 ZIL block。
+3. 校验 block CRC、`txg` 范围与 `Commit` 记录载荷。
+4. 命中未提交 `Commit` 时恢复根指针与分配水位，重复记录不产生额外副作用；无命中则保持当前根。
+5. 回放完成后重新落盘 uberblock 完成提交；坏 ZIL block 停止回放并回退旧根。
 
 ### 7.3 fsck / scrub
 

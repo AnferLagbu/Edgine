@@ -59,7 +59,7 @@ pub enum EgfsZilPersistError {
         /// 现场计算得到的校验和
         computed: u32,
     },
-    /// record 类型字段不在 enum 范围内 (1..=13)
+    /// record 类型字段不在 enum 范围内 (1..=14)
     UnknownRecordType(u8),
     /// header / trailer magic 或 version 异常
     InvalidBlock,
@@ -84,7 +84,8 @@ const ZIL_BLOCK_SIZE: usize = crate::functions::intcast::usize_from_u64(HV_POOL_
 const ZIL_HEADER_SIZE: usize = 64;
 const ZIL_TRAILER_SIZE: usize = 8;
 const ZIL_RECORD_DISK_SIZE: usize = 256;
-const ZIL_MAX_RECORDS_PER_BLOCK: usize =
+/// 单个 ZIL block 可容纳的记录条数上限.
+pub const ZIL_RECORD_CAPACITY: usize =
     (ZIL_BLOCK_SIZE - ZIL_HEADER_SIZE - ZIL_TRAILER_SIZE) / ZIL_RECORD_DISK_SIZE;
 
 /// 每条记录实际写入磁盘的字节布局:
@@ -160,9 +161,7 @@ impl ZilBlockHeader {
             txg,
             seq_start,
             record_count: 0,
-            record_capacity: crate::functions::intcast::low_u16_from_usize(
-                ZIL_MAX_RECORDS_PER_BLOCK,
-            ),
+            record_capacity: crate::functions::intcast::low_u16_from_usize(ZIL_RECORD_CAPACITY),
             total_size: crate::functions::intcast::low_u32_from_usize(ZIL_BLOCK_SIZE),
             header_checksum: 0,
             data_checksum: 0,
@@ -377,6 +376,7 @@ fn try_deserialize_record(buf: &[u8]) -> Result<EgfsZilRecord, EgfsZilPersistErr
         11 => super::zil::EgfsZilRecordType::Symlink,
         12 => super::zil::EgfsZilRecordType::DedupRef,
         13 => super::zil::EgfsZilRecordType::DedupUnref,
+        14 => super::zil::EgfsZilRecordType::Commit,
         other => return Err(EgfsZilPersistError::UnknownRecordType(other)),
     };
 
@@ -412,36 +412,39 @@ impl EgfsZilPersist {
 
     /// 将 ZIL 记录序列化为单个磁盘 block (空 ZIL 返回 `None`)
     pub fn serialize_zil_to_block(zil: &EgfsZil, txg: u64) -> Option<Vec<u8>> {
-        let records = zil.records.lock();
+        let records = zil.records.lock().clone();
+        Self::serialize_records_to_block(&records, txg, 0)
+    }
+
+    /// 将给定记录切片序列化为磁盘 block, 并写入上一块偏移 (`next_block`).
+    ///
+    /// 记录条数超过单块容量时截断到容量上限; 空切片返回 `None`.
+    #[must_use]
+    pub fn serialize_records_to_block(
+        records: &[EgfsZilRecord],
+        txg: u64,
+        next_block: u64,
+    ) -> Option<Vec<u8>> {
         if records.is_empty() {
             return None;
         }
 
-        let count = records.len().min(ZIL_MAX_RECORDS_PER_BLOCK);
+        let count = records.len().min(ZIL_RECORD_CAPACITY);
         let mut block = vec![0u8; ZIL_BLOCK_SIZE];
 
         let mut header = ZilBlockHeader::new(txg, records[0].seq);
         header.record_count = crate::functions::intcast::low_u16_from_usize(count);
+        header.next_block = next_block;
         header.compute_header_checksum();
 
         let header_bytes = header.as_bytes();
         block[..ZIL_HEADER_SIZE].copy_from_slice(header_bytes);
 
         let record_area = ZIL_HEADER_SIZE;
-        for i in 0..count {
+        for (i, record) in records.iter().take(count).enumerate() {
             let offset = record_area + i * ZIL_RECORD_DISK_SIZE;
-            serialize_record(
-                &records[i],
-                &mut block[offset..offset + ZIL_RECORD_DISK_SIZE],
-            );
+            serialize_record(record, &mut block[offset..offset + ZIL_RECORD_DISK_SIZE]);
         }
-
-        // J-04 (2026-09-08, G-09 长期最优): 块级单一校验 — 不再写入 data_checksum
-        // (保持 0). 历史: B08-14 曾在此处计算 data_checksum 并二次重算
-        // header_checksum (data_checksum 参与 header CRC). 现 block CRC (trailer)
-        // 已完整覆盖 header + record 区, data CRC 为结构性冗余 (record ⊆ data ⊆
-        // block 三层收敛为块级单一校验, ZFS 语义), 移除序列化侧计算后
-        // header_checksum 仅需计算一次 (data_checksum 恒 0, 无二次重算需求).
 
         let trailer_offset = ZIL_BLOCK_SIZE - ZIL_TRAILER_SIZE;
         let trailer = ZilBlockTrailer::new();
@@ -454,47 +457,33 @@ impl EgfsZilPersist {
         Some(block)
     }
 
-    /// 从磁盘 block 回放 ZIL 记录 (块校验失败时返回空 vec, 按 `seq` 升序)
-    pub fn deserialize_zil_from_block(block: &[u8]) -> Vec<EgfsZilRecord> {
-        let mut records = Vec::new();
-
+    /// 校验并解析一个完整的 ZIL block, 返回 `(block 头, 按 seq 排序的记录)`.
+    ///
+    /// 截断、magic/版本/头 CRC/尾 CRC 任一失败返回 `None`.
+    #[must_use]
+    pub fn read_zil_block(block: &[u8]) -> Option<(ZilBlockHeader, Vec<EgfsZilRecord>)> {
         if block.len() < ZIL_BLOCK_SIZE {
-            return records;
+            return None;
         }
-
-        let Some(header) = ZilBlockHeader::from_block(block) else {
-            return records;
-        };
-
+        let header = ZilBlockHeader::from_block(block)?;
         if !header.is_valid() || !header.verify_header() {
-            return records;
+            return None;
         }
-
         let trailer_offset = ZIL_BLOCK_SIZE - ZIL_TRAILER_SIZE;
-        let tail_magic_raw = block[trailer_offset..trailer_offset + 4]
-            .try_into()
-            .ok()
-            .map(u32::from_le_bytes);
-        let block_checksum_raw = block[trailer_offset + 4..trailer_offset + 8]
-            .try_into()
-            .ok()
-            .map(u32::from_le_bytes);
-        let (Some(tail_magic), Some(block_checksum)) = (tail_magic_raw, block_checksum_raw) else {
-            return records;
-        };
+        let tail_magic =
+            u32::from_le_bytes(block[trailer_offset..trailer_offset + 4].try_into().ok()?);
+        let block_checksum = u32::from_le_bytes(
+            block[trailer_offset + 4..trailer_offset + 8]
+                .try_into()
+                .ok()?,
+        );
         let trailer = ZilBlockTrailer {
             tail_magic,
             block_checksum,
         };
-
         if !trailer.is_valid() {
-            return records;
+            return None;
         }
-
-        // J-04 (2026-09-08, G-09 长期最优): 块级单一校验 — block CRC 是唯一完整性
-        // 防线 (覆盖 header + record 区). 失败时 klog 记录期望 vs 实际 CRC (硬件
-        // bit rot 可诊断). 数据完整性: 原 data CRC (header.data_checksum) 已被
-        // block CRC 完全覆盖 (record ⊆ data ⊆ block 三层结构性冗余收敛), 移除.
         let computed = crc32_checksum(&block[..ZIL_BLOCK_SIZE - ZIL_TRAILER_SIZE]);
         if computed != trailer.block_checksum {
             crate::slog_warn!(
@@ -504,27 +493,26 @@ impl EgfsZilPersist {
                 computed,
                 ZIL_BLOCK_SIZE - ZIL_TRAILER_SIZE
             );
-            return records;
+            return None;
         }
-
         let record_area = ZIL_HEADER_SIZE;
+        let mut records = Vec::new();
         for i in 0..header.record_count as usize {
             let offset = record_area + i * ZIL_RECORD_DISK_SIZE;
-            // J-04 (2026-09-08, G-09 长期最优): 删除 record 级容错死代码 — block CRC
-            // 通过后 record 解析必成功 (record CRC ⊆ block CRC 覆盖范围, 数学上不可达).
-            // Err 为不可达防御: 若发生说明块级校验有盲区, 整个 block 拒绝 (损坏块
-            // 拒绝契约), 而非静默跳过单条制造半持久化错觉.
             let Ok(record) = try_deserialize_record(&block[offset..offset + ZIL_RECORD_DISK_SIZE])
             else {
-                #[cfg(debug_assertions)]
-                crate::slog_warn!(FS, "ZIL 回放: record 解析失败 (index={}), 整块拒绝", i);
-                return Vec::new();
+                return None;
             };
             records.push(record);
         }
-
         records.sort_by_key(|r| r.seq);
-        records
+        Some((header, records))
+    }
+
+    /// 从磁盘 block 回放 ZIL 记录 (块校验失败时返回空 vec, 按 `seq` 升序)
+    #[must_use]
+    pub fn deserialize_zil_from_block(block: &[u8]) -> Vec<EgfsZilRecord> {
+        Self::read_zil_block(block).map_or_default(|(_, records)| records)
     }
 
     /// 标记已写入过 ZIL block (`Release` 语义)

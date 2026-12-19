@@ -46,6 +46,8 @@ pub mod metaslab;
 pub mod portable;
 /// RAID-Z 级别的数据/校验分条布局与重建.
 pub mod raidz;
+/// 块树完整性校验与 scrub/fsck 报告.
+pub mod scrub;
 /// 快照的创建、查询与销毁.
 pub mod snapshot;
 /// 存储池抽象 (SPA): 配置、vdev 与事务组的聚合.

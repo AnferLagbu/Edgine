@@ -4,7 +4,7 @@
 use crate::functions::fs::KernelError;
 use crate::functions::fs::egfs::arc::{EgfsArcBufType, EgfsArcKey};
 use crate::functions::fs::egfs::block_tree::{self, HV_BTREE_BLOCK_BYTES};
-use crate::functions::fs::egfs::bp::{EgfsBlockPointer, EgfsCksumType, EgfsCompType};
+use crate::functions::fs::egfs::bp::{EgfsBlockPointer, EgfsCksumType, EgfsCompType, EgfsDva};
 use crate::functions::fs::egfs::dataset::{EgfsDataset, HV_DS_MAX_DATASETS};
 use crate::functions::fs::egfs::dmu::{EgfsDmuObject, EgfsObjType, HV_DMU_OBJ_ROOT};
 use crate::functions::fs::egfs::metadata::{
@@ -12,11 +12,13 @@ use crate::functions::fs::egfs::metadata::{
     HV_META_MAGIC_V2, decode_clone_datasets, encode_clone_datasets,
 };
 use crate::functions::fs::egfs::portable::block::EgfsBlockDevice;
+use crate::functions::fs::egfs::scrub::{EgfsFsckReport, EgfsScrubReport, verify_bp_tree};
 use crate::functions::fs::egfs::snapshot::{EgfsSnapshot, EgfsSnapshotError, EgfsSnapshotManager};
-use crate::functions::fs::egfs::spa::{EgfsPoolState, EgfsSpa, HV_POOL_BLOCK_SIZE};
+use crate::functions::fs::egfs::spa::{EgfsPoolState, EgfsSpa, EgfsUberblock, HV_POOL_BLOCK_SIZE};
 use crate::functions::fs::egfs::txg::EgfsTxgGroup;
 use crate::functions::fs::egfs::zap::EgfsZap;
-use crate::functions::fs::egfs::zil::{EgfsZil, EgfsZilRecord};
+use crate::functions::fs::egfs::zil::{EgfsZil, EgfsZilRecord, HV_ZIL_BLOCK_SIZE};
+use crate::functions::fs::egfs::zil_persist::{EgfsZilPersist, ZIL_RECORD_CAPACITY};
 use crate::functions::sync::irq_lock::IrqSpinLock as Mutex;
 use alloc::sync::Arc;
 use alloc::vec;
@@ -302,10 +304,18 @@ impl EgfsData {
             "[EGFS] MOUNT: Reading uberblock from disk (partition @LBA {})...",
             part_start
         );
-        let Some(ub) = self.spa.read_uberblock_from_disk() else {
+        let Some(mut ub) = self.spa.read_uberblock_from_disk() else {
             crate::slog_warn!(FS, "[EGFS] MOUNT: No valid uberblock found");
             return false;
         };
+        let replayed = self.replay_zil_commit(&mut ub);
+        if replayed {
+            crate::slog_info!(
+                FS,
+                "[EGFS] MOUNT: ZIL 回放恢复 txg={}, root_bp!=null",
+                ub.txg
+            );
+        }
         crate::slog_info!(FS, "[EGFS] MOUNT: Valid uberblock found (txg={})", ub.txg);
         {
             let mut stored = self.spa.uberblock.lock();
@@ -325,6 +335,7 @@ impl EgfsData {
             *txg_guard = Some(txg_group);
         }
         self.zil.init();
+        *self.zil.log_bp.lock() = ub.zil_head_bp;
         self.snap_mgr.reset();
         {
             let mut datasets = self.datasets.lock();
@@ -348,6 +359,13 @@ impl EgfsData {
         }
         self.root_ds_id.store(0, Ordering::Release);
         self.current_dir.store(HV_DMU_OBJ_ROOT, Ordering::Release);
+        if replayed
+            && !self.is_read_only()
+            && self.is_disk_mode()
+            && self.spa.write_uberblock_to_disk() != 0
+        {
+            crate::slog_warn!(FS, "[EGFS] MOUNT: ZIL 回放结果落盘失败, 挂载继续");
+        }
         self.mounted.store(true, Ordering::Release);
         self.initialized.store(true, Ordering::Release);
         self.spa
@@ -359,6 +377,59 @@ impl EgfsData {
             self.spa.config.lock().guid
         );
         true
+    }
+
+    /// 挂载时从 uberblock 的 ZIL head 链寻找未提交的元数据提交记录并恢复根指针.
+    fn replay_zil_commit(&self, ub: &mut EgfsUberblock) -> bool {
+        let Some(head_dva) = ub.zil_head_bp.get_dva(0).copied() else {
+            return false;
+        };
+        let mut cur_off = head_dva.offset;
+        for _ in 0..64 {
+            let mut tmp = EgfsBlockPointer::null();
+            tmp.set_dva(
+                0,
+                EgfsDva::new(
+                    head_dva.vdev_id,
+                    cur_off,
+                    crate::functions::intcast::low_u32_from_usize(HV_ZIL_BLOCK_SIZE),
+                ),
+            );
+            let mut buf = vec![0u8; HV_ZIL_BLOCK_SIZE];
+            if self.spa.read_bp(&tmp, &mut buf) != 0 {
+                break;
+            }
+            let Some((header, records)) = EgfsZilPersist::read_zil_block(&buf) else {
+                break;
+            };
+            if header.txg < ub.txg {
+                break;
+            }
+            let mut found = None;
+            for record in &records {
+                if record.txg < ub.txg {
+                    continue;
+                }
+                if let Some((bp, watermark)) = record.decode_commit()
+                    && !bp.is_null()
+                    && (record.txg > ub.txg || bp.as_bytes() != ub.root_bp.as_bytes())
+                {
+                    found = Some((record.txg, bp, watermark));
+                    break;
+                }
+            }
+            if let Some((txg, bp, watermark)) = found {
+                ub.txg = txg;
+                ub.root_bp = bp;
+                ub.alloc_watermark = ub.alloc_watermark.max(watermark);
+                return true;
+            }
+            if header.next_block == 0 || header.txg <= ub.txg {
+                break;
+            }
+            cur_off = header.next_block;
+        }
+        false
     }
 
     /// 是否已初始化.
@@ -1247,6 +1318,42 @@ impl EgfsData {
             );
             return KernelError::Io.as_i32();
         }
+        if self.is_disk_mode()
+            && let Some(bp) = meta_bp
+        {
+            let (old_txg, old_root, old_watermark, old_head, prev_off) = {
+                let ub = self.spa.uberblock.lock();
+                (
+                    ub.txg,
+                    ub.root_bp,
+                    ub.alloc_watermark,
+                    ub.zil_head_bp,
+                    ub.zil_head_bp.get_dva(0).map_or(0, |dva| dva.offset),
+                )
+            };
+            let Some(zbp) = self.write_zil_commit_block(txg, &bp, prev_off) else {
+                crate::slog_err!(FS, "[EGFS] sync: ZIL 提交块写入失败 (txg={})", txg);
+                return KernelError::Io.as_i32();
+            };
+            // 中间 uberblock: 推进 txg 与 zil_head, 但根元数据仍指向旧版本;
+            // 若最终 uberblock 未落盘, 挂载可经 zil_head 找到提交记录并重放.
+            {
+                let mut ub = self.spa.uberblock.lock();
+                ub.txg = txg;
+                ub.zil_head_bp = zbp;
+            }
+            if self.spa.write_uberblock_to_disk() != 0 {
+                let mut ub = self.spa.uberblock.lock();
+                ub.txg = old_txg;
+                ub.root_bp = old_root;
+                ub.alloc_watermark = old_watermark;
+                ub.zil_head_bp = old_head;
+                drop(ub);
+                self.spa.txg_current.store(old_txg, Ordering::Release);
+                return KernelError::Io.as_i32();
+            }
+            *self.zil.log_bp.lock() = zbp;
+        }
         {
             let mut ub = self.spa.uberblock.lock();
             ub.txg = txg;
@@ -1256,19 +1363,26 @@ impl EgfsData {
                 ub.root_bp = bp;
             }
         }
-        self.zil.sync(txg);
         let rc = if self.is_disk_mode() {
             self.spa.write_uberblock_to_disk()
         } else {
             0
         };
-        if rc == 0
-            && self.is_disk_mode()
-            && let Some(bp) = meta_bp
-        {
-            let datasets = self.datasets.lock();
-            *datasets[0].root_bp.lock() = bp;
+        if rc == 0 {
+            self.zil.sync(txg);
+            if self.is_disk_mode()
+                && let Some(bp) = meta_bp
+            {
+                let datasets = self.datasets.lock();
+                *datasets[0].root_bp.lock() = bp;
+            }
+        } else if self.is_disk_mode() {
+            // 最终提交失败: 内存 uberblock 保持在中间态 (旧根 + 新 zil_head),
+            // 让下次挂载按 ZIL 重放恢复本次事务.
+            let mut ub = self.spa.uberblock.lock();
+            ub.alloc_watermark = self.spa.alloc_watermark();
         }
+        let _ = rc;
         {
             let mut txg_guard = self.txg_group.lock();
             if let Some(ref mut txg_group) = *txg_guard {
@@ -1277,6 +1391,95 @@ impl EgfsData {
         }
         self.spa.arc.flush_dirty();
         rc
+    }
+
+    /// 遍历当前 uberblock 可达的元数据、对象数据与快照块树并验证校验和.
+    #[must_use]
+    pub fn scrub_disk(&self) -> EgfsScrubReport {
+        let mut report = EgfsScrubReport::default();
+        if !self.is_disk_mode() {
+            return report;
+        }
+        let ub = { *self.spa.uberblock.lock() };
+        if !ub.is_valid() || ub.root_bp.is_null() {
+            report.metadata_ok = ub.is_valid();
+            return report;
+        }
+        verify_bp_tree(&self.spa, &ub.root_bp, &mut report);
+        let phys = usize::try_from(ub.root_bp.prop.physical_size).unwrap_or(0);
+        if phys == 0 {
+            return report;
+        }
+        let mut meta = vec![0u8; phys];
+        if self.spa.read_bp(&ub.root_bp, &mut meta) != 0 || meta.len() < 4 {
+            return report;
+        }
+        if &meta[..4] == HV_META_MAGIC_V2 {
+            let Some(header) = EgfsMetadataHeaderV2::decode(&meta) else {
+                return report;
+            };
+            report.metadata_ok = true;
+            for bp in [
+                &header.obj_bp,
+                &header.dir_bp,
+                &header.xattr_bp,
+                &header.snap_bp,
+                &header.dataset_bp,
+            ] {
+                verify_bp_tree(&self.spa, bp, &mut report);
+            }
+            let Some(parsed) = self.parse_dataset_metadata(&ub.root_bp) else {
+                report.metadata_ok = false;
+                return report;
+            };
+            for obj in &parsed.objects {
+                if obj.used && obj.obj_type == EgfsObjType::File {
+                    verify_bp_tree(&self.spa, &obj.bp, &mut report);
+                }
+            }
+            if let Some((snaps, _)) = &parsed.snapshots {
+                for snap in snaps {
+                    verify_bp_tree(&self.spa, &snap.root_bp, &mut report);
+                }
+            }
+            for clone in &parsed.clone_datasets {
+                verify_bp_tree(&self.spa, &clone.root_bp, &mut report);
+            }
+        } else if &meta[..4] == HV_META_MAGIC_V1 {
+            report.metadata_ok = self.parse_dataset_metadata(&ub.root_bp).is_some();
+        }
+        report
+    }
+
+    /// 在线 fsck: 检查 uberblock、根元数据与所有可达块树的一致性.
+    #[must_use]
+    pub fn fsck_disk(&self) -> EgfsFsckReport {
+        let mut report = EgfsFsckReport::default();
+        if !self.is_disk_mode() {
+            report.errors.push("not mounted in disk mode".into());
+            return report;
+        }
+        let ub = { *self.spa.uberblock.lock() };
+        report.uberblock_ok = ub.is_valid() && ub.verify_checksum();
+        if !report.uberblock_ok {
+            report
+                .errors
+                .push("uberblock invalid or checksum mismatch".into());
+        }
+        report.scrub = self.scrub_disk();
+        report.metadata_ok = report.scrub.metadata_ok;
+        if !report.metadata_ok {
+            report
+                .errors
+                .push("metadata header or streams invalid".into());
+        }
+        if report.scrub.blocks_corrupt > 0 {
+            report.errors.push(alloc::format!(
+                "{} corrupt block(s)",
+                report.scrub.blocks_corrupt
+            ));
+        }
+        report
     }
 
     /// 序列化数据集元数据为块指针 (仅磁盘模式有效, 失败返回 `None`).
@@ -1345,7 +1548,7 @@ impl EgfsData {
     }
 
     fn write_meta_block(&self, meta: &[u8], txg: u64) -> Option<EgfsBlockPointer> {
-        let Some(bp) = self.spa.allocate(
+        let Some(mut bp) = self.spa.allocate(
             meta.len() as u64,
             EgfsCksumType::Fletcher4,
             EgfsCompType::Off,
@@ -1354,6 +1557,7 @@ impl EgfsData {
             crate::slog_err!(FS, "[EGFS] serialize: meta allocate failed");
             return None;
         };
+        bp.compute_checksum(meta);
         let write_rc = self.spa.write_bp(&bp, meta);
         if write_rc != 0 {
             self.spa.free(&bp, txg);
@@ -1361,6 +1565,37 @@ impl EgfsData {
             return None;
         }
         Some(bp)
+    }
+
+    /// 为当前事务组写一个 ZIL 提交块: 记录待提交意图与根元数据提交标记.
+    fn write_zil_commit_block(
+        &self,
+        txg: u64,
+        meta_bp: &EgfsBlockPointer,
+        next_block: u64,
+    ) -> Option<EgfsBlockPointer> {
+        let mut zbp = self.spa.allocate(
+            HV_ZIL_BLOCK_SIZE as u64,
+            EgfsCksumType::Fletcher4,
+            EgfsCompType::Off,
+            txg,
+        )?;
+        let mut records = self.zil.records_for_commit(txg);
+        if records.len() >= ZIL_RECORD_CAPACITY {
+            records.truncate(ZIL_RECORD_CAPACITY - 1);
+        }
+        records.push(EgfsZilRecord::new_commit(
+            txg,
+            meta_bp,
+            self.spa.alloc_watermark(),
+        ));
+        let block = EgfsZilPersist::serialize_records_to_block(&records, txg, next_block)?;
+        zbp.compute_checksum(&block);
+        if self.spa.write_bp(&zbp, &block) != 0 {
+            self.spa.free(&zbp, txg);
+            return None;
+        }
+        Some(zbp)
     }
 
     /// 收集待序列化的对象/目录/xattr/快照表快照 (超出安全上限返回 `None`).
