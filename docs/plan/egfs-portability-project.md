@@ -330,7 +330,7 @@
 ---
 
 ### E6：退役、文档与收口
-**状态**：[]（已启动，按 M 轨与 E 工作包顺序推进）
+**状态**：[X]（已完成：旧私有号零命中、退休/总纲/排期台账闭合、host 全量测试与 FUSE 门禁口径登记）
 
 **目标**：删旧入口、清台账、把可移植性变成持续门禁。
 
@@ -340,6 +340,13 @@
 - 更新 `private-abi-retirement.md`、`progress-active-tasks.md`、`syscall-followup.md`。
 - 把 host core 测试、FUSE 跨镜像测试、掉电测试接入 CI（能进则进，不能进先做手工门禁）。
 - 可选后续：Linux 内核模块复用同一核心 API；不在本轮。
+
+**实现记录**
+
+- 旧号复核：`rg '\bEG_SNAPSHOT(_|\b)' src host-tests` 零命中；快照控制面只保留 `EGFS_IOC_SNAPSHOT_*` 与 `egfs snapshot` CLI（E4 已真删旧常量/dispatch/wrapper/测试）。
+- 文档闭合：[private-abi-retirement.md](./private-abi-retirement.md) R2.5 置 `[X]`；[progress-active-tasks.md](./progress-active-tasks.md)、[syscall-followup.md](./syscall-followup.md)、[native-syscall-numbering-project.md](./native-syscall-numbering-project.md)、[engineering-lines-sequencing.md](./engineering-lines-sequencing.md)、[egfs-budgeted-project.md](./egfs-budgeted-project.md) 的 EGFS 状态与「后续编号工程」前置同步更新。
+- 持续门禁：本仓 CI 入口为 `Makefile.ci` + `ci/audit.sh`，`ci-test-host` / `make test-host` 经 Cargo 自动发现 `host-tests/tests/*`，新增 `egfs_truncate_test.rs`、`egfs_fuse_test.rs` 与既有 `egfs_e3_test.rs`（掉电/恢复）随全量 host 门禁执行；FUSE 跨 OS 用例在本机具备 `/dev/fuse`、`unshare -Ur -m`、`fusermount3` 时真跑，缺环境打印 `SKIP`（不静默假绿）。无 `/dev/fuse` 的机器以 `cargo test --manifest-path host-tests/Cargo.toml --test egfs_fuse_test -- --nocapture` 作为手工门禁复现同一断言。
+- 本轮七门槛实测：`./ci/build.sh all` 通过 · `bash ci/audit.sh full` exit 0（含双架构 QEMU、Lockbud、P-62）· `make test-host` exit 0（含 FUSE e2e）· `make test-kernel-host` 782 passed · `make -f Makefile.ci ci-rustdoc` 双架构 PASS · `./scripts/qemu_boot_test.sh all` 2/2 通过（含 P-62 4/4）。
 
 **出口**：代码零 `EG_SNAPSHOT`；文档与台账闭合；CI/手工门禁可复现。
 

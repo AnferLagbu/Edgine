@@ -2,6 +2,8 @@
 
 > **0.1 后置（2026-12-09，R2-3）**：R0 台账与冻结已建立；R0.5、R1、R2、R2.5、R3、R5 六个施工阶段统一后置为 `[~]`。0.1 不承诺“零私有 syscall”，私有号退役属整项目级路线，不阻塞 0.1 发布。唤醒条件：出现真实 Linux 生态兼容需求或安全审计要求时，按「五、施工顺序」逐阶段验收；R4 已完成，不重复施工。
 
+> **收口更新**：R2.5 已随 [egfs-portability-project.md](./egfs-portability-project.md) 的 E0–E6 全量收口，状态见下方 R2.5 行（`[X]`）；其余后置阶段口径不变。
+
 > 裁定：对外只承诺 **Linux ABI**；EG 私有号目标态为 **0**。若未来确有「Linux 无等价 + 真实产品用途」的需求，按本册三条件重新申请，不在本轮保留。
 > 本册是退役台账，不是一次性删除清单。盘点基准：2026-11-24，
 > `src/kernel/privileged/syscall/types.rs` + `src/rust/edgine-abi` 共 **76 个私有常量**；
@@ -172,7 +174,7 @@ SGEG 的能力不靠 syscall 命名空间表达，而是靠内核内部机制：
 - 这批依赖设备模型与 VFS 布局，工作量大于 R1。
 
 ### R2.5：EGFS 控制面与可移植性
-**状态**：[~]（控制面与私有号已收口：E4 已落地 `egfs-uapi`、目录 fd `ioctl` 与 `egfs snapshot` CLI，`EG_SNAPSHOT_*` 四个私有号已真删；E5 Linux FUSE 与跨 OS 镜像验收已完成；剩余 E6 收口）
+**状态**：[X]（已收口：E4 已落地 `egfs-uapi`、目录 fd `ioctl` 与 `egfs snapshot` CLI，`EG_SNAPSHOT_*` 四个私有号已真删；E5 已落地 `fuser` 0.21.0 Linux FUSE 适配器与跨 OS 双向镜像验收；E6 已完成文档/台账闭合与门禁登记，`rg '\bEG_SNAPSHOT(_|\b)' src host-tests` 零命中）
 
 - 先定 EGFS 控制面 UAPI（共享 `src/rust/egfs-uapi` + C 头）与快照语义。
 - 实现 EGFS 核心的 OS 适配边界：块设备、VFS、时钟、随机、锁；清掉对 SGEG / FREG 的硬依赖。

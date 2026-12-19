@@ -203,24 +203,24 @@
 ## EG 线：EGFS 可移植性
 
 - **现状**
-  - 描述：工程册是 [`egfs-portability-project.md`](./egfs-portability-project.md)，E1/E1.5/E2/E3/E4/E5/E6 全部 0.1 后置；当前没有 `functions/fs/egfs/portable/`，`EG_SNAPSHOT_*` 四个私有号仍在 dispatch 中。E0 设计册与退役口径已有，但基线证据/三方一致尚未在计划册收口。
-  - 方案：按 E0 → E1 → E1.5 → E2 → E3/E4 → E5 → E6 的顺序推进；本册只排批次，不复制 EGFS 工作包的细节。
-  - 状态：[~]
+  - 描述：工程册 [`egfs-portability-project.md`](./egfs-portability-project.md) 的 E0、E1、E1.5、E2、E3、E4、E5、E6 已全部 `[X]`；核心经 `portable/` 在 host 独立运行，v2 持久快照/ZIL/fsck/scrub 落地，`EG_SNAPSHOT_*` 零命中，`tools/egfs-fuse` 与跨 OS 双向镜像 e2e/性能基线归档，文档与台账闭合。
+  - 方案：本线收口；后续「架构原生 syscall 编号」的 EGFS 硬前置已解除，等待用户确认后启动 NS-0。
+  - 状态：[X]
 
 - **EG-0：E0 设计冻结与基线**
   - 描述：确认设计册、计划册、`private-abi-retirement.md` 三者一致；记录 `get_egfs`、`hdd_read_sector`/`hdd_write_sector`、`snap_mgr`、`zil_persist`、`EG_SNAPSHOT` 的当前调用面。
   - 方案：`rg` 清单 + 文档 diff 与代码 diff 分离；E0 收口后才开 E1。设计册已有，不等于 E0 已验收。
-  - 状态：[]
+  - 状态：[X]
 
 - **EG-1：E1 核心去耦**
   - 描述：新增 `portable/` 的块设备 trait、错误、锁抽象；`EgfsVdev` 不再直调 `block::hdd_*`；`get_egfs` 收进 `EgfsService` 适配器；host `MemVdev`/`FileVdev` + `egfs_core_mount_test`。
   - 方案：无行为变化；`rg "privileged::driver::block" portable` 零命中；host 可 format/mount/read/write；Edgine 回归不变。此批可与 LC-1 并行。
-  - 状态：[]
+  - 状态：[X]
 
 - **EG-2：E1.5 索引层最小实现**
   - 描述：对象索引、目录 ZAP、文件块索引（`EgfsBlockPointer.level`）从 `Vec`/固定 256 项/单 BP 升级；支持稀疏对象号、多块/稀疏文件。
   - 方案：10 万目录项、100 万稀疏对象号、多 GB 文件的 host 测试；`egfs_index_test`；现有目录/文件语义不回归。
-  - 状态：[]
+  - 状态：[X]
 
 - **EG-3：E2 盘上 v2 与快照持久化**
   - 描述：`HVM2`、feature flags、快照表持久化、xattr 真实值、v1 只读兼容。
@@ -235,17 +235,17 @@
 - **EG-5：E4 UAPI、ioctl 与私有号退役**
   - 描述：`EGFS_IOC_SNAPSHOT_*` 控制面；目录 fd `ioctl`；删除 `EG_SNAPSHOT_*` 的常量/dispatch/wrapper/测试；外部 Linux 程序零私有号依赖。
   - 方案：ioctl 矩阵覆盖正常 + `EEXIST/ENOENT/ENOSPC/EBUSY/EINVAL/EPERM`；`rg "EG_SNAPSHOT" src host-tests` 零命中；ABI 边界锁更新。此批在 SG-1 出口收敛后做。
-  - 状态：[]
+  - 状态：[X]
 
 - **EG-6：E5 Linux FUSE 适配器**
   - 描述：`tools/egfs-fuse` 用文件/loop 块后端复用同一核心；同一 v2 镜像在 Edgine 与 Linux FUSE 双向挂载、读写、快照、回滚。
   - 方案：先只读 mount，再写/快照；不支持语义显式 `EOPNOTSUPP`；性能基线归档，不作第一波门槛。E5.5 真实 USB 只做手工门禁，不进 CI。
-  - 状态：[]
+  - 状态：[X]
 
 - **EG-7：E6 退役、文档与收口**
   - 描述：删旧入口、清台账、把 host core/FUSE/掉电测试接入 CI 或手工门禁；更新 `private-abi-retirement.md`、`progress-active-tasks.md`、`syscall-followup.md`。
   - 方案：代码零 `EG_SNAPSHOT`；文档与台账闭合；七门槛全绿。
-  - 状态：[]
+  - 状态：[X]
 
 ## 批次与依赖
 
@@ -259,7 +259,7 @@
 | Wave 3 | LC-2-c、SG-4、SG-5、SG-6、EG-3、EG-4 | FG-2（shadow 状态机） | SGEG M1 收口；EGFS v2 + ZIL/fsck；FREG shadow 无差异 |
 | Wave 4 | FG-3a、FG-3、FG-4、FG-5、FG-6、EG-5、EG-6、EG-7 | LC-3 仅触发项 | FREG create 化重建；EGFS ioctl/FUSE/退役；LC 深度项按触发 |
 | Wave 5 | R5 残留、文档与审计收口 | — | R 线按档收口；五条线台账一致；0.1 后基线冻结 |
-| 后续工程 | NS-0..NS-5（架构原生 syscall 编号） | — | EGFS E4/E5/E6 全部收口并满足出口条件后启动；详见 [native-syscall-numbering-project.md](./native-syscall-numbering-project.md) |
+| 后续工程 | NS-0..NS-5（架构原生 syscall 编号） | — | EGFS E0–E6 已全部收口，前置解除；等待用户确认后启动；详见 [native-syscall-numbering-project.md](./native-syscall-numbering-project.md) |
 
 - **串行红线**
   - 描述：`SG-1` 不在 `LC-1` 前；`FG-3` 不在 `EG-3` 前；`EG-5` 不在 `SG-1` 前；`FG-5` 不在 `SG-2` 前。
@@ -268,7 +268,7 @@
 
 - **EGFS 后置工程：架构原生 syscall 编号**
   - 描述：保留共享一份 syscall 实现与分发，把编号表改成每架构原生 Linux 编号，删除 aarch64↔x86_64 运行时翻译表与 `PRIVATE_LEGACY_BASE` 伪私有段；EG/SGEG 私有号保持跨架构同号。
-  - 方案：排在 [egfs-portability-project.md](./egfs-portability-project.md) 的 E0–E6（含 E1.5）全部完成之后启动；当前不并入五条线施工，待用户确认 EGFS 收口后再执行 NS-0。详见 [native-syscall-numbering-project.md](./native-syscall-numbering-project.md)。
+  - 方案：EGFS 的 [egfs-portability-project.md](./egfs-portability-project.md) E0–E6 已全部完成，前置解除；不并入五条线施工，待用户确认后执行 NS-0。详见 [native-syscall-numbering-project.md](./native-syscall-numbering-project.md)。
   - 状态：[]
 
 ## 验收与回滚

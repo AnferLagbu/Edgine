@@ -61,8 +61,8 @@
   - 状态：[X]
 
 - **E3 已完成**
-  - 描述：P1/E1 核心去耦、P2/E1.5 索引层、P3/E2 盘上 v2/快照/xattr 与 P4/E3 事务/ZIL/恢复已收口；E3 已落地 ZIL 写盘与回放、块校验和、在线 fsck/scrub 与引用修复、离线 `egfs-fsck`/`egfs-scrub` CLI、failpoint 与 1000 随机掉电点测试；资源预算 M、控制面（P6/E4）与 FUSE（P7/E5）仍待推进。
-  - 方案：下一步推进资源预算 M 轨，随后进入控制面 UAPI 与 FUSE 适配。
+  - 描述：P1/E1 核心去耦、P2/E1.5 索引层、P3/E2 盘上 v2/快照/xattr、P4/E3 事务/ZIL/恢复与资源预算 M 轨均已收口；控制面（P6/E4）与 FUSE（P7/E5）亦已随可移植性计划 E0–E6 收口完成，`EG_SNAPSHOT_*` 零命中，`tools/egfs-fuse` 与跨 OS 镜像验收落地。
+  - 方案：本计划随可移植性工程收口；后续「架构原生 syscall 编号」等待用户确认后启动。
   - 状态：[X]
 
 ### 方案
@@ -100,12 +100,12 @@
 - **P6 / E4：控制面与 UAPI**
   - 描述：快照控制走目录 fd `ioctl` 与 CLI，退役 `EG_SNAPSHOT_*`。
   - 方案：共享 UAPI 结构；`EGFS_IOC_SNAPSHOT_*`；外部 Linux 程序零私有号依赖。
-  - 状态：[]
+  - 状态：[X]
 
 - **P7 / E5：Linux FUSE 适配**
   - 描述：同一 v2 镜像在 Edgine 与 Linux 双向挂载。
   - 方案：用户态 `egfs-fuse`，文件/loop 块后端，先保证 mount、读写、快照、xattr 正确。
-  - 状态：[]
+  - 状态：[X]（`fuser` 0.21.0 适配器、`tools/egfs-fuse`、跨 OS 双向镜像 e2e 与性能基线已归档）
 
 ### 待办
 
