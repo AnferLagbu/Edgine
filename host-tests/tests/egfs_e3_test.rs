@@ -510,6 +510,7 @@ fn make_reference_corrupted_image(path: &Path) -> u64 {
     {
         let datasets = fs.data().datasets.lock();
         let ds = &datasets[0];
+        assert!(ds.ensure_all_loaded(&fs.data().spa));
         assert!(ds.dir_zap.insert_u64("ghost", 999_999));
         assert!(ds.objset.alloc_obj(EgfsObjType::File, 0).is_some());
         let file_id = ds.lookup("file").expect("file 目录项应存在");

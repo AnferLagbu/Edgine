@@ -320,6 +320,13 @@ impl EgfsSnapshotManager {
             .count()
     }
 
+    /// 估算当前快照表编码后的字节长度.
+    #[must_use]
+    pub fn encoded_len(&self) -> usize {
+        let count = self.snapshots.lock().len();
+        HV_SNAP_TABLE_HEADER_BYTES.saturating_add(count.saturating_mul(HV_SNAP_RECORD_BYTES))
+    }
+
     /// 编码快照表 (表头 + 记录) 为可落盘字节流.
     #[must_use]
     pub fn encode_table(&self) -> Option<Vec<u8>> {

@@ -1,7 +1,9 @@
 #![deny(unsafe_code)]
 #![deny(missing_docs)]
 use crate::functions::fs::egfs::bp::EgfsBlockPointer;
-use crate::functions::fs::egfs::dmu::{EgfsObjSet, EgfsObjType};
+use crate::functions::fs::egfs::dmu::{EgfsDmuObject, EgfsObjSet, EgfsObjType};
+use crate::functions::fs::egfs::meta_lazy::EgfsLazyMeta;
+use crate::functions::fs::egfs::spa::EgfsSpa;
 use crate::functions::fs::egfs::zap::EgfsZap;
 use crate::functions::sync::irq_lock::IrqSpinLock as Mutex;
 use alloc::string::String;
@@ -93,6 +95,8 @@ pub struct EgfsDataset {
     pub dir_zap: EgfsZap,
     /// 扩展属性 ZAP.
     pub xattr_zap: EgfsZap,
+    /// 按需加载的元数据流描述 (无基流时为 `None`).
+    pub lazy_meta: Mutex<Option<EgfsLazyMeta>>,
     /// 父数据集编号.
     pub parent_id: Option<u64>,
     /// 子数据集编号列表.
@@ -144,6 +148,7 @@ impl EgfsDataset {
             objset: EgfsObjSet::new(),
             dir_zap: EgfsZap::new(),
             xattr_zap: EgfsZap::new(),
+            lazy_meta: Mutex::new(None),
             parent_id: None,
             child_ids: Vec::new(),
             used_space: AtomicU64::new(0),
@@ -262,6 +267,148 @@ impl EgfsDataset {
             }
         }
         result
+    }
+
+    /// 安装元数据流懒加载描述并清空已物化缓存 (用于挂载/回滚/提交后释放内存).
+    pub fn install_lazy_metadata(&self, meta: EgfsLazyMeta, next_obj_id: u64) {
+        let mut lazy = self.lazy_meta.lock();
+        *lazy = Some(meta);
+        self.objset.clear_loaded();
+        self.objset
+            .next_obj_id
+            .store(next_obj_id, Ordering::Release);
+        self.dir_zap.clear();
+        self.xattr_zap.clear();
+    }
+
+    /// 确保目录表已按需加载; 无懒加载源时视为已加载.
+    pub fn ensure_dir_loaded(&self, spa: &EgfsSpa) -> bool {
+        let mut lazy = self.lazy_meta.lock();
+        match lazy.as_mut() {
+            Some(meta) => meta.ensure_dir(spa, &self.dir_zap),
+            None => true,
+        }
+    }
+
+    /// 确保 xattr 表已按需加载; 无懒加载源时视为已加载.
+    pub fn ensure_xattr_loaded(&self, spa: &EgfsSpa) -> bool {
+        let mut lazy = self.lazy_meta.lock();
+        match lazy.as_mut() {
+            Some(meta) => meta.ensure_xattr(spa, &self.xattr_zap),
+            None => true,
+        }
+    }
+
+    /// 完整物化对象、目录与 xattr 元数据 (序列化/fsck/修复前调用).
+    pub fn ensure_all_loaded(&self, spa: &EgfsSpa) -> bool {
+        let mut lazy = self.lazy_meta.lock();
+        let Some(meta) = lazy.as_mut() else {
+            return true;
+        };
+        if !meta.ensure_all_objects(spa, &self.objset) {
+            return false;
+        }
+        if !meta.ensure_dir(spa, &self.dir_zap) {
+            return false;
+        }
+        meta.ensure_xattr(spa, &self.xattr_zap)
+    }
+
+    /// 估算目录表当前编码长度: 已加载时按内存叠加层计算, 否则取头部流长度.
+    #[must_use]
+    pub fn dir_len_estimate(&self) -> usize {
+        {
+            let lazy = self.lazy_meta.lock();
+            if let Some(meta) = lazy.as_ref()
+                && !meta.dir_loaded()
+            {
+                return meta.dir_len_hint();
+            }
+        }
+        self.dir_zap.encoded_len()
+    }
+
+    /// 估算 xattr 表当前编码长度: 已加载时按内存叠加层计算, 否则取头部流长度.
+    #[must_use]
+    pub fn xattr_len_estimate(&self) -> usize {
+        {
+            let lazy = self.lazy_meta.lock();
+            if let Some(meta) = lazy.as_ref()
+                && !meta.xattr_loaded()
+            {
+                return meta.xattr_len_hint();
+            }
+        }
+        self.xattr_zap.encoded_len()
+    }
+
+    /// 按需取对象副本: 先查叠加层, 再按墓碑过滤, 最后在基流中二分定位.
+    #[must_use]
+    pub fn get_obj_lazy(&self, spa: &EgfsSpa, obj_id: u64) -> Option<EgfsDmuObject> {
+        if let Some(obj) = self.objset.get_obj(obj_id) {
+            return Some(obj);
+        }
+        if self.objset.is_deleted(obj_id) {
+            return None;
+        }
+        let lazy = self.lazy_meta.lock();
+        lazy.as_ref()?.load_object(spa, obj_id)
+    }
+
+    /// 按需取根目录对象.
+    #[must_use]
+    pub fn get_root_lazy(&self, spa: &EgfsSpa) -> Option<EgfsDmuObject> {
+        self.get_obj_lazy(spa, self.objset.root_obj)
+    }
+
+    /// 按需查根目录项.
+    #[must_use]
+    pub fn lookup_lazy(&self, spa: &EgfsSpa, name: &str) -> Option<u64> {
+        if !self.ensure_dir_loaded(spa) {
+            return None;
+        }
+        self.dir_zap.lookup_u64(name)
+    }
+
+    /// 按需在根目录创建普通文件并返回对象编号.
+    pub fn create_file_lazy(&self, spa: &EgfsSpa, name: &str, owner_subject: u64) -> Option<u64> {
+        if !self.is_writeable() || !self.ensure_dir_loaded(spa) {
+            return None;
+        }
+        let obj_id = self.objset.alloc_obj(EgfsObjType::File, owner_subject)?;
+        self.dir_zap.insert_u64(name, obj_id);
+        Some(obj_id)
+    }
+
+    /// 按需在根目录创建子目录并返回对象编号.
+    pub fn create_dir_lazy(&self, spa: &EgfsSpa, name: &str, owner_subject: u64) -> Option<u64> {
+        if !self.is_writeable() || !self.ensure_dir_loaded(spa) {
+            return None;
+        }
+        let obj_id = self.objset.alloc_obj(EgfsObjType::Dir, owner_subject)?;
+        self.dir_zap.insert_u64(name, obj_id);
+        Some(obj_id)
+    }
+
+    /// 按需删除根目录项并释放对象.
+    pub fn unlink_lazy(&self, spa: &EgfsSpa, name: &str) -> bool {
+        if !self.is_writeable() || !self.ensure_dir_loaded(spa) {
+            return false;
+        }
+        self.dir_zap.lookup_u64(name).is_some_and(|obj_id| {
+            self.objset.free_obj(obj_id);
+            self.dir_zap.remove(name);
+            true
+        })
+    }
+
+    /// 按需把已有对象编号登记到根目录.
+    pub fn link_lazy(&self, spa: &EgfsSpa, name: &str, obj_id: u64) -> bool {
+        if !self.is_writeable() || !self.ensure_dir_loaded(spa) {
+            return false;
+        }
+        self.dir_zap.insert_u64(name, obj_id);
+        true
     }
 
     /// 读取已用空间 (字节).

@@ -243,7 +243,7 @@ const B1_GATE_FREE_EXEMPT: &[&str] = &["../src/kernel/functions/fs/egfs/egfs_dat
 /// 背景: ext2 `set_times` 曾只写回不判权限 (任意 pwm 可改他人文件时间戳).
 /// 判据必须与写回同锁域 — 上提到 VFS 层无 owner 模型, 且会把判据与写回拆成
 /// 两次路径解析 (TOCTOU) — 故一致性由本测试面收口: 扫描 privileged/functions
-/// 两侧 fs 源码, 凡 `set_times` 函数体含落盘动作 (`save_inode`/`update_obj`)
+/// 两侧 fs 源码, 凡 `set_times` 函数体含落盘动作 (`save_inode`/`update_obj`/`put_obj`)
 /// 者, 必须同体出现 `pwm_get_privilege_level` 与 `PermissionDenied`.
 /// 纯内存 FS 的 `Ok(())` 桩与默认 `NotSupported` 不在门槛内.
 ///
@@ -272,7 +272,8 @@ fn set_times_of_persistent_fs_checks_owner_or_privilege() {
             continue;
         }
         let body = fn_body(&src, "fn set_times(");
-        if !body.contains("save_inode") && !body.contains("update_obj") {
+        if !body.contains("save_inode") && !body.contains("update_obj") && !body.contains("put_obj")
+        {
             continue;
         }
         let rel = file.display().to_string();

@@ -283,6 +283,23 @@ impl EgfsZap {
         table.count = 0;
     }
 
+    /// 估算当前表编码后的字节长度 (不分配内存, 与 [`EgfsZap::encode`] 口径一致).
+    #[must_use]
+    pub fn encoded_len(&self) -> usize {
+        let table = self.table.lock();
+        let mut total = 12usize;
+        for bucket in &table.buckets {
+            for entry in bucket {
+                total = total
+                    .saturating_add(2)
+                    .saturating_add(entry.name.len())
+                    .saturating_add(4)
+                    .saturating_add(entry.value.len());
+            }
+        }
+        total
+    }
+
     /// 编码为可落盘字节流 (`EZAP` 头 + 变长条目序列).
     #[must_use]
     pub fn encode(&self) -> Option<Vec<u8>> {

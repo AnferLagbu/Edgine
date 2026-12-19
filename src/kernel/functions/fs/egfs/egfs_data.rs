@@ -10,14 +10,18 @@ use crate::functions::fs::egfs::dataset::{EgfsDataset, HV_DS_MAX_DATASETS};
 use crate::functions::fs::egfs::dmu::{
     EgfsDmuObject, EgfsObjType, HV_DMU_OBJ_META, HV_DMU_OBJ_ROOT,
 };
+use crate::functions::fs::egfs::meta_lazy::{
+    self, EgfsLazyMeta, EgfsLazyStream, HV_META_OBJ_RECORD_BYTES,
+};
 use crate::functions::fs::egfs::metadata::{
-    EgfsCloneDatasetRecord, EgfsMetadataHeaderV2, HV_META_HEADER_BYTES, HV_META_MAGIC_V1,
-    HV_META_MAGIC_V2, decode_clone_datasets, encode_clone_datasets,
+    EgfsCloneDatasetRecord, EgfsMetadataHeaderV2, HV_DS_RECORD_BYTES, HV_DS_TABLE_HEADER_BYTES,
+    HV_META_HEADER_BYTES, HV_META_MAGIC_V1, HV_META_MAGIC_V2, decode_clone_datasets,
+    encode_clone_datasets,
 };
 use crate::functions::fs::egfs::portable::block::{EgfsBlockDevice, EgfsFailPoint};
 use crate::functions::fs::egfs::scrub::{EgfsFsckReport, EgfsScrubReport, verify_bp_tree};
 use crate::functions::fs::egfs::snapshot::{
-    EgfsSnapshot, EgfsSnapshotError, EgfsSnapshotManager, EgfsSnapshotState,
+    EgfsSnapshot, EgfsSnapshotError, EgfsSnapshotManager, EgfsSnapshotState, HV_SNAP_RECORD_BYTES,
 };
 use crate::functions::fs::egfs::spa::{EgfsPoolState, EgfsSpa, EgfsUberblock, HV_POOL_BLOCK_SIZE};
 use crate::functions::fs::egfs::txg::EgfsTxgGroup;
@@ -98,8 +102,57 @@ pub struct EgfsData {
     pub read_only: AtomicBool,
     /// 资源预算配置.
     pub budget: Mutex<EgfsBudget>,
-    /// 当前未提交脏数据字节数.
+    /// 当前未提交脏数据字节数 (数据块写入).
+    pub dirty_data_bytes: AtomicU64,
+    /// 当前未提交脏元数据字节数.
+    pub dirty_metadata_bytes: AtomicU64,
+    /// 当前未提交脏字节总数 (脏数据 + 脏元数据).
     pub dirty_bytes: AtomicU64,
+    /// 元数据脏组件精细追踪 (对象编号集合与各组件编码长度).
+    dirty_meta: Mutex<EgfsDirtyMetaState>,
+}
+
+/// 单次元数据变更的脏预算投影 (替换对应组件后的规模与待标记对象).
+#[derive(Default)]
+struct EgfsMetaProjection {
+    object_id: Option<u64>,
+    new_objects: usize,
+    dir_bytes: Option<usize>,
+    xattr_bytes: Option<usize>,
+    snapshot_bytes: Option<usize>,
+    clone_bytes: Option<usize>,
+}
+
+/// 元数据脏组件追踪: 同一对象/组件重复修改只计一次, 按当前编码规模估算.
+#[derive(Default)]
+struct EgfsDirtyMetaState {
+    object_ids: BTreeSet<u64>,
+    dir_bytes: Option<usize>,
+    xattr_bytes: Option<usize>,
+    snapshot_bytes: Option<usize>,
+    clone_bytes: Option<usize>,
+}
+
+impl EgfsDirtyMetaState {
+    fn total_bytes(&self) -> usize {
+        let objects = self
+            .object_ids
+            .len()
+            .saturating_mul(HV_META_OBJ_RECORD_BYTES);
+        objects
+            .saturating_add(self.dir_bytes.unwrap_or(0))
+            .saturating_add(self.xattr_bytes.unwrap_or(0))
+            .saturating_add(self.snapshot_bytes.unwrap_or(0))
+            .saturating_add(self.clone_bytes.unwrap_or(0))
+    }
+
+    fn clear(&mut self) {
+        self.object_ids.clear();
+        self.dir_bytes = None;
+        self.xattr_bytes = None;
+        self.snapshot_bytes = None;
+        self.clone_bytes = None;
+    }
 }
 
 // SAFETY (Framekernel P2.2.2): EgfsData 全部字段 (Mutex<T>, Atomic*, EgfsSpa/EgfsZil/EgfsSnapshotManager)
@@ -125,7 +178,6 @@ struct ParsedMetadata {
     dir_zap: EgfsZap,
     xattr_zap: EgfsZap,
     next_obj_id: u64,
-    format_version: u32,
     read_only: bool,
     snapshots: Option<(Vec<EgfsSnapshot>, u64)>,
     clone_datasets: Vec<EgfsCloneDatasetRecord>,
@@ -172,7 +224,10 @@ impl EgfsData {
             format_version: AtomicU32::new(0),
             read_only: AtomicBool::new(false),
             budget: Mutex::new(budget),
+            dirty_data_bytes: AtomicU64::new(0),
+            dirty_metadata_bytes: AtomicU64::new(0),
             dirty_bytes: AtomicU64::new(0),
+            dirty_meta: Mutex::new(EgfsDirtyMetaState::default()),
         };
         data.apply_budget_limits();
         data
@@ -214,6 +269,8 @@ impl EgfsData {
             arc_metadata_bytes: self.spa.arc.metadata_bytes(),
             arc_dirty_bytes: self.spa.arc.dirty_bytes(),
             arc_evictions: self.spa.arc.evict_count(),
+            dirty_data_bytes: self.dirty_data_bytes.load(Ordering::Acquire),
+            dirty_metadata_bytes: self.dirty_metadata_bytes.load(Ordering::Acquire),
             dirty_bytes: self.dirty_bytes.load(Ordering::Acquire),
             zil_bytes: self.zil.pending_bytes() as u64,
             snapshot_count,
@@ -235,43 +292,197 @@ impl EgfsData {
         self.spa.arc.shrink_to_low_watermark()
     }
 
-    fn prepare_metadata_budget(&self) -> i32 {
-        let record_bytes = core::mem::size_of::<EgfsZilRecord>();
-        if record_bytes > self.zil.max_bytes() {
-            return KernelError::NoSpace.as_i32();
-        }
-        if self.zil.pending_bytes().saturating_add(record_bytes) > self.zil.max_bytes() {
-            let rc = self.sync();
-            if rc != 0 {
-                return rc;
-            }
-        }
-        if self.zil.pending_bytes().saturating_add(record_bytes) > self.zil.max_bytes() {
-            return KernelError::NoSpace.as_i32();
-        }
-        0
+    /// 把脏数据字节累计进追踪器并刷新总数原子值.
+    fn add_dirty_data(&self, bytes: usize) {
+        let state = self.dirty_meta.lock();
+        let data = self
+            .dirty_data_bytes
+            .fetch_add(
+                crate::functions::intcast::u64_from_usize(bytes),
+                Ordering::AcqRel,
+            )
+            .saturating_add(crate::functions::intcast::u64_from_usize(bytes));
+        self.publish_dirty_total(&state, data);
     }
 
-    fn prepare_write_budget(&self, extra_dirty: usize) -> i32 {
-        let budget = *self.budget.lock();
-        let dirty_used =
-            crate::functions::intcast::usize_from_u64(self.dirty_bytes.load(Ordering::Acquire));
+    fn publish_dirty_total(&self, state: &EgfsDirtyMetaState, data: u64) {
+        let meta = crate::functions::intcast::u64_from_usize(state.total_bytes());
+        self.dirty_metadata_bytes.store(meta, Ordering::Release);
+        self.dirty_bytes
+            .store(data.saturating_add(meta), Ordering::Release);
+    }
+
+    fn touch_dirty_meta(&self, update: impl FnOnce(&mut EgfsDirtyMetaState)) {
+        let mut state = self.dirty_meta.lock();
+        update(&mut state);
+        let data = self.dirty_data_bytes.load(Ordering::Acquire);
+        self.publish_dirty_total(&state, data);
+    }
+
+    /// 标记单个对象记录为脏 (同一对象重复修改去重).
+    fn mark_meta_object(&self, obj_id: u64) {
+        self.touch_dirty_meta(|state| {
+            state.object_ids.insert(obj_id);
+        });
+    }
+
+    /// 标记目录组件为脏, 记录当前目录编码长度.
+    fn mark_meta_dir(&self, encoded_len: usize) {
+        self.touch_dirty_meta(|state| {
+            state.dir_bytes = Some(encoded_len);
+        });
+    }
+
+    /// 标记 xattr 组件为脏, 记录当前编码长度.
+    fn mark_meta_xattr(&self, encoded_len: usize) {
+        self.touch_dirty_meta(|state| {
+            state.xattr_bytes = Some(encoded_len);
+        });
+    }
+
+    /// 标记快照表为脏, 记录当前编码长度.
+    fn mark_meta_snapshot(&self, encoded_len: usize) {
+        self.touch_dirty_meta(|state| {
+            state.snapshot_bytes = Some(encoded_len);
+        });
+    }
+
+    /// 标记克隆数据集表为脏, 记录当前编码长度.
+    fn mark_meta_clone(&self, encoded_len: usize) {
+        self.touch_dirty_meta(|state| {
+            state.clone_bytes = Some(encoded_len);
+        });
+    }
+
+    /// 以当前数据集内存态把全部已物化元数据登记为脏 (修复/回滚等批量改动).
+    fn mark_all_metadata_dirty(&self) {
+        let (object_ids, dir_bytes, xattr_bytes, clone_entries) = {
+            let datasets = self.datasets.lock();
+            let mut ids = Vec::new();
+            let mut dir_bytes = 0usize;
+            let mut xattr_bytes = 0usize;
+            for ds in datasets.iter() {
+                for obj_id in ds.objset.objects.lock().keys() {
+                    ids.push(*obj_id);
+                }
+                dir_bytes = dir_bytes.saturating_add(ds.dir_zap.encoded_len());
+                xattr_bytes = xattr_bytes.saturating_add(ds.xattr_zap.encoded_len());
+            }
+            (
+                ids,
+                dir_bytes,
+                xattr_bytes,
+                datasets.len().saturating_sub(1),
+            )
+        };
+        let snap_len = self.snap_mgr.encoded_len();
+        let clone_len = Self::clone_table_len(clone_entries);
+        self.touch_dirty_meta(|state| {
+            state.object_ids.extend(object_ids);
+            state.dir_bytes = Some(dir_bytes);
+            state.xattr_bytes = Some(xattr_bytes);
+            state.snapshot_bytes = Some(snap_len);
+            state.clone_bytes = Some(clone_len);
+        });
+    }
+
+    fn clone_table_len(count: usize) -> usize {
+        HV_DS_TABLE_HEADER_BYTES.saturating_add(count.saturating_mul(HV_DS_RECORD_BYTES))
+    }
+
+    /// 清空脏数据/脏元数据追踪并在原子计数中归零.
+    fn clear_dirty_tracking(&self) {
+        let mut state = self.dirty_meta.lock();
+        state.clear();
+        self.dirty_data_bytes.store(0, Ordering::Release);
+        self.dirty_metadata_bytes.store(0, Ordering::Release);
+        self.dirty_bytes.store(0, Ordering::Release);
+    }
+
+    fn dir_len_estimate(&self) -> usize {
+        let datasets = self.datasets.lock();
+        datasets[0].dir_len_estimate()
+    }
+
+    fn xattr_len_estimate(&self) -> usize {
+        let datasets = self.datasets.lock();
+        datasets[0].xattr_len_estimate()
+    }
+
+    fn dir_entry_len(name: &str) -> usize {
+        name.len().saturating_add(14)
+    }
+
+    fn projected_meta_dirty(&self, projection: &EgfsMetaProjection) -> usize {
+        let state = self.dirty_meta.lock();
+        let mut object_count = state.object_ids.len();
+        if let Some(obj_id) = projection.object_id
+            && !state.object_ids.contains(&obj_id)
+        {
+            object_count = object_count.saturating_add(1);
+        }
+        object_count = object_count.saturating_add(projection.new_objects);
+        let dir = projection.dir_bytes.or(state.dir_bytes).unwrap_or(0);
+        let xattr = projection.xattr_bytes.or(state.xattr_bytes).unwrap_or(0);
+        let snapshot = projection
+            .snapshot_bytes
+            .or(state.snapshot_bytes)
+            .unwrap_or(0);
+        let clone = projection.clone_bytes.or(state.clone_bytes).unwrap_or(0);
+        object_count
+            .saturating_mul(HV_META_OBJ_RECORD_BYTES)
+            .saturating_add(dir)
+            .saturating_add(xattr)
+            .saturating_add(snapshot)
+            .saturating_add(clone)
+    }
+
+    fn prepare_dirty_budget(
+        &self,
+        projection: &EgfsMetaProjection,
+        extra_data_bytes: usize,
+    ) -> i32 {
         let record_bytes = core::mem::size_of::<EgfsZilRecord>();
-        let dirty_over = dirty_used.saturating_add(extra_dirty) > budget.dirty_max_bytes;
-        let zil_over = self.zil.pending_bytes().saturating_add(record_bytes) > self.zil.max_bytes();
-        if extra_dirty > budget.dirty_max_bytes || record_bytes > self.zil.max_bytes() {
+        let budget = *self.budget.lock();
+        if record_bytes > budget.zil_max_bytes || extra_data_bytes > budget.dirty_max_bytes {
             return KernelError::NoSpace.as_i32();
         }
-        if dirty_over || zil_over {
+        let mut synced = false;
+        loop {
+            let projected_meta = self.projected_meta_dirty(projection);
+            let data_used = crate::functions::intcast::usize_from_u64(
+                self.dirty_data_bytes.load(Ordering::Acquire),
+            );
+            let dirty_over = data_used
+                .saturating_add(extra_data_bytes)
+                .saturating_add(projected_meta)
+                > budget.dirty_max_bytes;
+            let zil_over =
+                self.zil.pending_bytes().saturating_add(record_bytes) > budget.zil_max_bytes;
+            if !dirty_over && !zil_over {
+                return 0;
+            }
+            if synced {
+                return KernelError::NoSpace.as_i32();
+            }
             let rc = self.sync();
             if rc != 0 {
                 return rc;
             }
+            synced = true;
         }
-        if self.zil.pending_bytes().saturating_add(record_bytes) > self.zil.max_bytes() {
-            return KernelError::NoSpace.as_i32();
-        }
-        0
+    }
+
+    fn prepare_metadata_budget(&self, projection: &EgfsMetaProjection) -> i32 {
+        self.prepare_dirty_budget(projection, 0)
+    }
+
+    fn prepare_write_budget(&self, obj_id: u64, extra_dirty: usize) -> i32 {
+        let projection = EgfsMetaProjection {
+            object_id: Some(obj_id),
+            ..EgfsMetaProjection::default()
+        };
+        self.prepare_dirty_budget(&projection, extra_dirty)
     }
 
     /// J-03 (2026-09-08, G-10 方案 C): 显式重建 objset — 供FREG恢复钩子
@@ -289,7 +500,7 @@ impl EgfsData {
         self.snap_mgr.reset();
         self.spa.init("edgine-pool");
         self.apply_budget_limits();
-        self.dirty_bytes.store(0, Ordering::Release);
+        self.clear_dirty_tracking();
         {
             let mut datasets = self.datasets.lock();
             datasets.clear();
@@ -311,7 +522,7 @@ impl EgfsData {
         }
         self.zil.init();
         self.apply_budget_limits();
-        self.dirty_bytes.store(0, Ordering::Release);
+        self.clear_dirty_tracking();
         {
             let mut datasets = self.datasets.lock();
             let root_ds = EgfsDataset::new(0, "root", 0);
@@ -343,7 +554,7 @@ impl EgfsData {
         self.setup_zil_datasets();
         self.root_ds_id.store(0, Ordering::Release);
         self.current_dir.store(HV_DMU_OBJ_ROOT, Ordering::Release);
-        self.dirty_bytes.store(0, Ordering::Release);
+        self.clear_dirty_tracking();
         self.mounted.store(true, Ordering::Release);
         self.initialized.store(true, Ordering::Release);
         true
@@ -519,7 +730,7 @@ impl EgfsData {
                 crate::slog_warn!(FS, "[EGFS] MOUNT: ZIL 回放结果落盘失败, 挂载继续");
             }
         }
-        self.dirty_bytes.store(0, Ordering::Release);
+        self.clear_dirty_tracking();
         self.mounted.store(true, Ordering::Release);
         self.initialized.store(true, Ordering::Release);
         self.spa
@@ -645,31 +856,49 @@ impl EgfsData {
         {
             return Err(KernelError::from_i32(-code));
         }
-        let budget_rc = self.prepare_metadata_budget();
-        if budget_rc != 0 {
-            return Err(KernelError::from_i32(-budget_rc));
-        }
         let name = path.trim_start_matches('/');
-        let obj_id = {
+        let existing = {
+            let datasets = self.datasets.lock();
+            datasets[0].lookup_lazy(&self.spa, name)
+        };
+        let obj_id = if let Some(id) = existing {
+            let budget_rc = self.prepare_metadata_budget(&EgfsMetaProjection::default());
+            if budget_rc != 0 {
+                return Err(KernelError::from_i32(-budget_rc));
+            }
+            id
+        } else {
+            if flags & 0x0100 == 0 {
+                return Err(KernelError::FileNotFound);
+            }
+            let dir_projected = self
+                .dir_len_estimate()
+                .saturating_add(Self::dir_entry_len(name));
+            let projection = EgfsMetaProjection {
+                new_objects: 1,
+                dir_bytes: Some(dir_projected),
+                ..EgfsMetaProjection::default()
+            };
+            let budget_rc = self.prepare_metadata_budget(&projection);
+            if budget_rc != 0 {
+                return Err(KernelError::from_i32(-budget_rc));
+            }
             let datasets = self.datasets.lock();
             let ds = &datasets[0];
-            ds.lookup(name).map_or_else(
-                || {
-                    if flags & 0x0100 != 0 {
-                        ds.create_file(name, pwm)
-                    } else {
-                        None
-                    }
-                },
-                Some,
-            )
-        };
-        let Some(obj_id) = obj_id else {
-            return Err(KernelError::FileNotFound);
+            if let Some(id) = ds.lookup_lazy(&self.spa, name) {
+                id
+            } else {
+                let Some(id) = ds.create_file_lazy(&self.spa, name, pwm) else {
+                    return Err(KernelError::FileNotFound);
+                };
+                self.mark_meta_object(id);
+                self.mark_meta_dir(ds.dir_zap.encoded_len());
+                id
+            }
         };
         let obj = {
             let datasets = self.datasets.lock();
-            datasets[0].objset.get_obj(obj_id)
+            datasets[0].get_obj_lazy(&self.spa, obj_id)
         };
         let Some(obj) = obj else {
             return Err(KernelError::FileNotFound);
@@ -721,7 +950,7 @@ impl EgfsData {
         };
         let obj = {
             let datasets = self.datasets.lock();
-            match datasets[0].objset.get_obj(obj_id) {
+            match datasets[0].get_obj_lazy(&self.spa, obj_id) {
                 Some(o) => o,
                 None => return KernelError::FileNotFound.as_i32(),
             }
@@ -803,7 +1032,7 @@ impl EgfsData {
         }
         let obj = {
             let datasets = self.datasets.lock();
-            match datasets[0].objset.get_obj(obj_id) {
+            match datasets[0].get_obj_lazy(&self.spa, obj_id) {
                 Some(o) => o,
                 None => return KernelError::FileNotFound.as_i32(),
             }
@@ -812,7 +1041,7 @@ impl EgfsData {
         if to_write == 0 {
             return 0;
         }
-        let budget_rc = self.prepare_write_budget(to_write);
+        let budget_rc = self.prepare_write_budget(obj_id, to_write);
         if budget_rc != 0 {
             return budget_rc;
         }
@@ -901,14 +1130,14 @@ impl EgfsData {
         }
         obj.nblocks = new_nblocks;
         obj.size = (offset + to_write as u64).max(obj.size);
-        self.dirty_bytes
-            .fetch_add(to_write as u64, Ordering::Relaxed);
         // Framekernel P2.2.2: 使用 safe timestamp() 替代 extern "C" timer_get_ticks
         obj.mtime = crate::arch!(timestamp());
         {
             let datasets = self.datasets.lock();
-            datasets[0].objset.update_obj(&obj);
+            datasets[0].objset.put_obj(&obj);
         }
+        self.add_dirty_data(to_write);
+        self.mark_meta_object(obj.obj_id);
         {
             let txg_guard = self.txg_group.lock();
             if let Some(ref txg_group) = *txg_guard {
@@ -935,16 +1164,26 @@ impl EgfsData {
         if let Some(code) = self.reject_if_read_only() {
             return code;
         }
-        let budget_rc = self.prepare_metadata_budget();
+        let name = path.trim_start_matches('/');
+        let dir_projected = self
+            .dir_len_estimate()
+            .saturating_add(Self::dir_entry_len(name));
+        let projection = EgfsMetaProjection {
+            new_objects: 1,
+            dir_bytes: Some(dir_projected),
+            ..EgfsMetaProjection::default()
+        };
+        let budget_rc = self.prepare_metadata_budget(&projection);
         if budget_rc != 0 {
             return budget_rc;
         }
-        let name = path.trim_start_matches('/');
         let datasets = self.datasets.lock();
         let ds = &datasets[0];
-        ds.create_dir(name, pwm).map_or_else(
+        ds.create_dir_lazy(&self.spa, name, pwm).map_or_else(
             || KernelError::Io.as_i32(),
-            |_| {
+            |obj_id| {
+                self.mark_meta_object(obj_id);
+                self.mark_meta_dir(ds.dir_zap.encoded_len());
                 let txg = self.spa.current_txg();
                 self.zil.add_record(EgfsZilRecord::new_mkdir(txg, 0, name));
                 // 返回对象号会被 fs_mkdir 适配器读成失败 (它只认 0), 而目录其实已建:
@@ -962,21 +1201,26 @@ impl EgfsData {
         if let Some(code) = self.reject_if_read_only() {
             return code;
         }
-        let budget_rc = self.prepare_metadata_budget();
-        if budget_rc != 0 {
-            return budget_rc;
-        }
         let name = path.trim_start_matches('/');
         let obj_id = {
             let datasets = self.datasets.lock();
-            datasets[0].lookup(name)
+            datasets[0].lookup_lazy(&self.spa, name)
         };
         let Some(obj_id) = obj_id else {
             return KernelError::FileNotFound.as_i32();
         };
+        let projection = EgfsMetaProjection {
+            object_id: Some(obj_id),
+            dir_bytes: Some(self.dir_len_estimate()),
+            ..EgfsMetaProjection::default()
+        };
+        let budget_rc = self.prepare_metadata_budget(&projection);
+        if budget_rc != 0 {
+            return budget_rc;
+        }
         let mut obj = {
             let datasets = self.datasets.lock();
-            match datasets[0].objset.get_obj(obj_id) {
+            match datasets[0].get_obj_lazy(&self.spa, obj_id) {
                 Some(o) => o,
                 None => return KernelError::FileNotFound.as_i32(),
             }
@@ -984,22 +1228,25 @@ impl EgfsData {
         let free_tree = {
             let mut datasets = self.datasets.lock();
             let ds = &mut datasets[0];
-            if obj.link_count > 1 && obj.obj_type != EgfsObjType::Dir {
+            let free_tree = if obj.link_count > 1 && obj.obj_type != EgfsObjType::Dir {
                 obj.link_count -= 1;
                 obj.dirty = true;
-                if !ds.objset.update_obj(&obj) {
+                if !ds.objset.put_obj(&obj) {
                     return KernelError::Io.as_i32();
                 }
-                if !ds.dir_zap.remove(name) {
+                if !ds.ensure_dir_loaded(&self.spa) || !ds.dir_zap.remove(name) {
                     return KernelError::Io.as_i32();
                 }
                 false
             } else {
-                if !ds.unlink(name) {
+                if !ds.unlink_lazy(&self.spa, name) {
                     return KernelError::Io.as_i32();
                 }
                 !obj.bp.is_null()
-            }
+            };
+            self.mark_meta_object(obj_id);
+            self.mark_meta_dir(ds.dir_zap.encoded_len());
+            free_tree
         };
         let txg = self.spa.current_txg();
         if free_tree {
@@ -1021,10 +1268,10 @@ impl EgfsData {
         // 平坦命名空间里没有 "" 这个 ZAP 键, 但挂载根 "/" 必须可 stat:
         // pivot_root 的 require_directory 判的就是新根 (挂载点) 本身.
         if name.is_empty() {
-            return ds.objset.get_root();
+            return ds.get_root_lazy(&self.spa);
         }
-        let obj_id = ds.lookup(name)?;
-        ds.objset.get_obj(obj_id)
+        let obj_id = ds.lookup_lazy(&self.spa, name)?;
+        ds.get_obj_lazy(&self.spa, obj_id)
     }
 
     /// 修改文件权限位, 成功返回 0.
@@ -1035,15 +1282,22 @@ impl EgfsData {
         if let Some(code) = self.reject_if_read_only() {
             return code;
         }
-        let name = path.trim_start_matches('/');
+        let Ok(obj_id) = self.resolve_existing_object(path) else {
+            return KernelError::FileNotFound.as_i32();
+        };
+        let projection = EgfsMetaProjection {
+            object_id: Some(obj_id),
+            ..EgfsMetaProjection::default()
+        };
+        let budget_rc = self.prepare_metadata_budget(&projection);
+        if budget_rc != 0 {
+            return budget_rc;
+        }
 
         let mut datasets = self.datasets.lock();
         let ds = &mut datasets[0];
-        let Some(obj_id) = ds.lookup(name) else {
-            return KernelError::FileNotFound.as_i32();
-        };
 
-        let Some(mut obj) = ds.objset.get_obj(obj_id) else {
+        let Some(mut obj) = ds.get_obj_lazy(&self.spa, obj_id) else {
             return KernelError::FileNotFound.as_i32();
         };
 
@@ -1052,7 +1306,8 @@ impl EgfsData {
         obj.ctime = crate::arch!(timestamp());
         obj.dirty = true;
 
-        if ds.objset.update_obj(&obj) {
+        if ds.objset.put_obj(&obj) {
+            self.mark_meta_object(obj_id);
             return 0;
         }
 
@@ -1072,15 +1327,22 @@ impl EgfsData {
         if let Some(code) = self.reject_if_read_only() {
             return code;
         }
-        let name = path.trim_start_matches('/');
+        let Ok(obj_id) = self.resolve_existing_object(path) else {
+            return KernelError::FileNotFound.as_i32();
+        };
+        let projection = EgfsMetaProjection {
+            object_id: Some(obj_id),
+            ..EgfsMetaProjection::default()
+        };
+        let budget_rc = self.prepare_metadata_budget(&projection);
+        if budget_rc != 0 {
+            return budget_rc;
+        }
 
         let mut datasets = self.datasets.lock();
         let ds = &mut datasets[0];
-        let Some(obj_id) = ds.lookup(name) else {
-            return KernelError::FileNotFound.as_i32();
-        };
 
-        let Some(mut obj) = ds.objset.get_obj(obj_id) else {
+        let Some(mut obj) = ds.get_obj_lazy(&self.spa, obj_id) else {
             return KernelError::FileNotFound.as_i32();
         };
 
@@ -1092,7 +1354,8 @@ impl EgfsData {
         obj.ctime = crate::arch!(timestamp());
         obj.dirty = true;
 
-        if ds.objset.update_obj(&obj) {
+        if ds.objset.put_obj(&obj) {
+            self.mark_meta_object(obj_id);
             return 0;
         }
 
@@ -1120,15 +1383,22 @@ impl EgfsData {
         if let Some(code) = self.reject_if_read_only() {
             return Err(KernelError::from_i32(-code));
         }
-        let name = path.trim_start_matches('/');
+        let Ok(obj_id) = self.resolve_existing_object(path) else {
+            return Err(KernelError::FileNotFound);
+        };
+        let projection = EgfsMetaProjection {
+            object_id: Some(obj_id),
+            ..EgfsMetaProjection::default()
+        };
+        let budget_rc = self.prepare_metadata_budget(&projection);
+        if budget_rc != 0 {
+            return Err(KernelError::from_i32(-budget_rc));
+        }
 
         let mut datasets = self.datasets.lock();
         let ds = &mut datasets[0];
-        let Some(obj_id) = ds.lookup(name) else {
-            return Err(KernelError::FileNotFound);
-        };
 
-        let Some(mut obj) = ds.objset.get_obj(obj_id) else {
+        let Some(mut obj) = ds.get_obj_lazy(&self.spa, obj_id) else {
             return Err(KernelError::FileNotFound);
         };
 
@@ -1141,7 +1411,8 @@ impl EgfsData {
         obj.ctime = crate::arch!(timestamp());
         obj.dirty = true;
 
-        if ds.objset.update_obj(&obj) {
+        if ds.objset.put_obj(&obj) {
+            self.mark_meta_object(obj_id);
             Ok(())
         } else {
             Err(KernelError::Io)
@@ -1156,16 +1427,12 @@ impl EgfsData {
         if let Some(code) = self.reject_if_read_only() {
             return code;
         }
-        let budget_rc = self.prepare_metadata_budget();
-        if budget_rc != 0 {
-            return budget_rc;
-        }
         let old_name = old_path.trim_start_matches('/');
         let new_name = new_path.trim_start_matches('/');
 
         let obj_id = {
             let datasets = self.datasets.lock();
-            match datasets[0].lookup(old_name) {
+            match datasets[0].lookup_lazy(&self.spa, old_name) {
                 Some(id) => id,
                 None => return KernelError::FileNotFound.as_i32(),
             }
@@ -1173,16 +1440,35 @@ impl EgfsData {
 
         {
             let datasets = self.datasets.lock();
-            if datasets[0].lookup(new_name).is_some() {
+            if datasets[0].lookup_lazy(&self.spa, new_name).is_some() {
                 return KernelError::AlreadyExists.as_i32();
             }
+        }
+        let dir_projected = self
+            .dir_len_estimate()
+            .saturating_add(Self::dir_entry_len(new_name));
+        let projection = EgfsMetaProjection {
+            dir_bytes: Some(dir_projected),
+            ..EgfsMetaProjection::default()
+        };
+        let budget_rc = self.prepare_metadata_budget(&projection);
+        if budget_rc != 0 {
+            return budget_rc;
         }
 
         {
             let datasets = self.datasets.lock();
             let ds = &datasets[0];
-            ds.dir_zap.remove(old_name);
-            ds.dir_zap.insert_u64(new_name, obj_id);
+            if !ds.ensure_dir_loaded(&self.spa) {
+                return KernelError::Io.as_i32();
+            }
+            if !ds.dir_zap.remove(old_name) {
+                return KernelError::FileNotFound.as_i32();
+            }
+            if !ds.dir_zap.insert_u64(new_name, obj_id) {
+                return KernelError::NoSpace.as_i32();
+            }
+            self.mark_meta_dir(ds.dir_zap.encoded_len());
         }
 
         let txg = self.spa.current_txg();
@@ -1200,17 +1486,24 @@ impl EgfsData {
         if let Some(code) = self.reject_if_read_only() {
             return code;
         }
-        let budget_rc = self.prepare_metadata_budget();
-        if budget_rc != 0 {
-            return budget_rc;
-        }
         let link_name = linkpath.trim_start_matches('/');
-
         {
             let datasets = self.datasets.lock();
-            if datasets[0].lookup(link_name).is_some() {
+            if datasets[0].lookup_lazy(&self.spa, link_name).is_some() {
                 return KernelError::AlreadyExists.as_i32();
             }
+        }
+        let dir_projected = self
+            .dir_len_estimate()
+            .saturating_add(Self::dir_entry_len(link_name));
+        let projection = EgfsMetaProjection {
+            new_objects: 1,
+            dir_bytes: Some(dir_projected),
+            ..EgfsMetaProjection::default()
+        };
+        let budget_rc = self.prepare_metadata_budget(&projection);
+        if budget_rc != 0 {
+            return budget_rc;
         }
 
         let obj_id = {
@@ -1227,11 +1520,11 @@ impl EgfsData {
             let mut datasets = self.datasets.lock();
             let ds = &mut datasets[0];
 
-            if let Some(mut obj) = ds.objset.get_obj_mut(obj_id) {
+            if let Some(mut obj) = ds.objset.get_obj(obj_id) {
                 obj.obj_type = EgfsObjType::Symlink;
                 obj.size = target.len() as u64;
                 obj.dirty = true;
-                ds.objset.update_obj(&obj);
+                ds.objset.put_obj(&obj);
             }
 
             let target_bytes = target.as_bytes();
@@ -1242,15 +1535,17 @@ impl EgfsData {
             if let Some(new_bp) =
                 self.spa
                     .allocate(target_bytes.len() as u64, cksum_type, comp_type, txg)
-                && let Some(mut obj) = ds.objset.get_obj_mut(obj_id)
+                && let Some(mut obj) = ds.objset.get_obj(obj_id)
             {
                 obj.bp = new_bp;
-                ds.objset.update_obj(&obj);
+                ds.objset.put_obj(&obj);
             }
 
-            if !ds.link(link_name, obj_id) {
+            if !ds.link_lazy(&self.spa, link_name, obj_id) {
                 return KernelError::Io.as_i32();
             }
+            self.mark_meta_object(obj_id);
+            self.mark_meta_dir(ds.dir_zap.encoded_len());
         }
 
         let txg = self.spa.current_txg();
@@ -1268,16 +1563,12 @@ impl EgfsData {
         if let Some(code) = self.reject_if_read_only() {
             return code;
         }
-        let budget_rc = self.prepare_metadata_budget();
-        if budget_rc != 0 {
-            return budget_rc;
-        }
         let old_name = old_path.trim_start_matches('/');
         let new_name = new_path.trim_start_matches('/');
 
         let obj_id = {
             let datasets = self.datasets.lock();
-            match datasets[0].lookup(old_name) {
+            match datasets[0].lookup_lazy(&self.spa, old_name) {
                 Some(id) => id,
                 None => return KernelError::FileNotFound.as_i32(),
             }
@@ -1285,7 +1576,7 @@ impl EgfsData {
 
         let obj = {
             let datasets = self.datasets.lock();
-            match datasets[0].objset.get_obj(obj_id) {
+            match datasets[0].get_obj_lazy(&self.spa, obj_id) {
                 Some(o) => o,
                 None => return KernelError::FileNotFound.as_i32(),
             }
@@ -1296,24 +1587,38 @@ impl EgfsData {
 
         {
             let datasets = self.datasets.lock();
-            if datasets[0].lookup(new_name).is_some() {
+            if datasets[0].lookup_lazy(&self.spa, new_name).is_some() {
                 return KernelError::AlreadyExists.as_i32();
             }
+        }
+        let dir_projected = self
+            .dir_len_estimate()
+            .saturating_add(Self::dir_entry_len(new_name));
+        let projection = EgfsMetaProjection {
+            object_id: Some(obj_id),
+            dir_bytes: Some(dir_projected),
+            ..EgfsMetaProjection::default()
+        };
+        let budget_rc = self.prepare_metadata_budget(&projection);
+        if budget_rc != 0 {
+            return budget_rc;
         }
 
         {
             let mut datasets = self.datasets.lock();
             let ds = &mut datasets[0];
 
-            if let Some(mut obj) = ds.objset.get_obj_mut(obj_id) {
+            if let Some(mut obj) = ds.get_obj_lazy(&self.spa, obj_id) {
                 obj.link_count += 1;
                 obj.dirty = true;
-                ds.objset.update_obj(&obj);
+                ds.objset.put_obj(&obj);
             }
 
-            if !ds.link(new_name, obj_id) {
+            if !ds.link_lazy(&self.spa, new_name, obj_id) {
                 return KernelError::Io.as_i32();
             }
+            self.mark_meta_object(obj_id);
+            self.mark_meta_dir(ds.dir_zap.encoded_len());
         }
 
         let txg = self.spa.current_txg();
@@ -1332,7 +1637,7 @@ impl EgfsData {
 
         let obj_id = {
             let datasets = self.datasets.lock();
-            match datasets[0].lookup(name) {
+            match datasets[0].lookup_lazy(&self.spa, name) {
                 Some(id) => id,
                 None => return KernelError::FileNotFound.as_i32(),
             }
@@ -1340,7 +1645,7 @@ impl EgfsData {
 
         let obj = {
             let datasets = self.datasets.lock();
-            match datasets[0].objset.get_obj(obj_id) {
+            match datasets[0].get_obj_lazy(&self.spa, obj_id) {
                 Some(o) => o,
                 None => return KernelError::FileNotFound.as_i32(),
             }
@@ -1377,9 +1682,9 @@ impl EgfsData {
         let obj_name = path.trim_start_matches('/');
         let datasets = self.datasets.lock();
         let obj_id = datasets[0]
-            .lookup(obj_name)
+            .lookup_lazy(&self.spa, obj_name)
             .ok_or(KernelError::FileNotFound)?;
-        if datasets[0].objset.get_obj(obj_id).is_none() {
+        if datasets[0].get_obj_lazy(&self.spa, obj_id).is_none() {
             return Err(KernelError::FileNotFound);
         }
         Ok(obj_id)
@@ -1415,8 +1720,25 @@ impl EgfsData {
             Err(err) => return err.as_i32(),
         };
         let key = Self::xattr_key(obj_id, name);
+        let xattr_projected = self
+            .xattr_len_estimate()
+            .saturating_add(key.len())
+            .saturating_add(value.len())
+            .saturating_add(6);
+        let projection = EgfsMetaProjection {
+            xattr_bytes: Some(xattr_projected),
+            ..EgfsMetaProjection::default()
+        };
+        let budget_rc = self.prepare_metadata_budget(&projection);
+        if budget_rc != 0 {
+            return budget_rc;
+        }
         let datasets = self.datasets.lock();
+        if !datasets[0].ensure_xattr_loaded(&self.spa) {
+            return KernelError::Io.as_i32();
+        }
         if datasets[0].xattr_zap.insert(&key, value) {
+            self.mark_meta_xattr(datasets[0].xattr_zap.encoded_len());
             0
         } else {
             KernelError::NoSpace.as_i32()
@@ -1435,6 +1757,9 @@ impl EgfsData {
         let key = Self::xattr_key(obj_id, name);
         let value = {
             let datasets = self.datasets.lock();
+            if !datasets[0].ensure_xattr_loaded(&self.spa) {
+                return KernelError::Io.as_i32();
+            }
             datasets[0].xattr_zap.lookup(&key)
         };
         let Some(value) = value else {
@@ -1456,6 +1781,9 @@ impl EgfsData {
         let prefix = alloc::format!("{obj_id}:");
         let (names, total) = {
             let datasets = self.datasets.lock();
+            if !datasets[0].ensure_xattr_loaded(&self.spa) {
+                return KernelError::Io.as_i32();
+            }
             let mut names = Vec::new();
             let mut total = 0usize;
             for key in datasets[0].xattr_zap.keys() {
@@ -1493,8 +1821,20 @@ impl EgfsData {
             Err(err) => return err.as_i32(),
         };
         let key = Self::xattr_key(obj_id, name);
+        let projection = EgfsMetaProjection {
+            xattr_bytes: Some(self.xattr_len_estimate()),
+            ..EgfsMetaProjection::default()
+        };
+        let budget_rc = self.prepare_metadata_budget(&projection);
+        if budget_rc != 0 {
+            return budget_rc;
+        }
         let datasets = self.datasets.lock();
+        if !datasets[0].ensure_xattr_loaded(&self.spa) {
+            return KernelError::Io.as_i32();
+        }
         if datasets[0].xattr_zap.remove(&key) {
+            self.mark_meta_xattr(datasets[0].xattr_zap.encoded_len());
             0
         } else {
             KernelError::FileNotFound.as_i32()
@@ -1514,7 +1854,8 @@ impl EgfsData {
             return 0;
         }
         let txg = self.spa.advance_txg();
-        let meta_bp = self.serialize_dataset_metadata(txg);
+        let meta_commit = self.serialize_dataset_metadata(txg);
+        let meta_bp = meta_commit.as_ref().map(|(bp, _)| *bp);
         if self.is_disk_mode() && meta_bp.is_none() {
             crate::slog_err!(
                 FS,
@@ -1535,11 +1876,10 @@ impl EgfsData {
         let rc = self.commit_final_uberblock(txg, meta_bp);
         if rc == 0 {
             self.zil.sync(txg);
-            self.dirty_bytes.store(0, Ordering::Release);
-            if self.is_disk_mode()
-                && let Some(bp) = meta_bp
-            {
-                self.reclaim_after_commit(bp, old_root_for_reclaim, txg);
+            self.clear_dirty_tracking();
+            if let Some((bp, header)) = &meta_commit {
+                self.reclaim_after_commit(*bp, old_root_for_reclaim, txg);
+                self.install_after_commit(bp, header);
             }
         } else if self.is_disk_mode() {
             // 最终提交失败: 内存 uberblock 保持在中间态 (旧根 + 新 zil_head),
@@ -1623,6 +1963,14 @@ impl EgfsData {
         } else {
             0
         }
+    }
+
+    /// 提交成功后释放已物化元数据缓存, 改由新头部按需加载.
+    fn install_after_commit(&self, bp: &EgfsBlockPointer, header: &EgfsMetadataHeaderV2) {
+        let datasets = self.datasets.lock();
+        let ds = &datasets[0];
+        ds.install_lazy_metadata(Self::lazy_from_header(header), header.next_obj_id);
+        *ds.root_bp.lock() = *bp;
     }
 
     /// 提交成功后切换当前根, 并在无快照/克隆引用时回收过期块并刷新 spacemap.
@@ -1990,6 +2338,14 @@ impl EgfsData {
                 if let Some(origin) = ds.snapshot_origin {
                     *origin_counts.entry(origin).or_insert(0) += 1;
                 }
+                if !ds.ensure_all_loaded(&self.spa) {
+                    ok = false;
+                    report.errors.push(alloc::format!(
+                        "dataset {} metadata lazy load failed",
+                        ds.ds_id
+                    ));
+                    continue;
+                }
                 let objs = ds.objset.objects.lock();
                 let (dir_ok, refs) = Self::check_dataset_dir_entries(
                     ds.ds_id,
@@ -2192,11 +2548,19 @@ impl EgfsData {
                 if let Some(origin) = ds.snapshot_origin {
                     *origin_counts.entry(origin).or_insert(0) += 1;
                 }
+                if !ds.ensure_all_loaded(&self.spa) {
+                    return KernelError::Io.as_i32();
+                }
                 changed |= Self::repair_dataset_references(ds);
             }
         }
         changed |= self.repair_snapshot_refcounts(&origin_counts);
-        if changed { self.sync() } else { 0 }
+        if changed {
+            self.mark_all_metadata_dirty();
+            self.sync()
+        } else {
+            0
+        }
     }
 
     /// 把已提交的旧根元数据块及其五条元数据流登记为延迟回收.
@@ -2239,7 +2603,10 @@ impl EgfsData {
     ///
     /// v2 头部保存对象表、目录、xattr 表与快照表四组流根指针; 各流独立走 COW
     /// 多级块树, 快照表与数据集元数据在同一 txg 提交.
-    fn serialize_dataset_metadata(&self, txg: u64) -> Option<EgfsBlockPointer> {
+    fn serialize_dataset_metadata(
+        &self,
+        txg: u64,
+    ) -> Option<(EgfsBlockPointer, EgfsMetadataHeaderV2)> {
         if !self.is_disk_mode() {
             return None;
         }
@@ -2247,7 +2614,7 @@ impl EgfsData {
             crate::slog_err!(FS, "[EGFS] serialize: snapshot collect failed");
             return None;
         };
-        let Some(obj_buf) = Self::encode_object_table(&snap.objects) else {
+        let Some(obj_buf) = meta_lazy::encode_object_table(&snap.objects) else {
             crate::slog_err!(FS, "[EGFS] serialize: encode object table failed");
             return None;
         };
@@ -2288,7 +2655,7 @@ impl EgfsData {
         if self.spa.failpoint(EgfsFailPoint::MetadataWriteAfter) != 0 {
             return None;
         }
-        Some(root_bp)
+        Some((root_bp, header))
     }
 
     fn write_meta_stream(&self, bytes: &[u8], txg: u64, label: &str) -> Option<EgfsBlockPointer> {
@@ -2366,6 +2733,9 @@ impl EgfsData {
         let (objects, dir_encoded, xattr_encoded, next_id, clone_records) = {
             let datasets = self.datasets.lock();
             let ds = &datasets[0];
+            if !ds.ensure_all_loaded(&self.spa) {
+                return None;
+            }
             let objs = ds.objset.objects.lock();
             let obj_clones: Vec<EgfsDmuObject> =
                 objs.values().filter(|o| o.used).copied().collect();
@@ -2421,118 +2791,107 @@ impl EgfsData {
         })
     }
 
-    /// 将对象清单编码为连续记录流.
-    fn encode_object_table(objects: &[EgfsDmuObject]) -> Option<Vec<u8>> {
-        const OBJ_RECORD_SIZE: usize = 202;
-        let total = objects.len().checked_mul(OBJ_RECORD_SIZE)?;
-        let mut buf = vec![0u8; total];
-        let mut off = 0usize;
-        for obj in objects {
-            off = Self::write_object_record(&mut buf, off, obj)?;
+    /// 读取元数据根块 (经 ARC 元数据缓存).
+    fn read_meta_block(&self, bp: &EgfsBlockPointer) -> Option<Vec<u8>> {
+        if bp.is_null() || !self.is_disk_mode() {
+            return None;
         }
-        Some(buf)
+        let phys = usize::try_from(bp.prop.physical_size).ok()?;
+        if phys < 32 + 2 * EgfsBlockPointer::BYTES {
+            return None;
+        }
+        let mut meta = vec![0u8; phys];
+        if self
+            .spa
+            .read_bp_cached(bp, &mut meta, EgfsArcBufType::Metadata)
+            != 0
+            || meta.len() < 4
+        {
+            return None;
+        }
+        Some(meta)
     }
 
-    /// 写入单条对象记录, 返回下一个写入偏移; 越界返回 `None`
-    fn write_object_record(buf: &mut [u8], mut off: usize, obj: &EgfsDmuObject) -> Option<usize> {
-        const OBJ_RECORD_SIZE: usize = 202;
-
-        if off + OBJ_RECORD_SIZE > buf.len() {
+    /// 解码并校验 v2 元数据头部与 incompat 特性位.
+    fn decode_v2_header(meta: &[u8]) -> Option<EgfsMetadataHeaderV2> {
+        if meta.len() < HV_META_HEADER_BYTES {
             return None;
         }
-        if !Self::write_le64(buf, off, obj.obj_id) {
+        let header = EgfsMetadataHeaderV2::decode(meta)?;
+        if header.has_unknown_incompat() {
+            crate::slog_err!(
+                FS,
+                "[EGFS] deserialize: 未知 incompat 特性位 0x{:x}, 拒绝挂载",
+                header.feature_incompat
+            );
             return None;
         }
-        off += 8;
-        buf[off] = obj.obj_type as u8;
-        off += 1;
-        if !Self::write_le32(buf, off, obj.block_size) {
-            return None;
-        }
-        off += 4;
-        if !Self::write_le64(buf, off, obj.nblocks) {
-            return None;
-        }
-        off += 8;
-        if !Self::write_le64(buf, off, obj.size) {
-            return None;
-        }
-        off += 8;
-        if off + EgfsBlockPointer::BYTES > buf.len() {
-            return None;
-        }
-        let bp_bytes = obj.bp.as_bytes();
-        buf[off..off + EgfsBlockPointer::BYTES].copy_from_slice(bp_bytes);
-        off += EgfsBlockPointer::BYTES;
-        if !Self::write_le64(buf, off, obj.atime) {
-            return None;
-        }
-        off += 8;
-        if !Self::write_le64(buf, off, obj.mtime) {
-            return None;
-        }
-        off += 8;
-        if !Self::write_le64(buf, off, obj.ctime) {
-            return None;
-        }
-        off += 8;
-        if !Self::write_le64(buf, off, obj.owner_subject) {
-            return None;
-        }
-        off += 8;
-        if !Self::write_le64(buf, off, obj.group_subject) {
-            return None;
-        }
-        off += 8;
-        buf[off] = obj.label_level;
-        off += 1;
-        if !Self::write_le16(buf, off, obj.access_bits) {
-            return None;
-        }
-        off += 2;
-        if !Self::write_le32(buf, off, obj.link_count) {
-            return None;
-        }
-        off += 4;
-        if !Self::write_le32(buf, off, obj.flags) {
-            return None;
-        }
-        off += 4;
-        if !Self::write_le64(buf, off, obj.birth_txg) {
-            return None;
-        }
-        off += 8;
-        buf[off] = u8::from(obj.used);
-        off += 1;
-        off += 1;
-        Some(off)
+        Some(header)
     }
 
-    /// 从块指针反序列化数据集元数据, 成功返回 `true`.
+    fn lazy_from_header(header: &EgfsMetadataHeaderV2) -> EgfsLazyMeta {
+        EgfsLazyMeta::new(
+            EgfsLazyStream::new(header.obj_bp, header.obj_len, header.obj_count),
+            EgfsLazyStream::new(header.dir_bp, header.dir_len, header.entry_count),
+            EgfsLazyStream::new(header.xattr_bp, header.xattr_len, header.xattr_count),
+        )
+    }
+
+    /// 按需恢复数据集元数据: 仅校验头部与快照/克隆表, 对象/目录/xattr 留待首次访问.
     fn deserialize_dataset_metadata(&self, bp: &EgfsBlockPointer) -> bool {
-        let Some(parsed) = self.parse_dataset_metadata(bp) else {
+        let Some(meta) = self.read_meta_block(bp) else {
             return false;
         };
-        let ParsedMetadata {
-            objects,
-            dir_zap,
-            xattr_zap,
-            next_obj_id,
-            format_version,
-            read_only,
-            snapshots,
-            clone_datasets,
-        } = parsed;
-        let mut parsed_clones = Vec::with_capacity(clone_datasets.len());
-        for record in &clone_datasets {
-            let Some(clone_meta) = self.parse_dataset_metadata(&record.root_bp) else {
-                crate::slog_err!(FS, "[EGFS] MOUNT: 克隆数据集元数据解析失败");
+        if &meta[..4] == HV_META_MAGIC_V1 {
+            let Some(parsed) = self.parse_v1_metadata(&meta) else {
                 return false;
             };
-            parsed_clones.push((record.clone(), clone_meta));
+            let ok = self.restore_metadata(
+                parsed.objects,
+                &parsed.dir_zap,
+                &parsed.xattr_zap,
+                parsed.next_obj_id,
+                bp,
+                false,
+            );
+            self.snap_mgr.reset();
+            self.format_version.store(1, Ordering::Release);
+            self.read_only.store(true, Ordering::Release);
+            return ok;
         }
-        if !self.restore_metadata(objects, &dir_zap, &xattr_zap, next_obj_id, bp, !read_only) {
+        if &meta[..4] != HV_META_MAGIC_V2 {
             return false;
+        }
+        let Some(header) = Self::decode_v2_header(&meta) else {
+            return false;
+        };
+        let snapshots = if header.snap_len == 0 {
+            if header.snap_count != 0 {
+                return false;
+            }
+            None
+        } else {
+            let Some(snaps) = self.read_v2_snapshots(&header) else {
+                return false;
+            };
+            Some(snaps)
+        };
+        let Some(clone_records) = self.read_v2_clone_datasets(&header) else {
+            return false;
+        };
+        let read_only = header.needs_read_only_mount();
+        {
+            let mut datasets = self.datasets.lock();
+            let ds = &mut datasets[0];
+            ds.install_lazy_metadata(Self::lazy_from_header(&header), header.next_obj_id);
+            *ds.root_bp.lock() = *bp;
+            if read_only {
+                ds.writeable = false;
+                ds.activate_read_only();
+            } else {
+                ds.writeable = true;
+                ds.activate();
+            }
         }
         if let Some((snaps, next_id)) = snapshots {
             let purged = self.snap_mgr.install_decoded(snaps, next_id);
@@ -2542,21 +2901,21 @@ impl EgfsData {
         } else {
             self.snap_mgr.reset();
         }
-        if !self.restore_clone_datasets(parsed_clones, read_only) {
+        if !self.restore_clone_datasets_lazy(&clone_records, read_only) {
             return false;
         }
-        self.format_version.store(format_version, Ordering::Release);
+        self.format_version.store(2, Ordering::Release);
         self.read_only.store(read_only, Ordering::Release);
         true
     }
 
-    fn restore_clone_datasets(
+    fn restore_clone_datasets_lazy(
         &self,
-        parsed_clones: Vec<(EgfsCloneDatasetRecord, ParsedMetadata)>,
-        read_only: bool,
+        records: &[EgfsCloneDatasetRecord],
+        parent_read_only: bool,
     ) -> bool {
-        let mut rebuilt = Vec::with_capacity(parsed_clones.len());
-        for (record, meta) in parsed_clones {
+        let mut rebuilt = Vec::with_capacity(records.len());
+        for record in records {
             let name = record.get_name();
             if name.is_empty() || record.ds_id == 0 {
                 return false;
@@ -2565,16 +2924,18 @@ impl EgfsData {
             ds.snapshot_origin = (record.origin_snap != 0).then_some(record.origin_snap);
             ds.birth_txg.store(record.birth_txg, Ordering::Release);
             ds.used_space.store(record.used_space, Ordering::Release);
-            if !Self::populate_dataset(
-                &mut ds,
-                meta.objects,
-                &meta.dir_zap,
-                &meta.xattr_zap,
-                meta.next_obj_id,
-                record.root_bp,
-                record.writeable && !read_only,
-            ) {
-                return false;
+            let writeable = record.writeable && !parent_read_only;
+            if !record.root_bp.is_null() {
+                if !self.restore_clone_dataset_from_bp(&mut ds, &record.root_bp, writeable) {
+                    return false;
+                }
+            } else if writeable {
+                ds.writeable = true;
+                ds.init(0);
+            } else {
+                ds.writeable = false;
+                ds.init(0);
+                ds.activate_read_only();
             }
             rebuilt.push(ds);
         }
@@ -2582,6 +2943,47 @@ impl EgfsData {
         datasets.truncate(1);
         datasets.extend(rebuilt);
         true
+    }
+
+    fn restore_clone_dataset_from_bp(
+        &self,
+        ds: &mut EgfsDataset,
+        bp: &EgfsBlockPointer,
+        writeable: bool,
+    ) -> bool {
+        let Some(meta) = self.read_meta_block(bp) else {
+            return false;
+        };
+        if &meta[..4] == HV_META_MAGIC_V2 {
+            let Some(header) = Self::decode_v2_header(&meta) else {
+                return false;
+            };
+            ds.install_lazy_metadata(Self::lazy_from_header(&header), header.next_obj_id);
+            *ds.root_bp.lock() = *bp;
+            if writeable && !header.needs_read_only_mount() {
+                ds.writeable = true;
+                ds.activate();
+            } else {
+                ds.writeable = false;
+                ds.activate_read_only();
+            }
+            return true;
+        }
+        if &meta[..4] == HV_META_MAGIC_V1 {
+            let Some(parsed) = self.parse_dataset_metadata(bp) else {
+                return false;
+            };
+            return Self::populate_dataset(
+                ds,
+                parsed.objects,
+                &parsed.dir_zap,
+                &parsed.xattr_zap,
+                parsed.next_obj_id,
+                *bp,
+                writeable && !parsed.read_only,
+            );
+        }
+        false
     }
 
     /// 解析块指针指向的 v1/v2 元数据块, 不修改任何运行时状态.
@@ -2633,7 +3035,6 @@ impl EgfsData {
             dir_zap,
             xattr_zap: EgfsZap::new(),
             next_obj_id,
-            format_version: 1,
             read_only: true,
             snapshots: None,
             clone_datasets: Vec::new(),
@@ -2665,14 +3066,20 @@ impl EgfsData {
             entry_count,
         )?;
         let xattr_zap = self.read_v2_xattr(&header)?;
-        let snapshots = Some(self.read_v2_snapshots(&header)?);
+        let snapshots = if header.snap_len == 0 {
+            if header.snap_count != 0 {
+                return None;
+            }
+            None
+        } else {
+            Some(self.read_v2_snapshots(&header)?)
+        };
         let clone_datasets = self.read_v2_clone_datasets(&header)?;
         Some(ParsedMetadata {
             objects,
             dir_zap,
             xattr_zap,
             next_obj_id: header.next_obj_id,
-            format_version: 2,
             read_only: header.needs_read_only_mount(),
             snapshots,
             clone_datasets,
@@ -2747,7 +3154,7 @@ impl EgfsData {
         }
         let obj_buf = block_tree::read_stream(&self.spa, obj_bp, usize::try_from(obj_len).ok()?)?;
         let dir_buf = block_tree::read_stream(&self.spa, dir_bp, usize::try_from(dir_len).ok()?)?;
-        let objects = Self::decode_object_table(&obj_buf, obj_count)?;
+        let objects = meta_lazy::decode_object_table(&obj_buf, obj_count)?;
         let dir_zap = EgfsZap::decode(&dir_buf).or_else(|| {
             crate::slog_err!(
                 FS,
@@ -2756,18 +3163,6 @@ impl EgfsData {
             None
         })?;
         (dir_zap.len() == entry_count).then_some((objects, dir_zap))
-    }
-
-    /// 解码对象记录流, 返回对象清单; 记录数或字段非法返回 `None`.
-    fn decode_object_table(buf: &[u8], obj_count: usize) -> Option<Vec<EgfsDmuObject>> {
-        let mut objects = Vec::with_capacity(obj_count);
-        let mut off = 0usize;
-        for _ in 0..obj_count {
-            let (obj, next_off) = Self::parse_object_record(buf, off)?;
-            objects.push(obj);
-            off = next_off;
-        }
-        (off == buf.len()).then_some(objects)
     }
 
     /// 用反序列化结果替换对象表、目录索引、xattr 表与根指针.
@@ -2834,124 +3229,6 @@ impl EgfsData {
         true
     }
 
-    /// 解析单条对象记录, 返回 (对象, 下一个偏移); 越界或字段缺失返回 `None`
-    fn parse_object_record(buf: &[u8], mut off: usize) -> Option<(EgfsDmuObject, usize)> {
-        const OBJ_RECORD_SIZE: usize = 202;
-
-        if off + OBJ_RECORD_SIZE > buf.len() {
-            return None;
-        }
-
-        let obj_id = Self::read_le64(buf, off)?;
-        off += 8;
-        let obj_type = EgfsObjType::from_u8(buf[off]);
-        off += 1;
-        let _block_size = Self::read_le32(buf, off)?;
-        off += 4;
-        let nblocks = Self::read_le64(buf, off)?;
-        off += 8;
-        let size = Self::read_le64(buf, off)?;
-        off += 8;
-
-        if off + EgfsBlockPointer::BYTES > buf.len() {
-            return None;
-        }
-        let bp_val = EgfsBlockPointer::from_bytes(&buf[off..off + EgfsBlockPointer::BYTES])?;
-        off += EgfsBlockPointer::BYTES;
-
-        let atime = Self::read_le64(buf, off)?;
-        off += 8;
-        let mtime = Self::read_le64(buf, off)?;
-        off += 8;
-        let ctime = Self::read_le64(buf, off)?;
-        off += 8;
-        let owner_subject = Self::read_le64(buf, off)?;
-        off += 8;
-        let group_subject = Self::read_le64(buf, off)?;
-        off += 8;
-        let label_level = buf[off];
-        off += 1;
-        let access_bits = Self::read_le16(buf, off)?;
-        off += 2;
-        let link_count = Self::read_le32(buf, off)?;
-        off += 4;
-        let flags = Self::read_le32(buf, off)?;
-        off += 4;
-        let birth_txg = Self::read_le64(buf, off)?;
-        off += 8;
-        let used = buf[off] != 0;
-        off += 1;
-        off += 1;
-        let obj = EgfsDmuObject {
-            obj_id,
-            obj_type,
-            block_size: crate::functions::intcast::low_u32_from_u64(HV_POOL_BLOCK_SIZE),
-            nblocks,
-            size,
-            bp: bp_val,
-            atime,
-            mtime,
-            ctime,
-            owner_subject,
-            group_subject,
-            label_level,
-            access_bits,
-            link_count,
-            flags,
-            birth_txg,
-            data_hash: [0; 4],
-            fill: 0,
-            dirty: false,
-            used,
-        };
-        Some((obj, off))
-    }
-
-    fn write_le16(buf: &mut [u8], off: usize, v: u16) -> bool {
-        if off + 2 > buf.len() {
-            return false;
-        }
-        let b = v.to_le_bytes();
-        buf[off] = b[0];
-        buf[off + 1] = b[1];
-        true
-    }
-
-    fn write_le32(buf: &mut [u8], off: usize, v: u32) -> bool {
-        if off + 4 > buf.len() {
-            return false;
-        }
-        let b = v.to_le_bytes();
-        buf[off] = b[0];
-        buf[off + 1] = b[1];
-        buf[off + 2] = b[2];
-        buf[off + 3] = b[3];
-        true
-    }
-
-    fn write_le64(buf: &mut [u8], off: usize, v: u64) -> bool {
-        if off + 8 > buf.len() {
-            return false;
-        }
-        let b = v.to_le_bytes();
-        buf[off] = b[0];
-        buf[off + 1] = b[1];
-        buf[off + 2] = b[2];
-        buf[off + 3] = b[3];
-        buf[off + 4] = b[4];
-        buf[off + 5] = b[5];
-        buf[off + 6] = b[6];
-        buf[off + 7] = b[7];
-        true
-    }
-
-    fn read_le16(buf: &[u8], off: usize) -> Option<u16> {
-        if off + 2 > buf.len() {
-            return None;
-        }
-        Some(u16::from_le_bytes([buf[off], buf[off + 1]]))
-    }
-
     fn read_le32(buf: &[u8], off: usize) -> Option<u32> {
         if off + 4 > buf.len() {
             return None;
@@ -2988,6 +3265,18 @@ impl EgfsData {
         if let Some(code) = self.reject_if_read_only() {
             return code;
         }
+        let snapshot_projected = self
+            .snap_mgr
+            .encoded_len()
+            .saturating_add(HV_SNAP_RECORD_BYTES);
+        let projection = EgfsMetaProjection {
+            snapshot_bytes: Some(snapshot_projected),
+            ..EgfsMetaProjection::default()
+        };
+        let budget_rc = self.prepare_metadata_budget(&projection);
+        if budget_rc != 0 {
+            return budget_rc;
+        }
         if self.is_disk_mode() {
             let rc = self.sync();
             if rc != 0 {
@@ -3003,6 +3292,8 @@ impl EgfsData {
             Ok(id) => id,
             Err(err) => return Self::map_snapshot_error(err),
         };
+        let snap_len = self.snap_mgr.encoded_len();
+        self.mark_meta_snapshot(snap_len);
         if self.is_disk_mode() {
             let rc = self.sync();
             if rc != 0 {
@@ -3026,6 +3317,8 @@ impl EgfsData {
         if let Err(err) = self.snap_mgr.mark_deleting(snap_id, snap.ds_id) {
             return Self::map_snapshot_error(err);
         }
+        let snap_len = self.snap_mgr.encoded_len();
+        self.mark_meta_snapshot(snap_len);
         // 磁盘模式按两阶段提交: 先持久化 DELETING 阶段, 再回收并提交表项移除.
         if self.is_disk_mode() {
             let rc = self.sync();
@@ -3034,6 +3327,8 @@ impl EgfsData {
             }
         }
         self.snap_mgr.reclaim_deleting();
+        let snap_len = self.snap_mgr.encoded_len();
+        self.mark_meta_snapshot(snap_len);
         if self.is_disk_mode() {
             let rc = self.sync();
             if rc != 0 {
@@ -3075,6 +3370,8 @@ impl EgfsData {
         }
         let datasets = self.datasets.lock();
         if self.snap_mgr.rollback(snap_id, &datasets[0]) {
+            drop(datasets);
+            self.mark_all_metadata_dirty();
             0
         } else {
             KernelError::Io.as_i32()
@@ -3092,38 +3389,37 @@ impl EgfsData {
         let Some(snap) = self.snap_mgr.get_snapshot(snap_id) else {
             return KernelError::Io.as_i32();
         };
-        let parsed = if self.is_disk_mode() && !snap.root_bp.is_null() {
-            match self.parse_dataset_metadata(&snap.root_bp) {
-                Some(p) => Some(p),
-                None => return KernelError::Io.as_i32(),
-            }
-        } else {
-            None
-        };
         let ds_id = { self.datasets.lock().len() as u64 };
         if usize::try_from(ds_id).is_ok_and(|id| id >= HV_DS_MAX_DATASETS) {
             return KernelError::NoSpace.as_i32();
+        }
+        let clone_projected =
+            Self::clone_table_len(crate::functions::intcast::usize_from_u64(ds_id));
+        let projection = EgfsMetaProjection {
+            snapshot_bytes: Some(self.snap_mgr.encoded_len()),
+            clone_bytes: Some(clone_projected),
+            ..EgfsMetaProjection::default()
+        };
+        let budget_rc = self.prepare_metadata_budget(&projection);
+        if budget_rc != 0 {
+            return budget_rc;
         }
         let txg = self.spa.current_txg();
         let Some(mut ds) = self.snap_mgr.create_clone(snap_id, ds_id, name, txg) else {
             return KernelError::Io.as_i32();
         };
-        if let Some(parsed) = parsed {
-            if !Self::populate_dataset(
-                &mut ds,
-                parsed.objects,
-                &parsed.dir_zap,
-                &parsed.xattr_zap,
-                parsed.next_obj_id,
-                snap.root_bp,
-                true,
-            ) {
+        if self.is_disk_mode() && !snap.root_bp.is_null() {
+            if !self.restore_clone_dataset_from_bp(&mut ds, &snap.root_bp, true) {
                 return KernelError::Io.as_i32();
             }
         } else {
             ds.init(0);
         }
         self.datasets.lock().push(ds);
+        let clone_len = Self::clone_table_len(crate::functions::intcast::usize_from_u64(ds_id));
+        self.mark_meta_clone(clone_len);
+        let snap_len = self.snap_mgr.encoded_len();
+        self.mark_meta_snapshot(snap_len);
         if self.is_disk_mode() {
             let rc = self.sync();
             if rc != 0 {
@@ -3152,6 +3448,26 @@ impl EgfsData {
     }
 
     fn restore_dataset_from_bp(&self, bp: &EgfsBlockPointer, writeable: bool) -> bool {
+        let Some(meta) = self.read_meta_block(bp) else {
+            return false;
+        };
+        if &meta[..4] == HV_META_MAGIC_V2 {
+            let Some(header) = Self::decode_v2_header(&meta) else {
+                return false;
+            };
+            let mut datasets = self.datasets.lock();
+            let ds = &mut datasets[0];
+            ds.install_lazy_metadata(Self::lazy_from_header(&header), header.next_obj_id);
+            *ds.root_bp.lock() = *bp;
+            if writeable && !header.needs_read_only_mount() {
+                ds.writeable = true;
+                ds.activate();
+            } else {
+                ds.writeable = false;
+                ds.activate_read_only();
+            }
+            return true;
+        }
         let Some(parsed) = self.parse_dataset_metadata(bp) else {
             return false;
         };
@@ -3161,7 +3477,7 @@ impl EgfsData {
             &parsed.xattr_zap,
             parsed.next_obj_id,
             bp,
-            writeable,
+            writeable && !parsed.read_only,
         )
     }
 
@@ -3177,7 +3493,7 @@ impl EgfsData {
         };
         let obj = {
             let datasets = self.datasets.lock();
-            match datasets[0].objset.get_obj(obj_id) {
+            match datasets[0].get_obj_lazy(&self.spa, obj_id) {
                 Some(o) => o,
                 None => return i64::from(KernelError::FileNotFound.as_i32()),
             }

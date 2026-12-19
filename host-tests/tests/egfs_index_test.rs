@@ -248,7 +248,12 @@ fn directory_zap_grows_past_256_and_persists_long_names() {
     drop(fs);
 
     let fs = Egfs::open(dev).expect("重挂失败");
-    assert_eq!(fs.data().datasets.lock()[0].dir_zap.len(), 300);
+    {
+        let datasets = fs.data().datasets.lock();
+        let ds = &datasets[0];
+        assert!(ds.ensure_all_loaded(&fs.data().spa));
+        assert_eq!(ds.dir_zap.len(), 300);
+    }
     for idx in [0usize, 127, 255, 299] {
         let fd = fs
             .open_file(&names[idx], 0x0002, 0)

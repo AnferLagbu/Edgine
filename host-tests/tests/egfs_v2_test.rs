@@ -130,7 +130,7 @@ fn snapshot_persists_rollback_busy_and_clone_refcount() {
         let datasets = fs.data().datasets.lock();
         assert_eq!(datasets.len(), 2, "应保留克隆数据集");
         assert!(
-            datasets[1].lookup("base").is_some(),
+            datasets[1].lookup_lazy(&fs.data().spa, "base").is_some(),
             "克隆应恢复快照时刻的目录索引"
         );
     }
@@ -160,7 +160,10 @@ fn snapshot_persists_rollback_busy_and_clone_refcount() {
                 .load(std::sync::atomic::Ordering::Acquire)
                 > 0
         );
-        assert!(datasets[1].lookup("base").is_some(), "克隆目录应可查询");
+        assert!(
+            datasets[1].lookup_lazy(&fs.data().spa, "base").is_some(),
+            "克隆目录应可查询"
+        );
     }
 }
 

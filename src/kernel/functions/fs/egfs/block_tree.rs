@@ -276,6 +276,44 @@ pub fn free_bp_tree(spa: &EgfsSpa, root: &EgfsBlockPointer, txg: u64) -> usize {
     walk(spa, root, 0, txg)
 }
 
+/// 从块树字节流的指定逻辑偏移读取一段区间, 仅访问覆盖到的叶子块.
+///
+/// `total_len` 为流的逻辑总长度; 越界、根指针非法或任一叶子块读取失败返回 `false`.
+pub fn read_stream_range(
+    spa: &EgfsSpa,
+    root: &EgfsBlockPointer,
+    total_len: usize,
+    offset: usize,
+    out: &mut [u8],
+) -> bool {
+    if out.is_empty() {
+        return offset <= total_len;
+    }
+    let Some(end) = offset.checked_add(out.len()) else {
+        return false;
+    };
+    if end > total_len || root.is_null() || root.is_hole() {
+        return false;
+    }
+    let mut block_buf = alloc::vec![0u8; HV_BTREE_BLOCK_BYTES];
+    let mut done = 0usize;
+    while done < out.len() {
+        let pos = offset + done;
+        let logical = (pos / HV_BTREE_BLOCK_BYTES) as u64;
+        let intra = pos % HV_BTREE_BLOCK_BYTES;
+        let Some(bp) = lookup_block(spa, root, logical) else {
+            return false;
+        };
+        if spa.read_bp_cached(&bp, &mut block_buf, EgfsArcBufType::Metadata) != 0 {
+            return false;
+        }
+        let take = (out.len() - done).min(HV_BTREE_BLOCK_BYTES - intra);
+        out[done..done + take].copy_from_slice(&block_buf[intra..intra + take]);
+        done += take;
+    }
+    true
+}
+
 /// 读取由 [`write_stream`] 写出的完整字节流 (按 `len` 截断); 读取失败返回 `None`.
 #[must_use]
 pub fn read_stream(

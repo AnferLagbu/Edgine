@@ -3,7 +3,7 @@
 use crate::functions::fs::egfs::bp::EgfsBlockPointer;
 use crate::functions::fs::egfs::spa::HV_POOL_BLOCK_SIZE;
 use crate::functions::sync::irq_lock::IrqSpinLock as Mutex;
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, BTreeSet};
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 /// DMU 对象编号空间的保留编号 0.
@@ -256,6 +256,8 @@ impl EgfsDmuObject {
 pub struct EgfsObjSet {
     /// 稀疏对象表: 对象编号到对象的映射 (受锁保护, 按编号有序支持对数级查找).
     pub objects: Mutex<BTreeMap<u64, EgfsDmuObject>>,
+    /// 已删除对象编号墓碑 (仅未完全物化时用于覆盖按需基流).
+    deleted_ids: Mutex<BTreeSet<u64>>,
     /// 下一个可分配的对象编号.
     pub next_obj_id: AtomicU64,
     /// 根目录对象编号.
@@ -272,6 +274,7 @@ impl EgfsObjSet {
     pub fn new() -> Self {
         Self {
             objects: Mutex::new(BTreeMap::new()),
+            deleted_ids: Mutex::new(BTreeSet::new()),
             next_obj_id: AtomicU64::new(HV_DMU_OBJ_ROOT + 1),
             root_obj: HV_DMU_OBJ_ROOT,
             initialized: AtomicBool::new(false),
@@ -282,6 +285,9 @@ impl EgfsObjSet {
     pub fn init(&self, owner_subject: u64) {
         let mut objs = self.objects.lock();
         objs.clear();
+        drop(objs);
+        self.deleted_ids.lock().clear();
+        let mut objs = self.objects.lock();
         let mut root = EgfsDmuObject::new_dir(HV_DMU_OBJ_ROOT, owner_subject);
         root.birth_txg = 1;
         objs.insert(HV_DMU_OBJ_ROOT, root);
@@ -306,6 +312,7 @@ impl EgfsObjSet {
         let obj_id = self.next_obj_id.fetch_add(1, Ordering::AcqRel);
         let obj = Self::build_obj(obj_id, obj_type, owner_subject)?;
         self.objects.lock().insert(obj_id, obj);
+        self.deleted_ids.lock().remove(&obj_id);
         Some(obj_id)
     }
 
@@ -317,18 +324,57 @@ impl EgfsObjSet {
         let Some(obj) = Self::build_obj(obj_id, obj_type, owner_subject) else {
             return false;
         };
-        let mut objs = self.objects.lock();
-        if objs.contains_key(&obj_id) {
-            return false;
+        {
+            let mut objs = self.objects.lock();
+            if objs.contains_key(&obj_id) {
+                return false;
+            }
+            objs.insert(obj_id, obj);
         }
-        objs.insert(obj_id, obj);
+        self.deleted_ids.lock().remove(&obj_id);
         self.next_obj_id.fetch_max(obj_id + 1, Ordering::AcqRel);
         true
     }
 
     /// 释放指定对象并移出稀疏对象表; 对象不存在返回 false.
+    ///
+    /// 未完全物化对象表时同时登记墓碑, 避免按需加载基流时把已删对象重新带回.
     pub fn free_obj(&self, obj_id: u64) -> bool {
-        self.objects.lock().remove(&obj_id).is_some()
+        let existed = self.objects.lock().remove(&obj_id).is_some();
+        self.deleted_ids.lock().insert(obj_id);
+        existed
+    }
+
+    /// 判断对象编号是否已登记删除墓碑.
+    #[must_use]
+    pub fn is_deleted(&self, obj_id: u64) -> bool {
+        self.deleted_ids.lock().contains(&obj_id)
+    }
+
+    /// 返回当前删除墓碑快照 (供批量物化基流时过滤).
+    #[must_use]
+    pub(crate) fn deleted_snapshot(&self) -> BTreeSet<u64> {
+        self.deleted_ids.lock().clone()
+    }
+
+    /// 清除全部删除墓碑.
+    pub(crate) fn clear_tombstones(&self) {
+        self.deleted_ids.lock().clear();
+    }
+
+    /// 清空已缓存对象与墓碑 (保留编号分配器与初始化状态).
+    pub(crate) fn clear_loaded(&self) {
+        let mut objs = self.objects.lock();
+        objs.clear();
+        drop(objs);
+        self.deleted_ids.lock().clear();
+    }
+
+    /// 插入或覆盖同编号对象 (用于按需加载之上的脏对象叠加层).
+    pub fn put_obj(&self, obj: &EgfsDmuObject) -> bool {
+        self.objects.lock().insert(obj.obj_id, *obj);
+        self.deleted_ids.lock().remove(&obj.obj_id);
+        true
     }
 
     /// 按编号取对象副本; 不存在或已释放返回 `None`.
@@ -336,12 +382,6 @@ impl EgfsObjSet {
     pub fn get_obj(&self, obj_id: u64) -> Option<EgfsDmuObject> {
         let objs = self.objects.lock();
         objs.get(&obj_id).filter(|o| o.used).copied()
-    }
-
-    /// 按编号取对象副本 (语义同 [`EgfsObjSet::get_obj`], 保留可变访问命名).
-    #[must_use]
-    pub fn get_obj_mut(&self, obj_id: u64) -> Option<EgfsDmuObject> {
-        self.get_obj(obj_id)
     }
 
     /// 用给定对象覆盖同编号的现有对象; 对象不存在返回 false.

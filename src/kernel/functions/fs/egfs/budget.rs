@@ -116,7 +116,11 @@ pub struct EgfsResourceStats {
     pub arc_dirty_bytes: u64,
     /// ARC 累计淘汰次数.
     pub arc_evictions: u64,
-    /// 当前未提交脏字节数.
+    /// 当前未提交脏数据字节数.
+    pub dirty_data_bytes: u64,
+    /// 当前未提交脏元数据字节数.
+    pub dirty_metadata_bytes: u64,
+    /// 当前未提交脏字节总数 (数据 + 元数据).
     pub dirty_bytes: u64,
     /// 当前常驻 ZIL 记录字节数.
     pub zil_bytes: u64,

@@ -96,7 +96,10 @@ fn dirty_budget_early_commits_and_rejects_oversized_write() {
     let fd = fs.open_file("/dirty", 0x0102, 0).expect("创建失败");
     let first = vec![1u8; 6000];
     assert_eq!(fs.write_file(fd, &first, 6000).expect("首写失败"), 6000);
-    assert_eq!(fs.resource_stats().dirty_bytes, 6000);
+    let stats = fs.resource_stats();
+    assert_eq!(stats.dirty_data_bytes, 6000);
+    assert!(stats.dirty_metadata_bytes > 0, "创建与写入应计入脏元数据");
+    assert_eq!(stats.dirty_bytes, 6000 + stats.dirty_metadata_bytes);
 
     let txg_before = fs.data().spa.current_txg();
     let second = vec![2u8; 6000];
@@ -105,7 +108,11 @@ fn dirty_budget_early_commits_and_rejects_oversized_write() {
         fs.data().spa.current_txg() > txg_before,
         "超过 dirty 预算应先触发提前提交"
     );
-    assert_eq!(fs.resource_stats().dirty_bytes, 6000);
+    let stats = fs.resource_stats();
+    assert_eq!(stats.dirty_data_bytes, 6000);
+    assert!(stats.dirty_metadata_bytes > 0);
+    assert_eq!(stats.dirty_bytes, 6000 + stats.dirty_metadata_bytes);
+    assert!(stats.dirty_bytes <= stats.dirty_max_bytes);
 
     let big_fd = fs.open_file("/big", 0x0102, 0).expect("创建大文件失败");
     let oversized = vec![3u8; dirty_max + 1];
@@ -117,7 +124,69 @@ fn dirty_budget_early_commits_and_rejects_oversized_write() {
     assert_eq!(fs.seek_file(big_fd, 0, 2).expect("取长度失败"), 0);
 
     fs.sync().expect("同步失败");
-    assert_eq!(fs.resource_stats().dirty_bytes, 0);
+    let stats = fs.resource_stats();
+    assert_eq!(stats.dirty_bytes, 0);
+    assert_eq!(stats.dirty_data_bytes, 0);
+    assert_eq!(stats.dirty_metadata_bytes, 0);
+}
+
+#[test]
+fn metadata_dirty_tracking_dedupes_and_early_commits() {
+    let dirty_max = 1024;
+    let budget = EgfsBudget::new(64 * 1024, 16 * 1024, dirty_max, 512 * 1024, 8);
+    let fs = format_with(budget);
+    let txg0 = fs.data().spa.current_txg();
+    let fd = fs.open_file("/a", 0x0102, 0).expect("创建文件失败");
+    fs.close_file(fd).expect("关闭失败");
+    let stats = fs.resource_stats();
+    assert_eq!(stats.dirty_data_bytes, 0);
+    assert_eq!(stats.dirty_metadata_bytes, 202 + 27);
+    assert_eq!(stats.dirty_bytes, stats.dirty_metadata_bytes);
+
+    assert_eq!(fs.data().chmod("/a", 0o600, 0), 0, "chmod 失败");
+    let stats = fs.resource_stats();
+    assert_eq!(
+        stats.dirty_metadata_bytes,
+        202 + 27,
+        "同一对象重复修改不应重复计费"
+    );
+    assert_eq!(fs.data().spa.current_txg(), txg0);
+
+    fs.set_xattr("/a", "user.k", b"v").expect("设置 xattr 失败");
+    let stats = fs.resource_stats();
+    assert_eq!(stats.dirty_metadata_bytes, 202 + 27 + 27);
+    assert_eq!(stats.dirty_data_bytes, 0);
+
+    assert_eq!(fs.data().rename("/a", "/a2", 0), 0, "rename 失败");
+    let stats = fs.resource_stats();
+    assert_eq!(stats.dirty_metadata_bytes, 202 + 28 + 27);
+
+    let long1 = std::format!("/{}", "n".repeat(100));
+    let long2 = std::format!("/{}", "m".repeat(100));
+    for path in [&long1, &long2] {
+        let fd = fs.open_file(path, 0x0102, 0).expect("创建长名文件失败");
+        fs.close_file(fd).expect("关闭失败");
+    }
+    assert_eq!(fs.data().spa.current_txg(), txg0);
+    let stats = fs.resource_stats();
+    assert_eq!(stats.dirty_metadata_bytes, 3 * 202 + 256 + 27);
+    assert!(stats.dirty_bytes <= stats.dirty_max_bytes);
+
+    let fd = fs.open_file("/z", 0x0102, 0).expect("触发提前提交失败");
+    fs.close_file(fd).expect("关闭失败");
+    assert!(
+        fs.data().spa.current_txg() > txg0,
+        "元数据脏字节超限应先触发提前提交"
+    );
+    let stats = fs.resource_stats();
+    assert_eq!(stats.dirty_data_bytes, 0);
+    assert_eq!(stats.dirty_metadata_bytes, 202 + 271);
+    assert!(stats.dirty_bytes <= stats.dirty_max_bytes);
+
+    fs.sync().expect("同步失败");
+    let stats = fs.resource_stats();
+    assert_eq!(stats.dirty_bytes, 0);
+    assert_eq!(stats.dirty_metadata_bytes, 0);
 }
 
 #[test]
@@ -159,4 +228,31 @@ fn snapshot_count_budget_limits_creation() {
     fs.snapshot_destroy(first).expect("销毁快照失败");
     assert_eq!(fs.resource_stats().snapshot_count, 1);
     fs.snapshot_create("s3").expect("释放预算后应可再建快照");
+}
+
+#[test]
+fn oversized_metadata_component_is_rejected_after_sync() {
+    let budget = EgfsBudget::new(64 * 1024, 16 * 1024, 350, 512 * 1024, 8);
+    let fs = format_with(budget);
+
+    let fd = fs.open_file("/a", 0x0102, 0).expect("创建短名文件失败");
+    fs.close_file(fd).expect("关闭失败");
+    assert_eq!(fs.resource_stats().dirty_metadata_bytes, 202 + 27);
+
+    // 350 字节预算下, 第二个对象同步后 202 + 目录 141 = 343 仍可写入.
+    let long = std::format!("/{}", "x".repeat(100));
+    let fd = fs.open_file(&long, 0x0102, 0).expect("创建长名文件失败");
+    fs.close_file(fd).expect("关闭失败");
+    let stats = fs.resource_stats();
+    assert_eq!(stats.dirty_metadata_bytes, 202 + 141);
+    assert_eq!(stats.dirty_bytes, 343);
+
+    // 再建短名对象需同步后 202 + 目录 156 = 358, 超过预算必须拒绝且不落脏.
+    let err = fs
+        .open_file("/b", 0x0102, 0)
+        .expect_err("超限元数据必须被拒绝");
+    assert_eq!(err, EgfsError::NoMemory);
+    let stats = fs.resource_stats();
+    assert_eq!(stats.dirty_metadata_bytes, 0);
+    assert!(fs.open_file("/b", 0, 0).is_err());
 }
