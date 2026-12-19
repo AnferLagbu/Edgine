@@ -11,6 +11,26 @@ pub const EGFS_ERR_IO: i32 = -5;
 /// 设备不存在 (负 errno).
 pub const EGFS_ERR_NODEV: i32 = -19;
 
+/// EGFS 崩溃注入点: 供测试设备在事务提交各阶段模拟掉电.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum EgfsFailPoint {
+    /// 文件数据块写完之后.
+    DataWriteAfter = 0,
+    /// 元数据根块写完之后 (ZIL 提交块之前).
+    MetadataWriteAfter = 1,
+    /// ZIL 提交块写完之后 (uberblock 之前).
+    ZilWriteAfter = 2,
+    /// uberblock 扇区写入之前.
+    UberblockBefore = 3,
+    /// uberblock 扇区写入之后、flush 之前.
+    UberblockAfter = 4,
+    /// uberblock 持久化屏障之前.
+    FlushBefore = 5,
+    /// uberblock 持久化屏障之后.
+    FlushAfter = 6,
+}
+
 /// EGFS 块设备接口: 以 512 字节扇区为单位读写, 成功返回 0, 失败返回负 errno.
 pub trait EgfsBlockDevice: Send + Sync {
     /// 设备总扇区数; 0 表示设备不存在或容量未知.
@@ -24,6 +44,11 @@ pub trait EgfsBlockDevice: Send + Sync {
 
     /// 下发持久化屏障, 成功返回 0.
     fn flush(&self) -> i32;
+
+    /// 事务阶段 failpoint 钩子; 默认无操作返回 0, 测试设备可在此注入掉电失败.
+    fn failpoint(&self, _point: EgfsFailPoint) -> i32 {
+        0
+    }
 }
 
 #[cfg(test)]

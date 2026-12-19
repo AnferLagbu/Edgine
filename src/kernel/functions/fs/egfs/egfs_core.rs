@@ -181,6 +181,19 @@ impl Egfs {
         self.data.fsck_disk()
     }
 
+    /// 修复可在线恢复的引用不一致并落盘 (悬挂目录项/xattr、孤儿对象、链接计数与快照引用).
+    ///
+    /// # Errors
+    /// 未挂载、只读挂载或修复后同步落盘失败时返回对应错误.
+    pub fn repair(&self) -> Result<(), EgfsError> {
+        let rc = self.data.repair_disk();
+        if rc == 0 {
+            Ok(())
+        } else {
+            Err(rc_to_error(rc))
+        }
+    }
+
     /// 创建快照并返回快照 ID.
     ///
     /// # Errors

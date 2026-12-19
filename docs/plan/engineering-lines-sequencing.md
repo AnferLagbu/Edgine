@@ -230,7 +230,7 @@
 - **EG-4：E3 ZIL 写入、回放、fsck/scrub**
   - 描述：ZIL 真正写盘并在 mount 时幂等回放；`egfs-fsck`/`egfs-scrub`；`FileVdev` failpoint + 1000 随机掉电点。
   - 方案：已提交 txg 不丢、未提交块可回收、`fsck` 干净；损坏 CRC/uberblock 能被拒绝或回退到上一有效槽。
-  - 状态：[~]（ZIL 写盘/挂载回放、块校验和与在线 scrub/fsck API 已完成；离线 CLI/repair 与掉电矩阵待补）
+  - 状态：[X]（ZIL 写盘/挂载回放、块校验和、在线 fsck/scrub 与引用修复、离线 CLI、failpoint 与 1000 随机掉电点均已完成）
 
 - **EG-5：E4 UAPI、ioctl 与私有号退役**
   - 描述：`EGFS_IOC_SNAPSHOT_*` 控制面；目录 fd `ioctl`；删除 `EG_SNAPSHOT_*` 的常量/dispatch/wrapper/测试；外部 Linux 程序零私有号依赖。

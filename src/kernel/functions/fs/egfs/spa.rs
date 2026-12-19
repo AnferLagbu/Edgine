@@ -7,7 +7,7 @@ use crate::functions::fs::egfs::checksum::EgfsChecksum;
 use crate::functions::fs::egfs::dva::EgfsDva;
 use crate::functions::fs::egfs::kernel_device::KernelBlockDevice;
 use crate::functions::fs::egfs::metaslab::EgfsMetaslab;
-use crate::functions::fs::egfs::portable::block::EgfsBlockDevice;
+use crate::functions::fs::egfs::portable::block::{EgfsBlockDevice, EgfsFailPoint};
 use crate::functions::fs::egfs::vdev::{EgfsVdev, EgfsVdevConfig, EgfsVdevState};
 use crate::functions::sync::irq_lock::IrqSpinLock as Mutex;
 use alloc::sync::Arc;
@@ -733,6 +733,10 @@ impl EgfsSpa {
         let mut sector_buf = [0u8; 512];
         let copy_len = ub_bytes.len().min(512);
         sector_buf[..copy_len].copy_from_slice(&ub_bytes[..copy_len]);
+        let before_rc = self.failpoint(EgfsFailPoint::UberblockBefore);
+        if before_rc != 0 {
+            return before_rc;
+        }
         let rc = self.write_sector(sector, &sector_buf);
         if rc != 0 {
             crate::slog_err!(
@@ -743,13 +747,25 @@ impl EgfsSpa {
             );
             return rc;
         }
+        let after_rc = self.failpoint(EgfsFailPoint::UberblockAfter);
+        if after_rc != 0 {
+            return after_rc;
+        }
         // 块层写完成只代表请求已交给驱动; uberblock 是本轮提交的根,
         // 必须再下发一次持久化屏障, 才能把 sync 成功与设备缓存分离.
-        let flush_rc = self
-            .sector_io_target()
-            .map_or(KernelError::NotInitialized.as_i32(), |(device, _)| {
-                device.flush()
-            });
+        let flush_rc =
+            self.sector_io_target()
+                .map_or(KernelError::NotInitialized.as_i32(), |(device, _)| {
+                    let before = device.failpoint(EgfsFailPoint::FlushBefore);
+                    if before != 0 {
+                        return before;
+                    }
+                    let rc = device.flush();
+                    if rc != 0 {
+                        return rc;
+                    }
+                    device.failpoint(EgfsFailPoint::FlushAfter)
+                });
         if flush_rc != 0 {
             crate::slog_err!(
                 FS,
@@ -783,6 +799,14 @@ impl EgfsSpa {
             }
         }
         best
+    }
+
+    /// 调用设备 failpoint 钩子; 默认设备返回 0, 故障注入设备可在此模拟掉电.
+    pub fn failpoint(&self, point: EgfsFailPoint) -> i32 {
+        self.sector_io_target()
+            .map_or(KernelError::NotInitialized.as_i32(), |(device, _)| {
+                device.failpoint(point)
+            })
     }
 
     /// 把当前 uberblock 同步落盘, 返回底层错误码 (0 表示成功).

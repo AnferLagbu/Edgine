@@ -31,6 +31,15 @@ impl EgfsScrubReport {
     }
 }
 
+/// fsck 引用一致性与 ZIL 尾部检查结果.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct EgfsFsckChecks {
+    /// 目录项、对象表、xattr 与快照/克隆引用计数是否一致.
+    pub references_ok: bool,
+    /// ZIL 提交链尾部是否完整可读.
+    pub zil_ok: bool,
+}
+
 /// fsck 结果: uberblock 有效性、元数据一致性与 scrub 报告.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct EgfsFsckReport {
@@ -38,6 +47,8 @@ pub struct EgfsFsckReport {
     pub uberblock_ok: bool,
     /// 根元数据与块树是否完整可解析.
     pub metadata_ok: bool,
+    /// 引用一致性与 ZIL 尾部检查结果.
+    pub checks: EgfsFsckChecks,
     /// 块级 scrub 结果.
     pub scrub: EgfsScrubReport,
     /// 发现的结构性错误描述.
@@ -48,7 +59,12 @@ impl EgfsFsckReport {
     /// 是否未发现任何错误.
     #[must_use]
     pub fn is_clean(&self) -> bool {
-        self.uberblock_ok && self.metadata_ok && self.scrub.is_clean() && self.errors.is_empty()
+        self.uberblock_ok
+            && self.metadata_ok
+            && self.checks.references_ok
+            && self.checks.zil_ok
+            && self.scrub.is_clean()
+            && self.errors.is_empty()
     }
 }
 

@@ -2,7 +2,7 @@
 #![deny(missing_docs)]
 //! EGFS 文件镜像块设备 (FileVdev, 仅 host 测试/用户态适配使用).
 
-use super::block::{EGFS_ERR_INVAL, EGFS_ERR_IO, EgfsBlockDevice};
+use super::block::{EGFS_ERR_INVAL, EGFS_ERR_IO, EgfsBlockDevice, EgfsFailPoint};
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
@@ -47,6 +47,154 @@ impl FileBlockDevice {
             file: Mutex::new(file),
             sector_count: bytes / FILE_SECTOR_SIZE as u64,
         })
+    }
+}
+
+/// 文件镜像故障注入状态.
+struct FailPointState {
+    armed_point: Option<EgfsFailPoint>,
+    crash_after_ops: Option<u64>,
+    op_count: u64,
+    crashed: bool,
+}
+
+/// 带 failpoint 的文件镜像块设备: 在事务阶段或第 N 次 I/O 后模拟掉电.
+///
+/// 触发后当前操作按阶段语义返回错误, 后续写入与 flush 均被拒绝, 读取仍可用;
+/// 用于验证崩溃恢复与未提交块回收.
+pub struct FailPointFileDevice {
+    inner: FileBlockDevice,
+    state: Mutex<FailPointState>,
+}
+
+impl FailPointFileDevice {
+    /// 包装现有文件镜像块设备.
+    #[must_use]
+    pub fn new(inner: FileBlockDevice) -> Self {
+        Self {
+            inner,
+            state: Mutex::new(FailPointState {
+                armed_point: None,
+                crash_after_ops: None,
+                op_count: 0,
+                crashed: false,
+            }),
+        }
+    }
+
+    /// 在指定事务阶段触发一次掉电注入.
+    pub fn arm_failpoint(&self, point: EgfsFailPoint) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.armed_point = Some(point);
+        state.crash_after_ops = None;
+        state.op_count = 0;
+        state.crashed = false;
+    }
+
+    /// 在第 `ops` 次设备写/屏障操作成功后触发掉电注入.
+    pub fn arm_crash_after_ops(&self, ops: u64) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.armed_point = None;
+        state.crash_after_ops = Some(ops.max(1));
+        state.op_count = 0;
+        state.crashed = false;
+    }
+
+    /// 已成功完成的写/屏障操作次数.
+    #[must_use]
+    pub fn op_count(&self) -> u64 {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .op_count
+    }
+
+    /// 故障是否已触发.
+    #[must_use]
+    pub fn crashed(&self) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .crashed
+    }
+
+    fn take_io_failure(&self) -> bool {
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.crashed
+    }
+
+    fn note_op(&self) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.crashed {
+            return;
+        }
+        state.op_count = state.op_count.saturating_add(1);
+        if state
+            .crash_after_ops
+            .is_some_and(|limit| state.op_count >= limit)
+        {
+            state.crashed = true;
+        }
+    }
+}
+
+impl EgfsBlockDevice for FailPointFileDevice {
+    fn sector_count(&self) -> u64 {
+        self.inner.sector_count()
+    }
+
+    fn read_sectors(&self, lba: u64, count: u32, buf: &mut [u8]) -> i32 {
+        self.inner.read_sectors(lba, count, buf)
+    }
+
+    fn write_sectors(&self, lba: u64, count: u32, buf: &[u8]) -> i32 {
+        if self.take_io_failure() {
+            return EGFS_ERR_IO;
+        }
+        let rc = self.inner.write_sectors(lba, count, buf);
+        if rc == 0 {
+            self.note_op();
+        }
+        rc
+    }
+
+    fn flush(&self) -> i32 {
+        if self.take_io_failure() {
+            return EGFS_ERR_IO;
+        }
+        let rc = self.inner.flush();
+        if rc == 0 {
+            self.note_op();
+        }
+        rc
+    }
+
+    fn failpoint(&self, point: EgfsFailPoint) -> i32 {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.crashed {
+            return EGFS_ERR_IO;
+        }
+        if state.armed_point == Some(point) {
+            state.armed_point = None;
+            state.crashed = true;
+            return EGFS_ERR_IO;
+        }
+        0
     }
 }
 

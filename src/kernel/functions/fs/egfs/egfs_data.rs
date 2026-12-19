@@ -6,20 +6,25 @@ use crate::functions::fs::egfs::arc::{EgfsArcBufType, EgfsArcKey};
 use crate::functions::fs::egfs::block_tree::{self, HV_BTREE_BLOCK_BYTES};
 use crate::functions::fs::egfs::bp::{EgfsBlockPointer, EgfsCksumType, EgfsCompType, EgfsDva};
 use crate::functions::fs::egfs::dataset::{EgfsDataset, HV_DS_MAX_DATASETS};
-use crate::functions::fs::egfs::dmu::{EgfsDmuObject, EgfsObjType, HV_DMU_OBJ_ROOT};
+use crate::functions::fs::egfs::dmu::{
+    EgfsDmuObject, EgfsObjType, HV_DMU_OBJ_META, HV_DMU_OBJ_ROOT,
+};
 use crate::functions::fs::egfs::metadata::{
     EgfsCloneDatasetRecord, EgfsMetadataHeaderV2, HV_META_HEADER_BYTES, HV_META_MAGIC_V1,
     HV_META_MAGIC_V2, decode_clone_datasets, encode_clone_datasets,
 };
-use crate::functions::fs::egfs::portable::block::EgfsBlockDevice;
+use crate::functions::fs::egfs::portable::block::{EgfsBlockDevice, EgfsFailPoint};
 use crate::functions::fs::egfs::scrub::{EgfsFsckReport, EgfsScrubReport, verify_bp_tree};
-use crate::functions::fs::egfs::snapshot::{EgfsSnapshot, EgfsSnapshotError, EgfsSnapshotManager};
+use crate::functions::fs::egfs::snapshot::{
+    EgfsSnapshot, EgfsSnapshotError, EgfsSnapshotManager, EgfsSnapshotState,
+};
 use crate::functions::fs::egfs::spa::{EgfsPoolState, EgfsSpa, EgfsUberblock, HV_POOL_BLOCK_SIZE};
 use crate::functions::fs::egfs::txg::EgfsTxgGroup;
 use crate::functions::fs::egfs::zap::EgfsZap;
 use crate::functions::fs::egfs::zil::{EgfsZil, EgfsZilRecord, HV_ZIL_BLOCK_SIZE};
 use crate::functions::fs::egfs::zil_persist::{EgfsZilPersist, ZIL_RECORD_CAPACITY};
 use crate::functions::sync::irq_lock::IrqSpinLock as Mutex;
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
@@ -709,6 +714,12 @@ impl EgfsData {
                 self.spa.arc.insert(key, &block_buf, EgfsArcBufType::Data);
             }
             done += chunk;
+        }
+        if self.is_disk_mode() {
+            let fp = self.spa.failpoint(EgfsFailPoint::DataWriteAfter);
+            if fp != 0 {
+                return fp;
+            }
         }
         self.finish_write(fd, obj, new_root, new_nblocks, txg, (offset, to_write));
         crate::functions::intcast::low_i32_from_usize(to_write)
@@ -1473,6 +1484,10 @@ impl EgfsData {
                 .errors
                 .push("metadata header or streams invalid".into());
         }
+        if self.is_disk_mode() {
+            self.check_zil_tail(&ub, &mut report);
+            self.check_references(&mut report);
+        }
         if report.scrub.blocks_corrupt > 0 {
             report.errors.push(alloc::format!(
                 "{} corrupt block(s)",
@@ -1480,6 +1495,459 @@ impl EgfsData {
             ));
         }
         report
+    }
+
+    /// 检查 uberblock 的 ZIL 提交链尾部 (逐块读取并校验头尾 CRC).
+    fn check_zil_tail(&self, ub: &EgfsUberblock, report: &mut EgfsFsckReport) {
+        report.checks.zil_ok = true;
+        let Some(head_dva) = ub.zil_head_bp.get_dva(0).copied() else {
+            return;
+        };
+        let mut cur_off = head_dva.offset;
+        let mut seen = BTreeSet::new();
+        for depth in 0..64usize {
+            if !seen.insert(cur_off) {
+                report.checks.zil_ok = false;
+                report.errors.push(alloc::format!(
+                    "ZIL chain cycle at offset {cur_off} (depth {depth})"
+                ));
+                return;
+            }
+            let mut tmp = EgfsBlockPointer::null();
+            tmp.set_dva(
+                0,
+                EgfsDva::new(
+                    head_dva.vdev_id,
+                    cur_off,
+                    crate::functions::intcast::low_u32_from_usize(HV_ZIL_BLOCK_SIZE),
+                ),
+            );
+            let mut buf = vec![0u8; HV_ZIL_BLOCK_SIZE];
+            if self.spa.read_bp(&tmp, &mut buf) != 0 {
+                report.checks.zil_ok = false;
+                report.errors.push(alloc::format!(
+                    "ZIL block unreadable at offset {cur_off} (depth {depth})"
+                ));
+                return;
+            }
+            let Some((header, _)) = EgfsZilPersist::read_zil_block(&buf) else {
+                report.checks.zil_ok = false;
+                report.errors.push(alloc::format!(
+                    "ZIL block checksum/header invalid at offset {cur_off} (depth {depth})"
+                ));
+                return;
+            };
+            if header.next_block == 0 {
+                return;
+            }
+            cur_off = header.next_block;
+        }
+    }
+
+    fn expected_link_count(obj: &EgfsDmuObject, ref_count: u32) -> Option<u32> {
+        if obj.obj_id == HV_DMU_OBJ_ROOT {
+            return Some(2);
+        }
+        if obj.obj_id == HV_DMU_OBJ_META {
+            return Some(1);
+        }
+        if ref_count == 0 {
+            return None;
+        }
+        if obj.obj_type == EgfsObjType::Dir {
+            Some(2)
+        } else {
+            Some(ref_count)
+        }
+    }
+
+    fn check_dataset_dir_entries(
+        ds_id: u64,
+        dir_zap: &EgfsZap,
+        objs: &BTreeMap<u64, EgfsDmuObject>,
+        errors: &mut Vec<alloc::string::String>,
+    ) -> (bool, BTreeMap<u64, u32>) {
+        let mut ok = true;
+        let mut refs = BTreeMap::new();
+        for (name, value) in dir_zap.entries() {
+            if value.len() != 8 {
+                ok = false;
+                errors.push(alloc::format!(
+                    "dataset {ds_id} dir entry '{name}' has invalid value length"
+                ));
+                continue;
+            }
+            let obj_id = u64::from_le_bytes(value.as_slice().try_into().unwrap_or([0u8; 8]));
+            *refs.entry(obj_id).or_insert(0) += 1;
+            let exists = objs
+                .get(&obj_id)
+                .is_some_and(|obj| obj.used && obj.obj_id == obj_id);
+            if !exists {
+                ok = false;
+                errors.push(alloc::format!(
+                    "dataset {ds_id} dir entry '{name}' references missing object {obj_id}"
+                ));
+            }
+        }
+        (ok, refs)
+    }
+
+    fn check_dataset_objects(
+        ds_id: u64,
+        objs: &BTreeMap<u64, EgfsDmuObject>,
+        refs: &BTreeMap<u64, u32>,
+        errors: &mut Vec<alloc::string::String>,
+    ) -> bool {
+        let mut ok = true;
+        for (obj_id, obj) in objs {
+            if *obj_id != obj.obj_id {
+                ok = false;
+                errors.push(alloc::format!(
+                    "dataset {ds_id} object table key {obj_id} mismatches record id {}",
+                    obj.obj_id
+                ));
+            }
+            if !obj.used {
+                ok = false;
+                errors.push(alloc::format!(
+                    "dataset {ds_id} object {obj_id} is marked unused but still present"
+                ));
+                continue;
+            }
+            let ref_count = refs.get(obj_id).copied().unwrap_or(0);
+            match Self::expected_link_count(obj, ref_count) {
+                None => {
+                    ok = false;
+                    errors.push(alloc::format!(
+                        "dataset {ds_id} object {obj_id} is orphaned (no dir entry)"
+                    ));
+                }
+                Some(expected) if obj.link_count != expected => {
+                    ok = false;
+                    errors.push(alloc::format!(
+                        "dataset {ds_id} object {obj_id} link_count {} != expected {expected}",
+                        obj.link_count
+                    ));
+                }
+                Some(_) => {}
+            }
+        }
+        ok
+    }
+
+    fn check_dataset_xattrs(
+        ds_id: u64,
+        xattr_zap: &EgfsZap,
+        objs: &BTreeMap<u64, EgfsDmuObject>,
+        errors: &mut Vec<alloc::string::String>,
+    ) -> bool {
+        let mut ok = true;
+        for (key, _) in xattr_zap.entries() {
+            let Some((id_part, _name)) = key.split_once(':') else {
+                ok = false;
+                errors.push(alloc::format!(
+                    "dataset {ds_id} xattr key '{key}' malformed"
+                ));
+                continue;
+            };
+            let exists = id_part
+                .parse::<u64>()
+                .is_ok_and(|id| objs.get(&id).is_some_and(|obj| obj.used));
+            if !exists {
+                ok = false;
+                errors.push(alloc::format!(
+                    "dataset {ds_id} xattr key '{key}' references missing object"
+                ));
+            }
+        }
+        ok
+    }
+
+    fn check_snapshot_references(
+        snaps: &[EgfsSnapshot],
+        ds_ids: &BTreeSet<u64>,
+        origin_counts: &BTreeMap<u64, u64>,
+        next_snap_id: u64,
+        errors: &mut Vec<alloc::string::String>,
+    ) -> bool {
+        let mut ok = true;
+        let mut snap_ids = BTreeSet::new();
+        let mut max_id = 0u64;
+        for snap in snaps {
+            if !snap_ids.insert(snap.snap_id) {
+                ok = false;
+                errors.push(alloc::format!("duplicate snapshot id {}", snap.snap_id));
+            }
+            max_id = max_id.max(snap.snap_id);
+            if snap.snap_id == 0 {
+                ok = false;
+                errors.push("snapshot id 0 is invalid".into());
+            }
+            if !ds_ids.contains(&snap.ds_id) {
+                ok = false;
+                errors.push(alloc::format!(
+                    "snapshot {} references missing dataset {}",
+                    snap.snap_id,
+                    snap.ds_id
+                ));
+            }
+            if snap.state != EgfsSnapshotState::Live {
+                ok = false;
+                errors.push(alloc::format!("snapshot {} is not Live", snap.snap_id));
+            }
+            if snap.root_bp.is_null() {
+                ok = false;
+                errors.push(alloc::format!(
+                    "snapshot {} has null root block pointer",
+                    snap.snap_id
+                ));
+            }
+            let expected = 1 + origin_counts.get(&snap.snap_id).copied().unwrap_or(0);
+            if snap.ref_count != expected {
+                ok = false;
+                errors.push(alloc::format!(
+                    "snapshot {} ref_count {} != expected {expected}",
+                    snap.snap_id,
+                    snap.ref_count
+                ));
+            }
+        }
+        for origin in origin_counts.keys() {
+            if !snap_ids.contains(origin) {
+                ok = false;
+                errors.push(alloc::format!(
+                    "clone dataset references missing snapshot {origin}"
+                ));
+            }
+        }
+        if next_snap_id <= max_id {
+            ok = false;
+            errors.push(alloc::format!(
+                "snapshot id allocator {next_snap_id} <= max existing id {max_id}"
+            ));
+        }
+        ok
+    }
+
+    /// 检查目录项、对象表、xattr 键与快照/克隆引用计数的一致性.
+    fn check_references(&self, report: &mut EgfsFsckReport) {
+        let mut ok = true;
+        let mut ds_ids = BTreeSet::new();
+        let mut origin_counts: BTreeMap<u64, u64> = BTreeMap::new();
+        {
+            let datasets = self.datasets.lock();
+            for ds in datasets.iter() {
+                ds_ids.insert(ds.ds_id);
+                if let Some(origin) = ds.snapshot_origin {
+                    *origin_counts.entry(origin).or_insert(0) += 1;
+                }
+                let objs = ds.objset.objects.lock();
+                let (dir_ok, refs) = Self::check_dataset_dir_entries(
+                    ds.ds_id,
+                    &ds.dir_zap,
+                    &objs,
+                    &mut report.errors,
+                );
+                ok &= dir_ok;
+                ok &= Self::check_dataset_objects(ds.ds_id, &objs, &refs, &mut report.errors);
+                ok &=
+                    Self::check_dataset_xattrs(ds.ds_id, &ds.xattr_zap, &objs, &mut report.errors);
+            }
+        }
+        {
+            let snaps = self.snap_mgr.snapshots.lock();
+            let next_snap_id = self.snap_mgr.next_snap_id.load(Ordering::Acquire);
+            ok &= Self::check_snapshot_references(
+                &snaps,
+                &ds_ids,
+                &origin_counts,
+                next_snap_id,
+                &mut report.errors,
+            );
+        }
+        report.checks.references_ok = ok;
+    }
+
+    fn prune_invalid_snapshots(&self, ds_ids: &BTreeSet<u64>) -> (bool, BTreeSet<u64>) {
+        let mut snaps = self.snap_mgr.snapshots.lock();
+        let before = snaps.len();
+        let mut seen = BTreeSet::new();
+        snaps.retain(|snap| {
+            snap.snap_id != 0
+                && snap.state == EgfsSnapshotState::Live
+                && ds_ids.contains(&snap.ds_id)
+                && seen.insert(snap.snap_id)
+        });
+        let changed = snaps.len() != before;
+        let ids = snaps.iter().map(|snap| snap.snap_id).collect();
+        (changed, ids)
+    }
+
+    fn repair_snapshot_refcounts(&self, origin_counts: &BTreeMap<u64, u64>) -> bool {
+        let mut changed = false;
+        {
+            let mut snaps = self.snap_mgr.snapshots.lock();
+            for snap in snaps.iter_mut() {
+                let expected = 1 + origin_counts.get(&snap.snap_id).copied().unwrap_or(0);
+                if snap.ref_count != expected {
+                    snap.ref_count = expected;
+                    changed = true;
+                }
+            }
+        }
+        let max_id = {
+            let snaps = self.snap_mgr.snapshots.lock();
+            snaps.iter().map(|snap| snap.snap_id).max().unwrap_or(0)
+        };
+        let desired_next = max_id.saturating_add(1).max(1);
+        if self.snap_mgr.next_snap_id.load(Ordering::Acquire) < desired_next {
+            self.snap_mgr
+                .next_snap_id
+                .store(desired_next, Ordering::Release);
+            changed = true;
+        }
+        changed
+    }
+
+    fn prune_invalid_objects(ds: &mut EgfsDataset) -> bool {
+        let mut objs = ds.objset.objects.lock();
+        let before = objs.len();
+        objs.retain(|key, obj| obj.used && obj.obj_id == *key);
+        objs.len() != before
+    }
+
+    fn repair_dataset_dir(ds: &mut EgfsDataset) -> bool {
+        let existing: BTreeSet<u64> = {
+            let objs = ds.objset.objects.lock();
+            objs.iter()
+                .filter_map(|(id, obj)| obj.used.then_some(*id))
+                .collect()
+        };
+        let mut dangling_names = Vec::new();
+        for (name, value) in ds.dir_zap.entries() {
+            let valid = value.len() == 8 && {
+                let id = u64::from_le_bytes(value.as_slice().try_into().unwrap_or([0u8; 8]));
+                existing.contains(&id)
+            };
+            if !valid {
+                dangling_names.push(name);
+            }
+        }
+        let mut changed = false;
+        for name in dangling_names {
+            if ds.dir_zap.remove(&name) {
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    fn repair_dataset_xattrs(ds: &mut EgfsDataset) -> bool {
+        let existing: BTreeSet<u64> = {
+            let objs = ds.objset.objects.lock();
+            objs.iter()
+                .filter_map(|(id, obj)| obj.used.then_some(*id))
+                .collect()
+        };
+        let mut bad_xattr = Vec::new();
+        for (key, _) in ds.xattr_zap.entries() {
+            let Some((id_part, _name)) = key.split_once(':') else {
+                bad_xattr.push(key);
+                continue;
+            };
+            let exists = id_part
+                .parse::<u64>()
+                .is_ok_and(|id| existing.contains(&id));
+            if !exists {
+                bad_xattr.push(key);
+            }
+        }
+        let mut changed = false;
+        for key in bad_xattr {
+            if ds.xattr_zap.remove(&key) {
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    fn repair_dataset_links(ds: &mut EgfsDataset) -> bool {
+        let mut refs: BTreeMap<u64, u32> = BTreeMap::new();
+        for (_, value) in ds.dir_zap.entries() {
+            if value.len() != 8 {
+                continue;
+            }
+            let obj_id = u64::from_le_bytes(value.as_slice().try_into().unwrap_or([0u8; 8]));
+            *refs.entry(obj_id).or_insert(0) += 1;
+        }
+        let mut changed = false;
+        let mut remove_ids = Vec::new();
+        {
+            let mut objs = ds.objset.objects.lock();
+            for (obj_id, obj) in objs.iter_mut() {
+                let ref_count = refs.get(obj_id).copied().unwrap_or(0);
+                let Some(expected) = Self::expected_link_count(obj, ref_count) else {
+                    remove_ids.push(*obj_id);
+                    continue;
+                };
+                if obj.link_count != expected {
+                    obj.link_count = expected;
+                    obj.dirty = true;
+                    changed = true;
+                }
+            }
+            for id in remove_ids {
+                if objs.remove(&id).is_some() {
+                    changed = true;
+                }
+            }
+        }
+        changed
+    }
+
+    fn repair_dataset_references(ds: &mut EgfsDataset) -> bool {
+        let mut changed = Self::prune_invalid_objects(ds);
+        changed |= Self::repair_dataset_dir(ds);
+        changed |= Self::repair_dataset_xattrs(ds);
+        changed |= Self::repair_dataset_links(ds);
+        changed
+    }
+
+    /// 修复可在线恢复的引用不一致: 悬挂目录项/xattr 键、孤儿对象、链接计数与快照引用计数.
+    ///
+    /// 仅修复元数据引用关系; 物理坏块由 scrub 报告, 不在修复范围内.
+    pub fn repair_disk(&self) -> i32 {
+        if !self.is_disk_mode() {
+            return KernelError::NotInitialized.as_i32();
+        }
+        if let Some(code) = self.reject_if_read_only() {
+            return code;
+        }
+        let mut changed = false;
+        let ds_ids: BTreeSet<u64> = {
+            let datasets = self.datasets.lock();
+            datasets.iter().map(|ds| ds.ds_id).collect()
+        };
+        let (snap_changed, snap_ids) = self.prune_invalid_snapshots(&ds_ids);
+        changed |= snap_changed;
+        let mut origin_counts: BTreeMap<u64, u64> = BTreeMap::new();
+        {
+            let mut datasets = self.datasets.lock();
+            for ds in datasets.iter_mut() {
+                if let Some(origin) = ds.snapshot_origin
+                    && !snap_ids.contains(&origin)
+                {
+                    ds.snapshot_origin = None;
+                    changed = true;
+                }
+                if let Some(origin) = ds.snapshot_origin {
+                    *origin_counts.entry(origin).or_insert(0) += 1;
+                }
+                changed |= Self::repair_dataset_references(ds);
+            }
+        }
+        changed |= self.repair_snapshot_refcounts(&origin_counts);
+        if changed { self.sync() } else { 0 }
     }
 
     /// 序列化数据集元数据为块指针 (仅磁盘模式有效, 失败返回 `None`).
@@ -1531,7 +1999,11 @@ impl EgfsData {
             crate::slog_err!(FS, "[EGFS] serialize: v2 metadata header encode failed");
             return None;
         }
-        self.write_meta_block(&meta, txg)
+        let root_bp = self.write_meta_block(&meta, txg)?;
+        if self.spa.failpoint(EgfsFailPoint::MetadataWriteAfter) != 0 {
+            return None;
+        }
+        Some(root_bp)
     }
 
     fn write_meta_stream(&self, bytes: &[u8], txg: u64, label: &str) -> Option<EgfsBlockPointer> {
@@ -1593,6 +2065,9 @@ impl EgfsData {
         zbp.compute_checksum(&block);
         if self.spa.write_bp(&zbp, &block) != 0 {
             self.spa.free(&zbp, txg);
+            return None;
+        }
+        if self.spa.failpoint(EgfsFailPoint::ZilWriteAfter) != 0 {
             return None;
         }
         Some(zbp)

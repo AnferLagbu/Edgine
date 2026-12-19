@@ -1,0 +1,8 @@
+#!/bin/bash
+# egfs-scrub — EGFS 离线块树校验和扫描 CLI 包装.
+#
+# 用法: tools/egfs-scrub <镜像文件>
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+exec cargo run --quiet --manifest-path "$ROOT/host-tests/Cargo.toml" --bin egfs-scrub -- "$@"

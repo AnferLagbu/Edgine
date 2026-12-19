@@ -140,6 +140,13 @@ fn zil_commit_replays_when_final_uberblock_is_lost() {
         read_all(&fs, "/recovered").is_err(),
         "ZIL 损坏时未提交文件不应出现"
     );
+    let report = fs.fsck();
+    assert!(
+        !report.checks.zil_ok,
+        "坏 ZIL 尾部必须被 fsck 报告: {report:?}"
+    );
+    assert!(!report.is_clean(), "坏 ZIL 尾部时 fsck 不得判干净");
+    drop(fs);
     let _ = std::fs::remove_file(path);
 }
 
@@ -212,5 +219,396 @@ fn scrub_and_fsck_clean_then_detect_corrupted_data_block() {
     let fsck = fs.fsck();
     assert!(!fsck.is_clean(), "篡改数据块后 fsck 必须失败");
     assert_ne!(fsck.errors.len(), 0, "fsck 应报告坏块错误");
+    drop(fs);
+    let scrub_bin = env!("CARGO_BIN_EXE_egfs-scrub");
+    let out = Command::new(scrub_bin)
+        .arg(&path)
+        .output()
+        .expect("运行 egfs-scrub 失败");
+    assert!(!out.status.success(), "坏块镜像 scrub CLI 应返回非零");
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains("blocks_corrupt"),
+        "scrub CLI 应输出坏块计数"
+    );
+    let _ = std::fs::remove_file(path);
+}
+
+// ==== E3 剩余验收: failpoint、随机掉电、引用修复与离线 CLI ====
+
+use edgine::kernel::functions::fs::egfs::dmu::EgfsObjType;
+use edgine::kernel::functions::fs::egfs::portable::block::EgfsFailPoint;
+use edgine::kernel::functions::fs::egfs::portable::file::FailPointFileDevice;
+use std::process::Command;
+
+const SMALL_SECTORS: u64 = 2048;
+
+fn make_base_image(path: &Path) -> (u64, u64) {
+    let dev = Arc::new(FileBlockDevice::create(path, SMALL_SECTORS).expect("创建镜像失败"));
+    let fs = Egfs::format(dev).expect("格式化失败");
+    create_file_with(&fs, "/stable", b"stable-data");
+    fs.sync().expect("基础同步失败");
+    let ub = { *fs.data().spa.uberblock.lock() };
+    drop(fs);
+    (ub.txg, ub.alloc_watermark)
+}
+
+fn reopen(path: &Path) -> Egfs {
+    let dev = Arc::new(FileBlockDevice::open(path).expect("重开镜像失败"));
+    Egfs::open(dev).expect("重开后挂载失败")
+}
+
+#[test]
+fn each_failpoint_preserves_committed_state_and_recovers() {
+    let cases = [
+        (EgfsFailPoint::DataWriteAfter, "data_write_after"),
+        (EgfsFailPoint::MetadataWriteAfter, "metadata_write_after"),
+        (EgfsFailPoint::ZilWriteAfter, "zil_write_after"),
+        (EgfsFailPoint::UberblockBefore, "uberblock_before"),
+        (EgfsFailPoint::UberblockAfter, "uberblock_after"),
+        (EgfsFailPoint::FlushBefore, "flush_before"),
+        (EgfsFailPoint::FlushAfter, "flush_after"),
+    ];
+    for (point, name) in cases {
+        let path = temp_path(name);
+        let (base_txg, base_watermark) = make_base_image(&path);
+        let dev = Arc::new(FailPointFileDevice::new(
+            FileBlockDevice::open(&path).expect("打开镜像失败"),
+        ));
+        let fs = Egfs::open(dev.clone()).expect("挂载镜像失败");
+        if point == EgfsFailPoint::DataWriteAfter {
+            dev.arm_failpoint(point);
+            let fd = fs.open_file("/unstable", 0x0102, 0).expect("创建文件失败");
+            let payload = b"unstable-data";
+            let count = u32::try_from(payload.len()).expect("payload 长度可收窄");
+            let rc = fs.write_file(fd, payload, count);
+            assert!(
+                rc.is_err(),
+                "{name}: 数据写后 failpoint 应导致写失败: {rc:?}"
+            );
+            let _ = fs.close_file(fd);
+            assert!(fs.sync().is_err(), "{name}: 掉电后同步应失败");
+        } else {
+            create_file_with(&fs, "/unstable", b"unstable-data");
+            dev.arm_failpoint(point);
+            let rc = fs.sync();
+            assert!(
+                rc.is_err(),
+                "{name}: failpoint {point:?} 应导致 sync 失败: {rc:?}"
+            );
+            assert!(dev.crashed(), "{name}: failpoint 应触发设备掉电状态");
+        }
+        drop(fs);
+        drop(dev);
+
+        let fs = reopen(&path);
+        assert_eq!(
+            read_all(&fs, "/stable").expect("旧提交文件必须可读"),
+            b"stable-data",
+            "{name}: 旧提交数据丢失"
+        );
+        let ub = { *fs.data().spa.uberblock.lock() };
+        assert!(ub.txg >= base_txg, "{name}: txg 回退");
+        let unstable = read_all(&fs, "/unstable");
+        if let Ok(data) = unstable {
+            assert_eq!(data, b"unstable-data", "{name}: ZIL 恢复内容错误");
+            assert!(ub.txg > base_txg, "{name}: 新根可见时 txg 必须推进");
+        } else {
+            assert_eq!(ub.txg, base_txg, "{name}: 回退旧根时 txg 必须保持旧值");
+            assert_eq!(
+                ub.alloc_watermark, base_watermark,
+                "{name}: 未提交块水位必须回退"
+            );
+        }
+        let report = fs.fsck();
+        assert!(
+            report.is_clean(),
+            "{name}: 恢复后 fsck 必须干净: {report:?}"
+        );
+        // 恢复后继续写入必须能用未提交块所在空间并保持校验和干净.
+        create_file_with(&fs, "/after", b"after-recovery");
+        fs.sync().expect("恢复后同步失败");
+        assert_eq!(
+            read_all(&fs, "/after").expect("恢复后新文件读取失败"),
+            b"after-recovery"
+        );
+        let report = fs.fsck();
+        assert!(
+            report.is_clean(),
+            "{name}: 二次同步后 fsck 必须干净: {report:?}"
+        );
+        drop(fs);
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+#[test]
+fn random_power_loss_1000_points_keep_filesystem_consistent() {
+    let base_path = temp_path("power_base");
+    let work_path = temp_path("power_work");
+    let (base_txg, _) = make_base_image(&base_path);
+    let base_bytes = std::fs::read(&base_path).expect("读取基础镜像失败");
+
+    // 先测一次无掉电写入+sync 的设备操作总数, 随机点覆盖 [1, total_ops].
+    std::fs::write(&work_path, &base_bytes).expect("写入工作镜像失败");
+    let dev = Arc::new(FailPointFileDevice::new(
+        FileBlockDevice::open(&work_path).expect("打开工作镜像失败"),
+    ));
+    let fs = Egfs::open(dev.clone()).expect("挂载工作镜像失败");
+    dev.arm_crash_after_ops(u64::MAX);
+    create_file_with(&fs, "/unstable", b"unstable-data");
+    fs.sync().expect("无掉电同步失败");
+    let total_ops = dev.op_count();
+    assert!(total_ops > 0, "写入事务至少应产生一个设备操作");
+    drop(fs);
+    drop(dev);
+
+    let mut seed: u64 = 0x1234_5678_9ABC_DEF0;
+    let mut saw_old_root = false;
+    let mut saw_recovered = false;
+    for iteration in 0..1000usize {
+        seed = seed
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        let crash_after = ((seed >> 17) % total_ops) + 1;
+        std::fs::write(&work_path, &base_bytes).expect("重置工作镜像失败");
+        let dev = Arc::new(FailPointFileDevice::new(
+            FileBlockDevice::open(&work_path).expect("打开工作镜像失败"),
+        ));
+        let fs = Egfs::open(dev.clone()).expect("挂载工作镜像失败");
+        dev.arm_crash_after_ops(crash_after);
+        let fd = match fs.open_file("/unstable", 0x0102, 0) {
+            Ok(fd) => fd,
+            Err(err) => panic!("iter={iteration} 创建文件失败: {err:?}"),
+        };
+        let payload = b"unstable-data";
+        let count = u32::try_from(payload.len()).expect("payload 长度可收窄");
+        let _ = fs.write_file(fd, payload, count);
+        let _ = fs.close_file(fd);
+        let _ = fs.sync();
+        drop(fs);
+        drop(dev);
+
+        let fs = reopen(&work_path);
+        assert_eq!(
+            read_all(&fs, "/stable").expect("基础文件必须可读"),
+            b"stable-data",
+            "iter={iteration} crash_after={crash_after}/{total_ops}: 旧提交丢失"
+        );
+        let ub = { *fs.data().spa.uberblock.lock() };
+        assert!(
+            ub.txg >= base_txg,
+            "iter={iteration} crash_after={crash_after}/{total_ops}: txg 低于基础值"
+        );
+        if let Ok(data) = read_all(&fs, "/unstable") {
+            saw_recovered = true;
+            assert_eq!(
+                data, b"unstable-data",
+                "iter={iteration} crash_after={crash_after}/{total_ops}: 恢复内容错误"
+            );
+            assert!(
+                ub.txg > base_txg,
+                "iter={iteration} crash_after={crash_after}/{total_ops}: 新根可见但 txg 未推进"
+            );
+        } else {
+            saw_old_root = true;
+            assert_eq!(
+                ub.txg, base_txg,
+                "iter={iteration} crash_after={crash_after}/{total_ops}: 旧根 txg 不一致"
+            );
+        }
+        let report = fs.fsck();
+        assert!(
+            report.is_clean(),
+            "iter={iteration} crash_after={crash_after}/{total_ops}: 恢复后 fsck 不干净: {report:?}"
+        );
+        // 恢复后再次提交: 未提交块必须被新分配复用, 且旧/新文件都完整.
+        create_file_with(&fs, "/after", b"after-recovery");
+        fs.sync().expect("恢复后同步失败");
+        assert_eq!(
+            read_all(&fs, "/after").expect("恢复后新文件读取失败"),
+            b"after-recovery",
+            "iter={iteration} crash_after={crash_after}/{total_ops}: 新写入内容错误"
+        );
+        let report = fs.fsck();
+        assert!(
+            report.is_clean(),
+            "iter={iteration} crash_after={crash_after}/{total_ops}: 二次提交后 fsck 不干净: {report:?}"
+        );
+        drop(fs);
+    }
+    assert!(saw_old_root, "随机点必须覆盖未提交/旧根路径");
+    assert!(saw_recovered, "随机点必须覆盖 ZIL 恢复/新根路径");
+    let _ = std::fs::remove_file(base_path);
+    let _ = std::fs::remove_file(work_path);
+}
+
+#[test]
+fn bad_uberblock_checksum_falls_back_or_rejects_mount() {
+    let path = temp_path("bad_ub");
+    let dev = Arc::new(FileBlockDevice::create(&path, SECTORS).expect("创建镜像失败"));
+    let fs = Egfs::format(dev.clone()).expect("格式化失败");
+    create_file_with(&fs, "/v1", b"v1");
+    fs.sync().expect("第一次同步失败");
+    let ub1 = { *fs.data().spa.uberblock.lock() };
+    create_file_with(&fs, "/v2", b"v2");
+    fs.sync().expect("第二次同步失败");
+    let ub2 = { *fs.data().spa.uberblock.lock() };
+    drop(fs);
+    drop(dev);
+    assert!(ub2.txg > ub1.txg);
+
+    // 破坏最高 txg 槽位校验和, 挂载必须回退到上一有效槽.
+    let mut file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&path)
+        .expect("打开镜像失败");
+    let ub2_slot = ub2.txg % UBERBLOCK_SECTORS;
+    let checksum_offset = ub2_slot * SECTOR_BYTES + 56;
+    file.seek(SeekFrom::Start(checksum_offset))
+        .expect("定位 uberblock 校验和失败");
+    let mut byte = [0u8; 1];
+    file.read_exact(&mut byte).expect("读取校验和字节失败");
+    byte[0] ^= 0x5A;
+    file.seek(SeekFrom::Start(checksum_offset))
+        .expect("定位 uberblock 校验和失败");
+    file.write_all(&byte).expect("破坏校验和失败");
+    file.sync_all().expect("刷盘失败");
+
+    let fs = reopen(&path);
+    let ub = { *fs.data().spa.uberblock.lock() };
+    assert_eq!(ub.txg, ub1.txg, "必须回退到上一有效 uberblock");
+    assert!(read_all(&fs, "/v1").is_ok(), "上一有效提交的数据必须保留");
+    assert!(read_all(&fs, "/v2").is_err(), "最高槽位损坏的提交不应生效");
+    drop(fs);
+
+    // 破坏全部槽位: 无有效 uberblock, 挂载必须明确拒绝而不是格式化/挂空盘.
+    let len = std::fs::metadata(&path).expect("读取镜像长度失败").len();
+    let mut raw = std::fs::read(&path).expect("读取镜像失败");
+    let ub_region = usize::try_from(UBERBLOCK_SECTORS * SECTOR_BYTES).expect("区域大小可收窄");
+    assert!(raw.len() >= ub_region);
+    for off in (0..ub_region).step_by(512) {
+        raw[off + 56] ^= 0xFF;
+    }
+    std::fs::write(&path, &raw).expect("写回损坏镜像失败");
+    assert!(len > 0);
+    let dev = Arc::new(FileBlockDevice::open(&path).expect("打开镜像失败"));
+    assert!(Egfs::open(dev).is_err(), "无有效 uberblock 必须拒绝挂载");
+    let _ = std::fs::remove_file(path);
+}
+
+fn make_reference_corrupted_image(path: &Path) -> u64 {
+    let dev = Arc::new(FileBlockDevice::create(path, SECTORS).expect("创建镜像失败"));
+    let fs = Egfs::format(dev.clone()).expect("格式化失败");
+    create_file_with(&fs, "/file", b"payload");
+    fs.sync().expect("文件同步失败");
+    let snap_id = fs.snapshot_create("s1").expect("创建快照失败");
+    let clone_id = fs.clone_create(snap_id, "clone1").expect("创建克隆失败");
+    assert!(clone_id > 0);
+
+    // 注入多种引用不一致后落盘: 悬挂目录项、孤儿对象、错误链接数、悬挂 xattr、快照计数错误.
+    {
+        let datasets = fs.data().datasets.lock();
+        let ds = &datasets[0];
+        assert!(ds.dir_zap.insert_u64("ghost", 999_999));
+        assert!(ds.objset.alloc_obj(EgfsObjType::File, 0).is_some());
+        let file_id = ds.lookup("file").expect("file 目录项应存在");
+        let mut file_obj = ds.objset.get_obj(file_id).expect("文件对象应存在");
+        file_obj.link_count += 5;
+        assert!(ds.objset.update_obj(&file_obj));
+        assert!(ds.xattr_zap.insert("999_998:bad", b"x"));
+    }
+    {
+        let mut snaps = fs.data().snap_mgr.snapshots.lock();
+        let snap = snaps
+            .iter_mut()
+            .find(|snap| snap.snap_id == snap_id)
+            .expect("快照应存在");
+        snap.ref_count += 10;
+    }
+    fs.sync().expect("写入不一致元数据失败");
+    snap_id
+}
+
+#[test]
+fn fsck_detects_reference_inconsistency_and_repair_fixes_it() {
+    let path = temp_path("ref_repair");
+    let snap_id = make_reference_corrupted_image(&path);
+
+    let fs = reopen(&path);
+    let report = fs.fsck();
+    assert!(!report.is_clean(), "不一致元数据必须被 fsck 检出");
+    assert!(!report.checks.references_ok, "references_ok 必须为 false");
+    assert!(
+        report.errors.iter().any(|e| e.contains("ghost"))
+            && report.errors.iter().any(|e| e.contains("orphaned"))
+            && report.errors.iter().any(|e| e.contains("ref_count")),
+        "fsck 应报告目录/孤儿/快照引用错误: {:?}",
+        report.errors
+    );
+    drop(fs);
+
+    // 通过离线 CLI 修复前先验证无 --repair 返回非零, --repair 生成备份并复检干净.
+    let fsck_bin = env!("CARGO_BIN_EXE_egfs-fsck");
+    let dirty = Command::new(fsck_bin)
+        .arg(&path)
+        .output()
+        .expect("运行 egfs-fsck 失败");
+    assert!(!dirty.status.success(), "脏镜像普通 fsck 应返回非零");
+    let repaired = Command::new(fsck_bin)
+        .arg(&path)
+        .arg("--repair")
+        .output()
+        .expect("运行 egfs-fsck --repair 失败");
+    assert!(
+        repaired.status.success(),
+        "修复后复检应成功: stdout={} stderr={}",
+        String::from_utf8_lossy(&repaired.stdout),
+        String::from_utf8_lossy(&repaired.stderr)
+    );
+    let backup = PathBuf::from(format!("{}.fsck-backup", path.display()));
+    assert!(backup.exists(), "--repair 必须生成修复前镜像备份");
+    assert!(
+        String::from_utf8_lossy(&repaired.stdout).contains("result: clean"),
+        "修复后输出应包含复检干净标记"
+    );
+
+    let fs = reopen(&path);
+    let report = fs.fsck();
+    assert!(
+        report.is_clean(),
+        "离线修复并重挂后 fsck 必须干净: {report:?}"
+    );
+    assert_eq!(
+        read_all(&fs, "/file").expect("修复后文件应可读"),
+        b"payload"
+    );
+    let datasets = fs.data().datasets.lock();
+    assert_eq!(datasets.len(), 2, "克隆数据集应保留");
+    assert!(datasets[0].lookup("ghost").is_none(), "悬挂目录项应被移除");
+    let file_id = datasets[0].lookup("file").expect("file 目录项应保留");
+    let file_obj = datasets[0].objset.get_obj(file_id).expect("文件对象应保留");
+    assert_eq!(file_obj.link_count, 1, "链接计数应恢复");
+    let snaps = fs.data().snap_mgr.snapshots.lock();
+    let snap = snaps
+        .iter()
+        .find(|snap| snap.snap_id == snap_id)
+        .expect("快照应保留");
+    assert_eq!(snap.ref_count, 2, "快照引用计数应恢复为 1+克隆数");
+    drop(snaps);
+    drop(datasets);
+    drop(fs);
+    let scrub_bin = env!("CARGO_BIN_EXE_egfs-scrub");
+    let out = Command::new(scrub_bin)
+        .arg(&path)
+        .output()
+        .expect("运行 egfs-scrub 失败");
+    assert!(
+        out.status.success(),
+        "修复后 scrub CLI 应通过: {} {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let _ = std::fs::remove_file(backup);
     let _ = std::fs::remove_file(path);
 }

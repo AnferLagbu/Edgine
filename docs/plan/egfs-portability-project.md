@@ -179,7 +179,7 @@
 ---
 
 ### E3：ZIL 写入、挂载回放、fsck/scrub
-**状态**：[~]（阶段一已完成：ZIL 写盘与挂载回放、块校验和、在线 scrub/fsck API 与主机测试；离线工具/repair 与掉电矩阵待补）
+**状态**：[X]（ZIL 写盘与挂载回放、块校验和、在线 fsck/scrub 与修复、离线 CLI、failpoint 与 1000 随机掉电点均已落地）
 
 **目标**：把 `zil_persist.rs` 从“有布局、无调用者”变成真正的 WAL；补崩溃恢复。
 
@@ -216,9 +216,11 @@
 - `spa.rs`：`EgfsUberblock` 增加 `zil_head_bp`；`read_uberblock_from_disk` 改为扫描全部 128 槽位取最高有效 txg；`write_uberblock_to_disk` 同步维护内存校验和。
 - `egfs_data.rs`：`sync()` 写 `Commit` ZIL block 与中间/最终两步 uberblock；`mount_on_device` 从 `zil_head_bp` 链式扫描并回放未提交提交记录，成功后落盘 uberblock；坏 ZIL block 停止回放并回退旧根。
 - 块校验和：`EgfsBlockPointer::compute_checksum/verify_checksum`；块树叶子/间接块、元数据根块与 ZIL block 写入时计算 Fletcher4 校验和。
-- `scrub.rs`：新增 `EgfsScrubReport` / `EgfsFsckReport` 与块树递归校验遍历；`Egfs::scrub()`、`Egfs::fsck()` 遍历根元数据、对象数据、快照/克隆块树并报告坏块。
-- 测试：新增 `host-tests/tests/egfs_e3_test.rs` 三项（最终 uberblock 丢失时 ZIL 回放与幂等重挂、坏 ZIL 块回退旧根、Commit 记录序列化 roundtrip、干净/篡改数据块下的 scrub/fsck 报告）。
-- 待补：`tools/egfs-fsck` / `tools/egfs-scrub` 离线 CLI、`--repair` 前元数据快照、引用计数/孤儿块修复、`FileVdev` failpoint 与 1000 随机掉电点。
+- `scrub.rs`：新增 `EgfsScrubReport` / `EgfsFsckReport` 与块树递归校验遍历；`Egfs::scrub()`、`Egfs::fsck()` 遍历根元数据、对象数据、快照/克隆块树并报告坏块与 ZIL 尾部/引用一致性错误。
+- `portable/block.rs` / `portable/file.rs`：`EgfsBlockDevice` 增加事务阶段 failpoint 钩子；`FileVdev` 新增 `FailPointFileDevice`，支持数据写后、元数据写后、ZIL 写后、uberblock 写前/后与 flush 前/后注入，以及按设备操作序号的掉电注入。
+- `spa.rs` / `egfs_data.rs`：事务写入阶段接入 failpoint；`fsck` 增加目录项、对象表、xattr、快照/克隆引用计数与 ZIL 提交链尾部检查；新增 `repair_disk()` / `Egfs::repair()` 修复悬挂目录项/xattr、孤儿对象、链接计数与快照引用计数后落盘。
+- 离线 CLI：新增 `host-tests/src/bin/egfs_fsck.rs`、`egfs_scrub.rs` 与 `tools/egfs-fsck`、`tools/egfs-scrub` 包装；`--repair` 先复制镜像为 `<镜像>.fsck-backup` 再修复并离线重挂复检，`egfs-scrub` 报告坏块偏移与计数。
+- 测试：`host-tests/tests/egfs_e3_test.rs` 扩展为七项（ZIL 回放/坏 ZIL/Commit roundtrip/数据块损坏、逐个 failpoint 注入、1000 随机掉电点、坏 uberblock 校验和回退与无有效槽拒绝挂载、引用不一致检测与 `--repair` 备份复检），并在恢复后追加写入验证未提交块可回收。
 
 ---
 

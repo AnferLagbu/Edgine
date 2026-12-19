@@ -1,0 +1,9 @@
+#!/bin/bash
+# egfs-fsck — EGFS 离线一致性检查与引用修复 CLI 包装.
+#
+# 用法: tools/egfs-fsck <镜像文件> [--repair]
+# --repair 会先复制镜像为 <镜像>.fsck-backup 再修复并复检.
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+exec cargo run --quiet --manifest-path "$ROOT/host-tests/Cargo.toml" --bin egfs-fsck -- "$@"
