@@ -117,11 +117,12 @@ impl Egfs {
 
 ### 3.3 Linux FUSE 适配器
 
-- 第一阶段：用户态 `egfs-fuse` 进程，`libfuse` 低层 API + 文件/loop 块后端。
+- 第一阶段：用户态 `egfs-fuse` 进程，Rust `fuser` 0.21.0 默认特性（纯 Rust，不链接 libfuse；依赖与许可评审记录见 [egfs-portability-project.md](../plan/egfs-portability-project.md) E5）+ 文件/loop 块后端。
 - 读路径：`lookup/getattr/readdir/read/open` 映射到核心 inode/目录 API。
 - 写路径：`write/create/unlink/rename/setattr` 映射到核心事务 API。
-- 控制面：`FUSE_IOCTL` 转发 `EGFS_IOC_SNAPSHOT_*`；若运行环境的 FUSE 实现不支持 ioctl，则 CLI 通过本地控制 socket 调 daemon。
-- 不要求第一阶段支持 mmap/直接 I/O/复杂锁；先保证 mount、读写、快照、xattr 正确。
+- 控制面：`FUSE_IOCTL` 转发 `EGFS_IOC_SNAPSHOT_*`；普通 FUSE ioctl 无法读写调用方指针数组，完整列表与脚本操作走本地 Unix 控制 socket（0600）。
+- 映射边界：根 ino 固定 1，对象 ino 由对象号派生，目录由平坦路径键前缀合成；根目录 xattr 暂不可寻址（`EOPNOTSUPP/ENODATA`），symlink 留待后续，`readlink` 返回 `EOPNOTSUPP`。
+- 不要求第一阶段支持 mmap/直接 I/O/复杂锁；先保证 mount、读写、快照、xattr 正确。普通用户挂载需用户命名空间或 root，跨 OS 验收在 `unshare -Ur -m` 内执行。
 
 ### 3.4 host 测试适配器
 
@@ -379,9 +380,9 @@ struct egfs_snapshot_list {     /* 24 字节 */
 
 ### 8.3 Linux 适配器
 
-- FUSE 进程用 `libfuse` 低层 API；块后端用文件/loop 设备。
+- FUSE 进程用 `fuser` 0.21.0 默认特性（纯 Rust，不链接 libfuse）；块后端用文件/loop 设备。
 - 同一盘镜像可在 Edgine 与 FUSE 之间来回挂载，作为首要可移植性证据。
-- 性能基线只记录，不作为第一波门槛；后续内核模块复用同一核心 API。
+- 性能基线只记录（当前为 `core` 层，不含 FUSE 内核往返），不作为第一波门槛；后续内核模块复用同一核心 API。
 
 ---
 

@@ -175,6 +175,15 @@ impl Egfs {
         }
     }
 
+    /// 截断或扩展文件到 `new_size` 字节.
+    ///
+    /// # Errors
+    /// 路径不存在、目标不是普通文件、只读挂载或落盘失败时返回对应 [`EgfsError`].
+    pub fn truncate_file(&self, path: &str, new_size: u64) -> Result<(), EgfsError> {
+        let rc = self.data.truncate(path, new_size);
+        (rc == 0).then_some(()).ok_or_else(|| rc_to_error(rc))
+    }
+
     /// 创建目录.
     ///
     /// # Errors

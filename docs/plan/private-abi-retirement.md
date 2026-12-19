@@ -172,7 +172,7 @@ SGEG 的能力不靠 syscall 命名空间表达，而是靠内核内部机制：
 - 这批依赖设备模型与 VFS 布局，工作量大于 R1。
 
 ### R2.5：EGFS 控制面与可移植性
-**状态**：[~]（控制面与私有号已收口：E4 已落地 `egfs-uapi`、目录 fd `ioctl` 与 `egfs snapshot` CLI，`EG_SNAPSHOT_*` 四个私有号已真删；剩余 E5 Linux FUSE 与 E6 收口）
+**状态**：[~]（控制面与私有号已收口：E4 已落地 `egfs-uapi`、目录 fd `ioctl` 与 `egfs snapshot` CLI，`EG_SNAPSHOT_*` 四个私有号已真删；E5 Linux FUSE 与跨 OS 镜像验收已完成；剩余 E6 收口）
 
 - 先定 EGFS 控制面 UAPI（共享 `src/rust/egfs-uapi` + C 头）与快照语义。
 - 实现 EGFS 核心的 OS 适配边界：块设备、VFS、时钟、随机、锁；清掉对 SGEG / FREG 的硬依赖。

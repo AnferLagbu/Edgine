@@ -259,7 +259,7 @@
 ---
 
 ### E5：Linux FUSE 适配器
-**状态**：[]（已启动，按 M 轨与 E 工作包顺序推进）
+**状态**：[X]（已完成：`fuser` 0.21.0 适配器、`tools/egfs-fuse` CLI/控制 socket/bench、核心 `truncate`、跨 OS 双向镜像 e2e 与性能基线归档）
 
 **目标**：用最低成本证明“同一镜像、同一核心、跨 OS”。
 
@@ -282,6 +282,13 @@
 - Linux 上 mount/umount、读写、目录、xattr、快照 CLI。
 - 同一镜像双向挂载；v2 特性位识别正确。
 - FUSE 断开/重启后镜像仍可由 Edgine 或 fsck 读取。
+
+**实现记录**
+
+- 依赖与许可评审：本机无 `libfuse` 开发头与 `pkg-config fuse3`，但有 `fusermount3`、运行时 `libfuse3.so` 与 `/dev/fuse`；采用 `fuser = "0.21.0"` 默认特性（默认特性为空，纯 Rust，不链接 libfuse），只作为 `host-tests` 依赖，不进内核。`fuser` 为 MIT；其传递依赖（`nix`、`parking_lot`、`zerocopy`、`num_enum`、`page_size` 等）均为 MIT、Apache-2.0、BSD-2/3-Clause 等宽松许可并含 MIT/Apache-2.0 可选分支，与仓库许可及 `src/rust/deny.toml` 允许清单兼容。
+- 实现：`host-tests/src/egfs_fuse.rs` + `host-tests/src/bin/egfs_fuse.rs` + `tools/egfs-fuse`；根 ino 固定 1，对象 `ino = obj_id + 2`，虚拟目录用高位 ino；目录由平坦路径键合成，`mkdir` 建真实目录对象；`open/read/write/create/unlink/rmdir/rename/setattr/truncate/xattr/statfs` 与 `FUSE_IOCTL`（CREATE/DESTROY/ROLLBACK/CLONE，LIST 仅 `count==0` 返回 total）齐备；完整列表与脚本操作走本地 Unix 控制 socket（权限 0600）。根目录 xattr 在核心平坦命名空间不可寻址，适配器返回 `EOPNOTSUPP/ENODATA`；symlink 不纳入第一波，`readlink` 返回 `EOPNOTSUPP`。
+- 挂载权限：普通用户直接 FUSE 挂载权限不足，跨 OS 测试与手工挂载在 `unshare -Ur -m` 用户+挂载命名空间内执行；e2e 测试见 `host-tests/tests/egfs_fuse_test.rs`，核心 `truncate` 回归见 `host-tests/tests/egfs_truncate_test.rs`。
+- 性能基线：`egfs-fuse bench` 记录顺序读写、随机 4K 读、元数据创建与快照创建耗时，输出层标记 `core`（核心 + 文件后端，不含 FUSE 内核往返）；结果归档见 [egfs-fuse-baseline.md](../report/egfs-fuse-baseline.md)，不作为第一波门槛。
 
 **出口**：Linux FUSE 可用；跨 OS 镜像成立；性能基线归档。
 

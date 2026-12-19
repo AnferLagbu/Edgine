@@ -85,6 +85,7 @@
 | 65 | `g1-external-static-musl-release-evidence.md` | G1 发布证据重跑（x86_64） | 验收报告 | 否 | R1-7（发布证据重跑；技术腿见报告 62） | 已闭环 | `46c97d13` |
 | 66 | `v0.1-release-notes.md` | Edgine 0.1 发布说明（`v0.1.0`，已撤回） | 发布说明 | 否 | R5-3；DP-0 | 历史/参考（已撤回） | `46c97d13` |
 | 67 | `v0.1.0-retraction.md` | v0.1.0 发布撤回记录 | 发布说明 | 否 | DP-0 | 0.1 输出（已撤回） | `47f3b0a1` |
+| 68 | `egfs-fuse-baseline.md` | EGFS FUSE 适配器性能基线 | 性能基线 | 否 | `egfs-portability-project.md` E5 | 已闭环（仅记录，不作第一波门槛） | `6e01c9b3` |
 
 ---
 

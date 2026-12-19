@@ -38,5 +38,6 @@ mod dma_stream;
 // ── 公共库代码 (供 tests/ 与 bin/ 引用) ──
 pub mod block_sched_model;
 pub mod eevdf_model;
+pub mod egfs_fuse;
 pub mod framekernel_bench;
 pub mod fsx;

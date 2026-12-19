@@ -1,0 +1,8 @@
+#!/bin/bash
+# egfs-fuse — EGFS Linux FUSE 适配器包装 (mount/ctl/format/bench).
+#
+# 用法: tools/egfs-fuse <format|mount|ctl|bench> ...
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+exec cargo run --quiet --manifest-path "$ROOT/host-tests/Cargo.toml" --bin egfs-fuse -- "$@"

@@ -955,12 +955,8 @@ impl EgfsData {
             }
             (fds[idx].obj_id, fds[idx].offset)
         };
-        let obj = {
-            let datasets = self.datasets.lock();
-            match datasets[0].get_obj_lazy(&self.spa, obj_id) {
-                Some(o) => o,
-                None => return KernelError::FileNotFound.as_i32(),
-            }
+        let Some(obj) = self.object_lazy(obj_id) else {
+            return KernelError::FileNotFound.as_i32();
         };
         let available = if offset < obj.size {
             crate::functions::intcast::usize_from_u64(obj.size - offset)
@@ -1118,6 +1114,26 @@ impl EgfsData {
         crate::functions::intcast::low_i32_from_usize(to_write)
     }
 
+    /// 读取对象元数据的惰性副本, 不存在时返回 None.
+    fn object_lazy(&self, obj_id: u64) -> Option<EgfsDmuObject> {
+        let datasets = self.datasets.lock();
+        datasets[0].get_obj_lazy(&self.spa, obj_id)
+    }
+
+    /// 把对象元数据写回数据集对象表.
+    fn save_object_meta(&self, obj: &EgfsDmuObject) {
+        let datasets = self.datasets.lock();
+        datasets[0].objset.put_obj(obj);
+    }
+
+    /// 把对象块指针登记到当前打开的事务组脏列表.
+    fn add_dirty_to_open_txg(&self, bp: EgfsBlockPointer) {
+        let txg_guard = self.txg_group.lock();
+        if let Some(ref txg_group) = *txg_guard {
+            txg_group.add_dirty_to_open(bp);
+        }
+    }
+
     /// 提交一次写入后的对象元数据、事务组脏记录与文件偏移推进.
     fn finish_write(
         &self,
@@ -1139,18 +1155,10 @@ impl EgfsData {
         obj.size = (offset + to_write as u64).max(obj.size);
         // Framekernel P2.2.2: 使用 safe timestamp() 替代 extern "C" timer_get_ticks
         obj.mtime = crate::arch!(timestamp());
-        {
-            let datasets = self.datasets.lock();
-            datasets[0].objset.put_obj(&obj);
-        }
+        self.save_object_meta(&obj);
         self.add_dirty_data(to_write);
         self.mark_meta_object(obj.obj_id);
-        {
-            let txg_guard = self.txg_group.lock();
-            if let Some(ref txg_group) = *txg_guard {
-                txg_group.add_dirty_to_open(obj.bp);
-            }
-        }
+        self.add_dirty_to_open_txg(obj.bp);
         self.zil.add_record(EgfsZilRecord::new_write(
             txg,
             obj.obj_id,
@@ -1161,6 +1169,95 @@ impl EgfsData {
             let mut fds = self.fds.lock();
             fds[fd as usize].offset += to_write as u64;
         }
+    }
+
+    /// 截断或扩展文件到 `new_size` 字节, 成功返回 0.
+    ///
+    /// 扩展到更大尺寸按稀疏空洞处理; 缩小时重建前缀块树并延迟回收旧树,
+    /// 最后一个部分块尾部清零, 保证越界字节读为零.
+    pub fn truncate(&self, path: &str, new_size: u64) -> i32 {
+        if !self.is_initialized() {
+            return KernelError::NotInitialized.as_i32();
+        }
+        if let Some(code) = self.reject_if_read_only() {
+            return code;
+        }
+        let Ok(obj_id) = self.resolve_existing_object(path) else {
+            return KernelError::FileNotFound.as_i32();
+        };
+        let Some(mut obj) = self.object_lazy(obj_id) else {
+            return KernelError::FileNotFound.as_i32();
+        };
+        if obj.obj_type == EgfsObjType::Dir {
+            return KernelError::IsDirectory.as_i32();
+        }
+        if obj.obj_type != EgfsObjType::File {
+            return KernelError::InvalidArgument.as_i32();
+        }
+        if obj.size == new_size {
+            return 0;
+        }
+        let projection = EgfsMetaProjection {
+            object_id: Some(obj_id),
+            ..EgfsMetaProjection::default()
+        };
+        let budget_rc = self.prepare_metadata_budget(&projection);
+        if budget_rc != 0 {
+            return budget_rc;
+        }
+        let txg = self.spa.current_txg();
+        let old_root = obj.bp;
+        if new_size == 0 {
+            if !old_root.is_null() {
+                self.spa.defer_free_tree(&old_root);
+            }
+            obj.cow_bp(EgfsBlockPointer::null(), txg);
+            obj.nblocks = 0;
+        } else if new_size < obj.size {
+            let mut new_root = EgfsBlockPointer::null();
+            let mut new_nblocks = 0u64;
+            let blocks = new_size.div_ceil(HV_POOL_BLOCK_SIZE);
+            let tail = new_size % HV_POOL_BLOCK_SIZE;
+            for logical in 0..blocks {
+                let Some(bp) = block_tree::lookup_block(&self.spa, &old_root, logical) else {
+                    continue;
+                };
+                let mut block = vec![0u8; HV_BTREE_BLOCK_BYTES];
+                if self.spa.read_bp(&bp, &mut block) != 0 {
+                    return KernelError::Io.as_i32();
+                }
+                if logical + 1 == blocks && tail != 0 {
+                    let tail = crate::functions::intcast::usize_from_u64(tail);
+                    block[tail..].fill(0);
+                }
+                let Some(updated) =
+                    block_tree::write_block(&self.spa, &new_root, logical, &block, txg)
+                else {
+                    return KernelError::NoSpace.as_i32();
+                };
+                new_root = updated;
+                new_nblocks = new_nblocks.saturating_add(1);
+                self.spa.arc.insert(
+                    Self::data_arc_key(obj_id, logical),
+                    &block,
+                    EgfsArcBufType::Data,
+                );
+            }
+            if !old_root.is_null() {
+                self.spa.defer_free_tree(&old_root);
+            }
+            obj.cow_bp(new_root, txg);
+            obj.nblocks = new_nblocks;
+        } else {
+            obj.cow_bp(old_root, txg);
+        }
+        obj.size = new_size;
+        obj.mtime = crate::arch!(timestamp());
+        self.save_object_meta(&obj);
+        self.mark_meta_object(obj_id);
+        self.add_dirty_to_open_txg(obj.bp);
+        self.zil.add_record(EgfsZilRecord::new_setattr(txg, obj_id));
+        0
     }
 
     /// 创建目录, 成功返回 0.

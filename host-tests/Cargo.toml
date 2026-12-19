@@ -30,6 +30,10 @@ path = "src/bin/egfs_fsck.rs"
 name = "egfs-scrub"
 path = "src/bin/egfs_scrub.rs"
 
+[[bin]]
+name = "egfs-fuse"
+path = "src/bin/egfs_fuse.rs"
+
 [dependencies]
 # G-07: `bitflags` 直接依赖已移除 — 原 framekernel_bench 的本地 `bitflags!` 复刻
 # 删除后改直引内核 `privileged::mm::PageFlags`, 无本地使用者.
@@ -43,3 +47,5 @@ edgine = { path = "../src/rust", features = ["host-test"] }
 edgine-abi = { path = "../src/rust/edgine-abi" }
 # EGFS 控制面 UAPI 单一权威源（UAPI/ioctl 矩阵测试共用）.
 egfs-uapi = { path = "../src/rust/egfs-uapi" }
+# E5 Linux FUSE 适配器: 纯 Rust 默认特性 (不链接 libfuse), MIT 许可
+fuser = "0.21.0"
