@@ -175,6 +175,8 @@ pub struct EgfsArcStats {
     pub data_size: AtomicU64,
     /// 元数据块占用字节数.
     pub meta_size: AtomicU64,
+    /// 当前脏缓冲区占用字节数.
+    pub dirty_size: AtomicU64,
 }
 
 impl EgfsArcStats {
@@ -195,6 +197,7 @@ impl EgfsArcStats {
             ghost_mfu_size: AtomicU64::new(0),
             data_size: AtomicU64::new(0),
             meta_size: AtomicU64::new(0),
+            dirty_size: AtomicU64::new(0),
         }
     }
 }
@@ -217,6 +220,7 @@ struct EgfsArcInner {
     hash_table: Vec<Vec<usize>>,
     max_size: usize,
     max_bytes: usize,
+    max_meta_bytes: usize,
     p: usize,
 }
 
@@ -244,6 +248,7 @@ impl EgfsArc {
                 hash_table: (0..HV_ARC_HASH_BUCKETS).map(|_| Vec::new()).collect(),
                 max_size: HV_ARC_DEFAULT_SIZE,
                 max_bytes: HV_ARC_DEFAULT_BYTES,
+                max_meta_bytes: HV_ARC_DEFAULT_BYTES,
                 p: 0,
             }),
             stats: EgfsArcStats::new(),
@@ -276,13 +281,26 @@ impl EgfsArc {
     ///
     /// 字节预算是主要容量约束; 条目上限放宽到 [`HV_ARC_MAX_SIZE`], 防止小条目耗尽管理内存.
     pub fn init_bytes(&self, max_bytes: usize) {
+        self.init_with_metadata(max_bytes, max_bytes);
+    }
+
+    /// 按总预算与元数据子预算初始化并清空缓存.
+    ///
+    /// 元数据子预算不超过总预算; 0 取默认值.
+    pub fn init_with_metadata(&self, max_bytes: usize, max_meta_bytes: usize) {
         let max = if max_bytes == 0 {
             HV_ARC_DEFAULT_BYTES
         } else {
             max_bytes.min(HV_ARC_MAX_BYTES)
         };
+        let meta_max = if max_meta_bytes == 0 {
+            max
+        } else {
+            max_meta_bytes.min(max)
+        };
         let mut inner = self.inner.lock();
         inner.max_bytes = max;
+        inner.max_meta_bytes = meta_max;
         inner.max_size = HV_ARC_MAX_SIZE;
         inner.buffers.clear();
         inner.mru.clear();
@@ -293,7 +311,40 @@ impl EgfsArc {
             bucket.clear();
         }
         inner.p = HV_ARC_MAX_SIZE / 2;
+        self.clear_stats();
         self.initialized.store(true, Ordering::Release);
+    }
+
+    /// 更新运行中缓存的总预算与元数据子预算, 超限部分立即按策略淘汰.
+    pub fn configure_limits(&self, max_bytes: usize, max_meta_bytes: usize) {
+        let max = if max_bytes == 0 {
+            HV_ARC_DEFAULT_BYTES
+        } else {
+            max_bytes.min(HV_ARC_MAX_BYTES)
+        };
+        let meta_max = if max_meta_bytes == 0 {
+            max
+        } else {
+            max_meta_bytes.min(max)
+        };
+        {
+            let mut inner = self.inner.lock();
+            inner.max_bytes = max;
+            inner.max_meta_bytes = meta_max;
+        }
+        let _ = self.shrink_to(max);
+        let _ = self.shrink_metadata_to(meta_max);
+    }
+
+    fn clear_stats(&self) {
+        self.stats.size.store(0, Ordering::Relaxed);
+        self.stats.mru_size.store(0, Ordering::Relaxed);
+        self.stats.mfu_size.store(0, Ordering::Relaxed);
+        self.stats.ghost_mru_size.store(0, Ordering::Relaxed);
+        self.stats.ghost_mfu_size.store(0, Ordering::Relaxed);
+        self.stats.data_size.store(0, Ordering::Relaxed);
+        self.stats.meta_size.store(0, Ordering::Relaxed);
+        self.stats.dirty_size.store(0, Ordering::Relaxed);
     }
 
     /// 清空所有缓存条目与幽灵链表, 保留当前容量配置与累计命中/淘汰统计.
@@ -309,13 +360,7 @@ impl EgfsArc {
         for bucket in &mut inner.hash_table {
             bucket.clear();
         }
-        self.stats.size.store(0, Ordering::Relaxed);
-        self.stats.mru_size.store(0, Ordering::Relaxed);
-        self.stats.mfu_size.store(0, Ordering::Relaxed);
-        self.stats.ghost_mru_size.store(0, Ordering::Relaxed);
-        self.stats.ghost_mfu_size.store(0, Ordering::Relaxed);
-        self.stats.data_size.store(0, Ordering::Relaxed);
-        self.stats.meta_size.store(0, Ordering::Relaxed);
+        self.clear_stats();
     }
 
     /// 按键查缓存; 命中返回数据共享句柄并更新命中/访问计数, 未命中返回 `None`.
@@ -354,10 +399,15 @@ impl EgfsArc {
         if let Some(idx) = found_idx {
             if promote_to_mfu {
                 inner.mru.retain(|&i| i != idx);
-                if let Some(ref mut buf) = inner.buffers[idx] {
+                let size = if let Some(ref mut buf) = inner.buffers[idx] {
                     buf.state = EgfsArcState::Mfu;
-                }
+                    buf.size as u64
+                } else {
+                    0
+                };
                 inner.mfu.push_back(idx);
+                self.stats.mru_size.fetch_sub(size, Ordering::Relaxed);
+                self.stats.mfu_size.fetch_add(size, Ordering::Relaxed);
             }
             return found_data;
         }
@@ -405,7 +455,7 @@ impl EgfsArc {
     ) -> Option<Arc<[u8]>> {
         let mut inner = self.inner.lock();
         self.remove_key(&mut inner, &key);
-        if !self.evict_if_needed(&mut inner, data.len()) {
+        if !self.evict_if_needed(&mut inner, data.len(), buf_type) {
             return None;
         }
         let mut buf = EgfsArcBuf::new(key, data, buf_type);
@@ -456,70 +506,188 @@ impl EgfsArc {
         }
         if let Some(pos) = found {
             let idx = inner.hash_table[bucket_idx].remove(pos);
-            let size = inner.buffers[idx].as_ref().map_or(0, |b| b.data.len());
-            self.stats.size.fetch_sub(size as u64, Ordering::Relaxed);
-            inner.buffers[idx] = None;
-            inner.mru.retain(|&i| i != idx);
-            inner.mfu.retain(|&i| i != idx);
+            if let Some(buf) = inner.buffers[idx].take() {
+                self.account_remove(&buf);
+                inner.mru.retain(|&i| i != idx);
+                inner.mfu.retain(|&i| i != idx);
+            }
         }
     }
 
-    fn evict_if_needed(&self, inner: &mut EgfsArcInner, incoming_size: usize) -> bool {
+    fn account_remove(&self, buf: &EgfsArcBuf) {
+        let size = buf.size as u64;
+        self.stats.size.fetch_sub(size, Ordering::Relaxed);
+        if buf.buf_type == EgfsArcBufType::Data {
+            self.stats.data_size.fetch_sub(size, Ordering::Relaxed);
+        } else {
+            self.stats.meta_size.fetch_sub(size, Ordering::Relaxed);
+        }
+        match buf.state {
+            EgfsArcState::Mru => self.stats.mru_size.fetch_sub(size, Ordering::Relaxed),
+            EgfsArcState::Mfu => self.stats.mfu_size.fetch_sub(size, Ordering::Relaxed),
+            _ => 0,
+        };
+        if buf.dirty {
+            self.stats.dirty_size.fetch_sub(size, Ordering::Relaxed);
+        }
+    }
+
+    fn evict_if_needed(
+        &self,
+        inner: &mut EgfsArcInner,
+        incoming_size: usize,
+        buf_type: EgfsArcBufType,
+    ) -> bool {
         if incoming_size > inner.max_bytes {
             return false;
         }
-        let mut current_bytes =
-            crate::functions::intcast::usize_from_u64(self.stats.size.load(Ordering::Relaxed));
-        while inner.mru.len() + inner.mfu.len() + 1 > inner.max_size
-            || current_bytes.saturating_add(incoming_size) > inner.max_bytes
-        {
-            let before_entries = inner.mru.len() + inner.mfu.len();
-            let evict_mru =
-                !inner.mru.is_empty() && (inner.mru.len() > inner.p || inner.mfu.is_empty());
-            if evict_mru {
-                if let Some(idx) = inner.mru.pop_front()
-                    && let Some(buf) = inner.buffers[idx].take()
-                {
-                    let bucket_idx = crate::functions::intcast::usize_from_u64(buf.key.hash())
-                        % HV_ARC_HASH_BUCKETS;
-                    inner.hash_table[bucket_idx].retain(|&i| i != idx);
-                    inner.ghost_mru.push_back(buf.key);
-                    self.stats
-                        .mru_size
-                        .fetch_sub(buf.size as u64, Ordering::Relaxed);
-                    self.stats
-                        .size
-                        .fetch_sub(buf.size as u64, Ordering::Relaxed);
-                    self.stats.evicts.fetch_add(1, Ordering::Relaxed);
-                }
-            } else if let Some(idx) = inner.mfu.pop_front()
-                && let Some(buf) = inner.buffers[idx].take()
-            {
-                let bucket_idx =
-                    crate::functions::intcast::usize_from_u64(buf.key.hash()) % HV_ARC_HASH_BUCKETS;
-                inner.hash_table[bucket_idx].retain(|&i| i != idx);
-                inner.ghost_mfu.push_back(buf.key);
-                self.stats
-                    .mfu_size
-                    .fetch_sub(buf.size as u64, Ordering::Relaxed);
-                self.stats
-                    .size
-                    .fetch_sub(buf.size as u64, Ordering::Relaxed);
-                self.stats.evicts.fetch_add(1, Ordering::Relaxed);
-            }
-            if inner.ghost_mru.len() > inner.max_size {
-                inner.ghost_mru.pop_front();
-            }
-            if inner.ghost_mfu.len() > inner.max_size {
-                inner.ghost_mfu.pop_front();
-            }
-            current_bytes =
+        let incoming_meta = buf_type == EgfsArcBufType::Metadata;
+        if incoming_meta && incoming_size > inner.max_meta_bytes {
+            return false;
+        }
+        loop {
+            let current_bytes =
                 crate::functions::intcast::usize_from_u64(self.stats.size.load(Ordering::Relaxed));
+            let current_meta = crate::functions::intcast::usize_from_u64(
+                self.stats.meta_size.load(Ordering::Relaxed),
+            );
+            let over_entries = inner.mru.len() + inner.mfu.len() + 1 > inner.max_size;
+            let over_total = current_bytes.saturating_add(incoming_size) > inner.max_bytes;
+            let over_meta =
+                incoming_meta && current_meta.saturating_add(incoming_size) > inner.max_meta_bytes;
+            if !over_entries && !over_total && !over_meta {
+                return true;
+            }
+            let before_entries = inner.mru.len() + inner.mfu.len();
+            if !self.evict_one(inner, over_meta) {
+                return false;
+            }
             if inner.mru.len() + inner.mfu.len() == before_entries {
                 return false;
             }
         }
+    }
+
+    fn evict_one(&self, inner: &mut EgfsArcInner, metadata_only: bool) -> bool {
+        let evict_mru = if metadata_only {
+            inner.mru.iter().any(|&idx| {
+                inner
+                    .buffers
+                    .get(idx)
+                    .and_then(Option::as_ref)
+                    .is_some_and(|buf| buf.buf_type == EgfsArcBufType::Metadata && !buf.dirty)
+            })
+        } else {
+            !inner.mru.is_empty() && (inner.mru.len() > inner.p || inner.mfu.is_empty())
+        };
+        if self.try_evict_from(inner, evict_mru, metadata_only) {
+            return true;
+        }
+        self.try_evict_from(inner, !evict_mru, metadata_only)
+    }
+
+    fn try_evict_from(
+        &self,
+        inner: &mut EgfsArcInner,
+        from_mru: bool,
+        metadata_only: bool,
+    ) -> bool {
+        let candidate = if from_mru {
+            inner.mru.iter().copied().find(|&idx| {
+                inner
+                    .buffers
+                    .get(idx)
+                    .and_then(Option::as_ref)
+                    .is_some_and(|buf| {
+                        !buf.dirty && (!metadata_only || buf.buf_type == EgfsArcBufType::Metadata)
+                    })
+            })
+        } else {
+            inner.mfu.iter().copied().find(|&idx| {
+                inner
+                    .buffers
+                    .get(idx)
+                    .and_then(Option::as_ref)
+                    .is_some_and(|buf| {
+                        !buf.dirty && (!metadata_only || buf.buf_type == EgfsArcBufType::Metadata)
+                    })
+            })
+        };
+        let Some(idx) = candidate else {
+            return false;
+        };
+        if from_mru {
+            inner.mru.retain(|&i| i != idx);
+        } else {
+            inner.mfu.retain(|&i| i != idx);
+        }
+        let Some(buf) = inner.buffers[idx].take() else {
+            return false;
+        };
+        let bucket_idx =
+            crate::functions::intcast::usize_from_u64(buf.key.hash()) % HV_ARC_HASH_BUCKETS;
+        inner.hash_table[bucket_idx].retain(|&i| i != idx);
+        if from_mru {
+            inner.ghost_mru.push_back(buf.key);
+        } else {
+            inner.ghost_mfu.push_back(buf.key);
+        }
+        while inner.ghost_mru.len() > inner.max_size {
+            inner.ghost_mru.pop_front();
+        }
+        while inner.ghost_mfu.len() > inner.max_size {
+            inner.ghost_mfu.pop_front();
+        }
+        self.account_remove(&buf);
+        self.stats.evicts.fetch_add(1, Ordering::Relaxed);
         true
+    }
+
+    /// 将总缓存字节淘汰到不超过 `target_bytes`, 返回释放的字节数.
+    pub fn shrink_to(&self, target_bytes: usize) -> u64 {
+        let mut inner = self.inner.lock();
+        let start = self.stats.size.load(Ordering::Relaxed);
+        while self.stats.size.load(Ordering::Relaxed) > target_bytes as u64 {
+            if !self.evict_one(&mut inner, false) {
+                break;
+            }
+        }
+        start.saturating_sub(self.stats.size.load(Ordering::Relaxed))
+    }
+
+    /// 为即将写入的 `need_bytes` 腾出空间, 返回实际释放字节数.
+    pub fn shrink(&self, need_bytes: usize) -> u64 {
+        let max_bytes = self.inner.lock().max_bytes;
+        let target = max_bytes.saturating_sub(need_bytes.min(max_bytes));
+        self.shrink_to(target)
+    }
+
+    fn shrink_metadata_to(&self, target_bytes: usize) -> u64 {
+        let mut inner = self.inner.lock();
+        let start = self.stats.meta_size.load(Ordering::Relaxed);
+        while self.stats.meta_size.load(Ordering::Relaxed) > target_bytes as u64 {
+            if !self.evict_one(&mut inner, true) {
+                break;
+            }
+        }
+        start.saturating_sub(self.stats.meta_size.load(Ordering::Relaxed))
+    }
+
+    /// ARC 低水位字节数 (总预算的一半).
+    pub fn low_watermark_bytes(&self) -> u64 {
+        self.max_bytes() / 2
+    }
+
+    /// ARC 高水位字节数 (总预算的 7/8).
+    pub fn high_watermark_bytes(&self) -> u64 {
+        self.max_bytes().saturating_mul(7) / 8
+    }
+
+    /// 内存压力下把 ARC 收缩到低水位, 返回释放字节数.
+    pub fn shrink_to_low_watermark(&self) -> u64 {
+        self.shrink_to(crate::functions::intcast::usize_from_u64(
+            self.low_watermark_bytes(),
+        ))
     }
 
     /// 按键递减对应缓冲区的引用计数; 键不存在时无操作.
@@ -545,22 +713,28 @@ impl EgfsArc {
                     && buf.key.offset == key.offset
                     && buf.key.birth_txg == key.birth_txg
             })
-        }) {
+        }) && !buf.dirty
+        {
             buf.dirty = true;
+            self.stats
+                .dirty_size
+                .fetch_add(buf.size as u64, Ordering::Relaxed);
         }
     }
 
-    /// 返回当前仍为脏的缓冲区个数 (只统计, 不执行回写).
+    /// 清除所有缓冲区的脏标志并返回清除前的脏条目个数.
     pub fn flush_dirty(&self) -> usize {
-        let inner = self.inner.lock();
+        let mut inner = self.inner.lock();
         let mut count = 0;
-        for slot in &inner.buffers {
+        for slot in &mut inner.buffers {
             if let Some(buf) = slot
                 && buf.dirty
             {
+                buf.dirty = false;
                 count += 1;
             }
         }
+        self.stats.dirty_size.store(0, Ordering::Relaxed);
         count
     }
 
@@ -625,6 +799,26 @@ impl EgfsArc {
     /// 最大字节预算
     pub fn max_bytes(&self) -> u64 {
         self.inner.lock().max_bytes as u64
+    }
+
+    /// 元数据块缓存最大字节预算
+    pub fn max_metadata_bytes(&self) -> u64 {
+        self.inner.lock().max_meta_bytes as u64
+    }
+
+    /// 当前数据缓存字节数
+    pub fn data_bytes(&self) -> u64 {
+        self.stats.data_size.load(Ordering::Acquire)
+    }
+
+    /// 当前元数据缓存字节数
+    pub fn metadata_bytes(&self) -> u64 {
+        self.stats.meta_size.load(Ordering::Acquire)
+    }
+
+    /// 当前脏缓存字节数
+    pub fn dirty_bytes(&self) -> u64 {
+        self.stats.dirty_size.load(Ordering::Acquire)
     }
 }
 
@@ -768,5 +962,85 @@ mod tests {
             32,
             "oversized insert must not evict existing entry"
         );
+    }
+
+    /// 元数据子预算独立生效: 淘汰元数据时不驱除数据块.
+    #[test]
+    fn test_arc_metadata_subbudget() {
+        let arc = EgfsArc::new();
+        arc.init_with_metadata(1024, 128);
+        let data_key = EgfsArcKey::new(0, 0, 1);
+        assert!(
+            arc.insert(data_key, &[1u8; 256], EgfsArcBufType::Data)
+                .is_some()
+        );
+        let meta1 = EgfsArcKey::new(0, 4096, 1);
+        let meta2 = EgfsArcKey::new(0, 8192, 1);
+        assert!(
+            arc.insert(meta1, &[2u8; 128], EgfsArcBufType::Metadata)
+                .is_some()
+        );
+        assert!(
+            arc.insert(meta2, &[3u8; 128], EgfsArcBufType::Metadata)
+                .is_some()
+        );
+        assert!(arc.metadata_bytes() <= 128, "metadata sub-budget exceeded");
+        assert_eq!(arc.data_bytes(), 256, "data cache must remain intact");
+        assert!(arc.lookup_slice(&data_key).is_some());
+        assert!(arc.lookup_slice(&meta1).is_none());
+    }
+
+    /// 脏块不可淘汰; 清除脏标志后插入恢复并计入脏字节.
+    #[test]
+    fn test_arc_dirty_blocks_eviction_until_flush() {
+        let arc = EgfsArc::new();
+        arc.init_bytes(128);
+        let k1 = EgfsArcKey::new(0, 0, 1);
+        let k2 = EgfsArcKey::new(0, 4096, 1);
+        let k3 = EgfsArcKey::new(0, 8192, 1);
+        assert!(arc.insert(k1, &[1u8; 64], EgfsArcBufType::Data).is_some());
+        assert!(arc.insert(k2, &[2u8; 64], EgfsArcBufType::Data).is_some());
+        arc.mark_dirty(&k1);
+        arc.mark_dirty(&k2);
+        assert_eq!(arc.dirty_bytes(), 128);
+        assert!(
+            arc.insert(k3, &[3u8; 64], EgfsArcBufType::Data).is_none(),
+            "dirty entries must block insertion"
+        );
+        assert_eq!(arc.current_size(), 128);
+        let flushed = arc.flush_dirty();
+        assert_eq!(flushed, 2);
+        assert_eq!(arc.dirty_bytes(), 0);
+        assert!(arc.insert(k3, &[3u8; 64], EgfsArcBufType::Data).is_some());
+        assert!(arc.current_size() <= 128);
+    }
+
+    /// 压力收缩应降到低水位, shrink(need) 应为新条目腾出空间.
+    #[test]
+    fn test_arc_shrink_pressure_and_watermarks() {
+        let arc = EgfsArc::new();
+        arc.init_with_metadata(256, 256);
+        for i in 0..4u64 {
+            assert!(
+                arc.insert(
+                    EgfsArcKey::new(0, i * 4096, 1),
+                    &[i as u8; 64],
+                    EgfsArcBufType::Data
+                )
+                .is_some()
+            );
+        }
+        assert_eq!(arc.current_size(), 256);
+        assert_eq!(arc.low_watermark_bytes(), 128);
+        assert_eq!(arc.high_watermark_bytes(), 224);
+        let freed = arc.shrink_to_low_watermark();
+        assert_eq!(freed, 128);
+        assert_eq!(arc.current_size(), 128);
+        let freed_for_new = arc.shrink(192);
+        assert_eq!(freed_for_new, 64);
+        assert_eq!(arc.current_size(), 64);
+        let freed_all = arc.shrink(256);
+        assert_eq!(freed_all, 64);
+        assert_eq!(arc.current_size(), 0);
     }
 }

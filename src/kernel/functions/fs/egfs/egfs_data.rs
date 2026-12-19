@@ -5,6 +5,7 @@ use crate::functions::fs::KernelError;
 use crate::functions::fs::egfs::arc::{EgfsArcBufType, EgfsArcKey};
 use crate::functions::fs::egfs::block_tree::{self, HV_BTREE_BLOCK_BYTES};
 use crate::functions::fs::egfs::bp::{EgfsBlockPointer, EgfsCksumType, EgfsCompType, EgfsDva};
+use crate::functions::fs::egfs::budget::{EgfsBudget, EgfsResourceStats};
 use crate::functions::fs::egfs::dataset::{EgfsDataset, HV_DS_MAX_DATASETS};
 use crate::functions::fs::egfs::dmu::{
     EgfsDmuObject, EgfsObjType, HV_DMU_OBJ_META, HV_DMU_OBJ_ROOT,
@@ -95,6 +96,10 @@ pub struct EgfsData {
     pub format_version: AtomicU32,
     /// 当前是否只读挂载.
     pub read_only: AtomicBool,
+    /// 资源预算配置.
+    pub budget: Mutex<EgfsBudget>,
+    /// 当前未提交脏数据字节数.
+    pub dirty_bytes: AtomicU64,
 }
 
 // SAFETY (Framekernel P2.2.2): EgfsData 全部字段 (Mutex<T>, Atomic*, EgfsSpa/EgfsZil/EgfsSnapshotManager)
@@ -134,8 +139,15 @@ impl Default for EgfsData {
 
 impl EgfsData {
     /// 创建独立的 EGFS 状态实例, 不依赖全局单例或任何块设备.
+    #[must_use]
     pub fn new() -> Self {
-        EgfsData {
+        Self::new_with_budget(EgfsBudget::default())
+    }
+
+    /// 以指定资源预算创建独立的 EGFS 状态实例.
+    pub fn new_with_budget(budget: EgfsBudget) -> Self {
+        let budget = budget.sanitized();
+        let data = EgfsData {
             spa: EgfsSpa::new(),
             txg_group: Mutex::new(None),
             datasets: Mutex::new(Vec::new()),
@@ -159,7 +171,107 @@ impl EgfsData {
             mode: AtomicU8::new(EgfsMode::Memory as u8),
             format_version: AtomicU32::new(0),
             read_only: AtomicBool::new(false),
+            budget: Mutex::new(budget),
+            dirty_bytes: AtomicU64::new(0),
+        };
+        data.apply_budget_limits();
+        data
+    }
+
+    /// 返回当前资源预算配置.
+    #[must_use]
+    pub fn budget(&self) -> EgfsBudget {
+        *self.budget.lock()
+    }
+
+    /// 更新资源预算并立即把生效上限应用到 ARC/ZIL/快照管理器.
+    ///
+    /// ARC 超限部分会按淘汰策略收缩; ZIL 与快照上限作用于后续写入/创建.
+    pub fn set_budget(&self, budget: EgfsBudget) {
+        let budget = budget.sanitized();
+        *self.budget.lock() = budget;
+        self.apply_budget_limits();
+    }
+
+    /// 把预算配置同步到各资源管理器.
+    pub(crate) fn apply_budget_limits(&self) {
+        let budget = *self.budget.lock();
+        self.spa
+            .arc
+            .configure_limits(budget.arc_max_bytes, budget.metadata_cache_max_bytes);
+        self.zil.set_max_bytes(budget.zil_max_bytes);
+        self.snap_mgr.set_max_snapshots(budget.snapshot_max);
+    }
+
+    /// 采集当前资源占用与生效预算.
+    #[must_use]
+    pub fn resource_stats(&self) -> EgfsResourceStats {
+        let budget = *self.budget.lock();
+        let snapshot_count = self.snap_mgr.snapshots.lock().len() as u64;
+        EgfsResourceStats {
+            arc_bytes: self.spa.arc.current_size(),
+            arc_data_bytes: self.spa.arc.data_bytes(),
+            arc_metadata_bytes: self.spa.arc.metadata_bytes(),
+            arc_dirty_bytes: self.spa.arc.dirty_bytes(),
+            arc_evictions: self.spa.arc.evict_count(),
+            dirty_bytes: self.dirty_bytes.load(Ordering::Acquire),
+            zil_bytes: self.zil.pending_bytes() as u64,
+            snapshot_count,
+            arc_max_bytes: self.spa.arc.max_bytes(),
+            metadata_cache_max_bytes: self.spa.arc.max_metadata_bytes(),
+            dirty_max_bytes: budget.dirty_max_bytes as u64,
+            zil_max_bytes: budget.zil_max_bytes as u64,
+            snapshot_max: budget.snapshot_max as u64,
         }
+    }
+
+    /// 内存压力入口: 为 `need_bytes` 新缓存腾出空间, 返回释放的 ARC 字节数.
+    pub fn shrink_arc(&self, need_bytes: usize) -> u64 {
+        self.spa.arc.shrink(need_bytes)
+    }
+
+    /// 内存压力入口: 将 ARC 收缩到低水位, 返回释放字节数.
+    pub fn shrink_arc_to_low_watermark(&self) -> u64 {
+        self.spa.arc.shrink_to_low_watermark()
+    }
+
+    fn prepare_metadata_budget(&self) -> i32 {
+        let record_bytes = core::mem::size_of::<EgfsZilRecord>();
+        if record_bytes > self.zil.max_bytes() {
+            return KernelError::NoSpace.as_i32();
+        }
+        if self.zil.pending_bytes().saturating_add(record_bytes) > self.zil.max_bytes() {
+            let rc = self.sync();
+            if rc != 0 {
+                return rc;
+            }
+        }
+        if self.zil.pending_bytes().saturating_add(record_bytes) > self.zil.max_bytes() {
+            return KernelError::NoSpace.as_i32();
+        }
+        0
+    }
+
+    fn prepare_write_budget(&self, extra_dirty: usize) -> i32 {
+        let budget = *self.budget.lock();
+        let dirty_used =
+            crate::functions::intcast::usize_from_u64(self.dirty_bytes.load(Ordering::Acquire));
+        let record_bytes = core::mem::size_of::<EgfsZilRecord>();
+        let dirty_over = dirty_used.saturating_add(extra_dirty) > budget.dirty_max_bytes;
+        let zil_over = self.zil.pending_bytes().saturating_add(record_bytes) > self.zil.max_bytes();
+        if extra_dirty > budget.dirty_max_bytes || record_bytes > self.zil.max_bytes() {
+            return KernelError::NoSpace.as_i32();
+        }
+        if dirty_over || zil_over {
+            let rc = self.sync();
+            if rc != 0 {
+                return rc;
+            }
+        }
+        if self.zil.pending_bytes().saturating_add(record_bytes) > self.zil.max_bytes() {
+            return KernelError::NoSpace.as_i32();
+        }
+        0
     }
 
     /// J-03 (2026-09-08, G-10 方案 C): 显式重建 objset — 供FREG恢复钩子
@@ -176,6 +288,8 @@ impl EgfsData {
         self.read_only.store(false, Ordering::Release);
         self.snap_mgr.reset();
         self.spa.init("edgine-pool");
+        self.apply_budget_limits();
+        self.dirty_bytes.store(0, Ordering::Release);
         {
             let mut datasets = self.datasets.lock();
             datasets.clear();
@@ -196,6 +310,8 @@ impl EgfsData {
             *txg_guard = Some(txg_group);
         }
         self.zil.init();
+        self.apply_budget_limits();
+        self.dirty_bytes.store(0, Ordering::Release);
         {
             let mut datasets = self.datasets.lock();
             let root_ds = EgfsDataset::new(0, "root", 0);
@@ -227,6 +343,7 @@ impl EgfsData {
         self.setup_zil_datasets();
         self.root_ds_id.store(0, Ordering::Release);
         self.current_dir.store(HV_DMU_OBJ_ROOT, Ordering::Release);
+        self.dirty_bytes.store(0, Ordering::Release);
         self.mounted.store(true, Ordering::Release);
         self.initialized.store(true, Ordering::Release);
         true
@@ -245,6 +362,7 @@ impl EgfsData {
             self.spa.formatted.store(false, Ordering::Release);
             return false;
         }
+        self.apply_budget_limits();
         crate::slog_info!(
             FS,
             "[EGFS] FORMAT: Writing fresh EGFS v2 to disk (partition @LBA {})...",
@@ -294,6 +412,7 @@ impl EgfsData {
         if device.sector_count() == 0 {
             return false;
         }
+        self.apply_budget_limits();
         // vdev 必须先于 uberblock 读注册: SPA 扇区 I/O 的 drive 唯一权威来源是 vdev 列表,
         // 未注册即无 drive ⇒ 128 个槽位全读失败 → 每次启动误判空盘并重新格式化.
         let mut vdev_cfg = crate::functions::fs::egfs::vdev::EgfsVdevConfig::new_disk(
@@ -371,6 +490,7 @@ impl EgfsData {
         {
             crate::slog_warn!(FS, "[EGFS] MOUNT: ZIL 回放结果落盘失败, 挂载继续");
         }
+        self.dirty_bytes.store(0, Ordering::Release);
         self.mounted.store(true, Ordering::Release);
         self.initialized.store(true, Ordering::Release);
         self.spa
@@ -495,6 +615,10 @@ impl EgfsData {
             && let Some(code) = self.reject_if_read_only()
         {
             return Err(KernelError::from_i32(-code));
+        }
+        let budget_rc = self.prepare_metadata_budget();
+        if budget_rc != 0 {
+            return Err(KernelError::from_i32(-budget_rc));
         }
         let name = path.trim_start_matches('/');
         let obj_id = {
@@ -659,6 +783,10 @@ impl EgfsData {
         if to_write == 0 {
             return 0;
         }
+        let budget_rc = self.prepare_write_budget(to_write);
+        if budget_rc != 0 {
+            return budget_rc;
+        }
         let txg = self.spa.current_txg();
         let block_size = HV_BTREE_BLOCK_BYTES;
         let mut new_root = obj.bp;
@@ -744,6 +872,8 @@ impl EgfsData {
         }
         obj.nblocks = new_nblocks;
         obj.size = (offset + to_write as u64).max(obj.size);
+        self.dirty_bytes
+            .fetch_add(to_write as u64, Ordering::Relaxed);
         // Framekernel P2.2.2: 使用 safe timestamp() 替代 extern "C" timer_get_ticks
         obj.mtime = crate::arch!(timestamp());
         {
@@ -776,6 +906,10 @@ impl EgfsData {
         if let Some(code) = self.reject_if_read_only() {
             return code;
         }
+        let budget_rc = self.prepare_metadata_budget();
+        if budget_rc != 0 {
+            return budget_rc;
+        }
         let name = path.trim_start_matches('/');
         let datasets = self.datasets.lock();
         let ds = &datasets[0];
@@ -798,6 +932,10 @@ impl EgfsData {
         }
         if let Some(code) = self.reject_if_read_only() {
             return code;
+        }
+        let budget_rc = self.prepare_metadata_budget();
+        if budget_rc != 0 {
+            return budget_rc;
         }
         let name = path.trim_start_matches('/');
         let obj_id = {
@@ -974,6 +1112,10 @@ impl EgfsData {
         if let Some(code) = self.reject_if_read_only() {
             return code;
         }
+        let budget_rc = self.prepare_metadata_budget();
+        if budget_rc != 0 {
+            return budget_rc;
+        }
         let old_name = old_path.trim_start_matches('/');
         let new_name = new_path.trim_start_matches('/');
 
@@ -1013,6 +1155,10 @@ impl EgfsData {
         }
         if let Some(code) = self.reject_if_read_only() {
             return code;
+        }
+        let budget_rc = self.prepare_metadata_budget();
+        if budget_rc != 0 {
+            return budget_rc;
         }
         let link_name = linkpath.trim_start_matches('/');
 
@@ -1077,6 +1223,10 @@ impl EgfsData {
         }
         if let Some(code) = self.reject_if_read_only() {
             return code;
+        }
+        let budget_rc = self.prepare_metadata_budget();
+        if budget_rc != 0 {
+            return budget_rc;
         }
         let old_name = old_path.trim_start_matches('/');
         let new_name = new_path.trim_start_matches('/');
@@ -1381,6 +1531,7 @@ impl EgfsData {
         };
         if rc == 0 {
             self.zil.sync(txg);
+            self.dirty_bytes.store(0, Ordering::Release);
             if self.is_disk_mode()
                 && let Some(bp) = meta_bp
             {
@@ -2309,7 +2460,12 @@ impl EgfsData {
             return None;
         }
         let mut meta = vec![0u8; phys];
-        if self.spa.read_bp(bp, &mut meta) != 0 || meta.len() < 4 {
+        if self
+            .spa
+            .read_bp_cached(bp, &mut meta, EgfsArcBufType::Metadata)
+            != 0
+            || meta.len() < 4
+        {
             return None;
         }
         if &meta[..4] == HV_META_MAGIC_V2 {

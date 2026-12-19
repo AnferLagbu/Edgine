@@ -292,6 +292,9 @@ impl EgfsZilRecord {
     }
 }
 
+/// ZIL 默认常驻记录字节预算 (512 KiB).
+pub const HV_ZIL_DEFAULT_BYTES: usize = 512 * 1024;
+
 /// ZIL 意图日志: 暂存未提交记录并在事务组提交时批量落盘.
 pub struct EgfsZil {
     /// 未提交记录表.
@@ -310,6 +313,8 @@ pub struct EgfsZil {
     pub replaying: AtomicBool,
     /// 日志总开关.
     pub enabled: AtomicBool,
+    /// 常驻未提交记录的字节预算.
+    pub max_bytes: AtomicU64,
 }
 
 // SAFETY (Framekernel P2.2.2): EgfsZil 全部字段 (Mutex<T>, Atomic*) 自动 Send + Sync。
@@ -327,7 +332,35 @@ impl EgfsZil {
             syncing: AtomicBool::new(false),
             replaying: AtomicBool::new(false),
             enabled: AtomicBool::new(true),
+            max_bytes: AtomicU64::new(crate::functions::intcast::u64_from_usize(
+                HV_ZIL_DEFAULT_BYTES,
+            )),
         }
+    }
+
+    /// 设置常驻记录字节上限; 下限为单条记录大小.
+    pub fn set_max_bytes(&self, bytes: usize) {
+        let minimum = core::mem::size_of::<EgfsZilRecord>();
+        let clamped = bytes.max(minimum);
+        self.max_bytes.store(
+            crate::functions::intcast::u64_from_usize(clamped),
+            Ordering::Release,
+        );
+    }
+
+    /// 当前常驻记录字节上限.
+    #[must_use]
+    pub fn max_bytes(&self) -> usize {
+        crate::functions::intcast::usize_from_u64(self.max_bytes.load(Ordering::Acquire))
+    }
+
+    /// 当前未提交记录占用的估算字节数.
+    #[must_use]
+    pub fn pending_bytes(&self) -> usize {
+        self.records
+            .lock()
+            .len()
+            .saturating_mul(core::mem::size_of::<EgfsZilRecord>())
     }
 
     /// 重置日志: 清零序号、清空记录并重新启用.
@@ -338,15 +371,23 @@ impl EgfsZil {
         self.enabled.store(true, Ordering::Release);
     }
 
-    /// 追加一条记录并分配序号 (日志关闭时直接丢弃).
-    pub fn add_record(&self, record: EgfsZilRecord) {
+    /// 追加一条记录并分配序号; 超出字节预算或日志关闭时返回 `false`.
+    pub fn add_record(&self, record: EgfsZilRecord) -> bool {
         if !self.enabled.load(Ordering::Acquire) {
-            return;
+            return true;
+        }
+        let record_size = core::mem::size_of::<EgfsZilRecord>();
+        let mut records = self.records.lock();
+        let max_bytes =
+            crate::functions::intcast::usize_from_u64(self.max_bytes.load(Ordering::Acquire));
+        if records.len().saturating_add(1).saturating_mul(record_size) > max_bytes {
+            return false;
         }
         let seq = self.current_seq.fetch_add(1, Ordering::AcqRel) + 1;
         let mut rec = record;
         rec.seq = seq;
-        self.records.lock().push(rec);
+        records.push(rec);
+        true
     }
 
     /// 提交不晚于给定事务组的记录, 并推进已提交序号.

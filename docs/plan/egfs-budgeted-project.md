@@ -45,6 +45,11 @@
   - 方案：后续补元数据按需加载、压力收缩入口与预算可配置面。
   - 状态：[X]
 
+- **资源预算 M 轨阶段一已落地**
+  - 描述：新增显式 `EgfsBudget` 与 `EgfsResourceStats`；ARC 修正数据/元数据字节统计并增加元数据子预算、脏块不可淘汰与高/低水位压力收缩；元数据块经 ARC 缓存；提供 `Egfs::format_with_budget`/`open_with_budget`/`set_budget`/`resource_stats`/`shrink_arc`；文件写 dirty 超限提前提交或拒绝、ZIL 记录数超限提前提交、快照数量超限拒绝创建；新增 ARC 内核单测与 `egfs_budget_test` 宿主测试。
+  - 方案：下一阶段补挂载按需加载对象/目录/xattr/spacemap、完整元数据 dirty 记账与持久 spacemap/旧 COW 块回收。
+  - 状态：[X]
+
 - **E3 已完成**
   - 描述：P1/E1 核心去耦、P2/E1.5 索引层、P3/E2 盘上 v2/快照/xattr 与 P4/E3 事务/ZIL/恢复已收口；E3 已落地 ZIL 写盘与回放、块校验和、在线 fsck/scrub 与引用修复、离线 `egfs-fsck`/`egfs-scrub` CLI、failpoint 与 1000 随机掉电点测试；资源预算 M、控制面（P6/E4）与 FUSE（P7/E5）仍待推进。
   - 方案：下一步推进资源预算 M 轨，随后进入控制面 UAPI 与 FUSE 适配。
@@ -80,7 +85,7 @@
 - **P5 / M：资源预算**
   - 描述：字节预算 ARC、按需元数据、dirty/ZIL 上限与压力回收。
   - 方案：对现有 `EgfsArc` 增加字节计数、高/低水位与 `shrink(need_bytes)`；挂载只读根与快照表头；增加预算配置与统计指标；把 `spa.rs` 的固定 `arc.init(256)` 改为字节预算入口。
-  - 状态：[]
+  - 状态：[~]（阶段一已落地：ARC 字节记账/元数据子预算/压力收缩、显式预算配置与统计、dirty 写提前提交/超限拒绝、ZIL 与快照上限；待后续：按需元数据加载、完整元数据 dirty 记账、持久 spacemap 与旧块回收）
 
 - **P6 / E4：控制面与 UAPI**
   - 描述：快照控制走目录 fd `ioctl` 与 CLI，退役 `EG_SNAPSHOT_*`。

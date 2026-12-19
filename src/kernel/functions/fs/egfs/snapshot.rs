@@ -51,6 +51,8 @@ pub struct EgfsSnapshotManager {
     pub snapshots: Mutex<Vec<EgfsSnapshot>>,
     /// 下一个可用的快照 ID
     pub next_snap_id: AtomicU64,
+    /// 配置的快照数量上限 (不超过格式硬上限).
+    pub max_snapshots: AtomicU64,
 }
 
 // SAFETY (Framekernel P2.2.2): EgfsSnapshotManager 全部字段 (Mutex<T>, AtomicU64) 自动 Send + Sync。
@@ -123,7 +125,24 @@ impl EgfsSnapshotManager {
         Self {
             snapshots: Mutex::new(Vec::new()),
             next_snap_id: AtomicU64::new(1),
+            max_snapshots: AtomicU64::new(crate::functions::intcast::u64_from_usize(HV_SNAP_MAX)),
         }
+    }
+
+    /// 设置快照数量上限 (裁剪到 `1..=HV_SNAP_MAX`).
+    pub fn set_max_snapshots(&self, max_snapshots: usize) {
+        let clamped = max_snapshots.clamp(1, HV_SNAP_MAX);
+        self.max_snapshots.store(
+            crate::functions::intcast::u64_from_usize(clamped),
+            Ordering::Release,
+        );
+    }
+
+    /// 当前快照数量上限.
+    #[must_use]
+    pub fn max_snapshots(&self) -> usize {
+        crate::functions::intcast::usize_from_u64(self.max_snapshots.load(Ordering::Acquire))
+            .min(HV_SNAP_MAX)
     }
 
     /// 清空快照表并把 ID 分配器复位到 1.
@@ -161,7 +180,7 @@ impl EgfsSnapshotManager {
         {
             return Err(EgfsSnapshotError::AlreadyExists);
         }
-        if snaps.len() >= HV_SNAP_MAX {
+        if snaps.len() >= self.max_snapshots() {
             return Err(EgfsSnapshotError::TableFull);
         }
         let snap_id = self.next_snap_id.fetch_add(1, Ordering::AcqRel);

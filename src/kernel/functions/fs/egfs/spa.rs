@@ -1,7 +1,7 @@
 #![deny(unsafe_code)]
 #![deny(missing_docs)]
 use crate::functions::fs::KernelError;
-use crate::functions::fs::egfs::arc::{EgfsArc, HV_ARC_DEFAULT_BYTES};
+use crate::functions::fs::egfs::arc::{EgfsArc, EgfsArcBufType, EgfsArcKey, HV_ARC_DEFAULT_BYTES};
 use crate::functions::fs::egfs::bp::{EgfsBlockPointer, EgfsCksumType, EgfsCompType, HV_DVA_MAX};
 use crate::functions::fs::egfs::checksum::EgfsChecksum;
 use crate::functions::fs::egfs::dva::EgfsDva;
@@ -578,6 +578,35 @@ impl EgfsSpa {
             }
         }
         -1
+    }
+
+    /// 按块指针读取并经 ARC 缓存; 命中时直接复制, 未命中读盘后按预算尝试缓存.
+    ///
+    /// 缓存失败 (预算不足/脏块阻塞) 不影响本次读取返回; `buf_type` 决定数据类型记账.
+    pub fn read_bp_cached(
+        &self,
+        bp: &EgfsBlockPointer,
+        buf: &mut [u8],
+        buf_type: EgfsArcBufType,
+    ) -> i32 {
+        let Some(dva) = bp.get_dva(0).copied() else {
+            return self.read_bp(bp, buf);
+        };
+        let len = crate::functions::intcast::usize_from_u64(u64::from(dva.asize));
+        if len == 0 || buf.len() < len {
+            return self.read_bp(bp, buf);
+        }
+        let key = EgfsArcKey::new(dva.vdev_id, dva.offset, bp.birth_txg);
+        if let Some(data) = self.arc.lookup_slice(&key) {
+            let n = data.len().min(buf.len());
+            buf[..n].copy_from_slice(&data[..n]);
+            return 0;
+        }
+        let rc = self.read_bp(bp, buf);
+        if rc == 0 {
+            let _ = self.arc.insert(key, &buf[..len], buf_type);
+        }
+        rc
     }
 
     /// 按块指针读取逻辑区间 `[offset, offset+len)`, 不要求整块读入.

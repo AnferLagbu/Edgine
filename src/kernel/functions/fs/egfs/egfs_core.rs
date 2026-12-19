@@ -5,6 +5,7 @@
 //! [`Egfs`] 持有独立的 [`EgfsData`] 状态, 通过注入的 [`EgfsBlockDevice`] 完成格式化与挂载,
 //! 不读取全局单例、不扫描 Edgine 块设备表. Edgine VFS 适配器仍保留 `get_egfs()` 兼容入口.
 
+use super::budget::{EgfsBudget, EgfsResourceStats};
 use super::egfs_data::EgfsData;
 use super::portable::block::EgfsBlockDevice;
 use super::portable::error::EgfsError;
@@ -23,10 +24,21 @@ impl Egfs {
     /// # Errors
     /// 设备容量为 0 时返回 [`EgfsError::NoDevice`]; 写 uberblock 失败返回 [`EgfsError::Io`].
     pub fn format(device: Arc<dyn EgfsBlockDevice>) -> Result<Self, EgfsError> {
+        Self::format_with_budget(device, EgfsBudget::default())
+    }
+
+    /// 使用显式资源预算在空白块设备上格式化并挂载新实例.
+    ///
+    /// # Errors
+    /// 设备容量为 0 时返回 [`EgfsError::NoDevice`]; 写 uberblock 失败返回 [`EgfsError::Io`].
+    pub fn format_with_budget(
+        device: Arc<dyn EgfsBlockDevice>,
+        budget: EgfsBudget,
+    ) -> Result<Self, EgfsError> {
         if device.sector_count() == 0 {
             return Err(EgfsError::NoDevice);
         }
-        let data = EgfsData::new();
+        let data = EgfsData::new_with_budget(budget);
         if data.format_with_device(device) {
             Ok(Self { data })
         } else {
@@ -39,10 +51,21 @@ impl Egfs {
     /// # Errors
     /// 设备容量为 0 时返回 [`EgfsError::NoDevice`]; 无有效 uberblock 时返回 [`EgfsError::NotFound`].
     pub fn open(device: Arc<dyn EgfsBlockDevice>) -> Result<Self, EgfsError> {
+        Self::open_with_budget(device, EgfsBudget::default())
+    }
+
+    /// 使用显式资源预算挂载已有块设备.
+    ///
+    /// # Errors
+    /// 设备容量为 0 时返回 [`EgfsError::NoDevice`]; 无有效 uberblock 时返回 [`EgfsError::NotFound`].
+    pub fn open_with_budget(
+        device: Arc<dyn EgfsBlockDevice>,
+        budget: EgfsBudget,
+    ) -> Result<Self, EgfsError> {
         if device.sector_count() == 0 {
             return Err(EgfsError::NoDevice);
         }
-        let data = EgfsData::new();
+        let data = EgfsData::new_with_budget(budget);
         if data.mount_with_device(device) {
             Ok(Self { data })
         } else {
@@ -53,6 +76,33 @@ impl Egfs {
     /// 访问底层实例状态 (兼容现有调用面).
     pub fn data(&self) -> &EgfsData {
         &self.data
+    }
+
+    /// 返回当前资源预算配置.
+    #[must_use]
+    pub fn budget(&self) -> EgfsBudget {
+        self.data.budget()
+    }
+
+    /// 更新运行中实例的资源预算.
+    pub fn set_budget(&self, budget: EgfsBudget) {
+        self.data.set_budget(budget);
+    }
+
+    /// 采集当前资源占用与生效预算.
+    #[must_use]
+    pub fn resource_stats(&self) -> EgfsResourceStats {
+        self.data.resource_stats()
+    }
+
+    /// 内存压力入口: 为即将写入的 `need_bytes` 腾出 ARC 空间.
+    pub fn shrink_arc(&self, need_bytes: usize) -> u64 {
+        self.data.shrink_arc(need_bytes)
+    }
+
+    /// 内存压力入口: 将 ARC 收缩到低水位.
+    pub fn shrink_arc_to_low_watermark(&self) -> u64 {
+        self.data.shrink_arc_to_low_watermark()
     }
 
     /// 从已有核心状态构造实例, 供 Edgine 服务适配器内置单例使用.

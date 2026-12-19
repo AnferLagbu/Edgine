@@ -12,6 +12,8 @@ pub mod arc_trait;
 pub mod block_tree;
 /// 块指针: DVA、校验/压缩类型与出生事务组.
 pub mod bp;
+/// 资源预算配置与运行时统计.
+pub mod budget;
 /// 校验和算法与统一的 `Checksum` 接口.
 pub mod checksum;
 /// 块压缩与解压的编解码实现.

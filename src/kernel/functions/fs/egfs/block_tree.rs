@@ -5,6 +5,7 @@
 //! `level=0` 为叶子数据块; `level>0` 为间接块, 每块存放 [`HV_BTREE_FANOUT`] 个
 //! [`EgfsBlockPointer`]. 空洞由空块指针表示; 写入时沿根到叶逐级分配新块, 不修改旧块.
 
+use super::arc::EgfsArcBufType;
 use super::bp::{EgfsBlockPointer, EgfsCksumType, EgfsCompType};
 use super::spa::{EgfsSpa, HV_POOL_BLOCK_SIZE};
 
@@ -62,7 +63,7 @@ fn read_children(
         return None;
     }
     let mut buf = alloc::vec![0u8; HV_BTREE_BLOCK_BYTES];
-    if spa.read_bp(bp, &mut buf) != 0 {
+    if spa.read_bp_cached(bp, &mut buf, EgfsArcBufType::Metadata) != 0 {
         return None;
     }
     for (i, child) in children.iter_mut().enumerate() {
@@ -262,7 +263,7 @@ pub fn read_stream(
     let mut off = 0usize;
     while off < len {
         let bp = lookup_block(spa, root, logical)?;
-        if spa.read_bp(&bp, &mut block_buf) != 0 {
+        if spa.read_bp_cached(&bp, &mut block_buf, EgfsArcBufType::Metadata) != 0 {
             return None;
         }
         let take = (len - off).min(HV_BTREE_BLOCK_BYTES);
