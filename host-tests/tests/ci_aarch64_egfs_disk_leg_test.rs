@@ -32,9 +32,9 @@ use std::fs;
 const BOOT_SCRIPT: &str = "../scripts/aarch64_egfs_disk_boot_test.sh";
 const AUDIT_SCRIPT: &str = "../ci/audit.sh";
 const LIB: &str = "../src/kernel/boot.rs";
-const EGFS_DATA: &str = "../src/kernel/functions/fs/egfs/egfs_data.rs";
+const EGFS_DATA: &str = "../src/kernel/functions/fs/egfs/core/egfs_data.rs";
 /// EGFS Edgine 适配器 (磁盘扫描/自动格式化日志产出方).
-const EGFS_SERVICE: &str = "../src/kernel/functions/fs/egfs/egfs_service.rs";
+const EGFS_SERVICE: &str = "../src/kernel/functions/fs/egfs/adapter/egfs_service.rs";
 const VIRTIO_BLK: &str = "../src/kernel/functions/driver/virtio/blk.rs";
 const VIRTIO_MOD: &str = "../src/kernel/functions/driver/virtio/mod.rs";
 const INIT: &str = "../src/kernel/functions/init.rs";

@@ -35,7 +35,7 @@ const TIMER_MOD: &str = "../src/kernel/privileged/timer/mod.rs";
 const SGEG_MOD: &str = "../src/kernel/privileged/sgeg/mod.rs";
 const TICK_QUERY: &str = "../src/kernel/privileged/tick_query.rs";
 const PRIV_DISPATCH: &str = "../src/kernel/privileged/syscall/dispatch.rs";
-const FUNC_DISPATCH: &str = "../src/kernel/functions/syscall/dispatch.rs";
+const FUNC_DISPATCH: &str = "../src/kernel/functions/syscall/dispatch";
 const AUDIT_PY: &str = "../scripts/audit_orphaned_init.py";
 const CI_AUDIT: &str = "../ci/audit.sh";
 const FUNC_PROC_MOD: &str = "../src/kernel/functions/proc/mod.rs";
@@ -67,7 +67,7 @@ const FACADE_ONLY_MECHANISMS: &[&str] = &[
 ];
 
 fn read(path: &str) -> String {
-    fs::read_to_string(path).unwrap_or_else(|e| panic!("read {path} failed: {e}"))
+    common::read_source_tree(std::path::Path::new(path))
 }
 
 /// 剥掉整行注释, 只留实际生效的代码行.
@@ -558,3 +558,5 @@ fn test_kernel_test_retire_precedes_smp_init() {
         "kernel_test 的低半区退役必须在 smp::init 之前 (K-1e/K-1f 顺序契约)",
     );
 }
+
+mod common;

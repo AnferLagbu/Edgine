@@ -63,14 +63,15 @@ pub mod pipe_fd;
 /// poll/ppoll 等待语义 (LC-0-a: 超时 / 唤醒登记 / EINTR)
 pub mod poll_wait;
 pub mod procfs;
-pub mod procfs_core;
-/// procfs 的 VFS 适配层（FileSystem / Inode / 静态节点表）
-pub mod procfs_vfs;
-/// procfs 写后端（PF-7：comm / hostname / domainname）
-pub mod procfs_write;
+/// 兼容路径: procfs 核心实现 (现位于 `procfs::core`)
+pub use procfs::core as procfs_core;
+/// 兼容路径: procfs 的 VFS 适配层 (现位于 `procfs::vfs`)
+pub use procfs::vfs as procfs_vfs;
+/// 兼容路径: procfs 写后端 (现位于 `procfs::write`)
+pub use procfs::write as procfs_write;
 pub mod ramfs;
-/// ramfs 核心实现 (RamFsData / RamFsFileSystem / ramfs_fs)
-pub mod ramfs_core;
+/// 兼容路径: ramfs 核心实现 (现位于 `ramfs::core`)
+pub use ramfs::core as ramfs_core;
 pub mod select;
 pub mod sendfile;
 /// 统一 fd 对象模型: signalfd 信号接收对象
@@ -84,7 +85,7 @@ pub mod systree;
 /// 统一 fd 对象模型: timerfd 定时器对象
 pub mod timerfd;
 /// tmpfs 临时文件系统 (基于 ramfs 的内存文件系统)
-pub mod tmpfs;
+pub use ramfs::tmpfs;
 /// fd 对象模型: userfaultfd 对象与 `UFFDIO_*` ABI 策略
 pub mod uffd;
 /// VFS 管理器 (挂载表 + FD 表 + 路径解析)

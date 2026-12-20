@@ -2,7 +2,7 @@
 #![deny(missing_docs)]
 //! Edgine 块设备适配器: 把 EGDF 块接口接到可移植 `EgfsBlockDevice`.
 
-use super::portable::block::{EGFS_ERR_INVAL, EGFS_ERR_IO, EgfsBlockDevice};
+use crate::functions::fs::egfs::portable::block::{EGFS_ERR_INVAL, EGFS_ERR_IO, EgfsBlockDevice};
 use crate::privileged::driver::block;
 
 /// 以 EGDF 全局驱动器下标标识的内核块设备适配器.

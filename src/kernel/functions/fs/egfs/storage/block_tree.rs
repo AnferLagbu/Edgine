@@ -5,9 +5,9 @@
 //! `level=0` 为叶子数据块; `level>0` 为间接块, 每块存放 [`HV_BTREE_FANOUT`] 个
 //! [`EgfsBlockPointer`]. 空洞由空块指针表示; 写入时沿根到叶逐级分配新块, 不修改旧块.
 
-use super::arc::EgfsArcBufType;
-use super::bp::{EgfsBlockPointer, EgfsCksumType, EgfsCompType};
-use super::spa::{EgfsSpa, HV_POOL_BLOCK_SIZE};
+use crate::functions::fs::egfs::arc::EgfsArcBufType;
+use crate::functions::fs::egfs::bp::{EgfsBlockPointer, EgfsCksumType, EgfsCompType};
+use crate::functions::fs::egfs::spa::{EgfsSpa, HV_POOL_BLOCK_SIZE};
 
 /// 单个间接块/数据块容纳的字节数 (4 KiB).
 pub const HV_BTREE_BLOCK_BYTES: usize = 4096;

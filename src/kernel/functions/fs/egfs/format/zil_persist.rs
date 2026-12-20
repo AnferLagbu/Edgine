@@ -29,8 +29,8 @@
 //! └──────────────────────┘
 //! ```
 
-use super::spa::HV_POOL_BLOCK_SIZE;
-use super::zil::{EgfsZil, EgfsZilRecord};
+use crate::functions::fs::egfs::spa::HV_POOL_BLOCK_SIZE;
+use crate::functions::fs::egfs::zil::{EgfsZil, EgfsZilRecord};
 use alloc::vec;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering};
@@ -363,20 +363,20 @@ fn try_deserialize_record(buf: &[u8]) -> Result<EgfsZilRecord, EgfsZilPersistErr
     }
 
     let rec_type_enum = match rec_type {
-        1 => super::zil::EgfsZilRecordType::Create,
-        2 => super::zil::EgfsZilRecordType::Remove,
-        3 => super::zil::EgfsZilRecordType::Link,
-        4 => super::zil::EgfsZilRecordType::Rename,
-        5 => super::zil::EgfsZilRecordType::Write,
-        6 => super::zil::EgfsZilRecordType::Truncate,
-        7 => super::zil::EgfsZilRecordType::SetAttr,
-        8 => super::zil::EgfsZilRecordType::Acl,
-        9 => super::zil::EgfsZilRecordType::CreateAcl,
-        10 => super::zil::EgfsZilRecordType::Mkdir,
-        11 => super::zil::EgfsZilRecordType::Symlink,
-        12 => super::zil::EgfsZilRecordType::DedupRef,
-        13 => super::zil::EgfsZilRecordType::DedupUnref,
-        14 => super::zil::EgfsZilRecordType::Commit,
+        1 => crate::functions::fs::egfs::zil::EgfsZilRecordType::Create,
+        2 => crate::functions::fs::egfs::zil::EgfsZilRecordType::Remove,
+        3 => crate::functions::fs::egfs::zil::EgfsZilRecordType::Link,
+        4 => crate::functions::fs::egfs::zil::EgfsZilRecordType::Rename,
+        5 => crate::functions::fs::egfs::zil::EgfsZilRecordType::Write,
+        6 => crate::functions::fs::egfs::zil::EgfsZilRecordType::Truncate,
+        7 => crate::functions::fs::egfs::zil::EgfsZilRecordType::SetAttr,
+        8 => crate::functions::fs::egfs::zil::EgfsZilRecordType::Acl,
+        9 => crate::functions::fs::egfs::zil::EgfsZilRecordType::CreateAcl,
+        10 => crate::functions::fs::egfs::zil::EgfsZilRecordType::Mkdir,
+        11 => crate::functions::fs::egfs::zil::EgfsZilRecordType::Symlink,
+        12 => crate::functions::fs::egfs::zil::EgfsZilRecordType::DedupRef,
+        13 => crate::functions::fs::egfs::zil::EgfsZilRecordType::DedupUnref,
+        14 => crate::functions::fs::egfs::zil::EgfsZilRecordType::Commit,
         other => return Err(EgfsZilPersistError::UnknownRecordType(other)),
     };
 
@@ -550,7 +550,7 @@ mod tests {
     #[test]
     fn test_serialize_roundtrip() {
         let rec = EgfsZilRecord {
-            rec_type: super::super::zil::EgfsZilRecordType::Write,
+            rec_type: crate::functions::fs::egfs::zil::EgfsZilRecordType::Write,
             txg: 42,
             obj_id: 100,
             parent_obj: 0,
@@ -577,7 +577,7 @@ mod tests {
     #[test]
     fn test_deserialize_corrupted_data() {
         let rec = EgfsZilRecord {
-            rec_type: super::super::zil::EgfsZilRecordType::Create,
+            rec_type: crate::functions::fs::egfs::zil::EgfsZilRecordType::Create,
             txg: 1,
             obj_id: 0,
             parent_obj: 0,

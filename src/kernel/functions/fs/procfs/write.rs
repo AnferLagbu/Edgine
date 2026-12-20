@@ -10,12 +10,12 @@
 //! - `/proc/sys/kernel/domainname` → 当前进程 UTS namespace 的 `domainname`。
 //!
 //! 本模块只做“校验 + 写后端”，节点是否可写、权限门在 VFS 适配层
-//! [`super::procfs_vfs`] 判定；没有后端的节点不会走到这里，避免假可写。
+//! [`super::vfs`] 判定；没有后端的节点不会走到这里，避免假可写。
 
 use alloc::string::String;
 
-use super::authorize;
-use super::vfs_types::{KernelError, KernelResult, SubjectId};
+use super::super::authorize;
+use super::super::vfs_types::{KernelError, KernelResult, SubjectId};
 use crate::functions::text::sanitize_comm;
 use crate::privileged::proc::api::{process_get_pwm, user_proc_set_name};
 use crate::privileged::proc::namespace::uts_current;
@@ -33,7 +33,7 @@ fn strip_trailing_newline(data: &[u8]) -> &[u8] {
 
 /// 能否写目标进程的 `comm`：同主体或系统特权主体。
 ///
-/// 与 [`super::procfs_vfs`] 的 `cmdline` / `fd` 读取口径一致：目标主体取不到
+/// 与 [`super::vfs`] 的 `cmdline` / `fd` 读取口径一致：目标主体取不到
 /// 或双方都是未登记主体时拒绝，不回退到“全员可写”。
 fn can_write_comm(pid: u32, subject: SubjectId) -> bool {
     if authorize::is_system_privileged(subject) {

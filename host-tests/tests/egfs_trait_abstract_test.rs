@@ -19,7 +19,7 @@ fn repo_root() -> std::path::PathBuf {
 
 #[test]
 fn test_egfs_checksum_trait_exists() {
-    let path = repo_root().join("src/kernel/functions/fs/egfs/checksum.rs");
+    let path = repo_root().join("src/kernel/functions/fs/egfs/storage/checksum.rs");
     let src =
         fs::read_to_string(&path).unwrap_or_else(|e| panic!("无法读取 {}: {}", path.display(), e));
 
@@ -35,7 +35,7 @@ fn test_egfs_checksum_trait_exists() {
 
 #[test]
 fn test_egfs_checksum_trait_impl_for_hvchecksum() {
-    let path = repo_root().join("src/kernel/functions/fs/egfs/checksum.rs");
+    let path = repo_root().join("src/kernel/functions/fs/egfs/storage/checksum.rs");
     let src =
         fs::read_to_string(&path).unwrap_or_else(|e| panic!("无法读取 {}: {}", path.display(), e));
 
@@ -54,10 +54,18 @@ fn test_egfs_no_cyclic_sibling_use() {
     // 简化为: 允许 use 兄弟模块 (单向), 不允许出现 A → B → A 环
     //
     // 由于 EGFS 18 文件关系复杂, 静态检查环代价大, 此处只做基础结构性检查:
-    // 顶层 mod.rs 必须列出全部 18 子模块, 且不允许有 #[cfg(...)] 隐藏
+    // 顶层 mod.rs 必须显式声明 6 个分层目录, 并通过 `pub use` 兼容导出全部
+    // 18 个既有子模块名 (旧导入路径不得丢失), 且不允许有 #[cfg(...)] 隐藏
     let path = repo_root().join("src/kernel/functions/fs/egfs/mod.rs");
     let src =
         fs::read_to_string(&path).unwrap_or_else(|e| panic!("无法读取 {}: {}", path.display(), e));
+
+    for group in [
+        "core", "storage", "format", "features", "adapter", "portable",
+    ] {
+        let decl = format!("pub mod {group};");
+        assert!(src.contains(&decl), "mod.rs 必须显式声明分层目录 `{decl}`");
+    }
 
     let expected = [
         "arc",
@@ -68,8 +76,6 @@ fn test_egfs_no_cyclic_sibling_use() {
         "dedup",
         "dmu",
         "dva",
-        // P-64 第十六批: `pub mod egfs;` 因 `module_inception` 改为
-        // `#[path = "egfs.rs"] pub mod entry;` (文件名不变, 模块名避开父模块同名).
         "entry",
         "metaslab",
         "raidz",
@@ -82,11 +88,19 @@ fn test_egfs_no_cyclic_sibling_use() {
         "zil_persist",
     ];
 
+    let export_stmts: Vec<&str> = src
+        .split("pub use ")
+        .skip(1)
+        .map(|seg| seg.split(';').next().unwrap_or(""))
+        .collect();
     for mod_name in &expected {
-        let decl = format!("pub mod {mod_name};");
+        let exported = export_stmts.iter().any(|stmt| {
+            stmt.split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                .any(|token| token == *mod_name)
+        });
         assert!(
-            src.contains(&decl),
-            "mod.rs 必须显式声明 `{decl}` 模块 (I-04 要求 18 文件结构可见)"
+            exported,
+            "mod.rs 必须通过 `pub use` 保留 `{mod_name}` 兼容导出 (I-04 要求既有模块路径可见)"
         );
     }
 }

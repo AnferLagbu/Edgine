@@ -46,7 +46,7 @@ fn trait_has_fs_sync_default() {
 #[test]
 fn egfs_overrides_fs_sync() {
     // 拆分后 FileSystem impl 在 egfs_inode.rs (原在 egfs.rs)
-    let src = read_src("src/kernel/functions/fs/egfs/egfs_inode.rs");
+    let src = read_src("src/kernel/functions/fs/egfs/core/egfs_inode.rs");
     let impl_block = src
         .rsplit_once("impl crate::functions::fs::FileSystem for EgfsService")
         .map_or("", |(_, b)| b);
@@ -63,7 +63,7 @@ fn egfs_overrides_fs_sync() {
 #[test]
 fn ramfs_inherits_default() {
     // 阶段 4b: ramfs 实现已下沉 functions/fs/ramfs_core/mod.rs
-    let src = read_src("src/kernel/functions/fs/ramfs_core/mod.rs");
+    let src = read_src("src/kernel/functions/fs/ramfs/core/mod.rs");
     let impl_block = src
         .rsplit_once("impl FileSystem for RamFsFileSystem")
         .map_or("", |(_, b)| b);
@@ -180,7 +180,7 @@ fn trait_object_method_signature() {
 #[test]
 fn egfs_sync_returns_ioerror_on_nonzero() {
     // 拆分后 FileSystem impl 在 egfs_inode.rs
-    let src = read_src("src/kernel/functions/fs/egfs/egfs_inode.rs");
+    let src = read_src("src/kernel/functions/fs/egfs/core/egfs_inode.rs");
     let impl_block = src
         .rsplit_once("impl crate::functions::fs::FileSystem for EgfsService")
         .map_or("", |(_, b)| b);

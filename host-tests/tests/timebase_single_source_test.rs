@@ -38,7 +38,7 @@ const SGEG: &str = "../src/kernel/privileged/sgeg/bootstrap.rs";
 const SCHED: &str = "../src/kernel/privileged/proc/scheduler.rs";
 const OOMD: &str = "../src/kernel/privileged/proc/oomd.rs";
 const TICK_QUERY: &str = "../src/kernel/privileged/tick_query.rs";
-const PROCFS: &str = "../src/kernel/functions/fs/procfs_core.rs";
+const PROCFS: &str = "../src/kernel/functions/fs/procfs/core.rs";
 
 // ============================================================================
 // 文本读取与规范化

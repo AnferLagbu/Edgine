@@ -15,7 +15,7 @@ const MM_MOD: &str = "src/kernel/privileged/mm/mod.rs";
 const CROSS_PROCESS: &str = "src/kernel/privileged/mm/cross_process.rs";
 const PROCESS_VM: &str = "src/kernel/functions/proc/process_vm.rs";
 const PROC_MOD: &str = "src/kernel/functions/proc/mod.rs";
-const DISPATCH: &str = "src/kernel/functions/syscall/dispatch.rs";
+const DISPATCH: &str = "src/kernel/functions/syscall/dispatch";
 const FS_IO: &str = "src/kernel/functions/fs/io.rs";
 const PIN_RS: &str = "src/kernel/privileged/mm/pin.rs";
 
@@ -24,7 +24,7 @@ fn read(path: &str) -> String {
         .parent()
         .unwrap()
         .join(path);
-    fs::read_to_string(&p).unwrap_or_else(|_| panic!("读 {path}"))
+    common::read_source_tree(&p)
 }
 
 #[test]
@@ -121,3 +121,5 @@ fn test_iovec_helpers_visible_to_crate() {
         "read_iovecs 必须对 crate 内可见 (process_vm 复用于本地 iovec)"
     );
 }
+
+mod common;

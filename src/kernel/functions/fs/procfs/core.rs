@@ -1170,9 +1170,9 @@ impl ProcfsData {
             let mut state_buf = [0u8; 4];
             let state_char = state_char.encode_utf8(&mut state_buf);
             let pwm = proc.get_pwm();
-            let subject = super::vfs_types::SubjectId::new(pwm);
-            let uid = super::subject::uid_of(subject);
-            let gid = super::subject::gid_of(subject);
+            let subject = super::super::vfs_types::SubjectId::new(pwm);
+            let uid = super::super::subject::uid_of(subject);
+            let gid = super::super::subject::gid_of(subject);
             let tgid = proc.group().tgid();
             let parent_pid = proc.group().parent();
 

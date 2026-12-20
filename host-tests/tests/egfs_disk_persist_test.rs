@@ -634,7 +634,7 @@ fn second_boot_init_keeps_mount_setup_and_disk_txg() {
 /// 调用点之前最后一次取的 `datasets` 锁, 其作用域必须已闭合且未再开新锁。
 #[test]
 fn setup_zil_datasets_releases_datasets_lock_before_restore() {
-    let src = std::fs::read_to_string("../src/kernel/functions/fs/egfs/egfs_data.rs")
+    let src = std::fs::read_to_string("../src/kernel/functions/fs/egfs/core/egfs_data.rs")
         .expect("读取 egfs_data.rs 失败");
     let body = src
         .split("fn setup_zil_datasets(&self) {")

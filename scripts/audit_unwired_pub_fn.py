@@ -73,7 +73,7 @@ VENDORED_DIRS = {"smoltcp"}
 EXEMPT_PATHS = {
     "src/kernel/privileged/prelude.rs",           # privileged::prelude — pub use 集中区
     "src/kernel/privileged/syscall/dispatch.rs",  # privileged syscall 分发表 (SYS_* 在此引用)
-    "src/kernel/functions/syscall/dispatch.rs",   # functions syscall 分发表
+    "src/kernel/functions/syscall/dispatch/mod.rs",  # functions syscall 分发表入口
 }
 
 # 「已分类清单」数据源 (裁定五 / B09-21): 台账内机器可读区块
@@ -623,18 +623,36 @@ def parse_dispatch_surface(text: str) -> dict:
     return surface
 
 
+def read_dispatch_source(dispatch_path: Path) -> str | None:
+    """读取 dispatch 单文件或拆分布局目录 (按路径排序拼接 .rs)."""
+    if dispatch_path.is_dir():
+        files = sorted(dispatch_path.rglob("*.rs"))
+        if not files:
+            return None
+        parts = []
+        for file_path in files:
+            try:
+                parts.append(file_path.read_text(encoding="utf-8", errors="replace"))
+            except OSError:
+                continue
+        return "\n".join(parts) if parts else None
+    if dispatch_path.exists():
+        try:
+            return dispatch_path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            return None
+    return None
+
+
 def collect_dispatch_surface() -> dict:
-    """读取两侧 dispatch 文件并合并接线证据."""
+    """读取两侧 dispatch 文件/目录并合并接线证据."""
     surface = {"symbols": set(), "numbers": set(), "equality": set()}
     for dispatch_path in (
-        FUNCTIONS_DIR / "syscall" / "dispatch.rs",
+        FUNCTIONS_DIR / "syscall" / "dispatch",
         PRIVILEGED_DIR / "syscall" / "dispatch.rs",
     ):
-        if not dispatch_path.exists():
-            continue
-        try:
-            content = dispatch_path.read_text(encoding="utf-8", errors="replace")
-        except OSError:
+        content = read_dispatch_source(dispatch_path)
+        if content is None:
             continue
         parsed = parse_dispatch_surface(content)
         for key in surface:

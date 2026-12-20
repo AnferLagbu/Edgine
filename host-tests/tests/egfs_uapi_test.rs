@@ -437,13 +437,12 @@ fn retired_snapshot_syscall_symbols_absent_from_sources() {
     let needle = concat!("EG_", "SNAPSHOT_");
     for rel in [
         "src/kernel/privileged/syscall/types.rs",
-        "src/kernel/functions/syscall/dispatch.rs",
+        "src/kernel/functions/syscall/dispatch",
         "src/kernel/functions/fs/mod.rs",
         "src/user/lib/src/sys.rs",
     ] {
         let path = repo_root.join(rel);
-        let src = std::fs::read_to_string(&path)
-            .unwrap_or_else(|e| panic!("无法读取 {}: {e}", path.display()));
+        let src = common::read_source_tree(&path);
         assert!(
             !src.contains(needle),
             "{} 不应再包含已退役的快照私有符号",
@@ -451,3 +450,5 @@ fn retired_snapshot_syscall_symbols_absent_from_sources() {
         );
     }
 }
+
+mod common;

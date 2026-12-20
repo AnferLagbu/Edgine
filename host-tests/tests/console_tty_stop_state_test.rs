@@ -21,7 +21,7 @@ const PROCESS: &str = "src/kernel/privileged/proc/process.rs";
 const SCHED: &str = "src/kernel/privileged/proc/scheduler.rs";
 const SIGNAL: &str = "src/kernel/privileged/proc/signal.rs";
 const WAIT4: &str = "src/kernel/functions/proc/wait4.rs";
-const PROCFS: &str = "src/kernel/functions/fs/procfs_core.rs";
+const PROCFS: &str = "src/kernel/functions/fs/procfs/core.rs";
 
 fn repo_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))

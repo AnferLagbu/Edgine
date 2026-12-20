@@ -31,7 +31,7 @@ const FILE_OPS_SRC: &str = "src/kernel/functions/fs/file_ops.rs";
 const FS_SESSION_SRC: &str = "src/kernel/functions/proc/session.rs";
 const SIGNAL_SRC: &str = "src/kernel/privileged/proc/signal.rs";
 const COREDUMP_SRC: &str = "src/kernel/functions/proc/coredump.rs";
-const PROCFS_SRC: &str = "src/kernel/functions/fs/procfs_core.rs";
+const PROCFS_SRC: &str = "src/kernel/functions/fs/procfs/core.rs";
 
 fn repo_root() -> PathBuf {
     let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));

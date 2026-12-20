@@ -3,7 +3,6 @@
 //! - 行为面: host 侧直接驱动 `functions::fs::file` / `OpenFileTable`;
 //! - 分发面: 源码形状锁固定 syscall / VFS 消费点经 `File` 对象分发.
 
-use std::fs;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -20,7 +19,7 @@ fn read_file(relative_path: &str) -> String {
         env!("CARGO_MANIFEST_DIR"),
         relative_path
     );
-    fs::read_to_string(&path).unwrap_or_else(|_| panic!("read {relative_path}"))
+    common::read_source_tree(std::path::Path::new(&path))
 }
 
 /// 最小 `File` 实现: 固定类型 + 可配置就绪位, 用于验证构造派生与默认方法.
@@ -861,7 +860,7 @@ fn signalfd_special_object_dispatch_sites() {
         "epoll 不得残留 signalfd 数值分支"
     );
 
-    let dispatch = read_file("functions/syscall/dispatch.rs");
+    let dispatch = read_file("functions/syscall/dispatch");
     assert!(
         dispatch.contains("functions::fs::signalfd::signalfd_syscall"),
         "SYS_SIGNALFD/SYS_SIGNALFD4 必须分发到对象模型实现"
@@ -1660,7 +1659,7 @@ fn pidfd_dispatch_sites_use_vfs_object_path() {
         "close 必须统一走 VFS 关闭链 (pidfd 特判已退场)"
     );
     // syscall 分发路由对象实现
-    let dispatch = read_file("functions/syscall/dispatch.rs");
+    let dispatch = read_file("functions/syscall/dispatch");
     assert!(
         dispatch.contains("functions::proc::pidfd::pidfd_open")
             && dispatch.contains("pidfd::pidfd_send_signal"),
@@ -1752,3 +1751,5 @@ fn uffd_dispatch_sites_use_object_path() {
         "缺页归属判据必须按创建者 tgid 匹配"
     );
 }
+
+mod common;

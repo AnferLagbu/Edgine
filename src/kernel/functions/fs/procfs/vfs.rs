@@ -3,7 +3,7 @@
 //! `procfs` 的 VFS 适配层 — 把已有文本渲染接成 `FileSystem`.
 //!
 //! 本文件只负责路径、目录游标、`stat`、读写分发与错误码映射；具体 `/proc`
-//! 文本仍由 [`super::procfs_core::ProcfsData`] 渲染，避免把 procfs 逻辑重写
+//! 文本仍由 [`super::core::ProcfsData`] 渲染，避免把 procfs 逻辑重写
 //! 一遍。PF-7 起写模型是**节点白名单**：只有 `/proc/<pid>/comm`、
 //! `/proc/sys/kernel/hostname`、`/proc/sys/kernel/domainname` 三个节点有真实
 //! 后端，其余节点仍拒绝写入，不存在“可写但写不进去”的假接口。
@@ -25,16 +25,16 @@
 use alloc::sync::Arc;
 use core::sync::atomic::{AtomicBool, Ordering};
 
-use super::inode::Inode;
+use super::super::inode::Inode;
 // `PROCFS_READ_MAX` 定义在 core 侧（定长文档单次渲染上限），此处引用同一份，
 // 不复制数字。`maps` 不走这条上限 —— 它按 `offset` 流式窗口渲染（PF-12d）。
-use super::procfs_core::{PROCFS_DATA, PROCFS_READ_MAX, ProcfsData};
-use super::vfs_manager::VFS_MANAGER;
-use super::vfs_types::{
+use super::super::vfs_manager::VFS_MANAGER;
+use super::super::vfs_types::{
     FileSystem, KernelError, KernelResult, SubjectId, VfsDirEntry, VfsFileType, VfsOpenFlags,
     VfsSeekWhence, VfsStat,
 };
-use super::{authorize, subject};
+use super::super::{authorize, subject};
+use super::core::{PROCFS_DATA, PROCFS_READ_MAX, ProcfsData};
 use crate::privileged::proc::MAX_PROCESSES;
 use crate::privileged::proc::api::{
     proc_get_create_time, proc_scan_pids, process_get_current_pid, process_get_pwm, process_with,
@@ -794,11 +794,11 @@ impl Inode for ProcfsInode {
         }
         // 静态白名单：hostname / domainname（能力门与长度校验在写后端）.
         if let Some(key) = self.node.static_write_key() {
-            return super::procfs_write::write_uts_name(key, buf, pwm);
+            return super::write::write_uts_name(key, buf, pwm);
         }
         match self.node {
             ProcfsNodeRef::PidFile { pid, sub } if sub == PID_SUB_COMM => {
-                super::procfs_write::write_comm(pid, buf, SubjectId::new(pwm))
+                super::write::write_comm(pid, buf, SubjectId::new(pwm))
             }
             // 可写集合已由 `writable()`/白名单限定；走到这里说明表与分发不同步，
             // 按“无写后端”返回 EIO，避免假装写成功.

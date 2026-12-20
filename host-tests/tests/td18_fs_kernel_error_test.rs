@@ -19,7 +19,7 @@
 use std::fs;
 use std::path::Path;
 
-const RAMFS_RS: &str = "src/kernel/functions/fs/ramfs.rs";
+const RAMFS_RS: &str = "src/kernel/functions/fs/ramfs/mod.rs";
 // B09-12/DECISION-H13 P0-2: KernelError 定义迁回 privileged/error.rs, functions 侧 re-export.
 // 静态断言指向 privileged/error.rs (变体/映射定义所在).
 const ERROR_RS: &str = "src/kernel/privileged/error.rs";

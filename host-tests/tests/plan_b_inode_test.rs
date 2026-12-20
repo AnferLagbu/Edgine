@@ -239,7 +239,7 @@ fn devfs_has_native_inode() {
 
 #[test]
 fn tmpfs_has_native_inode() {
-    let src = read_file("functions/fs/tmpfs.rs");
+    let src = read_file("functions/fs/ramfs/tmpfs.rs");
     assert!(
         src.contains("pub struct TmpFsInode"),
         "TmpFS 必须有原生 TmpFsInode"
@@ -252,7 +252,7 @@ fn tmpfs_has_native_inode() {
 
 #[test]
 fn egfs_has_native_inode() {
-    let src = read_file("functions/fs/egfs/egfs_inode.rs");
+    let src = read_file("functions/fs/egfs/core/egfs_inode.rs");
     assert!(
         src.contains("pub struct EgfsInode"),
         "EGFS 必须有原生 EgfsInode"
@@ -410,8 +410,8 @@ fn filesystem_has_fs_resolve_inode() {
 
 #[test]
 fn ramfs_implements_fs_resolve_inode() {
-    // 阶段 4b: ramfs 实现已下沉 functions/fs/ramfs_core/mod.rs
-    let src = read_file("functions/fs/ramfs_core/mod.rs");
+    // 阶段 4b: ramfs 实现已下沉 functions/fs/ramfs/core/mod.rs
+    let src = read_file("functions/fs/ramfs/core/mod.rs");
     assert!(
         src.contains("fn fs_resolve_inode"),
         "RamFs 必须实现 fs_resolve_inode"

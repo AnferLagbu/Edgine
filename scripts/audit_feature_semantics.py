@@ -106,11 +106,11 @@ FUNCTIONS_WHITELIST_GATES = {
      '#[cfg(all(not(feature = "kernel_test"), target_arch = "x86_64"))]'): 1,
     ('src/kernel/functions/sgeg/storage/disk.rs',
      '#[cfg(feature = "kernel_test")]'): 1,
-    ('src/kernel/functions/syscall/dispatch.rs',
+    ('src/kernel/functions/syscall/dispatch/sgeg.rs',
      '#[cfg(any(feature = "kernel_test", target_arch = "x86_64"))]'): 1,
-    ('src/kernel/functions/syscall/dispatch.rs',
+    ('src/kernel/functions/syscall/dispatch/sgeg.rs',
      '#[cfg(all(not(feature = "kernel_test"), target_arch = "x86_64"))]'): 1,
-    ('src/kernel/functions/syscall/dispatch.rs',
+    ('src/kernel/functions/syscall/dispatch/sgeg.rs',
      '#[cfg(feature = "kernel_test")]'): 1,
     ('src/kernel/functions/net/dhcpv6/mod.rs',
      '#[cfg(not(feature = "kernel_test"))]'): 1,
@@ -118,7 +118,7 @@ FUNCTIONS_WHITELIST_GATES = {
      '#[cfg(not(feature = "kernel_test"))]'): 6,
     ('src/kernel/functions/net/syscall.rs',
      '#[cfg(all(test, not(feature = "kernel_test")))]'): 2,
-    ('src/kernel/functions/syscall/dispatch.rs',
+    ('src/kernel/functions/syscall/dispatch/net.rs',
      '#[cfg(not(feature = "kernel_test"))]'): 4,
 }
 

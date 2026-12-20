@@ -364,11 +364,9 @@ fn sched_snapshot_syscall_number_is_single_sourced() {
 /// 源码接线锁: dispatch / functions / userlib / init / 门禁脚本均已接线.
 #[test]
 fn sched_snapshot_plumbing_is_wired_end_to_end() {
-    let read = |path: &str| {
-        std::fs::read_to_string(path).unwrap_or_else(|error| panic!("读取 {path} 失败: {error}"))
-    };
+    let read = |path: &str| common::read_source_tree(std::path::Path::new(path));
 
-    let dispatch = read("../src/kernel/functions/syscall/dispatch.rs");
+    let dispatch = read("../src/kernel/functions/syscall/dispatch");
     assert!(
         dispatch.contains("SYS_SGEG_SCHED_SNAPSHOT =>"),
         "dispatch_proc_sched 缺 SYS_SGEG_SCHED_SNAPSHOT 分发臂"
@@ -414,3 +412,5 @@ fn sched_snapshot_plumbing_is_wired_end_to_end() {
         assert!(text.contains("conserve=ok"), "{script} 缺账目守恒断言");
     }
 }
+
+mod common;

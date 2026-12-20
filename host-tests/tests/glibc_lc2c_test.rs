@@ -536,8 +536,8 @@ fn init_probe_and_qemu_gate_are_fail_closed() {
 fn kernel_compat_invariants_locked() {
     // ramfs 容量必须覆盖双架构 cpio 载荷 (LC-2-c 首次暴露 16 MiB 上限).
     for rel in [
-        "src/kernel/functions/fs/ramfs.rs",
-        "src/kernel/functions/fs/ramfs_core/mod.rs",
+        "src/kernel/functions/fs/ramfs/mod.rs",
+        "src/kernel/functions/fs/ramfs/core/mod.rs",
     ] {
         let text = read_text(rel);
         assert!(

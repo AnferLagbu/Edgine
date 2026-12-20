@@ -102,8 +102,8 @@ fn flat(body: &str) -> String {
 /// dispatch 必须把 `poll` / `select` / `pselect6` 拆成三条独立臂.
 #[test]
 fn dispatch_separates_poll_select_pselect6() {
-    let path = Path::new("../src/kernel/functions/syscall/dispatch.rs");
-    let src = fs::read_to_string(path).expect("读取 dispatch.rs 失败");
+    let path = Path::new("../src/kernel/functions/syscall/dispatch");
+    let src = common::read_source_tree(path);
     let body = pub_fn_body(&src, "fn dispatch_fs_fileops");
 
     assert!(
@@ -169,3 +169,5 @@ fn pselect6_parses_sigmask_tuple_and_wraps_wait() {
         "pselect6 与 select 必须共用同一等待路径:\n{body}"
     );
 }
+
+mod common;

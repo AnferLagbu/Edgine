@@ -16,7 +16,7 @@
 //! 删除 → refcount-- → refcount=0 时真正释放
 //! ```
 
-use super::bp::EgfsBlockPointer;
+use crate::functions::fs::egfs::bp::EgfsBlockPointer;
 use crate::functions::sync::irq_lock::IrqSpinLock as Mutex;
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
@@ -209,7 +209,10 @@ pub fn cas_stats() -> (u64, u64, u64) {
 /// 计算数据块的 SHA256 内容哈希.
 #[must_use]
 pub fn sha256(data: &[u8]) -> CasHash {
-    let ck = super::checksum::EgfsChecksum::compute(super::bp::EgfsCksumType::SHA256, data);
+    let ck = crate::functions::fs::egfs::checksum::EgfsChecksum::compute(
+        crate::functions::fs::egfs::bp::EgfsCksumType::SHA256,
+        data,
+    );
     let mut hash = [0u8; 32];
     hash[0..8].copy_from_slice(&ck.value[0].to_be_bytes());
     hash[8..16].copy_from_slice(&ck.value[1].to_be_bytes());
@@ -226,7 +229,11 @@ pub fn sha256_matches(data: &[u8], expected: &CasHash) -> bool {
 
 /// CAS 感知写入: 计算 SHA256, 检查去重索引, 引用已有块或分配新块
 #[must_use]
-pub fn cas_aware_write(data: &[u8], txg: u64, obj_id: u64) -> Option<super::bp::EgfsBlockPointer> {
+pub fn cas_aware_write(
+    data: &[u8],
+    txg: u64,
+    obj_id: u64,
+) -> Option<crate::functions::fs::egfs::bp::EgfsBlockPointer> {
     let hash = sha256(data);
     let cas = get_cas();
 

@@ -29,7 +29,6 @@
 //! 发现的预存问题 (§11.5), 已由 A-8 收口 (`Process::drop` 唯一减计点); 回归锁见
 //! `user_proc_reclaim_contract_test.rs` 与 `user_proc_frame_release_test.rs`.
 
-use std::fs;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::Mutex as StdMutex;
@@ -38,7 +37,7 @@ use std::sync::atomic::Ordering;
 use edgine::kernel::privileged::proc::signal::do_signal_send_group;
 use edgine::kernel::privileged::proc::{PROCESS_TABLE, Process, ProcessState, ThreadGroup};
 
-const FUNC_DISPATCH_SRC: &str = "src/kernel/functions/syscall/dispatch.rs";
+const FUNC_DISPATCH_SRC: &str = "src/kernel/functions/syscall/dispatch";
 const LIFECYCLE_SRC: &str = "src/kernel/functions/proc/lifecycle.rs";
 const INFO_SRC: &str = "src/kernel/functions/proc/info.rs";
 const FUNC_SIGNAL_SRC: &str = "src/kernel/functions/proc/signal.rs";
@@ -1144,7 +1143,7 @@ fn repo_root() -> PathBuf {
 
 fn read_src(rel: &str) -> String {
     let p = repo_root().join(rel);
-    fs::read_to_string(&p).unwrap_or_else(|e| panic!("无法读取 {}: {}", p.display(), e))
+    common::read_source_tree(&p)
 }
 
 /// 去掉整行注释, 避免注释里的历史名词被误判为代码
@@ -1193,3 +1192,5 @@ fn index_of(haystack: &str, needle: &str) -> usize {
         .find(&norm(needle))
         .unwrap_or_else(|| panic!("未找到片段: {needle}"))
 }
+
+mod common;

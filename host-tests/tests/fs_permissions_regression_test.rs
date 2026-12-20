@@ -236,7 +236,7 @@ fn fn_body<'a>(src: &'a str, sig: &str) -> &'a str {
 ///
 /// 名单与扫描结果**双向对账**: 豁免了却没扫到 (落盘动作消失/文件改名) 判红,
 /// 扫到了却不在名单 (新增散落门的落盘 FS) 也判红 — 豁免面不得静默漂移.
-const B1_GATE_FREE_EXEMPT: &[&str] = &["../src/kernel/functions/fs/egfs/egfs_data.rs"];
+const B1_GATE_FREE_EXEMPT: &[&str] = &["../src/kernel/functions/fs/egfs/core/egfs_data.rs"];
 
 /// 丙批审查 B1 门槛: 凡真实落盘时间戳的 `set_times` 必须含属主/特权判据.
 ///
@@ -330,7 +330,7 @@ fn egfs_subtree_carries_no_scattered_gate() {
         "EGFS 子树扫描面失效 (实得 {} 个 .rs), 反向针未生效",
         files.len(),
     );
-    files.push(PathBuf::from("../src/kernel/functions/fs/ramfs.rs"));
+    files.push(PathBuf::from("../src/kernel/functions/fs/ramfs/mod.rs"));
     for file in &files {
         let src = fs::read_to_string(file).unwrap_or_else(|e| panic!("读取 {file:?} 失败: {e}"));
         for token in GATE_TOKENS {
@@ -340,7 +340,7 @@ fn egfs_subtree_carries_no_scattered_gate() {
             );
         }
     }
-    let egfs_data = fs::read_to_string("../src/kernel/functions/fs/egfs/egfs_data.rs")
+    let egfs_data = fs::read_to_string("../src/kernel/functions/fs/egfs/core/egfs_data.rs")
         .unwrap_or_else(|e| panic!("读取 egfs_data.rs 失败: {e}"));
     assert!(
         egfs_data.contains("SIMPLIFIED: 本 FS 层不自带访问判定"),

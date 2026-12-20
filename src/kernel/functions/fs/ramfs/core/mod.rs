@@ -1,17 +1,17 @@
 #![deny(unsafe_code)]
 //! `RamFS` 核心实现 — functions 层 (VFS 完整下沉)
 //!
-//! RamFS 数据结构 (`RamFsData`) 是 VFS 挂载机制的底层基座, 随 VFS 整体
+//! `RamFS` 数据结构 (`RamFsData`) 是 VFS 挂载机制的底层基座, 随 VFS 整体
 //! 下沉至 functions. 0 unsafe, 100% safe Rust.
 //!
 //! ## 依赖注入边界
 //!
 //! 具象 `RamFsInode` 归 functions (`functions::fs::inode`), 本模块在
-//! fs_open / fs_create / fs_resolve_inode 中经 `FsBackend::make_ramfs_inode`
-//! 工厂钩子 (backend_trait) 构造注入.
+//! `fs_open` / `fs_create` / `fs_resolve_inode` 中经 `FsBackend::make_ramfs_inode`
+//! 工厂钩子 (`backend_trait`) 构造注入.
 //!
 //! ## 历史
-//! - E6-5: 迁至 functions::fs::ramfs_core (0 unsafe 化)
+//! - E6-5: 迁至 `functions::fs::ramfs_core` (0 unsafe 化)
 //! - DECISION-K 项 5: 回迁 privileged, Inode 构造改走 backend 工厂钩子
 //! - VFS 完整下沉: 随 VFS 子系统整体下沉 functions, 挂载点经 `ramfs_fs()` 暴露
 

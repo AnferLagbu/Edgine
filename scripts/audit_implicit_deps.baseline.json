@@ -37,7 +37,7 @@
       4
     ],
     [
-      "src/kernel/functions/fs/egfs/egfs.rs",
+      "src/kernel/functions/fs/egfs/core/entry.rs",
       "HOTPLUG_MANAGER",
       2
     ],

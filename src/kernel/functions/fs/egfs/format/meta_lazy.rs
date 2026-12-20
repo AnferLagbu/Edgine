@@ -5,11 +5,11 @@
 //! 对象表基流保持按对象编号升序的定长记录, 单对象查询用二分查找直接读区间,
 //! 不把整张对象表读入内存; 目录与 xattr 表按组件整体懒加载, 同步提交后清空缓存.
 
-use super::block_tree;
-use super::bp::EgfsBlockPointer;
-use super::dmu::{EgfsDmuObject, EgfsObjSet, EgfsObjType};
-use super::spa::EgfsSpa;
-use super::zap::EgfsZap;
+use crate::functions::fs::egfs::block_tree;
+use crate::functions::fs::egfs::bp::EgfsBlockPointer;
+use crate::functions::fs::egfs::dmu::{EgfsDmuObject, EgfsObjSet, EgfsObjType};
+use crate::functions::fs::egfs::spa::EgfsSpa;
+use crate::functions::fs::egfs::zap::EgfsZap;
 use alloc::vec::Vec;
 
 /// 单条对象记录字节数.

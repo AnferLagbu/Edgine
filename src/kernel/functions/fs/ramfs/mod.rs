@@ -24,6 +24,9 @@
 //! 评估日期: 2026-06-04
 //! Phase 2.2.1 任务: 文件系统迁移
 
+pub mod core;
+pub mod tmpfs;
+
 use alloc::vec::Vec;
 
 use crate::functions::fs::ramfs_core::RamFsData;

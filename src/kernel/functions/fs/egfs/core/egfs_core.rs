@@ -5,12 +5,12 @@
 //! [`Egfs`] 持有独立的 [`EgfsData`] 状态, 通过注入的 [`EgfsBlockDevice`] 完成格式化与挂载,
 //! 不读取全局单例、不扫描 Edgine 块设备表. Edgine VFS 适配器仍保留 `get_egfs()` 兼容入口.
 
-use super::budget::{EgfsBudget, EgfsResourceStats};
-use super::egfs_data::EgfsData;
-use super::portable::block::EgfsBlockDevice;
-use super::portable::error::EgfsError;
-use super::scrub::{EgfsFsckReport, EgfsScrubReport};
 use crate::functions::fs::KernelError;
+use crate::functions::fs::egfs::budget::{EgfsBudget, EgfsResourceStats};
+use crate::functions::fs::egfs::egfs_data::EgfsData;
+use crate::functions::fs::egfs::portable::block::EgfsBlockDevice;
+use crate::functions::fs::egfs::portable::error::EgfsError;
+use crate::functions::fs::egfs::scrub::{EgfsFsckReport, EgfsScrubReport};
 use alloc::sync::Arc;
 
 /// EGFS 文件系统核心实例.

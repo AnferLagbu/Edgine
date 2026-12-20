@@ -11,7 +11,7 @@ use std::path::Path;
 
 // vfs_close_internal 已在 B 方案拆分第二步从 api.rs 物理迁至 handle.rs
 const VFS_HANDLE: &str = "src/kernel/functions/fs/handle.rs";
-const EGFS: &str = "src/kernel/functions/fs/egfs/egfs_data.rs";
+const EGFS: &str = "src/kernel/functions/fs/egfs/core/egfs_data.rs";
 
 fn read(path: &str) -> String {
     let p = Path::new(env!("CARGO_MANIFEST_DIR"))

@@ -1,7 +1,7 @@
 #![deny(unsafe_code)]
 #![deny(missing_docs)]
 
-use super::egfs_service::{EgfsService, get_egfs};
+use crate::functions::fs::egfs::egfs_service::{EgfsService, get_egfs};
 use crate::functions::fs::inode::Inode;
 use crate::functions::fs::{
     KernelError, KernelResult, SubjectId, VfsFileType, VfsSeekWhence, VfsStat,
@@ -101,7 +101,7 @@ impl Inode for EgfsInode {
     }
 
     fn io_control(&self, cmd: u32, arg: usize, pwm: u64) -> KernelResult<usize> {
-        if !super::uapi::is_egfs_ioctl(cmd) {
+        if !crate::functions::fs::egfs::uapi::is_egfs_ioctl(cmd) {
             return Err(KernelError::NotSupported);
         }
         let egfs = get_egfs();
@@ -111,7 +111,7 @@ impl Inode for EgfsInode {
         if !obj.is_dir() {
             return Err(KernelError::NotADirectory);
         }
-        super::uapi::dispatch_ioctl(
+        crate::functions::fs::egfs::uapi::dispatch_ioctl(
             egfs,
             cmd,
             crate::functions::intcast::u64_from_usize(arg),

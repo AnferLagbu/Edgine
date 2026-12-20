@@ -1,7 +1,7 @@
 #![deny(unsafe_code)]
 #![deny(missing_docs)]
-use super::portable::block::EgfsBlockDevice;
 use crate::functions::fs::KernelError;
+use crate::functions::fs::egfs::portable::block::EgfsBlockDevice;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 

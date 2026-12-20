@@ -9,8 +9,6 @@
 // 判别力: 把匿名共享分支退回 ENOTSUP，或删掉 `pcache_is_dirty` /
 // `vfs_writeback_inode` 调用, 本文件对应断言即变红.
 
-use std::fs;
-
 use edgine::kernel::functions::mm::mmap::{
     MAP_ANONYMOUS, MAP_PRIVATE, MAP_SHARED, MS_SYNC, MmapRequest, mmap_syscall, msync_syscall,
 };
@@ -18,13 +16,13 @@ use edgine::kernel::privileged::mm::{MmStruct, PAGE_SIZE};
 use edgine::kernel::privileged::syscall::Errno;
 
 const MMAP: &str = "../src/kernel/functions/mm/mmap.rs";
-const DISPATCH: &str = "../src/kernel/functions/syscall/dispatch.rs";
+const DISPATCH: &str = "../src/kernel/functions/syscall/dispatch";
 const TYPES: &str = "../src/kernel/privileged/syscall/types.rs";
 const HANDLE: &str = "../src/kernel/functions/fs/handle.rs";
 const PCACHE: &str = "../src/kernel/privileged/mm/pcache.rs";
 
 fn read(path: &str) -> String {
-    fs::read_to_string(path).unwrap_or_else(|e| panic!("read {path}: {e}"))
+    common::read_source_tree(std::path::Path::new(path))
 }
 
 /// 去掉整行注释, 避免说明文字被当作代码判据.
@@ -148,3 +146,5 @@ fn msync_writes_dirty_pcache_via_inode_aware_vfs() {
         "msync 需要 Page Cache 脏位查询入口"
     );
 }
+
+mod common;

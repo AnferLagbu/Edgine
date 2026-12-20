@@ -26,7 +26,7 @@ SGEG 当前是一个横跨两个子树的完整子系统：
 |---|---|
 | 代码规模 | `privileged/sgeg` 13 个文件 + `functions/sgeg` 17 个文件（含 `storage/` 2 个），合计 30 个文件、9,302 行 |
 | syscall 编号 | 32 个 `SYS_SGEG_*`，其中 31 个占用 **400–415、420–423、453–463 三组非连续编号**（[types.rs:610](src/kernel/privileged/syscall/types.rs) 起），另 1 个 `SYS_SGEG_SCHED_SNAPSHOT` 的编号取自 `edgine_abi::sched` |
-| 分发臂 | `functions/syscall/dispatch.rs` 33 条（`SYS_SGEG_DISK_INSTALL` 因 cfg 分两条），覆盖 [dispatch.rs:1375-1530](src/kernel/functions/syscall/dispatch.rs) |
+| 分发臂 | `functions/syscall/dispatch/sgeg.rs` 33 条（`SYS_SGEG_DISK_INSTALL` 因 cfg 分两条），覆盖 [dispatch/sgeg.rs:12-243](src/kernel/functions/syscall/dispatch/sgeg.rs) |
 | 类型 / 能力常量 | 分散在多处：`privileged/sgeg/capability.rs` 46 个 `pub const`、`privileged/sgeg/types.rs` 30 个、`functions/sgeg/policy.rs` 26 个 |
 
 编号分布里有一个必须点明的事实：**453–463 这一组已经与 Linux 撞号。** 按 `/usr/include/asm/unistd_64.h`，453 = `map_shadow_stack`、454 = `futex_wake`、455 = `futex_wait`、456 = `futex_requeue`、457 = `statmount`、458 = `listmount`、459 = `lsm_get_self_attr`、460 = `lsm_set_self_attr`、461 = `lsm_list_modules`、462 = `mseal`、463 = `setxattrat`；而 SGEG 在这些号上定义了 `DISK_INSTALL` / `FAT_FORMAT` / `PROC_LIST` / `PROC_SETPRI` / `PROC_SLEEP` / `PROC_CPUTIME` / `GETHOSTNAME` / `SETHOSTNAME` / `BOOT_CHECK` / `REBOOT` / `HOTPLUG_STATUS`。`mseal(462)` 会直接落进 `SYS_SGEG_REBOOT` 的分发臂。335 号（`uretprobe`）在 2024 年被 Linux 占用，说明 400 段被逐步征用不是假设，是趋势。
@@ -48,7 +48,7 @@ SGEG 当前是一个横跨两个子树的完整子系统：
 - **TPM 是软件占位**：8 个 PCR 存在内存数组里（[secure_boot.rs:45](src/kernel/privileged/sgeg/secure_boot.rs)、[secure_boot.rs:347-368](src/kernel/privileged/sgeg/secure_boot.rs)），无硬件根、无密封存储。它可以作为接口形状的预演，不能作为信任根。
 - **密码学是混合策略**：SHA-256 自研并带 KAT（[crypto/sha256.rs:237-348](src/kernel/privileged/crypto/sha256.rs)）；常数时间比较自研、以 privileged 为权威（[identity.rs:15-19](src/kernel/privileged/sgeg/identity.rs)）；Ed25519 用 `ed25519-dalek`（[secure_boot.rs:91-100](src/kernel/privileged/sgeg/secure_boot.rs)）；CSPRNG 为 `rdrand` + TSC / 栈地址回退（[csprng.rs:30-58](src/kernel/privileged/sgeg/csprng.rs)）。每一块单独看都有理由，合起来却缺少一份统一的威胁模型——哪些威胁由哪一层承担，没有写清楚。
 - **验证面薄**：host-tests 的权限回归用例以读源码文本、`contains` 断言为主（[fs_permissions_regression_test.rs:167-179](host-tests/tests/fs_permissions_regression_test.rs)、[fs_permissions_regression_test.rs:230-264](host-tests/tests/fs_permissions_regression_test.rs)），是结构锁而非行为验证。
-- **存储格式化混入安全子系统**：`SYS_SGEG_DISK_FORMAT` / `SYS_SGEG_DISK_PARTITION` / `SYS_SGEG_FAT_FORMAT` 等臂（[dispatch.rs:1476-1530](src/kernel/functions/syscall/dispatch.rs)）与安全判定无关，属"我需要存储"倒推出来的归属。
+- **存储格式化混入安全子系统**：`SYS_SGEG_DISK_FORMAT` / `SYS_SGEG_DISK_PARTITION` / `SYS_SGEG_FAT_FORMAT` 等臂（[dispatch/sgeg.rs:179-243](src/kernel/functions/syscall/dispatch/sgeg.rs)）与安全判定无关，属"我需要存储"倒推出来的归属。
 
 ### 结构性判断
 
@@ -238,7 +238,7 @@ Edgine 里已经有现成的接线点：
 | **A per-inode** | 标签存 inode，按 `(fs_id, node_id, gen)` 寻址 | 需要文件系统提供**可逆**的 xattr 与崩溃一致性 |
 | **B 派生** | 标签 = `f(挂载点, 路径前缀)`，在解析时计算，不持久化 | 只需 mount 时传入该挂载点的标签，不需要改任何文件系统 |
 
-现状阻碍 A：EGFS 的 `setxattr` 只接受 4 个名字槽位，并把值压缩成一个 `u64` 哈希存进 `data_hash`（[egfs_data.rs:1257-1270](src/kernel/functions/fs/egfs/egfs_data.rs)），`getxattr` 返回这个哈希的 8 字节（[egfs_data.rs:1300-1308](src/kernel/functions/fs/egfs/egfs_data.rs)），原始值不可还原；同时磁盘 WAL `zil_persist.rs` 在内核侧零调用者、挂载路径从不重放日志（[subsystem-gap-deep-audit.md](docs/report/subsystem-gap-deep-audit.md)）。
+现状阻碍 A：EGFS 的 `setxattr` 只接受 4 个名字槽位，并把值压缩成一个 `u64` 哈希存进 `data_hash`（[egfs_data.rs](src/kernel/functions/fs/egfs/core/egfs_data.rs)），`getxattr` 返回这个哈希的 8 字节（[egfs_data.rs](src/kernel/functions/fs/egfs/core/egfs_data.rs)），原始值不可还原；同时磁盘 WAL `zil_persist.rs` 在内核侧零调用者、挂载路径从不重放日志（[subsystem-gap-deep-audit.md](docs/report/subsystem-gap-deep-audit.md)）。
 
 路线 B 不是权宜之计，SELinux 对不支持 xattr 的文件系统就是这么做的：按文件系统类型给单一默认上下文，并用 `mount -o context=` / `fscontext=` 给整盘一个上下文。**代价必须写明**：路径派生标签在 hardlink / rename / bind mount 下会随路径变化，同一 inode 经不同路径可得到不同标签；也无法给同一目录下的单个文件例外。这是**故意接受的语义弱化**，不能表述成"和 SELinux 的 per-inode 等价"。
 

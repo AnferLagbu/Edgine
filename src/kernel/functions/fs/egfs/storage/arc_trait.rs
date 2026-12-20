@@ -22,7 +22,7 @@
 //!
 //! 注: `EgfsArcKey` 包含 `vdev_id/offset/birth_txg`, 用于唯一标识缓存条目.
 
-use super::arc::{EgfsArc, EgfsArcBufType, EgfsArcKey};
+use crate::functions::fs::egfs::arc::{EgfsArc, EgfsArcBufType, EgfsArcKey};
 
 // ============================================================================
 // ArcCache trait — 自适应替换缓存接口

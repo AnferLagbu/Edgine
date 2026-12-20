@@ -9,10 +9,8 @@
 //! 这些断言是结构锁，不是行为测试；行为返回码由
 //! `src/kernel/functions/proc/cgroup.rs` 的 host 内核单测覆盖。
 
-use std::fs;
-
 const PRIV_DISPATCH: &str = "../src/kernel/privileged/syscall/dispatch.rs";
-const FUNC_DISPATCH: &str = "../src/kernel/functions/syscall/dispatch.rs";
+const FUNC_DISPATCH: &str = "../src/kernel/functions/syscall/dispatch";
 const FUNC_CGROUP: &str = "../src/kernel/functions/proc/cgroup.rs";
 const PRIV_CGROUP: &str = "../src/kernel/privileged/proc/cgroup.rs";
 
@@ -33,7 +31,7 @@ const CGROUP_ARMS: &[&str] = &[
 ];
 
 fn read(path: &str) -> String {
-    fs::read_to_string(path).unwrap_or_else(|e| panic!("read {path} failed: {e}"))
+    common::read_source_tree(std::path::Path::new(path))
 }
 
 /// 剥掉整行注释，避免把迁移说明中的符号名当成生效代码。
@@ -95,3 +93,5 @@ fn test_cgroup_policy_lives_in_functions_not_privileged() {
         );
     }
 }
+
+mod common;

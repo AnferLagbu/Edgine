@@ -2,9 +2,9 @@
 #![deny(missing_docs)]
 //! EGFS 资源预算配置与运行时统计.
 
-use super::arc::{HV_ARC_DEFAULT_BYTES, HV_ARC_MAX_BYTES};
-use super::snapshot::HV_SNAP_MAX;
-use super::zil::{EgfsZilRecord, HV_ZIL_DEFAULT_BYTES};
+use crate::functions::fs::egfs::arc::{HV_ARC_DEFAULT_BYTES, HV_ARC_MAX_BYTES};
+use crate::functions::fs::egfs::snapshot::HV_SNAP_MAX;
+use crate::functions::fs::egfs::zil::{EgfsZilRecord, HV_ZIL_DEFAULT_BYTES};
 
 /// 默认元数据块缓存上限 (2 MiB).
 pub const EGFS_DEFAULT_METADATA_CACHE_MAX_BYTES: usize = 2 * 1024 * 1024;

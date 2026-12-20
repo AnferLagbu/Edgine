@@ -7,9 +7,9 @@ use crate::privileged::driver::hotplug::{HotplugEvent, HotplugListener};
 use alloc::boxed::Box;
 
 // 公共类型重导出 (必须在 HotplugListener 之前, 因为热插拔代码使用 get_egfs)
-pub use super::egfs_data::*;
-pub use super::egfs_inode::*;
-pub use super::egfs_service::*;
+pub use crate::functions::fs::egfs::egfs_data::*;
+pub use crate::functions::fs::egfs::egfs_inode::*;
+pub use crate::functions::fs::egfs::egfs_service::*;
 
 /// `EGFS` 热插拔监听器 — 将块设备热插拔事件转发到 `EGFS`
 struct EgfsHotplugListener;

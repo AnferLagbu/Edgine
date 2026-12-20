@@ -4,24 +4,44 @@
 //! 集中放置被多个 `tests/*.rs` 共享的桩对象 / 测试装置, 避免在每个集成
 //! 测试文件重复定义, 同时避免污染 `src/lib.rs` 的公共 API.
 //!
-//! ## 文件名约定
-//! 集成测试文件中通过以下方式引用:
-//! ```ignore
-//! mod common;
-//! use common::xxx;
-//! ```
-//!
 //! ## 当前内容
-//! 现阶段 `MockIoMem` / `EerdState` 仅 `e1000_eeprom.rs` 使用, 保留在各
-//! 集成测试文件内. 当后续测试出现真正的跨文件共享需求时, 移入此处.
-//!
-//! ## 注意事项
-//! 本文件整体在 `lib.rs` 的 release 编译中**不会**被编译, cargo 自动
-//! 跳过 `tests/common/mod.rs` (不视作独立测试目标), 因此无需 `#[cfg(test)]`.
-//!
-//! B09-03 (2026-09-14): `#![allow(dead_code)]` (F9 违规) 已删除 — 本文件当前
-//! 无共享 helper 代码, allow 为空属性; 未来加入 helper 时按 F9 走实现使用路径.
+//! `read_source_tree`: 读取单个源码文件; 若路径是目录则按字典序拼接该目录
+//! 下全部 `.rs` 文件。源码接线锁据此跨子模块扫描被拆分的模块目录。
 
-// 当前无共享 helper. 后续可加入:
-// pub mod mock_iomem;    // 模拟 IoMem MMIO 读写
-// pub mod buddy_helper;  // 伙伴分配器测试装置
+use std::fs;
+use std::path::{Path, PathBuf};
+
+/// 读取单文件源码; 若 `path` 是目录, 递归拼接其下全部 `.rs` 文件.
+///
+/// 目录按路径排序, 以保证扫描结果稳定; 仅用于测试中的源码字符串断言.
+pub fn read_source_tree(path: &Path) -> String {
+    fn collect(dir: &Path, out: &mut Vec<PathBuf>) {
+        let entries =
+            fs::read_dir(dir).unwrap_or_else(|e| panic!("读取目录 {} 失败: {e}", dir.display()));
+        for entry in entries {
+            let entry = entry.unwrap_or_else(|e| panic!("遍历目录 {} 失败: {e}", dir.display()));
+            let path = entry.path();
+            if path.is_dir() {
+                collect(&path, out);
+            } else if path.extension().is_some_and(|ext| ext == "rs") {
+                out.push(path);
+            }
+        }
+    }
+
+    if path.is_dir() {
+        let mut files = Vec::new();
+        collect(path, &mut files);
+        files.sort();
+        files
+            .iter()
+            .map(|file| {
+                fs::read_to_string(file)
+                    .unwrap_or_else(|e| panic!("读取 {} 失败: {e}", file.display()))
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    } else {
+        fs::read_to_string(path).unwrap_or_else(|e| panic!("读取 {} 失败: {e}", path.display()))
+    }
+}

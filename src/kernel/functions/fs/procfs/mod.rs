@@ -16,8 +16,16 @@
 //! 评估日期: 2026-06-04
 //! Phase 2.2.3 任务: 进程文件系统迁移
 
+/// `procfs` 核心实现.
+pub mod core;
+/// `procfs` 的 VFS 适配层.
+pub mod vfs;
+/// `procfs` 写后端.
+pub mod write;
+
 use crate::functions::error::KernelError;
-use crate::functions::fs::procfs_core::{PROCFS_MAX_NAME, ProcfsData};
+
+use crate::functions::fs::procfs::core::{PROCFS_MAX_NAME, ProcfsData};
 
 // ============================================================================
 // 条目类型
@@ -76,7 +84,7 @@ impl SafeProcFs {
     #[must_use]
     pub fn new() -> Self {
         Self {
-            inner: &crate::functions::fs::procfs_core::PROCFS_DATA,
+            inner: &crate::functions::fs::procfs::core::PROCFS_DATA,
         }
     }
 

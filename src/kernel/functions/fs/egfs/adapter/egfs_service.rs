@@ -5,12 +5,12 @@
 //! 本模块收拢 Edgine 专属职责: 全局单例、块设备扫描、分区探测、热插拔与 FREG 恢复注册.
 //! 文件系统核心状态由 [`Egfs`] 实例持有, 核心不依赖全局单例.
 
-use super::dmu::HV_DMU_OBJ_ROOT;
-use super::egfs_core::Egfs;
-use super::egfs_data::{EgfsData, EgfsMode};
-use super::kernel_device::KernelBlockDevice;
-use super::portable::block::EgfsBlockDevice;
-use super::vdev::{EgfsVdevConfig, EgfsVdevState};
+use crate::functions::fs::egfs::dmu::HV_DMU_OBJ_ROOT;
+use crate::functions::fs::egfs::egfs_core::Egfs;
+use crate::functions::fs::egfs::egfs_data::{EgfsData, EgfsMode};
+use crate::functions::fs::egfs::kernel_device::KernelBlockDevice;
+use crate::functions::fs::egfs::portable::block::EgfsBlockDevice;
+use crate::functions::fs::egfs::vdev::{EgfsVdevConfig, EgfsVdevState};
 use crate::functions::sync::irq_lock::IrqSpinLock as Mutex;
 use crate::functions::sync::once::OnceCell;
 use alloc::sync::Arc;
@@ -322,7 +322,9 @@ impl EgfsService {
         if last_ok > part_start {
             (u64::from(last_ok) - u64::from(part_start)) * 512
         } else {
-            super::vdev::EgfsVdev::probe_disk_size(&KernelBlockDevice::new(drive_id))
+            crate::functions::fs::egfs::vdev::EgfsVdev::probe_disk_size(&KernelBlockDevice::new(
+                drive_id,
+            ))
         }
     }
 
