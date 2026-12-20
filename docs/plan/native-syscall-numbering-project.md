@@ -92,9 +92,9 @@
   - 状态：[X]
 
 - **NS-1：`edgine-abi` 拆分为双架构原生编号表**
-  - 描述：将 `src/rust/edgine-abi/src/linux_syscall.rs` 拆成按架构组织的原生编号模块（x86_64/aarch64）与共享私有号模块；双架构原始表都可在 host 测试直接校验，当前目标架构通过 `cfg` 导出可用常量；删除 `canonical_to_aarch64` 与 `aarch64_to_canonical`。
-  - 方案：每架构常量对照 Linux UAPI 头文件核对并由 host 测试锁定关键编号；保留 `PRIVATE_BASE` / `PRIVATE_END` 与 EG/SGEG 私有号原值，`PRIVATE_LEGACY_BASE` 只标记停用不再生成映射；更新 `syscall_abi_boundary_test.rs` 为原生表与私有号跨架构同号测试。
-  - 状态：[]
+  - 描述：将 `src/rust/edgine-abi/src/linux_syscall.rs` 拆成按架构组织的原生编号模块（`linux_syscall/x86_64.rs` 228 项、`linux_syscall/aarch64.rs` 197 项，补 `msync` 26/227）与共享私有号模块（`private.rs` 72 项）；双架构原始表都可在 host 测试直接校验，当前目标架构通过 `cfg` 导出可用常量。旧双向翻译函数移入 `compat` 过渡壳暂留，待 NS-2/NS-3 迁移调用点后删除（保证每包独立可构建）。
+  - 方案：每架构常量对照 Linux UAPI 头文件核对并由 host 测试锁定关键编号；保留 `PRIVATE_BASE` / `PRIVATE_END` 与 EG/SGEG 私有号原值，`PRIVATE_LEGACY_BASE` 标记停用不再生成新映射；`syscall_abi_boundary_test.rs` 改为原生表与私有号跨架构同号测试（5 项全部通过）。
+  - 状态：[X]
 
 - **NS-2：内核入口与共享分发切换**
   - 描述：aarch64 `svc_handler` 直接使用 `frame.x8` 原生号；x86_64 入口继续使用原生 `rax`；`privileged/syscall/types.rs` 按目标架构引用 `edgine-abi` 原生常量；`functions/syscall/dispatch.rs` 及 privileged 回退分支共享同一源码。

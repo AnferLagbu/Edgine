@@ -1,18 +1,14 @@
-//! Linux syscall ABI 的架构边界翻译表。
+//! 过渡期 syscall 编号兼容翻译壳（NS-1 暂留，NS-2/NS-3 调用点迁完后删除）。
 //!
-//! 内部实现统一使用 `x86_64 Linux` 编号（`canonical`）；x86_64 入口恒等，
+//! 内部实现统一使用 `x86_64 Linux` 编号（`canonical`）；`x86_64` 入口恒等，
 //! aarch64 入口把 Linux aarch64 公开号翻译成 canonical，用户态门反向翻译。
-//! aarch64 没有对应号的 x86_64 遗留 syscall（open/stat/poll 等）走高位私有
+//! aarch64 没有对应号的 `x86_64` 遗留 syscall（open/stat/poll 等）走高位私有
 //! legacy 段，不占用任何 Linux 公开号。
 
-/// 私有 syscall 基址：所有 EG/SGEG 私有号 = 本基址 + 旧私有编号。
-pub const PRIVATE_BASE: u64 = 0x4000_0000;
+use super::{PRIVATE_BASE, PRIVATE_END};
 
-/// aarch64 无对应 Linux 号的遗留 syscall 段基址。
+/// aarch64 无对应 Linux 号的遗留 syscall 段基址（已停用，不再生成新映射）。
 pub const PRIVATE_LEGACY_BASE: u64 = PRIVATE_BASE + 0x1000;
-
-/// 私有段上界（不含）：覆盖 EG 500–899 与 legacy 段。
-pub const PRIVATE_END: u64 = PRIVATE_BASE + 0x2000;
 
 /// 未识别编号哨兵。
 pub const UNKNOWN: u64 = u64::MAX;
