@@ -120,12 +120,9 @@ pub unsafe extern "C" fn syscall_dispatch_from_frame(frame: *mut InterruptFrame)
             }
         }
 
-        // rt_sigreturn 特殊处理: 需要直接修改 frame, 不走正常 dispatch
-        // Linux x86_64 编号 15 / aarch64 编号 139
-        #[cfg(target_arch = "x86_64")]
+        // rt_sigreturn 特殊处理: 需要直接修改 frame, 不走正常 dispatch.
+        // 两架构各自使用本架构原生常量 (x86_64 15 / aarch64 139).
         let is_rt_sigreturn = syscall_num == crate::privileged::syscall::types::SYS_RT_SIGRETURN;
-        #[cfg(target_arch = "aarch64")]
-        let is_rt_sigreturn = syscall_num == 139;
 
         if is_rt_sigreturn {
             // A-10: 恢复流程收敛到 `restore_user_signal_frame` (与 aarch64 共用).
@@ -200,7 +197,8 @@ pub unsafe extern "C" fn syscall_dispatch(
 }
 
 fn syscall_dispatch_impl(num: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64) -> i64 {
-    // 直接 Linux ABI: syscall 编号直接使用 Linux 标准编号, 无需翻译
+    // 架构原生 Linux ABI: `num` 已是目标架构原生编号 (或双架构同号私有号),
+    // seccomp/域门控与共享分发看到同一原生编号, 不做跨架构翻译.
 
     // C7: Seccomp 过滤检查 (在 dispatch 之前)
     let args = [a0, a1, a2, a3, a4, a5];

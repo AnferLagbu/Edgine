@@ -591,17 +591,15 @@ pub fn kpti_enter_user_trampoline_high() -> u64 {
 /// EL0 SVC 系统调用处理器。
 /// 从 EL0 通过 `svc #0` 进入。
 /// 入口遵循 Linux aarch64 ABI: `x8=syscall_num`, `x0-x5=args`, 返回 x0。
-/// 内核内部 canonical 编号统一为 x86_64 Linux 编号; 入口先经 `edgine-abi`
-/// 的边界表把公开 aarch64 号翻译为 canonical, 再进入统一分发。EG 私有调用
-/// 使用 `0x4000_0000` 高位段, 翻译层原样透传。
+/// 编号直接使用本架构原生 Linux 编号与 EG/SGEG 私有号, 不做跨架构翻译;
+/// 分发器按目标架构编译期常量匹配。
 // SAFETY: FFI 导出函数，通过 C ABI 与外部代码互操作
 #[unsafe(no_mangle)]
 pub extern "C" fn svc_handler(frame: &mut ExceptionFrame) -> u64 {
     // APS-05: 双核并发 EL0 观测 (有界诊断, 每核前若干次) —— EL0 syscall 入口.
     crate::privileged::syscall::observe_el0_syscall();
 
-    let public_nr = frame.x8;
-    let syscall_num = edgine_abi::linux_syscall::aarch64_to_canonical(public_nr);
+    let syscall_num = frame.x8;
 
     // KPTI-17 D1: 把 EL0 用户寄存器快照写入当前进程 Process.context.
     // aarch64 的 syscall 路径不经 `syscall_dispatch_from_frame` (x86_64 B05-55
@@ -614,9 +612,9 @@ pub extern "C" fn svc_handler(frame: &mut ExceptionFrame) -> u64 {
     }
 
     // rt_sigreturn 特殊处理: 需要直接修改 frame, 不走正常 dispatch.
-    // aarch64: Linux 公开号 139 (由 trampoline 以 `movz x8, #139` 发起);
-    // 经边界表翻译后 canonical 为 15, 与 x86_64 共用恢复流程.
-    if syscall_num == 15 {
+    // aarch64 原生号沿用 Linux UAPI 139 (由 trampoline 以 `movz x8, #139` 发起),
+    // 与共享恢复流程 `restore_user_signal_frame` 对接.
+    if syscall_num == crate::privileged::syscall::types::SYS_RT_SIGRETURN {
         // 用户栈信号帧不可读 (munmap/越界) 时按 SIGSEGV 终止线程组,
         // 不带着未恢复的帧返回用户态.
         if !crate::privileged::proc::restore_user_signal_frame(frame) {
@@ -634,7 +632,8 @@ pub extern "C" fn svc_handler(frame: &mut ExceptionFrame) -> u64 {
     let arg5 = frame.x5;
 
     // 调用通用 syscall 分发器 (syscall 模块已全局化); 未落入 Linux 公开区
-    // 或私有区的编号按 Linux 语义返回 ENOSYS, 不进入私有分发.
+    // 或私有区的编号按 Linux 语义返回 ENOSYS. `x8` 原生号原样进入 seccomp/
+    // 域门控与共享分发, 观测面看到的是用户真实发出的编号.
     let result = if crate::privileged::syscall::types::is_linux_nr(syscall_num)
         || crate::privileged::syscall::types::is_private_nr(syscall_num)
     {

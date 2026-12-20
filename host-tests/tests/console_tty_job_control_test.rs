@@ -221,8 +221,13 @@ fn userlib_getpgid_matches_kernel_syscall_number() {
     let kernel_no = slice_between(&kernel, "pub const SYS_GETPGID: u64 =", ";");
     assert_eq!(
         norm(lib_no),
+        "pubconstSYS_GETPGID:u64=121",
+        "userlib 的 SYS_GETPGID 必须是 x86_64 原生号 121 (NS-3 前仍为 canonical 常量)"
+    );
+    assert_eq!(
         norm(kernel_no),
-        "userlib 与内核的 SYS_GETPGID 号必须一致"
+        "pubconstSYS_GETPGID:u64=edgine_abi::linux_syscall::SYS_GETPGID",
+        "内核 SYS_GETPGID 必须取自目标架构原生编号表"
     );
     assert!(
         has(&lib, "pub fn setpgid(pid: i32, "),

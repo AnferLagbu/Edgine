@@ -97,9 +97,9 @@
   - 状态：[X]
 
 - **NS-2：内核入口与共享分发切换**
-  - 描述：aarch64 `svc_handler` 直接使用 `frame.x8` 原生号；x86_64 入口继续使用原生 `rax`；`privileged/syscall/types.rs` 按目标架构引用 `edgine-abi` 原生常量；`functions/syscall/dispatch.rs` 及 privileged 回退分支共享同一源码。
-  - 方案：私有段先分流到共享私有分发；`rt_sigreturn` 使用各架构原生常量（x86_64 15 / aarch64 139）；seccomp、域门控与观测点读取原生号；x86_64 遗留 syscall 分支用 `#[cfg(target_arch = "x86_64")]` 门控，共享 handler 不被复制。核验 `clone` 等参数顺序差异在既有架构适配层保持正确。
-  - 状态：[]
+  - 描述：aarch64 `svc_handler` 直接使用 `frame.x8` 原生号；x86_64 入口继续使用原生 `rax`；`privileged/syscall/types.rs` 197 个双架构公共常量改为引用 `edgine-abi::linux_syscall` 目标架构原生表；`functions/syscall/dispatch.rs` 及 privileged 回退分支共享同一源码。为保持每包独立可运行，31 个 x86_64 独有遗留号在 aarch64 侧过渡期经 `compat::x86_legacy` 落入 legacy 段，待 NS-3 迁移旧用户库封装时一并 `cfg` 门控并删除。
+  - 方案：私有段先分流到共享私有分发；`rt_sigreturn` 使用各架构原生常量（x86_64 15 / aarch64 139）；seccomp、域门控与观测点读取入口原始原生号；`compat` 翻译表补齐 `msync 26↔227`；同步 `thread_group_k07a_test`、`console_tty_job_control_test`、`mmap_msync_contract_test` 的源码锁断言。核验 `clone` 等参数顺序差异在既有架构适配层保持正确。
+  - 状态：[X]
 
 - **NS-3：aarch64 用户库去翻译与 legacy 封装迁移**
   - 描述：`src/user/lib/src/sys.rs` 删除 `abi_nr` 与所有 `canonical_to_aarch64` 调用，直接引用目标架构原生常量；对外 `open/stat/poll/fork/dup2/access/pipe/rename/mkdir/rmdir/unlink/getdents` 等高层封装在 aarch64 改为组合原生 `*at`/`ppoll`/`clone`/`dup3` 等 syscall。

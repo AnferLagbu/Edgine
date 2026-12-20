@@ -140,8 +140,8 @@ fn k07a_thread_abi_single_source_is_reexported_by_kernel() {
         "SYS_TGKILL",
     ] {
         assert!(
-            types.contains(&format!("edgine_abi::thread::{name}")),
-            "privileged::syscall::types 的 {name} 未取自 edgine_abi::thread"
+            types.contains(&format!("edgine_abi::linux_syscall::{name}")),
+            "privileged::syscall::types 的 {name} 未取自 edgine_abi::linux_syscall 原生表"
         );
     }
 

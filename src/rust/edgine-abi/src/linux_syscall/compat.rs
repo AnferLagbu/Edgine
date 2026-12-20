@@ -10,6 +10,21 @@ use super::{PRIVATE_BASE, PRIVATE_END};
 /// aarch64 无对应 Linux 号的遗留 syscall 段基址（已停用，不再生成新映射）。
 pub const PRIVATE_LEGACY_BASE: u64 = PRIVATE_BASE + 0x1000;
 
+/// 过渡期：`x86_64` 独有遗留号在 aarch64 侧暂以停用 legacy 段承载。
+///
+/// 仅用于尚未迁移的用户库封装与内核常量；NS-3 迁完调用点后删除。
+#[must_use]
+pub const fn x86_legacy(nr: u64) -> u64 {
+    #[cfg(target_arch = "x86_64")]
+    {
+        nr
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        PRIVATE_LEGACY_BASE + nr
+    }
+}
+
 /// 未识别编号哨兵。
 pub const UNKNOWN: u64 = u64::MAX;
 
@@ -62,6 +77,7 @@ const fn canonical_to_aarch64_low(nr: u64) -> u64 {
         20 => 66,  // SYS_WRITEV
         24 => 124, // SYS_SCHED_YIELD
         25 => 216, // SYS_MREMAP
+        26 => 227, // SYS_MSYNC
         27 => 232, // SYS_MINCORE
         28 => 233, // SYS_MADVISE
         32 => 23,  // SYS_DUP
@@ -431,6 +447,7 @@ const fn aarch64_to_canonical_upper(nr: u64) -> u64 {
     match nr {
         222 => 9,   // SYS_MMAP
         226 => 10,  // SYS_MPROTECT
+        227 => 26,  // SYS_MSYNC
         215 => 11,  // SYS_MUNMAP
         214 => 12,  // SYS_BRK
         216 => 25,  // SYS_MREMAP

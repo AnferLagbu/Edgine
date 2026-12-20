@@ -17,8 +17,9 @@ pub mod wait_core;
 ///   0-499            : Linux 公开编号 (按各架构 Linux UAPI 使用; 0-466 已分配)
 ///   `0x4000_0000` 起 : EG/SGEG 私有 (旧 400-899 整体平移, 含 aarch64 遗留兼容段)
 ///
-/// 内核内 canonical 统一为 `x86_64 Linux` 编号; aarch64 入口/用户库门经
-/// `edgine-abi::linux_syscall` 边界表翻译. 私有号不再占用任何 Linux 公开号.
+/// 内核直接使用目标架构原生 Linux 编号: `types.rs` 从 `edgine-abi::linux_syscall`
+/// 按 `cfg(target_arch)` 导出本架构常量, aarch64 入口原样透传 `x8`. 私有号双架构
+/// 同号, 不再占用任何 Linux 公开号.
 ///
 /// # 双层分发契约 (B09-18, docs/plan/archive/syscall-dispatch-cleanup.md)
 ///

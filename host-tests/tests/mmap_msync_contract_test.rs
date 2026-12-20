@@ -88,9 +88,11 @@ fn anonymous_map_shared_binds_a_shared_object() {
 fn msync_number_flags_and_dispatch_are_aligned() {
     let types = code_only(&read(TYPES));
     assert!(
-        types.contains("pub const SYS_MSYNC: u64 = 26;"),
-        "SYS_MSYNC 必须是 Linux 编号 26"
+        types.contains("pub const SYS_MSYNC: u64 = edgine_abi::linux_syscall::SYS_MSYNC;"),
+        "SYS_MSYNC 必须取自目标架构原生编号表"
     );
+    assert_eq!(edgine_abi::linux_syscall::x86_64::SYS_MSYNC, 26);
+    assert_eq!(edgine_abi::linux_syscall::aarch64::SYS_MSYNC, 227);
 
     let mmap = code_only(&read(MMAP));
     for expected in [
