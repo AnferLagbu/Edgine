@@ -51,46 +51,32 @@ pub use edgine_abi::egdf::{
 // POSIX syscall 编号 — 与内核 syscall/types.rs 对应
 // ============================================================
 
-// 文件 I/O
-pub const SYS_READ: u64 = 0;
-pub const SYS_WRITE: u64 = 1;
-pub const SYS_OPEN: u64 = 2;
-pub const SYS_CLOSE: u64 = 3;
-pub const SYS_FCNTL: u64 = 72;
-pub const SYS_IOCTL: u64 = 16;
-pub const SYS_STAT: u64 = 4;
-pub const SYS_FSTAT: u64 = 5;
-pub const SYS_LSEEK: u64 = 8;
-pub const SYS_ACCESS: u64 = 21;
-pub const SYS_PIPE: u64 = 22;
-pub const SYS_DUP: u64 = 32;
-pub const SYS_DUP2: u64 = 33;
-pub const SYS_GETPID: u64 = 39;
-pub const SYS_FORK: u64 = 57;
-pub const SYS_EXECVE: u64 = 59;
-pub const SYS_EXIT: u64 = 60;
-pub const SYS_WAIT4: u64 = 61;
-pub const SYS_UNAME: u64 = 63;
-pub const SYS_GETDENTS: u64 = 78;
-pub const SYS_GETCWD: u64 = 79;
-pub const SYS_CHDIR: u64 = 80;
-pub const SYS_RENAME: u64 = 82;
-pub const SYS_MKDIR: u64 = 83;
-pub const SYS_RMDIR: u64 = 84;
-pub const SYS_UNLINK: u64 = 87;
-/// `SYS_SYSINFO` — 系统整体信息 (内存/uptime/进程数).
-pub const SYS_SYSINFO: u64 = 99;
-pub const SYS_GETUID: u64 = 102;
-pub const SYS_GETGID: u64 = 104;
-pub const SYS_GETEUID: u64 = 107;
-pub const SYS_GETEGID: u64 = 108;
-pub const SYS_GETPPID: u64 = 110;
-pub const SYS_PIVOT_ROOT: u64 = 155;
-pub const SYS_CHROOT: u64 = 161;
-pub const SYS_SYNC: u64 = 162;
-pub const SYS_MOUNT: u64 = 165;
-pub const SYS_TIMERFD_CREATE: u64 = 283;
-pub const SYS_TIMERFD_SETTIME: u64 = 286;
+// POSIX syscall 编号 — 单一权威源 `edgine-abi::linux_syscall` 的目标架构原生表.
+// 双架构共有的公开 syscall 直接重导出原生常量；x86_64 独有的遗留号只在该架构导出.
+pub use edgine_abi::linux_syscall::{
+    SYS_ACCEPT, SYS_BIND, SYS_CHDIR, SYS_CHROOT, SYS_CLOCK_GETTIME, SYS_CLONE, SYS_CLOSE,
+    SYS_CONNECT, SYS_DUP, SYS_DUP3, SYS_EPOLL_CREATE1, SYS_EPOLL_CTL, SYS_EPOLL_PWAIT, SYS_EXECVE,
+    SYS_EXIT, SYS_EXIT_GROUP, SYS_FACCESSAT, SYS_FCHMOD, SYS_FCHMODAT, SYS_FCNTL, SYS_FSTAT,
+    SYS_FSYNC, SYS_FTRUNCATE, SYS_FUTEX, SYS_GETCWD, SYS_GETDENTS64, SYS_GETEGID, SYS_GETEUID,
+    SYS_GETGID, SYS_GETPEERNAME, SYS_GETPGID, SYS_GETPID, SYS_GETPPID, SYS_GETRANDOM,
+    SYS_GETRUSAGE, SYS_GETSOCKNAME, SYS_GETSOCKOPT, SYS_GETTID, SYS_GETUID, SYS_IOCTL, SYS_KILL,
+    SYS_LINKAT, SYS_LISTEN, SYS_LSEEK, SYS_MKDIRAT, SYS_MMAP, SYS_MOUNT, SYS_MSYNC, SYS_MUNMAP,
+    SYS_NANOSLEEP, SYS_NEWFSTATAT, SYS_OPENAT, SYS_PIPE2, SYS_PIVOT_ROOT, SYS_PPOLL, SYS_PREAD64,
+    SYS_PSELECT6, SYS_PWRITE64, SYS_READ, SYS_READLINKAT, SYS_RECVFROM, SYS_RECVMSG, SYS_RENAMEAT,
+    SYS_RT_SIGACTION, SYS_RT_SIGPROCMASK, SYS_SCHED_YIELD, SYS_SENDMSG, SYS_SENDTO,
+    SYS_SET_TID_ADDRESS, SYS_SETPGID, SYS_SETSID, SYS_SETSOCKOPT, SYS_SHUTDOWN, SYS_SOCKET,
+    SYS_SYMLINKAT, SYS_SYNC, SYS_SYSINFO, SYS_TGKILL, SYS_TIMERFD_CREATE, SYS_TIMERFD_SETTIME,
+    SYS_TRUNCATE, SYS_UMASK, SYS_UMOUNT2, SYS_UNAME, SYS_UNLINKAT, SYS_UTIMENSAT, SYS_WAIT4,
+    SYS_WRITE,
+};
+
+/// `x86_64` 独有遗留 syscall — 仅 x86_64 分支引用；aarch64 以 `*at`/`ppoll`/`clone` 等替代.
+#[cfg(target_arch = "x86_64")]
+pub use edgine_abi::linux_syscall::x86_64::{
+    SYS_ACCESS, SYS_ARCH_PRCTL, SYS_CHMOD, SYS_DUP2, SYS_EPOLL_WAIT, SYS_FORK, SYS_GETDENTS,
+    SYS_LINK, SYS_LSTAT, SYS_MKDIR, SYS_OPEN, SYS_PIPE, SYS_POLL, SYS_READLINK, SYS_RENAME,
+    SYS_RMDIR, SYS_SELECT, SYS_STAT, SYS_SYMLINK, SYS_UNLINK,
+};
 
 // Edgine 私有 syscall (旧 SGEG 400-499, 已平移到 0x4000_0000 高位段)
 pub const SYS_SGEG_LOGIN: u64 = edgine_abi::linux_syscall::PRIVATE_BASE + 400;
@@ -270,15 +256,8 @@ unsafe fn sys6(num: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u64) -
 }
 
 #[cfg(target_arch = "aarch64")]
-#[inline]
-fn abi_nr(canonical: u64) -> u64 {
-    edgine_abi::linux_syscall::canonical_to_aarch64(canonical)
-}
-
-#[cfg(target_arch = "aarch64")]
 unsafe fn sys0(num: u64) -> i64 {
     let ret: i64;
-    let num = abi_nr(num);
     // SAFETY: 门 G (见模块级"unsafe 依据单源"): Linux aarch64 约定 x8 载编号,
     // 无参数寄存器; svc #0 不破坏通用寄存器, 内核只把结果写回帧 x0.
     unsafe { asm!("svc #0", in("x8") num, lateout("x0") ret) };
@@ -287,7 +266,6 @@ unsafe fn sys0(num: u64) -> i64 {
 #[cfg(target_arch = "aarch64")]
 unsafe fn sys1(num: u64, a1: u64) -> i64 {
     let ret: i64;
-    let num = abi_nr(num);
     // SAFETY: 门 G: x8=编号, x0=a1, 与 Linux aarch64 入口一致; 门只搬运值
     // 不访存, a1 若为指针则其有效性由包装层承担 (分类见模块级说明).
     unsafe { asm!("svc #0", in("x8") num, inlateout("x0") a1 => ret) };
@@ -296,7 +274,6 @@ unsafe fn sys1(num: u64, a1: u64) -> i64 {
 #[cfg(target_arch = "aarch64")]
 unsafe fn sys2(num: u64, a1: u64, a2: u64) -> i64 {
     let ret: i64;
-    let num = abi_nr(num);
     // SAFETY: 门 G: x8=编号, x0/x1=a1/a2; 门只搬运值不访存, 指针参数的有效性
     // 由包装层按分类承担 (见模块级说明).
     unsafe { asm!("svc #0", in("x8") num, inlateout("x0") a1 => ret, in("x1") a2) };
@@ -305,7 +282,6 @@ unsafe fn sys2(num: u64, a1: u64, a2: u64) -> i64 {
 #[cfg(target_arch = "aarch64")]
 unsafe fn sys3(num: u64, a1: u64, a2: u64, a3: u64) -> i64 {
     let ret: i64;
-    let num = abi_nr(num);
     // SAFETY: 门 G: x8=编号, x0/x1/x2=a1/a2/a3; 门只搬运值不访存, 指针参数的
     // 有效性由包装层按分类承担 (见模块级说明).
     unsafe {
@@ -316,7 +292,6 @@ unsafe fn sys3(num: u64, a1: u64, a2: u64, a3: u64) -> i64 {
 #[cfg(target_arch = "aarch64")]
 unsafe fn sys4(num: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> i64 {
     let ret: i64;
-    let num = abi_nr(num);
     // SAFETY: 门 G: x8=编号, x0..x3=a1..a4; 门只搬运值不访存, 指针参数的
     // 有效性由包装层按分类承担 (见模块级说明).
     unsafe {
@@ -327,7 +302,6 @@ unsafe fn sys4(num: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> i64 {
 #[cfg(target_arch = "aarch64")]
 unsafe fn sys5(num: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64) -> i64 {
     let ret: i64;
-    let num = abi_nr(num);
     // SAFETY: 门 G: x8=编号, x0..x4=a1..a5; 门只搬运值不访存, 指针参数的有效性
     // 由包装层按分类承担 (见模块级说明).
     unsafe {
@@ -338,7 +312,6 @@ unsafe fn sys5(num: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64) -> i64 {
 #[cfg(target_arch = "aarch64")]
 unsafe fn sys6(num: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u64) -> i64 {
     let ret: i64;
-    let num = abi_nr(num);
     // SAFETY: 门 G: x8=编号, x0..x5=a1..a6 (六参全显式布置); 门只搬运值不访存,
     // 指针参数的有效性由包装层承担 (见模块级说明).
     unsafe {
@@ -351,54 +324,11 @@ unsafe fn sys6(num: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u64) -
 // 用户态 TLS 基址 (arch_prctl) — 常量单一权威源 `edgine-abi`
 // ============================================================
 
-pub use edgine_abi::arch_prctl::{ARCH_GET_FS, ARCH_SET_FS, SYS_ARCH_PRCTL};
+pub use edgine_abi::arch_prctl::{ARCH_GET_FS, ARCH_SET_FS};
 
 // ============================================================
 // 新增 POSIX syscall wrapper
 // ============================================================
-
-pub const SYS_TRUNCATE: u64 = 76;
-
-pub const SYS_FTRUNCATE: u64 = 77;
-
-pub const SYS_FSYNC: u64 = 170;
-
-pub const SYS_GETPGID: u64 = 121;
-
-pub const SYS_SETPGID: u64 = 109;
-
-pub const SYS_SETSID: u64 = 112;
-
-pub const SYS_NANOSLEEP: u64 = 35;
-
-pub const SYS_RT_SIGACTION: u64 = 13;
-
-pub const SYS_RT_SIGPROCMASK: u64 = 14;
-
-pub const SYS_UMASK: u64 = 95;
-
-pub const SYS_CLOCK_GETTIME: u64 = 228;
-
-// WASI P2 需要、但既有用户库尚未包过的 Linux 号位 (与内核 types.rs 同源)
-pub const SYS_LSTAT: u64 = 6;
-
-pub const SYS_PREAD64: u64 = 17;
-
-pub const SYS_PWRITE64: u64 = 18;
-
-pub const SYS_LINK: u64 = 86;
-
-pub const SYS_CHMOD: u64 = 90;
-
-pub const SYS_FCHMOD: u64 = 91;
-
-pub const SYS_SYMLINK: u64 = 88;
-
-pub const SYS_READLINK: u64 = 89;
-
-pub const SYS_UTIMENSAT: u64 = 280;
-
-pub const SYS_GETRANDOM: u64 = 318;
 
 /// POSIX 时钟 ID: 自启动单调时钟 (只读) — 与内核 `functions::timer::clock` 同值.
 pub const CLOCK_REALTIME: i32 = 0;
@@ -409,8 +339,7 @@ pub const CLOCK_MONOTONIC: i32 = 1;
 pub use edgine_abi::thread::{
     CLONE_CHILD_CLEARTID, CLONE_CHILD_SETTID, CLONE_FILES, CLONE_FS, CLONE_PARENT_SETTID,
     CLONE_SETTLS, CLONE_SIGHAND, CLONE_THREAD, CLONE_VM, FUTEX_PRIVATE_FLAG, FUTEX_REQUEUE,
-    FUTEX_WAIT, FUTEX_WAIT_BITSET, FUTEX_WAKE, FUTEX_WAKE_BITSET, SYS_CLONE, SYS_EXIT_GROUP,
-    SYS_FUTEX, SYS_GETTID, SYS_KILL, SYS_SET_TID_ADDRESS, SYS_TGKILL,
+    FUTEX_WAIT, FUTEX_WAIT_BITSET, FUTEX_WAKE, FUTEX_WAKE_BITSET,
 };
 
 // wasm 运行时私有 syscall 段 (766-779) 已随 P4 退役删除: wasm 进程一律经
@@ -459,36 +388,6 @@ pub struct FbInfo {
 // ============================================================
 // 网络 socket syscall 常量 — 与内核 syscall/types.rs 对应
 // ============================================================
-
-pub const SYS_SOCKET: u64 = 41;
-
-pub const SYS_CONNECT: u64 = 42;
-
-pub const SYS_ACCEPT: u64 = 43;
-
-pub const SYS_SENDTO: u64 = 44;
-
-pub const SYS_RECVFROM: u64 = 45;
-
-pub const SYS_SENDMSG: u64 = 46;
-
-pub const SYS_RECVMSG: u64 = 47;
-
-pub const SYS_SHUTDOWN: u64 = 48;
-
-pub const SYS_BIND: u64 = 49;
-
-pub const SYS_LISTEN: u64 = 50;
-
-pub const SYS_GETSOCKNAME: u64 = 51;
-
-pub const SYS_GETPEERNAME: u64 = 52;
-
-pub const SYS_SETSOCKOPT: u64 = 54;
-
-pub const SYS_GETSOCKOPT: u64 = 55;
-
-pub const SYS_GETRUSAGE: u64 = 98;
 
 // 地址族
 pub const AF_INET: i32 = 2;
@@ -636,8 +535,6 @@ pub const O_NONBLOCK: i32 = 0o4000;
 // poll 多路复用 (D8b 接线: 用户态 poll 经内核 Smoltcp 路由取真实 socket revents)
 // ============================================================
 
-pub const SYS_POLL: u64 = 7;
-
 /// `struct pollfd` (Linux ABI): fd + 请求事件 + 返回事件, 定长 8 字节.
 #[repr(C)]
 pub struct PollFd {
@@ -649,21 +546,6 @@ pub struct PollFd {
 // ============================================================
 // select / pselect6 / epoll — 事件等待封装 (LC-0-c/d)
 // ============================================================
-
-/// `select` 的 syscall 编号 (canonical x86_64; aarch64 门自动映射).
-pub const SYS_SELECT: u64 = 23;
-
-/// `pselect6` 的 syscall 编号.
-pub const SYS_PSELECT6: u64 = 270;
-
-/// `epoll_create1` 的 syscall 编号.
-pub const SYS_EPOLL_CREATE1: u64 = 291;
-
-/// `epoll_ctl` 的 syscall 编号.
-pub const SYS_EPOLL_CTL: u64 = 233;
-
-/// `epoll_wait` 的 syscall 编号.
-pub const SYS_EPOLL_WAIT: u64 = 232;
 
 /// `struct timeval` — `select` 超时 (LP64 两个 64 位字段).
 #[repr(C)]
@@ -707,12 +589,6 @@ pub type ThreadEntry = unsafe extern "C" fn(arg: u64);
 // ============================================================
 // 内存映射 (mmap/munmap — POSIX 编号 9/11, 与内核 dispatch_mm 对齐)
 // ============================================================
-
-pub const SYS_MMAP: u64 = 9;
-
-pub const SYS_MUNMAP: u64 = 11;
-
-pub const SYS_MSYNC: u64 = 26;
 
 // msync 标志 (Linux asm-generic 值域)
 pub const MS_ASYNC: i32 = 0x01;

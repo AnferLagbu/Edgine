@@ -55,6 +55,9 @@ pub const SYS_IOCTL: u64 = 29;
 /// `SYS_FLOCK` — Linux aarch64 原生系统调用号.
 pub const SYS_FLOCK: u64 = 32;
 
+/// `SYS_MKDIRAT` — Linux aarch64 原生系统调用号.
+pub const SYS_MKDIRAT: u64 = 34;
+
 /// `SYS_UNLINKAT` — Linux aarch64 原生系统调用号.
 pub const SYS_UNLINKAT: u64 = 35;
 

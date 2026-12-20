@@ -659,6 +659,10 @@ pub extern "C" fn vfs_readdir_internal(fd: u32, entry: *mut VfsDirEntry) -> i32 
 /// `d_ino(8) + d_off(8) + d_reclen(2) + d_type(1) + NUL 结尾名称`，
 /// 每条记录 8 字节对齐，并在 `count` 用尽时返回已写字节数。
 ///
+/// 每次调用只返回一条记录：Linux ABI 允许 getdents 返回少于缓冲容量的
+/// 部分结果，Edgine 用户库 `fs_readdir` 以单条结构封装且不保存跨调用残余
+/// 缓冲，依赖此约定避免丢弃同批次其余记录；外部 musl/glibc 本就循环读取。
+///
 /// `d_ino` 取自 `Inode::readdir` 返回的节点号；无稳定节点号的文件系统
 /// 按 trait 约定返回 0，此时等价于 Linux 的“未知 inode”。游标也由
 /// `Inode::readdir` 返回，VFS 不再假设固定结构步长。
@@ -675,73 +679,57 @@ pub fn vfs_readdir_linux(fd: u32, buf_ptr: u64, count: u64) -> i64 {
         return EBADF;
     };
     let capacity = usize::try_from(count).unwrap_or(usize::MAX);
-    let mut written = 0usize;
-
-    loop {
-        // 缓冲放不下当前记录时不能推进目录偏移，否则该条会被永久跳过。
-        let mut buffer_full = false;
-        let mut record_too_long = false;
-        let item = OPEN_FILE_TABLE
-            .with_file(handle_id, |open_file| {
-                let offset = open_file.get_offset();
-                let inode = open_file.as_inode()?;
-                match inode.readdir(offset) {
-                    Ok((name, file_type, node, next_offset)) if next_offset != 0 => {
-                        let reclen = (19 + name.len() + 1 + 7) & !7;
-                        if reclen > MAX_RECORD {
-                            record_too_long = true;
-                            return None;
-                        }
-                        if written + reclen > capacity {
-                            buffer_full = true;
-                            return None;
-                        }
-                        open_file.set_offset(next_offset);
-                        Some((name, file_type, node, next_offset, reclen))
+    let mut buffer_full = false;
+    let mut record_too_long = false;
+    let item = OPEN_FILE_TABLE
+        .with_file(handle_id, |open_file| {
+            let offset = open_file.get_offset();
+            let inode = open_file.as_inode()?;
+            match inode.readdir(offset) {
+                Ok((name, file_type, node, next_offset)) if next_offset != 0 => {
+                    let reclen = (19 + name.len() + 1 + 7) & !7;
+                    if reclen > MAX_RECORD {
+                        record_too_long = true;
+                        return None;
                     }
-                    _ => None,
+                    // 缓冲放不下当前记录时不能推进目录偏移，否则该条会被永久跳过。
+                    if reclen > capacity {
+                        buffer_full = true;
+                        return None;
+                    }
+                    open_file.set_offset(next_offset);
+                    Some((name, file_type, node, next_offset, reclen))
                 }
-            })
-            .flatten();
-        if record_too_long {
-            return EINVAL;
-        }
-        if buffer_full {
-            if written == 0 {
-                return EINVAL;
+                _ => None,
             }
-            break;
-        }
-        let Some((name, file_type, node, next_offset, reclen)) = item else {
-            break;
-        };
-
-        let name_len = name.len();
-
-        let mut record = [0u8; MAX_RECORD];
-        record[0..8].copy_from_slice(&u64::from(node).to_ne_bytes());
-        record[8..16]
-            .copy_from_slice(&i64::try_from(next_offset).unwrap_or(i64::MAX).to_ne_bytes());
-        record[16..18].copy_from_slice(&u16::try_from(reclen).unwrap_or(u16::MAX).to_ne_bytes());
-        record[18] = match file_type {
-            VfsFileType::Dir => 4,
-            VfsFileType::Dev => 2,
-            VfsFileType::Symlink => 10,
-            VfsFileType::File => 8,
-        };
-        record[19..19 + name_len].copy_from_slice(name.as_bytes());
-        record[19 + name_len] = 0;
-
-        let Some(dst) = buf_ptr.checked_add(written as u64) else {
-            return EFAULT;
-        };
-        if copy_to_user(dst, &record[..reclen], reclen).is_err() {
-            return EFAULT;
-        }
-        written += reclen;
+        })
+        .flatten();
+    if record_too_long || buffer_full {
+        return EINVAL;
     }
+    let Some((name, file_type, node, next_offset, reclen)) = item else {
+        return 0;
+    };
 
-    i64::try_from(written).unwrap_or(i64::MAX)
+    let name_len = name.len();
+    let mut record = [0u8; MAX_RECORD];
+    record[0..8].copy_from_slice(&u64::from(node).to_ne_bytes());
+    record[8..16].copy_from_slice(&i64::try_from(next_offset).unwrap_or(i64::MAX).to_ne_bytes());
+    record[16..18].copy_from_slice(&u16::try_from(reclen).unwrap_or(u16::MAX).to_ne_bytes());
+    record[18] = match file_type {
+        VfsFileType::Dir => 4,
+        VfsFileType::Dev => 2,
+        VfsFileType::Symlink => 10,
+        VfsFileType::File => 8,
+    };
+    record[19..19 + name_len].copy_from_slice(name.as_bytes());
+    record[19 + name_len] = 0;
+
+    if copy_to_user(buf_ptr, &record[..reclen], reclen).is_err() {
+        return EFAULT;
+    }
+    // 单条即返回（见函数 doc）；游标已推进到下一条.
+    i64::try_from(reclen).unwrap_or(i64::MAX)
 }
 
 // ============================================================================

@@ -131,7 +131,6 @@ pub unsafe fn clone_thread(
     arg: u64,
 ) -> i64 {
     let ret: i64;
-    let nr = super::abi_nr(SYS_CLONE);
     // SAFETY: Linux aarch64 ABI: 编号在 x8, 参数在 x0..x4; 子分支把 entry/arg
     // 搬到 x0/x1 后跳入 trampoline, 不回落到父路径. AAPCS64 要求 SP 16 字节
     // 对齐: child_stack 已由内核校验, 无需再调整.
@@ -144,7 +143,7 @@ pub unsafe fn clone_thread(
             "b {tramp}",
             "2:",
             tramp = sym thread_trampoline,
-            in("x8") nr,
+            in("x8") SYS_CLONE,
             inlateout("x0") flags => ret,
             in("x1") child_stack,
             in("x2") parent_tid as u64,

@@ -39,6 +39,7 @@ fn common_linux_numbers_match_each_arch_uapi() {
         ("prlimit64", x86::SYS_PRLIMIT64, arm::SYS_PRLIMIT64),
         ("rseq", x86::SYS_RSEQ, arm::SYS_RSEQ),
         ("msync", x86::SYS_MSYNC, arm::SYS_MSYNC),
+        ("mkdirat", x86::SYS_MKDIRAT, arm::SYS_MKDIRAT),
     ] {
         assert_eq!(
             (x86_nr, arm_nr),
@@ -71,6 +72,7 @@ const EXPECTED_COMMON: &[(&str, u64, u64)] = &[
     ("prlimit64", 302, 261),
     ("rseq", 334, 293),
     ("msync", 26, 227),
+    ("mkdirat", 258, 34),
 ];
 
 #[test]
@@ -155,4 +157,76 @@ fn target_arch_root_reexport_matches_raw_table() {
         assert_eq!(native::SYS_CLONE, arm::SYS_CLONE);
         assert_eq!(native::SYS_MSYNC, arm::SYS_MSYNC);
     }
+}
+
+#[test]
+fn ns3_userlib_uses_native_wrappers_without_canonical_translation() {
+    // NS-3: 用户库高层封装直接用目标架构原生号；遗留号由 *at/ppoll/clone 等组合.
+    let lib_mod = include_str!("../../src/user/lib/src/sys/mod.rs");
+    assert!(!lib_mod.contains("abi_nr"));
+    assert!(!lib_mod.contains("canonical_to_aarch64"));
+    assert!(!lib_mod.contains("pub const SYS_OPEN: u64"));
+    assert!(lib_mod.contains("pub use edgine_abi::linux_syscall::{"));
+
+    let fs = include_str!("../../src/user/lib/src/sys/fs.rs");
+    for native_wrapper in [
+        "SYS_OPENAT",
+        "SYS_NEWFSTATAT",
+        "SYS_MKDIRAT",
+        "SYS_UNLINKAT",
+        "SYS_RENAMEAT",
+        "SYS_LINKAT",
+        "SYS_SYMLINKAT",
+        "SYS_READLINKAT",
+        "SYS_FCHMODAT",
+        "SYS_GETDENTS64",
+        "SYS_UMOUNT2",
+        "AT_SYMLINK_NOFOLLOW",
+        "AT_REMOVEDIR",
+    ] {
+        assert!(fs.contains(native_wrapper), "fs.rs 缺少 {native_wrapper}");
+    }
+    assert!(fs.contains("SYS_FSYNC"), "fsync 必须引用原生表 SYS_FSYNC");
+
+    let process = include_str!("../../src/user/lib/src/sys/process.rs");
+    for token in [
+        "SYS_CLONE",
+        "SYS_DUP3",
+        "SYS_PIPE2",
+        "SYS_SCHED_YIELD",
+        "tpidr_el0",
+    ] {
+        assert!(process.contains(token), "process.rs 缺少 {token}");
+    }
+    assert!(!process.contains("sys0(24)"), "sched_yield 不得再硬编码 24");
+
+    let io = include_str!("../../src/user/lib/src/sys/io.rs");
+    for token in ["SYS_PPOLL", "SYS_PSELECT6", "SYS_EPOLL_PWAIT"] {
+        assert!(io.contains(token), "io.rs 缺少 {token}");
+    }
+    assert!(
+        io.contains("SYS_PPOLL") && io.contains("SYS_PSELECT6") && io.contains("SYS_EPOLL_PWAIT"),
+        "aarch64 poll/select/epoll_wait 必须组合 ppoll/pselect6/epoll_pwait"
+    );
+}
+
+#[test]
+fn ns3_kernel_legacy_dispatch_arms_are_x86_only() {
+    // x86-only 分发臂必须 cfg 隔离，且 x86 独有号不得再进入内核公共常量.
+    let types = include_str!("../../src/kernel/privileged/syscall/types.rs");
+    assert!(!types.contains("compat::x86_legacy"));
+    assert!(types.contains("pub const SYS_MKDIRAT: u64 = edgine_abi::linux_syscall::SYS_MKDIRAT;"));
+    let fs_dispatch = include_str!("../../src/kernel/functions/syscall/dispatch/fs.rs");
+    assert!(fs_dispatch.contains("SYS_MKDIRAT =>"));
+    assert!(fs_dispatch.contains("unlinkat_syscall("));
+    assert!(
+        fs_dispatch.contains(
+            "SYS_PIPE2 => as_ret(crate::functions::fs::io::pipe2_syscall(\n            a0,\n            crate::functions::intcast::low_i32_from_u64(a1),"
+        ),
+        "pipe2 的 flags 必须取自第 2 个参数 a1 (aarch64 用户库依赖)"
+    );
+    assert!(fs_dispatch.contains("#[cfg(target_arch = \"x86_64\")]\n        SYS_OPEN =>"));
+    let abi_mod = include_str!("../../src/rust/edgine-abi/src/linux_syscall/mod.rs");
+    assert!(!abi_mod.contains("compat"));
+    assert!(!abi_mod.contains("canonical_to_aarch64"));
 }

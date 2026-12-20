@@ -432,8 +432,13 @@ fn test_userlib_proc_exec_null_terminates_and_empty_is_null() {
     let code = code_only(&read_src(SYS_RS));
     assert_contains(
         &code,
-        "pub const SYS_CHROOT: u64 = 161;",
-        "chroot 编号与内核 syscall/types.rs 对齐",
+        "pub use edgine_abi::linux_syscall::{",
+        "userlib 必须从架构原生编号表重导出",
+    );
+    assert_contains(
+        &code,
+        "SYS_CHROOT,",
+        "chroot 编号与内核 syscall/types.rs 同源对齐",
     );
     let exec = fn_body(&code, "pub fn proc_exec(");
     let flat = norm(&exec);

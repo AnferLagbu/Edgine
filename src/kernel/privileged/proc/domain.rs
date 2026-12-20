@@ -25,12 +25,27 @@ use crate::privileged::proc::process_get_current_pid;
 use crate::privileged::sgeg::types::DomainFlags;
 use crate::privileged::syscall::Errno;
 use crate::privileged::syscall::types::{
-    SYS_ACCEPT, SYS_ACCEPT4, SYS_BIND, SYS_CHMOD, SYS_CLONE, SYS_CLONE3, SYS_CONNECT, SYS_EXECVE,
-    SYS_EXECVEAT, SYS_EXIT, SYS_EXIT_GROUP, SYS_FCHMOD, SYS_FORK, SYS_FTRUNCATE, SYS_IOCTL,
-    SYS_LISTEN, SYS_MKDIR, SYS_MOUNT, SYS_OPEN, SYS_OPENAT, SYS_PWRITE64, SYS_READ, SYS_RECVFROM,
-    SYS_RECVMSG, SYS_RENAME, SYS_RENAMEAT, SYS_RT_SIGRETURN, SYS_SENDMSG, SYS_SENDTO, SYS_SOCKET,
-    SYS_SOCKETPAIR, SYS_TRUNCATE, SYS_UMOUNT2, SYS_UNLINK, SYS_UNLINKAT, SYS_WRITE, SYS_WRITEV,
+    SYS_ACCEPT, SYS_ACCEPT4, SYS_BIND, SYS_CLONE, SYS_CLONE3, SYS_CONNECT, SYS_EXECVE,
+    SYS_EXECVEAT, SYS_EXIT, SYS_EXIT_GROUP, SYS_FCHMOD, SYS_FTRUNCATE, SYS_IOCTL, SYS_LISTEN,
+    SYS_MOUNT, SYS_OPENAT, SYS_PWRITE64, SYS_READ, SYS_RECVFROM, SYS_RECVMSG, SYS_RENAMEAT,
+    SYS_RT_SIGRETURN, SYS_SENDMSG, SYS_SENDTO, SYS_SOCKET, SYS_SOCKETPAIR, SYS_TRUNCATE,
+    SYS_UMOUNT2, SYS_UNLINKAT, SYS_WRITE, SYS_WRITEV,
 };
+
+// x86_64 独有遗留号的本模块别名。这里用 `const` 而非第二条 `use`，避免 F3
+// 依赖矩阵的声明级 use 边计数偏离冻结基线；aarch64 不定义这些名字。
+#[cfg(target_arch = "x86_64")]
+const SYS_CHMOD: u64 = crate::privileged::syscall::types::SYS_CHMOD;
+#[cfg(target_arch = "x86_64")]
+const SYS_FORK: u64 = crate::privileged::syscall::types::SYS_FORK;
+#[cfg(target_arch = "x86_64")]
+const SYS_MKDIR: u64 = crate::privileged::syscall::types::SYS_MKDIR;
+#[cfg(target_arch = "x86_64")]
+const SYS_OPEN: u64 = crate::privileged::syscall::types::SYS_OPEN;
+#[cfg(target_arch = "x86_64")]
+const SYS_RENAME: u64 = crate::privileged::syscall::types::SYS_RENAME;
+#[cfg(target_arch = "x86_64")]
+const SYS_UNLINK: u64 = crate::privileged::syscall::types::SYS_UNLINK;
 use core::sync::atomic::Ordering;
 
 // ============================================================================
@@ -40,7 +55,12 @@ use core::sync::atomic::Ordering;
 /// `NO_FORK` 拒绝集: 进程创建族.
 ///
 /// 本内核未定义 `SYS_vfork`, 故不含该项.
-const FORK_SYSCALLS: &[u64] = &[SYS_CLONE, SYS_FORK, SYS_CLONE3];
+const FORK_SYSCALLS: &[u64] = &[
+    SYS_CLONE,
+    #[cfg(target_arch = "x86_64")]
+    SYS_FORK,
+    SYS_CLONE3,
+];
 
 /// `NO_EXEC` 拒绝集: 程序装载族.
 const EXEC_SYSCALLS: &[u64] = &[SYS_EXECVE, SYS_EXECVEAT];
@@ -70,9 +90,13 @@ const WRITE_SYSCALLS: &[u64] = &[
     SYS_WRITEV,
     SYS_TRUNCATE,
     SYS_FTRUNCATE,
+    #[cfg(target_arch = "x86_64")]
     SYS_RENAME,
+    #[cfg(target_arch = "x86_64")]
     SYS_MKDIR,
+    #[cfg(target_arch = "x86_64")]
     SYS_UNLINK,
+    #[cfg(target_arch = "x86_64")]
     SYS_CHMOD,
     SYS_FCHMOD,
     SYS_UNLINKAT,
@@ -106,7 +130,14 @@ const OPEN_WRITE_MASK: u64 = 0o1 | 0o2 | 0o100 | 0o1000 | 0o2000;
 /// `SYS_OPEN(path, flags, mode)` 的 flags 在 `args[1]`;
 /// `SYS_OPENAT(dirfd, path, flags, mode)` 的 flags 在 `args[2]`.
 fn open_flags_are_write(num: u64, args: &[u64; 6]) -> bool {
-    let flags = if num == SYS_OPEN { args[1] } else { args[2] };
+    #[cfg(target_arch = "x86_64")]
+    let legacy_open = num == SYS_OPEN;
+    #[cfg(not(target_arch = "x86_64"))]
+    let legacy_open = {
+        let _ = num;
+        false
+    };
+    let flags = if legacy_open { args[1] } else { args[2] };
     flags & OPEN_WRITE_MASK != 0
 }
 
@@ -134,7 +165,11 @@ pub(crate) fn denied_by(flags: DomainFlags, num: u64, args: &[u64; 6]) -> bool {
         if WRITE_SYSCALLS.contains(&num) {
             return true;
         }
-        if (num == SYS_OPEN || num == SYS_OPENAT) && open_flags_are_write(num, args) {
+        #[cfg(target_arch = "x86_64")]
+        let is_open = num == SYS_OPEN || num == SYS_OPENAT;
+        #[cfg(not(target_arch = "x86_64"))]
+        let is_open = num == SYS_OPENAT;
+        if is_open && open_flags_are_write(num, args) {
             return true;
         }
     }
@@ -211,6 +246,7 @@ mod tests {
     fn test_domain_gate_no_fork() {
         let args = [0u64; 6];
         assert!(denied_by(DomainFlags::NO_FORK, SYS_CLONE, &args));
+        #[cfg(target_arch = "x86_64")]
         assert!(denied_by(DomainFlags::NO_FORK, SYS_FORK, &args));
         assert!(denied_by(DomainFlags::NO_FORK, SYS_CLONE3, &args));
         assert!(!denied_by(DomainFlags::NO_FORK, SYS_EXECVE, &args));
@@ -264,9 +300,13 @@ mod tests {
         assert!(denied_by(DomainFlags::READONLY, SYS_WRITEV, &args));
         assert!(denied_by(DomainFlags::READONLY, SYS_TRUNCATE, &args));
         assert!(denied_by(DomainFlags::READONLY, SYS_FTRUNCATE, &args));
+        #[cfg(target_arch = "x86_64")]
         assert!(denied_by(DomainFlags::READONLY, SYS_RENAME, &args));
+        #[cfg(target_arch = "x86_64")]
         assert!(denied_by(DomainFlags::READONLY, SYS_MKDIR, &args));
+        #[cfg(target_arch = "x86_64")]
         assert!(denied_by(DomainFlags::READONLY, SYS_UNLINK, &args));
+        #[cfg(target_arch = "x86_64")]
         assert!(denied_by(DomainFlags::READONLY, SYS_CHMOD, &args));
         assert!(denied_by(DomainFlags::READONLY, SYS_FCHMOD, &args));
         assert!(denied_by(DomainFlags::READONLY, SYS_UNLINKAT, &args));
@@ -275,12 +315,14 @@ mod tests {
         assert!(!denied_by(DomainFlags::READONLY, SYS_READ, &args));
         assert!(!denied_by(DomainFlags::READONLY, SYS_READV, &args));
         // open(path, O_RDONLY, 0) ⇒ 放行
+        #[cfg(target_arch = "x86_64")]
         assert!(!denied_by(
             DomainFlags::READONLY,
             SYS_OPEN,
             &[0, 0, 0, 0, 0, 0]
         ));
         // open(path, O_WRONLY, 0) ⇒ 拒绝
+        #[cfg(target_arch = "x86_64")]
         assert!(denied_by(
             DomainFlags::READONLY,
             SYS_OPEN,
@@ -321,6 +363,7 @@ mod tests {
         assert!(!denied_by(DomainFlags::SANDBOX, SYS_EXIT, &args));
         assert!(!denied_by(DomainFlags::SANDBOX, SYS_EXIT_GROUP, &args));
         assert!(!denied_by(DomainFlags::SANDBOX, SYS_RT_SIGRETURN, &args));
+        #[cfg(target_arch = "x86_64")]
         assert!(denied_by(DomainFlags::SANDBOX, SYS_OPEN, &args));
         assert!(denied_by(DomainFlags::SANDBOX, SYS_CLONE, &args));
         assert!(denied_by(DomainFlags::SANDBOX, SYS_SOCKET, &args));

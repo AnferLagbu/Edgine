@@ -104,7 +104,7 @@
 - **NS-3：aarch64 用户库去翻译与 legacy 封装迁移**
   - 描述：`src/user/lib/src/sys.rs` 删除 `abi_nr` 与所有 `canonical_to_aarch64` 调用，直接引用目标架构原生常量；对外 `open/stat/poll/fork/dup2/access/pipe/rename/mkdir/rmdir/unlink/getdents` 等高层封装在 aarch64 改为组合原生 `*at`/`ppoll`/`clone`/`dup3` 等 syscall。
   - 方案：为每个 legacy 封装列迁移对照与参数转换测试；x86_64 封装保持既有原生 syscall 路径；删除 `PRIVATE_LEGACY_BASE` 与相关 dispatch/测试；保证外部 musl/glibc 程序本就发原生号的行为不回归。
-  - 状态：[]
+  - 状态：[X]
 
 - **NS-4：观测面与负控制验收**
   - 描述：补 aarch64 原生号 `seccomp`/域门控命中测试、私有号双架构同号测试、原生号与错误号边界测试；对「误把 aarch64 原生号当 x86 号」构造负控制，确认共享分发不会串号。

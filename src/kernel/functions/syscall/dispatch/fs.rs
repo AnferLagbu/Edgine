@@ -150,12 +150,13 @@ fn dispatch_fs_io(num: u64, args: [u64; 6]) -> Option<i64> {
 
 /// open/close 与文件状态 (stat 系列) 系统调用
 fn dispatch_fs_open(num: u64, args: [u64; 6]) -> Option<i64> {
-    use crate::functions::syscall::types::{
-        SYS_CLOSE, SYS_CREAT, SYS_FSTAT, SYS_LSTAT, SYS_OPEN, SYS_STAT, SYS_STATX, SYS_UTIMENSAT,
-    };
+    use crate::functions::syscall::types::{SYS_CLOSE, SYS_FSTAT, SYS_STATX, SYS_UTIMENSAT};
+    #[cfg(target_arch = "x86_64")]
+    use crate::functions::syscall::types::{SYS_CREAT, SYS_LSTAT, SYS_OPEN, SYS_STAT};
     let [a0, a1, a2, a3, a4, _a5] = args;
 
     Some(match num {
+        #[cfg(target_arch = "x86_64")]
         SYS_OPEN => as_ret(crate::functions::fs::open::open_syscall(
             a0,
             crate::functions::intcast::low_i32_from_u64(a1),
@@ -164,11 +165,13 @@ fn dispatch_fs_open(num: u64, args: [u64; 6]) -> Option<i64> {
         SYS_CLOSE => as_ret(crate::functions::fs::open::close_syscall(
             crate::functions::intcast::low_i32_from_u64(a0),
         )),
+        #[cfg(target_arch = "x86_64")]
         SYS_STAT => as_ret(crate::functions::fs::stat::stat_syscall(a0, a1)),
         SYS_FSTAT => as_ret(crate::functions::fs::stat::fstat_syscall(
             crate::functions::intcast::low_i32_from_u64(a0),
             a1,
         )),
+        #[cfg(target_arch = "x86_64")]
         SYS_LSTAT => as_ret(crate::functions::fs::stat::lstat_syscall(a0, a1)),
         // statx (T1 G1 实装): 扩展文件状态 (Linux struct statx)
         SYS_STATX => as_ret(crate::functions::fs::stat::statx_syscall(
@@ -185,6 +188,7 @@ fn dispatch_fs_open(num: u64, args: [u64; 6]) -> Option<i64> {
             a2,
             crate::functions::intcast::low_i32_from_u64(a3),
         ),
+        #[cfg(target_arch = "x86_64")]
         SYS_CREAT => as_ret(crate::functions::fs::open::creat_syscall(
             a0,
             crate::functions::intcast::low_i32_from_u64(a2),
@@ -196,19 +200,26 @@ fn dispatch_fs_open(num: u64, args: [u64; 6]) -> Option<i64> {
 
 /// 文件系统操作类系统调用 (目录/权限/链接/重命名)
 fn dispatch_fs_fsops(num: u64, args: [u64; 6]) -> Option<i64> {
+    #[cfg(target_arch = "x86_64")]
     use crate::functions::syscall::types::{
-        SYS_ACCESS, SYS_CHMOD, SYS_FCHMOD, SYS_LINK, SYS_MKDIR, SYS_READLINK, SYS_RENAME,
-        SYS_RMDIR, SYS_SYMLINK, SYS_UMASK, SYS_UNLINK,
+        SYS_ACCESS, SYS_CHMOD, SYS_LINK, SYS_MKDIR, SYS_READLINK, SYS_RENAME, SYS_RMDIR,
+        SYS_SYMLINK, SYS_UNLINK,
     };
+    use crate::functions::syscall::types::{SYS_FCHMOD, SYS_UMASK};
     let [a0, a1, a2, _a3, _a4, _a5] = args;
+    #[cfg(target_arch = "aarch64")]
+    let _ = a2;
 
     Some(match num {
         // 文件系统操作
+        #[cfg(target_arch = "x86_64")]
         SYS_MKDIR => as_ret(crate::functions::fs::mode::mkdir_syscall(
             a0,
             crate::functions::intcast::low_i32_from_u64(a1),
         )),
+        #[cfg(target_arch = "x86_64")]
         SYS_RMDIR => as_ret(crate::functions::fs::mode::rmdir_syscall(a0)),
+        #[cfg(target_arch = "x86_64")]
         SYS_CHMOD => as_ret(crate::functions::fs::mode::chmod_syscall(
             a0,
             crate::functions::intcast::low_u32_from_u64(a1),
@@ -220,14 +231,20 @@ fn dispatch_fs_fsops(num: u64, args: [u64; 6]) -> Option<i64> {
         SYS_UMASK => as_ret(crate::functions::fs::mode::umask_syscall(
             crate::functions::intcast::low_u32_from_u64(a0),
         )),
+        #[cfg(target_arch = "x86_64")]
         SYS_ACCESS => as_ret(crate::functions::fs::access::access_syscall(
             a0,
             crate::functions::intcast::low_i32_from_u64(a1),
         )),
+        #[cfg(target_arch = "x86_64")]
         SYS_UNLINK => as_ret(crate::functions::fs::access::unlink_syscall(a0)),
+        #[cfg(target_arch = "x86_64")]
         SYS_RENAME => as_ret(crate::functions::fs::misc::rename_syscall(a0, a1)),
+        #[cfg(target_arch = "x86_64")]
         SYS_SYMLINK => as_ret(crate::functions::fs::link::symlink_syscall(a0, a1)),
+        #[cfg(target_arch = "x86_64")]
         SYS_READLINK => as_ret(crate::functions::fs::link::readlink_syscall(a0, a1, a2)),
+        #[cfg(target_arch = "x86_64")]
         SYS_LINK => as_ret(crate::functions::fs::link::link_syscall(a0, a1)),
 
         _ => return None,
@@ -238,8 +255,8 @@ fn dispatch_fs_fsops(num: u64, args: [u64; 6]) -> Option<i64> {
 fn dispatch_fs_at(num: u64, args: [u64; 6]) -> Option<i64> {
     use crate::functions::syscall::types::{
         SYS_FACCESSAT, SYS_FACCESSAT2, SYS_FCHMODAT, SYS_FCHMODAT2, SYS_FCHOWN, SYS_FCHOWNAT,
-        SYS_LINKAT, SYS_NEWFSTATAT, SYS_OPENAT, SYS_OPENAT2, SYS_READLINKAT, SYS_RENAMEAT,
-        SYS_RENAMEAT2, SYS_SYMLINKAT, SYS_UNLINKAT,
+        SYS_LINKAT, SYS_MKDIRAT, SYS_NEWFSTATAT, SYS_OPENAT, SYS_OPENAT2, SYS_READLINKAT,
+        SYS_RENAMEAT, SYS_RENAMEAT2, SYS_SYMLINKAT, SYS_UNLINKAT,
     };
     let [a0, a1, a2, a3, a4, _a5] = args;
 
@@ -262,7 +279,15 @@ fn dispatch_fs_at(num: u64, args: [u64; 6]) -> Option<i64> {
             a2,
             crate::functions::intcast::low_u32_from_u64(a3),
         )),
-        SYS_UNLINKAT => as_ret(crate::functions::fs::access::unlink_syscall(a1)),
+        SYS_MKDIRAT => as_ret(crate::functions::fs::mode::mkdir_syscall(
+            a1,
+            crate::functions::intcast::low_i32_from_u64(a2),
+        )),
+        SYS_UNLINKAT => as_ret(crate::functions::fs::access::unlinkat_syscall(
+            crate::functions::intcast::low_i32_from_u64(a0),
+            a1,
+            crate::functions::intcast::low_i32_from_u64(a2),
+        )),
         SYS_RENAMEAT => as_ret(crate::functions::fs::misc::rename_syscall(a1, a3)),
         SYS_RENAMEAT2 => as_ret(crate::functions::fs::misc::renameat2_syscall(
             crate::functions::intcast::low_i32_from_u64(a0),
@@ -317,9 +342,11 @@ fn dispatch_fs_at(num: u64, args: [u64; 6]) -> Option<i64> {
 /// 同步/挂载/路径与文件描述符操作系统调用
 fn dispatch_fs_sync_fd(num: u64, args: [u64; 6]) -> Option<i64> {
     use crate::functions::syscall::types::{
-        SYS_CHDIR, SYS_CHROOT, SYS_DUP, SYS_DUP2, SYS_DUP3, SYS_FCNTL, SYS_FDATASYNC, SYS_FSYNC,
-        SYS_GETCWD, SYS_MOUNT, SYS_PIPE, SYS_PIPE2, SYS_PIVOT_ROOT, SYS_SYNC, SYS_UMOUNT2,
+        SYS_CHDIR, SYS_CHROOT, SYS_DUP, SYS_DUP3, SYS_FCNTL, SYS_FDATASYNC, SYS_FSYNC, SYS_GETCWD,
+        SYS_MOUNT, SYS_PIPE2, SYS_PIVOT_ROOT, SYS_SYNC, SYS_UMOUNT2,
     };
+    #[cfg(target_arch = "x86_64")]
+    use crate::functions::syscall::types::{SYS_DUP2, SYS_PIPE};
     let [a0, a1, a2, _a3, _a4, _a5] = args;
 
     Some(match num {
@@ -343,14 +370,16 @@ fn dispatch_fs_sync_fd(num: u64, args: [u64; 6]) -> Option<i64> {
         SYS_PIVOT_ROOT => as_ret(crate::functions::fs::path::pivot_root_syscall(a0, a1)),
 
         // 文件描述符操作
+        #[cfg(target_arch = "x86_64")]
         SYS_PIPE => as_ret(crate::functions::fs::io::pipe_syscall(a0)),
         SYS_PIPE2 => as_ret(crate::functions::fs::io::pipe2_syscall(
             a0,
-            crate::functions::intcast::low_i32_from_u64(a2),
+            crate::functions::intcast::low_i32_from_u64(a1),
         )),
         SYS_DUP => as_ret(crate::functions::fs::io::dup_syscall(
             crate::functions::intcast::low_i32_from_u64(a0),
         )),
+        #[cfg(target_arch = "x86_64")]
         SYS_DUP2 => as_ret(crate::functions::fs::io::dup2_syscall(
             crate::functions::intcast::low_i32_from_u64(a0),
             crate::functions::intcast::low_i32_from_u64(a1),
@@ -372,9 +401,11 @@ fn dispatch_fs_sync_fd(num: u64, args: [u64; 6]) -> Option<i64> {
 
 /// 文件操作类系统调用 (ioctl/poll/truncate/flock/lseek/getdents)
 fn dispatch_fs_fileops(num: u64, args: [u64; 6]) -> Option<i64> {
+    #[cfg(target_arch = "x86_64")]
+    use crate::functions::syscall::types::{SYS_CHOWN, SYS_GETDENTS, SYS_POLL, SYS_SELECT};
     use crate::functions::syscall::types::{
-        SYS_CHOWN, SYS_FALLOCATE, SYS_FLOCK, SYS_FTRUNCATE, SYS_GETDENTS, SYS_GETDENTS64,
-        SYS_IOCTL, SYS_LSEEK, SYS_POLL, SYS_PPOLL, SYS_PSELECT6, SYS_SELECT, SYS_TRUNCATE,
+        SYS_FALLOCATE, SYS_FLOCK, SYS_FTRUNCATE, SYS_GETDENTS64, SYS_IOCTL, SYS_LSEEK, SYS_PPOLL,
+        SYS_PSELECT6, SYS_TRUNCATE,
     };
     let [a0, a1, a2, a3, a4, a5] = args;
 
@@ -385,12 +416,14 @@ fn dispatch_fs_fileops(num: u64, args: [u64; 6]) -> Option<i64> {
             a1,
             a2,
         ),
+        #[cfg(target_arch = "x86_64")]
         SYS_POLL => crate::functions::fs::file_ops::poll_syscall(
             a0,
             crate::functions::intcast::low_u32_from_u64(a1),
             crate::functions::intcast::low_i32_from_u64(a2),
         ),
         // select 分发: 描述符数量 + 三组集合 + 超时值指针
+        #[cfg(target_arch = "x86_64")]
         SYS_SELECT => crate::functions::fs::select::select_syscall(
             crate::functions::intcast::low_i32_from_u64(a0),
             a1,
@@ -415,6 +448,7 @@ fn dispatch_fs_fileops(num: u64, args: [u64; 6]) -> Option<i64> {
             a3,
             a4,
         ),
+        #[cfg(target_arch = "x86_64")]
         SYS_CHOWN => crate::functions::fs::file_ops::chown_syscall(
             a0,
             crate::functions::intcast::low_u32_from_u64(a1),
@@ -443,6 +477,7 @@ fn dispatch_fs_fileops(num: u64, args: [u64; 6]) -> Option<i64> {
         ),
         // 78 是 Edgine 旧 `UserDirEntry` 结构 ABI，保留给 `userlib::fs_readdir`；
         // 217 才是 Linux `getdents64`，按 `struct linux_dirent64` 打包。
+        #[cfg(target_arch = "x86_64")]
         SYS_GETDENTS => i64::from(crate::functions::fs::vfs_readdir(
             crate::functions::intcast::low_i32_from_u64(a0).cast_unsigned(),
             a1 as *mut crate::functions::fs::VfsDirEntry,
@@ -459,9 +494,11 @@ fn dispatch_fs_fileops(num: u64, args: [u64; 6]) -> Option<i64> {
 
 /// inotify 与时间/统计类系统调用
 fn dispatch_fs_inotify_time(num: u64, args: [u64; 6]) -> Option<i64> {
+    #[cfg(target_arch = "x86_64")]
+    use crate::functions::syscall::types::{SYS_ALARM, SYS_INOTIFY_INIT, SYS_TIME};
     use crate::functions::syscall::types::{
-        SYS_ALARM, SYS_CLOCK_GETTIME, SYS_GETITIMER, SYS_INOTIFY_ADD_WATCH, SYS_INOTIFY_INIT,
-        SYS_INOTIFY_INIT1, SYS_INOTIFY_RM_WATCH, SYS_SETITIMER, SYS_TIME, SYS_TIMES,
+        SYS_CLOCK_GETTIME, SYS_GETITIMER, SYS_INOTIFY_ADD_WATCH, SYS_INOTIFY_INIT1,
+        SYS_INOTIFY_RM_WATCH, SYS_SETITIMER, SYS_TIMES,
     };
     let [a0, a1, a2, _a3, _a4, _a5] = args;
 
@@ -471,6 +508,7 @@ fn dispatch_fs_inotify_time(num: u64, args: [u64; 6]) -> Option<i64> {
             crate::functions::intcast::low_i32_from_u64(a0),
         ),
         // inotify_init (T1 G5 实装): 遗留接口, 等价 inotify_init1(0)
+        #[cfg(target_arch = "x86_64")]
         SYS_INOTIFY_INIT => crate::functions::fs::inotify::sys_inotify_init1(0),
         SYS_INOTIFY_ADD_WATCH => crate::functions::fs::inotify::sys_inotify_add_watch(
             a0.cast_signed(),
@@ -488,11 +526,13 @@ fn dispatch_fs_inotify_time(num: u64, args: [u64; 6]) -> Option<i64> {
             a1,
         ),
         SYS_TIMES => as_ret(crate::functions::fs::misc::times_syscall(a0)),
+        #[cfg(target_arch = "x86_64")]
         SYS_TIME => as_ret(crate::functions::fs::misc::time_syscall(a0)),
         SYS_GETITIMER => as_ret(crate::functions::fs::misc::getitimer_syscall(
             crate::functions::intcast::low_i32_from_u64(a0),
             a1,
         )),
+        #[cfg(target_arch = "x86_64")]
         SYS_ALARM => {
             crate::functions::intcast::i64_from_usize(crate::functions::fs::misc::alarm_syscall(
                 crate::functions::intcast::low_u32_from_u64(a0),

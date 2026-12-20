@@ -20,12 +20,12 @@
 /// 编号空间分配 (DECISION-037 + edgine-naming-standpoint.md):
 ///   0-499   : Linux 公开编号 (按各架构 Linux UAPI 使用; 0-466 已分配,
 ///             499 与之后预留给 Linux 增长)
-///   0x4000_0000-0x4000_1FFF : EG/SGEG 私有 (含 aarch64 遗留兼容段)
+///   0x4000_0000-0x4000_1FFF : EG/SGEG 私有 (不再含遗留兼容段)
 ///
 /// 双架构只统一"规则", 不统一"编号": x86_64 与 aarch64 各自使用本架构
 /// Linux UAPI 编号, 本表经 `edgine_abi::linux_syscall` 按 `cfg(target_arch)`
-/// 导出目标架构原生常量; `x86_64` 独有遗留号在 aarch64 侧过渡期暂由
-/// `compat::x86_legacy` 承载, 待 NS-3 迁移用户库封装后删除。
+/// 导出目标架构原生常量; x86_64 独有的遗留号只在 x86_64 构建导出并由
+/// `cfg(target_arch = "x86_64")` 分发臂处理。
 pub const SYSCALL_INT: u8 = 0x80;
 
 /// 是否为 Linux 公开编号 (预留私有基址以下全部空间给 Linux 增长).
@@ -55,17 +55,21 @@ pub const SYS_READ: u64 = edgine_abi::linux_syscall::SYS_READ;
 /// `SYS_WRITE` — 向文件描述符写入数据
 pub const SYS_WRITE: u64 = edgine_abi::linux_syscall::SYS_WRITE;
 /// `SYS_OPEN` — 打开文件
-pub const SYS_OPEN: u64 = edgine_abi::linux_syscall::compat::x86_legacy(2);
+#[cfg(target_arch = "x86_64")]
+pub const SYS_OPEN: u64 = edgine_abi::linux_syscall::x86_64::SYS_OPEN;
 /// `SYS_CLOSE` — 关闭文件描述符
 pub const SYS_CLOSE: u64 = edgine_abi::linux_syscall::SYS_CLOSE;
 /// `SYS_STAT` — 按路径获取文件状态
-pub const SYS_STAT: u64 = edgine_abi::linux_syscall::compat::x86_legacy(4);
+#[cfg(target_arch = "x86_64")]
+pub const SYS_STAT: u64 = edgine_abi::linux_syscall::x86_64::SYS_STAT;
 /// `SYS_FSTAT` — 按文件描述符获取文件状态
 pub const SYS_FSTAT: u64 = edgine_abi::linux_syscall::SYS_FSTAT;
 /// `SYS_LSTAT` — 获取符号链接自身的状态
-pub const SYS_LSTAT: u64 = edgine_abi::linux_syscall::compat::x86_legacy(6);
+#[cfg(target_arch = "x86_64")]
+pub const SYS_LSTAT: u64 = edgine_abi::linux_syscall::x86_64::SYS_LSTAT;
 /// `SYS_POLL` — 等待一组文件描述符的就绪事件
-pub const SYS_POLL: u64 = edgine_abi::linux_syscall::compat::x86_legacy(7);
+#[cfg(target_arch = "x86_64")]
+pub const SYS_POLL: u64 = edgine_abi::linux_syscall::x86_64::SYS_POLL;
 /// `SYS_LSEEK` — 调整文件读写偏移
 pub const SYS_LSEEK: u64 = edgine_abi::linux_syscall::SYS_LSEEK;
 
@@ -95,11 +99,14 @@ pub const SYS_IOCTL: u64 = edgine_abi::linux_syscall::SYS_IOCTL;
 
 // 文件访问
 /// `SYS_ACCESS` — 检查文件访问权限
-pub const SYS_ACCESS: u64 = edgine_abi::linux_syscall::compat::x86_legacy(21);
+#[cfg(target_arch = "x86_64")]
+pub const SYS_ACCESS: u64 = edgine_abi::linux_syscall::x86_64::SYS_ACCESS;
 /// `SYS_PIPE` — 创建匿名管道
-pub const SYS_PIPE: u64 = edgine_abi::linux_syscall::compat::x86_legacy(22);
+#[cfg(target_arch = "x86_64")]
+pub const SYS_PIPE: u64 = edgine_abi::linux_syscall::x86_64::SYS_PIPE;
 /// `SYS_SELECT` — 等待多个文件描述符的就绪事件
-pub const SYS_SELECT: u64 = edgine_abi::linux_syscall::compat::x86_legacy(23);
+#[cfg(target_arch = "x86_64")]
+pub const SYS_SELECT: u64 = edgine_abi::linux_syscall::x86_64::SYS_SELECT;
 /// `SYS_SCHED_YIELD` — 主动让出 CPU
 pub const SYS_SCHED_YIELD: u64 = edgine_abi::linux_syscall::SYS_SCHED_YIELD;
 
@@ -111,11 +118,13 @@ pub const SYS_MREMAP: u64 = edgine_abi::linux_syscall::SYS_MREMAP;
 /// `SYS_DUP` — 复制文件描述符
 pub const SYS_DUP: u64 = edgine_abi::linux_syscall::SYS_DUP;
 /// `SYS_DUP2` — 复制文件描述符到指定编号
-pub const SYS_DUP2: u64 = edgine_abi::linux_syscall::compat::x86_legacy(33);
+#[cfg(target_arch = "x86_64")]
+pub const SYS_DUP2: u64 = edgine_abi::linux_syscall::x86_64::SYS_DUP2;
 
 // 进程优先级
 /// `SYS_NICE` — 调整进程静态优先级
-pub const SYS_NICE: u64 = edgine_abi::linux_syscall::compat::x86_legacy(34);
+#[cfg(target_arch = "x86_64")]
+pub const SYS_NICE: u64 = edgine_abi::linux_syscall::x86_64::SYS_NICE;
 
 // 暂停
 /// `SYS_NANOSLEEP` — 高精度休眠
@@ -125,7 +134,8 @@ pub const SYS_NANOSLEEP: u64 = edgine_abi::linux_syscall::SYS_NANOSLEEP;
 /// `SYS_GETITIMER` — 读取间隔定时器状态
 pub const SYS_GETITIMER: u64 = edgine_abi::linux_syscall::SYS_GETITIMER;
 /// `SYS_ALARM` — 设置进程闹钟
-pub const SYS_ALARM: u64 = edgine_abi::linux_syscall::compat::x86_legacy(37);
+#[cfg(target_arch = "x86_64")]
+pub const SYS_ALARM: u64 = edgine_abi::linux_syscall::x86_64::SYS_ALARM;
 /// `SYS_SETITIMER` — 设置间隔定时器
 pub const SYS_SETITIMER: u64 = edgine_abi::linux_syscall::SYS_SETITIMER;
 
@@ -177,7 +187,8 @@ pub const SO_PASSCRED: i32 = edgine_abi::socket::SO_PASSCRED;
 /// 单一权威源 `edgine_abi::thread` (用户态 wrapper 引用同源).
 pub const SYS_CLONE: u64 = edgine_abi::linux_syscall::SYS_CLONE;
 /// `SYS_FORK` — 复制当前进程
-pub const SYS_FORK: u64 = edgine_abi::linux_syscall::compat::x86_legacy(57);
+#[cfg(target_arch = "x86_64")]
+pub const SYS_FORK: u64 = edgine_abi::linux_syscall::x86_64::SYS_FORK;
 /// `SYS_EXECVE` — 加载并执行新程序
 pub const SYS_EXECVE: u64 = edgine_abi::linux_syscall::SYS_EXECVE;
 /// `SYS_EXIT` — 终止当前线程
@@ -205,7 +216,8 @@ pub const SYS_FTRUNCATE: u64 = edgine_abi::linux_syscall::SYS_FTRUNCATE;
 
 // 目录
 /// `SYS_GETDENTS` — 读取目录项 (x86_64 旧 ABI 编号；现代 libc 使用 getdents64)
-pub const SYS_GETDENTS: u64 = edgine_abi::linux_syscall::compat::x86_legacy(78);
+#[cfg(target_arch = "x86_64")]
+pub const SYS_GETDENTS: u64 = edgine_abi::linux_syscall::x86_64::SYS_GETDENTS;
 /// `SYS_GETDENTS64` — 读取目录项 (Linux dirent64 ABI)
 ///
 /// 编号由 `edgine_abi::linux_syscall` 按目标架构导出 (x86_64 217 / aarch64 61)。
@@ -219,35 +231,47 @@ pub const SYS_CHDIR: u64 = edgine_abi::linux_syscall::SYS_CHDIR;
 
 // 文件重命名
 /// `SYS_RENAME` — 重命名文件
-pub const SYS_RENAME: u64 = edgine_abi::linux_syscall::compat::x86_legacy(82);
+#[cfg(target_arch = "x86_64")]
+pub const SYS_RENAME: u64 = edgine_abi::linux_syscall::x86_64::SYS_RENAME;
 
 // 目录操作
 /// `SYS_MKDIR` — 创建目录
-pub const SYS_MKDIR: u64 = edgine_abi::linux_syscall::compat::x86_legacy(83);
+#[cfg(target_arch = "x86_64")]
+pub const SYS_MKDIR: u64 = edgine_abi::linux_syscall::x86_64::SYS_MKDIR;
+/// `SYS_MKDIRAT` — 在指定目录 fd 下创建目录
+pub const SYS_MKDIRAT: u64 = edgine_abi::linux_syscall::SYS_MKDIRAT;
 /// `SYS_RMDIR` — 删除空目录
-pub const SYS_RMDIR: u64 = edgine_abi::linux_syscall::compat::x86_legacy(84);
+#[cfg(target_arch = "x86_64")]
+pub const SYS_RMDIR: u64 = edgine_abi::linux_syscall::x86_64::SYS_RMDIR;
 
 // 文件创建
 /// `SYS_CREAT` — 创建文件 (等价于 open 的 `O_CREAT|O_TRUNC`)
-pub const SYS_CREAT: u64 = edgine_abi::linux_syscall::compat::x86_legacy(85);
+#[cfg(target_arch = "x86_64")]
+pub const SYS_CREAT: u64 = edgine_abi::linux_syscall::x86_64::SYS_CREAT;
 
 // 文件链接
 /// `SYS_LINK` — 创建硬链接
-pub const SYS_LINK: u64 = edgine_abi::linux_syscall::compat::x86_legacy(86);
+#[cfg(target_arch = "x86_64")]
+pub const SYS_LINK: u64 = edgine_abi::linux_syscall::x86_64::SYS_LINK;
 /// `SYS_UNLINK` — 删除目录项
-pub const SYS_UNLINK: u64 = edgine_abi::linux_syscall::compat::x86_legacy(87);
+#[cfg(target_arch = "x86_64")]
+pub const SYS_UNLINK: u64 = edgine_abi::linux_syscall::x86_64::SYS_UNLINK;
 /// `SYS_SYMLINK` — 创建符号链接
-pub const SYS_SYMLINK: u64 = edgine_abi::linux_syscall::compat::x86_legacy(88);
+#[cfg(target_arch = "x86_64")]
+pub const SYS_SYMLINK: u64 = edgine_abi::linux_syscall::x86_64::SYS_SYMLINK;
 /// `SYS_READLINK` — 读取符号链接目标
-pub const SYS_READLINK: u64 = edgine_abi::linux_syscall::compat::x86_legacy(89);
+#[cfg(target_arch = "x86_64")]
+pub const SYS_READLINK: u64 = edgine_abi::linux_syscall::x86_64::SYS_READLINK;
 
 // 文件权限
 /// `SYS_CHMOD` — 修改文件权限
-pub const SYS_CHMOD: u64 = edgine_abi::linux_syscall::compat::x86_legacy(90);
+#[cfg(target_arch = "x86_64")]
+pub const SYS_CHMOD: u64 = edgine_abi::linux_syscall::x86_64::SYS_CHMOD;
 /// `SYS_FCHMOD` — 按文件描述符修改文件权限
 pub const SYS_FCHMOD: u64 = edgine_abi::linux_syscall::SYS_FCHMOD;
 /// `SYS_CHOWN` — 修改文件属主与属组
-pub const SYS_CHOWN: u64 = edgine_abi::linux_syscall::compat::x86_legacy(92);
+#[cfg(target_arch = "x86_64")]
+pub const SYS_CHOWN: u64 = edgine_abi::linux_syscall::x86_64::SYS_CHOWN;
 /// `SYS_FCHOWN` — 按文件描述符修改文件属主与属组
 pub const SYS_FCHOWN: u64 = edgine_abi::linux_syscall::SYS_FCHOWN;
 
@@ -338,7 +362,8 @@ pub const SYS_PRLIMIT64: u64 = edgine_abi::linux_syscall::SYS_PRLIMIT64;
 /// 规范编号: x86_64 `334`, aarch64 `293`; ABI 层负责双向映射.
 pub const SYS_RSEQ: u64 = edgine_abi::linux_syscall::SYS_RSEQ;
 /// `SYS_TIME` — 获取秒级时间戳
-pub const SYS_TIME: u64 = edgine_abi::linux_syscall::compat::x86_legacy(201);
+#[cfg(target_arch = "x86_64")]
+pub const SYS_TIME: u64 = edgine_abi::linux_syscall::x86_64::SYS_TIME;
 /// `SYS_CLOCK_GETTIME` — 读取指定时钟的时间
 pub const SYS_CLOCK_GETTIME: u64 = edgine_abi::linux_syscall::SYS_CLOCK_GETTIME;
 /// `SYS_CLOCK_SETTIME` — 设置指定时钟的时间
@@ -359,19 +384,23 @@ pub const SYS_SCHED_GETAFFINITY: u64 = edgine_abi::linux_syscall::SYS_SCHED_GETA
 
 // 事件轮询
 /// `SYS_EPOLL_CREATE` — 创建 epoll 实例
-pub const SYS_EPOLL_CREATE: u64 = edgine_abi::linux_syscall::compat::x86_legacy(213);
+#[cfg(target_arch = "x86_64")]
+pub const SYS_EPOLL_CREATE: u64 = edgine_abi::linux_syscall::x86_64::SYS_EPOLL_CREATE;
 /// `SYS_EPOLL_CTL` — 控制 epoll 关注的事件
 pub const SYS_EPOLL_CTL: u64 = edgine_abi::linux_syscall::SYS_EPOLL_CTL;
 /// `SYS_EPOLL_WAIT` — 等待 epoll 事件
-pub const SYS_EPOLL_WAIT: u64 = edgine_abi::linux_syscall::compat::x86_legacy(232);
+#[cfg(target_arch = "x86_64")]
+pub const SYS_EPOLL_WAIT: u64 = edgine_abi::linux_syscall::x86_64::SYS_EPOLL_WAIT;
 
 // eventfd / signalfd / timerfd (按目标架构原生 Linux 编号)
 /// `SYS_EVENTFD` — 创建事件通知 fd
-pub const SYS_EVENTFD: u64 = edgine_abi::linux_syscall::compat::x86_legacy(284);
+#[cfg(target_arch = "x86_64")]
+pub const SYS_EVENTFD: u64 = edgine_abi::linux_syscall::x86_64::SYS_EVENTFD;
 /// `SYS_EVENTFD2` — 创建事件通知 fd (带 flags)
 pub const SYS_EVENTFD2: u64 = edgine_abi::linux_syscall::SYS_EVENTFD2;
 /// `SYS_SIGNALFD` — 创建信号 fd
-pub const SYS_SIGNALFD: u64 = edgine_abi::linux_syscall::compat::x86_legacy(282);
+#[cfg(target_arch = "x86_64")]
+pub const SYS_SIGNALFD: u64 = edgine_abi::linux_syscall::x86_64::SYS_SIGNALFD;
 /// `SYS_SIGNALFD4` — 创建信号 fd (带 flags)
 pub const SYS_SIGNALFD4: u64 = edgine_abi::linux_syscall::SYS_SIGNALFD4;
 /// `SYS_TIMERFD_CREATE` — 创建定时器 fd
@@ -397,7 +426,8 @@ pub const SYS_MUNLOCKALL: u64 = edgine_abi::linux_syscall::SYS_MUNLOCKALL;
 
 // inotify (按目标架构原生 Linux 编号)
 /// `SYS_INOTIFY_INIT` — 创建 inotify 实例
-pub const SYS_INOTIFY_INIT: u64 = edgine_abi::linux_syscall::compat::x86_legacy(253);
+#[cfg(target_arch = "x86_64")]
+pub const SYS_INOTIFY_INIT: u64 = edgine_abi::linux_syscall::x86_64::SYS_INOTIFY_INIT;
 /// `SYS_INOTIFY_ADD_WATCH` — 添加 inotify 监视
 pub const SYS_INOTIFY_ADD_WATCH: u64 = edgine_abi::linux_syscall::SYS_INOTIFY_ADD_WATCH;
 /// `SYS_INOTIFY_RM_WATCH` — 移除 inotify 监视
@@ -564,8 +594,9 @@ pub const SYS_SECCOMP: u64 = edgine_abi::linux_syscall::SYS_SECCOMP;
 pub const SYS_PRCTL: u64 = edgine_abi::linux_syscall::SYS_PRCTL;
 /// `SYS_ARCH_PRCTL` — 架构相关进程控制 (x86_64 TLS 等)
 ///
-/// 单一权威源 `edgine_abi::arch_prctl` (用户态 wrapper 引用同源).
-pub const SYS_ARCH_PRCTL: u64 = edgine_abi::linux_syscall::compat::x86_legacy(158);
+/// 单一权威源 `edgine_abi::linux_syscall::x86_64` (仅 x86_64 存在).
+#[cfg(target_arch = "x86_64")]
+pub const SYS_ARCH_PRCTL: u64 = edgine_abi::linux_syscall::x86_64::SYS_ARCH_PRCTL;
 
 // 调度策略与属性 (按目标架构原生 Linux 编号)
 /// `SYS_SCHED_SETSCHEDULER` — 设置调度策略与参数
@@ -979,11 +1010,15 @@ const _: () = {
     const LINUX_NUMS: &[u64] = &[
         SYS_READ,
         SYS_WRITE,
+        #[cfg(target_arch = "x86_64")]
         SYS_OPEN,
         SYS_CLOSE,
+        #[cfg(target_arch = "x86_64")]
         SYS_STAT,
         SYS_FSTAT,
+        #[cfg(target_arch = "x86_64")]
         SYS_LSTAT,
+        #[cfg(target_arch = "x86_64")]
         SYS_POLL,
         SYS_LSEEK,
         SYS_MMAP,
@@ -995,15 +1030,20 @@ const _: () = {
         SYS_RT_SIGPROCMASK,
         SYS_RT_SIGRETURN,
         SYS_IOCTL,
+        #[cfg(target_arch = "x86_64")]
         SYS_ACCESS,
+        #[cfg(target_arch = "x86_64")]
         SYS_PIPE,
+        #[cfg(target_arch = "x86_64")]
         SYS_SELECT,
         SYS_SCHED_YIELD,
         SYS_MREMAP,
         SYS_DUP,
+        #[cfg(target_arch = "x86_64")]
         SYS_DUP2,
         SYS_NANOSLEEP,
         SYS_GETITIMER,
+        #[cfg(target_arch = "x86_64")]
         SYS_ALARM,
         SYS_SETITIMER,
         SYS_GETPID,
@@ -1022,6 +1062,7 @@ const _: () = {
         SYS_SETSOCKOPT,
         SYS_GETSOCKOPT,
         SYS_CLONE,
+        #[cfg(target_arch = "x86_64")]
         SYS_FORK,
         SYS_EXECVE,
         SYS_EXIT,
@@ -1034,20 +1075,31 @@ const _: () = {
         SYS_FDATASYNC,
         SYS_TRUNCATE,
         SYS_FTRUNCATE,
+        #[cfg(target_arch = "x86_64")]
         SYS_GETDENTS,
         SYS_GETDENTS64,
         SYS_GETCWD,
         SYS_CHDIR,
+        #[cfg(target_arch = "x86_64")]
         SYS_RENAME,
+        #[cfg(target_arch = "x86_64")]
         SYS_MKDIR,
+        #[cfg(target_arch = "x86_64")]
         SYS_RMDIR,
+        #[cfg(target_arch = "x86_64")]
         SYS_CREAT,
+        #[cfg(target_arch = "x86_64")]
         SYS_LINK,
+        #[cfg(target_arch = "x86_64")]
         SYS_UNLINK,
+        #[cfg(target_arch = "x86_64")]
         SYS_SYMLINK,
+        #[cfg(target_arch = "x86_64")]
         SYS_READLINK,
+        #[cfg(target_arch = "x86_64")]
         SYS_CHMOD,
         SYS_FCHMOD,
+        #[cfg(target_arch = "x86_64")]
         SYS_CHOWN,
         SYS_FCHOWN,
         SYS_UMASK,
@@ -1078,6 +1130,7 @@ const _: () = {
         SYS_SET_TID_ADDRESS,
         SYS_PRLIMIT64,
         SYS_RSEQ,
+        #[cfg(target_arch = "x86_64")]
         SYS_TIME,
         SYS_CLOCK_GETTIME,
         SYS_CLOCK_SETTIME,
@@ -1090,11 +1143,15 @@ const _: () = {
         SYS_SCHED_GETSCHEDULER,
         SYS_SCHED_SETATTR,
         SYS_SCHED_GETATTR,
+        #[cfg(target_arch = "x86_64")]
         SYS_EPOLL_CREATE,
         SYS_EPOLL_CTL,
+        #[cfg(target_arch = "x86_64")]
         SYS_EPOLL_WAIT,
+        #[cfg(target_arch = "x86_64")]
         SYS_EVENTFD,
         SYS_EVENTFD2,
+        #[cfg(target_arch = "x86_64")]
         SYS_SIGNALFD,
         SYS_SIGNALFD4,
         SYS_TIMERFD_CREATE,
@@ -1106,6 +1163,7 @@ const _: () = {
         SYS_MUNLOCK,
         SYS_MLOCKALL,
         SYS_MUNLOCKALL,
+        #[cfg(target_arch = "x86_64")]
         SYS_INOTIFY_INIT,
         SYS_INOTIFY_ADD_WATCH,
         SYS_INOTIFY_RM_WATCH,
@@ -1177,6 +1235,7 @@ const _: () = {
         SYS_ACCEPT4,
         SYS_SECCOMP,
         SYS_PRCTL,
+        #[cfg(target_arch = "x86_64")]
         SYS_ARCH_PRCTL,
         SYS_CAPGET,
         SYS_CAPSET,
@@ -1286,9 +1345,11 @@ const _: () = {
 
 // B09-17 (2026-09-14): privileged dispatch 回退层引用的 Linux 编号
 /// `SYS_TCGETPGRP` — 获取终端前台进程组
-pub const SYS_TCGETPGRP: u64 = edgine_abi::linux_syscall::compat::x86_legacy(130);
+#[cfg(target_arch = "x86_64")]
+pub const SYS_TCGETPGRP: u64 = edgine_abi::linux_syscall::x86_64::SYS_TCGETPGRP;
 /// `SYS_TCSETPGRP` — 设置终端前台进程组
-pub const SYS_TCSETPGRP: u64 = edgine_abi::linux_syscall::compat::x86_legacy(133);
+#[cfg(target_arch = "x86_64")]
+pub const SYS_TCSETPGRP: u64 = edgine_abi::linux_syscall::x86_64::SYS_TCSETPGRP;
 /// `SYS_SETRLIMIT` — 设置资源限制
 pub const SYS_SETRLIMIT: u64 = edgine_abi::linux_syscall::SYS_SETRLIMIT;
 /// `SYS_KEXEC_LOAD` — 加载 kexec 内核映像

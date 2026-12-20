@@ -1,11 +1,14 @@
 //! 模块 `process`。
 
+#[cfg(target_arch = "aarch64")]
+use super::{ARCH_GET_FS, ARCH_SET_FS, SYS_CLONE, SYS_DUP3, SYS_PIPE2, sys5};
+#[cfg(target_arch = "x86_64")]
+use super::{SYS_ARCH_PRCTL, SYS_DUP2, SYS_FORK, SYS_PIPE};
 use super::{
-    SYS_ARCH_PRCTL, SYS_DUP, SYS_DUP2, SYS_EXECVE, SYS_EXIT, SYS_FORK, SYS_GETEUID, SYS_GETPGID,
-    SYS_GETPID, SYS_GETUID, SYS_KILL, SYS_PIPE, SYS_RT_SIGACTION, SYS_SETPGID, SYS_SETSID,
-    SYS_SGEG_CHANGE_PASSWORD, SYS_SGEG_CREATE_FIRST, SYS_SGEG_GET_PWM, SYS_SGEG_LOGIN,
-    SYS_SGEG_LOGOUT, SYS_SYNC, SYS_UMASK, SYS_WAIT4, arg_bits, asm, ret_i32, ret_u32, sys0, sys1,
-    sys2, sys3,
+    SYS_DUP, SYS_EXECVE, SYS_EXIT, SYS_GETEUID, SYS_GETPGID, SYS_GETPID, SYS_GETUID, SYS_KILL,
+    SYS_RT_SIGACTION, SYS_SCHED_YIELD, SYS_SETPGID, SYS_SETSID, SYS_SGEG_CHANGE_PASSWORD,
+    SYS_SGEG_CREATE_FIRST, SYS_SGEG_GET_PWM, SYS_SGEG_LOGIN, SYS_SGEG_LOGOUT, SYS_SYNC, SYS_UMASK,
+    SYS_WAIT4, arg_bits, asm, ret_i32, ret_u32, sys0, sys1, sys2, sys3,
 };
 
 #[must_use]
@@ -16,9 +19,18 @@ pub fn getpid() -> u64 {
 
 #[must_use]
 pub fn fork() -> u64 {
+    #[cfg(target_arch = "x86_64")]
     // SAFETY: S 类 — 无指针参数; 子进程地址空间由内核复制父页表建立, 用户侧
     // 无内存被本次陷入改写, 返回值 (父=子 pid / 子=0) 是标量.
-    unsafe { sys0(SYS_FORK).cast_unsigned() }
+    unsafe {
+        sys0(SYS_FORK).cast_unsigned()
+    }
+    #[cfg(target_arch = "aarch64")]
+    // SAFETY: S 类 — aarch64 无 fork，以 clone(flags=SIGCHLD, stack=0,
+    // ptid=0, tls=0, ctid=0) 表达 fork 语义；参数均为标量，无用户指针.
+    unsafe {
+        sys5(SYS_CLONE, 17, 0, 0, 0, 0).cast_unsigned()
+    }
 }
 
 #[must_use]
@@ -34,9 +46,9 @@ pub fn geteuid() -> u32 {
 }
 
 pub fn sched_yield() {
-    // SAFETY: S 类 — 无参数 (编号 24 = sched_yield), 内核只重排调度队列.
+    // SAFETY: S 类 — 无参数，编号取自目标架构原生表，内核只重排调度队列.
     unsafe {
-        sys0(24);
+        sys0(SYS_SCHED_YIELD);
     }
 }
 
@@ -53,10 +65,32 @@ pub fn sync() {
 /// aarch64 `TPIDR_EL0`); `ARCH_GET_FS` 把当前基址写入 `addr` 指向的 `u64`.
 #[must_use]
 pub fn arch_prctl(code: u64, addr: u64) -> i64 {
+    #[cfg(target_arch = "x86_64")]
     // SAFETY: R 类 — code 是标量子码; addr 在 ARCH_SET_FS 下只是基址数值 (内核
     // 不访存), 在 ARCH_GET_FS 下须指向调用方持有的可写 u64 (内核 write_u64_to_user
     // 先校验 8 字节用户区间再写), 该契约由调用方承担, 见本函数 doc.
-    unsafe { sys2(SYS_ARCH_PRCTL, code, addr) }
+    unsafe {
+        sys2(SYS_ARCH_PRCTL, code, addr)
+    }
+    #[cfg(target_arch = "aarch64")]
+    // SAFETY: Linux aarch64 无 arch_prctl 号；用户态直接读写 TPIDR_EL0。
+    // ARCH_SET_FS: addr 为 TLS 基址标量；ARCH_GET_FS: addr 按调用方契约指向
+    // 可写 u64。内核调度切走前会回读 TPIDR_EL0 收回 Process::tls_base。
+    unsafe {
+        match code {
+            ARCH_SET_FS => {
+                asm!("msr tpidr_el0, {}", in(reg) addr, options(nomem, nostack));
+                0
+            }
+            ARCH_GET_FS => {
+                let base: u64;
+                asm!("mrs {}, tpidr_el0", out(reg) base, options(nomem, nostack));
+                core::ptr::write(addr as *mut u64, base);
+                0
+            }
+            _ => -22,
+        }
+    }
 }
 
 // ============================================================
@@ -119,16 +153,24 @@ pub fn proc_get_pwm() -> u64 {
 }
 
 pub fn proc_yield() {
-    // SAFETY: S 类 — 无参数 (编号 24 = sched_yield), 内核只重排调度队列.
+    // SAFETY: S 类 — 无参数，编号取自目标架构原生表，内核只重排调度队列.
     unsafe {
-        sys0(24);
+        sys0(SYS_SCHED_YIELD);
     }
 }
 
 pub fn pipe_create(fds: &mut [i32; 2]) -> i32 {
+    #[cfg(target_arch = "x86_64")]
     // SAFETY: T 类 — 指针取自定长数组活借用, 内核恰写 2 个 i32 (读端/写端 fd),
     // 与数组容量一致, 不存在越界面.
-    unsafe { ret_i32(sys1(SYS_PIPE, fds.as_mut_ptr() as u64)) }
+    unsafe {
+        ret_i32(sys1(SYS_PIPE, fds.as_mut_ptr() as u64))
+    }
+    #[cfg(target_arch = "aarch64")]
+    // SAFETY: T 类 — 同 x86_64；aarch64 走 pipe2(fds, 0).
+    unsafe {
+        ret_i32(sys2(SYS_PIPE2, fds.as_mut_ptr() as u64, 0))
+    }
 }
 
 #[must_use]
@@ -139,6 +181,7 @@ pub fn dup_fd(oldfd: i32) -> i32 {
 
 #[must_use]
 pub fn dup2_fd(oldfd: i32, newfd: i32) -> i32 {
+    #[cfg(target_arch = "x86_64")]
     // SAFETY: S 类 — 两个 fd 都是标量, 无指针跨边界.
     unsafe {
         ret_i32(sys2(
@@ -146,6 +189,21 @@ pub fn dup2_fd(oldfd: i32, newfd: i32) -> i32 {
             arg_bits(i64::from(oldfd)),
             arg_bits(i64::from(newfd)),
         ))
+    }
+    #[cfg(target_arch = "aarch64")]
+    // SAFETY: S 类 — aarch64 走 dup3(old, new, 0); old==new 时 dup2 应原样返回
+    // newfd (dup3 会 EINVAL), 先按 dup2 语义短路.
+    unsafe {
+        if oldfd == newfd {
+            newfd
+        } else {
+            ret_i32(sys3(
+                SYS_DUP3,
+                arg_bits(i64::from(oldfd)),
+                arg_bits(i64::from(newfd)),
+                0,
+            ))
+        }
     }
 }
 

@@ -214,21 +214,26 @@ fn init_job_control_probe_uses_real_syscalls() {
 #[test]
 fn userlib_getpgid_matches_kernel_syscall_number() {
     // 曾经 userlib 写 111 而内核是 121 ⇒ getpgid 恒返 ENOSYS(-38), 前端拿不到
-    // 自己的组号, 作业控制探针的"交还前台"随之失效. 这条锁死两处同号.
+    // 自己的组号, 作业控制探针的"交还前台"随之失效. NS-3 后两处都直接引用
+    // edgine-abi 双架构原生表, 本测试锁死同源与双架构原生号.
     let lib = code_only(&read_src(USERLIB));
     let kernel = code_only(&read_src(KERNEL_TYPES));
-    let lib_no = slice_between(&lib, "pub const SYS_GETPGID: u64 =", ";");
     let kernel_no = slice_between(&kernel, "pub const SYS_GETPGID: u64 =", ";");
-    assert_eq!(
-        norm(lib_no),
-        "pubconstSYS_GETPGID:u64=121",
-        "userlib 的 SYS_GETPGID 必须是 x86_64 原生号 121 (NS-3 前仍为 canonical 常量)"
-    );
     assert_eq!(
         norm(kernel_no),
         "pubconstSYS_GETPGID:u64=edgine_abi::linux_syscall::SYS_GETPGID",
         "内核 SYS_GETPGID 必须取自目标架构原生编号表"
     );
+    assert!(
+        has(&lib, "pub use edgine_abi::linux_syscall::{") && lib.contains("SYS_GETPGID"),
+        "userlib 必须从 edgine-abi 原生表重导出 SYS_GETPGID"
+    );
+    assert!(
+        !has(&lib, "pub const SYS_GETPGID: u64 ="),
+        "userlib 不得再手写 canonical 常量"
+    );
+    assert_eq!(edgine_abi::linux_syscall::x86_64::SYS_GETPGID, 121);
+    assert_eq!(edgine_abi::linux_syscall::aarch64::SYS_GETPGID, 155);
     assert!(
         has(&lib, "pub fn setpgid(pid: i32, "),
         "setpgid 必须收 i32 对"

@@ -487,6 +487,9 @@ pub const SYS_MIGRATE_PAGES: u64 = 256;
 /// `SYS_OPENAT` — Linux `x86_64` 原生系统调用号.
 pub const SYS_OPENAT: u64 = 257;
 
+/// `SYS_MKDIRAT` — Linux `x86_64` 原生系统调用号.
+pub const SYS_MKDIRAT: u64 = 258;
+
 /// `SYS_FCHOWNAT` — Linux `x86_64` 原生系统调用号.
 pub const SYS_FCHOWNAT: u64 = 260;
 

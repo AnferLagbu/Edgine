@@ -151,6 +151,26 @@ pub fn unlink_syscall(path_ptr: u64) -> Result<usize, Errno> {
     }
 }
 
+/// `unlinkat(dirfd, path, flags)` — 带 flags 的解除链接.
+///
+/// `flags == 0` 删除文件链接；`flags == AT_REMOVEDIR(0x200)` 删除空目录；
+/// 其余 flags 返回 `EINVAL`.
+///
+/// SIMPLIFIED: 当前 VFS 仅支持 `AT_FDCWD` 语义, 不解析 `dirfd`;
+/// 其他 `*at` 封装沿用同一简化口径;
+/// 需要相对目录 fd 语义时扩展本入口与公共路径解析.
+///
+/// # Errors
+/// 未知 flags → `EINVAL`；其余错误与 [`unlink_syscall`] / `mode::rmdir_syscall` 相同.
+pub fn unlinkat_syscall(_dirfd: i32, path_ptr: u64, flags: i32) -> Result<usize, Errno> {
+    const AT_REMOVEDIR: i32 = 0x200;
+    match flags {
+        0 => unlink_syscall(path_ptr),
+        AT_REMOVEDIR => crate::functions::fs::mode::rmdir_syscall(path_ptr),
+        _ => Err(Errno::Einval),
+    }
+}
+
 // ============================================================================
 // 内部辅助
 // ============================================================================
@@ -162,7 +182,7 @@ fn current_pwm() -> u64 {
 
 #[cfg(test)]
 mod dp2_access_tests {
-    use super::faccessat2_syscall;
+    use super::{faccessat2_syscall, unlinkat_syscall};
     use crate::privileged::syscall::Errno;
 
     /// faccessat2 的未知 flags 必须明确 ENOTSUP, 不静默退化为 faccessat.
@@ -172,5 +192,16 @@ mod dp2_access_tests {
             faccessat2_syscall(0, 0, 0, 1),
             Err(Errno::Enotsup)
         ));
+    }
+
+    /// unlinkat 只接受 0 与 AT_REMOVEDIR(0x200); 其他位组合必须 EINVAL.
+    #[test]
+    fn unlinkat_rejects_unknown_flags() {
+        for bad in [1, 0x100, 0x400, 0x201, -1] {
+            assert!(
+                matches!(unlinkat_syscall(-100, 0, bad), Err(Errno::Einval)),
+                "flags={bad:#x}"
+            );
+        }
     }
 }
