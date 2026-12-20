@@ -5,11 +5,10 @@
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::sync::Arc;
 
 use edgine::kernel::functions::fs::egfs::egfs_core::Egfs;
-use edgine::kernel::functions::fs::egfs::portable::file::FileBlockDevice;
 use edgine::kernel::functions::fs::egfs::scrub::EgfsFsckReport;
+use edgine_host_tests::egfs_raw_block::{is_block_device, open_data_device};
 
 fn usage() -> ! {
     eprintln!("用法: egfs-fsck <镜像文件> [--repair]");
@@ -48,8 +47,8 @@ fn print_report(report: &EgfsFsckReport) {
 }
 
 fn open_fs(path: &Path) -> Result<Egfs, String> {
-    let device = FileBlockDevice::open(path).map_err(|err| format!("打开镜像失败: {err}"))?;
-    Egfs::open(Arc::new(device)).map_err(|err| format!("挂载镜像失败: {err:?}"))
+    let device = open_data_device(path)?;
+    Egfs::open(device).map_err(|err| format!("挂载镜像失败: {err:?}"))
 }
 
 fn main() -> ExitCode {
@@ -70,6 +69,10 @@ fn main() -> ExitCode {
         }
     }
     if repair {
+        if matches!(is_block_device(&image), Ok(true)) {
+            eprintln!("--repair 不支持真实块设备; 请先备份整盘再手工处理");
+            return ExitCode::from(2);
+        }
         let backup = PathBuf::from(format!("{}.fsck-backup", image.display()));
         if let Err(err) = std::fs::copy(&image, &backup) {
             eprintln!("创建修复前备份失败 ({}): {err}", backup.display());

@@ -3,16 +3,141 @@
 use std::fs::OpenOptions;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use edgine::kernel::functions::fs::egfs::bp::EgfsBlockPointer;
 use edgine::kernel::functions::fs::egfs::egfs_core::Egfs;
+use edgine::kernel::functions::fs::egfs::portable::block::{
+    EGFS_ERR_INVAL, EGFS_ERR_IO, EgfsBlockDevice,
+};
 use edgine::kernel::functions::fs::egfs::portable::error::EgfsError;
 use edgine::kernel::functions::fs::egfs::portable::file::FileBlockDevice;
-use edgine::kernel::functions::fs::egfs::spa::EgfsUberblock;
+use edgine::kernel::functions::fs::egfs::spa::{
+    EgfsUberblock, HV_UBERBLOCK_COUNT, HV_UBERBLOCK_SECTOR,
+};
 use edgine::kernel::functions::fs::egfs::zil::EgfsZilRecord;
 use edgine::kernel::functions::fs::egfs::zil_persist::EgfsZilPersist;
+
+/// 用于回归“缺少提交前持久化屏障”的块设备: 非 uberblock 写入先停在可见缓存,
+/// 只有 flush 才落到 durable; 若 uberblock 在未 flush 时先到达, 模拟掉电只保留
+/// 该 uberblock 扇区并返回 I/O 错误.
+struct ReorderCrashDevice {
+    state: Mutex<ReorderCrashState>,
+}
+
+struct ReorderCrashState {
+    visible: Vec<u8>,
+    durable: Vec<u8>,
+    pending_non_ub: bool,
+    armed: bool,
+    hazard: bool,
+}
+
+impl ReorderCrashDevice {
+    fn new(sector_count: u64) -> Self {
+        let bytes = usize::try_from(sector_count.saturating_mul(512)).expect("测试镜像大小可收窄");
+        Self {
+            state: Mutex::new(ReorderCrashState {
+                visible: vec![0u8; bytes],
+                durable: vec![0u8; bytes],
+                pending_non_ub: false,
+                armed: false,
+                hazard: false,
+            }),
+        }
+    }
+
+    fn arm(&self) {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .armed = true;
+    }
+
+    fn hazard_triggered(&self) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .hazard
+    }
+}
+
+impl EgfsBlockDevice for ReorderCrashDevice {
+    fn sector_count(&self) -> u64 {
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        u64::try_from(state.visible.len() / 512).unwrap_or(0)
+    }
+
+    fn read_sectors(&self, lba: u64, count: u32, buf: &mut [u8]) -> i32 {
+        let need = count as usize * 512;
+        let Ok(start) = usize::try_from(lba.saturating_mul(512)) else {
+            return EGFS_ERR_IO;
+        };
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(end) = start.checked_add(need) else {
+            return EGFS_ERR_IO;
+        };
+        if count == 0 || buf.len() < need || end > state.visible.len() {
+            return EGFS_ERR_INVAL;
+        }
+        buf[..need].copy_from_slice(&state.visible[start..end]);
+        0
+    }
+
+    fn write_sectors(&self, lba: u64, count: u32, buf: &[u8]) -> i32 {
+        let need = count as usize * 512;
+        let Ok(start) = usize::try_from(lba.saturating_mul(512)) else {
+            return EGFS_ERR_IO;
+        };
+        let ub_start = u64::from(HV_UBERBLOCK_SECTOR);
+        let ub_end = ub_start.saturating_add(u64::try_from(HV_UBERBLOCK_COUNT).unwrap_or(0));
+        let is_uberblock = lba >= ub_start && lba.saturating_add(u64::from(count)) <= ub_end;
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(end) = start.checked_add(need) else {
+            return EGFS_ERR_IO;
+        };
+        if count == 0 || buf.len() < need || end > state.visible.len() {
+            return EGFS_ERR_INVAL;
+        }
+        if state.armed && is_uberblock && state.pending_non_ub {
+            state.durable[start..end].copy_from_slice(&buf[..need]);
+            state.hazard = true;
+            state.armed = false;
+            return EGFS_ERR_IO;
+        }
+        state.visible[start..end].copy_from_slice(&buf[..need]);
+        if !is_uberblock {
+            state.pending_non_ub = true;
+        }
+        0
+    }
+
+    fn flush(&self) -> i32 {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let ReorderCrashState {
+            visible,
+            durable,
+            pending_non_ub,
+            ..
+        } = &mut *state;
+        durable.copy_from_slice(visible);
+        *pending_non_ub = false;
+        0
+    }
+}
 
 const SECTORS: u64 = 32_768;
 const UBERBLOCK_SECTORS: u64 = 128;
@@ -611,5 +736,56 @@ fn fsck_detects_reference_inconsistency_and_repair_fixes_it() {
         String::from_utf8_lossy(&out.stderr)
     );
     let _ = std::fs::remove_file(backup);
+    let _ = std::fs::remove_file(path);
+}
+
+#[test]
+fn commit_flushes_zil_before_intermediate_uberblock() {
+    let device = Arc::new(ReorderCrashDevice::new(SECTORS));
+    let fs = Egfs::format(device.clone()).expect("格式化失败");
+    create_file_with(&fs, "/stable", b"stable-data");
+    fs.sync().expect("基础同步失败");
+    device.arm();
+    create_file_with(&fs, "/next", b"next-data");
+    fs.sync()
+        .expect("提交必须在写中间 uberblock 前先刷新 ZIL/元数据");
+    assert!(
+        !device.hazard_triggered(),
+        "缺少提交前持久化屏障: uberblock 先于 ZIL 落盘"
+    );
+    let report = fs.fsck();
+    assert!(report.is_clean(), "提交后 fsck 必须干净: {report:?}");
+    assert_eq!(
+        read_all(&fs, "/next").expect("读取新文件失败"),
+        b"next-data"
+    );
+    drop(fs);
+}
+
+#[test]
+fn reformat_invalidates_previous_uberblock_slots() {
+    let path = temp_path("reformat");
+    {
+        let dev = Arc::new(FileBlockDevice::create(&path, SECTORS).expect("创建镜像失败"));
+        let fs = Egfs::format(dev).expect("首次格式化失败");
+        create_file_with(&fs, "/old", b"old-data");
+        fs.sync().expect("写入旧文件失败");
+        fs.snapshot_create("old-snap").expect("创建旧快照失败");
+        fs.sync().expect("提交旧快照失败");
+    }
+    // 复用同一镜像再次格式化: 不能沿用旧高 txg uberblock 槽.
+    let dev = Arc::new(FileBlockDevice::open(&path).expect("重新打开镜像失败"));
+    let fs = Egfs::format(dev).expect("二次格式化失败");
+    fs.sync().expect("二次格式化同步失败");
+    drop(fs);
+
+    let fs = reopen(&path);
+    assert!(read_all(&fs, "/old").is_err(), "重新格式化后旧文件不应复活");
+    fs.snapshot_create("usb-snap1")
+        .expect("重新格式化后旧快照名不应冲突");
+    fs.sync().expect("新快照同步失败");
+    let report = fs.fsck();
+    assert!(report.is_clean(), "重新格式化后 fsck 必须干净: {report:?}");
+    drop(fs);
     let _ = std::fs::remove_file(path);
 }

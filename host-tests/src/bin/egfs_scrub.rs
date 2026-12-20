@@ -4,10 +4,9 @@
 
 use std::path::Path;
 use std::process::ExitCode;
-use std::sync::Arc;
 
 use edgine::kernel::functions::fs::egfs::egfs_core::Egfs;
-use edgine::kernel::functions::fs::egfs::portable::file::FileBlockDevice;
+use edgine_host_tests::egfs_raw_block::open_data_device;
 
 fn usage() -> ! {
     eprintln!("用法: egfs-scrub <镜像文件>");
@@ -20,14 +19,14 @@ fn main() -> ExitCode {
         usage();
     }
     let path = Path::new(&args[1]);
-    let device = match FileBlockDevice::open(path) {
+    let device = match open_data_device(path) {
         Ok(device) => device,
         Err(err) => {
-            eprintln!("打开镜像失败: {err}");
+            eprintln!("打开设备失败: {err}");
             return ExitCode::from(2);
         }
     };
-    let fs = match Egfs::open(Arc::new(device)) {
+    let fs = match Egfs::open(device) {
         Ok(fs) => fs,
         Err(err) => {
             eprintln!("挂载镜像失败: {err:?}");

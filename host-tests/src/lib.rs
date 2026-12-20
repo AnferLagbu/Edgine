@@ -39,5 +39,7 @@ mod dma_stream;
 pub mod block_sched_model;
 pub mod eevdf_model;
 pub mod egfs_fuse;
+#[cfg(target_os = "linux")]
+pub mod egfs_raw_block;
 pub mod framekernel_bench;
 pub mod fsx;

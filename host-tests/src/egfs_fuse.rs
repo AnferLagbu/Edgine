@@ -1418,8 +1418,9 @@ pub fn mount_image(
     mountpoint: &Path,
     control_socket: Option<&Path>,
 ) -> Result<(), String> {
-    let device = FileBlockDevice::open(image).map_err(|err| format!("打开镜像失败: {err}"))?;
-    let fs = Egfs::open(Arc::new(device)).map_err(|err| format!("挂载镜像失败: {err:?}"))?;
+    let device = crate::egfs_raw_block::open_data_device(image)
+        .map_err(|err| format!("打开设备失败: {err}"))?;
+    let fs = Egfs::open(device).map_err(|err| format!("挂载镜像失败: {err:?}"))?;
     if fs.format_version() != 2 {
         return Err(format!(
             "仅支持 v2 可写镜像, 当前 format_version={}",
@@ -1721,7 +1722,7 @@ fn elapsed_ops(ops: u64, start: std::time::Instant) -> u128 {
 /// 打印 FUSE 适配器 CLI 用法.
 #[must_use]
 pub fn usage() -> &'static str {
-    "用法:\n  egfs-fuse format <镜像> [大小MiB=64]\n  egfs-fuse mount <镜像> <挂载点> [--control-socket <路径>]\n  egfs-fuse ctl <socket> <create <名> | list | destroy <id> | rollback <id> | clone <id> <名>>\n  egfs-fuse bench <临时镜像> [大小MiB=16]"
+    "用法:\n  egfs-fuse format <镜像> [大小MiB=64]\n  egfs-fuse mount <镜像|/dev/disk/by-id/usb-...> <挂载点> [--control-socket <路径>]\n  egfs-fuse ctl <socket> <create <名> | list | destroy <id> | rollback <id> | clone <id> <名>>\n  egfs-fuse bench <临时镜像> [大小MiB=16]"
 }
 
 /// 解析并执行 `egfs-fuse` CLI 参数.

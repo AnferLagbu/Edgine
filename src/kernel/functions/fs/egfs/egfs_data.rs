@@ -589,6 +589,16 @@ impl EgfsData {
         vdev_cfg.partition_start = part_start;
         self.spa.add_vdev_with_device(vdev_cfg, device);
         self.mode.store(EgfsMode::Disk as u8, Ordering::Release);
+        let clear_rc = self.spa.clear_uberblock_ring();
+        if clear_rc != 0 {
+            crate::slog_err!(
+                FS,
+                "[EGFS] FORMAT: 清理旧 uberblock 槽位失败 rc={}, 池不可持久化",
+                clear_rc
+            );
+            self.spa.formatted.store(false, Ordering::Release);
+            return false;
+        }
         let map_rc = self.spa.write_spacemaps_to_disk(1, 2);
         if map_rc != 0 {
             crate::slog_err!(
@@ -2028,6 +2038,20 @@ impl EgfsData {
                 txg,
                 map_rc
             );
+            self.spa.free(&zbp, txg);
+            return None;
+        }
+        // 写中间 uberblock 之前必须先把 ZIL 提交块、元数据与 spacemap 刷到介质:
+        // 否则掉电时设备可能只保留了中间 uberblock, 让 zil_head 指向半写 ZIL 块.
+        let pre_flush_rc = self.spa.flush_device();
+        if pre_flush_rc != 0 {
+            crate::slog_err!(
+                FS,
+                "[EGFS] sync: 提交前持久化屏障失败 (txg={}) rc={}",
+                txg,
+                pre_flush_rc
+            );
+            self.spa.free(&zbp, txg);
             return None;
         }
         // 中间 uberblock: 推进 txg 与 zil_head, 但根元数据仍指向旧版本;

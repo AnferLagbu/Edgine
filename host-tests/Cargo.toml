@@ -34,6 +34,10 @@ path = "src/bin/egfs_scrub.rs"
 name = "egfs-fuse"
 path = "src/bin/egfs_fuse.rs"
 
+[[bin]]
+name = "egfs-mkfs"
+path = "src/bin/egfs_mkfs.rs"
+
 [dependencies]
 # G-07: `bitflags` 直接依赖已移除 — 原 framekernel_bench 的本地 `bitflags!` 复刻
 # 删除后改直引内核 `privileged::mm::PageFlags`, 无本地使用者.

@@ -983,6 +983,41 @@ impl EgfsSpa {
         0
     }
 
+    /// 下发一次设备持久化屏障, 不写 uberblock, 成功返回 0.
+    ///
+    /// 提交路径必须在写中间 uberblock 之前调用: 只有先把 ZIL/元数据/spacemap
+    /// 刷到介质, 掉电时才不会出现 uberblock 指向半写 ZIL block 的悬挂状态.
+    pub fn flush_device(&self) -> i32 {
+        self.sector_io_target()
+            .map_or(KernelError::NotInitialized.as_i32(), |(device, _)| {
+                let before = device.failpoint(EgfsFailPoint::FlushBefore);
+                if before != 0 {
+                    return before;
+                }
+                let rc = device.flush();
+                if rc != 0 {
+                    return rc;
+                }
+                device.failpoint(EgfsFailPoint::FlushAfter)
+            })
+    }
+
+    /// 清空全部 uberblock 环形槽位并刷盘, 供重新格式化复用旧盘时消除旧高 txg 槽.
+    ///
+    /// 挂载按最高有效 txg 选槽; 若只写一个新 txg=1 槽而不清理旧槽, 重新格式化
+    /// 后会把旧文件系统的 uberblock 重新选回来.
+    pub fn clear_uberblock_ring(&self) -> i32 {
+        let zeros = [0u8; 512];
+        for i in 0..HV_UBERBLOCK_COUNT {
+            let sector = HV_UBERBLOCK_SECTOR + crate::functions::intcast::low_u32_from_usize(i);
+            let rc = self.write_sector(sector, &zeros);
+            if rc != 0 {
+                return rc;
+            }
+        }
+        self.flush_device()
+    }
+
     /// 计算校验和, 把当前 uberblock 写入环形槽位, 并更新落盘时间戳.
     ///
     /// 成功返回 0; uberblock 无效或扇区写失败时返回错误码并打印诊断,
@@ -1024,19 +1059,7 @@ impl EgfsSpa {
         }
         // 块层写完成只代表请求已交给驱动; uberblock 是本轮提交的根,
         // 必须再下发一次持久化屏障, 才能把 sync 成功与设备缓存分离.
-        let flush_rc =
-            self.sector_io_target()
-                .map_or(KernelError::NotInitialized.as_i32(), |(device, _)| {
-                    let before = device.failpoint(EgfsFailPoint::FlushBefore);
-                    if before != 0 {
-                        return before;
-                    }
-                    let rc = device.flush();
-                    if rc != 0 {
-                        return rc;
-                    }
-                    device.failpoint(EgfsFailPoint::FlushAfter)
-                });
+        let flush_rc = self.flush_device();
         if flush_rc != 0 {
             crate::slog_err!(
                 FS,

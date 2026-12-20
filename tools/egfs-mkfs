@@ -1,0 +1,8 @@
+#!/bin/bash
+# egfs-mkfs — EGFS 真实 USB 整盘安全格式化 CLI 包装.
+#
+# 用法: tools/egfs-mkfs --device /dev/disk/by-id/usb-... --force --expect-serial <SERIAL> [--expect-size-mib <N>]
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+exec cargo run --quiet --manifest-path "$ROOT/host-tests/Cargo.toml" --bin egfs-mkfs -- "$@"
