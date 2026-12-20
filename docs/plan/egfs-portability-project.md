@@ -294,6 +294,8 @@
 
 **E5.5：真实块设备 / U 盘验收（可选手工门禁，不进 CI）**
 
+**状态**：[X]（已完成：真实 USB raw 块设备后端、`egfs-mkfs` 安全门禁、FUSE/fsck/scrub 块设备挂载，以及物理重插/写入中拔盘验收；验收中修复提交前 flush 屏障与重新格式化清 uberblock 环两处核心缺陷）
+
 **目标**：证明同一核心不只跑文件/loop 后端，还能在真实 USB 块设备上 format/mount/读写/掉线恢复。
 
 **前置**
@@ -311,6 +313,15 @@
 5. `fsync` + `umount`；重新挂载校验；再做一次“写入中拔盘”的掉线测试。
 6. 同一 U 盘接到 Edgine 目标机（或整盘镜像回灌），验证双向挂载。
 7. `fsck.egfs`/`scrub` 报告干净；已提交数据不丢，未提交块可回收。
+
+**实现记录**
+
+- raw 块设备后端：新增 Linux 专用 `host-tests/src/egfs_raw_block.rs`（`RawBlockDevice` 以 512 字节扇区读写整盘），并提供 `host-tests/src/bin/egfs_mkfs.rs` 与 `tools/egfs-mkfs`。安全门禁只接受显式 `/dev/disk/by-id/usb-*` 整盘，校验 USB sysfs、序列号、容量、512 字节逻辑扇区，拒绝分区、根盘、整盘或分区已挂载；`--force` 必填。`egfs-fuse` / `egfs-fsck` / `egfs-scrub` 改用统一的 `open_data_device`，按文件/块设备自动选择后端；`fsck --repair` 对块设备直接拒绝（退出码 2）。
+- 物理写入中拔盘测试暴露并修复核心缺陷 1：`commit_pre_uberblock` 原先在写中间 uberblock 前没有设备持久化屏障，真实 USB 可能让 uberblock 先于半写 ZIL 块落盘。新增 `EgfsSpa::flush_device()`，提交路径在写中间 uberblock 前 flush，失败时释放已分配块；E3 新增 `ReorderCrashDevice` 与 `commit_flushes_zil_before_intermediate_uberblock` 回归测试。
+- 对旧盘重新格式化暴露并修复核心缺陷 2：`format_on_device` 只写新 `txg=1` 槽，未清理 128 个 uberblock 环形槽，挂载按最大有效 txg 选槽会复活旧文件系统。新增 `EgfsSpa::clear_uberblock_ring()`，格式化先清零全部槽并 flush；E3 新增 `reformat_invalidates_previous_uberblock_slots` 回归测试。
+- 手工验收脚本归档为 `scripts/egfs_usb_acceptance.sh`、`scripts/egfs_usb_replug_verify.sh`、`scripts/egfs_usb_drop_test.sh`，均以 root 在 BIXI 上运行；不接入 CI。
+- 验收实测：Netac OnlyDisk（序列号 `3085474631620003`，`29700 MiB`，`60825600` 个 512 字节扇区）格式化为 v2；混合负载含多级目录、8 MiB 随机 `large.bin`（sha256 `85899a1d8d75001723125aaca78ce3857961ba322a6e859b05552ffc970c0789`）、64 MiB 稀疏文件 HEAD/TAIL、xattr `user.egfs=usb-ok` 与快照 `usb-snap1`；重新挂载与物理重新插拔后数据、快照、fsck 与 scrub（`verified=2124 corrupt=0`）全部通过；写入中拔盘测试 `UNPLUG_DETECTED=OK`、重插后 fsck/scrub `clean`、既有数据与快照完整、未提交 `drop.bin` 残留 0 字节，输出 `DROP_TEST_OK`。详见 [egfs-usb-acceptance.md](../report/egfs-usb-acceptance.md)。
+- 边界：步骤 6 的 Edgine 目标机侧沿用 E5 的核心级跨 OS 双向镜像验收（同一核心、文件后端）；本轮物理 U 盘验收覆盖 Linux FUSE raw 后端、物理重插与写入中拔盘恢复，未在 Edgine 内核目标机上直接挂载该 U 盘。
 
 **说明**
 
