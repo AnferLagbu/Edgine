@@ -204,7 +204,7 @@
 
 - **现状**
   - 描述：工程册 [`egfs-portability-project.md`](./egfs-portability-project.md) 的 E0、E1、E1.5、E2、E3、E4、E5、E6 已全部 `[X]`；核心经 `portable/` 在 host 独立运行，v2 持久快照/ZIL/fsck/scrub 落地，`EG_SNAPSHOT_*` 零命中，`tools/egfs-fuse` 与跨 OS 双向镜像 e2e/性能基线归档，文档与台账闭合。
-  - 方案：本线收口；后续「架构原生 syscall 编号」的 EGFS 硬前置已解除，等待用户确认后启动 NS-0。
+  - 方案：本线收口；后续「架构原生 syscall 编号」的 EGFS 硬前置已解除，NS-0 基线已完成，见 [audit-native-syscall-baseline.md](../report/audit-native-syscall-baseline.md)。
   - 状态：[X]
 
 - **EG-0：E0 设计冻结与基线**
@@ -259,7 +259,7 @@
 | Wave 3 | LC-2-c、SG-4、SG-5、SG-6、EG-3、EG-4 | FG-2（shadow 状态机） | SGEG M1 收口；EGFS v2 + ZIL/fsck；FREG shadow 无差异 |
 | Wave 4 | FG-3a、FG-3、FG-4、FG-5、FG-6、EG-5、EG-6、EG-7 | LC-3 仅触发项 | FREG create 化重建；EGFS ioctl/FUSE/退役；LC 深度项按触发 |
 | Wave 5 | R5 残留、文档与审计收口 | — | R 线按档收口；五条线台账一致；0.1 后基线冻结 |
-| 后续工程 | NS-0..NS-5（架构原生 syscall 编号） | — | EGFS E0–E6 已全部收口，前置解除；等待用户确认后启动；详见 [native-syscall-numbering-project.md](./native-syscall-numbering-project.md) |
+| 后续工程 | NS-0..NS-5（架构原生 syscall 编号） | — | EGFS E0–E6 已全部收口；NS-0 基线已完成，NS-1 待推进；详见 [native-syscall-numbering-project.md](./native-syscall-numbering-project.md) |
 
 - **串行红线**
   - 描述：`SG-1` 不在 `LC-1` 前；`FG-3` 不在 `EG-3` 前；`EG-5` 不在 `SG-1` 前；`FG-5` 不在 `SG-2` 前。
@@ -268,7 +268,7 @@
 
 - **EGFS 后置工程：架构原生 syscall 编号**
   - 描述：保留共享一份 syscall 实现与分发，把编号表改成每架构原生 Linux 编号，删除 aarch64↔x86_64 运行时翻译表与 `PRIVATE_LEGACY_BASE` 伪私有段；EG/SGEG 私有号保持跨架构同号。
-  - 方案：EGFS 的 [egfs-portability-project.md](./egfs-portability-project.md) E0–E6 已全部完成，前置解除；不并入五条线施工，待用户确认后执行 NS-0。详见 [native-syscall-numbering-project.md](./native-syscall-numbering-project.md)。
+  - 方案：EGFS 的 [egfs-portability-project.md](./egfs-portability-project.md) E0–E6 已全部完成，前置解除；不并入五条线施工，NS-0 已完成基线，后续按 [native-syscall-numbering-project.md](./native-syscall-numbering-project.md) 推进 NS-1..NS-5。
   - 状态：[]
 
 ## 验收与回滚

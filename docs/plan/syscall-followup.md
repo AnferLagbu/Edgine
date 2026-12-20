@@ -4,7 +4,7 @@
 > 本总纲规划**剩余任务**：功能实装（T1）、分层迁移（T2）、半成品清除（T3）、审计核实（T4/T5/T6）、Linux ABI 兼容（T7，2026-11-25 已按方案一收口）。
 > 数据来源：分册 9 工程计划 D + syscall-dispatch-cleanup B2 分类 + 2026-09-15 源码核实。
 
-> **EGFS 收口联动**：[egfs-portability-project.md](./egfs-portability-project.md) 的 E0–E6 已全部 `[X]`；`EG_SNAPSHOT_*` 四个私有号已真删且 `rg '\bEG_SNAPSHOT(_|\b)' src host-tests` 零命中，快照控制面走 `EGFS_IOC_SNAPSHOT_*` 与 `egfs snapshot` CLI。[native-syscall-numbering-project.md](./native-syscall-numbering-project.md) 的 EGFS 硬前置已解除，仍按约定等待用户确认后启动 NS-0，不把改动混入本总纲。
+> **EGFS 收口联动**：[egfs-portability-project.md](./egfs-portability-project.md) 的 E0–E6 已全部 `[X]`；`EG_SNAPSHOT_*` 四个私有号已真删且 `rg '\bEG_SNAPSHOT(_|\b)' src host-tests` 零命中，快照控制面走 `EGFS_IOC_SNAPSHOT_*` 与 `egfs snapshot` CLI。[native-syscall-numbering-project.md](./native-syscall-numbering-project.md) 的 EGFS 硬前置已解除；NS-0 已完成基线盘点（[audit-native-syscall-baseline.md](../report/audit-native-syscall-baseline.md)），NS-1 待推进，不把编号迁移混入本总纲。
 
 ## 描述
 

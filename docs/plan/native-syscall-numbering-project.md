@@ -88,8 +88,8 @@
 
 - **NS-0：基线与设计细节冻结**
   - 描述：在 EGFS 全部收口后重新盘点 `linux_syscall`、内核 `SYS_*` 常量、用户库 `sys.rs` 常量与 `abi_nr`、aarch64 入口翻译、`PRIVATE_LEGACY_BASE`、ABI 边界测试和相关文档；输出两架构编号差异表与 x86 遗留 → aarch64 原生替代映射表。
-  - 方案：不改行为；确认共享分发采用「按目标架构编译期常量」路径，不新增运行时语义解码表；列出 `#[cfg(target_arch)]` 独有分支和参数 ABI 适配点；基线工作树与审计读数留档。
-  - 状态：[]
+  - 方案：不改行为；确认共享分发采用「按目标架构编译期常量」路径，不新增运行时语义解码表；列出 `#[cfg(target_arch)]` 独有分支和参数 ABI 适配点；基线工作树与审计读数留档。基线报告见 [audit-native-syscall-baseline.md](../report/audit-native-syscall-baseline.md)。
+  - 状态：[X]
 
 - **NS-1：`edgine-abi` 拆分为双架构原生编号表**
   - 描述：将 `src/rust/edgine-abi/src/linux_syscall.rs` 拆成按架构组织的原生编号模块（x86_64/aarch64）与共享私有号模块；双架构原始表都可在 host 测试直接校验，当前目标架构通过 `cfg` 导出可用常量；删除 `canonical_to_aarch64` 与 `aarch64_to_canonical`。
@@ -119,9 +119,9 @@
 ### 待办
 
 - **开工前置确认**
-  - 描述：EGFS 可移植性工程已全部完成（E0–E6 均 `[X]`），前置已解除；仍由用户确认后启动 NS-0，确认前不改代码、不改编号表。
-  - 方案：启动时执行 NS-0；期间仅维护本计划文档状态。
-  - 状态：[]
+  - 描述：EGFS 可移植性工程已全部完成（E0–E6 均 `[X]`），前置已解除；用户已确认启动本工程，NS-0 已完成基线盘点。
+  - 方案：NS-0 的差异表、遗留号替代表、架构适配点与基线读数已写入 [audit-native-syscall-baseline.md](../report/audit-native-syscall-baseline.md)，后续按工作包推进 NS-1..NS-5。
+  - 状态：[X]
 
 - **按工作包推进 NS-0..NS-5**
   - 描述：每一包单独验收与提交，不把编号切换、legacy 迁移和文档清理混成不可回滚的大提交。

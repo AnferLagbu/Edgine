@@ -6,7 +6,7 @@
 
 > 裁定：对外只承诺 **Linux ABI**；EG 私有号目标态为 **0**。若未来确有「Linux 无等价 + 真实产品用途」的需求，按本册三条件重新申请，不在本轮保留。
 > 本册是退役台账，不是一次性删除清单。盘点基准：2026-11-24，
-> `src/kernel/privileged/syscall/types.rs` + `src/rust/edgine-abi` 共 **76 个私有常量**；
+> `src/kernel/privileged/syscall/types.rs` + `src/rust/edgine-abi` 在 2026-11-24 盘点为 **76 个私有常量**；`EG_SNAPSHOT_*` 四个退役后当前实测 72 个（67 个直接定义 + 5 个单源转引，见 [audit-native-syscall-baseline.md](../report/audit-native-syscall-baseline.md)）；
 > 另有 `PRIVATE_LEGACY_BASE` 下 31 个 x86-only 遗留映射，单独处理。
 > 关联：[syscall-followup.md](./syscall-followup.md)、[wasm-userspace-migration.md](./wasm-userspace-migration.md)、
 > [service-placement-design.md](../design/service-placement-design.md)、
