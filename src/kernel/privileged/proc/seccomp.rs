@@ -413,3 +413,57 @@ pub fn add_rule(pid: u64, rule: SeccompRule) -> Result<(), Errno> {
         })
         .unwrap_or(Err(Errno::Esrch))
 }
+
+#[cfg(test)]
+mod ns4_tests {
+    use super::*;
+    use edgine_abi::linux_syscall::{aarch64 as arm, x86_64 as x86};
+
+    /// 严格白名单必须是当前架构的原生号, 而不是固定写死 x86 号.
+    #[test]
+    fn strict_whitelist_uses_target_native_numbers() {
+        #[cfg(target_arch = "x86_64")]
+        assert_eq!(
+            STRICT_ALLOWED,
+            &[
+                x86::SYS_READ,
+                x86::SYS_WRITE,
+                x86::SYS_EXIT,
+                x86::SYS_EXIT_GROUP,
+                x86::SYS_RT_SIGRETURN,
+            ]
+        );
+        #[cfg(target_arch = "aarch64")]
+        assert_eq!(
+            STRICT_ALLOWED,
+            &[
+                arm::SYS_READ,
+                arm::SYS_WRITE,
+                arm::SYS_EXIT,
+                arm::SYS_EXIT_GROUP,
+                arm::SYS_RT_SIGRETURN,
+            ]
+        );
+        assert!(STRICT_ALLOWED.contains(&crate::privileged::syscall::types::SYS_READ));
+        assert!(STRICT_ALLOWED.contains(&crate::privileged::syscall::types::SYS_WRITE));
+        assert!(STRICT_ALLOWED.contains(&crate::privileged::syscall::types::SYS_RT_SIGRETURN));
+    }
+
+    /// aarch64 原生号规则必须在机制层精确命中, 并不接受 x86_64 别名号.
+    #[test]
+    fn aarch64_native_rule_hits_without_x86_alias() {
+        let filter = SeccompFilter::new(
+            alloc::vec![SeccompRule {
+                syscall_nr: arm::SYS_WRITE,
+                arg_comparators: alloc::vec![],
+                action: SeccompAction::Errno(Errno::Eperm as u32),
+            }],
+            SeccompAction::Allow,
+        );
+        assert_eq!(
+            filter.check(arm::SYS_WRITE, &[0; 6]),
+            SeccompAction::Errno(Errno::Eperm as u32)
+        );
+        assert_eq!(filter.check(x86::SYS_WRITE, &[0; 6]), SeccompAction::Allow);
+    }
+}

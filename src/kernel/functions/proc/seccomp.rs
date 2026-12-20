@@ -641,11 +641,11 @@ mod tests {
     use super::*;
     use crate::privileged::proc::scheduler::Scheduler;
     use crate::privileged::proc::{PROCESS_TABLE, Process};
-    // 测试只依赖 syscall 编号 ABI 本身 (read/write 在 x86_64 与 aarch64 同为 0/1),
-    // 不导入 privileged / functions 的 syscall 模块, 避免给 functions 边界加跨模块依赖.
-    const SYS_READ: u64 = 0;
-    const SYS_WRITE: u64 = 1;
+    // 测试只依赖 syscall 编号 ABI 本身: 直接取目标架构原生表, 不导入
+    // privileged / functions 的 syscall 模块, 避免给 functions 边界加跨模块依赖.
     use alloc::boxed::Box;
+    use edgine_abi::linux_syscall::{SYS_READ, SYS_WRITE};
+    use edgine_abi::linux_syscall::{aarch64 as arm, x86_64 as x86};
 
     // ---- cBPF 指令构造助手 ----
 
@@ -1195,6 +1195,47 @@ mod tests {
         let proc = TestProc::new("seccomp-bad-op");
         let _cur = CurrentGuard::set(proc.0);
         assert_eq!(seccomp_syscall(2, 0, 0), Errno::Einval.as_ret());
+    }
+
+    #[test]
+    fn test_seccomp_filter_matches_aarch64_native_nr_without_x86_confusion() {
+        // 以 aarch64 原生 write=64 / rt_sigreturn=139 编译规则: 必须命中本架构号,
+        // 不得命中 x86_64 同名 syscall 号 (1 / 15), 证明规则求值按原生号精确匹配.
+        let prog = [
+            ld(0),
+            jeq(arm::SYS_WRITE as u32, 0, 1),
+            ret_errno(Errno::Eperm),
+            ret(RET_ALLOW),
+        ];
+        let filter = compile_filter(&prog).expect("aarch64 原生号规则必须可编译");
+        assert_eq!(
+            filter.check(arm::SYS_WRITE, &[0; 6]),
+            SeccompAction::Errno(Errno::Eperm as u32),
+            "aarch64 原生 write 必须命中"
+        );
+        assert_eq!(
+            filter.check(x86::SYS_WRITE, &[0; 6]),
+            SeccompAction::Allow,
+            "x86_64 同语义但不同号的 write 不得被误判命中"
+        );
+        let sigreturn = SeccompFilter::new(
+            alloc::vec![SeccompRule {
+                syscall_nr: arm::SYS_RT_SIGRETURN,
+                arg_comparators: alloc::vec![],
+                action: SeccompAction::KillThread,
+            }],
+            SeccompAction::Allow,
+        );
+        assert_eq!(
+            sigreturn.check(arm::SYS_RT_SIGRETURN, &[0; 6]),
+            SeccompAction::KillThread,
+            "aarch64 rt_sigreturn=139 必须命中"
+        );
+        assert_eq!(
+            sigreturn.check(x86::SYS_RT_SIGRETURN, &[0; 6]),
+            SeccompAction::Allow,
+            "x86_64 rt_sigreturn=15 不得命中"
+        );
     }
 
     #[test]

@@ -125,3 +125,48 @@ pub fn register_functions_dispatch() -> Result<(), AlreadyRegistered> {
     );
     r.map_err(|_| AlreadyRegistered)
 }
+
+#[cfg(test)]
+mod ns4_tests {
+    use super::*;
+    use crate::functions::syscall::types::{
+        SYS_MKDIRAT, SYS_OPENAT, SYS_RT_SIGRETURN, SYS_UNLINKAT,
+    };
+
+    /// 原生号关键分发臂可达: *at 臂返回真实错误而非 ENOSYS, rt_sigreturn 留给入口特判.
+    #[test]
+    fn native_dispatch_arms_are_reachable_and_not_enosys() {
+        let dispatch = |num: u64, args: [u64; 6]| {
+            <FunctionsSyscallDispatch as SyscallDispatch>::dispatch(
+                &FunctionsSyscallDispatch,
+                num,
+                args,
+            )
+        };
+        assert_eq!(
+            dispatch(SYS_UNLINKAT, [0, 0, 1, 0, 0, 0]),
+            Errno::Einval.as_ret(),
+            "unlinkat 非法 flags 必须到达 `*at` 分发臂并返回 EINVAL"
+        );
+        assert_eq!(
+            dispatch(SYS_MKDIRAT, [0, 0, 0o755, 0, 0, 0]),
+            Errno::Efault.as_ret(),
+            "mkdirat 空路径必须到达 *at 分发臂并返回 EFAULT"
+        );
+        assert_eq!(
+            dispatch(SYS_OPENAT, [0, 0, 0, 0, 0, 0]),
+            Errno::Efault.as_ret(),
+            "openat 空路径必须到达 *at 分发臂并返回 EFAULT"
+        );
+        assert_eq!(
+            dispatch(SYS_RT_SIGRETURN, [0; 6]),
+            crate::functions::syscall::types::ENOSYS_RET,
+            "rt_sigreturn 由入口在进入共享分发前特判"
+        );
+        assert_eq!(
+            dispatch(u64::MAX, [0; 6]),
+            crate::functions::syscall::types::ENOSYS_RET,
+            "未知号必须回落 ENOSYS"
+        );
+    }
+}

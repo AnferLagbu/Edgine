@@ -230,3 +230,73 @@ fn ns3_kernel_legacy_dispatch_arms_are_x86_only() {
     assert!(!abi_mod.contains("compat"));
     assert!(!abi_mod.contains("canonical_to_aarch64"));
 }
+
+#[test]
+fn ns4_native_number_negative_control_pairs() {
+    // 同一语义在两架构的原生号不同；负控制锁住「误把 aarch64 原生号当 x86 号」.
+    assert_eq!((x86::SYS_READ, arm::SYS_READ), (0, 63));
+    assert_eq!((x86::SYS_WRITE, arm::SYS_WRITE), (1, 64));
+    assert_eq!((x86::SYS_CLONE, arm::SYS_CLONE), (56, 220));
+    assert_eq!((x86::SYS_EXECVE, arm::SYS_EXECVE), (59, 221));
+    assert_eq!((x86::SYS_RT_SIGRETURN, arm::SYS_RT_SIGRETURN), (15, 139));
+    assert_eq!((x86::SYS_OPENAT, arm::SYS_OPENAT), (257, 56));
+    assert_eq!((x86::SYS_NEWFSTATAT, arm::SYS_NEWFSTATAT), (262, 79));
+    assert_eq!((x86::SYS_UNLINKAT, arm::SYS_UNLINKAT), (263, 35));
+    assert_eq!((x86::SYS_MKDIRAT, arm::SYS_MKDIRAT), (258, 34));
+    // aarch64 openat=56 恰与 x86 clone=56 撞号: 共享分发不能收到未按本架构选择的号.
+    assert_eq!(arm::SYS_OPENAT, x86::SYS_CLONE);
+    assert_ne!(arm::SYS_OPENAT, x86::SYS_OPENAT);
+    assert_ne!(arm::SYS_RT_SIGRETURN, x86::SYS_RT_SIGRETURN);
+}
+
+#[test]
+fn ns4_kernel_observability_uses_target_native_constants() {
+    let types = include_str!("../../src/kernel/privileged/syscall/types.rs");
+    assert!(types.contains("pub const fn is_rt_sigreturn(nr: u64) -> bool"));
+    assert!(types.contains(
+        "pub const SYS_RT_SIGRETURN: u64 = edgine_abi::linux_syscall::SYS_RT_SIGRETURN;"
+    ));
+    assert!(types.contains("pub const SYS_OPENAT: u64 = edgine_abi::linux_syscall::SYS_OPENAT;"));
+    assert!(types.contains("pub const fn is_linux_nr(nr: u64) -> bool"));
+    assert!(types.contains("pub const fn is_private_nr(nr: u64) -> bool"));
+
+    let aarch64_entry = include_str!("../../src/kernel/privileged/arch/aarch64/exception.rs");
+    assert!(aarch64_entry.contains("let syscall_num = frame.x8;"));
+    assert!(aarch64_entry.contains("types::is_rt_sigreturn(syscall_num)"));
+    assert!(!aarch64_entry.contains("aarch64_to_canonical"));
+
+    let x86_entry = include_str!("../../src/kernel/privileged/syscall/dispatch.rs");
+    assert!(
+        x86_entry.contains("syscall_num == crate::privileged::syscall::types::SYS_RT_SIGRETURN")
+    );
+    assert!(!x86_entry.contains("aarch64_to_canonical"));
+
+    let seccomp = include_str!("../../src/kernel/privileged/proc/seccomp.rs");
+    assert!(seccomp.contains("SYS_READ"));
+    assert!(seccomp.contains("SYS_WRITE"));
+    assert!(seccomp.contains("SYS_RT_SIGRETURN"));
+    let seccomp_policy = include_str!("../../src/kernel/functions/proc/seccomp.rs");
+    assert!(
+        !seccomp_policy.contains("const SYS_READ: u64 = 0"),
+        "seccomp 策略测试不得写死 x86_64 号"
+    );
+    assert!(seccomp_policy.contains("edgine_abi::linux_syscall::{SYS_READ, SYS_WRITE}"));
+
+    let domain = include_str!("../../src/kernel/privileged/proc/domain.rs");
+    assert!(domain.contains("SYS_OPENAT"));
+    assert!(domain.contains("test_domain_gate_aarch64_numbers_do_not_match_x86_rules"));
+}
+
+#[test]
+fn ns4_private_number_single_source_stable() {
+    use edgine_abi::linux_syscall::private as p;
+    assert_eq!(p::PRIVATE_BASE, 0x4000_0000);
+    assert_eq!(p::PRIVATE_END, 0x4000_2000);
+    assert_eq!(p::SYS_SGEG_SET_DOMAIN_FLAGS, p::PRIVATE_BASE + 415);
+    assert_eq!(p::SYS_SGEG_GET_DOMAIN_FLAGS, p::PRIVATE_BASE + 414);
+    assert_eq!(p::SYS_SGEG_SCHED_SNAPSHOT, p::PRIVATE_BASE + 464);
+    assert_eq!(
+        private::SYS_SGEG_SET_DOMAIN_FLAGS,
+        p::SYS_SGEG_SET_DOMAIN_FLAGS
+    );
+}

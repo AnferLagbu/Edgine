@@ -109,7 +109,7 @@
 - **NS-4：观测面与负控制验收**
   - 描述：补 aarch64 原生号 `seccomp`/域门控命中测试、私有号双架构同号测试、原生号与错误号边界测试；对「误把 aarch64 原生号当 x86 号」构造负控制，确认共享分发不会串号。
   - 方案：host 测试验证双架构编号表与私有号表；内核单测覆盖原生号 `rt_sigreturn` 判定与分发关键臂；QEMU 双架构重复执行现有 musl/glibc/busybox/python 兼容矩阵与进程/文件/网络探针。
-  - 状态：[]
+  - 状态：[X]
 
 - **NS-5：清理、文档与收口**
   - 描述：全仓确认 `linux_syscall`、`canonical_to_aarch64`、`aarch64_to_canonical`、`abi_nr`、`PRIVATE_LEGACY_BASE` 零引用；同步 `docs/explain/` 现状文档、`linux-compat-maintenance.md` 中编号说明与 `private-abi-retirement.md` 的 legacy 边界；删除旧编号表模块与对应死测试。

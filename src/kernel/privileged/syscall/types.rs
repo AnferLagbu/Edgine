@@ -42,6 +42,16 @@ pub const fn is_private_nr(nr: u64) -> bool {
     nr >= edgine_abi::linux_syscall::PRIVATE_BASE && nr < edgine_abi::linux_syscall::PRIVATE_END
 }
 
+/// 判定编号是否为当前架构的 `rt_sigreturn` 原生号.
+///
+/// 入口在正常分发前用本判定截获信号返回; x86_64 (15) 与 aarch64 (139)
+/// 各自按目标架构常量匹配, 不做跨架构编号翻译.
+#[inline]
+#[must_use]
+pub const fn is_rt_sigreturn(nr: u64) -> bool {
+    nr == SYS_RT_SIGRETURN
+}
+
 /// functions 层未处理 syscall 的返回码 (=-ENOSYS), 供 privileged 回退处理.
 ///
 /// 作为 functions→privileged 分发回退哨兵, 与 `FallbackSyscallDispatch` 返回值一致.
@@ -1368,3 +1378,70 @@ pub const SYS_IO_URING_SETUP: u64 = edgine_abi::linux_syscall::SYS_IO_URING_SETU
 pub const SYS_IO_URING_ENTER: u64 = edgine_abi::linux_syscall::SYS_IO_URING_ENTER;
 /// `SYS_IO_URING_REGISTER` — 注册 `io_uring` 缓冲区或文件
 pub const SYS_IO_URING_REGISTER: u64 = edgine_abi::linux_syscall::SYS_IO_URING_REGISTER;
+
+#[cfg(test)]
+mod ns4_tests {
+    use super::*;
+
+    /// 目标架构公共常量必须直接等于本架构原生表值, 并拒绝另一架构的号.
+    #[test]
+    fn target_public_constants_match_native_arch_table() {
+        #[cfg(target_arch = "x86_64")]
+        {
+            assert_eq!(SYS_READ, edgine_abi::linux_syscall::x86_64::SYS_READ);
+            assert_eq!(SYS_WRITE, edgine_abi::linux_syscall::x86_64::SYS_WRITE);
+            assert_eq!(SYS_RT_SIGRETURN, 15);
+            assert_ne!(
+                SYS_RT_SIGRETURN,
+                edgine_abi::linux_syscall::aarch64::SYS_RT_SIGRETURN
+            );
+            assert_eq!(SYS_CLONE, 56);
+            assert_ne!(SYS_CLONE, edgine_abi::linux_syscall::aarch64::SYS_CLONE);
+        }
+        #[cfg(target_arch = "aarch64")]
+        {
+            assert_eq!(SYS_READ, edgine_abi::linux_syscall::aarch64::SYS_READ);
+            assert_eq!(SYS_WRITE, edgine_abi::linux_syscall::aarch64::SYS_WRITE);
+            assert_eq!(SYS_RT_SIGRETURN, 139);
+            assert_ne!(
+                SYS_RT_SIGRETURN,
+                edgine_abi::linux_syscall::x86_64::SYS_RT_SIGRETURN
+            );
+            assert_eq!(SYS_CLONE, 220);
+            assert_ne!(SYS_CLONE, edgine_abi::linux_syscall::x86_64::SYS_CLONE);
+            assert_eq!(SYS_OPENAT, 56);
+        }
+    }
+
+    /// `rt_sigreturn` 原生号判定只接受本架构号; 另一架构号必须被拒绝.
+    #[test]
+    fn rt_sigreturn_decision_uses_target_native_number() {
+        #[cfg(target_arch = "x86_64")]
+        {
+            assert!(is_rt_sigreturn(15));
+            assert!(!is_rt_sigreturn(139));
+        }
+        #[cfg(target_arch = "aarch64")]
+        {
+            assert!(is_rt_sigreturn(139));
+            assert!(!is_rt_sigreturn(15));
+        }
+        assert!(SYS_RT_SIGRETURN < edgine_abi::linux_syscall::PRIVATE_BASE);
+    }
+
+    /// 公开号/私有号区间边界: Linux 公开号不含私有基址, 私有号不含 `PRIVATE_END`.
+    #[test]
+    fn native_and_private_number_boundaries() {
+        assert!(is_linux_nr(0));
+        assert!(is_linux_nr(edgine_abi::linux_syscall::PRIVATE_BASE - 1));
+        assert!(!is_linux_nr(edgine_abi::linux_syscall::PRIVATE_BASE));
+        assert!(is_private_nr(edgine_abi::linux_syscall::PRIVATE_BASE));
+        assert!(is_private_nr(edgine_abi::linux_syscall::PRIVATE_END - 1));
+        assert!(!is_private_nr(edgine_abi::linux_syscall::PRIVATE_END));
+        assert!(is_linux_nr(edgine_abi::linux_syscall::aarch64::SYS_WRITE));
+        assert!(is_linux_nr(edgine_abi::linux_syscall::x86_64::SYS_WRITE));
+        assert!(is_private_nr(
+            edgine_abi::linux_syscall::private::SYS_SGEG_SET_DOMAIN_FLAGS
+        ));
+    }
+}

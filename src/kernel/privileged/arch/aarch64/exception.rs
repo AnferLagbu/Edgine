@@ -614,7 +614,7 @@ pub extern "C" fn svc_handler(frame: &mut ExceptionFrame) -> u64 {
     // rt_sigreturn 特殊处理: 需要直接修改 frame, 不走正常 dispatch.
     // aarch64 原生号沿用 Linux UAPI 139 (由 trampoline 以 `movz x8, #139` 发起),
     // 与共享恢复流程 `restore_user_signal_frame` 对接.
-    if syscall_num == crate::privileged::syscall::types::SYS_RT_SIGRETURN {
+    if crate::privileged::syscall::types::is_rt_sigreturn(syscall_num) {
         // 用户栈信号帧不可读 (munmap/越界) 时按 SIGSEGV 终止线程组,
         // 不带着未恢复的帧返回用户态.
         if !crate::privileged::proc::restore_user_signal_frame(frame) {

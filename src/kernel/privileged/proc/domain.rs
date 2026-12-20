@@ -383,6 +383,60 @@ mod tests {
         ));
     }
 
+    /// 跨架构原生号隔离: 目标架构必须命中本架构号, 另一架构的号不得串入同一判定.
+    #[test]
+    fn test_domain_gate_native_number_arch_isolation() {
+        use edgine_abi::linux_syscall::{aarch64 as arm, x86_64 as x86};
+        let args = [0u64; 6];
+        let write_open = [0, 0, 0o2, 0, 0, 0];
+        #[cfg(target_arch = "x86_64")]
+        {
+            assert!(denied_by(DomainFlags::NO_FORK, x86::SYS_CLONE, &args));
+            assert!(!denied_by(DomainFlags::NO_FORK, arm::SYS_CLONE, &args));
+            assert!(denied_by(
+                DomainFlags::READONLY,
+                x86::SYS_OPENAT,
+                &write_open
+            ));
+            assert!(!denied_by(
+                DomainFlags::READONLY,
+                arm::SYS_OPENAT,
+                &write_open
+            ));
+        }
+        #[cfg(target_arch = "aarch64")]
+        {
+            assert!(denied_by(DomainFlags::NO_FORK, arm::SYS_CLONE, &args));
+            assert!(!denied_by(DomainFlags::NO_FORK, x86::SYS_CLONE, &args));
+            assert!(denied_by(
+                DomainFlags::READONLY,
+                arm::SYS_OPENAT,
+                &write_open
+            ));
+            assert!(!denied_by(
+                DomainFlags::READONLY,
+                x86::SYS_OPENAT,
+                &write_open
+            ));
+        }
+    }
+
+    /// 负控制: 在 x86_64 构建上把 aarch64 原生号当成 x86 号传入, 不得触发任何门控.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn test_domain_gate_aarch64_numbers_do_not_match_x86_rules() {
+        use edgine_abi::linux_syscall::aarch64 as arm;
+        let args = [0u64; 6];
+        assert!(!denied_by(DomainFlags::NO_FORK, arm::SYS_CLONE, &args));
+        assert!(!denied_by(DomainFlags::NO_EXEC, arm::SYS_EXECVE, &args));
+        assert!(!denied_by(DomainFlags::NO_NET, arm::SYS_SOCKET, &args));
+        assert!(!denied_by(
+            DomainFlags::READONLY,
+            arm::SYS_OPENAT,
+            &[0, 0, 0o2, 0, 0, 0]
+        ));
+    }
+
     /// 位常量数值与门控语义表一致 (防止位偏移漂移)
     #[test]
     fn test_domain_flags_bit_values() {
