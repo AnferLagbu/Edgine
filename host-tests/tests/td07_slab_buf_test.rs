@@ -6,11 +6,12 @@
 //   3. smoltcp close 路径必须 `k_free` 4 个非空指针
 //   4. k_free 后必须置回 null (防 double free)
 
-use std::fs;
+mod common;
+
 use std::path::Path;
 
 const NET_INIT: &str = "src/kernel/privileged/net/init.rs";
-const NET_SM_FI: &str = "src/kernel/privileged/net/init/sm_fi.rs";
+const NET_SM_FI: &str = "src/kernel/privileged/net/init/sm_fi";
 // B04-09 (2026-08-25): buffer accessor 与 k_malloc/k_free 逻辑随拆分
 // 移至 init/raw.rs, init.rs 经 `pub use raw::*` 引用.
 const NET_RAW: &str = "src/kernel/privileged/net/init/raw.rs";
@@ -20,7 +21,7 @@ fn read(path: &str) -> String {
         .parent()
         .unwrap()
         .join(path);
-    fs::read_to_string(&p).unwrap_or_else(|_| panic!("读 {path}"))
+    common::read_source_tree(&p)
 }
 
 /// 合并读取 init.rs 与 init/raw.rs 源码 (slab 缓冲逻辑所在位置).

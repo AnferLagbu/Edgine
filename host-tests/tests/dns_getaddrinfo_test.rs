@@ -17,14 +17,14 @@
 //! `smap_is_enabled` 读 CR4 (ring-0 特权指令), host x86_64 (ring-3) 必 SIGSEGV,
 //! 故无法在 host 腿覆盖; 其映射逻辑由后端源码 + e2e 真机腿保证.
 
-use std::fs;
+mod common;
 
 use edgine::kernel::functions::syscall::FunctionsSyscallDispatch;
 use edgine::kernel::functions::syscall::types as ktypes;
 use edgine::kernel::privileged::syscall::{Errno, SyscallDispatch};
 use edgine_abi::net as abi;
 
-const USER_SYS: &str = "../src/user/lib/src/sys.rs";
+const USER_SYS: &str = "../src/user/lib/src/sys";
 
 /// ABI 单源: 编号 812 内核/ABI 同源, 地址族常量与 Linux `AF_INET`/`AF_INET6` 一致.
 #[test]
@@ -66,7 +66,7 @@ fn dispatch_does_not_fall_back_to_enosys() {
 /// userlib 包装接线 (源码契约): `getaddrinfo` 经 `sys3` 发 `EG_GETADDRINFO`.
 #[test]
 fn contract_userlib_wrapper_wiring() {
-    let sys = fs::read_to_string(USER_SYS).unwrap_or_else(|e| panic!("read {USER_SYS} 失败: {e}"));
+    let sys = common::read_source_tree(std::path::Path::new(USER_SYS));
     assert!(
         sys.contains("pub fn getaddrinfo(name: &[u8], out: &mut EgAddrInfo) -> i64"),
         "userlib 应有 getaddrinfo 包装 (E1-c)"

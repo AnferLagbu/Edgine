@@ -6,19 +6,20 @@
 //
 // 注: 静态契约扫描, 不进内核态.
 
-use std::fs;
+mod common;
+
 use std::path::Path;
 
 // vfs_close_internal 已在 B 方案拆分第二步从 api.rs 物理迁至 handle.rs
 const VFS_HANDLE: &str = "src/kernel/functions/fs/handle.rs";
-const EGFS: &str = "src/kernel/functions/fs/egfs/core/egfs_data.rs";
+const EGFS: &str = "src/kernel/functions/fs/egfs/core/egfs_data";
 
 fn read(path: &str) -> String {
     let p = Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .unwrap()
         .join(path);
-    fs::read_to_string(&p).unwrap_or_else(|_| panic!("读 {path}"))
+    common::read_source_tree(&p)
 }
 
 #[test]

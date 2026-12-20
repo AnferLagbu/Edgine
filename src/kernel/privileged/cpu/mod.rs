@@ -707,7 +707,7 @@ pub(crate) fn init_msr(features: &CpuFeatures) -> Result<(), &'static str> {
         // - `userptr.rs` 2 个结构体读写包装;
         // - `syscall/mod.rs::raw` 的 read/write u64、结构体与 rlimit 助手;
         // - `net/syscall.rs` 的 `raw_read_u32` / `raw_write_u32` / `raw_read_sun_family`;
-        // - `net/init/sm_fi.rs` 的 sockaddr 回写与 msghdr/iov 直读直写.
+        // - `net/init/sm_fi/mod.rs` 的 sockaddr 回写与 msghdr/iov 直读直写.
         // 新增直接触碰用户内存的入口必须同步加入本清单并自带 smap 包裹.
         let mut new_cr4 = cr4 | (1 << 9) | (1 << 10);
         if features.contains(CpuFeatures::SMEP) {

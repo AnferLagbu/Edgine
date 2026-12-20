@@ -13,7 +13,8 @@
 //! - `wait4`/`waitid` 的 wstatus 编码与 `si_code` 对齐 Linux;
 //! - `/proc/[pid]/stat` 的状态字符跟着状态编码走 (`4=Z 5=X 6=D 7=T`).
 
-use std::fs;
+mod common;
+
 use std::path::PathBuf;
 
 const TYPES: &str = "src/kernel/privileged/proc/types.rs";
@@ -21,7 +22,7 @@ const PROCESS: &str = "src/kernel/privileged/proc/process.rs";
 const SCHED: &str = "src/kernel/privileged/proc/scheduler.rs";
 const SIGNAL: &str = "src/kernel/privileged/proc/signal.rs";
 const WAIT4: &str = "src/kernel/functions/proc/wait4.rs";
-const PROCFS: &str = "src/kernel/functions/fs/procfs/core.rs";
+const PROCFS: &str = "src/kernel/functions/fs/procfs/core";
 
 fn repo_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -32,7 +33,7 @@ fn repo_root() -> PathBuf {
 
 fn read_src(rel: &str) -> String {
     let p = repo_root().join(rel);
-    fs::read_to_string(&p).unwrap_or_else(|e| panic!("无法读取 {}: {}", p.display(), e))
+    common::read_source_tree(&p)
 }
 
 /// 去掉行注释, 避免把文档里的"反例描述"当成代码断言.

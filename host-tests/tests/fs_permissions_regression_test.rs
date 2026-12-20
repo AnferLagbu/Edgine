@@ -21,6 +21,8 @@
 //! 追踪: B06-02 / B06-03 / B06-07
 //! SPDX-License-Identifier: MPL-2.0
 
+mod common;
+
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
@@ -236,7 +238,7 @@ fn fn_body<'a>(src: &'a str, sig: &str) -> &'a str {
 ///
 /// 名单与扫描结果**双向对账**: 豁免了却没扫到 (落盘动作消失/文件改名) 判红,
 /// 扫到了却不在名单 (新增散落门的落盘 FS) 也判红 — 豁免面不得静默漂移.
-const B1_GATE_FREE_EXEMPT: &[&str] = &["../src/kernel/functions/fs/egfs/core/egfs_data.rs"];
+const B1_GATE_FREE_EXEMPT: &[&str] = &["../src/kernel/functions/fs/egfs/core/egfs_data/dir_ops.rs"];
 
 /// 丙批审查 B1 门槛: 凡真实落盘时间戳的 `set_times` 必须含属主/特权判据.
 ///
@@ -340,8 +342,9 @@ fn egfs_subtree_carries_no_scattered_gate() {
             );
         }
     }
-    let egfs_data = fs::read_to_string("../src/kernel/functions/fs/egfs/core/egfs_data.rs")
-        .unwrap_or_else(|e| panic!("读取 egfs_data.rs 失败: {e}"));
+    let egfs_data = common::read_source_tree(std::path::Path::new(
+        "../src/kernel/functions/fs/egfs/core/egfs_data",
+    ));
     assert!(
         egfs_data.contains("SIMPLIFIED: 本 FS 层不自带访问判定"),
         "EgfsData 的 SIMPLIFIED 偏离记录 (裁定 + v2 替代物) 不得被抹掉",

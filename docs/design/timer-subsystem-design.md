@@ -68,7 +68,7 @@
 
 当前代码事实来源：
 
-- `HrTimer` 五态、`in_flight`、`TIMER_BASES`、侵入式红黑树与取消协议见 [hrtimer.rs](../../src/kernel/privileged/timer/hrtimer.rs)。
+- `HrTimer` 五态、`in_flight`、`TIMER_BASES`、侵入式红黑树与取消协议见 [hrtimer/mod.rs](../../src/kernel/privileged/timer/hrtimer/mod.rs)。
 - `TimerFdContext` / `container_of` 回调 / read 路径重挂见 [timerfd.rs](../../src/kernel/privileged/syscall/timerfd.rs)。
 - timerfd 对象层与 read/poll 语义见 [functions/fs/timerfd.rs](../../src/kernel/functions/fs/timerfd.rs)。
 - tickless 取下一次到期见 [tickless.rs](../../src/kernel/functions/timer/tickless.rs)。

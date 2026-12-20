@@ -10,7 +10,8 @@
 //! - tty open 认领前台组 / 槽位回收清前台组;
 //! - 用户库 `SYS_GETPGID` 常量与内核同号 (曾经错成 111, 取组号恒返 ENOSYS).
 
-use std::fs;
+mod common;
+
 use std::path::PathBuf;
 
 const VT: &str = "src/kernel/privileged/console/vt.rs";
@@ -20,7 +21,7 @@ const IO: &str = "src/kernel/functions/fs/io.rs";
 const DEVFS: &str = "src/kernel/functions/fs/devfs.rs";
 const SESSION: &str = "src/kernel/functions/proc/session.rs";
 const INIT: &str = "src/user/init-test/src/main.rs";
-const USERLIB: &str = "src/user/lib/src/sys.rs";
+const USERLIB: &str = "src/user/lib/src/sys";
 const KERNEL_TYPES: &str = "src/kernel/privileged/syscall/types.rs";
 
 fn repo_root() -> PathBuf {
@@ -32,7 +33,7 @@ fn repo_root() -> PathBuf {
 
 fn read_src(rel: &str) -> String {
     let p = repo_root().join(rel);
-    fs::read_to_string(&p).unwrap_or_else(|e| panic!("无法读取 {}: {}", p.display(), e))
+    common::read_source_tree(&p)
 }
 
 /// 去掉行注释, 避免把文档里的"反例描述"当成代码断言.

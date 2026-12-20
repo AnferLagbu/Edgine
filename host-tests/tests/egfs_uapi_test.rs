@@ -439,7 +439,7 @@ fn retired_snapshot_syscall_symbols_absent_from_sources() {
         "src/kernel/privileged/syscall/types.rs",
         "src/kernel/functions/syscall/dispatch",
         "src/kernel/functions/fs/mod.rs",
-        "src/user/lib/src/sys.rs",
+        "src/user/lib/src/sys",
     ] {
         let path = repo_root.join(rel);
         let src = common::read_source_tree(&path);

@@ -14,7 +14,8 @@
 //! 线程退出/`exit_group` 分离、组定向信号投递与 exec `de_thread` 归 K-06,
 //! 本文件不越界锁定.
 
-use std::fs;
+mod common;
+
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -31,7 +32,7 @@ const FILE_OPS_SRC: &str = "src/kernel/functions/fs/file_ops.rs";
 const FS_SESSION_SRC: &str = "src/kernel/functions/proc/session.rs";
 const SIGNAL_SRC: &str = "src/kernel/privileged/proc/signal.rs";
 const COREDUMP_SRC: &str = "src/kernel/functions/proc/coredump.rs";
-const PROCFS_SRC: &str = "src/kernel/functions/fs/procfs/core.rs";
+const PROCFS_SRC: &str = "src/kernel/functions/fs/procfs/core";
 
 fn repo_root() -> PathBuf {
     let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
@@ -40,7 +41,7 @@ fn repo_root() -> PathBuf {
 
 fn read_src(rel: &str) -> String {
     let p = repo_root().join(rel);
-    fs::read_to_string(&p).unwrap_or_else(|e| panic!("无法读取 {}: {}", p.display(), e))
+    common::read_source_tree(&p)
 }
 
 /// 去掉整行注释, 避免注释里的历史名词被误判为代码

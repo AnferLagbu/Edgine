@@ -13,7 +13,8 @@ I-43 块设备抽象统一性 audit
 
 规则:
   - `egdf_register_block(` 出现在以下位置允许:
-      * src/kernel/privileged/egdf/mod.rs (定义 + 单元测试)
+      * src/kernel/privileged/egdf/registry.rs (定义)
+      * src/kernel/privileged/egdf/tests.rs (单元测试)
       * src/kernel/privileged/egdf/proto_block.rs (桥接: register_block_device / register_block_device_with_ops)
   - 其他位置出现 → 违规 (应改用 proto_block::register_block_device)
 
@@ -29,7 +30,8 @@ BASE = Path('src/kernel')
 
 # 允许直接调用 egdf_register_block 的文件 (桥接 + 定义 + 单元测试)
 ALLOWED_FILES = {
-    Path('src/kernel/privileged/egdf/mod.rs'),
+    Path('src/kernel/privileged/egdf/registry.rs'),
+    Path('src/kernel/privileged/egdf/tests.rs'),
     Path('src/kernel/privileged/egdf/proto_block.rs'),
 }
 
@@ -75,7 +77,7 @@ def main() -> int:
     print('I-43 audit: 块设备抽象统一性 — 单一桥接入口')
     print('=' * 78)
     print(f'  扫描文件: {scanned} 个 .rs')
-    print(f'  允许文件: {len(ALLOWED_FILES)} 个 (egdf/mod.rs, egdf/proto_block.rs)')
+    print(f'  允许文件: {len(ALLOWED_FILES)} 个 (egdf/registry.rs, egdf/tests.rs, egdf/proto_block.rs)')
     print(f'  违规调用: {len(violations)} 处')
     print('-' * 78)
 

@@ -238,7 +238,7 @@ Edgine 里已经有现成的接线点：
 | **A per-inode** | 标签存 inode，按 `(fs_id, node_id, gen)` 寻址 | 需要文件系统提供**可逆**的 xattr 与崩溃一致性 |
 | **B 派生** | 标签 = `f(挂载点, 路径前缀)`，在解析时计算，不持久化 | 只需 mount 时传入该挂载点的标签，不需要改任何文件系统 |
 
-现状阻碍 A：EGFS 的 `setxattr` 只接受 4 个名字槽位，并把值压缩成一个 `u64` 哈希存进 `data_hash`（[egfs_data.rs](src/kernel/functions/fs/egfs/core/egfs_data.rs)），`getxattr` 返回这个哈希的 8 字节（[egfs_data.rs](src/kernel/functions/fs/egfs/core/egfs_data.rs)），原始值不可还原；同时磁盘 WAL `zil_persist.rs` 在内核侧零调用者、挂载路径从不重放日志（[subsystem-gap-deep-audit.md](docs/report/subsystem-gap-deep-audit.md)）。
+现状阻碍 A：EGFS 的 `setxattr` 只接受 4 个名字槽位，并把值压缩成一个 `u64` 哈希存进 `data_hash`（[egfs_data/xattr_ops.rs](src/kernel/functions/fs/egfs/core/egfs_data/xattr_ops.rs)），`getxattr` 返回这个哈希的 8 字节（[egfs_data/xattr_ops.rs](src/kernel/functions/fs/egfs/core/egfs_data/xattr_ops.rs)），原始值不可还原；同时磁盘 WAL `zil_persist.rs` 在内核侧零调用者、挂载路径从不重放日志（[subsystem-gap-deep-audit.md](docs/report/subsystem-gap-deep-audit.md)）。
 
 路线 B 不是权宜之计，SELinux 对不支持 xattr 的文件系统就是这么做的：按文件系统类型给单一默认上下文，并用 `mount -o context=` / `fscontext=` 给整盘一个上下文。**代价必须写明**：路径派生标签在 hardlink / rename / bind mount 下会随路径变化，同一 inode 经不同路径可得到不同标签；也无法给同一目录下的单个文件例外。这是**故意接受的语义弱化**，不能表述成"和 SELinux 的 per-inode 等价"。
 
@@ -938,7 +938,7 @@ C 已采纳：启动期固定、改策略需重启。运行期更新策略不在
 
 ### OQ-6 现有 32 条 syscall 的逐条处置 ［用户裁定 · 选 A］
 
-**裁定。** 采用 A：一次性全部删除。删除范围包括用户态库（`src/user/lib/src/sys.rs` 仍有 18 处 `SYS_SGEG_*` 引用）、测试与文档；453–463 已与 Linux 撞号，继续保留会持续遮蔽 Linux 系统调用。
+**裁定。** 采用 A：一次性全部删除。删除范围包括用户态库（`src/user/lib/src/sys/mod.rs` 仍有 18 处 `SYS_SGEG_*` 引用）、测试与文档；453–463 已与 Linux 撞号，继续保留会持续遮蔽 Linux 系统调用。
 
 **新增约束：453–463 已与 Linux 撞号**（`map_shadow_stack` … `setxattrat`），因此"保留编号但恒返 `ENOSYS`"这条备选**失效**——它会继续遮蔽 Linux 已分配的系统调用。
 

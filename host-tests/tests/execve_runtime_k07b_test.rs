@@ -21,14 +21,15 @@
 //! 二者之一且无 `[EXEC] FAIL` —— D4 起两腿都经 boot-module 交付 cpio (载体在场即
 //! 应 PASS), SKIP 保留为显式第三态 (A-14), 预期失败不再与真回归在日志里同形.
 
-use std::fs;
+mod common;
+
 use std::path::PathBuf;
 
 const EXEC_RS: &str = "src/kernel/functions/proc/exec.rs";
 const PROC_OPS_RS: &str = "src/kernel/privileged/proc/proc_ops.rs";
 const USER_PROC_RS: &str = "src/kernel/privileged/proc/user_proc.rs";
 const INITRAMFS_RS: &str = "src/kernel/functions/fs/initramfs.rs";
-const SYS_RS: &str = "src/user/lib/src/sys.rs";
+const SYS_RS: &str = "src/user/lib/src/sys";
 const INIT_MAIN_RS: &str = "src/user/init-test/src/main.rs";
 // D3 乙: file_present 已下沉到启动原语 lib, 探针侧只保留调用.
 const STARTUP_LIB: &str = "src/user/init-common/src/lib.rs";
@@ -50,7 +51,7 @@ fn repo_root() -> PathBuf {
 
 fn read_src(rel: &str) -> String {
     let p = repo_root().join(rel);
-    fs::read_to_string(&p).unwrap_or_else(|e| panic!("无法读取 {}: {}", p.display(), e))
+    common::read_source_tree(&p)
 }
 
 /// 去掉整行注释: 锁定项是代码形态, 不是"注释里不许提旧事".

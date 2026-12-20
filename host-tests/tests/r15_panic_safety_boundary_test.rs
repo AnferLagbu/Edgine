@@ -9,12 +9,14 @@
 //! - F2: functions 层不得再触碰 `privileged::proc::raw`, 子进程 PCB 生命周期
 //!   只经 `ForkChild` RAII 句柄.
 
+mod common;
+
 use std::fs;
 use std::path::{Path, PathBuf};
 
 fn read(rel: &str) -> String {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(rel);
-    fs::read_to_string(&path).unwrap_or_else(|e| panic!("读取 {} 失败: {e}", path.display()))
+    common::read_source_tree(&path)
 }
 
 /// 递归收集目录下所有 `.rs` 文件 (结构锁只做文本扫描, 不依赖模块图).
@@ -98,7 +100,7 @@ fn sec6_irq_registration_has_phase_gate_and_unregister() {
 #[test]
 fn sec3_privileged_net_avoids_panicking_socket_set_accessors() {
     for rel in [
-        "../src/kernel/privileged/net/init/sm_fi.rs",
+        "../src/kernel/privileged/net/init/sm_fi",
         "../src/kernel/privileged/net/init/dhcpv6.rs",
         "../src/kernel/privileged/net/init/dns.rs",
         "../src/kernel/privileged/net/init/dns_wait.rs",

@@ -25,6 +25,8 @@
 //! 用合成回退样本反向验证 —— 谓词对真实文件返 `false` 才有意义, 前提是它确实
 //! 能在回归发生时返 `true`.
 
+mod common;
+
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -33,19 +35,19 @@ const CPU: &str = "../src/kernel/privileged/cpu/mod.rs";
 const TICK: &str = "../src/kernel/privileged/timer/tick.rs";
 const CALIB: &str = "../src/kernel/privileged/timer/calibration.rs";
 const SLEEP: &str = "../src/kernel/privileged/timer/sleep.rs";
-const HRTIMER: &str = "../src/kernel/privileged/timer/hrtimer.rs";
+const HRTIMER: &str = "../src/kernel/privileged/timer/hrtimer";
 const SGEG: &str = "../src/kernel/privileged/sgeg/bootstrap.rs";
 const SCHED: &str = "../src/kernel/privileged/proc/scheduler.rs";
 const OOMD: &str = "../src/kernel/privileged/proc/oomd.rs";
 const TICK_QUERY: &str = "../src/kernel/privileged/tick_query.rs";
-const PROCFS: &str = "../src/kernel/functions/fs/procfs/core.rs";
+const PROCFS: &str = "../src/kernel/functions/fs/procfs/core";
 
 // ============================================================================
 // 文本读取与规范化
 // ============================================================================
 
 fn read(path: &str) -> String {
-    fs::read_to_string(path).unwrap_or_else(|e| panic!("读取 {path} 失败: {e}"))
+    common::read_source_tree(std::path::Path::new(path))
 }
 
 /// 生产代码文本: 剥掉注释行, 并在第一个 `#[cfg(test)]` 处截断.
@@ -69,8 +71,45 @@ fn squash(code: &str) -> String {
     code.chars().filter(|c| !c.is_whitespace()).collect()
 }
 
+fn collect_prod_files(dir: &Path, out: &mut Vec<PathBuf>) {
+    let entries =
+        fs::read_dir(dir).unwrap_or_else(|e| panic!("读取目录 {} 失败: {e}", dir.display()));
+    for entry in entries {
+        let path = entry.expect("读取目录项失败").path();
+        if path.is_dir() {
+            collect_prod_files(&path, out);
+        } else if path.extension().is_some_and(|ext| ext == "rs")
+            && !matches!(
+                path.file_name().and_then(|n| n.to_str()),
+                Some("tests.rs" | "kernel_tests.rs")
+            )
+        {
+            out.push(path);
+        }
+    }
+}
+
+fn read_prod_tree(path: &str) -> String {
+    let p = Path::new(path);
+    if !p.is_dir() {
+        return prod_code(&read(path));
+    }
+    let mut files = Vec::new();
+    collect_prod_files(p, &mut files);
+    files.sort();
+    files
+        .iter()
+        .map(|f| {
+            prod_code(
+                &fs::read_to_string(f).unwrap_or_else(|e| panic!("读取 {} 失败: {e}", f.display())),
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 fn prod_squashed(path: &str) -> String {
-    squash(&prod_code(&read(path)))
+    squash(&read_prod_tree(path))
 }
 
 fn repo_kernel_root() -> PathBuf {

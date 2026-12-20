@@ -8,7 +8,8 @@
 //! 5. 单元测试 (`wait_queue.rs` 内 #[cfg(test)]) 数量
 //! 6. 与框架/服务边界: `SOCKET_WAIT_QUEUES` 是 privileged 内 static (不在 functions 暴露)
 
-use std::fs;
+mod common;
+
 use std::path::PathBuf;
 
 use edgine::kernel::privileged::net::slots::MAX_SLOTS;
@@ -24,7 +25,7 @@ fn repo_root() -> PathBuf {
 
 fn read_src(rel: &str) -> String {
     let p = repo_root().join(rel);
-    fs::read_to_string(&p).unwrap_or_else(|e| panic!("无法读取 {}: {}", p.display(), e))
+    common::read_source_tree(&p)
 }
 
 #[test]
@@ -100,7 +101,7 @@ fn p5c_accept_connect_blocking_wiring() {
         "P5c: poll_network 未唤醒 CONNECT 等待者"
     );
 
-    let sm = read_src("src/kernel/privileged/net/init/sm_fi.rs");
+    let sm = read_src("src/kernel/privileged/net/init/sm_fi");
     assert!(
         sm.contains("WAITER_ACCEPT"),
         "P5c: sm_accept 未登记 ACCEPT 等待者"
@@ -345,7 +346,7 @@ fn poll_network_collects_inside_lock_unblocks_outside() {
 #[test]
 fn recv_send_block_loop_wired() {
     // sm_recv/sm_send/sm_recvfrom/sm_sendto 均接入阻塞重试循环.
-    let src = read_src("src/kernel/privileged/net/init/sm_fi.rs");
+    let src = read_src("src/kernel/privileged/net/init/sm_fi");
     for marker in [
         "fn net_add_waiter",
         "fn net_clear_waiter",
@@ -458,7 +459,7 @@ fn p5d_sock_timeout_per_slot_storage() {
 fn p5d_blocking_loops_eintr_timeout_wired() {
     // 统一阻塞循环三退出: ready / signal (-EINTR) / 超时 (-E_AGAIN, connect -E_INPROGRESS);
     // MSG_DONTWAIT 折叠为本次非阻塞.
-    let sm = read_src("src/kernel/privileged/net/init/sm_fi.rs");
+    let sm = read_src("src/kernel/privileged/net/init/sm_fi");
     assert!(
         sm.contains("has_deliverable_signal"),
         "P5d: 阻塞循环未检测可投递信号 (EINTR)"
@@ -492,7 +493,7 @@ fn p5d_blocking_loops_eintr_timeout_wired() {
 #[test]
 fn p5d_sockopt_timeval_abi_wired() {
     // SO_RCVTIMEO/SO_SNDTIMEO: sm 层读写 16 字节 struct timeval; syscall 层长度感知 marshalling.
-    let sm = read_src("src/kernel/privileged/net/init/sm_fi.rs");
+    let sm = read_src("src/kernel/privileged/net/init/sm_fi");
     assert!(
         sm.contains("optname == SO_RCVTIMEO || optname == SO_SNDTIMEO"),
         "P5d: sm_setsockopt/sm_getsockopt 缺 SO_RCVTIMEO/SO_SNDTIMEO 分支"
@@ -547,8 +548,8 @@ fn msg_dontwait_abi_single_value() {
     // ABI 头), 必须逐字相等且等于 Linux x86_64 值 0x40. 曾出现 userlib 取 0x80 的漂移
     // (用户态传该标志会落在内核未识别的位上, 退化成默认阻塞), 本测试为该漂移的回归锁.
     const LINUX_MSG_DONTWAIT: u32 = 0x40;
-    let user = read_src("src/user/lib/src/sys.rs");
-    let sm = read_src("src/kernel/privileged/net/init/sm_fi.rs");
+    let user = read_src("src/user/lib/src/sys");
+    let sm = read_src("src/kernel/privileged/net/init/sm_fi");
     let sc = read_src("src/kernel/functions/net/syscall.rs");
 
     let user_v = hex_const(&user, "MSG_DONTWAIT: i32");

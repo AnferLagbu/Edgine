@@ -14,7 +14,8 @@
 //! 7. `sm_close` 拆组的"先取址后 `force_leave"顺序` (倒转会静默丢订阅)
 //! 8. syscall 层 copy-in 容量足以承载 `struct ipv6_mreq` (20 字节)
 
-use std::fs;
+mod common;
+
 use std::path::PathBuf;
 
 fn repo_root() -> PathBuf {
@@ -24,18 +25,18 @@ fn repo_root() -> PathBuf {
 
 fn read_src(rel: &str) -> String {
     let p = repo_root().join(rel);
-    fs::read_to_string(&p).unwrap_or_else(|e| panic!("无法读取 {}: {}", p.display(), e))
+    common::read_source_tree(&p)
 }
 
 const MCAST: &str = "src/kernel/privileged/net/mcast.rs";
-const SM_FI: &str = "src/kernel/privileged/net/init/sm_fi.rs";
+const SM_FI: &str = "src/kernel/privileged/net/init/sm_fi";
 const RAW: &str = "src/kernel/privileged/net/init/raw.rs";
 // P-71: smoltcp 依赖 (及其 feature 组合) 已随 functions 层独立成 crate 而迁到
 // `functions/Cargo.toml`; glue 只做同名再导出, 自身不再声明 smoltcp. 本契约锁的是
 // "实际消费 smoltcp 的那份 manifest", 故指向 functions.
 const CARGO: &str = "src/kernel/functions/Cargo.toml";
 const SYSCALL: &str = "src/kernel/privileged/net/syscall.rs";
-const USERLIB: &str = "src/user/lib/src/sys.rs";
+const USERLIB: &str = "src/user/lib/src/sys";
 
 #[test]
 fn mcast_module_exposes_required_api() {
@@ -162,7 +163,7 @@ fn membership_bridge_keeps_iface_bookkeeping_order() {
         .expect("D11: mc_membership 入口不存在");
     let body = &src[start
         ..src
-            .find("\n/// POSIX `setsockopt`")
+            .find("\n/// POSIX `getsockname")
             .expect("D11: 函数体边界异常")];
 
     // join: 簿记在前, iface 在后 (反序会让 iface 失败时留下无从回收的表项).

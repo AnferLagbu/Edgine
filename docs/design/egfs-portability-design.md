@@ -46,15 +46,15 @@
 
 | 缺口 | 现状证据 | 对可移植性的影响 |
 |---|---|---|
-| 全局单例 | `egfs_data.rs` 的 `static EGFS_DATA: OnceCell<EgfsData>`，`get_egfs()` 是全局入口；`init()` 扫描所有块设备并自动挂载/格式化 | 核心不能多实例，也不能在 Linux 用户态以“打开一个镜像”的方式运行 |
+| 全局单例 | `egfs_data/` 的 `static EGFS_DATA: OnceCell<EgfsData>`，`get_egfs()` 是全局入口；`init()` 扫描所有块设备并自动挂载/格式化 | 核心不能多实例，也不能在 Linux 用户态以“打开一个镜像”的方式运行 |
 | 块设备硬耦合 | `spa.rs`、`vdev.rs` 直接 `use crate::privileged::driver::block`，调用 `hdd_read_sector` / `hdd_write_sector` / `hdd_is_present` | 核心离开 Edgine 就编译不过；FUSE/host 测试无法注入文件后端 |
-| 快照只在内存 | `snapshot.rs` 的 `snapshots: Mutex<Vec<EgfsSnapshot>>`；`egfs_data.rs` 的 `snap_mgr` 没有序列化/反序列化路径 | 重启后快照全丢，无法作为持久文件系统能力 |
+| 快照只在内存 | `snapshot.rs` 的 `snapshots: Mutex<Vec<EgfsSnapshot>>`；`egfs_data/` 的 `snap_mgr` 没有序列化/反序列化路径 | 重启后快照全丢，无法作为持久文件系统能力 |
 | 文件块索引未实现 | `EgfsDmuObject.bp` 只有单个根；`EgfsBlockPointer.level` 定义但未被遍历；`write()` 每次 `cow_bp(new_bp)` 直接替换根 | 多块文件会丢前一块；当前只能算“单块文件 + 大 size 字段”，不是可用文件系统 |
 | 元数据格式缺版本/特性位 | `encode_metadata` 的 `HVM1` 只有 4 字节 magic + 计数 + `next_obj_id`；没有 format version、feature flags、endianness 标记 | 无法安全演进，也无法让 Linux 适配器判断兼容性 |
 | ZIL 与恢复闭环（E3 完成） | 提交路径写 ZIL block 并把 `zil_head_bp` 写入 uberblock；挂载扫描最高 txg 槽位并经 `zil_head_bp` 回放未提交提交记录；离线 fsck/scrub 与 `--repair` 引用修复可用，failpoint 与 1000 随机掉电点验收通过 | 坏 ZIL block 拒绝并回退旧根；修复前生成镜像备份，物理坏块由 scrub 报告而不做数据恢复 |
 | xattr 不可逆 | `sgeg-design.md` 已记录：`setxattr` 只接受 4 个名字槽位，值压成 `u64` 哈希存 `data_hash`，`getxattr` 返回哈希 | 不符合可移植 POSIX xattr 语义；Linux 侧无法互操作 |
 | 控制面是私有 syscall | `EG_SNAPSHOT_*` 895–898 走 `types.rs` / dispatch / 用户库 | 外部 Linux 程序无法使用；EGFS 离开 Edgine 就没有快照入口 |
-| 热插拔/FREG 耦合 | `egfs.rs` 热插拔监听直接 `get_egfs()`；`egfs_data.rs` `init()` 注册 FREG recovery domain | 这些应留在 Edgine 适配器；核心不应知道热插拔或 FREG |
+| 热插拔/FREG 耦合 | `egfs.rs` 热插拔监听直接 `get_egfs()`；`egfs_data/` `init()` 注册 FREG recovery domain | 这些应留在 Edgine 适配器；核心不应知道热插拔或 FREG |
 
 结论：**当前 EGFS 是“ZFS 风格内核文件系统”，不是“可移植文件系统实现”。** 好消息是 SPA/DMU/TXG/ZIL/ARC/metaslab/ZAP 这些核心件已经存在，问题主要在边界、持久化和控制面，不需要从零重写。
 

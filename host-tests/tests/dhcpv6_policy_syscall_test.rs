@@ -21,14 +21,14 @@
 //! 与 `dhcpv6_policy_test.rs` (P6b Phase 6a 客户端契约+行为套件) 分立: 本文件
 //! 只锁 #298 运行时配置 syscall 面, 不覆盖客户端状态机行为.
 
-use std::fs;
+mod common;
 
 use edgine::kernel::functions::syscall::FunctionsSyscallDispatch;
 use edgine::kernel::functions::syscall::types as ktypes;
 use edgine::kernel::privileged::syscall::{Errno, SyscallDispatch};
 use edgine_abi::dhcpv6 as abi;
 
-const USER_SYS: &str = "../src/user/lib/src/sys.rs";
+const USER_SYS: &str = "../src/user/lib/src/sys";
 
 /// ABI 单源: 旧号 816/817 已平移到 `PRIVATE_BASE`, 内核/ABI 同源.
 #[test]
@@ -94,7 +94,7 @@ fn dispatch_get_does_not_fall_back_to_enosys() {
 /// userlib 包装接线 (源码契约): 两个包装经 `sys1` 发对应编号 (#298).
 #[test]
 fn contract_userlib_wrapper_wiring() {
-    let sys = fs::read_to_string(USER_SYS).unwrap_or_else(|e| panic!("read {USER_SYS} 失败: {e}"));
+    let sys = common::read_source_tree(std::path::Path::new(USER_SYS));
     assert!(
         sys.contains("pub fn dhcpv6_set_policy(policy: &EgDhcpv6Policy) -> i64"),
         "userlib 应有 dhcpv6_set_policy 包装 (#298)"

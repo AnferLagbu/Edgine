@@ -35,6 +35,8 @@
 //! 独立 SPA, 不依赖用例间的先后次序.
 
 // R3-4 结构锁：本文件读取内核源码做形状/符号存在断言，不替代行为验证；行为面由内核单测、同文件运行时用例或 QEMU 集成测试承担。
+mod common;
+
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier, Mutex, OnceLock};
 use std::time::Duration;
@@ -634,8 +636,9 @@ fn second_boot_init_keeps_mount_setup_and_disk_txg() {
 /// 调用点之前最后一次取的 `datasets` 锁, 其作用域必须已闭合且未再开新锁。
 #[test]
 fn setup_zil_datasets_releases_datasets_lock_before_restore() {
-    let src = std::fs::read_to_string("../src/kernel/functions/fs/egfs/core/egfs_data.rs")
-        .expect("读取 egfs_data.rs 失败");
+    let src = common::read_source_tree(std::path::Path::new(
+        "../src/kernel/functions/fs/egfs/core/egfs_data",
+    ));
     let body = src
         .split("fn setup_zil_datasets(&self) {")
         .nth(1)

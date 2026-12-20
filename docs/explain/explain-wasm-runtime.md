@@ -22,7 +22,7 @@ wasm 运行时是**普通用户进程**，不扩大 **TCB**（Trusted Computing 
 | [wasmrun/main.rs](../../src/user/wasmrun/src/main.rs) | 入口：取入口栈 `sp`、读 `argv[0]` 模块路径、VFS 读模块、wasmi 引擎/模块/Store/Linker、调 `_start`、`proc_exit` 退出码 |
 | [wasmrun/host.rs](../../src/user/wasmrun/src/host.rs) | 38 个 `wasi_snapshot_preview1` 宿主函数注册与逐函数翻译（`wasi_host!` 宏统一借用适配，含 `fd_readdir` 填满缓冲契约、`fd_dup` 语义） |
 | [wasmrun/wasi.rs](../../src/user/wasmrun/src/wasi.rs) | WASI errno 表、fd 表、preopen、路径归一、双架构 `filestat` 编解码（`cfg!` 分派保两套偏移表均被引用）、10 个宿主单测 |
-| [userlib/sys.rs](../../src/user/lib/src/sys.rs) | 用户态 syscall 包装（`open/read/write/stat/lseek/pread/pwrite/link/symlink/utimensat/getrandom/mmap/...`） |
+| [userlib/sys/mod.rs](../../src/user/lib/src/sys/mod.rs) | 用户态 syscall 包装（`open/read/write/stat/lseek/pread/pwrite/link/symlink/utimensat/getrandom/mmap/...`） |
 | [userlib/heap.rs](../../src/user/lib/src/heap.rs) | P0 最小 `#[global_allocator]`：K&R 地址升序 first-fit free-list，按需 `mmap` 64 KiB 粒度增长 |
 | vendored `wasmi` 2.0.0 | 纯 Rust `no_std` 解释器，`libm` + `validate`；锁定版本治理同 smoltcp（升级须授权） |
 

@@ -991,7 +991,7 @@ fn socket_created_via_open_file_table_not_fdplan() {
         slots.contains("pub fn alloc()") && slots.contains("pub fn free(slot: usize)"),
         "槽位分配器必须暴露 alloc / free"
     );
-    let fi = read_file("privileged/net/init/sm_fi.rs");
+    let fi = read_file("privileged/net/init/sm_fi");
     assert!(
         fi.contains("slots::alloc()"),
         "sm_socket / sm_accept 必须经槽位分配器取槽位"
@@ -1589,7 +1589,7 @@ fn stale_hrtimer_callbacks_are_gated_by_activation_generation() {
         callback_body.contains("ticks.fetch_add(1"),
         "timerfd_callback 只累计 ticks"
     );
-    let hrtimer = read_file("privileged/timer/hrtimer.rs");
+    let hrtimer = read_file("privileged/timer/hrtimer");
     assert!(
         hrtimer.contains("if timer.activation_seq() != seq"),
         "hrtimer 分发必须在回调前校验激活序号"

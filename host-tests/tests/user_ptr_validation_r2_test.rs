@@ -10,6 +10,8 @@
 //! 真用户内存搬运需 ring-0 页表环境 (逐页 pin + 直射区别名), 归 privileged 单测
 //! 与 QEMU/e2e 腿; host 腿只锁判据、拒绝路径与 `copy_*_user` 接线.
 
+mod common;
+
 use edgine::kernel::privileged::net::syscall::{
     accept_syscall, getpeername_syscall, getsockname_syscall, recvfrom_syscall, recvmsg_syscall,
     sendmsg_syscall,
@@ -183,7 +185,9 @@ fn user_access_helpers_go_through_copy_paths() {
         let body = fn_body(&syscall, f);
         assert!(body.contains(needle), "批次 8: {f} 缺少 {needle} 转译");
     }
-    let sm = std::fs::read_to_string("../src/kernel/privileged/net/init/sm_fi.rs").unwrap();
+    let sm = common::read_source_tree(std::path::Path::new(
+        "../src/kernel/privileged/net/init/sm_fi",
+    ));
     for (f, needle) in [
         ("pub(crate) unsafe fn write_sockaddr(", "copy_to_user"),
         ("pub unsafe extern \"C\" fn sm_sendmsg(", "copy_from_user"),
@@ -200,10 +204,10 @@ fn user_access_helpers_go_through_copy_paths() {
     for path in [
         "../src/kernel/privileged/net/syscall.rs",
         "../src/kernel/privileged/syscall/mod.rs",
-        "../src/kernel/privileged/net/init/sm_fi.rs",
+        "../src/kernel/privileged/net/init/sm_fi",
         "../src/kernel/privileged/mm/copy_user.rs",
     ] {
-        all.push_str(&std::fs::read_to_string(path).unwrap());
+        all.push_str(&common::read_source_tree(std::path::Path::new(path)));
     }
     assert!(
         !all.contains("smap_begin") && !all.contains("smap_end"),

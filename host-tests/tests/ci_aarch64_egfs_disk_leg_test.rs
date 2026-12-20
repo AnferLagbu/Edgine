@@ -27,12 +27,12 @@
 //      只等 SWROOT 会在其后 dev_mount 打印前收机 ⇒ 偶发截断), 三相 PASS/SKIP/FAIL
 //      各有正反判据, 标记串与用户态 init 产出方同源.
 
-use std::fs;
+mod common;
 
 const BOOT_SCRIPT: &str = "../scripts/aarch64_egfs_disk_boot_test.sh";
 const AUDIT_SCRIPT: &str = "../ci/audit.sh";
 const LIB: &str = "../src/kernel/boot.rs";
-const EGFS_DATA: &str = "../src/kernel/functions/fs/egfs/core/egfs_data.rs";
+const EGFS_DATA: &str = "../src/kernel/functions/fs/egfs/core/egfs_data";
 /// EGFS Edgine 适配器 (磁盘扫描/自动格式化日志产出方).
 const EGFS_SERVICE: &str = "../src/kernel/functions/fs/egfs/adapter/egfs_service.rs";
 const VIRTIO_BLK: &str = "../src/kernel/functions/driver/virtio/blk.rs";
@@ -69,7 +69,7 @@ const PROCFS_PASS: &str = "[PROCFS] PASS: /proc procfs mounted";
 const PROCFS_FAIL: &str = "[PROCFS] FAIL";
 
 fn read(p: &str) -> String {
-    fs::read_to_string(p).unwrap_or_else(|e| panic!("read {p}: {e}"))
+    common::read_source_tree(std::path::Path::new(p))
 }
 
 /// 断言 `a` 在 `b` 之前出现 (两者都必须存在).

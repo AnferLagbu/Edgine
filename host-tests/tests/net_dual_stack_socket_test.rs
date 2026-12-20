@@ -12,17 +12,17 @@
 //! SPDX-License-Identifier: MPL-2.0
 
 // R3-4 结构锁：本文件读取内核源码做形状/符号存在断言，不替代行为验证；行为面由内核单测、同文件运行时用例或 QEMU 集成测试承担。
-use std::fs;
+mod common;
 
 use edgine::kernel::privileged::net::socket_types::{Domain, SockType};
 
-const SM_FI_RS: &str = "../src/kernel/privileged/net/init/sm_fi.rs";
+const SM_FI_RS: &str = "../src/kernel/privileged/net/init/sm_fi";
 const SVC_SYSCALL_RS: &str = "../src/kernel/functions/net/syscall.rs";
 const FW_SYSCALL_RS: &str = "../src/kernel/privileged/net/syscall.rs";
 const SMOLTCP_IMPL_RS: &str = "../src/kernel/functions/net/smoltcp_impl.rs";
 
 fn read(path: &str) -> String {
-    fs::read_to_string(path).unwrap_or_else(|e| panic!("read {path} failed: {e}"))
+    common::read_source_tree(std::path::Path::new(path))
 }
 
 #[test]

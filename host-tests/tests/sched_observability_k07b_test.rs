@@ -386,7 +386,7 @@ fn sched_snapshot_plumbing_is_wired_end_to_end() {
         "functions 层必须委托 privileged 观测导出"
     );
 
-    let userlib = read("../src/user/lib/src/sys.rs");
+    let userlib = read("../src/user/lib/src/sys");
     assert!(
         userlib.contains("pub fn sched_snapshot()"),
         "userlib 缺 sched_snapshot 包装"

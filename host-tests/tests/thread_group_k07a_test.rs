@@ -34,7 +34,8 @@
 //!    (`other/build/log/audit_*.log`), 失败信息点名日志路径 —— 偶发红只靠终端
 //!    尾部几行无法归因.
 
-use std::fs;
+mod common;
+
 use std::path::PathBuf;
 
 const ABI_THREAD_SRC: &str = "src/rust/edgine-abi/src/thread.rs";
@@ -43,7 +44,7 @@ const PRIV_TYPES_SRC: &str = "src/kernel/privileged/syscall/types.rs";
 const PRIV_FUTEX_SRC: &str = "src/kernel/privileged/syscall/futex.rs";
 const FUNC_CLONE_SRC: &str = "src/kernel/functions/proc/clone.rs";
 const PROC_OPS_SRC: &str = "src/kernel/privileged/proc/proc_ops.rs";
-const USERLIB_SYS_SRC: &str = "src/user/lib/src/sys.rs";
+const USERLIB_SYS_SRC: &str = "src/user/lib/src/sys";
 const INIT_MAIN_SRC: &str = "src/user/init-test/src/main.rs";
 const BOOT_SH: &str = "scripts/qemu_boot_test.sh";
 const STRESS_SH: &str = "scripts/thread_stress_test.sh";
@@ -56,7 +57,7 @@ fn repo_root() -> PathBuf {
 
 fn read_src(rel: &str) -> String {
     let p = repo_root().join(rel);
-    fs::read_to_string(&p).unwrap_or_else(|e| panic!("无法读取 {}: {}", p.display(), e))
+    common::read_source_tree(&p)
 }
 
 /// 去掉整行注释, 避免注释里的历史名词被误判为代码
