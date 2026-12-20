@@ -35,7 +35,7 @@ pub const fn is_linux_nr(nr: u64) -> bool {
     nr < edgine_abi::linux_syscall::PRIVATE_BASE
 }
 
-/// 是否为 EG/SGEG 私有编号 (高位私有段, 含 aarch64 遗留兼容段).
+/// 是否为 EG/SGEG 私有编号 (高位私有段, 双架构同号).
 #[inline]
 #[must_use]
 pub const fn is_private_nr(nr: u64) -> bool {

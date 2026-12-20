@@ -2,12 +2,12 @@
 
 > **0.1 后置（2026-12-09，R2-3）**：R0 台账与冻结已建立；R0.5、R1、R2、R2.5、R3、R5 六个施工阶段统一后置为 `[~]`。0.1 不承诺“零私有 syscall”，私有号退役属整项目级路线，不阻塞 0.1 发布。唤醒条件：出现真实 Linux 生态兼容需求或安全审计要求时，按「五、施工顺序」逐阶段验收；R4 已完成，不重复施工。
 
-> **收口更新**：R2.5 已随 [egfs-portability-project.md](./egfs-portability-project.md) 的 E0–E6 全量收口，状态见下方 R2.5 行（`[X]`）；其余后置阶段口径不变。
+> **收口更新**：R2.5 已随 [egfs-portability-project.md](./egfs-portability-project.md) 的 E0–E6 全量收口，R5 已随 [native-syscall-numbering-project.md](./native-syscall-numbering-project.md) 的 NS-3/NS-5 收口（详见下方各行 `[X]`）；其余后置阶段口径不变。
 
 > 裁定：对外只承诺 **Linux ABI**；EG 私有号目标态为 **0**。若未来确有「Linux 无等价 + 真实产品用途」的需求，按本册三条件重新申请，不在本轮保留。
 > 本册是退役台账，不是一次性删除清单。盘点基准：2026-11-24，
 > `src/kernel/privileged/syscall/types.rs` + `src/rust/edgine-abi` 在 2026-11-24 盘点为 **76 个私有常量**；`EG_SNAPSHOT_*` 四个退役后当前实测 72 个（67 个直接定义 + 5 个单源转引，见 [audit-native-syscall-baseline.md](../report/audit-native-syscall-baseline.md)）；
-> 另有 `PRIVATE_LEGACY_BASE` 下 31 个 x86-only 遗留映射，单独处理。
+> 原 `PRIVATE_LEGACY_BASE` 下 31 个 x86-only 遗留映射已随 [native-syscall-numbering-project.md](./native-syscall-numbering-project.md) NS-3/NS-5 删除；x86_64 遗留公共号仅作为 x86_64 原生分发臂保留，不再属于私有段。
 > 关联：[syscall-followup.md](./syscall-followup.md)、[wasm-userspace-migration.md](./wasm-userspace-migration.md)、
 > [service-placement-design.md](../design/service-placement-design.md)、
 > [egfs-portability-design.md](../design/egfs-portability-design.md)、
@@ -46,7 +46,7 @@
 |---|---|
 | 私有 syscall 数量 | **0** |
 | `SYS_SGEG_*`（32 条，含 400–415、461） | 全部删除；同步清理用户库、dispatch、测试、文档 |
-| `PRIVATE_BASE` / `PRIVATE_LEGACY_BASE` / `PRIVATE_END` | 31 个 legacy 迁完后整体删除；不再承载任何调用 |
+| `PRIVATE_BASE` / `PRIVATE_END` | 私有号段单源常量，待 R0.5–R3 私有号全退役后随 `is_private_nr` 一并删除；`PRIVATE_LEGACY_BASE` 已随 R5 删除且编号不复用 |
 | `is_private_nr` | 删除或恒 `false`；未知号继续 fail-closed |
 | 外部 Linux 程序 | 零私有号依赖，只用 Linux 公开 ABI |
 | EG 原生程序 | 只用 Linux ABI + 文件语义（策略文件、`/proc`、`getxattr`、`ioctl`） |
@@ -80,7 +80,7 @@ SGEG 的能力不靠 syscall 命名空间表达，而是靠内核内部机制：
 
 - **不保留**具体 `SYS_*` 常量、dispatch 分支、用户库 wrapper、`ENOSYS` 占位桩。
 - 代码里如需一个锚点，只保留 `PRIVATE_RESERVED_BASE/END` 之类**不参与分发**的常量，供测试断言“保留区内所有号都 fail-closed”。
-- `canonical_to_aarch64` / `aarch64_to_canonical` 对保留区返回 `UNKNOWN`，不得原样透传。
+- 编号一律按目标架构原生表直取，禁止恢复 `canonical_to_aarch64` / `aarch64_to_canonical` / `abi_nr` 等跨架构编号转换；保留区内不得有常量或分发臂，未知号继续 fail-closed。
 - `is_private_nr` 删除或恒 `false`；`PRIVATE_BASE/PRIVATE_END` 不再参与 syscall 合法性判定。
 - 未来真要用某个号：重新走本册三条件评审，登记具体常量、owner、测试与退役条件；**预约区间本身不等于 ABI**。
 
@@ -136,8 +136,8 @@ SGEG 的能力不靠 syscall 命名空间表达，而是靠内核内部机制：
 - `EG_GET_CANARY`：由 auxv / libc TLS 接管，不新增 syscall。
 - `EG_KGDB_ENTER`：调试器 / 调试口能力，不作为产品 syscall。
 - `EG_SCHED_SNAPSHOT`：迁移到 tracefs / `sched_getattr` 后退役。
-- `PRIVATE_LEGACY_BASE` 下 31 个 x86-only 遗留映射：仅服务 EG 原生用户库的旧调用；
-  用户库改用 Linux aarch64 公开号后整体退役。外部 Linux aarch64 程序不需要这些号。
+- `PRIVATE_LEGACY_BASE` 下 31 个 x86-only 遗留映射：**已随 native-syscall 工程 R5 真删**；
+  用户库已改用 Linux aarch64 公开号与原生 `*at`/`ppoll`/`clone`/`dup3` 组合，x86_64 遗留公共号只保留在 x86_64 原生分发臂。
 
 ---
 
@@ -194,10 +194,10 @@ SGEG 的能力不靠 syscall 命名空间表达，而是靠内核内部机制：
 - 过渡 fallback 已移除：`execve` 的 `\0asm` 派发唯一指向用户态 `/bin/wasmrun`；F9 零抑制复核通过。
 
 ### R5：legacy 31
-**状态**：[~]（0.1 后置；触发条件见节首）
+**状态**：[X]（已随 native-syscall 工程 NS-3/NS-5 收口：用户库完成 Linux aarch64 公开号迁移，删除 `PRIVATE_LEGACY_BASE` 与 `compat` 回退映射；双架构表/负控制与源码锁见 `syscall_abi_boundary_test.rs`）
 
-- 用户库完成 Linux aarch64 公开号迁移后，删除 `PRIVATE_LEGACY_BASE` 回退映射。
-- 外部 Linux 程序不得依赖任何 legacy 私有号。
+- 用户库完成 Linux aarch64 公开号与原生 `*at`/`ppoll`/`clone`/`dup3` 组合迁移后，删除 `PRIVATE_LEGACY_BASE` 回退映射。
+- 外部 Linux 程序不得依赖任何 legacy 私有号；墓碑区 `0x4000_1000–0x4000_1FFF` 永不复用。
 
 ---
 

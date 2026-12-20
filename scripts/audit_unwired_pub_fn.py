@@ -252,15 +252,14 @@ SYSCALL_CONST_RE = re.compile(
 )
 SYSCALL_NAME_RE = re.compile(r"\b(?:SYS_[A-Z0-9_]+|EG_[A-Z0-9_]+)\b")
 PRIVATE_BASE = 0x4000_0000
-PRIVATE_LEGACY_BASE = PRIVATE_BASE + 0x1000
 
 
 def parse_u64_value(expr: str) -> int | None:
     """解析常量右侧的简单整数表达式; 无法静态求值则返回 None.
 
-    只覆盖 `0` / `0x...` / `PRIVATE_BASE + N` / `PRIVATE_LEGACY_BASE + N`
-    这类可在源码中静态确定的形态. 私有 ABI 中以 crate 路径引用的常量
-    （如 `edgine_abi::net::EG_*`）不在数字分发臂的可判范围, 返回 None 后
+    只覆盖 `0` / `0x...` / `PRIVATE_BASE + N` 这类可在源码中静态确定
+    的形态. 私有 ABI 中以 crate 路径引用的常量（如
+    `edgine_abi::net::EG_*`）不在数字分发臂的可判范围, 返回 None 后
     仅按符号臂判定, 不伪造读数.
     """
     text = expr.strip()
@@ -270,14 +269,13 @@ def parse_u64_value(expr: str) -> int | None:
     if m:
         return int(m.group(1).replace("_", ""), 0)
     m = re.fullmatch(
-        r"(?:edgine_abi::linux_syscall::)?(PRIVATE_BASE|PRIVATE_LEGACY_BASE)"
+        r"(?:edgine_abi::linux_syscall::)?(PRIVATE_BASE)"
         r"\s*([+-])\s*(0x[0-9A-Fa-f_]+|\d[\d_]*)",
         text,
     )
     if m:
-        base = PRIVATE_BASE if m.group(1) == "PRIVATE_BASE" else PRIVATE_LEGACY_BASE
         delta = int(m.group(3).replace("_", ""), 0)
-        return base + delta if m.group(2) == "+" else base - delta
+        return PRIVATE_BASE + delta if m.group(2) == "+" else PRIVATE_BASE - delta
     return None
 
 

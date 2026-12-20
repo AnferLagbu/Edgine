@@ -28,6 +28,11 @@
   - 状态：[X]
   - 详情：沿用现有 `[EXEC]`、`[DYN]`、`[GLIBC]` 的 fail-closed 风格；新标记不得和旧标记复用同名语义。
 
+- **编号口径（native syscall 工程收口后）**
+  - 描述：当前公共 syscall 按目标架构使用 Linux 原生编号表（`edgine-abi::linux_syscall` 的 `x86_64`/`aarch64` 模块），共享分发按目标架构常量匹配，不再维护 canonical 编号与运行时双向翻译；EG/SGEG 私有号保持 `0x4000_0000 + offset` 双架构同号。
+  - 方案：本册既有条目的“canonical / 双向翻译 / `PRIVATE_LEGACY_BASE`”等表述是当时实施记录，现状以 [native-syscall-numbering-project.md](./native-syscall-numbering-project.md) 与本条为准。
+  - 状态：[X]
+
 ## 1. 现状
 
 ### 1.1 已收口基线

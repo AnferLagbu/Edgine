@@ -43,39 +43,32 @@ edgine 自有内核代码 100% Rust（privileged unsafe + functions safe），AB
 
 通用 .so 命名约束。内核内部代码禁止 OS 商标词；用户态文件名直接使用 Linux 标准命名（ld-linux-*.so.2, libc.so.6）。
 
-## 三、syscall 编号（直接 Linux ABI）
+## 三、syscall 编号（按架构原生 Linux ABI）
 
 ### 编号设计
 
-直接使用 Linux syscall 编号，无需翻译层。(1) 标准 POSIX/Linux syscall 使用 Linux 原始编号（0-299 起，实测延伸至该区间外的真实 Linux 号）；(2) **≥400 全为 Edgine 私有**，按功能分区并预留扩展空间，分区表以 `src/kernel/privileged/syscall/types.rs` 的段注释为唯一事实源；(3) 无需 linuxulator 翻译层。
+公共 syscall 采用每架构 Linux 原生编号，共享一份内核实现与分发，不设运行时跨架构翻译层：(1) `x86_64` 与 `aarch64` 各自维护原生 Linux 公共编号表，位于 `src/rust/edgine-abi/src/linux_syscall/{x86_64,aarch64}.rs`，当前目标架构由 `mod.rs` 经 `cfg(target_arch)` 导出；(2) **EG/SGEG 私有 syscall 使用双架构同号的高位段 `0x4000_0000–0x4000_1FFF`**（`PRIVATE_BASE + offset`，`PRIVATE_END = PRIVATE_BASE + 0x2000`），集中定义在 `linux_syscall/private.rs`，入口先按私有段分流到共享私有分发；(3) 内核 `privileged/syscall/types.rs` 与用户库 `src/user/lib/src/sys/` 均重导出目标架构原生常量；`x86_64` 独有的遗留公共号只在 `x86_64` 构建定义并由 `cfg(target_arch = "x86_64")` 分发臂处理；(4) 不再有 canonical 编号概念与 `abi_nr`/`canonical_to_aarch64`/`aarch64_to_canonical` 运行时翻译；旧 `PRIVATE_LEGACY_BASE` 墓碑段随 native-syscall 工程停用且编号不复用。
 
 ```rust
-// Linux 标准编号（直接使用）
-pub const SYS_READ: u64    = 0;
-pub const SYS_WRITE: u64   = 1;
-pub const SYS_OPEN: u64    = 2;
-pub const SYS_CLOSE: u64   = 3;
-pub const SYS_MMAP: u64    = 9;
-pub const SYS_BRK: u64     = 12;
-pub const SYS_GETPID: u64  = 39;
-pub const SYS_FORK: u64    = 57;
-pub const SYS_EXECVE: u64  = 59;
-pub const SYS_SOCKET: u64  = 41;
+// 公共编号：由 edgine_abi::linux_syscall 按目标架构导出（本表只示意关键差异）
+// x86_64: SYS_READ=0, SYS_WRITE=1, SYS_CLONE=56, SYS_OPENAT=257, SYS_RT_SIGRETURN=15
+// aarch64: SYS_READ=63, SYS_WRITE=64, SYS_CLONE=220, SYS_OPENAT=56, SYS_RT_SIGRETURN=139
+pub const SYS_READ: u64 = edgine_abi::linux_syscall::SYS_READ;
+pub const SYS_OPENAT: u64 = edgine_abi::linux_syscall::SYS_OPENAT;
 
-// Edgine 私有扩展（≥400，按功能分区；段表以 types.rs 为准，本册不复抄）
-pub const SYS_SGEG_LOGIN: u64 = 400;
-pub const SYS_FB_OPEN: u64 = 720;
-pub const EG_FW_LOAD: u64 = 730;
-// ...
+// Edgine 私有扩展：双架构同号，段表以 types.rs / private.rs 为准，本册不复抄
+pub const SYS_SGEG_LOGIN: u64 = edgine_abi::linux_syscall::PRIVATE_BASE + 400;
+pub const SYS_FB_OPEN: u64 = edgine_abi::linux_syscall::PRIVATE_BASE + 720;
+pub const EG_FW_LOAD: u64 = edgine_abi::linux_syscall::PRIVATE_BASE + 730;
 ```
 
 ### 编号空间分配
 
-两段归属，而非两段号区：**Linux 原生编号**（0 起，含 300 区间内 Linux 自己新增的号）与 **Edgine 私有编号**（≥400，按功能分区，实测 22 段；500-659 多为预留空段）。段名一律标注在 `privileged/syscall/types.rs` 的分区注释里，本册只记归属判据、不复抄段表。私有段内的常量名有两族——沿用 Linux 名的 `SYS_*`（如 `SYS_SGEG_LOGIN=400`、`SYS_seteuid=597`，后者行内注释自述"x86_64 无独立 seteuid syscall"）与 EG 自有的 `EG_*`（实测 730 起）。故旧表述"400+ 用户态 / 700+ 内核态"不成立：`SYS_FB_*` 720-722 与 `EG_FW_*` 730-733 同处 700 区却分属用户态与内核态语义。
+两段归属，而非两段号区：**Linux 原生公开编号**（`nr < PRIVATE_BASE`，两架构各自按本架构 Linux UAPI 取值，含 Linux 后续新增的号）与 **Edgine 私有编号**（`PRIVATE_BASE <= nr < PRIVATE_END`，即 `0x4000_0000–0x4000_1FFF`，按功能分区并预留扩展）。段名一律标注在 `privileged/syscall/types.rs` 与 `linux_syscall/private.rs` 的分区注释里，本册只记归属判据、不复抄段表。私有段内的常量名有两族——沿用 Linux 名的 `SYS_*`（如 `SYS_SGEG_LOGIN = PRIVATE_BASE + 400`、`SYS_seteuid`）与 EG 自有的 `EG_*`（如 `EG_FW_LOAD = PRIVATE_BASE + 730`）。故旧表述"400+ 用户态 / 700+ 内核态"不成立：`SYS_FB_*`（offset 720-722）与 `EG_FW_*`（offset 730-733）同处 700 区却分属用户态与内核态语义。
 
 ### 关键认知
 
-3 个关键认知澄清：(1) Asterinas 展示了“内核 100% Rust + 直接 Linux ABI”的路线可行性，不等于 Edgine 已证明完整兼容；(2) syscall 编号是 ABI 约定，不影响内核内部 Rust 实现；(3) 直接 ABI 比翻译层更简单、更可靠。
+3 个关键认知澄清：(1) Asterinas 展示了“内核 100% Rust + 直接 Linux ABI”的路线可行性，不等于 Edgine 已证明完整兼容；(2) syscall 编号是 ABI 约定，不影响内核内部 Rust 实现；(3) 按目标架构直取原生编号比运行时翻译层更简单、更可靠。
 
 业界对照：Asterinas 直接使用 Linux 编号（240+ syscall）/ Redox 使用自有编号但生态有限 / FreeBSD linuxulator 需要翻译层。
 
