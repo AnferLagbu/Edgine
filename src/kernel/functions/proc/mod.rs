@@ -46,7 +46,7 @@ pub mod rseq;
 pub mod sched;
 /// 调度策略与属性 — sched_setscheduler / getscheduler / setattr / getattr
 pub mod sched_attr;
-/// D3: EEVDF 调度策略 (权重表 + vruntime + 时间片 + EEVDF/DL 运行队列)
+/// D3: EEVDF 兼容壳（权威在 privileged/proc/eevdf.rs；非 functions 策略实现）
 pub mod sched_policy;
 pub mod seccomp;
 pub mod session;

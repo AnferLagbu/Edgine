@@ -36,7 +36,7 @@ privileged 必须同时满足 4 条准则：(1) Soundness 安全性：任何用 
 
 ### 资源分类：敏感 vs 非敏感
 
-内核资源分类决定归属。敏感资源：被篡改可导致内核内存安全违反，归 privileged（TCB），例 内核态 CPU 状态/内核页表/APIC/IOMMU 寄存器/内核堆元数据；非敏感资源：被篡改仅导致逻辑错误（非 UB），归 functions（safe Rust），例 用户态 CPU 状态/用户内存页/外设寄存器（通过 safe 代理）/调度策略；关键洞察：非敏感资源可被 functions 安全管理，即使 functions 有 bug，最坏结果也是功能错误（如进程调度不公平），不会导致内存安全漏洞。
+内核资源分类决定归属。敏感资源：被篡改可导致内核内存安全违反，归 privileged（TCB），例 内核态 CPU 状态/内核页表/APIC/IOMMU 寄存器/内核堆元数据；非敏感资源：被篡改仅导致逻辑错误（非 UB），归 functions（safe Rust），例 用户态 CPU 状态/用户内存页/外设寄存器（通过 safe 代理）/调度策略参数（nice 权重、时间片计算等纯算法）；关键洞察：非敏感资源可被 functions 安全管理，即使 functions 有 bug，最坏结果也是功能错误（如进程调度不公平），不会导致内存安全漏洞。
 
 ### UFrame / USegment 抽象
 
@@ -46,26 +46,38 @@ privileged 必须同时满足 4 条准则：(1) Soundness 安全性：任何用 
 
 ### 模块归属决策
 
-新增代码应放 privileged 还是 functions。放 functions（策略）：算法选择（buddy 阶数）/ 数据结构管理（VMA 合并）/ 策略参数（rlimit/时间片/OOM 评分）/ 调度 syscall 属性（sched_setscheduler/setattr 参数校验与亲和性）/ 协议逻辑（信号投递/seccomp 过滤链）/ 格式解析（ELF 验证/cpio 解包）；放 privileged（机制）：硬件操作（CR3 切换/页表写入/上下文切换）/ unsafe 内存操作（copy_from/to_user/物理页操作）/ 原子指令/内存屏障 / 中断控制器编程（APIC/GIC）/ 寄存器读写/MMIO / EEVDF 运行队列（`EevdfRunQueue` 与调度器/进程表共享锁，DECISION-J 归属反转后留 privileged）；不为将来可能用到预留章节（准则 §0）。
+新增代码按“敏感资源 → 安全代理 → 同址例外 → 条件注入”判定。放 functions（策略/业务）：算法选择（buddy 阶数）/ 数据结构管理（VMA 合并）/ 策略参数（rlimit/时间片/OOM 评分）/ 调度 syscall 属性（sched_setscheduler/setattr 参数校验与亲和性）/ 协议逻辑（信号投递/seccomp 过滤链）/ 格式解析（ELF 验证/cpio 解包）；放 privileged（敏感机制/TCB）：硬件操作（CR3 切换/页表写入/上下文切换）/ unsafe 内存操作（copy_from/to_user/物理页操作）/ 原子指令/内存屏障 / 中断控制器编程（APIC/GIC）/ 寄存器读写/MMIO / 与敏感状态必须同锁原子操作的纵向切片；EEVDF 运行队列（`EevdfRunQueue` 与调度器/进程表共享锁，DECISION-J 后留 privileged）登记为“债务同址”，不是已独立下沉的策略实现。
 
-**归属决策树（2026-09-11 依 Asterinas 标准补全 Q2/Q3，修正"要 unsafe → privileged"的片面理解）**：
+**归属决策树（Edgine 本地化判据，不再按“要 unsafe”一票否决）**：
 
 ```
-Q1: 该功能必须 unsafe 吗（直接碰硬件/页表/裸内存）？
- ├─ 否 → functions（纯策略/功能）✅
- └─ 是 → Q2: 它是"机制"还是"功能"？
-       ├─ 机制（页表/上下文切换/寄存器原语/同步/安全代理）→ privileged ✅
-       └─ 功能（驱动/文件系统/网络栈/进程/信号/syscall）→ Q3
-             Q3: 能否封装为 safe API 供 functions 用？
-              ├─ 能 → privileged 留机制原语 + 封装 safe API
-             │        （IoMem::from_pci_bar / IoPort::new_safe /
-             │         DmaStream / UserPtr safe 构造），
-             │        功能实现在 functions（0 unsafe 调用 safe API）✅
-              └─ 不能（self-referential / no_mangle FFI ABI / 中断上下文）
-                   → privileged 留薄层（如 smoltcp 集成层 / FFI 边界）
+Q0: 该功能 / 状态是否触及敏感资源或敏感 TCB 状态
+    （硬件 / MMU / 中断异常 / 上下文切换 / 内核内存 / 内核页表 / 敏感域状态）？
+ ├─ 否 → functions（纯策略 / 功能，0 unsafe）✅
+ └─ 是 → Q1: 能否由 privileged 封装 sound safe API，使功能本身能以 0 unsafe 实现？
+       ├─ 能 → privileged 留机制原语 + safe API（IoMem / IoPort / DmaStream / UserPtr），
+       │       功能实现在 functions ✅
+       └─ 不能 → Q2: 是否必须与敏感 TCB 状态同锁 / 同临界区原子操作，
+                    或处于中断 / panic / FFI ABI / self-referential 等无法安全代理的上下文？
+             ├─ 是 → privileged 纵向切片 / 薄层（同址须登记敏感资源、不变量与重评条件）✅
+             └─ 否 → 先补 safe API 缺口；不得因缺 API 把可下沉策略留在 privileged
 ```
 
-> 关键洞察：**驱动等"功能"即使要 unsafe（MMIO/DMA），也不该直接进 privileged**——Asterinas 的做法是 privileged 提供安全代理（IoMem/IoPort/DmaStream），驱动在 functions 以 0 unsafe 实现。下沉路径 = 先补 safe API 缺口 → 策略层下沉 → 驱动经 safe API 下沉。
+> 关键约束：**驱动等“功能”即使要 unsafe（MMIO/DMA），也优先由 privileged 提供安全代理，驱动在 functions 以 0 unsafe 实现**；但“有 safe API”不是硬性目标，必须与敏感状态同址的操作允许留在 privileged 并登记。`functions` 根 `#![forbid(unsafe_code)]` 是构成性红线，不可评审或放宽。
+
+### 纵向切片与同址登记（Edgine 本地化路线）
+
+Edgine 是**纵向切片式、framekernel-inspired** 内核：`privileged` 按子系统纵向切片组织，而不是 Asterinas 的横向通用 OSTD 机制层；这一形态与 Asterinas 理论有分野，但工程上已自洽，作为稳定基线，不再为“纯横向”进行全仓重排。每个切片登记敏感资源/边界、对 functions 的 safe API 面与重评条件；新增敏感状态或切片须通过敏感性准入（是否可能破坏内存安全或 I1–I6），不以 TCB 行数比例或 OSTD 纯度一票否决。最小化是方向性约束，不是固定 14% 或 30% 的验收指标。
+
+| 切片 / 位置 | 敏感资源与边界 | 策略 / 消费面 | 状态与重评触发 |
+|---|---|---|---|
+| 硬件与通用机制纵向切片（`privileged/arch`、`privileged/mm`、`privileged/irq`、`privileged/idt`、`privileged/timer`、`privileged/sync`、`privileged/dma_buf.rs`、`privileged/iomem.rs`、`privileged/ioport.rs` 等） | 内核态 CPU 状态、页表、内核内存/堆元数据、中断异常、DMA/MMIO/PIO、同步原语 | functions 经 safe API 消费；策略、协议、格式解析与属性管理在 functions | 持续有效；新增敏感原语须补 SAFETY 与不变式自检 |
+| 平台/设备纵向切片（`privileged/boot`、`privileged/driver`、`privileged/pci`、`privileged/egdf`、`privileged/console` 等） | 引导协议、设备寄存器/时序、总线枚举、帧缓冲机制 | 驱动行为/显示绘制策略等在 functions；驱动经 IoMem/DmaStream 等代理下沉 | 新增设备能力若缺 safe API，先补代理再评估下沉 |
+| 进程与调度纵向切片（`privileged/proc`） | 进程表、页表切换、上下文切换、调度器运行队列、信号/资源限制等 TCB 状态 | 调度属性、亲和性、syscall 业务在 functions；EEVDF/DL 运行队列与调度器共享锁 | **债务同址**：`privileged/proc/eevdf.rs` 暂留 privileged（DECISION-J），重评触发=调度器重构/新增调度类/锁边界拆分 |
+| FREG 跨切面敏感机制纵向切片（`privileged/freg`） | panic/watchdog/异常恢复、IDT/NMI/IPI、页表/域隔离、capsule 重建、BBR/BSR/BHR 与隔离边界 | 恢复策略、健康监测、归属判断、级联编排归 functions；privileged 内置 fail-closed 回退 | FREG-v2 按新契约直接落地；DECISION-L 挂起旧接口迁移，不动现有运行时安全基线 |
+| 兼容 re-export 壳（如 `functions/proc/sched_policy.rs`、`functions/freg/reset_config.rs`、`functions/sync/types.rs`） | 无新增敏感资源；仅暴露 privileged 既有类型/函数的旧路径 | 非 functions 策略实现；模块头注明兼容原因/所有者/移除条件 | 过渡债务：调用方迁至 privileged 公开 API 或新契约落地后删除；不得作为下沉证据 |
+
+**同址与注入登记规则**：同址分“必要同址”（拆开会破坏原子性/安全不变量）与“债务同址”（技术上可拆但尚未重构）；两者都要在评审/文档中登记理由、所有者和重评触发，不得把债务同址固化为新代码模板。策略注入仅在“策略实现可由 sound safe API 表达 + 机制能廉价校验输出/回调上下文”时采用，不做空壳 trait，不把只有 privileged 单实现的 trait 当作分离证据；未注册策略时 privileged 必须有 fail-closed 回退。跨层接口只传 POD/ID/快照/不透明安全句柄，事件分发与处理分离且不得跨锁边界回调。
 
 ### safe API 失败回滚模式
 
@@ -73,7 +85,7 @@ Q1: 该功能必须 unsafe 吗（直接碰硬件/页表/裸内存）？
 
 ### 与 Asterinas 原版的本地化差异
 
-3 项本地化调整：(1) 项目未引入 OSTD 完整 crate，privileged 直接做成 src/kernel/privileged/，公共 API 集中体现在 privileged/mod.rs 顶层模块；(2) functions/mod.rs 顶部的 "Safe Rust 契约" 段落把"每文件头声明 @SAFE"写成显式规范，方便人工/脚本审计；(3) "TCB 公开 API 白名单 + 内部模块黑名单" 落在 scripts/audit_functions_boundary.py 是 Asterinas 论文未单列但本项目新增的工程约束。
+4 项本地化调整：(1) 项目未引入 OSTD 完整 crate，privileged 直接做成 src/kernel/privileged/，公共 API 集中体现在 privileged/mod.rs 顶层模块；(2) functions/mod.rs 顶部的 "Safe Rust 契约" 段落把"每文件头声明 @SAFE"写成显式规范，方便人工/脚本审计；(3) "TCB 公开 API 白名单 + 内部模块黑名单" 落在 scripts/audit_functions_boundary.py 是 Asterinas 论文未单列但本项目新增的工程约束；(4) 归属判据按 Edgine 现状本地化为“敏感资源/安全边界优先 + 纵向切片 + 同址登记 + 条件注入”，不照搬 Asterinas 的横向 OSTD 划分与 TCB 比例目标。
 
 ## 工作原理
 

@@ -35,7 +35,6 @@
 //!   ├── link/             链接脚本
 //!   ├── alloc/            全局分配器
 //!   ├── sync/             同步原语
-//!   ├── sched/            调度器特质
 //!   ├── frame.rs          Frame 物理页抽象
 //!   ├── vmspace.rs        VmSpace 用户地址空间句柄
 //!   ├── usermode.rs       UserMode 进入 Ring 3 / EL0 句柄
@@ -109,7 +108,6 @@ pub mod mm;
 pub mod net;
 pub mod pci;
 pub mod proc;
-pub mod sched;
 pub mod sgeg;
 pub mod smp;
 pub mod sync;

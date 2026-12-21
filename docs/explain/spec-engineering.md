@@ -18,7 +18,7 @@
 
 ### 1 禁止耦合
 
-4 条耦合规则：1.1 跨子系统禁止直接访问内部（子系统 A 调用 B 只能通过 B 的 mod.rs re-export 或 api.rs，不得直接访问 B 的内部子模块）；1.2 禁止隐式依赖传递（A 依赖 B，B 依赖 C，A 不得直接使用 C 的类型/函数除非 A 也显式声明依赖 C）；1.3 禁止 functions 层反向依赖（functions A→functions B→privileged→functions A 形成循环时，必须通过 trait 注入或回调接口解耦）；1.4 禁止跨层传递内部类型（privileged 内部类型如 Process/MmStruct 的裸字段不得作为 functions 公开 API 的参数或返回值，用 PID 或句柄）。
+4 条耦合规则：1.1 跨子系统禁止直接访问内部（子系统 A 调用 B 只能通过 B 的 mod.rs re-export 或 api.rs，不得直接访问 B 的内部子模块）；1.2 禁止隐式依赖传递（A 依赖 B，B 依赖 C，A 不得直接使用 C 的类型/函数除非 A 也显式声明依赖 C）；1.3 禁止 functions 层反向依赖（functions A→functions B→privileged→functions A 形成循环时，按 AGENTS §4.2.3 的条件选择 trait 注入、回调接口或同址登记解耦，不做无消费者的空壳 trait）；1.4 禁止跨层传递内部类型（privileged 内部类型如 Process/MmStruct 的裸字段不得作为 functions 公开 API 的参数或返回值，用 PID 或句柄）。
 
 F3 的边模型口径（`audit_coupling.py`，P-65 乙 收口）：依赖边只取**声明级** use 语句 —— 单行与跨行的 `use` 以及 `pub use` 都成边，`//` 行注释与 `/* */` 块注释里的 use 不成边（否则被注释掉的历史导入会造出幽灵环）。非 use 行的**限定调用**（如 `crate::privileged::mm::pmm_get_free_pages()`）不参与**阻断**边模型。P-73 丙 起另建一份**只报告不阻断**的 D 类引用级矩阵：掩掉注释、字符串字面量与 use 语句后，按 `crate::privileged::<mod>` / `crate::functions::<mod>` 限定路径聚合模块对与双向环，读数写进 `other/target/audit/dependency-matrix.json` 的 `reference_level_edges` 字段；该矩阵**不进基线、不影响退出码**（读源失败仍 fail-closed）。它仍含 `#[cfg(test)]` 载体与宏体路径，**别名导入**（`use … as …`）不捕获，故读数只作趋势观察，稳定若干轮后再裁是否进对账。P-74 甲 起，同一判据补上**跨层**面：`check_internal_access` 以 `cross_layer=True` 扫 `functions/` 对内部子模块清单的声明级导入（HIGH ⇒ 阻断），跨层时不再沿用「目标模块 == 所在模块」的同名跳过（两层同名不代表访问合法），存量只保留三条**具名豁免** —— `functions/mm/numa.rs`、`functions/proc/oomd.rs`、`functions/proc/sched_policy.rs` 对 privileged 同名内部模块的 glob re-export 兼容层，新增豁免一律拒收，须先补公开出口或另立裁定；`privileged::syscall::raw` 同时收进 `audit_functions_boundary.py` 的 F2 黑名单，functions 只能走 `privileged::syscall::api` 的 safe 包装（`validate_user_ptr` / `validate_user_buf` / `write_*_to_user` / `read_*_from_user` / `get_ticks` / `read_keyboard_byte`）。禁止环的判据不是阈值而是与机器派生基线 `scripts/audit_coupling.baseline.json` 的双向对账 —— 基线外的新环、任一方向边计数增加、以及环已减弱而快照未同步，三种情形都阻断；快照只能由 `--update-baseline` 从同一份扫描结果重铸，脚本内不保存手写环清单。`privileged` 层的少数底层对（如 `arch↔sync`、`mm↔tests`）列在脚本的允许紧耦合名单里，不进基线；`functions` 层没有该名单，任一环都进对账。
 
@@ -44,7 +44,7 @@ F3 的边模型口径（`audit_coupling.py`，P-65 乙 收口）：依赖边只�
 
 ### 6 trait 抽象
 
-5 条 trait 抽象规则：6.1 策略通过 trait 注入到 functions（机制留 privileged，策略 trait 定义在 privileged::api，实现放 functions）；6.2 trait dispatch 优先静态分发（impl Trait 优于 Box<dyn Trait>，单态化 0 开销）；6.3 trait 方法配 #[inline] 提示内联（0 开销；`#[inline(always)]` 已被 clippy `inline_always` 全仓清零, P-64 第九批）；6.4 trait 方法 &mut self 而非 &mut dyn（编译期类型已知）；6.5 避免在 poll 路径分配/锁。
+5 条 trait 抽象规则：6.1 策略注入按条件采用——仅当策略实现可由 sound safe API 表达且机制能廉价校验输出/回调上下文时，机制留 privileged，契约由 privileged 公开导出，实现放 functions；不做空壳 trait，不把只有 privileged 单实现的 trait 当作注入证据，策略不可用时 privileged 内置 fail-closed 回退；同址例外按 AGENTS §4.2.2 登记；6.2 trait dispatch 优先静态分发（impl Trait 优于 Box<dyn Trait>，单态化 0 开销）；6.3 trait 方法配 #[inline] 提示内联（0 开销；`#[inline(always)]` 已被 clippy `inline_always` 全仓清零, P-64 第九批）；6.4 trait 方法 &mut self 而非 &mut dyn（编译期类型已知）；6.5 避免在 poll 路径分配/锁。
 
 ### 7 类型与内存
 

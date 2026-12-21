@@ -1,19 +1,24 @@
 #![deny(unsafe_code)]
 #![deny(missing_docs)]
 //! @SAFE: 本文件不含 unsafe 代码。所有 unsafe 操作已委托至 privileged API。
-//! EEVDF (Earliest Eligible Virtual Deadline First) — 调度策略 — privileged 机制实现
+//! EEVDF (Earliest Eligible Virtual Deadline First) — 调度策略与运行队列 — privileged 纵向切片实现
 //!
 //! ## DECISION-J 归属反转记录 (2026-09-13)
 //!
 //! 策略代码 (权重表 + vruntime 计算 + 时间片计算 + EEVDF/DL 运行队列) 于
 //! T1-1 (2026-06-16) 迁至 `functions::proc::sched_policy`, 本文件仅
-//! re-export。按统一判据反转：EevdfRunQueue/DlRunQueue 是 privileged scheduler
+//! re-export。按当时判据反转：EevdfRunQueue/DlRunQueue 是 privileged scheduler
 //! 的运行队列机制状态, 权重/vruntime/抢占判定全部操作队列内部字段, 无法
-//! 脱离机制状态独立存在 (同 DECISION-M `sys_pm_dispatch` 判据: 算法本质是
-//! 机制状态操作) — 迁回。依赖闭包仅 privileged。
+//! 脱离机制状态独立存在 — 迁回。依赖闭包仅 privileged。
 //!
-//! functions 侧改 `pub use crate::privileged::proc::eevdf::*`
-//! 保持 API 兼容 (functions→privileged 合法方向)。
+//! ## 本地化归属登记
+//!
+//! 当前按 `AGENTS.md` §4 与 `docs/explain/explain-framekernel.md` 登记为
+//! “债务同址”（非机制/策略分离已完成）：运行队列与进程表/调度器共享锁，
+//! 暂留 privileged 纵向切片；重评触发 = 调度器重构 / 新增调度类 / 锁边界拆分。
+//! `functions::proc::sched_policy` 只是兼容 re-export 壳，不是策略实现。
+//!
+//! 依赖闭包仅 privileged，不引入 functions 反向依赖。
 
 use alloc::collections::{BTreeMap, BTreeSet};
 use core::sync::atomic::{AtomicU64, Ordering};

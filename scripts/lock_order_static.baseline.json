@@ -3,9 +3,9 @@
   "generated_by": "python3 scripts/audit_deadlock_matrix.py --update-lock-order-baseline",
   "note": "A-3b 覆盖率棘轮: 未分类取锁点按 (文件, 接收者末段名) 冻结. 新增/增加即门禁判红; 收缩时重跑 --update-lock-order-baseline. 这份快照不是锁序判据 —— 倒序判定走 scripts/lock_class_order.json.",
   "totals": {
-    "unclassified_sites": 1035,
+    "unclassified_sites": 1034,
     "classified_sites": 528,
-    "acquisition_sites": 1563,
+    "acquisition_sites": 1562,
     "lock_class_edges": 16
   },
   "unclassified": {
@@ -222,7 +222,6 @@
     "src/kernel/privileged/proc/session.rs::session_table": 10,
     "src/kernel/privileged/proc/signal.rs::pending_siginfo": 4,
     "src/kernel/privileged/proc/user_proc.rs::context": 1,
-    "src/kernel/privileged/sched/sched_trait.rs::name": 1,
     "src/kernel/privileged/sgeg/audit.rs::GLOBAL_AUDIT": 2,
     "src/kernel/privileged/sgeg/secure_boot.rs::pcr_extend_count": 2,
     "src/kernel/privileged/sgeg/secure_boot.rs::pcrs": 4,

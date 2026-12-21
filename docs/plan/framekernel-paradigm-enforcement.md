@@ -4,6 +4,8 @@
 
 > 工程定位：独立架构工程。落实 Asterinas framekernel 范式（机制/策略分离 + Minimalism + 依赖单向），全面整治 privileged→functions 反向依赖。**实施由 AI 全权接手（用户委派），用户审查。**
 
+> **判据口径说明**：本文件记录历史范式落实工程；当前代码归属判据以 `AGENTS.md` §4 与 `docs/explain/explain-framekernel.md` 的“纵向切片式、framekernel-inspired”本地化判据为准，§2 的早期 Asterinas 严格判据与本文件中已完成的迁移/反转决策仅作历史记录，不作为新增代码的现行规则。
+
 ## 1. 背景与依据
 
 描述：Edgine 当前 privileged 承担功能层（driver/net/fs-vfs/proc/syscall/ipc/wasm），TCB 占比 60.1%（目标 <30%），privileged→functions 反向依赖 136 处/78 文件，与 Asterinas framekernel 范式偏离（功能应在 functions、privileged 仅机制契约与安全代理、依赖单向）。

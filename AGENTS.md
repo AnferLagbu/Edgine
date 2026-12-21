@@ -109,23 +109,42 @@
 
 ### 4.1 一句话判据
 
-**要 unsafe 吗？要 → privileged。不要 → functions。涉及硬件 / MMU / 中断 / 上下文切换？→ privileged。纯算法 / 策略 / 业务？→ functions。**
+**先判敏感资源与安全边界，再判实现位置：接触硬件 / MMU / 中断 / 上下文切换 / 内核内存 / 敏感 TCB 状态 → privileged；否则 → functions。需要 unsafe 且无法封装为 sound safe API 的机制留 privileged；策略与业务在 functions 以 0 unsafe 实现。**
 
-> “要 unsafe” ≠ “放 privileged”。驱动等要 unsafe 的功能，应由 privileged 封装 safe API 后实现在 functions。
+> “要 unsafe”不等于“整块功能放 privileged”：能由 privileged 提供 safe API 的，机制留 privileged、功能下沉 functions；只有与敏感 TCB 状态必须同锁/同临界区原子操作、且无法安全代理的，才允许“必要同址”并登记。`#![forbid(unsafe_code)]` 是 functions 的构成性红线，不是可评审项。
 
 ### 4.2 归属决策树
 
 ```
-Q1: 该功能必须 unsafe 吗（直接碰硬件 / 页表 / 裸内存）？
- ├─ 否 → functions（纯策略 / 功能）
- └─ 是 → Q2: 它是“机制”还是“功能”？
-       ├─ 机制（页表 / 上下文切换 / 寄存器原语 / 同步 / 安全代理）→ privileged
-       └─ 功能（驱动 / 文件系统 / 网络栈 / 进程 / 信号 / syscall）→ Q3
-             Q3: 能否封装为 safe API 供 functions 用？
-              ├─ 能 → privileged 留机制原语 + 封装 safe API（IoMem / IoPort /
-              │        DmaStream / UserPtr），功能实现在 functions（0 unsafe）
-              └─ 不能（self-referential / FFI ABI / 中断上下文）→ privileged 薄层
+Q0: 该功能 / 状态是否触及敏感资源或敏感 TCB 状态
+    （硬件 / MMU / 中断异常 / 上下文切换 / 内核内存 / 内核页表 / 敏感域状态）？
+ ├─ 否 → functions（策略 / 业务，0 unsafe）
+ └─ 是 → Q1: 能否由 privileged 封装 sound safe API，使功能本身能以 0 unsafe 实现？
+       ├─ 能 → privileged 留敏感机制 + safe API；功能 / 策略实现放 functions
+       └─ 不能 → Q2: 是否必须与敏感 TCB 状态同锁 / 同临界区原子操作，
+                    或处于无法安全代理的上下文（中断 / panic / FFI ABI / self-referential）？
+             ├─ 是 → privileged（纵向切片 / 薄层）；同址须按 4.2.2 登记
+             └─ 否 → 先补 safe API 缺口；不得因缺 API 把可下沉策略留在 privileged
 ```
+
+**4.2.1 纵向切片与敏感性准入**
+
+Edgine 采用**纵向切片式、framekernel-inspired** 架构：`privileged` 按子系统内聚为纵向切片，而不是追求 Asterinas 式横向通用 OSTD 层。每个切片必须登记其守住的敏感资源 / 不变量、向 functions 提供的 safe API 面及重评条件；新增切片或向现有切片加入敏感状态，以“是否可能破坏内存安全或 I1–I6”作为准入门槛，不以 TCB 行数比例或 OSTD 纯度一票否决。FREG 是合法且重点支持的**跨切面敏感机制纵向切片**：恢复机制（capsule 重建、域隔离、页表 / IDT / NMI / IPI / watchdog、BBR / BSR / BHR 与隔离边界）留 privileged，恢复策略、健康监测、归属与级联编排归 functions，且 privileged 必须内置 fail-closed 回退；FREG-v2 按此契约落地，DECISION-L 期间不迁移旧 FREG 接口。
+
+**4.2.2 同址例外与登记**
+
+与敏感 TCB 状态必须同锁 / 同临界区原子操作的代码可留 privileged，但分两类登记（登记表在 `docs/explain/explain-framekernel.md`）：
+
+- **必要同址**：拆出会破坏原子性或安全不变量；登记不能拆的理由与触发重评条件。
+- **债务同址**：当前同址但技术上可由 safe API + 策略注入下沉；登记所有者、风险与重评触发（如调度器 / EEVDF 运行队列当前按 DECISION-J 留 privileged）。债务同址不是新代码模板，不得作为“机制 / 策略分离已完成”的证据。
+
+**4.2.3 策略注入判据**
+
+策略注入只在同时满足以下条件时采用：策略实现确实可膨胀且可经 sound safe API 表达；机制侧能廉价校验策略输出与回调上下文；接口符合跨层契约。注入不是硬性要求，不同时满足时不要做空壳 trait，也不得保留只有 privileged 单实现的假注入；策略不可用时 privileged 须有 fail-closed 内置回退。跨层接口只传 POD / ID / 快照 / 不透明安全句柄，禁止裸指针、内部锁守卫、内部容器或可变借用；事件分发与处理分离，回调不得在持锁 / 关中断上下文中进入 functions，涉及异步时先归还安全上下文。
+
+**4.2.4 兼容壳与判定口径**
+
+`functions` 中的纯 `pub use crate::privileged::...` re-export 文件是**兼容壳（过渡债务）**，不是 functions 策略实现，也不能作为下沉证据；新增壳必须写明所有者、兼容原因与移除条件，并在触及对应子系统时清理。`docs/explain/explain-framekernel.md` 与 `docs/explain/guide-dev.md` 同步本判据；历史工程文档中的旧严格 Asterinas 判据仅作历史记录。
 
 ### 4.3 六条安全不变式
 
