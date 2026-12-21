@@ -37,7 +37,8 @@ use super::super::{authorize, subject};
 use super::core::{PROCFS_DATA, PROCFS_READ_MAX, ProcfsData};
 use crate::privileged::proc::MAX_PROCESSES;
 use crate::privileged::proc::api::{
-    proc_get_create_time, proc_scan_pids, process_get_current_pid, process_get_pwm, process_with,
+    proc_get_create_time, proc_scan_pids, process_get_current_pid, process_get_dumpable,
+    process_get_pwm, process_with,
 };
 use crate::privileged::proc::proc_mm::{MmPin, PidSnapshot, PinnedMm, pin_mm, vma_snapshot_pid};
 

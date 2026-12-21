@@ -237,6 +237,8 @@ pub struct VfsStat {
     pub perm: u16,
     /// 文件类型 (`VfsFileType::as_u8`)
     pub file_type: u8,
+    /// 设备节点设备号 (`st_rdev`, Linux 32 位 `new_encode_dev` 布局)
+    pub rdev: u32,
     /// 敏感级别
     pub sensitivity: u8,
 }
@@ -331,6 +333,7 @@ impl Default for VfsStat {
             group_pwm: 0,
             perm: 0,
             file_type: 0,
+            rdev: 0,
             sensitivity: 0,
         }
     }
@@ -494,8 +497,8 @@ pub trait FileSystem: Send + Sync {
     fn fs_stat(&self, rel_path: &str, subject: SubjectId) -> KernelResult<VfsStat>;
     /// 在已有父目录下创建特殊节点 (`mknod` / `mknodat`).
     ///
-    /// 默认不支持；当前仅普通文件 (`File`) 与命名管道节点 (`Fifo`) 在
-    /// `RamFS` 落地，设备节点/CREATE 参数返回 `NotSupported`.
+    /// 支持的类型由后端决定；`RamFS`/`TmpFS` 支持普通文件、FIFO、
+    /// 字符/块设备与 socket 节点，并保存权限位与 `rdev`.
     ///
     /// # Errors
     /// 父目录不存在/不是目录/已存在/无权限/不支持的类型按对应错误返回.
@@ -504,6 +507,8 @@ pub trait FileSystem: Send + Sync {
         _parent_path: &str,
         _name: &str,
         _file_type: VfsFileType,
+        _mode: u16,
+        _rdev: u32,
         _subject: SubjectId,
     ) -> KernelResult<()> {
         Err(KernelError::NotSupported)
@@ -677,6 +682,7 @@ pub trait FileSystem: Send + Sync {
         _rel_path: &str,
         _name: &str,
         _value: &[u8],
+        _flags: u32,
         _subject: SubjectId,
     ) -> KernelResult<()> {
         Err(KernelError::NotSupported)

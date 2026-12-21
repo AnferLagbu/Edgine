@@ -272,6 +272,7 @@ impl RamFsData {
             group_pwm: node.group_pwm,
             perm: node.perm,
             file_type: node.file_type,
+            rdev: node.rdev,
             sensitivity: node.sensitivity,
         })
     }

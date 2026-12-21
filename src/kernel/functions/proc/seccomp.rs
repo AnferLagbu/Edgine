@@ -595,7 +595,7 @@ const PR_GET_TID_ADDRESS: i64 = 40;
 /// T2 批 2 自 privileged 回退层迁移. 实装 seccomp / `no_new_privs` /
 /// 进程名 / pdeathsig / dumpable / subreaper / timerslack / `tid_address`，
 /// 其余返回 ENOSYS. pdeathsig 在父线程组退出时按子组投递；subreaper 在
-/// 孤儿重挂时选择最近存活祖先；dumpable 目前仅保存与继承，不改变 core 采集。
+/// 孤儿重挂时选择最近存活祖先；dumpable=0 同时关闭 core 采集与同主体 /proc 访问。
 #[must_use]
 pub fn prctl_syscall(option: i64, arg2: u64, arg3: u64, _arg4: u64, _arg5: u64) -> i64 {
     let pid = process_get_current_pid();

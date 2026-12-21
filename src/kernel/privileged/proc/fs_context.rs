@@ -131,6 +131,12 @@ impl FsContext {
         self.umask.store(src_umask, Ordering::Release);
     }
 
+    /// 读取当前 umask（仅低 9 位）。
+    #[must_use]
+    pub fn umask(&self) -> u32 {
+        self.umask.load(Ordering::Acquire) & 0o777
+    }
+
     /// 设置 umask，返回旧值（仅保留低 9 位）。
     #[must_use]
     pub fn set_umask(&self, mask: u32) -> u32 {

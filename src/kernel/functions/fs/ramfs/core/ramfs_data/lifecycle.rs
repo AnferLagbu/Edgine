@@ -113,6 +113,7 @@ impl RamFsData {
             owner_pwm: 1,
             group_pwm: 1,
             perm: 0o777,
+            rdev: 0,
             size: crate::functions::intcast::low_u32_from_usize(
                 2 * core::mem::size_of::<RamFsDirEntry>(),
             ),
@@ -178,6 +179,7 @@ impl RamFsData {
                     owner_pwm: pwm,
                     group_pwm: pwm,
                     perm: 0o644,
+                    rdev: 0,
                     size: if file_type == VfsFileType::Dir as u8 {
                         crate::functions::intcast::low_u32_from_usize(
                             2 * core::mem::size_of::<RamFsDirEntry>(),

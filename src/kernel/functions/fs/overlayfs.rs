@@ -678,6 +678,7 @@ impl FileSystem for OverlayFsFileSystem {
                 group_pwm: node.group_pwm,
                 perm: node.perm,
                 file_type: node.file_type,
+                rdev: 0,
                 sensitivity: 0,
             })
         } else if entry.lower_inode.is_some() {

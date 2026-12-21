@@ -905,8 +905,11 @@ pub extern "C" fn proc_exec_replace_with_interp(
     // K-03/K-06: 先换新 Arc 再清零 —— exec 后动作表必须是本进程独有实例.
     // de_thread 已结束其余线程, 清零不会波及任何存活共享者.
     PROCESS_TABLE.with_process_mut(current_pid, |p| {
-        p.sigaction_table =
-            alloc::sync::Arc::new(crate::privileged::sync::IrqSpinLock::new([0u64; 64]));
+        p.sigaction_table = alloc::sync::Arc::new(crate::privileged::sync::IrqSpinLock::new(
+            [crate::privileged::proc::process::Sigaction::default(); 64],
+        ));
+        // Linux execve 重置 dumpable=1 (SUID_DUMP_USER), 除非凭据变化另行收紧.
+        p.dumpable.store(1, Ordering::Release);
     });
     crate::privileged::proc::reset_signal_state_on_exec(current_pid);
 
@@ -1404,6 +1407,14 @@ pub fn process_set_current_pdeathsig(sig: u32) -> bool {
 #[must_use]
 pub fn process_get_current_dumpable() -> u32 {
     let pid = process_get_current_pid();
+    PROCESS_TABLE
+        .with_process(pid, |p| p.dumpable.load(Ordering::Acquire))
+        .unwrap_or(1)
+}
+
+/// 读指定进程 `dumpable`（procfs 访问门等需要按目标 pid 查询）.
+#[must_use]
+pub fn process_get_dumpable(pid: u32) -> u32 {
     PROCESS_TABLE
         .with_process(pid, |p| p.dumpable.load(Ordering::Acquire))
         .unwrap_or(1)

@@ -115,8 +115,8 @@ pub fn sys_kill(pid: i32, sig: i32) -> i64 {
 
 /// `rt_sigaction` 系统调用实现 (TCB: 操作 sigaction 表)
 #[must_use]
-pub fn sys_rt_sigaction(signum: i32, act: u64, oact: u64) -> i64 {
-    super::sys_rt_sigaction(signum, act, oact)
+pub fn sys_rt_sigaction(signum: i32, act: u64, oact: u64, sigsetsize: u64) -> i64 {
+    super::sys_rt_sigaction(signum, act, oact, sigsetsize)
 }
 
 /// `rt_sigprocmask` 系统调用实现 (TCB: 操作信号掩码)

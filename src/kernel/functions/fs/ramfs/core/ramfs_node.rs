@@ -24,6 +24,8 @@ pub struct RamFsNode {
     pub group_pwm: u64,
     /// 权限位
     pub perm: u16,
+    /// 设备节点设备号 (`st_rdev`, 非设备节点为 0)
+    pub rdev: u32,
     /// 文件字节数
     pub size: u32,
     /// 访问时间 (秒)
@@ -62,6 +64,7 @@ impl RamFsNode {
             owner_pwm: 0,
             group_pwm: 0,
             perm: 0,
+            rdev: 0,
             size: 0,
             atime: 0,
             mtime: 0,

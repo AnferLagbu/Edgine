@@ -203,8 +203,18 @@ use crate::functions::fs::VfsFileType;
 const MKNOD_S_IFMT: u32 = 0o170_000;
 const MKNOD_S_IFREG: u32 = 0o100_000;
 const MKNOD_S_IFIFO: u32 = 0o010_000;
+const MKNOD_S_IFCHR: u32 = 0o020_000;
+const MKNOD_S_IFBLK: u32 = 0o060_000;
+const MKNOD_S_IFSOCK: u32 = 0o140_000;
+const AT_FDCWD: i32 = -100;
 
-fn mknod_common(path_ptr: u64, mode: u32) -> Result<usize, Errno> {
+/// 当前进程 umask（无进程上下文回落全局值）.
+fn current_umask() -> u32 {
+    crate::privileged::proc::with_current_fs_context(crate::privileged::proc::FsContext::umask)
+        .unwrap_or_else(|| FALLBACK_UMASK.load(Ordering::Acquire))
+}
+
+fn mknod_common(path_ptr: u64, dirfd: i32, mode: u32, dev: u64) -> Result<usize, Errno> {
     if path_ptr == 0 {
         return Err(Errno::Efault);
     }
@@ -214,45 +224,58 @@ fn mknod_common(path_ptr: u64, mode: u32) -> Result<usize, Errno> {
     let kind = match mode & MKNOD_S_IFMT {
         0 | MKNOD_S_IFREG => VfsFileType::File,
         MKNOD_S_IFIFO => VfsFileType::Fifo,
-        _ => return Err(Errno::Enotsup),
+        MKNOD_S_IFCHR => VfsFileType::Dev,
+        MKNOD_S_IFBLK => VfsFileType::BlockDev,
+        MKNOD_S_IFSOCK => VfsFileType::Socket,
+        _ => return Err(Errno::Einval),
+    };
+    let perm = crate::functions::intcast::low_u16_from_u32((mode & 0o7777) & !current_umask());
+    let rdev = if matches!(kind, VfsFileType::Dev | VfsFileType::BlockDev) {
+        crate::functions::intcast::low_u32_from_u64(dev)
+    } else {
+        0
     };
     let pwm = current_pwm();
     let path = fw::copy_user_cstr(path_ptr)?;
-    fw::vfs_mknod_core_result(path.as_ptr(), kind, pwm)
-        .map(|()| 0)
-        .map_err(|e| Errno::from_ret(i64::from(e.as_i32())))
-}
+    let path_len = path.iter().position(|&b| b == 0).unwrap_or(path.len());
+    let path_str = core::str::from_utf8(&path[..path_len]).map_err(|_| Errno::Einval)?;
 
-/// mknod(path, mode, dev) — 创建常规文件或 FIFO 标记节点.
-///
-/// 设备节点 (`S_IFCHR` / `S_IFBLK`) 与 socket 返回 `ENOTSUP`；`dev` 参数忽略。
-///
-/// # Errors
-/// 路径指针无效返回 `EFAULT`; 不支持类型返回 `ENOTSUP`; 其余按 VFS 错误返回.
-pub fn mknod_syscall(path_ptr: u64, mode: u32, _dev: u64) -> Result<usize, Errno> {
-    mknod_common(path_ptr, mode)
-}
-
-/// mknodat(dirfd, path, mode, dev) — 创建常规文件或 FIFO 标记节点.
-///
-/// # SIMPLIFIED
-/// 仅支持 `AT_FDCWD`（或绝对路径）；其他 `dirfd` 的相对路径解析尚未实现，
-/// 返回 `ENOTSUP`. 影响面为使用目录 fd 相对 `mknodat` 的程序；扩展条件为
-/// 实现通用的 `resolve_at_path` 后委派到同一 `mknod_common`.
-///
-/// # Errors
-/// 不支持的 dirfd 返回 `ENOTSUP`; 其余同 [`mknod_syscall`].
-pub fn mknodat_syscall(dirfd: i32, path_ptr: u64, mode: u32, _dev: u64) -> Result<usize, Errno> {
-    if dirfd != -100 && path_ptr != 0 {
-        let Some(first) = fw::copy_user_cstr(path_ptr)
-            .ok()
-            .and_then(|p| p.first().copied())
-        else {
-            return Err(Errno::Efault);
+    if dirfd != AT_FDCWD && !path_str.starts_with('/') {
+        let dir_path = fw::vfs_fd_dir_path(dirfd.cast_unsigned())
+            .map_err(|e| Errno::from_ret(i64::from(e.as_i32())))?;
+        let combined = if dir_path == "/" {
+            alloc::format!("/{path_str}")
+        } else {
+            alloc::format!("{dir_path}/{path_str}")
         };
-        if first != b'/' {
-            return Err(Errno::Enotsup);
-        }
+        fw::vfs_mknod_core_path(&combined, kind, perm, rdev, pwm)
+            .map(|()| 0)
+            .map_err(|e| Errno::from_ret(i64::from(e.as_i32())))
+    } else {
+        fw::vfs_mknod_core_result(path.as_ptr(), kind, perm, rdev, pwm)
+            .map(|()| 0)
+            .map_err(|e| Errno::from_ret(i64::from(e.as_i32())))
     }
-    mknod_common(path_ptr, mode)
+}
+
+/// mknod(path, mode, dev) — 创建普通文件、FIFO、字符/块设备或 socket 节点.
+///
+/// `mode` 的类型位选择节点类型并接收权限位（应用当前 umask）；`dev` 仅在
+/// `S_IFCHR` / `S_IFBLK` 时写入设备号并可由 `stat.st_rdev` 读回.
+///
+/// # Errors
+/// 路径指针无效返回 `EFAULT`; 类型位非法返回 `EINVAL`; 其余按 VFS 错误返回.
+pub fn mknod_syscall(path_ptr: u64, mode: u32, dev: u64) -> Result<usize, Errno> {
+    mknod_common(path_ptr, AT_FDCWD, mode, dev)
+}
+
+/// mknodat(dirfd, path, mode, dev) — 相对目录 fd 创建特殊文件节点.
+///
+/// 相对路径基于目录 fd 打开时的路径快照拼接（`AT_FDCWD` 或绝对路径走常规
+/// 用户路径解析），节点类型与权限/设备号语义同 [`mknod_syscall`].
+///
+/// # Errors
+/// `dirfd` 无效或非目录返回对应错误; 其余同 [`mknod_syscall`].
+pub fn mknodat_syscall(dirfd: i32, path_ptr: u64, mode: u32, dev: u64) -> Result<usize, Errno> {
+    mknod_common(path_ptr, dirfd, mode, dev)
 }

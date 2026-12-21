@@ -7,12 +7,12 @@
 //! 通过真实 `Process::new` + `PROCESS_TABLE.insert` 构造宿主进程, Drop 时回收.
 //!
 //! 内核 `Process` 字段 `pending_signals` / `blocked_mask` (`AtomicU64`) 与
-//! `sigaction_table` (Mutex<[u64; 64]>) 均为 pub, 测试可直接经 `&Process` 读写
+//! `sigaction_table` (Mutex<[Sigaction; 64]>) 均为 pub, 测试可直接经 `&Process` 读写
 //! 验证 reset 语义.
 
 use std::sync::atomic::Ordering;
 
-use edgine::kernel::privileged::proc::process::{PROCESS_TABLE, Process};
+use edgine::kernel::privileged::proc::process::{PROCESS_TABLE, Process, Sigaction};
 use edgine::kernel::privileged::proc::signal::reset_signal_state_on_exec;
 
 /// 宿主进程句柄: 构造 + 插入全局 `PROCESS_TABLE`, Drop 时回收
@@ -57,7 +57,11 @@ fn fresh_process_all_zero() {
         assert_eq!(proc.blocked_mask.load(Ordering::Acquire), 0);
         let table = proc.sigaction_table.lock();
         for (i, &entry) in table.iter().enumerate() {
-            assert_eq!(entry, 0, "sigaction[{i}] should be 0");
+            assert_eq!(
+                entry,
+                Sigaction::default(),
+                "sigaction[{i}] should be default"
+            );
         }
     });
 }
@@ -79,14 +83,20 @@ fn reset_clears_pending() {
 fn reset_clears_sigaction_table() {
     let p = TestProc::new();
     p.with(|proc| {
-        proc.sigaction_table.lock()[0] = 0xDEAD_BEEF;
-        proc.sigaction_table.lock()[8] = 0xCAFE_BABE;
+        proc.sigaction_table.lock()[0] = Sigaction {
+            handler: 0xDEAD_BEEF,
+            ..Sigaction::default()
+        };
+        proc.sigaction_table.lock()[8] = Sigaction {
+            handler: 0xCAFE_BABE,
+            ..Sigaction::default()
+        };
     });
     reset_signal_state_on_exec(p.pid());
     p.with(|proc| {
         let table = proc.sigaction_table.lock();
         for (i, &entry) in table.iter().enumerate() {
-            assert_eq!(entry, 0, "sigaction[{i}] not reset");
+            assert_eq!(entry, Sigaction::default(), "sigaction[{i}] not reset");
         }
     });
 }
@@ -109,7 +119,10 @@ fn reset_idempotent() {
     p.with(|proc| {
         proc.pending_signals.store(0x1234, Ordering::Release);
         proc.blocked_mask.store(0x1234, Ordering::Release);
-        proc.sigaction_table.lock()[5] = 0xABCD;
+        proc.sigaction_table.lock()[5] = Sigaction {
+            handler: 0xABCD,
+            ..Sigaction::default()
+        };
     });
     reset_signal_state_on_exec(p.pid());
     reset_signal_state_on_exec(p.pid());
@@ -119,7 +132,7 @@ fn reset_idempotent() {
         assert_eq!(proc.blocked_mask.load(Ordering::Acquire), 0);
         let table = proc.sigaction_table.lock();
         for entry in table.iter() {
-            assert_eq!(*entry, 0);
+            assert_eq!(*entry, Sigaction::default());
         }
     });
 }
@@ -131,22 +144,28 @@ fn reset_does_not_affect_other_processes() {
     let other = TestProc::new();
     target.with(|proc| {
         proc.pending_signals.store(0x200, Ordering::Release);
-        proc.sigaction_table.lock()[0] = 0x1234;
+        proc.sigaction_table.lock()[0] = Sigaction {
+            handler: 0x1234,
+            ..Sigaction::default()
+        };
     });
     other.with(|proc| {
         proc.pending_signals.store(0x8000, Ordering::Release);
-        proc.sigaction_table.lock()[0] = 0x1234;
+        proc.sigaction_table.lock()[0] = Sigaction {
+            handler: 0x1234,
+            ..Sigaction::default()
+        };
     });
     reset_signal_state_on_exec(target.pid());
     // target 已清零
     target.with(|proc| {
         assert_eq!(proc.pending_signals.load(Ordering::Acquire), 0);
-        assert_eq!(proc.sigaction_table.lock()[0], 0);
+        assert_eq!(proc.sigaction_table.lock()[0].handler, 0);
     });
     // other 不受影响
     other.with(|proc| {
         assert_eq!(proc.pending_signals.load(Ordering::Acquire), 0x8000);
-        assert_eq!(proc.sigaction_table.lock()[0], 0x1234);
+        assert_eq!(proc.sigaction_table.lock()[0].handler, 0x1234);
     });
 }
 

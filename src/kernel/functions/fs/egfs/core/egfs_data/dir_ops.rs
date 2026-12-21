@@ -1,8 +1,8 @@
 //! 目录、链接与属性操作。
 
 use super::{
-    EgfsArcKey, EgfsCksumType, EgfsCompType, EgfsData, EgfsDmuObject, EgfsMetaProjection,
-    EgfsObjType, EgfsZilRecord, KernelError,
+    EgfsArcBufType, EgfsCksumType, EgfsCompType, EgfsData, EgfsDmuObject, EgfsMetaProjection,
+    EgfsObjType, EgfsZilRecord, HV_POOL_BLOCK_SIZE, KernelError,
 };
 
 impl EgfsData {
@@ -382,11 +382,31 @@ impl EgfsData {
             let cksum_type = EgfsCksumType::Fletcher4;
             let comp_type = EgfsCompType::Off;
 
-            if let Some(new_bp) =
+            let Some(new_bp) =
                 self.spa
                     .allocate(target_bytes.len() as u64, cksum_type, comp_type, txg)
-                && let Some(mut obj) = ds.objset.get_obj(obj_id)
-            {
+            else {
+                return KernelError::NoSpace.as_i32();
+            };
+            if self.is_disk_mode() {
+                let block_len = new_bp
+                    .get_dva(0)
+                    .map_or_else(
+                        || crate::functions::intcast::usize_from_u64(HV_POOL_BLOCK_SIZE),
+                        |dva| crate::functions::intcast::usize_from_u64(u64::from(dva.asize)),
+                    )
+                    .max(target_bytes.len());
+                let mut block = alloc::vec![0u8; block_len];
+                block[..target_bytes.len()].copy_from_slice(target_bytes);
+                if self.spa.write_bp(&new_bp, &block) != 0 {
+                    return KernelError::Io.as_i32();
+                }
+            }
+            let arc_key = Self::data_arc_key(obj_id, 0);
+            self.spa
+                .arc
+                .insert(arc_key, target_bytes, EgfsArcBufType::Data);
+            if let Some(mut obj) = ds.objset.get_obj(obj_id) {
                 obj.bp = new_bp;
                 ds.objset.put_obj(&obj);
             }
@@ -512,13 +532,26 @@ impl EgfsData {
         let target_len = crate::functions::intcast::usize_from_u64(obj.size);
         let to_read = target_len.min(buf.len());
 
-        let block_key = EgfsArcKey::new(0, 0, obj.birth_txg);
+        let block_key = Self::data_arc_key(obj_id, 0);
         if let Some(data) = self.spa.arc.lookup_slice(&block_key) {
             let n = to_read.min(data.len());
             buf[..n].copy_from_slice(&data[..n]);
             // 缓存条目短于请求长度时, 尾部按稀疏块补零.
             buf[n..to_read].fill(0);
             return crate::functions::intcast::low_i32_from_usize(to_read);
+        }
+        if self.is_disk_mode() {
+            let mut disk_buf =
+                alloc::vec![0u8; crate::functions::intcast::usize_from_u64(HV_POOL_BLOCK_SIZE)];
+            if self.spa.read_bp(&obj.bp, &mut disk_buf) == 0 {
+                self.spa
+                    .arc
+                    .insert(block_key, &disk_buf, EgfsArcBufType::Data);
+                let n = to_read.min(disk_buf.len());
+                buf[..n].copy_from_slice(&disk_buf[..n]);
+                buf[n..to_read].fill(0);
+                return crate::functions::intcast::low_i32_from_usize(to_read);
+            }
         }
 
         KernelError::Io.as_i32()

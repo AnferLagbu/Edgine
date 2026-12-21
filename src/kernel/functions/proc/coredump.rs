@@ -39,7 +39,8 @@ use crate::functions::fs::api::{vfs_close_safe, vfs_open_safe, vfs_write_pod, vf
 use crate::privileged::mm::{PAGE_SIZE, PageFlags, copy_from_user_in_mm, vma_snapshot_current};
 use crate::privileged::proc::{
     CoredumpSink, Elf64Header, Elf64Phdr, RLIM_INFINITY, RLIMIT_CORE, process_get_cr3,
-    process_get_current_pid, process_with, read_interrupt_regs, register_coredump_sink,
+    process_get_current_dumpable, process_get_current_pid, process_with, read_interrupt_regs,
+    register_coredump_sink,
 };
 
 // ============================================================================
@@ -195,6 +196,13 @@ fn do_coredump(pid: u32, sig: u8, frame_addr: u64) -> bool {
     //   何时需扩展: privileged 补全 pid→mm 映射边后, 改用目标进程 mm 枚举。
     if pid != process_get_current_pid() {
         crate::slog_warn!(Process, "coredump: pid={} 非当前进程, 拒绝转储", pid);
+        return false;
+    }
+
+    // Linux: dumpable == 0 (SUID_DUMP_DISABLE) 时禁止生成 core; 进程可经
+    // prctl(PR_SET_DUMPABLE) 显式关闭/重新打开, fork 继承该值.
+    if process_get_current_dumpable() == 0 {
+        crate::slog_info!(Process, "coredump: dumpable=0, 跳过 pid={}", pid);
         return false;
     }
 
@@ -527,6 +535,9 @@ fn core_limit_for(pid: u32) -> u64 {
 pub fn coredump_allowed() -> bool {
     let pid = process_get_current_pid();
     if pid == 0 {
+        return false;
+    }
+    if process_get_current_dumpable() == 0 {
         return false;
     }
     process_with(pid, |p| {

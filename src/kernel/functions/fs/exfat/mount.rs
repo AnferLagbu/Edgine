@@ -229,6 +229,7 @@ impl FileSystem for ExfatFileSystem {
             } else {
                 crate::functions::fs::VfsFileType::File.as_u8()
             },
+            rdev: 0,
             sensitivity: 0,
         })
     }

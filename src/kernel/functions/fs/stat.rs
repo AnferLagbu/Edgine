@@ -98,6 +98,8 @@ const S_IFMT: u32 = 0o170_000;
 const S_IFREG: u32 = 0o100_000;
 const S_IFDIR: u32 = 0o040_000;
 const S_IFCHR: u32 = 0o020_000;
+const S_IFBLK: u32 = 0o060_000;
+const S_IFSOCK: u32 = 0o140_000;
 const S_IFLNK: u32 = 0o120_000;
 const S_IFIFO: u32 = 0o010_000;
 
@@ -106,6 +108,8 @@ fn linux_mode_from_vfs(s: &VfsStat) -> u32 {
     let type_bits = match VfsFileType::from_u8(s.file_type) {
         Some(VfsFileType::Dir) => S_IFDIR,
         Some(VfsFileType::Dev) => S_IFCHR,
+        Some(VfsFileType::BlockDev) => S_IFBLK,
+        Some(VfsFileType::Socket) => S_IFSOCK,
         Some(VfsFileType::Symlink) => S_IFLNK,
         Some(VfsFileType::Fifo) => S_IFIFO,
         _ => S_IFREG,
@@ -128,7 +132,7 @@ fn linux_stat_from_vfs(s: &VfsStat) -> LinuxStat {
             st_uid: s.uid,
             st_gid: s.gid,
             __pad0: 0,
-            st_rdev: 0,
+            st_rdev: u64::from(s.rdev),
             st_size: size,
             st_blksize: 4096,
             st_blocks: blocks,
@@ -157,7 +161,7 @@ fn linux_stat_from_vfs(s: &VfsStat) -> LinuxStat {
             st_nlink: 1,
             st_uid: s.uid,
             st_gid: s.gid,
-            st_rdev: 0,
+            st_rdev: u64::from(s.rdev),
             __pad1: 0,
             st_size: size,
             st_blksize: 4096,
@@ -375,9 +379,9 @@ pub fn newfstatat_syscall(
 
 /// Linux `struct statx` (x86_64, 256 字节) — 扩展文件状态
 ///
-/// SIMPLIFIED: 仅填充基础字段 (mode/uid/gid/size/nlink/ino/时间戳), dev/
-/// `rdev/btime/attributes/mnt_id` 等置 0; 影响面: 依赖这些字段的调用方语义
-/// 不完整; 何时需扩展: VFS 提供 dev/rdev/btime 元数据后补充.
+/// SIMPLIFIED: 基础字段与 `rdev_major/rdev_minor` 已由 `VfsStat` 填充, `dev_major/dev_minor/btime/attributes/mnt_id/blocks` 仍置 0;
+/// 影响面 = 依赖挂载设备号/创建时间/挂载 ID 的调用方看到零值;
+/// 触发条件 = `VfsStat` 增加挂载设备号/btime 元数据后同步填充.
 #[repr(C)]
 #[derive(Copy, Clone)]
 pub struct Statx {
@@ -481,8 +485,8 @@ impl Statx {
             mtime_sec: s.mtime.cast_signed(),
             mtime_nsec: 0,
             mtime_reserved: 0,
-            rdev_major: 0,
-            rdev_minor: 0,
+            rdev_major: (s.rdev >> 8) & 0xfff,
+            rdev_minor: (s.rdev & 0xff) | ((s.rdev >> 12) & 0xfff00),
             dev_major: 0,
             dev_minor: 0,
             mnt_id: 0,

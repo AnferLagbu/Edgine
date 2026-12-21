@@ -86,6 +86,12 @@ pub enum KernelError {
     NotInitialized,
     /// 数值溢出 (自定义, 非 POSIX)
     Overflow,
+    /// 结果超出缓冲区大小 (ERANGE=34)
+    RangeError,
+    /// 无匹配数据/扩展属性不存在 (ENODATA=61)
+    NoData,
+    /// 符号链接层数过多 (ELOOP=40)
+    Loop,
     /// 其他未分类
     Other(i32),
 }
@@ -127,6 +133,9 @@ impl core::fmt::Display for KernelError {
             Self::CrossDevice => write!(f, "跨设备链接"),
             Self::NotInitialized => write!(f, "未初始化"),
             Self::Overflow => write!(f, "数值溢出"),
+            Self::RangeError => write!(f, "结果超出缓冲区大小"),
+            Self::NoData => write!(f, "无匹配数据"),
+            Self::Loop => write!(f, "符号链接层数过多"),
             Self::Other(code) => write!(f, "错误码 {code}"),
         }
     }
@@ -160,7 +169,10 @@ impl KernelError {
             29 => Self::IllegalSeek,
             30 => Self::ReadOnlyFilesystem,
             32 => Self::BrokenPipe,
+            34 => Self::RangeError,
             36 => Self::NameTooLong,
+            40 => Self::Loop,
+            61 => Self::NoData,
             95 => Self::NotSupported,
             97 => Self::AddrFamilyNotSupported,
             98 => Self::AddrInUse,
@@ -202,6 +214,9 @@ impl KernelError {
             Self::IllegalSeek => Errno::Espipe,
             Self::ReadOnlyFilesystem => Errno::Erofs,
             Self::NameTooLong => Errno::Enametoolong,
+            Self::RangeError => Errno::Erange,
+            Self::NoData => Errno::Enodata,
+            Self::Loop => Errno::Eloop,
             Self::NotSupported => Errno::Enotsup,
             Self::AddrFamilyNotSupported => Errno::Eafnosupport,
             Self::AddrInUse => Errno::Eaddrinuse,

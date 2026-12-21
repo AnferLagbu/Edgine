@@ -29,20 +29,14 @@
 //!
 //! ```text
 //! 用户栈 (低地址 → 高地址):
-//! ┌────────────────────┐ ← 新 RSP
-//! │ ucontext / siginfo │  (未来扩展)
-//! ├────────────────────┤
-//! │ SignalFrame         │  保存原始寄存器
-//! │   rip              │
-//! │   cs               │
-//! │   rflags           │
-//! │   rsp              │
-//! │   ss               │
-//! │   rax..r15         │
-//! │   signum           │
-//! ├────────────────────┤
-//! │ sigreturn trampoline│  __sigreturn 代码 (syscall 15)
-//! └────────────────────┘ ← handler 返回地址
+//! ┌────────────────────┐ ← 新 RSP (16 对齐余 8)
+//! │ 返回地址槽          │  指向固定跳板页 SIGRETURN_TRAMPOLINE_ADDR
+//! │ SignalFrame         │  保存原始寄存器 (含 signum)
+//! │ 对齐填充            │
+//! │ siginfo_t (128B)    │  handler 第 2 参数 (RSI)
+//! │ ucontext_t (968B)   │  handler 第 3 参数 (RDX)
+//! │ saved_mask (8B)     │  sigreturn 恢复阻塞掩码
+//! └────────────────────┘
 //! ```
 //!
 //! ## `aarch64` 信号栈帧布局
@@ -51,10 +45,15 @@
 //! 用户栈 (低地址 → 高地址):
 //! ┌────────────────────┐ ← 新 SP (16 字节对齐)
 //! │ Aarch64SignalFrame  │  x0-x30 / sp / elr / spsr / signum
-//! ├────────────────────┤
-//! │ sigreturn trampoline│  movz x8,#139 + svc #0
-//! └────────────────────┘ ← handler 的 LR (x30)
+//! │ 对齐填充            │
+//! │ siginfo_t (128B)    │  handler 第 2 参数 (x1)
+//! │ ucontext_t (4560B)  │  handler 第 3 参数 (x2)
+//! │ saved_mask (8B)     │  sigreturn 恢复阻塞掩码
+//! └────────────────────┘
 //! ```
+//!
+//! 两架构的 sigreturn 跳板均在独立固定只读可执行页 (`x86_64` 调用槽为返回
+//! 地址, `aarch64` 写入 `LR/x30`), 不在用户栈帧内复制代码.
 //!
 //! 两架构共享同一套投递/恢复流程 ([`UserFrame`]), 差异只在帧头 (x86_64 的返回
 //! 地址槽)、栈指针对齐与 handler 入口寄存器约定.
@@ -207,9 +206,49 @@ pub const SIGRETURN_TRAMPOLINE_SIZE: usize = SIGRETURN_TRAMPOLINE.len();
 /// 固定跳板页虚拟地址 (`USER_CODE_BASE` 之后、heap base 0x600000 之前).
 pub const SIGRETURN_TRAMPOLINE_ADDR: u64 = 0x0050_0000;
 
-/// 信号栈帧总大小 (含帧头与 trampoline)
-pub const SIGNAL_FRAME_TOTAL_SIZE: usize = <ArchUserFrame as UserFrame>::FRAME_HEADER_SIZE
-    + core::mem::size_of::<ArchSignalFrame>()
+/// 计算信号尾段 (`siginfo`/`ucontext`/`saved_mask`) 相对帧起点的偏移.
+///
+/// 尾段需按机器字长对齐, 并使 `frame_rsp + offset` 对 16 字节对齐
+/// (x86_64 handler 入口 `rsp % 16 == 8`, aarch64 `sp % 16 == 0`).
+const fn signal_tail_offset_const(header: usize, arch: usize, sp_align: u64) -> usize {
+    // 只使用 0..16 的查表值, 避免 u64→usize 截断转换; target 使 off+target 对 16 对齐.
+    let target = match sp_align & 15 {
+        0 => 0,
+        1 => 15,
+        2 => 14,
+        3 => 13,
+        4 => 12,
+        5 => 11,
+        6 => 10,
+        7 => 9,
+        8 => 8,
+        9 => 7,
+        10 => 6,
+        11 => 5,
+        12 => 4,
+        13 => 3,
+        14 => 2,
+        _ => 1,
+    };
+    let mut off = header + arch;
+    while off % 16 != target {
+        off += 8;
+    }
+    off
+}
+
+/// 尾段相对帧起点的偏移.
+pub const SIGNAL_TAIL_OFFSET: usize = signal_tail_offset_const(
+    <ArchUserFrame as UserFrame>::FRAME_HEADER_SIZE,
+    core::mem::size_of::<ArchSignalFrame>(),
+    <ArchUserFrame as UserFrame>::SP_ALIGN,
+);
+
+/// 信号栈帧总大小 (含帧头、寄存器帧、尾段与 trampoline 预留)
+pub const SIGNAL_FRAME_TOTAL_SIZE: usize = SIGNAL_TAIL_OFFSET
+    + SIGINFO_SIZE
+    + UCONTEXT_SIZE
+    + core::mem::size_of::<u64>()
     + SIGRETURN_TRAMPOLINE_SIZE;
 
 // ============================================================================
@@ -243,6 +282,8 @@ pub trait UserFrame {
         trampoline_addr: u64,
         handler_addr: u64,
         signum: u64,
+        siginfo_ptr: u64,
+        ucontext_ptr: u64,
     );
 
     /// 从当前异常帧快照出信号栈帧.
@@ -267,11 +308,13 @@ impl UserFrame for crate::privileged::idt::InterruptFrame {
         _trampoline_addr: u64,
         handler_addr: u64,
         signum: u64,
+        siginfo_ptr: u64,
+        ucontext_ptr: u64,
     ) {
         self.rip = handler_addr;
         self.rdi = signum; // 参数1: signum
-        self.rsi = 0; // 参数2: siginfo (简化: NULL)
-        self.rdx = 0; // 参数3: ucontext (简化: NULL)
+        self.rsi = siginfo_ptr; // 参数2: siginfo_t*
+        self.rdx = ucontext_ptr; // 参数3: ucontext_t*
         self.rsp = frame_sp;
     }
 
@@ -342,11 +385,13 @@ impl UserFrame for crate::privileged::arch::aarch64::exception::ExceptionFrame {
         trampoline_addr: u64,
         handler_addr: u64,
         signum: u64,
+        siginfo_ptr: u64,
+        ucontext_ptr: u64,
     ) {
         self.elr = handler_addr;
         self.x0 = signum; // 参数1: signum
-        self.x1 = 0; // 参数2: siginfo (简化: NULL)
-        self.x2 = 0; // 参数3: ucontext (简化: NULL)
+        self.x1 = siginfo_ptr; // 参数2: siginfo_t*
+        self.x2 = ucontext_ptr; // 参数3: ucontext_t*
         self.x30 = trampoline_addr; // handler 返回即跳 sigreturn 跳板
         self.sp = frame_sp;
     }
@@ -413,6 +458,28 @@ pub const SIG_DFL: u64 = 0;
 /// `SIG_IGN`: 忽略
 pub const SIG_IGN: u64 = 1;
 
+/// `SA_NOCLDSTOP`: 子进程停止不产生 `SIGCHLD`.
+pub const SA_NOCLDSTOP: u64 = 0x0000_0001;
+/// `SA_SIGINFO`: handler 接收 `(signum, siginfo_t*, ucontext_t*)`.
+pub const SA_SIGINFO: u64 = 0x0000_0004;
+/// `SA_ONSTACK`: 在 `sigaltstack` 注册的替代栈上执行 handler.
+pub const SA_ONSTACK: u64 = 0x0800_0000;
+/// `SA_RESTART`: 被该信号打断的部分系统调用自动重启.
+pub const SA_RESTART: u64 = 0x1000_0000;
+/// `SA_NODEFER`: 进入 handler 时不自动屏蔽当前信号.
+pub const SA_NODEFER: u64 = 0x4000_0000;
+/// `SA_RESETHAND`: 进入 handler 前把动作重置为 `SIG_DFL`.
+pub const SA_RESETHAND: u64 = 0x8000_0000;
+
+/// 用户态 `siginfo_t` 字节长度.
+pub const SIGINFO_SIZE: usize = 128;
+/// 用户态 `ucontext_t` 字节长度 (x86_64 glibc 布局).
+#[cfg(target_arch = "x86_64")]
+pub const UCONTEXT_SIZE: usize = 968;
+/// 用户态 `ucontext_t` 字节长度 (aarch64 glibc 布局).
+#[cfg(target_arch = "aarch64")]
+pub const UCONTEXT_SIZE: usize = 4560;
+
 /// `SS_ONSTACK`: 信号替换栈正在使用
 pub const SS_ONSTACK: u32 = 1;
 /// `SS_DISABLE`: 信号替换栈已禁用
@@ -453,22 +520,87 @@ pub fn is_uncatchable(sig: u8) -> bool {
 // do_signal_send — 发送信号
 // ============================================================================
 
-/// 向目标进程发送信号
+/// 构造 `SI_USER` 合成 `siginfo_t` (128 字节).
 ///
-/// 1. 验证信号编号有效性
-/// 2. 设置目标进程的 `pending_signals` 位
-/// 3. 如果目标进程在可中断睡眠状态, 唤醒它
+/// 布局: `si_signo`@0, `si_errno`@4, `si_code`@8 (`SI_USER=0`),
+/// `_kill.si_pid`@16, `_kill.si_uid`@20.
+#[must_use]
+pub fn make_si_user(sig: u8, sender_pid: Pid) -> [u8; SIGINFO_SIZE] {
+    let mut raw = [0u8; SIGINFO_SIZE];
+    raw[0..4].copy_from_slice(&i32::from(sig).to_ne_bytes());
+    raw[8..12].copy_from_slice(&0i32.to_ne_bytes());
+    let pid_i32 = i32::try_from(sender_pid).unwrap_or(0);
+    raw[16..20].copy_from_slice(&pid_i32.to_ne_bytes());
+    raw
+}
+
+/// 该信号在目标进程上是否被显式忽略 (`SIG_IGN`, 不可捕获信号除外).
+fn signal_ignored(proc: &super::process::Process, sig: u8) -> bool {
+    if is_uncatchable(sig) {
+        return false;
+    }
+    let actions = proc.sigaction_table.lock();
+    actions[(sig - 1) as usize].handler == SIG_IGN
+}
+
+/// 把一条信号负载放入目标队列并置 pending 位.
+///
+/// - 标准信号 (1..=31): 已 pending 时保留最早负载并直接成功; 队列满时丢弃负载
+///   (`explicit=false`, kill 语义) 或返回 `-EAGAIN` (`explicit=true`).
+/// - 实时信号 (32..=63): 每次发送都 FIFO 入队; 队列上限 256, 满返回 `-EAGAIN`.
+fn enqueue_pending_info(
+    proc: &super::process::Process,
+    sig: u8,
+    raw: Option<[u8; SIGINFO_SIZE]>,
+    explicit: bool,
+) -> Result<(), i32> {
+    let bit = 1u64 << (u64::from(sig) - 1);
+    let is_rt = sig >= 32;
+    let mut q = proc.pending_siginfo.lock();
+    if !is_rt {
+        if proc.signal_pending_get() & bit != 0 {
+            return Ok(());
+        }
+        if let Some(raw) = raw {
+            if q.len() >= 256 {
+                if explicit {
+                    return Err(-11);
+                }
+            } else {
+                q.push(super::process::QueuedSiginfo { signo: sig, raw });
+            }
+        }
+        drop(q);
+        proc.signal_pending_set(u32::from(sig));
+        return Ok(());
+    }
+    let entry_raw = raw.unwrap_or_else(|| make_si_user(sig, 0));
+    if q.len() >= 256 {
+        return Err(-11);
+    }
+    q.push(super::process::QueuedSiginfo {
+        signo: sig,
+        raw: entry_raw,
+    });
+    drop(q);
+    proc.signal_pending_set(u32::from(sig));
+    Ok(())
+}
+
+/// 向目标进程发送普通信号 (`kill(2)` / 内核内部投递路径).
+///
+/// 成功时把合成 `SI_USER` 负载入队并置 pending 位; 目标显式忽略时成功但不排队.
 ///
 /// # Returns
-/// - `Ok(())`: 成功发送
-/// - `Err(i32)`: 错误码 (-1: 无效信号, -2: 进程不存在)
+/// - `Ok(())`: 成功发送 (或被忽略)
+/// - `Err(-1)`: 无效信号
+/// - `Err(-2)`: 进程不存在
+/// - `Err(-3)`: 目标已 Zombie
+/// - `Err(-11)`: 实时信号队列已满 (`EAGAIN`)
 ///
 /// # Errors
-/// 当 `sig` 不在 `1..=63` 范围内时返回 `Err(-1)`; 当目标进程不存在时返回 `Err(-2)`;
-/// 当目标进程处于 `Zombie` 状态 (信号不会被消费) 时返回 `Err(-3)`.
-/// (sig 上限 63 = bit 63, 避开 `1u64 << 64` UB)
+/// 见 `Returns`.
 pub fn do_signal_send(pid: Pid, sig: u8) -> Result<(), i32> {
-    // 验证信号编号
     if sig == 0 {
         // POSIX: kill(pid, 0) 仅检查进程存在
         return if PROCESS_TABLE.get(pid).is_some() {
@@ -481,33 +613,22 @@ pub fn do_signal_send(pid: Pid, sig: u8) -> Result<(), i32> {
         return Err(-1);
     }
 
-    // 查找目标进程
     let proc_ptr = PROCESS_TABLE.get(pid).ok_or(-2)?;
 
     // SAFETY: PROCESS_TABLE.get() 返回有效指针, 进程在表中期间不会释放
     let proc = unsafe { &*proc_ptr };
 
-    // I-52: 显式检查 ProcessState, Zombie 状态不投递信号.
-    // 原因: Zombie 进程已不调度执行, 但其 task_struct 仍在表中 (等待 waitpid 回收).
-    // 此时投递信号: pending 位被设置但永远不被消费, 浪费资源; 对用户态也
-    // 无意义 (POSIX kill() 对 Zombie 行为未规定, Linux 选择 ESRCH).
-    // 选择: 与 Linux kill() 一致, 返回 -3 (ESRCH) 阻止投递.
+    // I-52: Zombie 状态不投递信号, Linux kill() 对 Zombie 返回 ESRCH.
     let state = proc.state.load(Ordering::Acquire);
     if state == ProcessState::Zombie as u32 {
         return Err(-3);
     }
 
-    // SIGKILL/SIGSTOP 不可忽略, 直接设置 pending
-    // 其他信号: 如果 handler 是 SIG_IGN 且不是不可捕获信号, 则忽略
-    if !is_uncatchable(sig) {
-        let actions = proc.sigaction_table.lock();
-        if actions[(sig - 1) as usize] == SIG_IGN {
-            return Ok(()); // 显式忽略, 不报错
-        }
+    if signal_ignored(proc, sig) {
+        return Ok(());
     }
-
-    // 设置 pending 位
-    proc.signal_pending_set(u32::from(sig));
+    let sender = super::scheduler::Scheduler::current().unwrap_or(0);
+    enqueue_pending_info(proc, sig, Some(make_si_user(sig, sender)), false)?;
 
     wake_target_after_pending(pid, sig);
 
@@ -728,7 +849,7 @@ pub fn do_signal_send_group(tgid: Pid, sig: u8) -> Result<usize, i32> {
             if uncatchable {
                 return 1u8;
             }
-            let ignored = proc.sigaction_table.lock()[(sig - 1) as usize] == SIG_IGN;
+            let ignored = proc.sigaction_table.lock()[(sig - 1) as usize].handler == SIG_IGN;
             if ignored {
                 2u8
             } else if proc.blocked_mask.load(Ordering::Acquire) & bit != 0 {
@@ -739,9 +860,13 @@ pub fn do_signal_send_group(tgid: Pid, sig: u8) -> Result<usize, i32> {
         });
         match pick {
             Some(1) => {
-                let _ = PROCESS_TABLE.with_process(tid, |proc| {
-                    proc.signal_pending_set(u32::from(sig));
-                });
+                let sender = super::scheduler::Scheduler::current().unwrap_or(0);
+                let queued = PROCESS_TABLE
+                    .with_process(tid, |proc| {
+                        enqueue_pending_info(proc, sig, Some(make_si_user(sig, sender)), false)
+                    })
+                    .unwrap_or(Err(-2));
+                queued?;
                 // 已唤醒/已运行的判定与入队由调度器统一收口 (Blocked 才搬运);
                 // 停止态的恢复口径与单 TCB 投递共用同一个 helper.
                 wake_target_after_pending(tid, sig);
@@ -763,9 +888,12 @@ pub fn do_signal_send_group(tgid: Pid, sig: u8) -> Result<usize, i32> {
     if let Some(tid) = blocked_candidate {
         // 全体存活成员都屏蔽该信号: 挂起到首个未忽略者, 不唤醒 (POSIX 要求
         // 信号在解除屏蔽后才可见).
-        let _ = PROCESS_TABLE.with_process(tid, |proc| {
-            proc.signal_pending_set(u32::from(sig));
-        });
+        let sender = super::scheduler::Scheduler::current().unwrap_or(0);
+        PROCESS_TABLE
+            .with_process(tid, |proc| {
+                enqueue_pending_info(proc, sig, Some(make_si_user(sig, sender)), false)
+            })
+            .unwrap_or(Err(-2))?;
     }
     Ok(1)
 }
@@ -845,10 +973,12 @@ pub fn signal_interrupts_wait(proc: &super::process::Process) -> bool {
             continue;
         };
         let action = actions[bit as usize];
-        if action == SIG_IGN {
+        if action.handler == SIG_IGN {
             continue;
         }
-        if action == SIG_DFL && matches!(signal_default_action(sig), SignalDefaultAction::Ign) {
+        if action.handler == SIG_DFL
+            && matches!(signal_default_action(sig), SignalDefaultAction::Ign)
+        {
             continue;
         }
         return true;
@@ -1110,16 +1240,24 @@ pub fn do_signal_deliver<F: UserFrame>(frame: &mut F) -> bool {
     }
 
     while let Some(sig) = signal_pick_next(proc) {
-        // 清除 pending 位
-        proc.signal_pending_clear(1u64 << (u64::from(sig) - 1));
-
-        // 查找 sigaction
-        let action = {
+        // 取出信号动作 (handler/flags/mask); SA_RESETHAND 在进入 handler 前
+        // 重置为 SIG_DFL, 防止 handler 重新武装后重入.
+        let mut action = {
             let actions = proc.sigaction_table.lock();
             actions[(sig - 1) as usize]
         };
+        if action.handler != SIG_DFL
+            && action.handler != SIG_IGN
+            && (action.flags & SA_RESETHAND) != 0
+        {
+            let mut actions = proc.sigaction_table.lock();
+            actions[(sig - 1) as usize] = super::process::Sigaction::default();
+        }
 
-        match action {
+        // 消费队列头并维护 pending 位 (实时信号剩余条目保持 pending)
+        let raw_info = consume_signal_info(proc, sig);
+
+        match action.handler {
             SIG_DFL => {
                 // 默认动作只落状态/返回收尾动作; 停止等待与致命退出由调用方在
                 // IRQ 嵌套深度 0 处执行 (`SignalPostAction::finish`), 避免在
@@ -1141,7 +1279,15 @@ pub fn do_signal_deliver<F: UserFrame>(frame: &mut F) -> bool {
             SIG_IGN => {}
             handler_addr => {
                 // 栈溢出等落点失败场景返回默认动作的收尾动作; 正常投递返回 None.
-                let post = deliver_user_handler(pid, sig, proc, &mut *frame, handler_addr);
+                let post = deliver_user_handler(
+                    pid,
+                    sig,
+                    proc,
+                    &mut *frame,
+                    handler_addr,
+                    action,
+                    raw_info,
+                );
                 if !matches!(post, SignalPostAction::None) {
                     stash_signal_post(post);
                     return true;
@@ -1150,27 +1296,148 @@ pub fn do_signal_deliver<F: UserFrame>(frame: &mut F) -> bool {
                 break;
             }
         }
+        // action 仅用于 handler 分支; 非 handler 分支避免未使用告警
+        let _ = &mut action;
     }
 
     false
 }
 
-/// 计算信号帧在用户栈上的落点 (sigaltstack 优先, 否则主栈).
+/// 取出某信号队列头并更新 pending 位.
+///
+/// 标准信号队列为空 (如 kill 时队列满丢弃负载) 返回合成的 `SI_USER`.
+/// 实时信号仍有剩余条目时保持 pending 位, 否则清除.
+#[must_use]
+pub fn consume_signal_info(proc: &super::process::Process, sig: u8) -> [u8; SIGINFO_SIZE] {
+    let bit = 1u64 << (u64::from(sig) - 1);
+    let mut q = proc.pending_siginfo.lock();
+    let pos = q.iter().position(|entry| entry.signo == sig);
+    let raw = pos.map(|idx| q.remove(idx)).map(|entry| entry.raw);
+    let remaining = q.iter().any(|entry| entry.signo == sig);
+    drop(q);
+    if sig >= 32 && remaining {
+        proc.signal_pending_set(u32::from(sig));
+    } else {
+        proc.signal_pending_clear(bit);
+    }
+    raw.unwrap_or_else(|| make_si_user(sig, 0))
+}
+
+/// 把已消费的信号负载放回队列头并重新置 pending 位 (投递路径失败回滚).
+pub fn restore_signal_info(
+    proc: &super::process::Process,
+    sig: u8,
+    raw: Option<[u8; SIGINFO_SIZE]>,
+) {
+    let mut q = proc.pending_siginfo.lock();
+    if let Some(raw) = raw {
+        let pos = q
+            .iter()
+            .position(|entry| entry.signo == sig)
+            .unwrap_or(q.len());
+        q.insert(pos, super::process::QueuedSiginfo { signo: sig, raw });
+    }
+    drop(q);
+    proc.signal_pending_set(u32::from(sig));
+}
+
+fn put_ne_u64(buf: &mut [u8], offset: usize, value: u64) {
+    if let Some(dst) = buf.get_mut(offset..offset.saturating_add(8)) {
+        dst.copy_from_slice(&value.to_ne_bytes());
+    }
+}
+
+fn fill_ucontext_stack(buf: &mut [u8], proc: &super::process::Process) {
+    let ss_addr = proc.sigaltstack_addr.load(Ordering::Acquire);
+    let ss_size = proc.sigaltstack_size.load(Ordering::Acquire);
+    let ss_flags = proc.sigaltstack_flags.load(Ordering::Acquire);
+    put_ne_u64(buf, 16, ss_addr);
+    if let Some(dst) = buf.get_mut(24..28) {
+        dst.copy_from_slice(&ss_flags.cast_signed().to_ne_bytes());
+    }
+    put_ne_u64(buf, 32, ss_size);
+}
+
+#[cfg(target_arch = "x86_64")]
+fn build_ucontext(
+    sigframe: &ArchSignalFrame,
+    proc: &super::process::Process,
+    saved_mask: u64,
+) -> [u8; UCONTEXT_SIZE] {
+    let mut uc = [0u8; UCONTEXT_SIZE];
+    fill_ucontext_stack(&mut uc, proc);
+    // uc_mcontext.gregs[23] 起始偏移 40
+    let gregs = [
+        sigframe.r8,
+        sigframe.r9,
+        sigframe.r10,
+        sigframe.r11,
+        sigframe.r12,
+        sigframe.r13,
+        sigframe.r14,
+        sigframe.r15,
+        sigframe.rdi,
+        sigframe.rsi,
+        sigframe.rbp,
+        sigframe.rbx,
+        sigframe.rdx,
+        sigframe.rax,
+        sigframe.rcx,
+        sigframe.rsp,
+        sigframe.rip,
+        sigframe.rflags,
+        (sigframe.cs & 0xffff) | ((sigframe.ss & 0xffff) << 16),
+        sigframe.err_code,
+        sigframe.int_no,
+        0,
+        0,
+    ];
+    for (idx, value) in gregs.iter().enumerate() {
+        put_ne_u64(&mut uc, 40 + idx * 8, *value);
+    }
+    // glibc ucontext_t: uc_sigmask@296 (128 字节信号集中前 8 字节有效)
+    put_ne_u64(&mut uc, 296, saved_mask);
+    uc
+}
+
+#[cfg(target_arch = "aarch64")]
+fn build_ucontext(
+    sigframe: &ArchSignalFrame,
+    proc: &super::process::Process,
+    saved_mask: u64,
+) -> [u8; UCONTEXT_SIZE] {
+    let mut uc = [0u8; UCONTEXT_SIZE];
+    fill_ucontext_stack(&mut uc, proc);
+    // uc_sigmask@40 (128 字节信号集中前 8 字节有效), mcontext 对齐到 176
+    put_ne_u64(&mut uc, 40, saved_mask);
+    let mctx = 176usize;
+    // fault_address@mctx+0 = 0; regs[31]@mctx+8; sp@+256; pc@+264; pstate@+272
+    for (idx, value) in sigframe.x.iter().enumerate() {
+        put_ne_u64(&mut uc, mctx + 8 + idx * 8, *value);
+    }
+    put_ne_u64(&mut uc, mctx + 256, sigframe.sp);
+    put_ne_u64(&mut uc, mctx + 264, sigframe.elr);
+    put_ne_u64(&mut uc, mctx + 272, sigframe.spsr);
+    uc
+}
+
+/// 计算信号帧在用户栈上的落点 (`SA_ONSTACK` 且注册了替代栈时优先替代栈).
 ///
 /// 返回 `None` 表示主栈剩余空间不足 (栈溢出), 调用方应转默认动作.
 fn signal_frame_base<F: UserFrame>(
     proc: &super::process::Process,
     user_rsp: u64,
     total: usize,
+    use_altstack: bool,
 ) -> Option<u64> {
-    // P1-I-45: 检查 sigaltstack 替代栈. 若进程通过 sigaltstack 注册了替代栈,
-    // 且当前不在替代栈上 (SS_ONSTACK 未置位), 优先把信号帧写到替代栈顶部,
-    // 避免在主栈溢出场景下 double fault (POSIX SA_ONSTACK 语义).
+    // P1-I-45: 只有置位 SA_ONSTACK 且进程通过 sigaltstack 注册了替代栈, 且当前
+    // 不在替代栈上 (SS_ONSTACK 未置位) 时才优先替代栈 (Linux 语义).
     let ss_addr = proc.sigaltstack_addr.load(Ordering::Acquire);
     let ss_size = proc.sigaltstack_size.load(Ordering::Acquire);
     let ss_flags = proc.sigaltstack_flags.load(Ordering::Acquire);
     // 向下对齐最多吃掉 15 字节, 容量判据把该量算进去 (否则对齐会把帧推出栈底).
-    let use_alternate = ss_addr != 0
+    let use_alternate = use_altstack
+        && ss_addr != 0
         && crate::privileged::glue::usize_from_u64(ss_size) >= total + 15
         && (ss_flags & SS_DISABLE) == 0
         && (ss_flags & SS_ONSTACK) == 0;
@@ -1196,20 +1463,34 @@ fn signal_frame_base<F: UserFrame>(
     Some(frame_rsp)
 }
 
-/// 把 [帧头 | `ArchSignalFrame`] 写到用户栈, 并改写异常帧跳转 handler.
+/// 把 [帧头 | `ArchSignalFrame` | 对齐填充 | `siginfo` | `ucontext` | `saved_mask`]
+/// 写到用户栈, 并改写异常帧跳转 handler.
 ///
 /// 跳板代码位于进程地址空间固定的只读可执行页, 不再复制到用户栈.
 /// 帧头仅 x86_64 存在 (handler 的返回地址槽 = trampoline 地址); aarch64 以 LR
 /// 承载返回地址, 帧头长度为 0.
 ///
 /// 返回 `false` 表示用户栈写入失败 (munmap/越界): 异常帧保持原样, 信号未投递.
+struct SignalFrameContent<'a> {
+    sigframe: &'a ArchSignalFrame,
+    siginfo: &'a [u8; SIGINFO_SIZE],
+    ucontext: &'a [u8; UCONTEXT_SIZE],
+    saved_mask: u64,
+}
+
 fn install_user_signal_frame<F: UserFrame>(
     f: &mut F,
     frame_rsp: u64,
-    sigframe: &ArchSignalFrame,
+    content: &SignalFrameContent<'_>,
     handler_addr: u64,
     user_cr3: u64,
 ) -> bool {
+    let SignalFrameContent {
+        sigframe,
+        siginfo,
+        ucontext,
+        saved_mask,
+    } = *content;
     // P0-I-38 修复: 信号栈帧写入走异常表保护版 copy_to_user,
     // 用户栈任意一页失效 (munmap/越界) 时回滚信号投递
     // (恢复原始栈指针 + 不修改异常帧), 进程继续运行.
@@ -1244,22 +1525,42 @@ fn install_user_signal_frame<F: UserFrame>(
         core::mem::size_of::<ArchSignalFrame>(),
     )
     .is_ok();
-    if !(header_ok && frame_ok) {
+    let tail_addr = frame_rsp + SIGNAL_TAIL_OFFSET as u64;
+    let info_ok = crate::privileged::mm::copy_to_user(tail_addr, siginfo, SIGINFO_SIZE).is_ok();
+    let ucontext_addr = tail_addr + SIGINFO_SIZE as u64;
+    let uc_ok = crate::privileged::mm::copy_to_user(ucontext_addr, ucontext, UCONTEXT_SIZE).is_ok();
+    let mask_addr = ucontext_addr + UCONTEXT_SIZE as u64;
+    let mask_bytes = saved_mask.to_ne_bytes();
+    let mask_ok = crate::privileged::mm::copy_to_user(mask_addr, &mask_bytes, 8).is_ok();
+    if !(header_ok && frame_ok && info_ok && uc_ok && mask_ok) {
         // 栈帧写入失败 (用户栈 munmap/越界): 不修改异常帧,
         // 也不投递信号, 进程继续运行等待下次信号投递窗口.
         return false;
     }
 
     // 修改异常帧: 跳转到 handler (两架构的寄存器约定见 `UserFrame::enter_handler`)
-    f.enter_handler(frame_rsp, trampoline_addr, handler_addr, sigframe.signum);
+    let siginfo_ptr = tail_addr;
+    let ucontext_ptr = ucontext_addr;
+    f.enter_handler(
+        frame_rsp,
+        trampoline_addr,
+        handler_addr,
+        sigframe.signum,
+        siginfo_ptr,
+        ucontext_ptr,
+    );
     true
 }
 
-/// 针对"用户 handler"分支: 装配信号帧并改写异常帧, 返回是否已投递.
+/// 针对"用户 handler"分支: 装配完整信号帧 (寄存器 + siginfo + ucontext + mask)
+/// 并改写异常帧.
 ///
 /// 栈帧布局 (帧头仅 x86_64 存在):
 ///   `frame_rsp+0`: x86_64 返回地址 (指向固定 trampoline, handler ret 时弹出)
 ///   `frame_rsp+8`: `ArchSignalFrame` (保存原始寄存器)
+///   `frame_rsp+SIGNAL_TAIL_OFFSET`: `siginfo_t` (128B)
+///   `... + 128`: `ucontext_t`
+///   `... + 128 + UCONTEXT_SIZE`: 保存的阻塞信号掩码 (u64)
 ///   aarch64: `x30` 指向同一固定 trampoline, 不占栈帧字节
 fn deliver_user_handler<F: UserFrame>(
     pid: Pid,
@@ -1267,17 +1568,45 @@ fn deliver_user_handler<F: UserFrame>(
     proc: &super::process::Process,
     frame: &mut F,
     handler_addr: u64,
+    action: super::process::Sigaction,
+    raw_info: [u8; SIGINFO_SIZE],
 ) -> SignalPostAction {
-    let total =
-        F::FRAME_HEADER_SIZE + core::mem::size_of::<ArchSignalFrame>() + SIGRETURN_TRAMPOLINE_SIZE;
-    let Some(frame_rsp) = signal_frame_base::<F>(proc, frame.user_sp(), total) else {
+    let total = SIGNAL_FRAME_TOTAL_SIZE;
+    let Some(frame_rsp) = signal_frame_base::<F>(
+        proc,
+        frame.user_sp(),
+        total,
+        (action.flags & SA_ONSTACK) != 0,
+    ) else {
         // 栈溢出: 转默认动作; 停止/致命收尾同样延后到深度 0 执行.
         return do_signal_default_action(pid, sig);
     };
 
     let sigframe = frame.snapshot(sig);
+    let saved_mask = proc.blocked_mask.load(Ordering::Acquire);
+    let ucontext = build_ucontext(&sigframe, proc, saved_mask);
     let user_cr3 = proc.cr3.load(Ordering::Acquire);
-    let _ = install_user_signal_frame::<F>(frame, frame_rsp, &sigframe, handler_addr, user_cr3);
+    let content = SignalFrameContent {
+        sigframe: &sigframe,
+        siginfo: &raw_info,
+        ucontext: &ucontext,
+        saved_mask,
+    };
+    let installed =
+        install_user_signal_frame::<F>(frame, frame_rsp, &content, handler_addr, user_cr3);
+    if !installed {
+        // 写入失败: 回滚 pending 与队列, 下次返回用户态窗口重试.
+        restore_signal_info(proc, sig, Some(raw_info));
+        return SignalPostAction::None;
+    }
+
+    // 进入 handler 时更新阻塞掩码: saved | sa_mask | 当前信号 (SA_NODEFER 除外).
+    let mut new_mask = saved_mask | (action.mask & !UNCATCHABLE_SIGNAL_BITS);
+    if (action.flags & SA_NODEFER) == 0 {
+        new_mask |= 1u64 << (u64::from(sig) - 1);
+    }
+    proc.blocked_mask
+        .store(sanitize_blocked_mask(new_mask), Ordering::Release);
     SignalPostAction::None
 }
 
@@ -1290,6 +1619,7 @@ fn deliver_user_handler<F: UserFrame>(
 /// 返回 `false` 表示用户栈信号帧不可读 (栈被 munmap / 指针越界): 调用方须终止
 /// 该线程组, 不能带着未恢复的帧返回用户态.
 pub fn restore_user_signal_frame<F: UserFrame>(frame: &mut F) -> bool {
+    let restore_sp = frame.user_sp();
     let mut sigframe = core::mem::MaybeUninit::<ArchSignalFrame>::uninit();
     // SAFETY: dst 覆盖本地 MaybeUninit 的完整字节范围; copy_from_user 只写该范围.
     let dst = unsafe {
@@ -1301,17 +1631,28 @@ pub fn restore_user_signal_frame<F: UserFrame>(frame: &mut F) -> bool {
     if crate::privileged::mm::copy_from_user(dst, frame.user_sp(), dst.len()).is_err() {
         return false;
     }
+    // 读取信号帧尾段保存的阻塞掩码 (帧起点 = restore_sp - FRAME_HEADER_SIZE).
+    let frame_start = restore_sp.saturating_sub(F::FRAME_HEADER_SIZE as u64);
+    let mask_addr =
+        frame_start + SIGNAL_TAIL_OFFSET as u64 + SIGINFO_SIZE as u64 + UCONTEXT_SIZE as u64;
+    let mut mask_bytes = [0u8; 8];
+    let mask_len = mask_bytes.len();
+    if crate::privileged::mm::copy_from_user(&mut mask_bytes, mask_addr, mask_len).is_err() {
+        return false;
+    }
+    let saved_mask = u64::from_ne_bytes(mask_bytes);
     // SAFETY: copy_from_user 成功即已写满 ArchSignalFrame 的全部字节 (全 u64 字段).
     let sigframe = unsafe { sigframe.assume_init() };
     frame.restore(&sigframe);
 
-    // P1-I-45: sigreturn 清除替代栈 SS_ONSTACK 标志 (返回后不再处于替代栈上,
-    // POSIX 语义允许下一次信号再次落回替代栈).
+    // P1-I-45: sigreturn 清除替代栈 SS_ONSTACK 标志并恢复阻塞掩码.
     if let Some(pid) = super::scheduler::Scheduler::current() {
         let _ = PROCESS_TABLE.with_process_mut(pid, |proc| {
             let flags = proc.sigaltstack_flags.load(Ordering::Acquire);
             proc.sigaltstack_flags
                 .store(flags & !SS_ONSTACK, Ordering::Release);
+            proc.blocked_mask
+                .store(sanitize_blocked_mask(saved_mask), Ordering::Release);
         });
     }
     true
@@ -1357,6 +1698,7 @@ pub fn sanitize_blocked_mask(mask: u64) -> u64 {
 }
 
 /// 获取进程的信号屏蔽字
+#[must_use]
 pub fn get_blocked_mask(pid: Pid) -> u64 {
     let Some(proc_ptr) = PROCESS_TABLE.get(pid) else {
         return 0;
@@ -1376,8 +1718,9 @@ pub fn set_blocked_mask(pid: Pid, mask: u64) {
     proc.blocked_mask.store(mask, Ordering::Release);
 }
 
-/// 获取进程的 sigaction 表项
-pub fn get_sigaction(pid: Pid, sig: u8) -> Option<u64> {
+/// 获取进程的完整 sigaction 表项 (`handler/flags/restorer/mask`).
+#[must_use]
+pub fn get_sigaction_full(pid: Pid, sig: u8) -> Option<super::process::Sigaction> {
     if !(1..=63).contains(&sig) {
         return None;
     }
@@ -1388,8 +1731,12 @@ pub fn get_sigaction(pid: Pid, sig: u8) -> Option<u64> {
     Some(actions[(sig - 1) as usize])
 }
 
-/// 设置进程的 sigaction 表项, 返回旧值
-pub fn set_sigaction(pid: Pid, sig: u8, action: u64) -> Option<u64> {
+/// 设置进程的完整 sigaction 表项, 返回旧值.
+pub fn set_sigaction_full(
+    pid: Pid,
+    sig: u8,
+    action: super::process::Sigaction,
+) -> Option<super::process::Sigaction> {
     if !(1..=63).contains(&sig) {
         return None;
     }
@@ -1405,30 +1752,34 @@ pub fn set_sigaction(pid: Pid, sig: u8, action: u64) -> Option<u64> {
     Some(old)
 }
 
+/// 获取进程的 sigaction handler 地址 (兼容旧调用点).
+#[must_use]
+pub fn get_sigaction(pid: Pid, sig: u8) -> Option<u64> {
+    get_sigaction_full(pid, sig).map(|action| action.handler)
+}
+
+/// 设置进程的 sigaction handler (兼容旧调用点, flags/restorer/mask 归零), 返回旧 handler.
+#[must_use]
+pub fn set_sigaction(pid: Pid, sig: u8, handler: u64) -> Option<u64> {
+    let old = set_sigaction_full(
+        pid,
+        sig,
+        super::process::Sigaction {
+            handler,
+            ..super::process::Sigaction::default()
+        },
+    )?;
+    Some(old.handler)
+}
+
 // ============================================================================
 // I-48: execve 信号状态重置
-//
-// Linux execve(2) 信号语义 (man 2 execve):
-// 1. SA_RESETHAND 标志的 handler 在 exec 后重置为 SIG_DFL
-// 2. 进程挂起的标准信号 (1..=31) 通常被保留
-// 3. 实时信号 (SIGRTMIN..MAX) 也保留
-// 4. sigaction 表本身保留 (handler 函数指针, 但目标地址在旧地址空间,
-//    执行后即失效, 内核再投递时若仍指向旧地址需特殊处理)
-//
-// Edgine 简化语义:
-// - execve 走 transactional 双进程替换 (proc_exec_replace):
-//   1. 阶段 1: 加载新 ELF → 全新 UserProc (新 PID, 全新 signal_pending=0,
-//      sigaction_table 全 SIG_DFL).
-//   2. 阶段 2: 销毁旧进程.
-// - 因此新进程天然不带旧进程的信号状态, 不需要"显式保留/重置".
-// - 本函数提供显式 hook, 未来如引入"同 PID 复用"或"sigaction 跨 exec 保留"
-//   即可在此实现, 保持调用点稳定.
 // ============================================================================
 
 /// I-48: 显式重置 execve 后进程的信号状态.
 ///
-/// 当前实现为幂等 no-op (新进程已由 `user_proc_load_elf` 分配, 默认状态已正确).
-/// 函数存在是为 (1) 文档化语义, (2) 未来扩展的稳定 hook.
+/// 新进程由 `user_proc_load_elf` 分配, 默认状态已正确; 本 hook 显式清零
+/// pending 位图/负载队列、sigaction 表与 blocked mask, 保持调用点稳定.
 pub fn reset_signal_state_on_exec(pid: Pid) {
     let Some(proc_ptr) = PROCESS_TABLE.get(pid) else {
         return;
@@ -1440,8 +1791,10 @@ pub fn reset_signal_state_on_exec(pid: Pid) {
     // sigaction 表回到 SIG_DFL (0)
     let mut table = proc.sigaction_table.lock();
     for entry in table.iter_mut() {
-        *entry = 0;
+        *entry = super::process::Sigaction::default();
     }
+    drop(table);
+    proc.pending_siginfo.lock().clear();
     // blocked mask 清零
     proc.blocked_mask.store(0, Ordering::Release);
 }
@@ -1450,29 +1803,30 @@ pub fn reset_signal_state_on_exec(pid: Pid) {
 // 内核测试
 // ============================================================================
 
-/// 发送带 `siginfo` 负载的信号（`rt_sigqueueinfo` / `rt_tgsigqueueinfo` 机制）.
+/// 发送带 `siginfo` 负载的信号 (`rt_sigqueueinfo` / `rt_tgsigqueueinfo` 机制).
 ///
-/// 在普通投递语义之上把 128 字节原始 `siginfo_t` 记入目标挂起队列；若信号
-/// 被忽略或目标不存在则不留下队列条目.
+/// 在普通投递语义之上把 128 字节原始 `siginfo_t` 记入目标挂起队列；标准信号
+/// 已 pending 时保留最早负载；实时信号每次发送都 FIFO 入队. 若信号被忽略或
+/// 目标不存在则不留下队列条目.
 ///
 /// # Errors
-/// 信号非法返回 `Err(-1)`; 目标不存在返回 `Err(-2)`/`Err(-3)`.
-pub fn do_signal_queue_info(pid: Pid, sig: u8, raw: [u8; 128]) -> Result<(), i32> {
-    if !(1..=63).contains(&sig) {
+/// 信号非法返回 `Err(-1)`; 目标不存在返回 `Err(-2)`/`Err(-3)`; 队列满返回 `Err(-11)`.
+pub fn do_signal_queue_info(pid: Pid, sig: u8, raw: [u8; SIGINFO_SIZE]) -> Result<(), i32> {
+    if sig == 0 || !(1..=63).contains(&sig) {
         return Err(-1);
     }
-    do_signal_send(pid, sig)?;
-    let bit = 1u64 << (u64::from(sig) - 1);
-    let _ = PROCESS_TABLE.with_process(pid, |p| {
-        if p.signal_pending_get() & bit == 0 {
-            return;
-        }
-        let mut q = p.pending_siginfo.lock();
-        if q.len() >= 256 {
-            q.remove(0);
-        }
-        q.push(super::process::QueuedSiginfo { signo: sig, raw });
-    });
+    let proc_ptr = PROCESS_TABLE.get(pid).ok_or(-2)?;
+    // SAFETY: PROCESS_TABLE.get() 返回有效指针, 进程在表中期间不会释放
+    let proc = unsafe { &*proc_ptr };
+    let state = proc.state.load(Ordering::Acquire);
+    if state == ProcessState::Zombie as u32 {
+        return Err(-3);
+    }
+    if signal_ignored(proc, sig) {
+        return Ok(());
+    }
+    enqueue_pending_info(proc, sig, Some(raw), true)?;
+    wake_target_after_pending(pid, sig);
     Ok(())
 }
 

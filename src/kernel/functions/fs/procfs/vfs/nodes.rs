@@ -6,7 +6,7 @@ use super::{
     PID_SUB_STAT, PID_SUB_STATUS, PROC_CMDLINE_NODE, PROC_FILESYSTEMS_NODE, PROC_SELF_NODE,
     PROCFS_ROOT_NODE, ProcfsData, ProcfsNode, ProcfsNodeKind, ProcfsNodeRef, SubjectId,
     VfsFileType, VfsStat, WRITABLE_STATIC_KEYS, authorize, node, proc_get_create_time,
-    process_get_current_pid, process_get_pwm, process_with, subject,
+    process_get_current_pid, process_get_dumpable, process_get_pwm, process_with, subject,
 };
 
 /// 静态节点是否属于可写白名单；可写时返回写后端键
@@ -23,16 +23,17 @@ pub(super) fn writable_static_key(node: &ProcfsNode) -> Option<&'static str> {
 /// `proc_mem_open(PTRACE_MODE_READ)` 在 open 时判定 —— 都是「同一个进程对象、
 /// 同一个判据」, 不存在「`status` 能读而 `cmdline` 不能」这种同目录不同门。
 ///
-/// 本工程没有 ptrace、没有 `dumpable` 标志、也没有 `CAP_SYS_PTRACE`, 等价的
-/// 判据只有两条: 同主体, 或系统特权级(`pwm` 级别 0, 见
-/// [`authorize::is_system_privileged`])。两者都不满足即拒绝,**不回落「全员
-/// 可读」**: 目标主体取不到(`pwm == 0` 的未登记进程)时, 只有特权主体能读 ——
-/// 否则任意 `pwm` 都没有的进程会互相读到对方。
+/// 本工程没有 ptrace 与 `CAP_SYS_PTRACE`, 等价判据为: 系统特权级(`pwm` 级别 0,
+/// 见 [`authorize::is_system_privileged`]), 或「同主体且目标 `dumpable != 0`」。
+/// `dumpable=0` (如 prctl 显式关闭) 时同主体读取同样拒绝, 与 Linux
+/// `ptrace_may_access` 的 dumpable 检查一致; 目标主体取不到(`pwm == 0`)时,
+/// 只有特权主体能读 —— 否则任意 `pwm` 都没有的进程会互相读到对方。
 pub(super) fn can_read_pid_entry(pid: u32, reader: SubjectId) -> bool {
     if authorize::is_system_privileged(reader) {
         return true;
     }
     process_get_pwm(pid).is_some_and(|target| target != 0 && target == reader.raw())
+        && process_get_dumpable(pid) != 0
 }
 
 /// 节点是动态 PID 文件且当前主体无权读取

@@ -150,9 +150,9 @@ impl VfsPollPolicyRef<'_> {
 /// Fallback 策略 (未注册时使用) — 与原 `epoll.rs::check_fd_ready` 行为一致
 fn fallback_events(file_type: VfsFileType) -> u32 {
     match file_type {
-        VfsFileType::File | VfsFileType::Fifo => EPOLLIN | EPOLLOUT,
+        VfsFileType::File | VfsFileType::Fifo | VfsFileType::Socket => EPOLLIN | EPOLLOUT,
         VfsFileType::Dir => EPOLLIN,
-        VfsFileType::Dev => EPOLLHUP,
+        VfsFileType::Dev | VfsFileType::BlockDev => EPOLLHUP,
         VfsFileType::Symlink => EPOLLIN | EPOLLHUP,
     }
 }

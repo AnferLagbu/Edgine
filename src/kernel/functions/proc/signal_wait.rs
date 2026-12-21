@@ -8,12 +8,12 @@
 //! 丢唤醒。信号集合采用 Linux 标准 `sigset_t` 位序：bit N = 信号 N+1
 //! （与 `blocked_mask` / `pending_signals` 修正后的内部位序一致）。
 //!
-//! 边界：当前信号处理器仍以 `signal_pending` 位图投递，不向用户处理器传入
-//! `siginfo_t` 第三参数；本文件排队的 siginfo 只供 `rt_sigtimedwait` 取回。
+//! 队列中的 `siginfo` 同时供 `rt_sigtimedwait` 取回和 `SA_SIGINFO` handler
+//! 第三参数消费；实时信号按 FIFO 逐条投递，标准信号保持单条合并语义。
 
 use crate::privileged::proc::{
-    Pid, do_signal_queue_info, get_blocked_mask, process_get_current_pid, process_with,
-    sanitize_blocked_mask, set_blocked_mask,
+    Pid, consume_signal_info, do_signal_queue_info, get_blocked_mask, process_get_current_pid,
+    process_with, restore_signal_info, sanitize_blocked_mask, set_blocked_mask,
 };
 use crate::privileged::syscall::Errno;
 use crate::privileged::syscall::api::{read_u64_from_user, write_u64_to_user};
@@ -137,15 +137,6 @@ fn read_timeout_ms(timeout_ptr: u64) -> Result<i32, Errno> {
     Ok(i32::try_from(ms).unwrap_or(i32::MAX))
 }
 
-fn build_siginfo(sig: u8, pid: u32) -> [u8; SIGINFO_SIZE] {
-    let mut raw = [0u8; SIGINFO_SIZE];
-    raw[0..4].copy_from_slice(&i32::from(sig).to_ne_bytes());
-    raw[4..8].copy_from_slice(&0i32.to_ne_bytes());
-    raw[8..12].copy_from_slice(&0i32.to_ne_bytes()); // SI_USER
-    raw[16..20].copy_from_slice(&i32::try_from(pid).unwrap_or(0).to_ne_bytes());
-    raw
-}
-
 /// `rt_sigtimedwait(set, info, timeout, sigsetsize)` — 等待并消费集合内挂起信号.
 ///
 /// 消费集合内优先级最低的挂起信号，清理 pending 位；若该信号带有排队
@@ -192,22 +183,15 @@ pub fn rt_sigtimedwait_syscall(
         return Err(Errno::Eagain);
     };
 
-    // 消费 pending 位与排队 siginfo；若 info 写回失败则恢复 pending 位.
-    let bit = 1u64 << (u64::from(sig) - 1);
-    let queued = process_with(pid, |p| {
-        p.signal_pending_clear(bit);
-        let mut q = p.pending_siginfo.lock();
-        q.iter()
-            .position(|e| e.signo == sig)
-            .map(|pos| q.remove(pos).raw)
-    });
-    let raw = queued.flatten().unwrap_or_else(|| build_siginfo(sig, pid));
+    // 消费 pending 位与排队 siginfo (实时信号若仍有剩余条目保持 pending 位);
+    // 若 info 写回失败则回滚队列头与 pending 位.
+    let raw = process_with(pid, |p| consume_signal_info(p, sig)).ok_or(Errno::Esrch)?;
     if info_ptr != 0
         && (!crate::functions::syscall::check_user_buf(info_ptr, SIGINFO_SIZE as u64)
             || crate::privileged::mm::copy_user::copy_to_user(info_ptr, &raw, SIGINFO_SIZE).ok()
                 != Some(SIGINFO_SIZE))
     {
-        let _ = process_with(pid, |p| p.signal_pending_set(u32::from(sig)));
+        let _ = process_with(pid, |p| restore_signal_info(p, sig, Some(raw)));
         return Err(Errno::Efault);
     }
     Ok(usize::from(sig))
@@ -235,6 +219,7 @@ fn map_send_err(ret: i32) -> Errno {
     match ret {
         -1 => Errno::Einval,
         -2 | -3 => Errno::Esrch,
+        -11 => Errno::Eagain,
         _ => Errno::Eperm,
     }
 }

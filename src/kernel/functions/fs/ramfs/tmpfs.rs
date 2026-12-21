@@ -295,6 +295,30 @@ impl FileSystem for TmpFsFileSystem {
         }
     }
 
+    fn fs_mknod(
+        &self,
+        parent_path: &str,
+        name: &str,
+        file_type: VfsFileType,
+        mode: u16,
+        rdev: u32,
+        subject: SubjectId,
+    ) -> KernelResult<()> {
+        if matches!(file_type, VfsFileType::Dir | VfsFileType::Symlink) {
+            return Err(KernelError::InvalidArgument);
+        }
+        let mut fs = TMPFS_DATA.lock();
+        fs.ensure_mounted()?;
+        let result = fs
+            .inner
+            .mknod(parent_path, name, subject.raw(), file_type, mode, rdev);
+        if result == 0 {
+            Ok(())
+        } else {
+            Err(KernelError::from_i32(-result))
+        }
+    }
+
     fn fs_stat(&self, rel_path: &str, _subject: SubjectId) -> KernelResult<VfsStat> {
         let fs = TMPFS_DATA.lock();
         fs.ensure_mounted()?;

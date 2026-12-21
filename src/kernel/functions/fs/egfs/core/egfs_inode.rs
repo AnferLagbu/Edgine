@@ -7,21 +7,34 @@ use crate::functions::fs::{
     KernelError, KernelResult, SubjectId, VfsFileType, VfsSeekWhence, VfsStat,
 };
 
+fn xattr_error(code: i32) -> KernelError {
+    match -code {
+        17 => KernelError::AlreadyExists,
+        34 => KernelError::RangeError,
+        61 => KernelError::NoData,
+        other => KernelError::from_i32(other),
+    }
+}
+
 /// `EGFS` 文件 Inode — 直接持有 fd 编号
 pub struct EgfsInode {
     fd: u32,
     mount_idx: u32,
     rel_path: alloc::string::String,
+    /// 打开时对应的 EGFS 对象号，供 `f*xattr` 在 unlink/rename 后仍定位对象。
+    obj_id: u64,
 }
 
 impl EgfsInode {
     /// 由 fd、挂载索引与相对路径构造 EGFS inode。
     #[must_use]
     pub fn new(fd: u32, mount_idx: u32, rel_path: &str) -> Self {
+        let obj_id = get_egfs().fd_obj_id(fd).unwrap_or(0);
         Self {
             fd,
             mount_idx,
             rel_path: alloc::string::String::from(rel_path),
+            obj_id,
         }
     }
 }
@@ -150,6 +163,53 @@ impl Inode for EgfsInode {
 
     fn mount_idx(&self) -> u32 {
         self.mount_idx
+    }
+    fn setxattr(&self, name: &str, value: &[u8], flags: u32, pwm: u64) -> KernelResult<()> {
+        if self.obj_id == 0 {
+            return Err(KernelError::BadFd);
+        }
+        let result = get_egfs().setxattr_obj_flags(self.obj_id, name, value, flags, pwm);
+        if result == 0 {
+            Ok(())
+        } else {
+            Err(xattr_error(result))
+        }
+    }
+
+    fn getxattr(&self, name: &str, buf: &mut [u8], pwm: u64) -> KernelResult<usize> {
+        if self.obj_id == 0 {
+            return Err(KernelError::BadFd);
+        }
+        let result = get_egfs().getxattr_obj(self.obj_id, name, buf, pwm);
+        if result < 0 {
+            Err(xattr_error(result))
+        } else {
+            Ok(crate::functions::intcast::usize_from_i32(result))
+        }
+    }
+
+    fn listxattr(&self, buf: &mut [u8], pwm: u64) -> KernelResult<usize> {
+        if self.obj_id == 0 {
+            return Err(KernelError::BadFd);
+        }
+        let result = get_egfs().listxattr_obj(self.obj_id, buf, pwm);
+        if result < 0 {
+            Err(xattr_error(result))
+        } else {
+            Ok(crate::functions::intcast::usize_from_i32(result))
+        }
+    }
+
+    fn removexattr(&self, name: &str, pwm: u64) -> KernelResult<()> {
+        if self.obj_id == 0 {
+            return Err(KernelError::BadFd);
+        }
+        let result = get_egfs().removexattr_obj(self.obj_id, name, pwm);
+        if result == 0 {
+            Ok(())
+        } else {
+            Err(xattr_error(result))
+        }
     }
 }
 
@@ -291,6 +351,10 @@ impl crate::functions::fs::FileSystem for EgfsService {
                     ctime: obj.ctime,
                     file_type: if obj.is_dir() {
                         crate::privileged::fs::VfsFileType::Dir.as_u8()
+                    } else if obj.obj_type
+                        == crate::functions::fs::egfs::core::dmu::EgfsObjType::Symlink
+                    {
+                        crate::privileged::fs::VfsFileType::Symlink.as_u8()
                     } else {
                         crate::privileged::fs::VfsFileType::File.as_u8()
                     },
@@ -515,14 +579,15 @@ impl crate::functions::fs::FileSystem for EgfsService {
         rel_path: &str,
         name: &str,
         value: &[u8],
+        flags: u32,
         subject: SubjectId,
     ) -> crate::functions::fs::KernelResult<()> {
         let pwm = subject.raw();
-        let result = self.setxattr(rel_path, name, value, pwm);
+        let result = get_egfs().setxattr_with_flags(rel_path, name, value, flags, pwm);
         if result == 0 {
             Ok(())
         } else {
-            Err(KernelError::Io)
+            Err(xattr_error(result))
         }
     }
 
@@ -534,9 +599,9 @@ impl crate::functions::fs::FileSystem for EgfsService {
         subject: SubjectId,
     ) -> crate::functions::fs::KernelResult<usize> {
         let pwm = subject.raw();
-        let result = self.getxattr(rel_path, name, buf, pwm);
+        let result = get_egfs().getxattr(rel_path, name, buf, pwm);
         if result < 0 {
-            Err(KernelError::FileNotFound)
+            Err(xattr_error(result))
         } else {
             Ok(crate::functions::intcast::usize_from_i32(result))
         }
@@ -549,9 +614,9 @@ impl crate::functions::fs::FileSystem for EgfsService {
         subject: SubjectId,
     ) -> crate::functions::fs::KernelResult<usize> {
         let pwm = subject.raw();
-        let result = self.listxattr(rel_path, buf, pwm);
+        let result = get_egfs().listxattr(rel_path, buf, pwm);
         if result < 0 {
-            Err(KernelError::FileNotFound)
+            Err(xattr_error(result))
         } else {
             Ok(crate::functions::intcast::usize_from_i32(result))
         }
@@ -564,11 +629,11 @@ impl crate::functions::fs::FileSystem for EgfsService {
         subject: SubjectId,
     ) -> crate::functions::fs::KernelResult<()> {
         let pwm = subject.raw();
-        let result = self.removexattr(rel_path, name, pwm);
+        let result = get_egfs().removexattr(rel_path, name, pwm);
         if result == 0 {
             Ok(())
         } else {
-            Err(KernelError::FileNotFound)
+            Err(xattr_error(result))
         }
     }
 }

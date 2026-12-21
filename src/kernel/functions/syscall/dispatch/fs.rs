@@ -641,7 +641,7 @@ fn dispatch_fs_xattr_snapshot(num: u64, args: [u64; 6]) -> Option<i64> {
         SYS_LGETXATTR, SYS_LISTXATTR, SYS_LLISTXATTR, SYS_LREMOVEXATTR, SYS_LSETXATTR,
         SYS_REMOVEXATTR, SYS_SETXATTR,
     };
-    let [a0, a1, a2, a3, _a4, _a5] = args;
+    let [a0, a1, a2, a3, a4, _a5] = args;
     let pwm = crate::functions::fs::subject::current_raw();
 
     Some(match num {
@@ -651,6 +651,7 @@ fn dispatch_fs_xattr_snapshot(num: u64, args: [u64; 6]) -> Option<i64> {
             a1,
             a2,
             crate::functions::intcast::usize_from_u64(a3),
+            crate::functions::intcast::low_u32_from_u64(a4),
             pwm,
         )),
         SYS_GETXATTR => as_ret(crate::functions::fs::xattr::getxattr_syscall(
@@ -674,6 +675,7 @@ fn dispatch_fs_xattr_snapshot(num: u64, args: [u64; 6]) -> Option<i64> {
             a1,
             a2,
             crate::functions::intcast::usize_from_u64(a3),
+            crate::functions::intcast::low_u32_from_u64(a4),
             pwm,
         )),
         SYS_LGETXATTR => as_ret(crate::functions::fs::xattr::lgetxattr_syscall(
@@ -697,6 +699,7 @@ fn dispatch_fs_xattr_snapshot(num: u64, args: [u64; 6]) -> Option<i64> {
             a1,
             a2,
             crate::functions::intcast::usize_from_u64(a3),
+            crate::functions::intcast::low_u32_from_u64(a4),
             pwm,
         )),
         SYS_FGETXATTR => as_ret(crate::functions::fs::xattr::fgetxattr_syscall(

@@ -399,8 +399,11 @@ const SIG_BLOCK: i32 = 0;
 const SIG_UNBLOCK: i32 = 1;
 const SIG_SETMASK: i32 = 2;
 
-pub(crate) fn sys_rt_sigaction(signum: i32, act: u64, oact: u64) -> i64 {
-    if !(1..=31).contains(&signum) {
+pub(crate) fn sys_rt_sigaction(signum: i32, act: u64, oact: u64, sigsetsize: u64) -> i64 {
+    if !(1..=63).contains(&signum) || sigsetsize != 8 {
+        return Errno::Einval.as_ret();
+    }
+    if act != 0 && (signum == 9 || signum == 19) {
         return Errno::Einval.as_ret();
     }
 
@@ -409,32 +412,49 @@ pub(crate) fn sys_rt_sigaction(signum: i32, act: u64, oact: u64) -> i64 {
         p => p,
     };
 
+    // 先完整读取新动作 (32 字节: handler/flags/restorer/mask); 任一字段
+    // 不可读返回 EFAULT, 且不改变既有表项也不回写旧值.
+    let new_action = if act != 0 {
+        let Some(handler) = raw::read_u64(act) else {
+            return Errno::Efault.as_ret();
+        };
+        let Some(flags) = raw::read_u64(act.wrapping_add(8)) else {
+            return Errno::Efault.as_ret();
+        };
+        let Some(restorer) = raw::read_u64(act.wrapping_add(16)) else {
+            return Errno::Efault.as_ret();
+        };
+        let Some(mask) = raw::read_u64(act.wrapping_add(24)) else {
+            return Errno::Efault.as_ret();
+        };
+        Some(crate::privileged::proc::process::Sigaction {
+            handler,
+            flags,
+            restorer,
+            mask: crate::privileged::proc::signal::sanitize_blocked_mask(mask),
+        })
+    } else {
+        None
+    };
+
+    let sig = crate::privileged::glue::u8_from_i32(signum);
+    let old = crate::privileged::proc::get_sigaction_full(pid, sig);
     if oact != 0 {
-        let Some(old) = crate::privileged::proc::get_sigaction(
-            pid,
-            crate::privileged::glue::u8_from_i32(signum),
-        ) else {
+        let Some(old) = old else {
             return Errno::Einval.as_ret();
         };
-        // 完整判据 (区间/回绕/已映射/对齐) 与 SMAP 代理由 raw::write_u64 自带.
-        if !raw::write_u64(oact, old) {
-            return Errno::Efault.as_ret();
+        let words = [old.handler, old.flags, old.restorer, old.mask];
+        for (idx, word) in words.iter().enumerate() {
+            if !raw::write_u64(oact.wrapping_add((idx as u64) * 8), *word) {
+                return Errno::Efault.as_ret();
+            }
         }
     }
 
-    if act != 0 {
-        // 完整判据 (区间/回绕/已映射/对齐) 与 SMAP 代理由 raw::read_u64 自带.
-        let Some(new_action) = raw::read_u64(act) else {
-            return Errno::Efault.as_ret();
-        };
-        match crate::privileged::proc::set_sigaction(
-            pid,
-            crate::privileged::glue::u8_from_i32(signum),
-            new_action,
-        ) {
-            Some(_) => {}
-            None => return Errno::Einval.as_ret(),
-        }
+    if let Some(action) = new_action
+        && crate::privileged::proc::set_sigaction_full(pid, sig, action).is_none()
+    {
+        return Errno::Einval.as_ret();
     }
 
     0

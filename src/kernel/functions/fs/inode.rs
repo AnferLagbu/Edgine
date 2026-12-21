@@ -65,6 +65,42 @@ pub trait Inode: Send + Sync {
     /// 当文件只读、无权限或底层元数据更新失败时返回 `KernelError` (具体由实现者决定).
     fn truncate(&self, size: u64, pwm: u64) -> KernelResult<()>;
 
+    /// 按打开对象的 inode 身份设置扩展属性 (`fsetxattr`).
+    ///
+    /// # Errors
+    /// 默认实现返回 `NotSupported`; 属性名非法、只读或底层失败时返回对应 `KernelError`.
+    fn setxattr(&self, _name: &str, _value: &[u8], _flags: u32, _pwm: u64) -> KernelResult<()> {
+        Err(KernelError::NotSupported)
+    }
+
+    /// 按打开对象的 inode 身份读取扩展属性 (`fgetxattr`).
+    ///
+    /// `buf` 为空表示查询所需长度；缓冲不足返回 `RangeError`.
+    ///
+    /// # Errors
+    /// 默认实现返回 `NotSupported`; 属性不存在返回 `NoData`, 缓冲不足返回 `RangeError`.
+    fn getxattr(&self, _name: &str, _buf: &mut [u8], _pwm: u64) -> KernelResult<usize> {
+        Err(KernelError::NotSupported)
+    }
+
+    /// 按打开对象的 inode 身份列出扩展属性 (`flistxattr`).
+    ///
+    /// `buf` 为空表示查询所需长度；缓冲不足返回 `RangeError`.
+    ///
+    /// # Errors
+    /// 默认实现返回 `NotSupported`; 缓冲不足返回 `RangeError`.
+    fn listxattr(&self, _buf: &mut [u8], _pwm: u64) -> KernelResult<usize> {
+        Err(KernelError::NotSupported)
+    }
+
+    /// 按打开对象的 inode 身份删除扩展属性 (`fremovexattr`).
+    ///
+    /// # Errors
+    /// 默认实现返回 `NotSupported`; 属性不存在返回 `NoData`.
+    fn removexattr(&self, _name: &str, _pwm: u64) -> KernelResult<()> {
+        Err(KernelError::NotSupported)
+    }
+
     /// 计算 seek 后的新偏移
     ///
     /// - `offset`: seek 偏移量 (字节)
@@ -403,6 +439,7 @@ impl Inode for RamFsInode {
                 node_id: cached.ino,
                 file_type: cached.file_type,
                 perm: cached.perm,
+                rdev: cached.rdev,
                 size: cached.size,
                 mtime: cached.mtime,
                 ctime: cached.ctime,
@@ -421,6 +458,7 @@ impl Inode for RamFsInode {
                 ino: self.inode_id,
                 file_type: st.file_type,
                 perm: st.perm,
+                rdev: st.rdev,
                 size: st.size,
                 mtime: st.mtime,
                 ctime: st.ctime,

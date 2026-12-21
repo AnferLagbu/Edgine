@@ -293,31 +293,67 @@ impl RamFsData {
         pwm: u64,
         file_type: VfsFileType,
     ) -> Option<u32> {
+        self.create_node_inner(parent_path, name, pwm, file_type, 0o644, 0)
+            .ok()
+    }
+
+    /// 在父目录下创建特殊节点（完整 `mknod` 语义），错误返回负 errno.
+    ///
+    /// `mode` 仅取权限位（`0o7777`），`rdev` 为 Linux 32 位设备号；非设备
+    /// 节点会忽略 `rdev`. 与 `create_node` 共用同一目录项/权限/容量检查.
+    pub fn mknod(
+        &mut self,
+        parent_path: &str,
+        name: &str,
+        pwm: u64,
+        file_type: VfsFileType,
+        mode: u16,
+        rdev: u32,
+    ) -> i32 {
+        match self.create_node_inner(parent_path, name, pwm, file_type, mode, rdev) {
+            Ok(_) => 0,
+            Err(err) => err.as_i32(),
+        }
+    }
+
+    fn create_node_inner(
+        &mut self,
+        parent_path: &str,
+        name: &str,
+        pwm: u64,
+        file_type: VfsFileType,
+        mode: u16,
+        rdev: u32,
+    ) -> Result<u32, KernelError> {
         if name.is_empty() || name.contains('/') {
-            return None;
+            return Err(KernelError::InvalidArgument);
+        }
+        if name == "." || name == ".." || name.len() >= VFS_MAX_NAME {
+            return Err(KernelError::InvalidArgument);
         }
 
-        let parent_num = self.resolve_path(parent_path)?;
+        let parent_num = self
+            .resolve_path(parent_path)
+            .ok_or(KernelError::FileNotFound)?;
 
-        if parent_num as usize >= RAMFS_MAX_NODES || !self.nodes[parent_num as usize].used {
-            return None;
+        let parent_idx = parent_num as usize;
+        if parent_idx >= RAMFS_MAX_NODES || !self.nodes[parent_idx].used {
+            return Err(KernelError::FileNotFound);
+        }
+        if self.nodes[parent_idx].file_type != VfsFileType::Dir as u8 {
+            return Err(KernelError::NotADirectory);
+        }
+        if !self.check_permission(&self.nodes[parent_idx], pwm, FS_CAP_CREATE) {
+            return Err(KernelError::PermissionDenied);
         }
 
-        if self.nodes[parent_num as usize].file_type != VfsFileType::Dir as u8 {
-            return None;
-        }
-
-        if !self.check_permission(&self.nodes[parent_num as usize], pwm, FS_CAP_CREATE) {
-            return None;
-        }
-
-        let parent_block = self.nodes[parent_num as usize].direct_blocks[0];
+        let parent_block = self.nodes[parent_idx].direct_blocks[0];
         if parent_block == u32::MAX {
-            return None;
+            return Err(KernelError::NoSpace);
         }
 
         let dirent_size = core::mem::size_of::<RamFsDirEntry>();
-        let num_entries = self.nodes[parent_num as usize].size as usize / dirent_size;
+        let num_entries = self.nodes[parent_idx].size as usize / dirent_size;
 
         for i in 0..num_entries {
             let offset = (parent_block as usize) * RAMFS_BLOCK_SIZE + i * dirent_size;
@@ -329,35 +365,48 @@ impl RamFsData {
                     .position(|&b| b == 0)
                     .unwrap_or(VFS_MAX_NAME);
                 if core::str::from_utf8(&entry.name[..end]).unwrap_or("") == name {
-                    return None;
+                    return Err(KernelError::AlreadyExists);
                 }
             }
         }
 
-        let new_node_id = self.alloc_node(file_type as u8, pwm)?;
+        let new_node_id = self
+            .alloc_node(file_type.as_u8(), pwm)
+            .ok_or(KernelError::NoSpace)?;
+        {
+            let node = &mut self.nodes[new_node_id as usize];
+            node.perm = mode & 0o7777;
+            if matches!(file_type, VfsFileType::Dev | VfsFileType::BlockDev) {
+                node.rdev = rdev;
+            }
+        }
 
-        let parent_block = self.nodes[parent_num as usize].direct_blocks[0];
-        let num_entries = self.nodes[parent_num as usize].size as usize / dirent_size;
+        let parent_block = self.nodes[parent_idx].direct_blocks[0];
+        let num_entries = self.nodes[parent_idx].size as usize / dirent_size;
         let offset = (parent_block as usize) * RAMFS_BLOCK_SIZE + num_entries * dirent_size;
 
         if offset + dirent_size > self.data_area.capacity_bytes() {
-            return None;
+            // 回滚已分配节点，避免目录项写不下时泄漏 inode.
+            let node = &mut self.nodes[new_node_id as usize];
+            node.used = false;
+            node.file_type = 0;
+            node.link_count = 0;
+            return Err(KernelError::NoSpace);
         }
 
         let mut entry = RamFsDirEntry::new();
         entry.node = new_node_id;
-        entry.file_type = file_type as u8;
+        entry.file_type = file_type.as_u8();
         entry.set_name(name);
         Self::write_dirent(&mut self.data_area, offset, &entry);
 
-        self.nodes[parent_num as usize].size +=
-            crate::functions::intcast::low_u32_from_usize(dirent_size);
-        self.nodes[parent_num as usize].link_count += 1;
-        self.nodes[parent_num as usize].mtime = Self::get_time();
+        self.nodes[parent_idx].size += crate::functions::intcast::low_u32_from_usize(dirent_size);
+        self.nodes[parent_idx].link_count += 1;
+        self.nodes[parent_idx].mtime = Self::get_time();
 
         dcache::dcache_invalidate_parent(self.fs_id, parent_num);
 
-        Some(new_node_id)
+        Ok(new_node_id)
     }
 
     /// 在父目录下创建子目录 (预置 `.`/`..`); 错误返回负错误码
@@ -484,6 +533,7 @@ impl RamFsData {
             group_pwm: node.group_pwm,
             perm: node.perm,
             file_type: node.file_type,
+            rdev: node.rdev,
             sensitivity: node.sensitivity,
         })
     }

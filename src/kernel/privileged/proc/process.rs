@@ -169,6 +169,23 @@ pub struct QueuedSiginfo {
     pub raw: [u8; 128],
 }
 
+/// 单个信号的处理动作 (`struct sigaction` 的内核表示, 32 字节).
+///
+/// 布局与 Linux `rt_sigaction` ABI 一致: handler、flags、restorer、mask.
+/// `SIG_DFL=0` / `SIG_IGN=1`, 其余为 handler 地址.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[repr(C)]
+pub struct Sigaction {
+    /// 处理函数地址 (`SIG_DFL=0` / `SIG_IGN=1` / 用户 handler).
+    pub handler: u64,
+    /// `SA_*` 标志位.
+    pub flags: u64,
+    /// restorer 地址 (ABI 保存; 内核用固定 trampoline).
+    pub restorer: u64,
+    /// 处理期间额外屏蔽的信号集.
+    pub mask: u64,
+}
+
 /// 进程控制块 (PCB) — 保存标识、状态、调度信息、地址空间与资源统计等运行时状态。
 pub struct Process {
     /// 进程标识符, 与进程表槽位下标一致.
@@ -370,9 +387,9 @@ pub struct Process {
     pub blocked_mask: AtomicU64,
 
     /// 信号处理动作表 (索引 0..=63 对应 SIGHUP(1)..SIGRTMAX(64); B05-34 RT 信号扩展)
-    /// 每项: 0 = `SIG_DFL`, 1 = `SIG_IGN`, 其他 = 用户态 handler 地址
+    /// 每项保存完整的 [Sigaction] (handler/flags/restorer/mask).
     /// K-03: `CLONE_SIGHAND` 的线程共享同一实例.
-    pub sigaction_table: Arc<Mutex<[u64; 64]>>,
+    pub sigaction_table: Arc<Mutex<[Sigaction; 64]>>,
 
     /// 进程文件系统上下文 (cwd / 根前缀 / umask, K-03)
     ///
@@ -487,7 +504,7 @@ pub struct Process {
 
     /// `prctl(PR_SET_PDEATHSIG)` 设置的父退出信号（0 表示关闭）.
     pub pdeathsig: AtomicU32,
-    /// `prctl(PR_SET_DUMPABLE)` 状态（默认 1；当前只做可观测/继承，不改变 core 采集）.
+    /// `prctl(PR_SET_DUMPABLE)` 状态（默认 1；0 时禁止 core dump，并限制同主体 /proc/<pid> 读取）.
     pub dumpable: AtomicU32,
     /// `prctl(PR_SET_CHILD_SUBREAPER)` 标志（默认 false）.
     pub child_subreaper: AtomicBool,
@@ -604,7 +621,7 @@ impl Process {
             exiting: AtomicBool::new(false),
             pending_signals: AtomicU64::new(0),
             blocked_mask: AtomicU64::new(0),
-            sigaction_table: Arc::new(Mutex::new([0u64; 64])),
+            sigaction_table: Arc::new(Mutex::new([Sigaction::default(); 64])),
             fs_context: Arc::new(FsContext::new_default()),
             sigaltstack_addr: AtomicU64::new(0),
             sigaltstack_size: AtomicU64::new(0),
@@ -925,14 +942,14 @@ impl Process {
     }
 
     /// 共享父线程的信号处理动作表 (`CLONE_SIGHAND`).
-    pub fn share_signal_actions(&mut self, table: &Arc<Mutex<[u64; 64]>>) {
+    pub fn share_signal_actions(&mut self, table: &Arc<Mutex<[Sigaction; 64]>>) {
         self.sigaction_table = Arc::clone(table);
     }
 
     /// 复制信号处理动作表 (fork / 未置 `CLONE_SIGHAND`).
     ///
     /// 先快照源表再写本表, 不在同一临界区嵌套两把同层锁.
-    pub fn copy_signal_actions_from(&mut self, src: &Mutex<[u64; 64]>) {
+    pub fn copy_signal_actions_from(&mut self, src: &Mutex<[Sigaction; 64]>) {
         let snapshot = *src.lock();
         *self.sigaction_table.lock() = snapshot;
     }

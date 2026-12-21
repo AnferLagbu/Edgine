@@ -68,7 +68,10 @@ impl Ext2DirEntry {
     pub fn vfs_file_type(&self) -> VfsFileType {
         match self.file_type {
             2 => VfsFileType::Dir,
-            3 | 4 => VfsFileType::Dev,
+            3 => VfsFileType::Dev,
+            4 => VfsFileType::BlockDev,
+            5 => VfsFileType::Fifo,
+            6 => VfsFileType::Socket,
             7 => VfsFileType::Symlink,
             _ => VfsFileType::File,
         }
@@ -100,7 +103,7 @@ mod tests {
         assert_eq!(entry(1).vfs_file_type(), VfsFileType::File);
         assert_eq!(entry(2).vfs_file_type(), VfsFileType::Dir);
         assert_eq!(entry(3).vfs_file_type(), VfsFileType::Dev);
-        assert_eq!(entry(4).vfs_file_type(), VfsFileType::Dev);
+        assert_eq!(entry(4).vfs_file_type(), VfsFileType::BlockDev);
         assert_eq!(entry(7).vfs_file_type(), VfsFileType::Symlink);
         assert_eq!(entry(0).vfs_file_type(), VfsFileType::File);
     }

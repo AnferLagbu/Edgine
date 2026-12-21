@@ -731,6 +731,8 @@ pub fn vfs_readdir_linux(fd: u32, buf_ptr: u64, count: u64) -> i64 {
     record[18] = match file_type {
         VfsFileType::Dir => 4,
         VfsFileType::Dev => 2,
+        VfsFileType::BlockDev => 6,
+        VfsFileType::Socket => 12,
         VfsFileType::Symlink => 10,
         VfsFileType::Fifo => 1,
         VfsFileType::File => 8,
@@ -992,6 +994,22 @@ pub extern "C" fn vfs_seek(fd: u32, offset: i32, whence: u32) -> i32 {
     result.unwrap_or(KernelError::BadFd.as_vfs_ret())
 }
 
+/// 在 fd 指向的 [`Inode`] 上执行只读/就地操作 (`f*xattr` 等句柄级扩展).
+///
+/// # Errors
+/// fd 无效、句柄无 inode 或回调返回错误时返回对应 `KernelError`.
+pub fn vfs_fd_with_inode<R>(
+    fd: u32,
+    f: impl FnOnce(&dyn Inode) -> crate::functions::fs::KernelResult<R>,
+) -> crate::functions::fs::KernelResult<R> {
+    let handle = current_fd_handle(fd as usize).ok_or(KernelError::BadFd)?;
+    OPEN_FILE_TABLE
+        .with_file(handle, |open_file| {
+            open_file.as_inode().map_or(Err(KernelError::BadFd), f)
+        })
+        .unwrap_or(Err(KernelError::BadFd))
+}
+
 // ============================================================================
 // fstat — 从 fd 获取文件属性
 // ============================================================================
@@ -1054,15 +1072,24 @@ pub fn vfs_fstatfs_safe(fd: u32, pwm: u64) -> Option<super::VfsStatFs> {
     vfs_fstatfs_core(fd, pwm)
 }
 
-/// 读取 fd 打开时的视图路径快照 (`f*xattr` 委派路径入口用).
-#[must_use]
-pub fn vfs_fd_open_path(fd: u32) -> Option<alloc::string::String> {
-    let handle_id = current_fd_handle(fd as usize)?;
-    OPEN_FILE_TABLE
+/// 取目录 fd 的打开路径快照，供 `mknodat` 等 `*at` 相对路径入口解析.
+///
+/// # Errors
+/// fd 无效 `BadFd`；非目录 `NotADirectory`；句柄无路径快照 `NotSupported`.
+pub fn vfs_fd_dir_path(fd: u32) -> Result<alloc::string::String, KernelError> {
+    let handle_id = current_fd_handle(fd as usize).ok_or(KernelError::BadFd)?;
+    let (is_dir, path) = OPEN_FILE_TABLE
         .with_file(handle_id, |open_file| {
-            open_file.open_path().map(alloc::string::String::from)
+            (
+                open_file.file_type == VfsFileType::Dir.as_u8(),
+                open_file.open_path().map(alloc::string::String::from),
+            )
         })
-        .flatten()
+        .ok_or(KernelError::BadFd)?;
+    if !is_dir {
+        return Err(KernelError::NotADirectory);
+    }
+    path.ok_or(KernelError::NotSupported)
 }
 
 /// `fchdir` 核心 — 将当前工作目录切到目录 fd 打开时的视图路径.

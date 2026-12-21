@@ -230,6 +230,8 @@ pub mod anon_shared;
 pub mod api;
 pub mod arch;
 pub mod copy_user;
+#[cfg(feature = "host-test")]
+mod copy_user_host;
 pub mod cow;
 
 pub use anon_shared::AnonShared;

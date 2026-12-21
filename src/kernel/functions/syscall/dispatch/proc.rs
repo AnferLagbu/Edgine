@@ -113,6 +113,7 @@ fn dispatch_proc_ns_signal(num: u64, args: [u64; 6]) -> Option<i64> {
             crate::functions::intcast::low_i32_from_u64(a0),
             a1,
             a2,
+            a3,
         )),
         SYS_RT_SIGPROCMASK => as_ret(crate::functions::proc::signal::rt_sigprocmask_syscall(
             crate::functions::intcast::low_i32_from_u64(a0),

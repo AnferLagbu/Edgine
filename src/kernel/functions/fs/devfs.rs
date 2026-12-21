@@ -991,6 +991,7 @@ impl FileSystem for DevfsData {
                 perm: 0o666,
                 file_type: VfsFileType::Dev.as_u8(),
                 sensitivity: 0,
+                rdev: 0,
             }),
             None => Err(KernelError::FileNotFound),
         }

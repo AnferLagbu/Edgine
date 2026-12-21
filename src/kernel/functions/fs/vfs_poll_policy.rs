@@ -48,9 +48,9 @@ impl VfsPollPolicy for StandardVfsPollPolicy {
     /// - Symlink    → 读后挂断
     fn events_for_file_type(&self, file_type: VfsFileType) -> u32 {
         match file_type {
-            VfsFileType::File | VfsFileType::Fifo => EPOLLIN | EPOLLOUT,
+            VfsFileType::File | VfsFileType::Fifo | VfsFileType::Socket => EPOLLIN | EPOLLOUT,
             VfsFileType::Dir => EPOLLIN,
-            VfsFileType::Dev => EPOLLHUP,
+            VfsFileType::Dev | VfsFileType::BlockDev => EPOLLHUP,
             VfsFileType::Symlink => EPOLLIN | EPOLLHUP,
         }
     }
@@ -111,6 +111,11 @@ mod tests {
         assert_eq!(policy.events_for_file_type(VfsFileType::Dir), EPOLLIN);
         // Dev → HUP
         assert_eq!(policy.events_for_file_type(VfsFileType::Dev), EPOLLHUP);
+        assert_eq!(policy.events_for_file_type(VfsFileType::BlockDev), EPOLLHUP);
+        assert_eq!(
+            policy.events_for_file_type(VfsFileType::Socket),
+            EPOLLIN | EPOLLOUT
+        );
         // Symlink → IN|HUP
         assert_eq!(
             policy.events_for_file_type(VfsFileType::Symlink),
@@ -160,6 +165,8 @@ mod tests {
             VfsFileType::File,
             VfsFileType::Dir,
             VfsFileType::Dev,
+            VfsFileType::BlockDev,
+            VfsFileType::Socket,
             VfsFileType::Symlink,
         ] {
             let policy_result = policy.events_for_file_type(ft);

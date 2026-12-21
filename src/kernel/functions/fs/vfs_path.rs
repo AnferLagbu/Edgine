@@ -10,7 +10,7 @@ use super::KernelError;
 use super::api::{ptr_to_str, split_parent_name, with_cstr};
 use super::vfs_manager::VFS_MANAGER;
 use super::vfs_types::{SubjectId, VFS_MAX_PATH, VfsFileType, VfsStat};
-use crate::privileged::userptr::{UserReadPtr, UserWritePtr};
+use crate::privileged::userptr::UserWritePtr;
 
 // ============================================================================
 // 用户路径归一化 (chroot / pivot_root 根语义的统一入口)
@@ -112,22 +112,23 @@ pub extern "C" fn vfs_mkdir_internal(path: *const u8, pwm: u64) -> i32 {
     })
 }
 
-/// `mknod` / `mknodat` 核心 — 在父目录下创建常规文件或 FIFO 标记节点.
+/// `mknod` / `mknodat` 核心 — 在父目录下创建特殊文件节点.
 ///
-/// `file_type` 只接受 `File` 与 `Fifo`；设备节点/Socket 返回 `NotSupported`.
-/// 创建权限位沿用文件系统默认值（与 `mkdir` 的 mode 处理一致）。
+/// 支持普通文件、FIFO、字符/块设备与 socket 节点；`mode` 为已应用 umask
+/// 的权限位，`rdev` 为 Linux 32 位设备号（仅字符/块设备节点保存）。
 ///
 /// # Errors
-/// 路径解析失败 `FileNotFound`; 挂载点无后端 `NotSupported`; 其余按后端错误返回.
-pub(crate) fn vfs_mknod_core_result(
-    path: *const u8,
+/// 路径无法解析/父目录不存在/同名节点已存在/无权限/后端不支持时返回对应错误.
+pub(crate) fn vfs_mknod_core_path(
+    path: &str,
     file_type: VfsFileType,
+    mode: u16,
+    rdev: u32,
     pwm: u64,
 ) -> Result<(), KernelError> {
-    if !matches!(file_type, VfsFileType::File | VfsFileType::Fifo) {
-        return Err(KernelError::NotSupported);
+    if matches!(file_type, VfsFileType::Dir | VfsFileType::Symlink) {
+        return Err(KernelError::InvalidArgument);
     }
-    let path = ptr_to_str(path);
     let mut pbuf = [0u8; VFS_MAX_PATH];
     let path = VFS_MANAGER
         .resolve_user_path(path, &mut pbuf)
@@ -141,16 +142,36 @@ pub(crate) fn vfs_mknod_core_result(
         return Err(KernelError::InvalidArgument);
     }
     let fs = fs_opt.ok_or(KernelError::NotSupported)?;
-    fs.fs_mknod(parent_path, name, file_type, SubjectId::new(pwm))?;
+    fs.fs_mknod(
+        parent_path,
+        name,
+        file_type,
+        mode,
+        rdev,
+        SubjectId::new(pwm),
+    )?;
     if let Some(parent_ino) = fs.fs_resolve_path(parent_path) {
         super::inotify::inotify_notify(
             parent_ino,
             super::inotify::IN_CREATE,
             name,
-            file_type == VfsFileType::Fifo,
+            matches!(
+                file_type,
+                VfsFileType::Dir | VfsFileType::Fifo | VfsFileType::Symlink
+            ),
         );
     }
     Ok(())
+}
+
+pub(crate) fn vfs_mknod_core_result(
+    path: *const u8,
+    file_type: VfsFileType,
+    mode: u16,
+    rdev: u32,
+    pwm: u64,
+) -> Result<(), KernelError> {
+    vfs_mknod_core_path(ptr_to_str(path), file_type, mode, rdev, pwm)
 }
 
 /// 删除空目录 — VFS 核心实现.
@@ -507,11 +528,12 @@ pub extern "C" fn vfs_symlink(target: *const u8, linkpath: *const u8, pwm: u64) 
     };
     let pwm_eff = pwm;
 
-    let Some((_, _, fs_opt)) = VFS_MANAGER.resolve_mount_fs(link_path) else {
+    let Some((mount_idx, _, fs_opt)) = VFS_MANAGER.resolve_mount_fs(link_path) else {
         return -2;
     };
+    let link_rel = VFS_MANAGER.get_relative_path(link_path, mount_idx);
     fs_opt.map_or(-1, |fs| {
-        match fs.fs_symlink(tgt, link_path, SubjectId::new(pwm_eff)) {
+        match fs.fs_symlink(tgt, link_rel, SubjectId::new(pwm_eff)) {
             Ok(()) => 0,
             Err(e) => e.as_i32(),
         }
@@ -534,9 +556,10 @@ pub extern "C" fn vfs_readlink(path: *const u8, buf: *mut u8, bufsiz: u64, pwm: 
         return -2;
     };
 
-    let Some((_, _, fs_opt)) = VFS_MANAGER.resolve_mount_fs(p) else {
+    let Some((mount_idx, _, fs_opt)) = VFS_MANAGER.resolve_mount_fs(p) else {
         return -2;
     };
+    let rel = VFS_MANAGER.get_relative_path(p, mount_idx);
     fs_opt.map_or(-1, |fs| {
         // I4: 用户内存经 privileged 安全代理 (可写预检 + 单页直射/跨页暂存窗口)
         let Some(mut user_buf) =
@@ -544,7 +567,7 @@ pub extern "C" fn vfs_readlink(path: *const u8, buf: *mut u8, bufsiz: u64, pwm: 
         else {
             return -1;
         };
-        let ret = match fs.fs_readlink(p, user_buf.as_mut_slice()) {
+        let ret = match fs.fs_readlink(rel, user_buf.as_mut_slice()) {
             Ok(n) => crate::functions::intcast::low_i32_from_usize(n),
             Err(e) => return e.as_i32(),
         };
@@ -610,160 +633,4 @@ pub extern "C" fn vfs_get_cwd(buf: *mut u8, size: u32) -> i32 {
 /// `chdir(2)` 入口 — 转 [`vfs_set_cwd_internal`].
 pub extern "C" fn vfs_set_cwd(path: *const u8) {
     vfs_set_cwd_internal(path);
-}
-
-// ============================================================================
-// 扩展属性 (xattr) — privileged 层
-// ============================================================================
-
-/// 设置扩展属性
-pub extern "C" fn vfs_setxattr_internal(
-    path: *const u8,
-    name: *const u8,
-    value: *const u8,
-    size: u32,
-    pwm: u64,
-) -> i32 {
-    let path = ptr_to_str(path);
-    let name = ptr_to_str(name);
-    // I4: 用户内存经 privileged 安全代理 (范围校验后构造只读视图)
-    let value_buf = if !value.is_null() && size > 0 {
-        match UserReadPtr::checked_new(value, size as usize) {
-            Some(p) => Some(p),
-            None => return -2, // EINVAL: 非法用户缓冲
-        }
-    } else {
-        None
-    };
-    let value: &[u8] = value_buf.as_ref().map_or(&[], UserReadPtr::as_slice);
-    let mut pbuf = [0u8; VFS_MAX_PATH];
-    let Some(path) = VFS_MANAGER.resolve_user_path(path, &mut pbuf) else {
-        return -2;
-    };
-
-    let Some((mount_idx, _fs_type, fs_opt)) = VFS_MANAGER.resolve_mount_fs(path) else {
-        return -2; // ENOENT
-    };
-    let rel_path = VFS_MANAGER.get_relative_path(path, mount_idx);
-
-    fs_opt.map_or(-38, |fs| {
-        match fs.fs_setxattr(rel_path, name, value, SubjectId::new(pwm)) {
-            Ok(()) => 0,
-            Err(_) => -1,
-        }
-    })
-}
-
-/// 获取扩展属性
-pub extern "C" fn vfs_getxattr_internal(
-    path: *const u8,
-    name: *const u8,
-    value: *mut u8,
-    size: u32,
-    pwm: u64,
-) -> i32 {
-    let path = ptr_to_str(path);
-    let name = ptr_to_str(name);
-
-    if value.is_null() || size == 0 {
-        return -1;
-    }
-
-    // I4: 用户内存经 privileged 安全代理 (可写预检 + 单页直射/跨页暂存窗口)
-    let Some(mut value_buf) = UserWritePtr::checked_new(value, size as usize) else {
-        return -1;
-    };
-
-    let mut pbuf = [0u8; VFS_MAX_PATH];
-    let Some(path) = VFS_MANAGER.resolve_user_path(path, &mut pbuf) else {
-        return -2;
-    };
-
-    let Some((mount_idx, _fs_type, fs_opt)) = VFS_MANAGER.resolve_mount_fs(path) else {
-        return -2; // ENOENT
-    };
-    let rel_path = VFS_MANAGER.get_relative_path(path, mount_idx);
-
-    let ret = fs_opt.map_or(-38, |fs| {
-        fs.fs_getxattr(
-            rel_path,
-            name,
-            value_buf.as_mut_slice(),
-            SubjectId::new(pwm),
-        )
-        .map_or(-1, crate::functions::intcast::low_i32_from_usize)
-    });
-    if ret < 0 {
-        return ret;
-    }
-    // 暂存形态在此一次性写回用户内存; 直射形态数据已就位.
-    if !value_buf.commit(crate::functions::intcast::usize_from_i32(ret)) {
-        return -1;
-    }
-    ret
-}
-
-/// 列出扩展属性
-pub extern "C" fn vfs_listxattr_internal(
-    path: *const u8,
-    list: *mut u8,
-    size: u32,
-    pwm: u64,
-) -> i32 {
-    let path = ptr_to_str(path);
-
-    if list.is_null() || size == 0 {
-        return -1;
-    }
-
-    // I4: 用户内存经 privileged 安全代理 (可写预检 + 单页直射/跨页暂存窗口)
-    let Some(mut list_buf) = UserWritePtr::checked_new(list, size as usize) else {
-        return -1;
-    };
-
-    let mut pbuf = [0u8; VFS_MAX_PATH];
-    let Some(path) = VFS_MANAGER.resolve_user_path(path, &mut pbuf) else {
-        return -2;
-    };
-
-    let Some((mount_idx, _fs_type, fs_opt)) = VFS_MANAGER.resolve_mount_fs(path) else {
-        return -2; // ENOENT
-    };
-    let rel_path = VFS_MANAGER.get_relative_path(path, mount_idx);
-
-    let ret = fs_opt.map_or(-38, |fs| {
-        fs.fs_listxattr(rel_path, list_buf.as_mut_slice(), SubjectId::new(pwm))
-            .map_or(-1, crate::functions::intcast::low_i32_from_usize)
-    });
-    if ret < 0 {
-        return ret;
-    }
-    // 暂存形态在此一次性写回用户内存; 直射形态数据已就位.
-    if !list_buf.commit(crate::functions::intcast::usize_from_i32(ret)) {
-        return -1;
-    }
-    ret
-}
-
-/// 删除扩展属性
-pub extern "C" fn vfs_removexattr_internal(path: *const u8, name: *const u8, pwm: u64) -> i32 {
-    let path = ptr_to_str(path);
-    let name = ptr_to_str(name);
-
-    let mut pbuf = [0u8; VFS_MAX_PATH];
-    let Some(path) = VFS_MANAGER.resolve_user_path(path, &mut pbuf) else {
-        return -2;
-    };
-
-    let Some((mount_idx, _fs_type, fs_opt)) = VFS_MANAGER.resolve_mount_fs(path) else {
-        return -2; // ENOENT
-    };
-    let rel_path = VFS_MANAGER.get_relative_path(path, mount_idx);
-
-    fs_opt.map_or(-38, |fs| {
-        match fs.fs_removexattr(rel_path, name, SubjectId::new(pwm)) {
-            Ok(()) => 0,
-            Err(_) => -1,
-        }
-    })
 }

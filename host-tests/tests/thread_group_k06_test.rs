@@ -600,7 +600,7 @@ fn group_sender_selection_follows_per_thread_state() {
     assert!(
         has(
             &group_send,
-            "let ignored = proc.sigaction_table.lock()[(sig - 1) as usize] == SIG_IGN;"
+            "let ignored = proc.sigaction_table.lock()[(sig - 1) as usize].handler == SIG_IGN;"
         ) && has(&group_send, "if ignored { 2u8 }"),
         "K-06: 显式忽略的成员不接收, 但 kill 仍算成功"
     );
@@ -823,7 +823,7 @@ fn exec_de_thread_terminates_siblings_and_anchors_leader() {
     assert!(
         has(
             &exec,
-            "p.sigaction_table = alloc::sync::Arc::new(crate::privileged::sync::IrqSpinLock::new([0u64; 64]));"
+            "p.sigaction_table = alloc::sync::Arc::new(crate::privileged::sync::IrqSpinLock::new(\n            [crate::privileged::proc::process::Sigaction::default(); 64],\n        ));"
         ),
         "K-06: exec 后信号动作表必须是私有新实例"
     );

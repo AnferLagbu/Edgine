@@ -200,7 +200,7 @@ fn process_resource_fields_are_shared_arcs() {
     let src = code_only(&read_src(PROCESS_SRC));
     for field in [
         "pub fd_table: Arc<FdTable>,",
-        "pub sigaction_table: Arc<Mutex<[u64; 64]>>,",
+        "pub sigaction_table: Arc<Mutex<[Sigaction; 64]>>,",
         "pub fs_context: Arc<FsContext>,",
     ] {
         assert!(has(&src, field), "K-03a: Process 缺少共享资源字段 {field}");
@@ -334,8 +334,9 @@ fn exec_swaps_signal_table_before_reset() {
     let replace = fn_body(&proc_ops, "fn proc_exec_replace_with_interp");
     let fresh_arc_at = index_of(
         &replace,
-        "p.sigaction_table =
-             alloc::sync::Arc::new(crate::privileged::sync::IrqSpinLock::new([0u64; 64]));",
+        "p.sigaction_table = alloc::sync::Arc::new(crate::privileged::sync::IrqSpinLock::new(
+             [crate::privileged::proc::process::Sigaction::default(); 64],
+         ));",
     );
     let reset_at = index_of(&replace, "reset_signal_state_on_exec(current_pid);");
     assert!(
@@ -516,7 +517,10 @@ fn process_copy_fd_table_is_independent_snapshot() {
 fn process_signal_actions_share_or_copy() {
     let leader = Process::new(0x4C24, "k03-sig-leader", None);
     let mut thread = Process::new(0x4C25, "k03-sig-thread", None);
-    leader.sigaction_table.lock()[3] = 0x1122_3344;
+    leader.sigaction_table.lock()[3] = edgine::kernel::privileged::proc::process::Sigaction {
+        handler: 0x1122_3344,
+        ..Default::default()
+    };
 
     thread.share_signal_actions(&leader.sigaction_table);
     assert!(
@@ -524,13 +528,16 @@ fn process_signal_actions_share_or_copy() {
         "CLONE_SIGHAND 必须共享同一动作表"
     );
     assert_eq!(
-        thread.sigaction_table.lock()[3],
+        thread.sigaction_table.lock()[3].handler,
         0x1122_3344,
         "共享表必须立即看到父线程动作"
     );
-    leader.sigaction_table.lock()[4] = 0x5566_7788;
+    leader.sigaction_table.lock()[4] = edgine::kernel::privileged::proc::process::Sigaction {
+        handler: 0x5566_7788,
+        ..Default::default()
+    };
     assert_eq!(
-        thread.sigaction_table.lock()[4],
+        thread.sigaction_table.lock()[4].handler,
         0x5566_7788,
         "共享表必须双向可见"
     );
@@ -541,11 +548,12 @@ fn process_signal_actions_share_or_copy() {
         !Arc::ptr_eq(&fork_child.sigaction_table, &leader.sigaction_table),
         "fork 必须持有独立动作表"
     );
-    assert_eq!(fork_child.sigaction_table.lock()[3], 0x1122_3344);
+    assert_eq!(fork_child.sigaction_table.lock()[3].handler, 0x1122_3344);
 
-    leader.sigaction_table.lock()[3] = 0;
+    leader.sigaction_table.lock()[3] =
+        edgine::kernel::privileged::proc::process::Sigaction::default();
     assert_eq!(
-        fork_child.sigaction_table.lock()[3],
+        fork_child.sigaction_table.lock()[3].handler,
         0x1122_3344,
         "副本不得随源表后续修改而漂移"
     );

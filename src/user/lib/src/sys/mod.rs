@@ -64,10 +64,10 @@ pub use edgine_abi::linux_syscall::{
     SYS_NANOSLEEP, SYS_NEWFSTATAT, SYS_OPENAT, SYS_PIPE2, SYS_PIVOT_ROOT, SYS_PPOLL, SYS_PREAD64,
     SYS_PSELECT6, SYS_PWRITE64, SYS_READ, SYS_READLINKAT, SYS_RECVFROM, SYS_RECVMSG, SYS_RENAMEAT,
     SYS_RT_SIGACTION, SYS_RT_SIGPROCMASK, SYS_SCHED_YIELD, SYS_SENDMSG, SYS_SENDTO,
-    SYS_SET_TID_ADDRESS, SYS_SETPGID, SYS_SETSID, SYS_SETSOCKOPT, SYS_SHUTDOWN, SYS_SOCKET,
-    SYS_SYMLINKAT, SYS_SYNC, SYS_SYSINFO, SYS_TGKILL, SYS_TIMERFD_CREATE, SYS_TIMERFD_SETTIME,
-    SYS_TRUNCATE, SYS_UMASK, SYS_UMOUNT2, SYS_UNAME, SYS_UNLINKAT, SYS_UTIMENSAT, SYS_WAIT4,
-    SYS_WRITE,
+    SYS_SET_TID_ADDRESS, SYS_SETPGID, SYS_SETSID, SYS_SETSOCKOPT, SYS_SHUTDOWN, SYS_SIGALTSTACK,
+    SYS_SOCKET, SYS_SYMLINKAT, SYS_SYNC, SYS_SYSINFO, SYS_TGKILL, SYS_TIMERFD_CREATE,
+    SYS_TIMERFD_SETTIME, SYS_TRUNCATE, SYS_UMASK, SYS_UMOUNT2, SYS_UNAME, SYS_UNLINKAT,
+    SYS_UTIMENSAT, SYS_WAIT4, SYS_WRITE,
 };
 
 /// `x86_64` 独有遗留 syscall — 仅 x86_64 分支引用；aarch64 以 `*at`/`ppoll`/`clone` 等替代.
@@ -637,10 +637,13 @@ pub use net::{
     sendto, setsockopt, shutdown, socket,
 };
 pub use process::{
+    KSigaction, KSigaltstack, SA_NOCLDSTOP, SA_NODEFER, SA_ONSTACK, SA_RESETHAND, SA_RESTART,
+    SA_SIGINFO, SIG_BLOCK, SIG_DFL, SIG_IGN, SIG_SETMASK, SIG_UNBLOCK, SS_DISABLE, SS_ONSTACK,
     arch_prctl, auth_change_password, auth_create_first, auth_login, auth_logout, dup_fd, dup2_fd,
     fork, geteuid, getpgid, getpid, getuid, kill, pipe_create, proc_exec, proc_exit, proc_get_pwm,
-    proc_yield, rt_sigaction, sched_yield, setpgid, setsid, sync, umask, wait_pid,
-    wait_pid_options, wait_pid_status, wait_pid_status_nohang,
+    proc_yield, rt_sigaction, rt_sigaction_ex, rt_sigaction_full, rt_sigprocmask, sched_yield,
+    setpgid, setsid, sigaltstack, sync, umask, wait_pid, wait_pid_options, wait_pid_status,
+    wait_pid_status_nohang,
 };
 pub use system::{
     ahci_qd_fault, ahci_qd_race, ahci_qd_wake, boot_install, disk_format, disk_info, disk_list,

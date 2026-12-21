@@ -577,18 +577,19 @@ pub fn rt_sigaction_syscall(
     signum: i32,
     act: u64,
     oact: u64,
+    sigsetsize: u64,
 ) -> Result<usize, crate::privileged::syscall::Errno> {
     use crate::privileged::syscall::Errno;
 
-    // 验证信号编号 (SIGKILL=9 和 SIGSTOP=19 不可捕获)
-    if !(1..=63).contains(&signum) {
+    // 验证信号编号 (SIGKILL=9 和 SIGSTOP=19 不可捕获) 与 Linux ABI sigsetsize=8
+    if !(1..=63).contains(&signum) || sigsetsize != 8 {
         return Err(Errno::Einval);
     }
     if signum == 9 || signum == 19 {
         return Err(Errno::Einval);
     }
 
-    let ret = crate::privileged::syscall::api::sys_rt_sigaction(signum, act, oact);
+    let ret = crate::privileged::syscall::api::sys_rt_sigaction(signum, act, oact, sigsetsize);
     if ret < 0 {
         Err(Errno::from_ret(ret))
     } else {

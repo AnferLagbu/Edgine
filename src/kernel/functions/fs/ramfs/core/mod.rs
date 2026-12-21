@@ -179,6 +179,7 @@ impl FileSystem for RamFsFileSystem {
                         node_id: cached.ino,
                         file_type: cached.file_type,
                         perm: cached.perm,
+                        rdev: cached.rdev,
                         size: cached.size,
                         mtime: cached.mtime,
                         ctime: cached.ctime,
@@ -197,6 +198,7 @@ impl FileSystem for RamFsFileSystem {
                                 ino: node_id,
                                 file_type: st.file_type,
                                 perm: st.perm,
+                                rdev: st.rdev,
                                 size: st.size,
                                 mtime: st.mtime,
                                 ctime: st.ctime,
@@ -232,16 +234,20 @@ impl FileSystem for RamFsFileSystem {
         parent_path: &str,
         name: &str,
         file_type: VfsFileType,
+        mode: u16,
+        rdev: u32,
         subject: SubjectId,
     ) -> KernelResult<()> {
-        if !matches!(file_type, VfsFileType::File | VfsFileType::Fifo) {
-            return Err(KernelError::NotSupported);
+        if matches!(file_type, VfsFileType::Dir | VfsFileType::Symlink) {
+            return Err(KernelError::InvalidArgument);
         }
         let mut ramfs = RAMFS_DATA.lock();
-        ramfs
-            .create_node(parent_path, name, subject.raw(), file_type)
-            .map(|_| ())
-            .ok_or(KernelError::InvalidArgument)
+        let result = ramfs.mknod(parent_path, name, subject.raw(), file_type, mode, rdev);
+        if result == 0 {
+            Ok(())
+        } else {
+            Err(ramfs_err(result))
+        }
     }
 
     fn fs_chmod(&self, rel_path: &str, mode: u16, subject: SubjectId) -> KernelResult<()> {

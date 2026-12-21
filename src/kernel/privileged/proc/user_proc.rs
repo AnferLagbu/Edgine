@@ -901,6 +901,18 @@ impl Default for UserProcManager {
 /// 执行跳板会触发取指异常. 固定页放在 0x500000 (`USER_CODE_BASE` 与 heap
 /// base 0x600000 之间), 只读可执行, fork 走 `COW` 克隆的 `frame_inc/frame_dec`
 /// 正常共享.
+#[cfg(any(test, feature = "host-test"))]
+#[must_use]
+pub fn map_sigreturn_trampoline(cr3: u64) -> bool {
+    // host-test: 无真实页表/PMM, 固定跳板页映射视为成功; 帧写入仍走
+    // copy_to_user 的真实用户指针校验.
+    let _ = cr3;
+    true
+}
+
+/// 在用户页表中映射固定 `rt_sigreturn` 跳板页 (真实页表路径).
+#[cfg(not(any(test, feature = "host-test")))]
+#[must_use]
 pub fn map_sigreturn_trampoline(cr3: u64) -> bool {
     use crate::privileged::config::memory::PAGE_SIZE;
     use crate::privileged::mm::{PageFlags, VirtAddr, Vmm};

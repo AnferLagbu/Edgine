@@ -68,6 +68,7 @@ impl Inode for Ext2Inode {
             group_pwm: 0,
             perm: inode.perm(),
             file_type: inode.file_type(),
+            rdev: 0,
             sensitivity: 0,
         })
     }
@@ -261,6 +262,7 @@ impl FileSystem for Ext2FileSystem {
             group_pwm: 0,
             perm: inode.perm(),
             file_type: inode.file_type(),
+            rdev: 0,
             sensitivity: 0,
         })
     }

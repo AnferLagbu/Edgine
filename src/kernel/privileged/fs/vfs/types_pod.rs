@@ -19,18 +19,22 @@ pub enum VfsFileType {
     File,
     /// 目录
     Dir,
-    /// 设备节点
+    /// 字符设备节点
     Dev,
     /// 符号链接
     Symlink,
-    /// 命名管道节点（FIFO；当前仅文件系统标记，不等价内核管道运行时）
+    /// 命名管道节点（FIFO；仅文件系统标记，不等价内核管道运行时）
     Fifo,
+    /// 块设备节点
+    BlockDev,
+    /// Unix 域套接字节点
+    Socket,
 }
 
 impl VfsFileType {
     /// 从 u8 构造 `VfsFileType`
     ///
-    /// 返回 `None` 表示非法值 (0-4 为合法值)
+    /// 返回 `None` 表示非法值 (0-6 为合法值)
     #[must_use]
     pub fn from_u8(value: u8) -> Option<Self> {
         match value {
@@ -39,6 +43,8 @@ impl VfsFileType {
             2 => Some(Self::Dev),
             3 => Some(Self::Symlink),
             4 => Some(Self::Fifo),
+            5 => Some(Self::BlockDev),
+            6 => Some(Self::Socket),
             _ => None,
         }
     }
@@ -52,6 +58,8 @@ impl VfsFileType {
             Self::Dev => 2,
             Self::Symlink => 3,
             Self::Fifo => 4,
+            Self::BlockDev => 5,
+            Self::Socket => 6,
         }
     }
 }

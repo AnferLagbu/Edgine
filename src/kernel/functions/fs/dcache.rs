@@ -128,6 +128,8 @@ struct ICacheEntry {
     file_type: u8,
     /// 权限
     perm: u16,
+    /// 设备号
+    rdev: u32,
     /// 文件大小
     size: u32,
     /// 修改时间
@@ -153,6 +155,7 @@ impl Default for ICacheEntry {
             ino: EMPTY_INO,
             file_type: 0,
             perm: 0,
+            rdev: 0,
             size: 0,
             mtime: 0,
             ctime: 0,
@@ -182,6 +185,8 @@ pub struct ICacheInsertArgs {
     pub file_type: u8,
     /// 权限
     pub perm: u16,
+    /// 设备号
+    pub rdev: u32,
     /// 文件大小
     pub size: u32,
     /// 修改时间
@@ -423,6 +428,7 @@ impl ICache {
                 ino: EMPTY_INO,
                 file_type: 0,
                 perm: 0,
+                rdev: 0,
                 size: 0,
                 mtime: 0,
                 ctime: 0,
@@ -493,6 +499,7 @@ impl ICache {
             ino: args.ino,
             file_type: args.file_type,
             perm: args.perm,
+            rdev: args.rdev,
             size: args.size,
             mtime: args.mtime,
             ctime: args.ctime,
@@ -523,8 +530,12 @@ impl ICache {
             if entry.fs_id == args.fs_id && entry.ino == args.ino {
                 entry.file_type = args.file_type;
                 entry.perm = args.perm;
+                entry.rdev = args.rdev;
                 entry.size = args.size;
                 entry.mtime = args.mtime;
+                entry.ctime = args.ctime;
+                entry.owner_pwm = args.owner_pwm;
+                entry.group_pwm = args.group_pwm;
                 entry.valid = true;
                 return;
             }
@@ -673,6 +684,8 @@ pub struct ICacheResult {
     pub file_type: u8,
     /// 权限位
     pub perm: u16,
+    /// 设备号
+    pub rdev: u32,
     /// 文件大小 (字节)
     pub size: u32,
     /// 修改时间
@@ -746,6 +759,7 @@ pub fn icache_lookup(fs_id: u32, ino: u32) -> Option<ICacheResult> {
             ino: entry.ino,
             file_type: entry.file_type,
             perm: entry.perm,
+            rdev: entry.rdev,
             size: entry.size,
             mtime: entry.mtime,
             ctime: entry.ctime,
@@ -839,6 +853,7 @@ mod tests {
             ino,
             file_type,
             perm,
+            rdev: 0,
             size,
             mtime,
             ctime,

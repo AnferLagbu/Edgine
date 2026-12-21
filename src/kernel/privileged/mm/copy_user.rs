@@ -224,18 +224,26 @@ pub fn copy_from_user(
         return Err(KernelError::Fault);
     }
 
-    // 逐页 pin + 直射拷贝 (用户→内核). 预检已确认全区间已映射, 正常路径恒成功;
-    // 预检→pin 窗口内的并发 unmap 收敛为 EFAULT.
-    walk_user_pages(
-        super::vmm::get_current_pml4(),
-        user_src,
-        len,
-        false,
-        |off, page| {
-            page.copy_out_to(&mut kernel_dst[off..off + page.len()]);
-            PageVisit::Continue
-        },
-    )
+    #[cfg(feature = "host-test")]
+    {
+        super::copy_user_host::host_copy_from_user(kernel_dst, user_src, len)
+    }
+
+    #[cfg(not(feature = "host-test"))]
+    {
+        // 逐页 pin + 直射拷贝 (用户→内核). 预检已确认全区间已映射, 正常路径恒成功;
+        // 预检→pin 窗口内的并发 unmap 收敛为 EFAULT.
+        walk_user_pages(
+            super::vmm::get_current_pml4(),
+            user_src,
+            len,
+            false,
+            |off, page| {
+                page.copy_out_to(&mut kernel_dst[off..off + page.len()]);
+                PageVisit::Continue
+            },
+        )
+    }
 }
 
 /// 从内核复制数据到用户空间
@@ -269,18 +277,26 @@ pub fn copy_to_user(user_dst: u64, kernel_src: &[u8], len: usize) -> Result<usiz
         return Err(KernelError::Fault);
     }
 
-    // 逐页 pin (写方向: 要求叶子可写) + 直射拷贝 (内核→用户). COW 已在预检中破;
-    // 预检→pin 窗口内的并发 fork 重新共享 (回到只读) 以 EFAULT fail-closed 收敛.
-    walk_user_pages(
-        super::vmm::get_current_pml4(),
-        user_dst,
-        len,
-        true,
-        |off, page| {
-            page.copy_in_from(&kernel_src[off..off + page.len()]);
-            PageVisit::Continue
-        },
-    )
+    #[cfg(feature = "host-test")]
+    {
+        super::copy_user_host::host_copy_to_user(user_dst, kernel_src, len)
+    }
+
+    #[cfg(not(feature = "host-test"))]
+    {
+        // 逐页 pin (写方向: 要求叶子可写) + 直射拷贝 (内核→用户). COW 已在预检中破;
+        // 预检→pin 窗口内的并发 fork 重新共享 (回到只读) 以 EFAULT fail-closed 收敛.
+        walk_user_pages(
+            super::vmm::get_current_pml4(),
+            user_dst,
+            len,
+            true,
+            |off, page| {
+                page.copy_in_from(&kernel_src[off..off + page.len()]);
+                PageVisit::Continue
+            },
+        )
+    }
 }
 
 /// 从用户地址读取一个 4 字节对齐的 `u32`, 并提供 Acquire 语义.
