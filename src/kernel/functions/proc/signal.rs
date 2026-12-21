@@ -212,7 +212,11 @@ impl Signal {
     #[inline]
     #[must_use]
     pub fn to_bit(self) -> u64 {
-        1u64 << u64::from(self.0)
+        if self.0 == 0 {
+            0
+        } else {
+            1u64 << (u64::from(self.0) - 1)
+        }
     }
 }
 
@@ -429,10 +433,10 @@ mod tests {
     #[test]
     fn signal_bit() {
         let sig = Signal::standard(StandardSignal::Int);
-        assert_eq!(sig.to_bit(), 1u64 << 2);
+        assert_eq!(sig.to_bit(), 1u64 << 1);
 
         let rt = Signal::realtime(0);
-        assert_eq!(rt.to_bit(), 1u64 << 32);
+        assert_eq!(rt.to_bit(), 1u64 << 31);
     }
 
     /// 临时信号屏蔽字替换/恢复 (`ppoll` / `epoll_pwait` 共用策略)
@@ -458,7 +462,7 @@ mod tests {
         // 不可屏蔽信号位被剔除
         assert_eq!(
             sanitize_blocked_mask(u64::MAX),
-            !((1u64 << 9) | (1u64 << 19)),
+            !((1u64 << 8) | (1u64 << 18)),
             "SIGKILL/SIGSTOP 位应被剔除"
         );
 
@@ -736,12 +740,11 @@ impl SignalDecision for StandardSignalPolicy {
             return None;
         }
         let sig_bit = crate::functions::intcast::low_u8_from_u32(deliverable.trailing_zeros());
-        // sig_bit ∈ [1, 63]: 对应信号 1..=63 (bit 0 = sig 1)
-        // sig=64 对应 bit 63 (不是 64), u8 上限避免 trailing_zeros()=64 UB
-        if sig_bit == 0 || sig_bit >= 64 {
+        // 标准 Linux sigset: bit (sig-1) 对应信号 1..=63.
+        if sig_bit >= 63 {
             return None;
         }
-        Some(sig_bit)
+        Some(sig_bit + 1)
     }
 }
 

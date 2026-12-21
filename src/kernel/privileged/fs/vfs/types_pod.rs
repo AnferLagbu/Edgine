@@ -23,12 +23,14 @@ pub enum VfsFileType {
     Dev,
     /// 符号链接
     Symlink,
+    /// 命名管道节点（FIFO；当前仅文件系统标记，不等价内核管道运行时）
+    Fifo,
 }
 
 impl VfsFileType {
     /// 从 u8 构造 `VfsFileType`
     ///
-    /// 返回 `None` 表示非法值 (0-3 为合法值)
+    /// 返回 `None` 表示非法值 (0-4 为合法值)
     #[must_use]
     pub fn from_u8(value: u8) -> Option<Self> {
         match value {
@@ -36,6 +38,7 @@ impl VfsFileType {
             1 => Some(Self::Dir),
             2 => Some(Self::Dev),
             3 => Some(Self::Symlink),
+            4 => Some(Self::Fifo),
             _ => None,
         }
     }
@@ -48,6 +51,7 @@ impl VfsFileType {
             Self::Dir => 1,
             Self::Dev => 2,
             Self::Symlink => 3,
+            Self::Fifo => 4,
         }
     }
 }

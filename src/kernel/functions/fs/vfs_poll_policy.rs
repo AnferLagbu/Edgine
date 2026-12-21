@@ -48,7 +48,7 @@ impl VfsPollPolicy for StandardVfsPollPolicy {
     /// - Symlink    → 读后挂断
     fn events_for_file_type(&self, file_type: VfsFileType) -> u32 {
         match file_type {
-            VfsFileType::File => EPOLLIN | EPOLLOUT,
+            VfsFileType::File | VfsFileType::Fifo => EPOLLIN | EPOLLOUT,
             VfsFileType::Dir => EPOLLIN,
             VfsFileType::Dev => EPOLLHUP,
             VfsFileType::Symlink => EPOLLIN | EPOLLHUP,

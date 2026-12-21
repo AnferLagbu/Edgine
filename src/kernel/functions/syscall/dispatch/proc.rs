@@ -41,8 +41,6 @@ fn dispatch_proc_info(num: u64, args: [u64; 6]) -> Option<i64> {
         SYS_GETPGID, SYS_GETPID, SYS_GETPPID, SYS_GETSID, SYS_GETTID, SYS_PRCTL, SYS_PRLIMIT64,
         SYS_RSEQ, SYS_SECCOMP, SYS_SET_TID_ADDRESS, SYS_SETPGID, SYS_SETSID,
     };
-    #[cfg(target_arch = "x86_64")]
-    use crate::functions::syscall::types::{SYS_TCGETPGRP, SYS_TCSETPGRP};
     let [a0, a1, a2, a3, a4, _a5] = args;
 
     Some(match num {
@@ -80,16 +78,6 @@ fn dispatch_proc_info(num: u64, args: [u64; 6]) -> Option<i64> {
             crate::functions::intcast::low_i32_from_u64(a0),
             crate::functions::intcast::low_i32_from_u64(a1),
         ),
-        #[cfg(target_arch = "x86_64")]
-        SYS_TCGETPGRP => crate::functions::proc::session::tcgetpgrp_syscall(
-            crate::functions::intcast::low_i32_from_u64(a0),
-        ),
-        #[cfg(target_arch = "x86_64")]
-        SYS_TCSETPGRP => crate::functions::proc::session::tcsetpgrp_syscall(
-            crate::functions::intcast::low_i32_from_u64(a0),
-            crate::functions::intcast::low_i32_from_u64(a1),
-        ),
-
         // seccomp / prctl (T2 批 2, syscall-followup)
         SYS_SECCOMP => crate::functions::proc::seccomp::seccomp_syscall(
             crate::functions::intcast::low_u32_from_u64(a0),
@@ -107,12 +95,13 @@ fn dispatch_proc_info(num: u64, args: [u64; 6]) -> Option<i64> {
 /// namespace/信号/线程本地存储类系统调用
 fn dispatch_proc_ns_signal(num: u64, args: [u64; 6]) -> Option<i64> {
     #[cfg(target_arch = "x86_64")]
-    use crate::functions::syscall::types::SYS_ARCH_PRCTL;
+    use crate::functions::syscall::types::{SYS_ARCH_PRCTL, SYS_PAUSE};
     use crate::functions::syscall::types::{
-        SYS_KILL, SYS_RT_SIGACTION, SYS_RT_SIGPROCMASK, SYS_SETNS, SYS_SIGALTSTACK, SYS_TGKILL,
-        SYS_UNSHARE,
+        SYS_KILL, SYS_RT_SIGACTION, SYS_RT_SIGPENDING, SYS_RT_SIGPROCMASK, SYS_RT_SIGQUEUEINFO,
+        SYS_RT_SIGSUSPEND, SYS_RT_SIGTIMEDWAIT, SYS_RT_TGSIGQUEUEINFO, SYS_SETNS, SYS_SIGALTSTACK,
+        SYS_TGKILL, SYS_UNSHARE,
     };
-    let [a0, a1, a2, _a3, _a4, _a5] = args;
+    let [a0, a1, a2, a3, _a4, _a5] = args;
 
     Some(match num {
         // namespace (T2 批 4, syscall-followup)
@@ -130,6 +119,32 @@ fn dispatch_proc_ns_signal(num: u64, args: [u64; 6]) -> Option<i64> {
             a1,
             a2,
         )),
+        SYS_RT_SIGPENDING => as_ret(crate::functions::proc::signal_wait::rt_sigpending_syscall(
+            a0, a1,
+        )),
+        SYS_RT_SIGTIMEDWAIT => {
+            as_ret(crate::functions::proc::signal_wait::rt_sigtimedwait_syscall(a0, a1, a2, a3))
+        }
+        SYS_RT_SIGQUEUEINFO => as_ret(
+            crate::functions::proc::signal_wait::rt_sigqueueinfo_syscall(
+                crate::functions::intcast::low_i32_from_u64(a0),
+                crate::functions::intcast::low_i32_from_u64(a1),
+                a2,
+            ),
+        ),
+        SYS_RT_TGSIGQUEUEINFO => as_ret(
+            crate::functions::proc::signal_wait::rt_tgsigqueueinfo_syscall(
+                crate::functions::intcast::low_i32_from_u64(a0),
+                crate::functions::intcast::low_i32_from_u64(a1),
+                crate::functions::intcast::low_i32_from_u64(a2),
+                a3,
+            ),
+        ),
+        SYS_RT_SIGSUSPEND => as_ret(crate::functions::proc::signal_wait::rt_sigsuspend_syscall(
+            a0, a1,
+        )),
+        #[cfg(target_arch = "x86_64")]
+        SYS_PAUSE => as_ret(crate::functions::proc::signal_wait::pause_syscall()),
         SYS_KILL => as_ret(crate::functions::proc::signal::kill_syscall(
             crate::functions::intcast::low_i32_from_u64(a0),
             crate::functions::intcast::low_i32_from_u64(a1),
@@ -152,8 +167,6 @@ fn dispatch_proc_ns_signal(num: u64, args: [u64; 6]) -> Option<i64> {
 
 /// 进程优先级与 CPU 亲和性系统调用
 fn dispatch_proc_sched(num: u64, args: [u64; 6]) -> Option<i64> {
-    #[cfg(target_arch = "x86_64")]
-    use crate::functions::syscall::types::SYS_NICE;
     use crate::functions::syscall::types::{
         SYS_GETPRIORITY, SYS_SCHED_GETAFFINITY, SYS_SCHED_GETATTR, SYS_SCHED_GETSCHEDULER,
         SYS_SCHED_SETAFFINITY, SYS_SCHED_SETATTR, SYS_SCHED_SETSCHEDULER, SYS_SETPRIORITY,
@@ -163,10 +176,6 @@ fn dispatch_proc_sched(num: u64, args: [u64; 6]) -> Option<i64> {
 
     Some(match num {
         // 进程优先级
-        #[cfg(target_arch = "x86_64")]
-        SYS_NICE => crate::functions::proc::priority::nice_syscall(
-            crate::functions::intcast::low_i32_from_u64(a0),
-        ),
         SYS_GETPRIORITY => crate::functions::proc::priority::getpriority_syscall(
             crate::functions::intcast::low_i32_from_u64(a0),
             crate::functions::intcast::low_u32_from_u64(a1),

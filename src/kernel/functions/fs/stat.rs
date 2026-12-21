@@ -15,7 +15,7 @@
 //! - [`fstat_syscall`] 按 FD 查询
 
 use crate::functions::fs::api as fw;
-use crate::functions::fs::{KernelError, VfsFileType, VfsStat};
+use crate::functions::fs::{KernelError, VfsFileType, VfsStat, VfsStatFs};
 use crate::privileged::syscall::Errno;
 use crate::privileged::syscall::api;
 
@@ -99,6 +99,7 @@ const S_IFREG: u32 = 0o100_000;
 const S_IFDIR: u32 = 0o040_000;
 const S_IFCHR: u32 = 0o020_000;
 const S_IFLNK: u32 = 0o120_000;
+const S_IFIFO: u32 = 0o010_000;
 
 /// 组装 Linux `st_mode` (文件类型位 | 权限位), 供 `stat` 与 `statx` 共用.
 fn linux_mode_from_vfs(s: &VfsStat) -> u32 {
@@ -106,6 +107,7 @@ fn linux_mode_from_vfs(s: &VfsStat) -> u32 {
         Some(VfsFileType::Dir) => S_IFDIR,
         Some(VfsFileType::Dev) => S_IFCHR,
         Some(VfsFileType::Symlink) => S_IFLNK,
+        Some(VfsFileType::Fifo) => S_IFIFO,
         _ => S_IFREG,
     };
     type_bits | (u32::from(s.perm) & !S_IFMT)
@@ -245,6 +247,90 @@ pub fn fstat_syscall(fd: i32, st_buf_ptr: u64) -> Result<usize, Errno> {
     let pwm = current_pwm();
     let stat = fw::vfs_fstat_safe(fd.cast_unsigned(), pwm).ok_or(Errno::Eio)?;
     write_linux_stat(st_buf_ptr, &stat)
+}
+
+/// Linux 64 位 `struct statfs` 布局 (x86_64 / aarch64 同口径，120 字节).
+#[repr(C)]
+#[derive(Copy, Clone)]
+struct LinuxStatFs {
+    fs_type: i64,
+    block_size: i64,
+    blocks: u64,
+    blocks_free: u64,
+    blocks_avail: u64,
+    files: u64,
+    files_free: u64,
+    fsid: [i32; 2],
+    name_len: i64,
+    fragment_size: i64,
+    flags: i64,
+    spare: [i64; 4],
+}
+
+fn linux_statfs_from_vfs(s: &VfsStatFs) -> LinuxStatFs {
+    LinuxStatFs {
+        fs_type: s.magic,
+        block_size: i64::from(s.block_size),
+        blocks: s.total_blocks,
+        blocks_free: s.free_blocks,
+        blocks_avail: s.avail_blocks,
+        files: s.total_nodes,
+        files_free: s.free_nodes,
+        fsid: [
+            crate::functions::intcast::low_i32_from_u64(s.fsid),
+            crate::functions::intcast::low_i32_from_u64(s.fsid >> 32),
+        ],
+        name_len: i64::from(s.name_max),
+        fragment_size: i64::from(s.fragment_size),
+        flags: s.flags.cast_signed(),
+        spare: [0; 4],
+    }
+}
+
+fn write_linux_statfs(buf_ptr: u64, s: &VfsStatFs) -> Result<usize, Errno> {
+    if !api::validate_user_buf(buf_ptr, core::mem::size_of::<LinuxStatFs>() as u64) {
+        return Err(Errno::Efault);
+    }
+    let statfs = linux_statfs_from_vfs(s);
+    if api::write_struct_to_user::<LinuxStatFs>(buf_ptr, &statfs) {
+        Ok(0)
+    } else {
+        Err(Errno::Efault)
+    }
+}
+
+/// statfs(path, buf) — 查询路径所在文件系统的容量与节点统计.
+///
+/// # Errors
+/// 路径为空/不可读或输出缓冲不可写返回 `EFAULT`; 路径不存在 `ENOENT`;
+/// 挂载点无文件系统或后端不支持 `ENOTSUP`.
+pub fn statfs_syscall(path_ptr: u64, buf_ptr: u64) -> Result<usize, Errno> {
+    if path_ptr == 0 || buf_ptr == 0 {
+        return Err(Errno::Efault);
+    }
+    if !api::validate_user_ptr(path_ptr) {
+        return Err(Errno::Efault);
+    }
+    let pwm = current_pwm();
+    let path = fw::copy_user_cstr(path_ptr)?;
+    let stats = fw::vfs_statfs_result_safe(path.as_ptr(), pwm).map_err(stat_error)?;
+    write_linux_statfs(buf_ptr, &stats)
+}
+
+/// fstatfs(fd, buf) — 按 fd 查询所在文件系统的容量与节点统计.
+///
+/// # Errors
+/// `fd < 0` 返回 `EBADF`; 缓冲区不可写返回 `EFAULT`; fd 无效返回 `EBADF`.
+pub fn fstatfs_syscall(fd: i32, buf_ptr: u64) -> Result<usize, Errno> {
+    if fd < 0 {
+        return Err(Errno::Ebadf);
+    }
+    if buf_ptr == 0 {
+        return Err(Errno::Efault);
+    }
+    let pwm = current_pwm();
+    let stats = fw::vfs_fstatfs_safe(fd.cast_unsigned(), pwm).ok_or(Errno::Ebadf)?;
+    write_linux_statfs(buf_ptr, &stats)
 }
 
 const AT_FDCWD: i32 = -100;

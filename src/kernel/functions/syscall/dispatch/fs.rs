@@ -150,7 +150,9 @@ fn dispatch_fs_io(num: u64, args: [u64; 6]) -> Option<i64> {
 
 /// open/close 与文件状态 (stat 系列) 系统调用
 fn dispatch_fs_open(num: u64, args: [u64; 6]) -> Option<i64> {
-    use crate::functions::syscall::types::{SYS_CLOSE, SYS_FSTAT, SYS_STATX, SYS_UTIMENSAT};
+    use crate::functions::syscall::types::{
+        SYS_CLOSE, SYS_FSTAT, SYS_FSTATFS, SYS_STATFS, SYS_STATX, SYS_UTIMENSAT,
+    };
     #[cfg(target_arch = "x86_64")]
     use crate::functions::syscall::types::{SYS_CREAT, SYS_LSTAT, SYS_OPEN, SYS_STAT};
     let [a0, a1, a2, a3, a4, _a5] = args;
@@ -188,6 +190,11 @@ fn dispatch_fs_open(num: u64, args: [u64; 6]) -> Option<i64> {
             a2,
             crate::functions::intcast::low_i32_from_u64(a3),
         ),
+        SYS_STATFS => as_ret(crate::functions::fs::stat::statfs_syscall(a0, a1)),
+        SYS_FSTATFS => as_ret(crate::functions::fs::stat::fstatfs_syscall(
+            crate::functions::intcast::low_i32_from_u64(a0),
+            a1,
+        )),
         #[cfg(target_arch = "x86_64")]
         SYS_CREAT => as_ret(crate::functions::fs::open::creat_syscall(
             a0,
@@ -202,7 +209,7 @@ fn dispatch_fs_open(num: u64, args: [u64; 6]) -> Option<i64> {
 fn dispatch_fs_fsops(num: u64, args: [u64; 6]) -> Option<i64> {
     #[cfg(target_arch = "x86_64")]
     use crate::functions::syscall::types::{
-        SYS_ACCESS, SYS_CHMOD, SYS_LINK, SYS_MKDIR, SYS_READLINK, SYS_RENAME, SYS_RMDIR,
+        SYS_ACCESS, SYS_CHMOD, SYS_LINK, SYS_MKDIR, SYS_MKNOD, SYS_READLINK, SYS_RENAME, SYS_RMDIR,
         SYS_SYMLINK, SYS_UNLINK,
     };
     use crate::functions::syscall::types::{SYS_FCHMOD, SYS_UMASK};
@@ -246,6 +253,12 @@ fn dispatch_fs_fsops(num: u64, args: [u64; 6]) -> Option<i64> {
         SYS_READLINK => as_ret(crate::functions::fs::link::readlink_syscall(a0, a1, a2)),
         #[cfg(target_arch = "x86_64")]
         SYS_LINK => as_ret(crate::functions::fs::link::link_syscall(a0, a1)),
+        #[cfg(target_arch = "x86_64")]
+        SYS_MKNOD => as_ret(crate::functions::fs::mode::mknod_syscall(
+            a0,
+            crate::functions::intcast::low_u32_from_u64(a1),
+            a2,
+        )),
 
         _ => return None,
     })
@@ -255,8 +268,8 @@ fn dispatch_fs_fsops(num: u64, args: [u64; 6]) -> Option<i64> {
 fn dispatch_fs_at(num: u64, args: [u64; 6]) -> Option<i64> {
     use crate::functions::syscall::types::{
         SYS_FACCESSAT, SYS_FACCESSAT2, SYS_FCHMODAT, SYS_FCHMODAT2, SYS_FCHOWN, SYS_FCHOWNAT,
-        SYS_LINKAT, SYS_MKDIRAT, SYS_NEWFSTATAT, SYS_OPENAT, SYS_OPENAT2, SYS_READLINKAT,
-        SYS_RENAMEAT, SYS_RENAMEAT2, SYS_SYMLINKAT, SYS_UNLINKAT,
+        SYS_LINKAT, SYS_MKDIRAT, SYS_MKNODAT, SYS_NEWFSTATAT, SYS_OPENAT, SYS_OPENAT2,
+        SYS_READLINKAT, SYS_RENAMEAT, SYS_RENAMEAT2, SYS_SYMLINKAT, SYS_UNLINKAT,
     };
     let [a0, a1, a2, a3, a4, _a5] = args;
 
@@ -282,6 +295,12 @@ fn dispatch_fs_at(num: u64, args: [u64; 6]) -> Option<i64> {
         SYS_MKDIRAT => as_ret(crate::functions::fs::mode::mkdir_syscall(
             a1,
             crate::functions::intcast::low_i32_from_u64(a2),
+        )),
+        SYS_MKNODAT => as_ret(crate::functions::fs::mode::mknodat_syscall(
+            crate::functions::intcast::low_i32_from_u64(a0),
+            a1,
+            crate::functions::intcast::low_u32_from_u64(a2),
+            a3,
         )),
         SYS_UNLINKAT => as_ret(crate::functions::fs::access::unlinkat_syscall(
             crate::functions::intcast::low_i32_from_u64(a0),
@@ -342,8 +361,8 @@ fn dispatch_fs_at(num: u64, args: [u64; 6]) -> Option<i64> {
 /// 同步/挂载/路径与文件描述符操作系统调用
 fn dispatch_fs_sync_fd(num: u64, args: [u64; 6]) -> Option<i64> {
     use crate::functions::syscall::types::{
-        SYS_CHDIR, SYS_CHROOT, SYS_DUP, SYS_DUP3, SYS_FCNTL, SYS_FDATASYNC, SYS_FSYNC, SYS_GETCWD,
-        SYS_MOUNT, SYS_PIPE2, SYS_PIVOT_ROOT, SYS_SYNC, SYS_UMOUNT2,
+        SYS_CHDIR, SYS_CHROOT, SYS_DUP, SYS_DUP3, SYS_FCHDIR, SYS_FCNTL, SYS_FDATASYNC, SYS_FSYNC,
+        SYS_GETCWD, SYS_MOUNT, SYS_PIPE2, SYS_PIVOT_ROOT, SYS_SYNC, SYS_UMOUNT2,
     };
     #[cfg(target_arch = "x86_64")]
     use crate::functions::syscall::types::{SYS_DUP2, SYS_PIPE};
@@ -365,6 +384,9 @@ fn dispatch_fs_sync_fd(num: u64, args: [u64; 6]) -> Option<i64> {
         // 路径
         SYS_GETCWD => as_ret(crate::functions::fs::path::getcwd_syscall(a0, a1)),
         SYS_CHDIR => as_ret(crate::functions::fs::path::chdir_syscall(a0)),
+        SYS_FCHDIR => as_ret(crate::functions::fs::path::fchdir_syscall(
+            crate::functions::intcast::low_i32_from_u64(a0),
+        )),
         // chroot/pivot_root (T1 G7): 切换视图根, 根前缀经 resolve_user_path 生效
         SYS_CHROOT => as_ret(crate::functions::fs::path::chroot_syscall(a0)),
         SYS_PIVOT_ROOT => as_ret(crate::functions::fs::path::pivot_root_syscall(a0, a1)),
@@ -615,9 +637,12 @@ fn dispatch_fs_adv(num: u64, args: [u64; 6]) -> Option<i64> {
 /// 扩展属性与快照类系统调用
 fn dispatch_fs_xattr_snapshot(num: u64, args: [u64; 6]) -> Option<i64> {
     use crate::functions::syscall::types::{
-        SYS_GETXATTR, SYS_LISTXATTR, SYS_REMOVEXATTR, SYS_SETXATTR,
+        SYS_FGETXATTR, SYS_FLISTXATTR, SYS_FREMOVEXATTR, SYS_FSETXATTR, SYS_GETXATTR,
+        SYS_LGETXATTR, SYS_LISTXATTR, SYS_LLISTXATTR, SYS_LREMOVEXATTR, SYS_LSETXATTR,
+        SYS_REMOVEXATTR, SYS_SETXATTR,
     };
-    let [a0, a1, a2, a3, a4, a5] = args;
+    let [a0, a1, a2, a3, _a4, _a5] = args;
+    let pwm = crate::functions::fs::subject::current_raw();
 
     Some(match num {
         // 扩展属性 (B09-17: EG_SETXATTR 890 → SYS_SETXATTR 188, Linux 编号空间归位)
@@ -626,22 +651,72 @@ fn dispatch_fs_xattr_snapshot(num: u64, args: [u64; 6]) -> Option<i64> {
             a1,
             a2,
             crate::functions::intcast::usize_from_u64(a3),
-            a5,
+            pwm,
         )),
         SYS_GETXATTR => as_ret(crate::functions::fs::xattr::getxattr_syscall(
             a0,
             a1,
             a2,
             crate::functions::intcast::usize_from_u64(a3),
-            a5,
+            pwm,
         )),
         SYS_LISTXATTR => as_ret(crate::functions::fs::xattr::listxattr_syscall(
             a0,
             a1,
             crate::functions::intcast::usize_from_u64(a2),
-            a4,
+            pwm,
         )),
-        SYS_REMOVEXATTR => as_ret(crate::functions::fs::xattr::removexattr_syscall(a0, a1, a4)),
+        SYS_REMOVEXATTR => as_ret(crate::functions::fs::xattr::removexattr_syscall(
+            a0, a1, pwm,
+        )),
+        SYS_LSETXATTR => as_ret(crate::functions::fs::xattr::lsetxattr_syscall(
+            a0,
+            a1,
+            a2,
+            crate::functions::intcast::usize_from_u64(a3),
+            pwm,
+        )),
+        SYS_LGETXATTR => as_ret(crate::functions::fs::xattr::lgetxattr_syscall(
+            a0,
+            a1,
+            a2,
+            crate::functions::intcast::usize_from_u64(a3),
+            pwm,
+        )),
+        SYS_LLISTXATTR => as_ret(crate::functions::fs::xattr::llistxattr_syscall(
+            a0,
+            a1,
+            crate::functions::intcast::usize_from_u64(a2),
+            pwm,
+        )),
+        SYS_LREMOVEXATTR => as_ret(crate::functions::fs::xattr::lremovexattr_syscall(
+            a0, a1, pwm,
+        )),
+        SYS_FSETXATTR => as_ret(crate::functions::fs::xattr::fsetxattr_syscall(
+            crate::functions::intcast::low_i32_from_u64(a0),
+            a1,
+            a2,
+            crate::functions::intcast::usize_from_u64(a3),
+            pwm,
+        )),
+        SYS_FGETXATTR => as_ret(crate::functions::fs::xattr::fgetxattr_syscall(
+            crate::functions::intcast::low_i32_from_u64(a0),
+            a1,
+            a2,
+            crate::functions::intcast::usize_from_u64(a3),
+            pwm,
+        )),
+        SYS_FLISTXATTR => as_ret(crate::functions::fs::xattr::flistxattr_syscall(
+            crate::functions::intcast::low_i32_from_u64(a0),
+            a1,
+            crate::functions::intcast::usize_from_u64(a2),
+            pwm,
+        )),
+        SYS_FREMOVEXATTR => as_ret(crate::functions::fs::xattr::fremovexattr_syscall(
+            crate::functions::intcast::low_i32_from_u64(a0),
+            a1,
+            pwm,
+        )),
 
         _ => return None,
     })

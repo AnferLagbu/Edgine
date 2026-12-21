@@ -9,7 +9,7 @@
 use super::KernelError;
 use super::api::{ptr_to_str, split_parent_name, with_cstr};
 use super::vfs_manager::VFS_MANAGER;
-use super::vfs_types::{SubjectId, VFS_MAX_PATH, VfsStat};
+use super::vfs_types::{SubjectId, VFS_MAX_PATH, VfsFileType, VfsStat};
 use crate::privileged::userptr::{UserReadPtr, UserWritePtr};
 
 // ============================================================================
@@ -112,6 +112,47 @@ pub extern "C" fn vfs_mkdir_internal(path: *const u8, pwm: u64) -> i32 {
     })
 }
 
+/// `mknod` / `mknodat` 核心 — 在父目录下创建常规文件或 FIFO 标记节点.
+///
+/// `file_type` 只接受 `File` 与 `Fifo`；设备节点/Socket 返回 `NotSupported`.
+/// 创建权限位沿用文件系统默认值（与 `mkdir` 的 mode 处理一致）。
+///
+/// # Errors
+/// 路径解析失败 `FileNotFound`; 挂载点无后端 `NotSupported`; 其余按后端错误返回.
+pub(crate) fn vfs_mknod_core_result(
+    path: *const u8,
+    file_type: VfsFileType,
+    pwm: u64,
+) -> Result<(), KernelError> {
+    if !matches!(file_type, VfsFileType::File | VfsFileType::Fifo) {
+        return Err(KernelError::NotSupported);
+    }
+    let path = ptr_to_str(path);
+    let mut pbuf = [0u8; VFS_MAX_PATH];
+    let path = VFS_MANAGER
+        .resolve_user_path(path, &mut pbuf)
+        .ok_or(KernelError::FileNotFound)?;
+    let (mount_idx, _fs_type, fs_opt) = VFS_MANAGER
+        .resolve_mount_fs(path)
+        .ok_or(KernelError::FileNotFound)?;
+    let rel_path = VFS_MANAGER.get_relative_path(path, mount_idx);
+    let (parent_path, name) = split_parent_name(rel_path);
+    if name.is_empty() {
+        return Err(KernelError::InvalidArgument);
+    }
+    let fs = fs_opt.ok_or(KernelError::NotSupported)?;
+    fs.fs_mknod(parent_path, name, file_type, SubjectId::new(pwm))?;
+    if let Some(parent_ino) = fs.fs_resolve_path(parent_path) {
+        super::inotify::inotify_notify(
+            parent_ino,
+            super::inotify::IN_CREATE,
+            name,
+            file_type == VfsFileType::Fifo,
+        );
+    }
+    Ok(())
+}
+
 /// 删除空目录 — VFS 核心实现.
 ///
 /// 成功返回 0, 失败返回 `-1`.
@@ -171,6 +212,43 @@ pub(crate) fn vfs_stat_core_result(
         stat.gid = stat.uid;
     }
     Ok(stat)
+}
+
+/// `statfs` 核心 — 按路径取挂载文件系统统计, 不写用户内存.
+///
+/// # Errors
+/// 路径无法解析返回 `FileNotFound`; 挂载点无文件系统返回 `NotSupported`;
+/// 后端统计失败按原 `KernelError` 返回.
+pub(crate) fn vfs_statfs_core_result(
+    path: *const u8,
+    _pwm: u64,
+) -> Result<super::VfsStatFs, super::KernelError> {
+    let path = ptr_to_str(path);
+    let mut pbuf = [0u8; VFS_MAX_PATH];
+    let path = VFS_MANAGER
+        .resolve_user_path(path, &mut pbuf)
+        .ok_or(super::KernelError::FileNotFound)?;
+    let (mount_idx, _fs_type, fs_opt) = VFS_MANAGER
+        .resolve_mount_fs(path)
+        .ok_or(super::KernelError::FileNotFound)?;
+    let rel_path = VFS_MANAGER.get_relative_path(path, mount_idx);
+    // 只验证路径落在一个已挂载后端上；统计由后端提供。
+    let _ = rel_path;
+    fs_opt.ok_or(super::KernelError::NotSupported)?.fs_statfs()
+}
+
+/// 安全包装: 按路径取文件系统统计.
+///
+/// # Errors
+/// 空指针/路径解析失败/后端失败按 `KernelError` 返回.
+pub fn vfs_statfs_result_safe(
+    path: *const u8,
+    pwm: u64,
+) -> Result<super::VfsStatFs, super::KernelError> {
+    if path.is_null() {
+        return Err(super::KernelError::FileNotFound);
+    }
+    vfs_statfs_core_result(path, pwm)
 }
 
 /// 兼容内核内部只需要 `Option` 的调用方；错误码版本见

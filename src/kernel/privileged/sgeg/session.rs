@@ -577,3 +577,91 @@ pub fn try_setregid(target_rgid: u32, egid_arg: u32) -> bool {
         true
     })
 }
+
+/// POSIX `setresuid` 语义: 原子设置 real/effective/saved uid.
+///
+/// 参数 `u32::MAX` 表示保持对应槽位不变。非特权调用要求每个新值都属于
+/// 当前 `{ruid, euid, saved_euid}` 集合；任一真实/有效 uid 发生变化时,
+/// 保存 uid 同步更新为新 euid（Linux 语义）.
+#[must_use]
+pub fn try_setresuid(ruid_arg: u32, euid_arg: u32, suid_arg: u32) -> bool {
+    let Some(ctx) = read_current_ctx() else {
+        return false;
+    };
+    let actor = ctx.session_pwm.as_u64();
+    let orig = [ctx.cached_uid, ctx.euid, ctx.saved_euid];
+    let mut next = orig;
+    for (slot, arg) in next.iter_mut().zip([ruid_arg, euid_arg, suid_arg]) {
+        if arg != u32::MAX {
+            *slot = arg;
+        }
+    }
+    if next == orig {
+        return true;
+    }
+
+    let table = identity::get_table();
+    let privileged = next.iter().any(|&uid| {
+        table
+            .find_by_uid(uid)
+            .is_some_and(|e| super::engine::check_privilege(e.get_pwm().0, actor))
+    });
+    if !privileged && !next.iter().all(|v| orig.contains(v)) {
+        return false;
+    }
+
+    let saved = if ruid_arg != u32::MAX || euid_arg != u32::MAX {
+        next[1]
+    } else {
+        next[2]
+    };
+    try_with_current_ctx(false, |ctx| {
+        ctx.cached_uid = next[0];
+        ctx.euid = next[1];
+        ctx.saved_euid = saved;
+        true
+    })
+}
+
+/// POSIX `setresgid` 语义: 原子设置 real/effective/saved gid.
+///
+/// 权限与保存规则同 [`try_setresuid`].
+#[must_use]
+pub fn try_setresgid(rgid_arg: u32, egid_arg: u32, sgid_arg: u32) -> bool {
+    let Some(ctx) = read_current_ctx() else {
+        return false;
+    };
+    let actor = ctx.session_pwm.as_u64();
+    let orig = [ctx.cached_gid, ctx.egid, ctx.saved_egid];
+    let mut next = orig;
+    for (slot, arg) in next.iter_mut().zip([rgid_arg, egid_arg, sgid_arg]) {
+        if arg != u32::MAX {
+            *slot = arg;
+        }
+    }
+    if next == orig {
+        return true;
+    }
+
+    let table = identity::get_table();
+    let privileged = next.iter().any(|&gid| {
+        table
+            .find_by_gid(gid)
+            .is_some_and(|e| super::engine::check_privilege(e.get_pwm().0, actor))
+    });
+    if !privileged && !next.iter().all(|v| orig.contains(v)) {
+        return false;
+    }
+
+    let saved = if rgid_arg != u32::MAX || egid_arg != u32::MAX {
+        next[1]
+    } else {
+        next[2]
+    };
+    try_with_current_ctx(false, |ctx| {
+        ctx.cached_gid = next[0];
+        ctx.egid = next[1];
+        ctx.saved_egid = saved;
+        true
+    })
+}

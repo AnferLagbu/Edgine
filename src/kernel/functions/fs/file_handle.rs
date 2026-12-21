@@ -198,6 +198,7 @@ pub fn open_by_handle_at_syscall(
         pwm,
         false,
         super::open_guard::OpenSource::Handle,
+        None,
     )
     .map_err(|e| Errno::from_ret(i64::from(e.as_i32())))?;
 

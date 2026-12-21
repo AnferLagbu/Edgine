@@ -6,7 +6,7 @@
 use super::read::ExfatFs;
 use crate::functions::fs::KernelError;
 use crate::functions::fs::vfs_types::{
-    FileSystem, KernelResult, SubjectId, VfsDirEntry, VfsSeekWhence, VfsStat,
+    FileSystem, KernelResult, SubjectId, VfsDirEntry, VfsSeekWhence, VfsStat, VfsStatFs,
 };
 use crate::privileged::sync::IrqSpinLock as Mutex;
 
@@ -231,6 +231,16 @@ impl FileSystem for ExfatFileSystem {
             },
             sensitivity: 0,
         })
+    }
+
+    fn fs_statfs(&self) -> KernelResult<VfsStatFs> {
+        let fs_guard = EXFAT_FS.lock();
+        let fs = fs_guard.as_ref().ok_or(KernelError::NotInitialized)?;
+        let sb = &fs.super_block;
+        let cluster_size = sb.bytes_per_sector() * sb.sectors_per_cluster();
+        let total = u64::from(sb.cluster_count);
+        let free = crate::functions::fs::exfat::alloc::count_free_clusters(fs.device_idx, sb);
+        Ok(VfsStatFs::new(0x2011_BAB0, cluster_size, total, free, 0, 0))
     }
 
     fn fs_chmod(&self, _rel_path: &str, _mode: u16, _subject: SubjectId) -> KernelResult<()> {

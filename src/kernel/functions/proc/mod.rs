@@ -53,6 +53,7 @@ pub mod session;
 /// D7: Shadow Stack (CET) 安全封装
 pub mod shadow_stack;
 pub mod signal;
+pub mod signal_wait;
 /// 系统信息策略 — getrusage / sysinfo / getrlimit / hostname / boot_check
 pub mod sysinfo;
 pub mod table;

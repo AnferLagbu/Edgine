@@ -131,11 +131,6 @@ pub const SYS_DUP: u64 = edgine_abi::linux_syscall::SYS_DUP;
 #[cfg(target_arch = "x86_64")]
 pub const SYS_DUP2: u64 = edgine_abi::linux_syscall::x86_64::SYS_DUP2;
 
-// 进程优先级
-/// `SYS_NICE` — 调整进程静态优先级
-#[cfg(target_arch = "x86_64")]
-pub const SYS_NICE: u64 = edgine_abi::linux_syscall::x86_64::SYS_NICE;
-
 // 暂停
 /// `SYS_NANOSLEEP` — 高精度休眠
 pub const SYS_NANOSLEEP: u64 = edgine_abi::linux_syscall::SYS_NANOSLEEP;
@@ -1353,13 +1348,6 @@ const _: () = {
     }
 };
 
-// B09-17 (2026-09-14): privileged dispatch 回退层引用的 Linux 编号
-/// `SYS_TCGETPGRP` — 获取终端前台进程组
-#[cfg(target_arch = "x86_64")]
-pub const SYS_TCGETPGRP: u64 = edgine_abi::linux_syscall::x86_64::SYS_TCGETPGRP;
-/// `SYS_TCSETPGRP` — 设置终端前台进程组
-#[cfg(target_arch = "x86_64")]
-pub const SYS_TCSETPGRP: u64 = edgine_abi::linux_syscall::x86_64::SYS_TCSETPGRP;
 /// `SYS_SETRLIMIT` — 设置资源限制
 pub const SYS_SETRLIMIT: u64 = edgine_abi::linux_syscall::SYS_SETRLIMIT;
 /// `SYS_KEXEC_LOAD` — 加载 kexec 内核映像
@@ -1378,6 +1366,60 @@ pub const SYS_IO_URING_SETUP: u64 = edgine_abi::linux_syscall::SYS_IO_URING_SETU
 pub const SYS_IO_URING_ENTER: u64 = edgine_abi::linux_syscall::SYS_IO_URING_ENTER;
 /// `SYS_IO_URING_REGISTER` — 注册 `io_uring` 缓冲区或文件
 pub const SYS_IO_URING_REGISTER: u64 = edgine_abi::linux_syscall::SYS_IO_URING_REGISTER;
+
+// 基础 POSIX 缺口补齐（双架构公共号；x86_64 独有号带 cfg）
+/// `SYS_STATFS` — 按路径获取文件系统统计
+pub const SYS_STATFS: u64 = edgine_abi::linux_syscall::SYS_STATFS;
+/// `SYS_FSTATFS` — 按文件描述符获取文件系统统计
+pub const SYS_FSTATFS: u64 = edgine_abi::linux_syscall::SYS_FSTATFS;
+/// `SYS_FCHDIR` — 按目录文件描述符切换工作目录
+pub const SYS_FCHDIR: u64 = edgine_abi::linux_syscall::SYS_FCHDIR;
+/// `SYS_MKNODAT` — 在目录下创建设备/FIFO/普通节点
+pub const SYS_MKNODAT: u64 = edgine_abi::linux_syscall::SYS_MKNODAT;
+/// `SYS_MKNOD` — 创建设备/FIFO/普通节点
+#[cfg(target_arch = "x86_64")]
+pub const SYS_MKNOD: u64 = edgine_abi::linux_syscall::x86_64::SYS_MKNOD;
+/// `SYS_GETGROUPS` — 读取附加组列表
+pub const SYS_GETGROUPS: u64 = edgine_abi::linux_syscall::SYS_GETGROUPS;
+/// `SYS_SETGROUPS` — 设置附加组列表
+pub const SYS_SETGROUPS: u64 = edgine_abi::linux_syscall::SYS_SETGROUPS;
+/// `SYS_GETRESUID` — 读取 real/effective/saved UID
+pub const SYS_GETRESUID: u64 = edgine_abi::linux_syscall::SYS_GETRESUID;
+/// `SYS_SETRESUID` — 设置 real/effective/saved UID
+pub const SYS_SETRESUID: u64 = edgine_abi::linux_syscall::SYS_SETRESUID;
+/// `SYS_GETRESGID` — 读取 real/effective/saved GID
+pub const SYS_GETRESGID: u64 = edgine_abi::linux_syscall::SYS_GETRESGID;
+/// `SYS_SETRESGID` — 设置 real/effective/saved GID
+pub const SYS_SETRESGID: u64 = edgine_abi::linux_syscall::SYS_SETRESGID;
+/// `SYS_RT_SIGSUSPEND` — 临时替换屏蔽字并等待信号
+pub const SYS_RT_SIGSUSPEND: u64 = edgine_abi::linux_syscall::SYS_RT_SIGSUSPEND;
+/// `SYS_RT_SIGPENDING` — 读取被屏蔽且待处理的信号集
+pub const SYS_RT_SIGPENDING: u64 = edgine_abi::linux_syscall::SYS_RT_SIGPENDING;
+/// `SYS_RT_SIGTIMEDWAIT` — 等待并消费信号集内的信号
+pub const SYS_RT_SIGTIMEDWAIT: u64 = edgine_abi::linux_syscall::SYS_RT_SIGTIMEDWAIT;
+/// `SYS_RT_SIGQUEUEINFO` — 向进程发送携带 siginfo 的信号
+pub const SYS_RT_SIGQUEUEINFO: u64 = edgine_abi::linux_syscall::SYS_RT_SIGQUEUEINFO;
+/// `SYS_RT_TGSIGQUEUEINFO` — 向线程发送携带 siginfo 的信号
+pub const SYS_RT_TGSIGQUEUEINFO: u64 = edgine_abi::linux_syscall::SYS_RT_TGSIGQUEUEINFO;
+/// `SYS_PAUSE` — 挂起直到信号到达
+#[cfg(target_arch = "x86_64")]
+pub const SYS_PAUSE: u64 = edgine_abi::linux_syscall::x86_64::SYS_PAUSE;
+/// `SYS_LSETXATTR` — 设置符号链接自身的 xattr
+pub const SYS_LSETXATTR: u64 = edgine_abi::linux_syscall::SYS_LSETXATTR;
+/// `SYS_FSETXATTR` — 按 fd 设置 xattr
+pub const SYS_FSETXATTR: u64 = edgine_abi::linux_syscall::SYS_FSETXATTR;
+/// `SYS_LGETXATTR` — 读取符号链接自身的 xattr
+pub const SYS_LGETXATTR: u64 = edgine_abi::linux_syscall::SYS_LGETXATTR;
+/// `SYS_FGETXATTR` — 按 fd 读取 xattr
+pub const SYS_FGETXATTR: u64 = edgine_abi::linux_syscall::SYS_FGETXATTR;
+/// `SYS_LLISTXATTR` — 列出符号链接自身的 xattr
+pub const SYS_LLISTXATTR: u64 = edgine_abi::linux_syscall::SYS_LLISTXATTR;
+/// `SYS_FLISTXATTR` — 按 fd 列出 xattr
+pub const SYS_FLISTXATTR: u64 = edgine_abi::linux_syscall::SYS_FLISTXATTR;
+/// `SYS_LREMOVEXATTR` — 删除符号链接自身的 xattr
+pub const SYS_LREMOVEXATTR: u64 = edgine_abi::linux_syscall::SYS_LREMOVEXATTR;
+/// `SYS_FREMOVEXATTR` — 按 fd 删除 xattr
+pub const SYS_FREMOVEXATTR: u64 = edgine_abi::linux_syscall::SYS_FREMOVEXATTR;
 
 #[cfg(test)]
 mod ns4_tests {

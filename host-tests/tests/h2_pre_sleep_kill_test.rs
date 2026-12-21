@@ -126,7 +126,7 @@ fn synthetic_fixed_shape_passes() {
     let fixed = squash(
         "{ if pid == 0 { return; } \
           let k = PROCESS_TABLE.with_process(pid, |p| { \
-              p.signal_pending_get() & (1u64 << super::signal::SIGKILL) != 0 \
+              p.signal_pending_get() & (1u64 << (super::signal::SIGKILL - 1)) != 0 \
                   && p.group().exit_requested() }).unwrap_or(false); \
           if k { process_exit(0x97f); } \
           Scheduler::schedule(); \
@@ -149,7 +149,7 @@ fn negative_pre_fix_post_only_fails() {
         "{ if pid == 0 { return; } \
           Scheduler::schedule(); \
           let k = PROCESS_TABLE.with_process(pid, |p| { \
-              p.signal_pending_get() & (1u64 << super::signal::SIGKILL) != 0 \
+              p.signal_pending_get() & (1u64 << (super::signal::SIGKILL - 1)) != 0 \
                   && p.group().exit_requested() }).unwrap_or(false); \
           if k { process_exit(0x97f); } }",
     );
@@ -173,7 +173,7 @@ fn negative_check_without_exit_fails() {
     // 有检查但不退出 (只 schedule), 不满足"命中即退出"形态.
     let no_exit = squash(
         "{ let k = PROCESS_TABLE.with_process(pid, |p| { \
-              p.signal_pending_get() & (1u64 << super::signal::SIGKILL) != 0 \
+              p.signal_pending_get() & (1u64 << (super::signal::SIGKILL - 1)) != 0 \
                   && p.group().exit_requested() }).unwrap_or(false); \
           let _ = k; Scheduler::schedule(); }",
     );

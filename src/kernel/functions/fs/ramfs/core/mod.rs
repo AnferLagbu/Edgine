@@ -19,6 +19,7 @@
 pub mod ramfs_data;
 pub mod ramfs_node;
 
+use core::sync::atomic::Ordering;
 pub use ramfs_data::*;
 pub use ramfs_node::*;
 
@@ -27,7 +28,7 @@ use crate::functions::fs::backend_trait::current_fs_backend;
 use crate::functions::fs::inode::Inode;
 use crate::functions::fs::{
     FileSystem, KernelResult, SubjectId, VFS_MAX_NAME, VfsDirEntry, VfsFileType, VfsOpenFlags,
-    VfsSeekWhence, VfsStat,
+    VfsSeekWhence, VfsStat, VfsStatFs,
 };
 use crate::privileged::sync::IrqSpinLock as Mutex;
 
@@ -208,6 +209,39 @@ impl FileSystem for RamFsFileSystem {
             }
             None => Err(KernelError::FileNotFound),
         }
+    }
+
+    fn fs_statfs(&self) -> KernelResult<VfsStatFs> {
+        let ramfs = RAMFS_DATA.lock();
+        let total_blocks = crate::functions::intcast::u64_from_usize(RAMFS_MAX_BLOCKS);
+        let free_blocks = u64::from(ramfs.free_blocks.load(Ordering::Acquire));
+        let total_nodes = crate::functions::intcast::u64_from_usize(RAMFS_MAX_NODES);
+        let free_nodes = u64::from(ramfs.free_nodes.load(Ordering::Acquire));
+        Ok(VfsStatFs::new(
+            0x8584_58f6,
+            crate::functions::intcast::low_u32_from_usize(RAMFS_BLOCK_SIZE),
+            total_blocks,
+            free_blocks,
+            total_nodes,
+            free_nodes,
+        ))
+    }
+
+    fn fs_mknod(
+        &self,
+        parent_path: &str,
+        name: &str,
+        file_type: VfsFileType,
+        subject: SubjectId,
+    ) -> KernelResult<()> {
+        if !matches!(file_type, VfsFileType::File | VfsFileType::Fifo) {
+            return Err(KernelError::NotSupported);
+        }
+        let mut ramfs = RAMFS_DATA.lock();
+        ramfs
+            .create_node(parent_path, name, subject.raw(), file_type)
+            .map(|_| ())
+            .ok_or(KernelError::InvalidArgument)
     }
 
     fn fs_chmod(&self, rel_path: &str, mode: u16, subject: SubjectId) -> KernelResult<()> {

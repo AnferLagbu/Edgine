@@ -241,6 +241,81 @@ pub struct VfsStat {
     pub sensitivity: u8,
 }
 
+/// 文件系统统计 (`statfs` / `fstatfs` 内核侧视图).
+///
+/// 字段口径对齐 Linux 64 位 `struct statfs`；各后端按自身容量/节点表填值,
+/// 无法精确统计的字段退化为 0 而不是伪造容量.
+#[derive(Debug, Clone, Copy)]
+pub struct VfsStatFs {
+    /// 文件系统类型魔数 (`f_type`)
+    pub magic: i64,
+    /// 最优传输块大小 (`f_bsize`)
+    pub block_size: u32,
+    /// 总块数 (`f_blocks`)
+    pub total_blocks: u64,
+    /// 空闲块数 (`f_bfree`)
+    pub free_blocks: u64,
+    /// 非特权用户可用块数 (`f_bavail`)
+    pub avail_blocks: u64,
+    /// 总节点数 (`f_files`)
+    pub total_nodes: u64,
+    /// 空闲节点数 (`f_ffree`)
+    pub free_nodes: u64,
+    /// 文件系统标识 (`f_fsid`, 低/高 32 位)
+    pub fsid: u64,
+    /// 最大文件名长度 (`f_namelen`)
+    pub name_max: u32,
+    /// 最小分配单元 (`f_frsize`)
+    pub fragment_size: u32,
+    /// 挂载标志 (`f_flags`, Linux `ST_*`)
+    pub flags: u64,
+}
+
+impl Default for VfsStatFs {
+    fn default() -> Self {
+        Self {
+            magic: 0,
+            block_size: 4096,
+            total_blocks: 0,
+            free_blocks: 0,
+            avail_blocks: 0,
+            total_nodes: 0,
+            free_nodes: 0,
+            fsid: 0,
+            name_max: 255,
+            fragment_size: 4096,
+            flags: 0,
+        }
+    }
+}
+
+impl VfsStatFs {
+    /// 由总/空闲块与节点数构造统计, `avail_blocks` 默认等于 `free_blocks`.
+    #[must_use]
+    pub const fn new(
+        magic: i64,
+        block_size: u32,
+        total_blocks: u64,
+        free_blocks: u64,
+        total_nodes: u64,
+        free_nodes: u64,
+    ) -> Self {
+        Self {
+            magic,
+            block_size,
+            total_blocks,
+            free_blocks,
+            avail_blocks: free_blocks,
+            total_nodes,
+            free_nodes,
+            fsid: 0,
+            name_max: 255,
+            fragment_size: block_size,
+            flags: 0,
+        }
+    }
+}
+
 impl Default for VfsStat {
     fn default() -> Self {
         Self {
@@ -417,6 +492,34 @@ pub trait FileSystem: Send + Sync {
     /// # Errors
     /// 当路径不存在或底层元数据读取失败时返回 `KernelError`.
     fn fs_stat(&self, rel_path: &str, subject: SubjectId) -> KernelResult<VfsStat>;
+    /// 在已有父目录下创建特殊节点 (`mknod` / `mknodat`).
+    ///
+    /// 默认不支持；当前仅普通文件 (`File`) 与命名管道节点 (`Fifo`) 在
+    /// `RamFS` 落地，设备节点/CREATE 参数返回 `NotSupported`.
+    ///
+    /// # Errors
+    /// 父目录不存在/不是目录/已存在/无权限/不支持的类型按对应错误返回.
+    fn fs_mknod(
+        &self,
+        _parent_path: &str,
+        _name: &str,
+        _file_type: VfsFileType,
+        _subject: SubjectId,
+    ) -> KernelResult<()> {
+        Err(KernelError::NotSupported)
+    }
+
+    /// 获取文件系统统计 (`statfs` / `fstatfs`).
+    ///
+    /// 默认实现返回零用量骨架 (`block_size=4096`, `name_max=255`), 保证未
+    /// 单独统计容量的后端也能让 `statvfs`/`df` 正常完成系统调用; 有真实容量
+    /// 或节点账的后端应覆盖本方法.
+    ///
+    /// # Errors
+    /// 后端统计失败时返回对应 `KernelError`.
+    fn fs_statfs(&self) -> KernelResult<VfsStatFs> {
+        Ok(VfsStatFs::default())
+    }
     /// 修改文件权限
     ///
     /// # Errors
@@ -700,6 +803,17 @@ impl OpenFile {
         Self::from_file(Arc::new(RegularFile::new(inode, pwm)), flags, pwm)
     }
 
+    /// 创建带打开路径快照的 `OpenFile`（路径打开路径使用）.
+    pub fn new_at_path(
+        inode: Arc<dyn Inode>,
+        flags: u32,
+        pwm: u64,
+        open_path: alloc::string::String,
+    ) -> Self {
+        let file = Arc::new(RegularFile::new_at_path(inode, pwm, Some(open_path)));
+        Self::from_file(file, flags, pwm)
+    }
+
     /// 以统一 `File` 对象构造 `OpenFile` (对象类型由 `file_type()` 派生).
     pub fn from_file(file: Arc<dyn File>, flags: u32, pwm: u64) -> Self {
         let file_type = file.file_type().as_u8();
@@ -715,6 +829,12 @@ impl OpenFile {
             pipe_is_read: false,
             nonblock: AtomicBool::new(false),
         }
+    }
+
+    /// 打开时的视图路径快照 (`fchdir` 用).
+    #[must_use]
+    pub fn open_path(&self) -> Option<&str> {
+        self.file.open_path()
     }
 
     /// 创建匿名文件 `OpenFile` (memfd 用)

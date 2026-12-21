@@ -137,3 +137,48 @@ pub fn read_cluster(
 
     Ok(())
 }
+
+/// 统计 FAT 中空闲簇数量（仅供 statfs 使用）.
+///
+/// 读取失败时返回已统计到的数量，不把磁盘错误伪装成 0 以外的失败码。
+#[must_use]
+pub fn count_free_clusters(device_idx: u8, super_block: &ExfatSuperBlock) -> u64 {
+    let bytes_per_sector = super_block.bytes_per_sector();
+    if bytes_per_sector == 0 {
+        return 0;
+    }
+    let entries_per_sector = bytes_per_sector / 4;
+    let mut free = 0u64;
+    let total_clusters = super_block.cluster_count;
+    let mut cluster = 2u32;
+    while cluster < total_clusters + 2 {
+        let fat_sector = super_block.fat_offset + (cluster * 4) / bytes_per_sector;
+        let mut sector_data = vec![0u8; bytes_per_sector as usize];
+        if egdf_blk_read_sectors(device_idx, u64::from(fat_sector), 1, &mut sector_data).is_err() {
+            return free;
+        }
+        let start_entry = (cluster * 4) % bytes_per_sector / 4;
+        let limit = entries_per_sector.min(total_clusters + 2 - cluster);
+        let mut i = start_entry;
+        while i < entries_per_sector && i < start_entry + limit {
+            let off = (i * 4) as usize;
+            if u32::from_le_bytes([
+                sector_data[off],
+                sector_data[off + 1],
+                sector_data[off + 2],
+                sector_data[off + 3],
+            ]) == 0
+            {
+                free += 1;
+            }
+            i += 1;
+        }
+        // 本轮处理的条目数 = min(entries_per_sector - start_entry, 剩余簇数)
+        let processed = limit.min(entries_per_sector.saturating_sub(start_entry));
+        if processed == 0 {
+            break;
+        }
+        cluster += processed;
+    }
+    free
+}

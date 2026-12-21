@@ -603,6 +603,32 @@ impl Default for Scheduler {
     }
 }
 
+/// 沿父链查找最近的 `PR_SET_CHILD_SUBREAPER` 祖先；未找到回落 init(1).
+fn find_subreaper_ancestor(start_tgid: u32) -> u32 {
+    let mut tgid = start_tgid;
+    for _ in 0..64 {
+        if tgid == 0 {
+            return 1;
+        }
+        if tgid == 1 {
+            return 1;
+        }
+        let Some((is_reaper, parent)) = PROCESS_TABLE.with_process(tgid, |p| {
+            (
+                p.child_subreaper.load(Ordering::Acquire),
+                p.group().parent(),
+            )
+        }) else {
+            return 1;
+        };
+        if is_reaper {
+            return tgid;
+        }
+        tgid = parent;
+    }
+    1
+}
+
 impl Scheduler {
     /// 创建未初始化的全局调度器 (const 上下文可用, 供静态初始化)
     #[must_use]
@@ -2746,12 +2772,24 @@ impl Scheduler {
                 let children: alloc::vec::Vec<Pid> = PROCESS_TABLE
                     .with_process(pid, |proc| proc.group().children())
                     .unwrap_or_default();
+                // pdeathsig: 父线程组退出时向每个子线程组投递其配置的信号.
+                let reaper = find_subreaper_ancestor(parent_tgid);
                 for child_tgid in children {
+                    let death_sig = PROCESS_TABLE
+                        .with_process(child_tgid, |c| c.pdeathsig.load(Ordering::Acquire))
+                        .unwrap_or(0);
+                    if (1..=63).contains(&death_sig) {
+                        let _ = super::signal::do_signal_send_group(
+                            child_tgid,
+                            crate::privileged::glue::low_u8_from_u32(death_sig),
+                        );
+                    }
                     // K-06: 子组已整体退出 → 以组为单位回收全部僵尸 TCB; 未退出
-                    // 或仍有成员退出途中 → 改挂 pid 1, 由 tick / 新父 wait4 收口.
+                    // 或仍有成员退出途中 → 改挂最近存活的 subreaper 祖先，无则 pid 1.
                     // K-04 只回收组长 TCB 会把组内其余线程留成无人认领的僵尸.
                     if !PROCESS_TABLE.reap_zombie_group(child_tgid) {
-                        PROCESS_TABLE.with_process(child_tgid, |child| child.group().set_parent(1));
+                        PROCESS_TABLE
+                            .with_process(child_tgid, |child| child.group().set_parent(reaper));
                     }
                 }
                 let _ = PROCESS_TABLE.with_process(pid, |proc| proc.group().clear_children());
@@ -2783,7 +2821,7 @@ impl Scheduler {
         let kill_requested = Self::current()
             .and_then(|pid| {
                 PROCESS_TABLE.with_process(pid, |p| {
-                    p.signal_pending_get() & (1u64 << super::signal::SIGKILL) != 0
+                    p.signal_pending_get() & (1u64 << (super::signal::SIGKILL - 1)) != 0
                         && (p.group().exit_requested() || p.group().exec_de_thread())
                 })
             })

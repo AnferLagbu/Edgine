@@ -311,6 +311,30 @@ impl crate::functions::fs::FileSystem for EgfsService {
         self.set_times(rel_path, atime, mtime, pwm)
     }
 
+    fn fs_statfs(&self) -> crate::functions::fs::KernelResult<crate::functions::fs::VfsStatFs> {
+        let data = self.data();
+        let block_size = data.spa.config.lock().block_size;
+        let bsz = u64::from(block_size.max(1));
+        let (mut total_bytes, mut free_bytes) = (0u64, 0u64);
+        {
+            let metaslabs = data.spa.metaslabs.lock();
+            for ms in metaslabs.iter() {
+                total_bytes = total_bytes
+                    .saturating_add(ms.space.load(core::sync::atomic::Ordering::Acquire));
+                free_bytes = free_bytes
+                    .saturating_add(ms.free_space.load(core::sync::atomic::Ordering::Acquire));
+            }
+        }
+        Ok(crate::functions::fs::VfsStatFs::new(
+            0x4547_4653,
+            block_size,
+            total_bytes / bsz,
+            free_bytes / bsz,
+            0,
+            0,
+        ))
+    }
+
     fn fs_chmod(
         &self,
         rel_path: &str,

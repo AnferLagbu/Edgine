@@ -321,9 +321,16 @@ fn exit_teardown_is_gated_on_last_group_member() {
     );
     assert!(
         has(&body, "if !PROCESS_TABLE.reap_zombie_group(child_tgid) {")
-            && has(&body, "child.group().set_parent(1)")
+            && has(&body, "child.group().set_parent(reaper)")
+            && has(&body, "find_subreaper_ancestor(parent_tgid)")
             && has(&body, "proc.group().clear_children()"),
-        "K-04/K-06: 子组已整体退出则整组回收, 否则改挂 pid 1; 全部处理后清空组子账"
+        "K-04/K-06: 子组已整体退出则整组回收, 否则改挂最近 subreaper (无则 pid 1); 全部处理后清空组子账"
+    );
+    assert!(
+        has(&body, "pdeathsig.load(Ordering::Acquire)")
+            && has(&body, "do_signal_send_group(")
+            && has(&body, "child.group().set_parent(reaper)"),
+        "prctl: 父线程组退出时按子组投递 pdeathsig, 并按 subreaper 重挂"
     );
 
     assert!(

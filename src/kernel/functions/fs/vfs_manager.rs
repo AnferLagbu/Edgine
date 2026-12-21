@@ -303,6 +303,20 @@ impl VfsManager {
         Some((mount_idx, fs_type, fs))
     }
 
+    /// 按挂载槽位取后端 `FileSystem` trait object（`fstatfs` 用）.
+    ///
+    /// 槽位越界、未占用或未绑定 trait object 时返回 `None`.
+    #[must_use]
+    pub fn fs_by_mount_idx(&self, mount_idx: u32) -> Option<&'static dyn FileSystem> {
+        let idx = usize::try_from(mount_idx).ok()?;
+        let mounts = self.mounts.lock();
+        if idx < VFS_MAX_MOUNTS && mounts[idx].used {
+            mounts[idx].get_fs()
+        } else {
+            None
+        }
+    }
+
     /// 挂载文件系统到指定路径.
     ///
     /// # Errors

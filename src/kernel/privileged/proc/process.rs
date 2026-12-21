@@ -12,6 +12,7 @@ use crate::privileged::sync::IrqSpinLock as Mutex;
 use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::sync::Arc;
+use alloc::vec::Vec;
 use core::ptr::NonNull;
 use core::sync::atomic::{AtomicBool, AtomicIsize, AtomicPtr, AtomicU32, AtomicU64, Ordering};
 
@@ -154,6 +155,18 @@ pub fn kernel_stack_write_canary(stack_top: u64) {
         }
         core::ptr::write_volatile(canary_ptr, KERNEL_STACK_CANARY);
     }
+}
+/// 挂起的 siginfo 负载（最多 128 字节，布局与 Linux `siginfo_t` 一致）.
+///
+/// 当前进程仍以位图 pending 为主；RT 排队信号在此保存最近一次投递的原始
+/// siginfo，供 `rt_sigtimedwait` 回填 `si_value` 等字段。普通信号可无条目，
+/// 此时由等待方合成 `SI_USER` 通用 siginfo.
+#[derive(Clone, Copy)]
+pub struct QueuedSiginfo {
+    /// 信号编号（1..=63）.
+    pub signo: u8,
+    /// 用户传入或内核合成的 128 字节 siginfo 原始负载.
+    pub raw: [u8; 128],
 }
 
 /// 进程控制块 (PCB) — 保存标识、状态、调度信息、地址空间与资源统计等运行时状态。
@@ -466,6 +479,24 @@ pub struct Process {
 
     /// robust list 头结构长度 (字节, 合法值 24)
     pub robust_len: AtomicU32,
+
+    /// POSIX 附加组列表（`getgroups` / `setgroups`）.
+    ///
+    /// 与 primary gid (`session.cached_gid/egid`) 分离；fork 时复制，exec 保留.
+    pub supplementary_groups: Mutex<Vec<u32>>,
+
+    /// `prctl(PR_SET_PDEATHSIG)` 设置的父退出信号（0 表示关闭）.
+    pub pdeathsig: AtomicU32,
+    /// `prctl(PR_SET_DUMPABLE)` 状态（默认 1；当前只做可观测/继承，不改变 core 采集）.
+    pub dumpable: AtomicU32,
+    /// `prctl(PR_SET_CHILD_SUBREAPER)` 标志（默认 false）.
+    pub child_subreaper: AtomicBool,
+    /// `prctl(PR_SET_TIMERSLACK)` 纳秒值（Linux 默认 50000ns）.
+    pub timerslack_ns: AtomicU64,
+    /// 当前线程正在 `rt_sigtimedwait` 等待的信号集；发送侧据此唤醒被屏蔽等待者.
+    pub sigwait_mask: AtomicU64,
+    /// 挂起信号的 siginfo 队列（`rt_sigqueueinfo` / `rt_tgsigqueueinfo` 写入）.
+    pub pending_siginfo: Mutex<Vec<QueuedSiginfo>>,
 }
 
 // ✅ P0-5 修复: 添加详细的安全性不变性注释
@@ -606,6 +637,13 @@ impl Process {
             clear_child_tid: AtomicU64::new(0),
             robust_head: AtomicU64::new(0),
             robust_len: AtomicU32::new(0),
+            supplementary_groups: Mutex::new(Vec::new()),
+            pdeathsig: AtomicU32::new(0),
+            dumpable: AtomicU32::new(1),
+            child_subreaper: AtomicBool::new(false),
+            timerslack_ns: AtomicU64::new(50_000),
+            sigwait_mask: AtomicU64::new(0),
+            pending_siginfo: Mutex::new(Vec::new()),
         }
     }
 
@@ -983,8 +1021,10 @@ impl Process {
 
     /// 置位指定信号的待处理位.
     pub fn signal_pending_set(&self, sig: u32) {
-        self.pending_signals
-            .fetch_or(1u64 << sig, Ordering::Release);
+        if (1..=63).contains(&sig) {
+            self.pending_signals
+                .fetch_or(1u64 << (sig - 1), Ordering::Release);
+        }
     }
 
     /// 读取待处理信号位图.

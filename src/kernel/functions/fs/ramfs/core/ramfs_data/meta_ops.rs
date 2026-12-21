@@ -282,6 +282,17 @@ impl RamFsData {
 
     /// 在父目录下创建普通文件; 已存在或父目录无效时返回 `None`
     pub fn create_file(&mut self, parent_path: &str, name: &str, pwm: u64) -> Option<u32> {
+        self.create_node(parent_path, name, pwm, VfsFileType::File)
+    }
+
+    /// 在父目录下创建指定类型的节点（普通文件或 FIFO 标记节点）.
+    pub fn create_node(
+        &mut self,
+        parent_path: &str,
+        name: &str,
+        pwm: u64,
+        file_type: VfsFileType,
+    ) -> Option<u32> {
         if name.is_empty() || name.contains('/') {
             return None;
         }
@@ -323,7 +334,7 @@ impl RamFsData {
             }
         }
 
-        let new_node_id = self.alloc_node(VfsFileType::File as u8, pwm)?;
+        let new_node_id = self.alloc_node(file_type as u8, pwm)?;
 
         let parent_block = self.nodes[parent_num as usize].direct_blocks[0];
         let num_entries = self.nodes[parent_num as usize].size as usize / dirent_size;
@@ -335,7 +346,7 @@ impl RamFsData {
 
         let mut entry = RamFsDirEntry::new();
         entry.node = new_node_id;
-        entry.file_type = VfsFileType::File as u8;
+        entry.file_type = file_type as u8;
         entry.set_name(name);
         Self::write_dirent(&mut self.data_area, offset, &entry);
 

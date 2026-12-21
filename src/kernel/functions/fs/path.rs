@@ -51,6 +51,22 @@ pub fn chdir_syscall(path_ptr: u64) -> Result<usize, Errno> {
     Ok(0)
 }
 
+/// fchdir(fd) — 切换工作目录到目录 fd 打开时的路径.
+///
+/// # Errors
+/// `fd < 0` 返回 `EBADF`; fd 非目录返回 `ENOTDIR`; 没有路径快照
+/// （句柄重开/匿名对象）返回 `ENOTSUP`.
+pub fn fchdir_syscall(fd: i32) -> Result<usize, Errno> {
+    if fd < 0 {
+        return Err(Errno::Ebadf);
+    }
+    let pwm = crate::functions::fs::subject::current_raw();
+    match fw::vfs_fchdir_safe(fd.cast_unsigned(), pwm) {
+        Ok(()) => Ok(0),
+        Err(e) => Err(Errno::from_ret(i64::from(e.as_i32()))),
+    }
+}
+
 // ============================================================================
 // getcwd
 // ============================================================================

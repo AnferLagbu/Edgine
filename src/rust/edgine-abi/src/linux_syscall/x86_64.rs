@@ -97,8 +97,8 @@ pub const SYS_DUP: u64 = 32;
 /// `SYS_DUP2` — Linux `x86_64` 原生系统调用号.
 pub const SYS_DUP2: u64 = 33;
 
-/// `SYS_NICE` — Linux `x86_64` 原生系统调用号.
-pub const SYS_NICE: u64 = 34;
+/// `SYS_PAUSE` — Linux `x86_64` 原生系统调用号.
+pub const SYS_PAUSE: u64 = 34;
 
 /// `SYS_NANOSLEEP` — Linux `x86_64` 原生系统调用号.
 pub const SYS_NANOSLEEP: u64 = 35;
@@ -211,6 +211,9 @@ pub const SYS_GETCWD: u64 = 79;
 /// `SYS_CHDIR` — Linux `x86_64` 原生系统调用号.
 pub const SYS_CHDIR: u64 = 80;
 
+/// `SYS_FCHDIR` — Linux `x86_64` 原生系统调用号.
+pub const SYS_FCHDIR: u64 = 81;
+
 /// `SYS_RENAME` — Linux `x86_64` 原生系统调用号.
 pub const SYS_RENAME: u64 = 82;
 
@@ -298,6 +301,24 @@ pub const SYS_SETREUID: u64 = 113;
 /// `SYS_SETREGID` — Linux `x86_64` 原生系统调用号.
 pub const SYS_SETREGID: u64 = 114;
 
+/// `SYS_GETGROUPS` — Linux `x86_64` 原生系统调用号.
+pub const SYS_GETGROUPS: u64 = 115;
+
+/// `SYS_SETGROUPS` — Linux `x86_64` 原生系统调用号.
+pub const SYS_SETGROUPS: u64 = 116;
+
+/// `SYS_SETRESUID` — Linux `x86_64` 原生系统调用号.
+pub const SYS_SETRESUID: u64 = 117;
+
+/// `SYS_GETRESUID` — Linux `x86_64` 原生系统调用号.
+pub const SYS_GETRESUID: u64 = 118;
+
+/// `SYS_SETRESGID` — Linux `x86_64` 原生系统调用号.
+pub const SYS_SETRESGID: u64 = 119;
+
+/// `SYS_GETRESGID` — Linux `x86_64` 原生系统调用号.
+pub const SYS_GETRESGID: u64 = 120;
+
 /// `SYS_GETPGID` — Linux `x86_64` 原生系统调用号.
 pub const SYS_GETPGID: u64 = 121;
 
@@ -310,14 +331,29 @@ pub const SYS_CAPGET: u64 = 125;
 /// `SYS_CAPSET` — Linux `x86_64` 原生系统调用号.
 pub const SYS_CAPSET: u64 = 126;
 
-/// `SYS_TCGETPGRP` — Linux `x86_64` 原生系统调用号.
-pub const SYS_TCGETPGRP: u64 = 130;
+/// `SYS_RT_SIGPENDING` — Linux `x86_64` 原生系统调用号.
+pub const SYS_RT_SIGPENDING: u64 = 127;
+
+/// `SYS_RT_SIGTIMEDWAIT` — Linux `x86_64` 原生系统调用号.
+pub const SYS_RT_SIGTIMEDWAIT: u64 = 128;
+
+/// `SYS_RT_SIGQUEUEINFO` — Linux `x86_64` 原生系统调用号.
+pub const SYS_RT_SIGQUEUEINFO: u64 = 129;
+
+/// `SYS_RT_SIGSUSPEND` — Linux `x86_64` 原生系统调用号.
+pub const SYS_RT_SIGSUSPEND: u64 = 130;
 
 /// `SYS_SIGALTSTACK` — Linux `x86_64` 原生系统调用号.
 pub const SYS_SIGALTSTACK: u64 = 131;
 
-/// `SYS_TCSETPGRP` — Linux `x86_64` 原生系统调用号.
-pub const SYS_TCSETPGRP: u64 = 133;
+/// `SYS_MKNOD` — Linux `x86_64` 原生系统调用号.
+pub const SYS_MKNOD: u64 = 133;
+
+/// `SYS_STATFS` — Linux `x86_64` 原生系统调用号.
+pub const SYS_STATFS: u64 = 137;
+
+/// `SYS_FSTATFS` — Linux `x86_64` 原生系统调用号.
+pub const SYS_FSTATFS: u64 = 138;
 
 /// `SYS_GETPRIORITY` — Linux `x86_64` 原生系统调用号.
 pub const SYS_GETPRIORITY: u64 = 140;
@@ -388,14 +424,38 @@ pub const SYS_GETTID: u64 = 186;
 /// `SYS_SETXATTR` — Linux `x86_64` 原生系统调用号.
 pub const SYS_SETXATTR: u64 = 188;
 
+/// `SYS_LSETXATTR` — Linux `x86_64` 原生系统调用号.
+pub const SYS_LSETXATTR: u64 = 189;
+
+/// `SYS_FSETXATTR` — Linux `x86_64` 原生系统调用号.
+pub const SYS_FSETXATTR: u64 = 190;
+
 /// `SYS_GETXATTR` — Linux `x86_64` 原生系统调用号.
 pub const SYS_GETXATTR: u64 = 191;
+
+/// `SYS_LGETXATTR` — Linux `x86_64` 原生系统调用号.
+pub const SYS_LGETXATTR: u64 = 192;
+
+/// `SYS_FGETXATTR` — Linux `x86_64` 原生系统调用号.
+pub const SYS_FGETXATTR: u64 = 193;
 
 /// `SYS_LISTXATTR` — Linux `x86_64` 原生系统调用号.
 pub const SYS_LISTXATTR: u64 = 194;
 
+/// `SYS_LLISTXATTR` — Linux `x86_64` 原生系统调用号.
+pub const SYS_LLISTXATTR: u64 = 195;
+
+/// `SYS_FLISTXATTR` — Linux `x86_64` 原生系统调用号.
+pub const SYS_FLISTXATTR: u64 = 196;
+
 /// `SYS_REMOVEXATTR` — Linux `x86_64` 原生系统调用号.
 pub const SYS_REMOVEXATTR: u64 = 197;
+
+/// `SYS_LREMOVEXATTR` — Linux `x86_64` 原生系统调用号.
+pub const SYS_LREMOVEXATTR: u64 = 198;
+
+/// `SYS_FREMOVEXATTR` — Linux `x86_64` 原生系统调用号.
+pub const SYS_FREMOVEXATTR: u64 = 199;
 
 /// `SYS_TIME` — Linux `x86_64` 原生系统调用号.
 pub const SYS_TIME: u64 = 201;
@@ -489,6 +549,9 @@ pub const SYS_OPENAT: u64 = 257;
 
 /// `SYS_MKDIRAT` — Linux `x86_64` 原生系统调用号.
 pub const SYS_MKDIRAT: u64 = 258;
+
+/// `SYS_MKNODAT` — Linux `x86_64` 原生系统调用号.
+pub const SYS_MKNODAT: u64 = 259;
 
 /// `SYS_FCHOWNAT` — Linux `x86_64` 原生系统调用号.
 pub const SYS_FCHOWNAT: u64 = 260;
@@ -585,6 +648,9 @@ pub const SYS_PREADV: u64 = 295;
 
 /// `SYS_PWRITEV` — Linux `x86_64` 原生系统调用号.
 pub const SYS_PWRITEV: u64 = 296;
+
+/// `SYS_RT_TGSIGQUEUEINFO` — Linux `x86_64` 原生系统调用号.
+pub const SYS_RT_TGSIGQUEUEINFO: u64 = 297;
 
 /// `SYS_RECVMMSG` — Linux `x86_64` 原生系统调用号.
 pub const SYS_RECVMMSG: u64 = 299;

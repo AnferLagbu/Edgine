@@ -283,3 +283,14 @@
   - 回归与负控制：删除旧 `aarch64_svc_irq_context_test.rs`，新增 `host-tests/tests/irq_resched_outside_irq_context_test.rs`（双架构 IRQ 包装次序、`handle_irq` 内无重调度、x86_64 异常路径显式退出点、`run_pending_resched` 嵌套守卫、源码无 reset 兜底残留，以及信号投递不得在 IRQ 上下文内调度/终止且包装在 `irq_exit()` 后调用 `finish_signal_post` 的源码锁）；同步更新 `a10_signal_delivery_test.rs` 适配重调度外移与 `do_signal_deliver -> bool` 返回。首轮负控制 ① 临时把 aarch64 `run_pending_resched()` 移回 `irq_exit()` 前 → `aarch64_irq_wrappers_reschedule_after_irq_exit` FAILED；负控制 ② 临时删去 `run_pending_resched` 的 `in_irq_context()` 守卫 → `run_pending_resched_defers_when_nested_in_irq_context` FAILED；第二轮负控制临时在 `do_signal_deliver` 内加入 `Scheduler::schedule()` → `signal_delivery_never_schedules_inside_irq_context` FAILED；均按备份复原。
   - 后续补记（x86_64 探针竞态）：x86_64 QEMU 连续出现 `eintr-poll rc=0 ms≈300`；日志显示子进程 30ms 信号早于父进程进入 `poll`，属探针竞态而非内核缺陷。子进程延迟改为 150ms（仍在 5–400ms 判窗内），并同步 `scripts/qemu_boot_test.sh` 的 `E2E_READY_TIMEOUT` 默认值 120s→180s（慢宿主全量 init 探针约 110s）。
   - 门槛读数：`./ci/build.sh all` RC=0（6/0）；`make test-host` RC=0；`make test-kernel-host` 782 passed / 0 failed；`./scripts/qemu_boot_test.sh all` RC=0（双架构 2/2、P-62 feature 4/4）；`./scripts/qemu_vt_test.sh` 连跑 8/8 通过（信号收尾结构优化版）；`make -f Makefile.ci ci-rustdoc` 双架构 exit 0；`bash ci/audit.sh full` RC=0（145 ✓ / 0 ✗、审计腿 19/19、P-49 11/11、未执行 0、QEMU 2/2、P-62 feature 4/4）。
+
+## 10. 基础 POSIX/Linux syscall 缺口补齐（2026-12-21）
+
+- **已补齐入口与实现**
+  - 文件系统：`statfs/fstatfs`（ramfs/tmpfs/ext2/exfat/egfs 均给出 `fs_statfs` 统计；`VfsStatFs` 统一骨架）、`fchdir`（打开时记录视图路径快照，句柄重开无快照返回 `ENOTSUP`）、`mknod/mknodat`（仅支持普通文件与 FIFO 标记节点；设备节点/Socket 返回 `ENOTSUP`，`mknodat` 非 `AT_FDCWD` 相对路径返回 `ENOTSUP`）。
+  - xattr：在原有路径 syscall 上补齐 `lsetxattr/lgetxattr/llistxattr/lremovexattr` 与 `fsetxattr/fgetxattr/flistxattr/fremovexattr` 入口。边界：VFS 不解析末级符号链接，`l*` 与路径版本同义；`f*` 依赖打开路径快照，unlink 后仍打开的文件不保证生效。
+  - 凭据与附加组：`getgroups/setgroups`（`setgroups` 需 euid=0，上限 65536）、`getresuid/setresuid/getresgid/setresgid`（未设置项以 `u32::MAX` 表示保持；非特权只能切换到当前 real/effective/saved 集合内）。
+  - 信号等待与排队：`pause`、`rt_sigsuspend`、`rt_sigpending`、`rt_sigtimedwait`、`rt_sigqueueinfo`、`rt_tgsigqueueinfo`；统一修正 pending 位图为 Linux 标准 `1 << (sig-1)` 位序。边界：信号处理器第三参数 siginfo 仍未传递；排队 siginfo 仅保存最近原始载荷供 `rt_sigtimedwait` 消费，未实现完整每 RT 信号 FIFO 队列。
+  - `prctl`：补齐 `PR_SET/GET_PDEATHSIG`、`PR_SET/GET_DUMPABLE`、`PR_SET/GET_CHILD_SUBREAPER`、`PR_SET/GET_TIMERSLACK`、`PR_GET_TID_ADDRESS`。父线程组退出时按组投递 `PDEATHSIG`，孤儿重挂到最近存活的 subreaper 祖先（无则 pid 1）；`dumpable` 目前仅保存/继承不改变 core 采集，`PR_GET_TID_ADDRESS` 返回当前 `clear_child_tid` 槽位保存的地址值（简化，见源码 `SIMPLIFIED:`）。
+- **编号冲突修正**：x86_64 原生表删除原与 Linux 原生号冲突的 `SYS_NICE(34)`、`SYS_TCGETPGRP(130)`、`SYS_TCSETPGRP(133)` 伪项（对应 Linux 号现为 `pause`、`rt_sigsuspend`、`mknod`）；`nice` 与终端前台进程组分别经 `getpriority/setpriority` 与 `TIOCGPGRP/TIOCSPGRP` 提供。
+- **验证**：新增 `host-tests/tests/syscall_followup_host_test.rs` 锁定双架构编号、dispatch 接线、prctl/调度器与 statfs/信号等待族形状；同步更新 K-04/K-06 与信号位序相关宿主锁。

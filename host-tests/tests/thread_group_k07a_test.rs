@@ -295,7 +295,7 @@ fn k07a_process_block_consumes_fatal_signal_on_resume() {
         .unwrap_or_else(|| panic!("process_block 结构已漂移: {body}"));
     let after = &body[schedule_at..];
     assert!(
-        after.contains("p.signal_pending_get() & (1u64 << super::signal::SIGKILL) != 0"),
+        after.contains("p.signal_pending_get() & (1u64 << (super::signal::SIGKILL - 1)) != 0"),
         "process_block 唤醒后未检查 SIGKILL pending"
     );
     assert!(

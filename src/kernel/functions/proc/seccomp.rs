@@ -43,7 +43,11 @@ pub use crate::privileged::proc::seccomp::{
 };
 
 use crate::privileged::proc::process_get_current_pid;
-use crate::privileged::proc::process_with;
+use crate::privileged::proc::{
+    process_get_current_dumpable, process_get_current_pdeathsig, process_get_current_subreaper,
+    process_get_current_timerslack, process_set_current_dumpable, process_set_current_pdeathsig,
+    process_set_current_subreaper, process_set_current_timerslack, process_with,
+};
 use crate::privileged::syscall::Errno;
 use alloc::vec::Vec;
 use core::sync::atomic::Ordering;
@@ -576,12 +580,22 @@ const PR_SET_NO_NEW_PRIVS: i64 = 38;
 const PR_GET_NO_NEW_PRIVS: i64 = 39;
 const PR_SET_NAME: i64 = 15;
 const PR_GET_NAME: i64 = 16;
+const PR_SET_PDEATHSIG: i64 = 1;
+const PR_GET_PDEATHSIG: i64 = 2;
+const PR_GET_DUMPABLE: i64 = 3;
+const PR_SET_DUMPABLE: i64 = 4;
+const PR_SET_TIMERSLACK: i64 = 29;
+const PR_GET_TIMERSLACK: i64 = 30;
+const PR_SET_CHILD_SUBREAPER: i64 = 36;
+const PR_GET_CHILD_SUBREAPER: i64 = 37;
+const PR_GET_TID_ADDRESS: i64 = 40;
 
 /// prctl(option, arg2, arg3, arg4, arg5) 策略
 ///
-/// T2 批 2 自 privileged 回退层迁移. 当前实装 seccomp / `no_new_privs` /
-/// 进程名 (`PR_SET_NAME/PR_GET_NAME`) 六个 option, 其余返回 ENOSYS
-/// (与原 privileged 行为一致).
+/// T2 批 2 自 privileged 回退层迁移. 实装 seccomp / `no_new_privs` /
+/// 进程名 / pdeathsig / dumpable / subreaper / timerslack / `tid_address`，
+/// 其余返回 ENOSYS. pdeathsig 在父线程组退出时按子组投递；subreaper 在
+/// 孤儿重挂时选择最近存活祖先；dumpable 目前仅保存与继承，不改变 core 采集。
 #[must_use]
 pub fn prctl_syscall(option: i64, arg2: u64, arg3: u64, _arg4: u64, _arg5: u64) -> i64 {
     let pid = process_get_current_pid();
@@ -629,6 +643,58 @@ pub fn prctl_syscall(option: i64, arg2: u64, arg3: u64, _arg4: u64, _arg5: u64) 
                 bytes[i] = *b;
             }
             if !crate::privileged::syscall::api::write_struct_to_user(arg2, &bytes) {
+                return Errno::Efault.as_ret();
+            }
+            0
+        }
+        PR_SET_PDEATHSIG => {
+            if arg2 > 63 {
+                return Errno::Einval.as_ret();
+            }
+            let _ =
+                process_set_current_pdeathsig(crate::functions::intcast::low_u32_from_u64(arg2));
+            0
+        }
+        PR_GET_PDEATHSIG => {
+            let sig = i32::try_from(process_get_current_pdeathsig()).unwrap_or(0);
+            if !crate::privileged::syscall::api::write_struct_to_user(arg2, &sig) {
+                return Errno::Efault.as_ret();
+            }
+            0
+        }
+        PR_SET_DUMPABLE => {
+            if arg2 > 1 {
+                return Errno::Einval.as_ret();
+            }
+            let _ = process_set_current_dumpable(crate::functions::intcast::low_u32_from_u64(arg2));
+            0
+        }
+        PR_GET_DUMPABLE => i64::from(process_get_current_dumpable()),
+        PR_SET_CHILD_SUBREAPER => {
+            if arg2 > 1 {
+                return Errno::Einval.as_ret();
+            }
+            let _ = process_set_current_subreaper(arg2 != 0);
+            0
+        }
+        PR_GET_CHILD_SUBREAPER => {
+            let v: i32 = i32::from(process_get_current_subreaper());
+            if !crate::privileged::syscall::api::write_struct_to_user(arg2, &v) {
+                return Errno::Efault.as_ret();
+            }
+            0
+        }
+        PR_SET_TIMERSLACK => {
+            let _ = process_set_current_timerslack(arg2);
+            0
+        }
+        PR_GET_TIMERSLACK => i64::try_from(process_get_current_timerslack()).unwrap_or(i64::MAX),
+        PR_GET_TID_ADDRESS => {
+            // SIMPLIFIED: 返回当前线程 clear_child_tid 槽位当前保存的用户地址值，
+            // 而非内核变量自身的地址；影响面为依赖内核槽位地址语义的调试/运行时；
+            // 触发条件 = 引入独立用户可见 TCB 槽位时改为返回槽位地址.
+            let v = process_with(pid, |p| p.clear_child_tid.load(Ordering::Acquire)).unwrap_or(0);
+            if !crate::privileged::syscall::api::write_u64_to_user(arg2, v) {
                 return Errno::Efault.as_ret();
             }
             0

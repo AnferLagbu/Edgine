@@ -356,7 +356,7 @@ fn group_signal_delivery_honors_per_thread_blocked_mask() {
     set_running(thread_pid);
 
     let sigusr1 = 10u8;
-    let bit = 1u64 << sigusr1;
+    let bit = 1u64 << (sigusr1 - 1);
     let mask_of = |pid: u32| {
         PROCESS_TABLE
             .with_process(pid, |p| p.blocked_mask.load(Ordering::Acquire))
@@ -402,7 +402,7 @@ fn group_signal_delivery_honors_per_thread_blocked_mask() {
     // 不可捕获信号 (SIGKILL) 无视屏蔽, 投给首个存活成员.
     clear_pending(leader_pid, bit);
     let sigkill = 9u8;
-    let kill_bit = 1u64 << sigkill;
+    let kill_bit = 1u64 << (sigkill - 1);
     assert_eq!(do_signal_send_group(leader_pid, sigkill), Ok(1));
     assert_eq!(pending_of(leader_pid) & kill_bit, kill_bit);
     assert_eq!(pending_of(thread_pid) & kill_bit, 0);
@@ -1034,7 +1034,7 @@ fn yield_aborts_kernel_waiters_on_group_kill() {
     assert!(
         has(
             &yield_body,
-            "p.signal_pending_get() & (1u64 << super::signal::SIGKILL) != 0"
+            "p.signal_pending_get() & (1u64 << (super::signal::SIGKILL - 1)) != 0"
         ),
         "K-06: 等待循环只对 SIGKILL 提前退出 (不可捕获/屏蔽)"
     );

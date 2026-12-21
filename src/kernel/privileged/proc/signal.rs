@@ -713,7 +713,7 @@ pub fn do_signal_send_group(tgid: Pid, sig: u8) -> Result<usize, i32> {
     if members.is_empty() {
         return Err(-3);
     }
-    let bit = 1u64 << u64::from(sig);
+    let bit = 1u64 << (u64::from(sig) - 1);
     let uncatchable = is_uncatchable(sig);
     // 组内择线程结果: 0 = 已退出成员, 1 = 直接投递, 2 = 显式忽略,
     // 3 = 被屏蔽 (可挂起候选).
@@ -1111,7 +1111,7 @@ pub fn do_signal_deliver<F: UserFrame>(frame: &mut F) -> bool {
 
     while let Some(sig) = signal_pick_next(proc) {
         // 清除 pending 位
-        proc.signal_pending_clear(1u64 << u64::from(sig));
+        proc.signal_pending_clear(1u64 << (u64::from(sig) - 1));
 
         // 查找 sigaction
         let action = {
@@ -1343,7 +1343,7 @@ pub const SIGCONT: u8 = 18;
 pub const SIGALRM: u8 = 14;
 
 /// 不可屏蔽信号位图 (屏蔽字 bit N = 信号 N)
-const UNCATCHABLE_SIGNAL_BITS: u64 = (1u64 << SIGKILL) | (1u64 << SIGSTOP);
+const UNCATCHABLE_SIGNAL_BITS: u64 = (1u64 << (SIGKILL - 1)) | (1u64 << (SIGSTOP - 1));
 
 /// 规范化信号屏蔽字: 剔除不可屏蔽信号 (`SIGKILL`/`SIGSTOP`)
 ///
@@ -1449,6 +1449,32 @@ pub fn reset_signal_state_on_exec(pid: Pid) {
 // ============================================================================
 // 内核测试
 // ============================================================================
+
+/// 发送带 `siginfo` 负载的信号（`rt_sigqueueinfo` / `rt_tgsigqueueinfo` 机制）.
+///
+/// 在普通投递语义之上把 128 字节原始 `siginfo_t` 记入目标挂起队列；若信号
+/// 被忽略或目标不存在则不留下队列条目.
+///
+/// # Errors
+/// 信号非法返回 `Err(-1)`; 目标不存在返回 `Err(-2)`/`Err(-3)`.
+pub fn do_signal_queue_info(pid: Pid, sig: u8, raw: [u8; 128]) -> Result<(), i32> {
+    if !(1..=63).contains(&sig) {
+        return Err(-1);
+    }
+    do_signal_send(pid, sig)?;
+    let bit = 1u64 << (u64::from(sig) - 1);
+    let _ = PROCESS_TABLE.with_process(pid, |p| {
+        if p.signal_pending_get() & bit == 0 {
+            return;
+        }
+        let mut q = p.pending_siginfo.lock();
+        if q.len() >= 256 {
+            q.remove(0);
+        }
+        q.push(super::process::QueuedSiginfo { signo: sig, raw });
+    });
+    Ok(())
+}
 
 #[cfg(feature = "kernel_test")]
 fn test_signal_default_action() -> crate::privileged::tests::TestResult {

@@ -67,10 +67,10 @@ impl SignalDecision for FallbackSignalPolicy {
             return None;
         }
         let sig_bit = crate::privileged::glue::low_u8_from_u32(deliverable.trailing_zeros());
-        if sig_bit == 0 || sig_bit > 31 {
+        if sig_bit >= 63 {
             return None;
         }
-        Some(sig_bit)
+        Some(sig_bit + 1)
     }
 }
 

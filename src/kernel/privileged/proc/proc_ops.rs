@@ -601,7 +601,7 @@ pub fn process_block_finish(pid: u32) {
     // 入睡侧: 已置 Blocked, 入睡前命中致命组信号即退出, 不 schedule (闭窗见函数 doc).
     let kill_before_sleep = PROCESS_TABLE
         .with_process(pid, |p| {
-            p.signal_pending_get() & (1u64 << super::signal::SIGKILL) != 0
+            p.signal_pending_get() & (1u64 << (super::signal::SIGKILL - 1)) != 0
                 && (p.group().exit_requested() || p.group().exec_de_thread())
         })
         .unwrap_or(false);
@@ -612,7 +612,7 @@ pub fn process_block_finish(pid: u32) {
 
     let kill_requested = PROCESS_TABLE
         .with_process(pid, |p| {
-            p.signal_pending_get() & (1u64 << super::signal::SIGKILL) != 0
+            p.signal_pending_get() & (1u64 << (super::signal::SIGKILL - 1)) != 0
                 && (p.group().exit_requested() || p.group().exec_de_thread())
         })
         .unwrap_or(false);
@@ -1334,6 +1334,17 @@ fn inherit_parent_state(child: &mut Process, parent_pid: Pid) {
     let _ = PROCESS_TABLE.with_process(parent_pid, |p| {
         child.copy_signal_actions_from(&p.sigaction_table);
         child.copy_fs_context_from(&p.fs_context);
+        child
+            .supplementary_groups
+            .lock()
+            .clone_from(&p.supplementary_groups.lock());
+        *child.session.lock() = *p.session.lock();
+        child
+            .dumpable
+            .store(p.dumpable.load(Ordering::Acquire), Ordering::Release);
+        child
+            .timerslack_ns
+            .store(p.timerslack_ns.load(Ordering::Acquire), Ordering::Release);
     });
     // 调度权重链路: POSIX fork 继承父进程 nice / eevdf_weight / ProcessPriority.
     // nice 与其派生权重成对复制, 避免子进程以默认权重起算拉低父进程份额.
@@ -1350,6 +1361,94 @@ fn inherit_parent_state(child: &mut Process, parent_pid: Pid) {
         child.nice.store(nice, Ordering::Release);
         child.eevdf_weight.store(weight, Ordering::Release);
     }
+}
+
+/// 取当前进程的附加组列表副本（`getgroups` 用）.
+#[must_use]
+pub fn process_get_current_groups() -> alloc::vec::Vec<u32> {
+    let pid = process_get_current_pid();
+    PROCESS_TABLE
+        .with_process(pid, |p| p.supplementary_groups.lock().clone())
+        .unwrap_or_default()
+}
+
+/// 覆盖当前进程的附加组列表（`setgroups` 用）.
+#[must_use]
+pub fn process_set_current_groups(groups: alloc::vec::Vec<u32>) -> bool {
+    let pid = process_get_current_pid();
+    PROCESS_TABLE
+        .with_process(pid, |p| {
+            *p.supplementary_groups.lock() = groups;
+        })
+        .is_some()
+}
+
+/// 读当前进程 `pdeathsig` 配置.
+#[must_use]
+pub fn process_get_current_pdeathsig() -> u32 {
+    let pid = process_get_current_pid();
+    PROCESS_TABLE
+        .with_process(pid, |p| p.pdeathsig.load(Ordering::Acquire))
+        .unwrap_or(0)
+}
+
+/// 写当前进程 `pdeathsig` 配置.
+pub fn process_set_current_pdeathsig(sig: u32) -> bool {
+    let pid = process_get_current_pid();
+    PROCESS_TABLE
+        .with_process(pid, |p| p.pdeathsig.store(sig, Ordering::Release))
+        .is_some()
+}
+
+/// 读当前进程 `dumpable`.
+#[must_use]
+pub fn process_get_current_dumpable() -> u32 {
+    let pid = process_get_current_pid();
+    PROCESS_TABLE
+        .with_process(pid, |p| p.dumpable.load(Ordering::Acquire))
+        .unwrap_or(1)
+}
+
+/// 写当前进程 `dumpable`.
+pub fn process_set_current_dumpable(val: u32) -> bool {
+    let pid = process_get_current_pid();
+    PROCESS_TABLE
+        .with_process(pid, |p| p.dumpable.store(val, Ordering::Release))
+        .is_some()
+}
+
+/// 读当前进程 `child_subreaper`.
+#[must_use]
+pub fn process_get_current_subreaper() -> bool {
+    let pid = process_get_current_pid();
+    PROCESS_TABLE
+        .with_process(pid, |p| p.child_subreaper.load(Ordering::Acquire))
+        .unwrap_or(false)
+}
+
+/// 写当前进程 `child_subreaper`.
+pub fn process_set_current_subreaper(val: bool) -> bool {
+    let pid = process_get_current_pid();
+    PROCESS_TABLE
+        .with_process(pid, |p| p.child_subreaper.store(val, Ordering::Release))
+        .is_some()
+}
+
+/// 读当前进程 `timerslack_ns`.
+#[must_use]
+pub fn process_get_current_timerslack() -> u64 {
+    let pid = process_get_current_pid();
+    PROCESS_TABLE
+        .with_process(pid, |p| p.timerslack_ns.load(Ordering::Acquire))
+        .unwrap_or(50_000)
+}
+
+/// 写当前进程 `timerslack_ns`.
+pub fn process_set_current_timerslack(val: u64) -> bool {
+    let pid = process_get_current_pid();
+    PROCESS_TABLE
+        .with_process(pid, |p| p.timerslack_ns.store(val, Ordering::Release))
+        .is_some()
 }
 
 #[cfg(test)]

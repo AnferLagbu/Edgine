@@ -6,7 +6,7 @@
 use super::read::Ext2Fs;
 use crate::functions::fs::KernelError;
 use crate::functions::fs::vfs_types::{
-    FileSystem, KernelResult, SubjectId, VfsDirEntry, VfsSeekWhence, VfsStat,
+    FileSystem, KernelResult, SubjectId, VfsDirEntry, VfsSeekWhence, VfsStat, VfsStatFs,
 };
 use crate::privileged::sync::IrqSpinLock as Mutex;
 
@@ -280,6 +280,21 @@ impl FileSystem for Ext2FileSystem {
             fs.lookup_path(rel_path)?
         };
         Ext2Inode::new(inode_num, 0).set_times(atime, mtime, pwm)
+    }
+
+    fn fs_statfs(&self) -> KernelResult<VfsStatFs> {
+        let fs_guard = EXT2_FS.lock();
+        let fs = fs_guard.as_ref().ok_or(KernelError::NotInitialized)?;
+        let sb = &fs.super_block;
+        let block_size = sb.block_size();
+        Ok(VfsStatFs::new(
+            0xEF53,
+            block_size,
+            u64::from(sb.s_blocks_count),
+            u64::from(sb.s_free_blocks_count),
+            u64::from(sb.s_inodes_count),
+            u64::from(sb.s_free_inodes_count),
+        ))
     }
 
     fn fs_chmod(&self, _rel_path: &str, _mode: u16, _subject: SubjectId) -> KernelResult<()> {

@@ -193,3 +193,66 @@ mod dp2_mode_tests {
         assert!(matches!(fchmodat2_syscall(0, 0, 0, 1), Err(Errno::Enotsup)));
     }
 }
+
+// ============================================================================
+// mknod / mknodat
+// ============================================================================
+
+use crate::functions::fs::VfsFileType;
+
+const MKNOD_S_IFMT: u32 = 0o170_000;
+const MKNOD_S_IFREG: u32 = 0o100_000;
+const MKNOD_S_IFIFO: u32 = 0o010_000;
+
+fn mknod_common(path_ptr: u64, mode: u32) -> Result<usize, Errno> {
+    if path_ptr == 0 {
+        return Err(Errno::Efault);
+    }
+    if !api::validate_user_ptr(path_ptr) {
+        return Err(Errno::Efault);
+    }
+    let kind = match mode & MKNOD_S_IFMT {
+        0 | MKNOD_S_IFREG => VfsFileType::File,
+        MKNOD_S_IFIFO => VfsFileType::Fifo,
+        _ => return Err(Errno::Enotsup),
+    };
+    let pwm = current_pwm();
+    let path = fw::copy_user_cstr(path_ptr)?;
+    fw::vfs_mknod_core_result(path.as_ptr(), kind, pwm)
+        .map(|()| 0)
+        .map_err(|e| Errno::from_ret(i64::from(e.as_i32())))
+}
+
+/// mknod(path, mode, dev) — 创建常规文件或 FIFO 标记节点.
+///
+/// 设备节点 (`S_IFCHR` / `S_IFBLK`) 与 socket 返回 `ENOTSUP`；`dev` 参数忽略。
+///
+/// # Errors
+/// 路径指针无效返回 `EFAULT`; 不支持类型返回 `ENOTSUP`; 其余按 VFS 错误返回.
+pub fn mknod_syscall(path_ptr: u64, mode: u32, _dev: u64) -> Result<usize, Errno> {
+    mknod_common(path_ptr, mode)
+}
+
+/// mknodat(dirfd, path, mode, dev) — 创建常规文件或 FIFO 标记节点.
+///
+/// # SIMPLIFIED
+/// 仅支持 `AT_FDCWD`（或绝对路径）；其他 `dirfd` 的相对路径解析尚未实现，
+/// 返回 `ENOTSUP`. 影响面为使用目录 fd 相对 `mknodat` 的程序；扩展条件为
+/// 实现通用的 `resolve_at_path` 后委派到同一 `mknod_common`.
+///
+/// # Errors
+/// 不支持的 dirfd 返回 `ENOTSUP`; 其余同 [`mknod_syscall`].
+pub fn mknodat_syscall(dirfd: i32, path_ptr: u64, mode: u32, _dev: u64) -> Result<usize, Errno> {
+    if dirfd != -100 && path_ptr != 0 {
+        let Some(first) = fw::copy_user_cstr(path_ptr)
+            .ok()
+            .and_then(|p| p.first().copied())
+        else {
+            return Err(Errno::Efault);
+        };
+        if first != b'/' {
+            return Err(Errno::Enotsup);
+        }
+    }
+    mknod_common(path_ptr, mode)
+}

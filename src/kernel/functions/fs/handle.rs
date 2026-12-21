@@ -69,10 +69,14 @@ pub(super) fn publish_opened_inode(
     pwm: u64,
     cloexec: bool,
     source: OpenSource,
+    open_path: Option<&str>,
 ) -> Result<usize, KernelError> {
     authorize_open(pwm, source)?;
     // Plan B: fs_open / fs_create 直接返回 Inode trait object, 经 RegularFile 适配为 File
-    let open_file = OpenFile::new(inode, flags, pwm);
+    let open_file = match open_path {
+        Some(p) => OpenFile::new_at_path(inode, flags, pwm, alloc::string::String::from(p)),
+        None => OpenFile::new(inode, flags, pwm),
+    };
     let handle_id = OPEN_FILE_TABLE
         .alloc(open_file)
         .ok_or(KernelError::NoMemory)?;
@@ -113,19 +117,27 @@ pub extern "C" fn vfs_open_internal(path: *const u8, flags: u32, pwm: u64) -> i3
     // E6-4: trait object 分发 (优先于 fs_type match)
     if let Some(fs) = fs_opt {
         match fs.fs_open(rel_path, flags, SubjectId::new(pwm)) {
-            Ok(inode) => match publish_opened_inode(inode, flags, pwm, cloexec, OpenSource::Path) {
-                Ok(fd_idx) => crate::functions::intcast::low_i32_from_usize(fd_idx),
-                Err(_) => -1,
-            },
+            Ok(inode) => {
+                match publish_opened_inode(inode, flags, pwm, cloexec, OpenSource::Path, Some(path))
+                {
+                    Ok(fd_idx) => crate::functions::intcast::low_i32_from_usize(fd_idx),
+                    Err(_) => -1,
+                }
+            }
             Err(KernelError::FileNotFound) if (flags & VfsOpenFlags::CREAT.bits()) != 0 => {
                 // CREAT: 文件不存在, 尝试创建
                 let (parent_path, name) = split_parent_name(rel_path);
                 match fs.fs_create(parent_path, name, SubjectId::new(pwm)) {
                     Ok(inode) => {
                         let inode_id = inode.node_id();
-                        let Ok(fd_idx) =
-                            publish_opened_inode(inode, flags, pwm, cloexec, OpenSource::Path)
-                        else {
+                        let Ok(fd_idx) = publish_opened_inode(
+                            inode,
+                            flags,
+                            pwm,
+                            cloexec,
+                            OpenSource::Path,
+                            Some(path),
+                        ) else {
                             return -1;
                         };
 
@@ -720,6 +732,7 @@ pub fn vfs_readdir_linux(fd: u32, buf_ptr: u64, count: u64) -> i64 {
         VfsFileType::Dir => 4,
         VfsFileType::Dev => 2,
         VfsFileType::Symlink => 10,
+        VfsFileType::Fifo => 1,
         VfsFileType::File => 8,
     };
     record[19..19 + name_len].copy_from_slice(name.as_bytes());
@@ -1010,6 +1023,79 @@ pub fn vfs_fstat_core(fd: u32, _pwm: u64) -> Option<VfsStat> {
         }
         Some(stat)
     })?
+}
+
+/// `fstatfs` 核心 — 从 fd 取所在挂载文件系统统计, 不写用户内存.
+///
+/// 先把 `mount_idx` 从 `OpenFileTable` 锁内带出, 再在锁外查询后端, 避免
+/// 文件表锁与文件系统内部锁形成嵌套. 非 inode 对象 (管道/socket 等) 返回
+/// 默认统计骨架, 与 Linux 上 `fstatfs(pipe)` 可成功保持一致.
+#[must_use]
+pub fn vfs_fstatfs_core(fd: u32, _pwm: u64) -> Option<super::VfsStatFs> {
+    let handle_id = current_fd_handle(fd as usize)?;
+    let mount_idx = OPEN_FILE_TABLE
+        .with_file(handle_id, |open_file| {
+            open_file.as_inode().map(super::inode::Inode::mount_idx)
+        })
+        .flatten();
+    if let Some(idx) = mount_idx
+        && idx != u32::MAX
+        && let Some(fs) = VFS_MANAGER.fs_by_mount_idx(idx)
+        && let Ok(stats) = fs.fs_statfs()
+    {
+        return Some(stats);
+    }
+    Some(super::VfsStatFs::default())
+}
+
+/// 安全包装: 从 fd 取文件系统统计.
+#[must_use]
+pub fn vfs_fstatfs_safe(fd: u32, pwm: u64) -> Option<super::VfsStatFs> {
+    vfs_fstatfs_core(fd, pwm)
+}
+
+/// 读取 fd 打开时的视图路径快照 (`f*xattr` 委派路径入口用).
+#[must_use]
+pub fn vfs_fd_open_path(fd: u32) -> Option<alloc::string::String> {
+    let handle_id = current_fd_handle(fd as usize)?;
+    OPEN_FILE_TABLE
+        .with_file(handle_id, |open_file| {
+            open_file.open_path().map(alloc::string::String::from)
+        })
+        .flatten()
+}
+
+/// `fchdir` 核心 — 将当前工作目录切到目录 fd 打开时的视图路径.
+///
+/// 仅接受以目录类型打开、且带路径快照的 fd；hande 重开 (`open_by_handle_at`)
+/// 或匿名对象因未保留路径返回 `NotSupported`，非目录返回 `NotADirectory`.
+///
+/// # Errors
+/// fd 无效 `BadFd`; 目标不是目录 `NotADirectory`; 无路径快照 `NotSupported`.
+pub fn vfs_fchdir_core(fd: u32, _pwm: u64) -> Result<(), KernelError> {
+    let handle_id = current_fd_handle(fd as usize).ok_or(KernelError::BadFd)?;
+    let (is_dir, path) = OPEN_FILE_TABLE
+        .with_file(handle_id, |open_file| {
+            (
+                open_file.file_type == VfsFileType::Dir.as_u8(),
+                open_file.open_path().map(alloc::string::String::from),
+            )
+        })
+        .ok_or(KernelError::BadFd)?;
+    if !is_dir {
+        return Err(KernelError::NotADirectory);
+    }
+    let path = path.ok_or(KernelError::NotSupported)?;
+    VFS_MANAGER.set_current_cwd(&path);
+    Ok(())
+}
+
+/// 安全包装: `fchdir`.
+///
+/// # Errors
+/// 同 [`vfs_fchdir_core`].
+pub fn vfs_fchdir_safe(fd: u32, pwm: u64) -> Result<(), KernelError> {
+    vfs_fchdir_core(fd, pwm)
 }
 
 /// `fstat(2)` — 从 fd 取文件属性并写入用户空间.

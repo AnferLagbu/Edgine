@@ -126,6 +126,13 @@ pub trait File: Send + Sync + 'static {
         None
     }
 
+    /// 打开时绑定的 VFS 视图路径（`fchdir` 用）.
+    ///
+    /// 仅路径打开的文件系统对象提供；匿名对象/句柄重开返回 `None`.
+    fn open_path(&self) -> Option<&str> {
+        None
+    }
+
     /// 类型擦除入口 — 需要对象特有方法 (socket 协议操作) 时按具体类型下转型.
     ///
     /// 通用 `read_at` / `write_at` / `io_control` 只承载无需多参数的请求;
@@ -161,12 +168,24 @@ pub struct RegularFile {
     file_type: VfsFileType,
     /// 打开时绑定的权限主体 (供 ioctl 权限判定)
     pwm: u64,
+    /// 路径打开时的归一化视图路径快照（`fchdir` 用；不随 rename/unlink 更新）
+    open_path: Option<alloc::string::String>,
 }
 
 impl RegularFile {
     /// 包装文件系统 Inode, 对象类型由 `stat` 派生.
     #[must_use]
     pub fn new(inode: Arc<dyn Inode>, pwm: u64) -> Self {
+        Self::new_at_path(inode, pwm, None)
+    }
+
+    /// 包装 Inode 并记录打开时的视图路径（供 `fchdir`）.
+    #[must_use]
+    pub fn new_at_path(
+        inode: Arc<dyn Inode>,
+        pwm: u64,
+        open_path: Option<alloc::string::String>,
+    ) -> Self {
         let file_type = inode
             .stat(pwm)
             .ok()
@@ -176,6 +195,7 @@ impl RegularFile {
             inode,
             file_type,
             pwm,
+            open_path,
         }
     }
 }
@@ -218,6 +238,10 @@ impl File for RegularFile {
 
     fn as_any(&self) -> &dyn core::any::Any {
         self
+    }
+
+    fn open_path(&self) -> Option<&str> {
+        self.open_path.as_deref()
     }
 
     fn mmap_backing(&self) -> Option<MmapBacking> {

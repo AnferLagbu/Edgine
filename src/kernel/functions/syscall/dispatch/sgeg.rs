@@ -28,10 +28,11 @@ pub(super) fn dispatch_sgeg(num: u64, args: [u64; 6]) -> Option<i64> {
 /// 凭证 (UID/GID) 相关系统调用
 fn dispatch_sgeg_cred(num: u64, args: [u64; 6]) -> Option<i64> {
     use crate::functions::syscall::types::{
-        SYS_GETEGID, SYS_GETEUID, SYS_GETGID, SYS_GETUID, SYS_SETEGID, SYS_SETEUID, SYS_SETGID,
-        SYS_SETREGID, SYS_SETREUID, SYS_SETUID,
+        SYS_GETEGID, SYS_GETEUID, SYS_GETGID, SYS_GETGROUPS, SYS_GETRESGID, SYS_GETRESUID,
+        SYS_GETUID, SYS_SETEGID, SYS_SETEUID, SYS_SETGID, SYS_SETGROUPS, SYS_SETREGID,
+        SYS_SETRESGID, SYS_SETRESUID, SYS_SETREUID, SYS_SETUID,
     };
-    let [a0, a1, _a2, _a3, _a4, _a5] = args;
+    let [a0, a1, a2, _a3, _a4, _a5] = args;
 
     Some(match num {
         // 凭证 - UID/GID
@@ -66,6 +67,26 @@ fn dispatch_sgeg_cred(num: u64, args: [u64; 6]) -> Option<i64> {
         SYS_SETREGID => as_ret(crate::functions::sgeg::uid::setregid_syscall(
             crate::functions::intcast::low_u32_from_u64(a0),
             crate::functions::intcast::low_u32_from_u64(a1),
+        )),
+        SYS_GETGROUPS => as_ret(crate::functions::sgeg::uid::getgroups_syscall(
+            crate::functions::intcast::low_i32_from_u64(a0),
+            a1,
+        )),
+        SYS_SETGROUPS => as_ret(crate::functions::sgeg::uid::setgroups_syscall(
+            crate::functions::intcast::low_i32_from_u64(a0),
+            a1,
+        )),
+        SYS_GETRESUID => as_ret(crate::functions::sgeg::uid::getresuid_syscall(a0, a1, a2)),
+        SYS_SETRESUID => as_ret(crate::functions::sgeg::uid::setresuid_syscall(
+            crate::functions::intcast::low_u32_from_u64(a0),
+            crate::functions::intcast::low_u32_from_u64(a1),
+            crate::functions::intcast::low_u32_from_u64(a2),
+        )),
+        SYS_GETRESGID => as_ret(crate::functions::sgeg::uid::getresgid_syscall(a0, a1, a2)),
+        SYS_SETRESGID => as_ret(crate::functions::sgeg::uid::setresgid_syscall(
+            crate::functions::intcast::low_u32_from_u64(a0),
+            crate::functions::intcast::low_u32_from_u64(a1),
+            crate::functions::intcast::low_u32_from_u64(a2),
         )),
 
         _ => return None,

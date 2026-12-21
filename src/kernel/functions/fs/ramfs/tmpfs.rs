@@ -6,13 +6,14 @@
 //! (`max_size`/`used_size`) 策略, 提供 POSIX 风格临时文件语义。
 
 use alloc::sync::Arc;
+use core::sync::atomic::Ordering;
 
 use crate::functions::fs::KernelError;
 use crate::functions::fs::inode::Inode;
 use crate::functions::fs::ramfs_core::{RamFsData, RamFsDirEntry};
 use crate::functions::fs::vfs_types::{
     FileSystem, KernelResult, SubjectId, VFS_MAX_NAME, VfsDirEntry, VfsFileType, VfsSeekWhence,
-    VfsStat,
+    VfsStat, VfsStatFs,
 };
 use crate::privileged::sync::IrqSpinLock as Mutex;
 
@@ -303,6 +304,29 @@ impl FileSystem for TmpFsFileSystem {
             .resolve_path(rel_path)
             .ok_or(KernelError::FileNotFound)?;
         fs.inner.stat(node_id).ok_or(KernelError::FileNotFound)
+    }
+
+    fn fs_statfs(&self) -> KernelResult<VfsStatFs> {
+        let fs = TMPFS_DATA.lock();
+        fs.ensure_mounted()?;
+        let block_size = crate::functions::intcast::low_u32_from_usize(
+            crate::functions::fs::ramfs_core::RAMFS_BLOCK_SIZE,
+        );
+        let bsz = u64::from(block_size.max(1));
+        let total_blocks = fs.max_size() / bsz;
+        let free_blocks = fs.free_size() / bsz;
+        let total_nodes = crate::functions::intcast::u64_from_usize(
+            crate::functions::fs::ramfs_core::RAMFS_MAX_NODES,
+        );
+        let free_nodes = u64::from(fs.inner.free_nodes.load(Ordering::Acquire));
+        Ok(VfsStatFs::new(
+            0x0102_1994,
+            block_size,
+            total_blocks,
+            free_blocks,
+            total_nodes,
+            free_nodes,
+        ))
     }
 
     fn fs_chmod(&self, _rel_path: &str, _mode: u16, _subject: SubjectId) -> KernelResult<()> {
