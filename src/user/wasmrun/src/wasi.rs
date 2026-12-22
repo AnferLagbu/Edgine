@@ -627,6 +627,18 @@ pub fn filestat_from_linux(stat: &[u8]) -> Result<[u8; 64], i32> {
     }
 }
 
+fn le_u64_at(stat: &[u8], off: usize) -> Result<u64, i32> {
+    let raw = stat.get(off..off + 8).ok_or(ERRNO_FAULT)?;
+    let arr: [u8; 8] = raw.try_into().map_err(|_| ERRNO_FAULT)?;
+    Ok(u64::from_le_bytes(arr))
+}
+
+fn le_u32_at(stat: &[u8], off: usize) -> Result<u32, i32> {
+    let raw = stat.get(off..off + 4).ok_or(ERRNO_FAULT)?;
+    let arr: [u8; 4] = raw.try_into().map_err(|_| ERRNO_FAULT)?;
+    Ok(u32::from_le_bytes(arr))
+}
+
 /// x86_64 glibc `struct stat` (144 字节) -> WASI filestat.
 ///
 /// # Errors
@@ -635,11 +647,11 @@ pub fn filestat_from_linux_x86_64(stat: &[u8]) -> Result<[u8; 64], i32> {
     if stat.len() < 144 {
         return Err(ERRNO_FAULT);
     }
-    let dev = u64::from_le_bytes(stat[0..8].try_into().unwrap());
-    let ino = u64::from_le_bytes(stat[8..16].try_into().unwrap());
-    let nlink = u64::from_le_bytes(stat[16..24].try_into().unwrap());
-    let mode = u32::from_le_bytes(stat[24..28].try_into().unwrap());
-    let size = u64::from_le_bytes(stat[48..56].try_into().unwrap());
+    let dev = le_u64_at(stat, 0)?;
+    let ino = le_u64_at(stat, 8)?;
+    let nlink = le_u64_at(stat, 16)?;
+    let mode = le_u32_at(stat, 24)?;
+    let size = le_u64_at(stat, 48)?;
     let atim = read_timespec(stat, 72);
     let mtim = read_timespec(stat, 88);
     let ctim = read_timespec(stat, 104);
@@ -663,11 +675,11 @@ pub fn filestat_from_linux_aarch64(stat: &[u8]) -> Result<[u8; 64], i32> {
     if stat.len() < 128 {
         return Err(ERRNO_FAULT);
     }
-    let dev = u64::from_le_bytes(stat[0..8].try_into().unwrap());
-    let ino = u64::from_le_bytes(stat[8..16].try_into().unwrap());
-    let mode = u32::from_le_bytes(stat[16..20].try_into().unwrap());
-    let nlink = u32::from_le_bytes(stat[20..24].try_into().unwrap());
-    let size = u64::from_le_bytes(stat[48..56].try_into().unwrap());
+    let dev = le_u64_at(stat, 0)?;
+    let ino = le_u64_at(stat, 8)?;
+    let mode = le_u32_at(stat, 16)?;
+    let nlink = le_u32_at(stat, 20)?;
+    let size = le_u64_at(stat, 48)?;
     let atim = read_timespec(stat, 72);
     let mtim = read_timespec(stat, 88);
     let ctim = read_timespec(stat, 104);

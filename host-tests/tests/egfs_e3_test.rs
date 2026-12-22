@@ -162,7 +162,8 @@ fn read_all(fs: &Egfs, path: &str) -> Result<Vec<u8>, EgfsError> {
     let mut buf = vec![0u8; 8192];
     let n = fs.read_file(fd, &mut buf, 8192)?;
     fs.close_file(fd)?;
-    buf.truncate(usize::try_from(n).expect("读取长度可收窄"));
+    let n = usize::try_from(n).map_err(|_| EgfsError::Io)?;
+    buf.truncate(n);
     Ok(buf)
 }
 

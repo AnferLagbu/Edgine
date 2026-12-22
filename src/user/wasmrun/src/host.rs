@@ -58,7 +58,8 @@ fn read_iovecs(
     for i in 0..iovs_len {
         let off = iovs_ptr.wrapping_add(i.wrapping_mul(8));
         let b = read_bytes(caller, off, 8)?;
-        out.push(wasi::iovec_from_le_bytes(b.try_into().unwrap()));
+        let raw: [u8; 8] = b.try_into().map_err(|_| wasi::ERRNO_FAULT)?;
+        out.push(wasi::iovec_from_le_bytes(raw));
     }
     Ok(out)
 }

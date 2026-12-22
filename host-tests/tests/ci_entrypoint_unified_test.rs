@@ -1320,7 +1320,7 @@ fn step_2_block(sh: &str) -> &str {
 ///
 /// 五臂 (形态要点均为本轮实测, 单源见 `ci/audit.sh` 步骤 2 续的注释):
 /// ① host-tests 腿带 `--all-targets` (存量绝大多数在 tests/ 集成用例里, 只 lint lib
-///    即假绿) + `--no-deps` + pedantic 双 `-D`;
+///    即假绿) + `--no-deps` + pedantic + 公共附加 lint 旗标;
 /// ② src/user 腿带 `--workspace` + 双裸机三元组循环 + `--no-deps` + pedantic, 且
 ///    **不得**带 `--all-targets` (该 workspace 的 bin 成员都是无 test harness 的裸机
 ///    crate, 该开关直接 E0463 + 缺 `#[panic_handler]`, 腿恒红 ⇒ 只会诱发摘腿;
@@ -1341,9 +1341,24 @@ fn clippy_leg<'a>(lines: &'a [String], manifest: &str) -> &'a str {
     leg.as_str()
 }
 
+/// 全部 clippy 腿共用的附加 lint 旗标: 抑制纪律 + 零存量内核安全/语义项.
+/// 集中在此处, 新腿只需走 `assert_leg_flags` 即自动受同一组旗标约束.
+const CLIPPY_COMMON_EXTRA_FLAGS: &[&str] = &[
+    "-D clippy::allow_attributes",
+    "-D clippy::allow_attributes_without_reason",
+    "-D clippy::large_stack_frames",
+    "-D clippy::ptr_offset_with_cast",
+    "-D clippy::transmute_ptr_to_ref",
+    "-D clippy::panic_in_result_fn",
+    "-D clippy::unwrap_in_result",
+    "-D clippy::todo",
+    "-D clippy::unimplemented",
+    "-D clippy::dbg_macro",
+];
+
 /// 断言一组旗标都在同一条腿里 (缺一即红, 失败消息带整条命令便于定位).
 fn assert_leg_flags(leg: &str, flags: &[&str], who: &str) {
-    for flag in flags {
+    for flag in flags.iter().chain(CLIPPY_COMMON_EXTRA_FLAGS) {
         assert!(leg.contains(flag), "{who} pedantic 腿缺 {flag}: {leg}");
     }
 }

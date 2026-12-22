@@ -606,13 +606,22 @@ unset RUSTC_WRAPPER
 # 是必需的 —— undocumented_unsafe_blocks 默认 allow, 单靠 `-D warnings` 升不动它.
 # 射程口径: 本腿只判块 / impl 两面; pub unsafe fn / unsafe trait 由 missing_safety_doc
 # (已被 -D warnings 升硬) 判, unsafe extern / 函数指针引用面由 audit_safety_coverage 判.
+# 2026-12-21: 四树与 feature 维 clippy 腿统一追加 `-D clippy::allow_attributes`
+# 与 `-D clippy::allow_attributes_without_reason`: 当前零 allow/expect 抑制基线,
+# 新增抑制只能走 `#[expect(..., reason = "...")]` 并在审计侧车登记, 防止无理由
+# `#[allow]` 绕过 F9; 全腿显式点名 (两者默认 allow, `-D warnings` 升不动).
+# 2026-12-22: 同批追加 8 个当前全腿零存量、内核收益明确的 lint:
+# large_stack_frames / ptr_offset_with_cast / transmute_ptr_to_ref /
+# panic_in_result_fn / unwrap_in_result / todo / unimplemented / dbg_macro.
+# 后续任一项产生诊断即红, 不新增基线例外; mem_forget 与 multiple_unsafe_ops_per_block
+# 未在此批 (分别有 1 处刻意 disarm 与 413 处存量, 单列处理).
 for target in x86_64-unknown-none aarch64-unknown-none-softfloat; do
     # 捕获式退出码 (B01-25 惯用法): `if cmd | tail` 在 pipefail 下失败即走 else,
     # 于是 "失败 (exit=…)" 分支不可达、真因被「执行异常」吞掉 (P-55 同族).
     set +e
     CLIPPY_OUT=$(cargo clippy --manifest-path ../kernel/Cargo.toml --workspace --release --lib --bins --examples --target "${target}" --target-dir ../../other/target \
         "${BUILD_STD_CFG[@]}" \
-        -- -D warnings -D clippy::pedantic -D clippy::undocumented_unsafe_blocks 2>&1)
+        -- -D warnings -D clippy::pedantic -D clippy::undocumented_unsafe_blocks -D clippy::allow_attributes -D clippy::allow_attributes_without_reason -D clippy::large_stack_frames -D clippy::ptr_offset_with_cast -D clippy::transmute_ptr_to_ref -D clippy::panic_in_result_fn -D clippy::unwrap_in_result -D clippy::todo -D clippy::unimplemented -D clippy::dbg_macro 2>&1)
     CLIPPY_RC=$?
     set -e
     printf '%s\n' "$CLIPPY_OUT" | tail -10
@@ -650,7 +659,7 @@ popd > /dev/null
 # 必需的 —— undocumented_unsafe_blocks 默认 allow, 单靠 `-D warnings` 升不动它.
 set +e
 HT_CLIPPY_OUT=$(cargo clippy --manifest-path host-tests/Cargo.toml --release --all-targets --no-deps \
-    --target-dir other/target -- -D warnings -D clippy::pedantic -D clippy::undocumented_unsafe_blocks 2>&1)
+    --target-dir other/target -- -D warnings -D clippy::pedantic -D clippy::undocumented_unsafe_blocks -D clippy::allow_attributes -D clippy::allow_attributes_without_reason -D clippy::large_stack_frames -D clippy::ptr_offset_with_cast -D clippy::transmute_ptr_to_ref -D clippy::panic_in_result_fn -D clippy::unwrap_in_result -D clippy::todo -D clippy::unimplemented -D clippy::dbg_macro 2>&1)
 HT_CLIPPY_RC=$?
 set -e
 printf '%s\n' "$HT_CLIPPY_OUT" | tail -10
@@ -667,7 +676,7 @@ fi
 for target in x86_64-unknown-none aarch64-unknown-none; do
     set +e
     USER_CLIPPY_OUT=$(cargo clippy --manifest-path src/user/Cargo.toml --release --workspace --no-deps \
-        --target "${target}" -- -D warnings -D clippy::pedantic -D clippy::undocumented_unsafe_blocks 2>&1)
+        --target "${target}" -- -D warnings -D clippy::pedantic -D clippy::undocumented_unsafe_blocks -D clippy::allow_attributes -D clippy::allow_attributes_without_reason -D clippy::large_stack_frames -D clippy::ptr_offset_with_cast -D clippy::transmute_ptr_to_ref -D clippy::panic_in_result_fn -D clippy::unwrap_in_result -D clippy::todo -D clippy::unimplemented -D clippy::dbg_macro 2>&1)
     USER_CLIPPY_RC=$?
     set -e
     printf '%s\n' "$USER_CLIPPY_OUT" | tail -10
@@ -684,7 +693,7 @@ done
 for SHELL_MANIFEST in src/rust/Cargo.toml src/rust/edgine-abi/Cargo.toml src/rust/egfs-uapi/Cargo.toml; do
     set +e
     SHELL_CLIPPY_OUT=$(cargo clippy --manifest-path "$SHELL_MANIFEST" --release --no-deps \
-        --target-dir other/target -- -D warnings -D clippy::pedantic 2>&1)
+        --target-dir other/target -- -D warnings -D clippy::pedantic -D clippy::allow_attributes -D clippy::allow_attributes_without_reason -D clippy::large_stack_frames -D clippy::ptr_offset_with_cast -D clippy::transmute_ptr_to_ref -D clippy::panic_in_result_fn -D clippy::unwrap_in_result -D clippy::todo -D clippy::unimplemented -D clippy::dbg_macro 2>&1)
     SHELL_CLIPPY_RC=$?
     set -e
     printf '%s\n' "$SHELL_CLIPPY_OUT" | tail -10
@@ -712,7 +721,7 @@ for FEATURE in kernel_test host-test; do
     set +e
     FEATURE_CLIPPY_OUT=$(cargo clippy --manifest-path "$PROJECT_ROOT/src/kernel/Cargo.toml" --workspace --features "$FEATURE" --lib \
         --target-dir "$PROJECT_ROOT/other/target" \
-        -- -D warnings -D clippy::pedantic -D clippy::undocumented_unsafe_blocks 2>&1)
+        -- -D warnings -D clippy::pedantic -D clippy::undocumented_unsafe_blocks -D clippy::allow_attributes -D clippy::allow_attributes_without_reason -D clippy::large_stack_frames -D clippy::ptr_offset_with_cast -D clippy::transmute_ptr_to_ref -D clippy::panic_in_result_fn -D clippy::unwrap_in_result -D clippy::todo -D clippy::unimplemented -D clippy::dbg_macro 2>&1)
     FEATURE_CLIPPY_RC=$?
     set -e
     printf '%s\n' "$FEATURE_CLIPPY_OUT" | tail -10

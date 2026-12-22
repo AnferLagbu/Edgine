@@ -93,7 +93,7 @@
 
 **clippy 射程**：pedantic 覆盖内核双架构三成员、`host-tests`（`--all-targets`）、`src/user`（`--workspace`，双裸机三元组，不得带 `--all-targets`）、`src/rust` 壳、`edgine-abi`（独立 workspace，单独点名）；后四树一律 `--no-deps`。feature 维 2b 覆盖 `kernel_test` / `host-test`；fmt 维 2c 覆盖 kernel / host-tests / src/rust / src/user 四 crate。
 
-**clippy 口径**：不是启用所有 lint 组。门禁命令为 `cargo clippy ... -- -D warnings -D clippy::pedantic`；内核 / host-tests / src/user / feature 维另加 `-D clippy::undocumented_unsafe_blocks`。未全局启用 `restriction` / `nursery` / `cargo`（`cargo` 因 bitflags 多版本误报被移除）；`missing_safety_doc` 由 `-D warnings` 升硬。
+**clippy 口径**：不是启用所有 lint 组。门禁命令为 `cargo clippy ... -- -D warnings -D clippy::pedantic`；全部 clippy 腿统一另加 10 条显式 `-D`：`clippy::allow_attributes`、`clippy::allow_attributes_without_reason`（与 F9 共同维持当前零 `#[allow]` / `#[expect]` 抑制基线）、`clippy::large_stack_frames`、`clippy::ptr_offset_with_cast`、`clippy::transmute_ptr_to_ref`、`clippy::panic_in_result_fn`、`clippy::unwrap_in_result`、`clippy::todo`、`clippy::unimplemented`、`clippy::dbg_macro`。内核 / host-tests / src/user / feature 维另加 `-D clippy::undocumented_unsafe_blocks`。未全局启用 `restriction` / `nursery` / `cargo`（`cargo` 因 bitflags 多版本误报被移除）；`missing_safety_doc` 由 `-D warnings` 升硬。`mem_forget`（1 处刻意 `PanicGuard` disarm）与 `multiple_unsafe_ops_per_block`（413 处存量）暂不进入当前全仓门禁，新 crate 可按需在 crate 根单独收紧。
 
 > 远程仅 Gitee，无流水线；GitHub workflows 已整目录退役（五份 workflow 只覆盖七门槛的严格子集，且从不触发，属「永不红的平行门禁」；恢复须显式改 `test_github_workflows_stay_retired`），验收以本地 `ci/audit.sh full` 为准。
 
@@ -129,7 +129,7 @@ Q0: 该功能 / 状态是否触及敏感资源或敏感 TCB 状态
 
 **4.2.1 纵向切片与敏感性准入**
 
-Edgine 采用**纵向切片式、framekernel-inspired** 架构：`privileged` 按子系统内聚为纵向切片，而不是追求 Asterinas 式横向通用 OSTD 层。每个切片必须登记其守住的敏感资源 / 不变量、向 functions 提供的 safe API 面及重评条件；新增切片或向现有切片加入敏感状态，以“是否可能破坏内存安全或 I1–I6”作为准入门槛，不以 TCB 行数比例或 OSTD 纯度一票否决。FREG 是合法且重点支持的**跨切面敏感机制纵向切片**：恢复机制（capsule 重建、域隔离、页表 / IDT / NMI / IPI / watchdog、BBR / BSR / BHR 与隔离边界）留 privileged，恢复策略、健康监测、归属与级联编排归 functions，且 privileged 必须内置 fail-closed 回退；FREG-v2 按此契约落地，DECISION-L 期间不迁移旧 FREG 接口。
+Edgine 采用**纵向切片式、framekernel-inspired** 架构：`privileged` 按子系统内聚为纵向切片，而不是追求 Asterinas 式横向通用 OSTD 层。每个切片必须登记其守住的敏感资源 / 不变量、向 functions 提供的 safe API 面及重评条件；新增切片或向现有切片加入敏感状态，以“是否可能破坏内存安全或 I1–I6”作为准入门槛，不以 TCB 行数比例或 OSTD 纯度一票否决。
 
 **4.2.2 同址例外与登记**
 

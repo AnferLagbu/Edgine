@@ -77,7 +77,8 @@ fn read_text(inode: &dyn Inode, pwm: u64) -> Result<String, KernelError> {
         out.extend_from_slice(&buf[..n]);
         offset += n as u64;
     }
-    Ok(String::from_utf8(out).expect("maps 输出必须是 UTF-8"))
+    let text = String::from_utf8(out).map_err(|_| KernelError::InvalidArgument)?;
+    Ok(text)
 }
 
 /// 目标被回收后，同一个已打开的 `maps` 句柄仍读得到打开时钉住的最后一份映射.

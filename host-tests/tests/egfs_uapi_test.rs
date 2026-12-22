@@ -95,7 +95,7 @@ fn create_raw(
         core::ptr::from_mut(&mut req) as usize,
     ) {
         Ok(0) => Ok(req.snap_id),
-        Ok(_) => panic!("create ioctl 应返回 0"),
+        Ok(_) => Err(KernelError::Io),
         Err(err) => Err(err),
     }
 }
@@ -111,7 +111,7 @@ fn list_snapshots(
     let mut req = EgfsSnapshotList {
         version: EGFS_UAPI_VERSION,
         flags: 0,
-        count: u32::try_from(entries.len()).expect("容量应能收窄到 u32"),
+        count: u32::try_from(entries.len()).map_err(|_| KernelError::InvalidArgument)?,
         total: 0,
         entries: entries.as_mut_ptr() as u64,
     };
@@ -162,7 +162,7 @@ fn clone_snapshot(file: &RegularFile, snap_id: u64, name: &str) -> Result<u64, K
         core::ptr::from_mut(&mut req) as usize,
     ) {
         Ok(0) => Ok(req.dataset_id),
-        Ok(_) => panic!("clone ioctl 应返回 0"),
+        Ok(_) => Err(KernelError::Io),
         Err(err) => Err(err),
     }
 }
