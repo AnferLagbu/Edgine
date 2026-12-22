@@ -1,397 +1,463 @@
 #![deny(unsafe_code)]
 #![deny(missing_docs)]
-//! cgroupfs — 控制组文件系统
-//!
-//! @SAFE: 本文件不含 unsafe 代码。
-//! 所有 unsafe 操作已委托至 `functions::fs::api`。
+//! cgroupfs — 控制组层级在真实 VFS 上的目录视图
 //!
 //! ## 职责
 //!
-//! - 提供 cgroup 层级结构 (/sys/fs/cgroup/)
-//! - 管理资源限制 (CPU, 内存, IO 等)
+//! - 把 privileged `CgroupSubsystem` 的 cgroup 层级映射为可挂载的 VFS 文件系统；
+//! - 每个目录 inode 携带对应 cgroup 编号，供 `clone3(CLONE_INTO_CGROUP)`
+//!   从已打开的目录 fd 解析目标 cgroup；
+//! - `mkdir` / `rmdir` 直接增删 cgroup 层级；`readdir` / `stat` / `resolve`
+//!   从同一份子系统状态读取，不另建第二套 cgroup 表。
 //!
-//! ## 参考
+//! ## 边界
 //!
-//! - Linux cgroup 文档: Documentation/admin-guide/cgroup-v2.rst
+//! - 当前只暴露目录树；控制接口文件（`cgroup.procs` 等）尚未接线，不伪造
+//!   可读/可写文件节点。
+//! - 目录属主固定为 PWM 0，模式 0755；创建/删除目录要求 SYSTEM 域
+//!   `CAP_SYS_ADMIN`。
+//! - 目录 fd 被打开后若其 cgroup 被 `rmdir`，`Inode::cgroup_id` 仍返回旧编号；
+//!   `clone3` 解析时再查子系统，目标已消失返回 `ENOENT`。
 
-use crate::privileged::sync::IrqSpinLock as Mutex;
-use crate::privileged::sync::OnceLock;
-use crate::privileged::syscall::Errno;
+use alloc::sync::Arc;
 
-// ============================================================================
-// 常量
-// ============================================================================
+use super::authorize;
+use super::inode::Inode;
+use super::vfs_types::{
+    FileSystem, KernelError, KernelResult, SubjectId, VfsDirEntry, VfsFileType, VfsOpenFlags,
+    VfsSeekWhence, VfsStat,
+};
+use crate::functions::intcast::low_u32_from_u64;
+use crate::privileged::proc::cgroup::{
+    CgroupSubsystem, Errno as CgroupErrno, cgroup_is_initialized, cgroup_subsystem,
+};
 
-/// 最大控制器数
-pub const MAX_CONTROLLERS: usize = 4;
+/// 节点号低位编码：低 2 位留给节点种类（当前目录唯一，固定 0）.
+const NODE_KIND_SHIFT: u32 = 2;
 
-/// 最大组数
-pub const MAX_GROUPS: usize = 32;
+/// 全局 cgroupfs 单例 — 注册到 VFS 注册表.
+pub static CGROUP_FS: CgroupFs = CgroupFs;
 
-/// 名称最大长度
-pub const MAX_NAME_LEN: usize = 32;
+/// cgroupfs 的 `FileSystem` 实现（无状态；层级状态在 `CgroupSubsystem`）.
+pub struct CgroupFs;
 
-/// 值最大长度
-pub const MAX_VALUE_LEN: usize = 64;
-
-// ============================================================================
-// 控制器
-// ============================================================================
-
-/// cgroup 控制器
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CgroupController {
-    /// CPU 控制器
-    Cpu,
-    /// 内存控制器
-    Memory,
-    /// IO 控制器
-    Io,
-    /// PIDs 控制器
-    Pids,
-}
-
-impl CgroupController {
-    /// 从名称解析
-    #[must_use]
-    pub fn from_name(name: &str) -> Option<Self> {
-        match name {
-            "cpu" => Some(Self::Cpu),
-            "memory" => Some(Self::Memory),
-            "io" => Some(Self::Io),
-            "pids" => Some(Self::Pids),
-            _ => None,
-        }
-    }
-
-    /// 获取控制器名称
-    #[must_use]
-    pub fn name(self) -> &'static str {
-        match self {
-            Self::Cpu => "cpu",
-            Self::Memory => "memory",
-            Self::Io => "io",
-            Self::Pids => "pids",
-        }
-    }
-}
-
-// ============================================================================
-// 节点
-// ============================================================================
-
-/// cgroup 节点
-#[derive(Debug, Clone, Copy)]
-pub struct CgroupNode {
-    /// 节点名称
-    pub name: [u8; MAX_NAME_LEN],
-    /// 名称长度
-    pub name_len: u8,
-    /// 节点值
-    pub value: [u8; MAX_VALUE_LEN],
-    /// 值长度
-    pub value_len: u8,
-}
-
-impl Default for CgroupNode {
-    /// 使用默认构造 (等价于 `Self::new`)。
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl CgroupNode {
-    /// 创建空的 cgroup 节点 (名称与值均为零长度)。
+impl CgroupFs {
+    /// 构造实例.
     #[must_use]
     pub const fn new() -> Self {
-        Self {
-            name: [0u8; MAX_NAME_LEN],
-            name_len: 0,
-            value: [0u8; MAX_VALUE_LEN],
-            value_len: 0,
+        Self
+    }
+
+    /// 子系统是否已按启动顺序初始化.
+    fn ready_subsystem() -> KernelResult<&'static CgroupSubsystem> {
+        if cgroup_is_initialized() {
+            Ok(cgroup_subsystem())
+        } else {
+            Err(KernelError::NotInitialized)
         }
     }
-
-    /// 设置名称
-    pub fn set_name(&mut self, name: &str) {
-        let bytes = name.as_bytes();
-        let len = bytes.len().min(MAX_NAME_LEN);
-        self.name[..len].copy_from_slice(&bytes[..len]);
-        self.name_len = crate::functions::intcast::low_u8_from_usize(len);
-    }
-
-    /// 获取名称
-    #[must_use]
-    pub fn get_name(&self) -> &str {
-        core::str::from_utf8(&self.name[..self.name_len as usize]).unwrap_or("")
-    }
-
-    /// 设置值
-    pub fn set_value(&mut self, value: &str) {
-        let bytes = value.as_bytes();
-        let len = bytes.len().min(MAX_VALUE_LEN);
-        self.value[..len].copy_from_slice(&bytes[..len]);
-        self.value_len = crate::functions::intcast::low_u8_from_usize(len);
-    }
-
-    /// 获取值
-    #[must_use]
-    pub fn get_value(&self) -> &str {
-        core::str::from_utf8(&self.value[..self.value_len as usize]).unwrap_or("")
-    }
-}
-
-// ============================================================================
-// 组
-// ============================================================================
-
-/// cgroup 组
-#[derive(Debug, Clone, Copy)]
-pub struct CgroupGroup {
-    /// 组名称
-    pub name: [u8; MAX_NAME_LEN],
-    /// 名称长度
-    pub name_len: u8,
-    /// 控制器
-    pub controller: CgroupController,
-    /// 节点
-    pub nodes: [CgroupNode; 4],
-    /// 节点数量
-    pub node_count: u8,
-}
-
-impl CgroupGroup {
-    /// 创建空的 cgroup 组, 绑定指定控制器。
-    #[must_use]
-    pub const fn new(controller: CgroupController) -> Self {
-        Self {
-            name: [0u8; MAX_NAME_LEN],
-            name_len: 0,
-            controller,
-            nodes: [const { CgroupNode::new() }; 4],
-            node_count: 0,
-        }
-    }
-
-    /// 设置名称
-    pub fn set_name(&mut self, name: &str) {
-        let bytes = name.as_bytes();
-        let len = bytes.len().min(MAX_NAME_LEN);
-        self.name[..len].copy_from_slice(&bytes[..len]);
-        self.name_len = crate::functions::intcast::low_u8_from_usize(len);
-    }
-
-    /// 获取名称
-    #[must_use]
-    pub fn get_name(&self) -> &str {
-        core::str::from_utf8(&self.name[..self.name_len as usize]).unwrap_or("")
-    }
-
-    /// 添加节点
-    ///
-    /// # Errors
-    /// 当节点表已满 (`node_count` 达到容量上限) 时返回 `ENOMEM`.
-    pub fn add_node(&mut self, node: CgroupNode) -> Result<(), Errno> {
-        if self.node_count as usize >= self.nodes.len() {
-            return Err(Errno::Enomem);
-        }
-        self.nodes[self.node_count as usize] = node;
-        self.node_count += 1;
-        Ok(())
-    }
-
-    /// 查找节点
-    #[must_use]
-    pub fn find_node(&self, name: &str) -> Option<&CgroupNode> {
-        self.nodes[..self.node_count as usize]
-            .iter()
-            .find(|node| node.get_name() == name)
-    }
-
-    /// 更新节点值
-    ///
-    /// # Errors
-    /// 当不存在名为 `name` 的节点时返回 `ENOENT`.
-    pub fn update_node(&mut self, name: &str, value: &str) -> Result<(), Errno> {
-        for i in 0..self.node_count as usize {
-            if self.nodes[i].get_name() == name {
-                self.nodes[i].set_value(value);
-                return Ok(());
-            }
-        }
-        Err(Errno::Enoent)
-    }
-}
-
-// ============================================================================
-// cgroup 文件系统
-// ============================================================================
-
-/// cgroup 文件系统
-pub struct CgroupFs {
-    /// 组
-    pub groups: [CgroupGroup; MAX_GROUPS],
-    /// 组数量
-    pub group_count: u32,
 }
 
 impl Default for CgroupFs {
-    /// 使用默认构造 (等价于 `Self::new`)。
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl CgroupFs {
-    /// 创建空的 cgroup 文件系统实例。
-    #[must_use]
-    pub const fn new() -> Self {
+/// 把相对路径解析为 cgroup 编号（根为 0）.
+fn resolve_cgroup_path(subsystem: &CgroupSubsystem, rel_path: &str) -> KernelResult<u64> {
+    let path = rel_path.trim_start_matches('/');
+    if path.is_empty() {
+        return Ok(0);
+    }
+    let mut current = 0u64;
+    for component in path.split('/') {
+        if component.is_empty() || component == "." || component == ".." {
+            return Err(KernelError::InvalidArgument);
+        }
+        current = subsystem
+            .child_by_name(current, component)
+            .ok_or(KernelError::FileNotFound)?;
+    }
+    Ok(current)
+}
+
+/// 目录 cgroup 编号 → 稳定 VFS 节点号（根 cgroup 0 映射为非零节点号 4）.
+fn dir_node_id(cgroup_id: u64) -> u32 {
+    low_u32_from_u64(cgroup_id.saturating_add(1)) << NODE_KIND_SHIFT
+}
+
+/// VFS 节点号 → 目录 cgroup 编号.
+fn cgroup_id_from_node_id(node_id: u32) -> Option<u64> {
+    if node_id & ((1 << NODE_KIND_SHIFT) - 1) != 0 {
+        return None;
+    }
+    let stored = node_id >> NODE_KIND_SHIFT;
+    Some(u64::from(stored.checked_sub(1)?))
+}
+
+/// 把 `fs_mkdir` 的完整相对路径拆成父路径与新目录名.
+fn split_parent_name(rel_path: &str) -> KernelResult<(&str, &str)> {
+    let path = rel_path.trim_start_matches('/');
+    if path.is_empty() || path.ends_with('/') {
+        return Err(KernelError::InvalidArgument);
+    }
+    match path.rsplit_once('/') {
+        Some((parent, name)) => {
+            if name.is_empty() {
+                Err(KernelError::InvalidArgument)
+            } else {
+                Ok((parent, name))
+            }
+        }
+        None => Ok(("", path)),
+    }
+}
+
+/// cgroup 子系统错误 → VFS `KernelError`.
+fn map_cgroup_error(errno: CgroupErrno) -> KernelError {
+    match errno {
+        CgroupErrno::Eperm => KernelError::PermissionDenied,
+        CgroupErrno::Enoent => KernelError::FileNotFound,
+        CgroupErrno::Eagain => KernelError::WouldBlock,
+        CgroupErrno::Enomem => KernelError::NoMemory,
+        CgroupErrno::Ebusy => KernelError::Busy,
+        CgroupErrno::Einval => KernelError::InvalidArgument,
+        CgroupErrno::Eexist => KernelError::AlreadyExists,
+    }
+}
+
+/// cgroup 目录的公开属性.
+fn stat_for(cgroup_id: u64) -> VfsStat {
+    VfsStat {
+        node_id: dir_node_id(cgroup_id),
+        mode: 0o040_755,
+        uid: 0,
+        gid: 0,
+        size: 0,
+        owner_pwm: 0,
+        group_pwm: 0,
+        perm: 0o755,
+        file_type: VfsFileType::Dir.as_u8(),
+        rdev: 0,
+        sensitivity: 0,
+        ..VfsStat::default()
+    }
+}
+
+/// 已打开的 cgroup 目录 inode.
+struct CgroupDirInode {
+    cgroup_id: u64,
+    mount_idx: u32,
+}
+
+impl CgroupDirInode {
+    fn new(cgroup_id: u64, mount_idx: u32) -> Self {
         Self {
-            groups: [const { CgroupGroup::new(CgroupController::Cpu) }; MAX_GROUPS],
-            group_count: 0,
+            cgroup_id,
+            mount_idx,
         }
     }
 
-    /// 创建组
-    ///
-    /// # Errors
-    /// 当组数量已达上限 (`MAX_GROUPS`) 时返回 `ENOMEM`;
-    /// 当已存在同名组时返回 `EEXIST`.
-    pub fn create_group(&mut self, name: &str, controller: CgroupController) -> Result<(), Errno> {
-        if self.group_count as usize >= MAX_GROUPS {
-            return Err(Errno::Enomem);
+    /// 目录对应的 cgroup 仍存在时返回 `Ok(())`.
+    fn ensure_live(&self) -> KernelResult<()> {
+        let subsystem = CgroupFs::ready_subsystem()?;
+        if subsystem.find(self.cgroup_id).is_some() {
+            Ok(())
+        } else {
+            Err(KernelError::FileNotFound)
         }
+    }
+}
 
-        // 检查是否已存在
-        for group in &self.groups[..self.group_count as usize] {
-            if group.get_name() == name {
-                return Err(Errno::Eexist);
-            }
+impl Inode for CgroupDirInode {
+    fn read(&self, _offset: u64, _buf: &mut [u8], _pwm: u64) -> KernelResult<usize> {
+        Err(KernelError::IsDirectory)
+    }
+
+    fn write(&self, _offset: u64, _buf: &[u8], _pwm: u64) -> KernelResult<usize> {
+        Err(KernelError::IsDirectory)
+    }
+
+    fn stat(&self, _pwm: u64) -> KernelResult<VfsStat> {
+        self.ensure_live()?;
+        Ok(stat_for(self.cgroup_id))
+    }
+
+    fn truncate(&self, _size: u64, _pwm: u64) -> KernelResult<()> {
+        Err(KernelError::IsDirectory)
+    }
+
+    fn seek(
+        &self,
+        _offset: i64,
+        _whence: VfsSeekWhence,
+        _current_offset: u64,
+    ) -> KernelResult<u64> {
+        Err(KernelError::IsDirectory)
+    }
+
+    fn is_dir(&self) -> bool {
+        true
+    }
+
+    fn readdir(&self, offset: u64) -> KernelResult<(alloc::string::String, VfsFileType, u32, u64)> {
+        self.ensure_live()?;
+        let subsystem = CgroupFs::ready_subsystem()?;
+        let children = subsystem
+            .children_snapshot(self.cgroup_id)
+            .ok_or(KernelError::FileNotFound)?;
+        let index = usize::try_from(offset).map_err(|_| KernelError::InvalidArgument)?;
+        let Some((child_id, name)) = children.get(index) else {
+            return Ok((alloc::string::String::new(), VfsFileType::File, 0, 0));
+        };
+        Ok((
+            name.clone(),
+            VfsFileType::Dir,
+            dir_node_id(*child_id),
+            offset.saturating_add(1),
+        ))
+    }
+
+    fn chmod(&self, _mode: u16, _pwm: u64) -> KernelResult<()> {
+        Err(KernelError::PermissionDenied)
+    }
+
+    fn chown(&self, _owner_pwm: u64, _group_pwm: u64, _pwm: u64) -> KernelResult<()> {
+        Err(KernelError::PermissionDenied)
+    }
+
+    fn node_id(&self) -> u32 {
+        dir_node_id(self.cgroup_id)
+    }
+
+    fn mount_idx(&self) -> u32 {
+        self.mount_idx
+    }
+
+    fn pread_inode(&self, _offset: u64, _buf: &mut [u8], _pwm: u64) -> KernelResult<usize> {
+        Err(KernelError::IsDirectory)
+    }
+
+    fn cgroup_id(&self) -> Option<u64> {
+        Some(self.cgroup_id)
+    }
+}
+
+impl FileSystem for CgroupFs {
+    fn name(&self) -> &'static str {
+        "cgroupfs"
+    }
+
+    fn fs_init(&self) -> KernelResult<()> {
+        Self::ready_subsystem().map(|_| ())
+    }
+
+    fn fs_mount(&self, _path: &str) -> KernelResult<()> {
+        Self::ready_subsystem().map(|_| ())
+    }
+
+    fn fs_open(
+        &self,
+        rel_path: &str,
+        flags: u32,
+        _subject: SubjectId,
+    ) -> KernelResult<Arc<dyn Inode>> {
+        let subsystem = Self::ready_subsystem()?;
+        let cgroup_id = resolve_cgroup_path(subsystem, rel_path)?;
+        let write_bits =
+            VfsOpenFlags::WRONLY.bits() | VfsOpenFlags::RDWR.bits() | VfsOpenFlags::TRUNC.bits();
+        if flags & write_bits != 0 {
+            return Err(KernelError::IsDirectory);
         }
+        Ok(Arc::new(CgroupDirInode::new(cgroup_id, 0)) as Arc<dyn Inode>)
+    }
 
-        let idx = self.group_count as usize;
-        self.groups[idx].set_name(name);
-        self.groups[idx].controller = controller;
-        self.groups[idx].node_count = 0;
+    fn fs_close(&self, _handle: u32) -> KernelResult<()> {
+        Err(KernelError::NotSupported)
+    }
 
-        // 添加默认节点
-        let mut node = CgroupNode::new();
-        node.set_name("cgroup.controllers");
-        node.set_value(controller.name());
-        let _ = self.groups[idx].add_node(node);
+    fn fs_read(
+        &self,
+        _handle: u32,
+        _offset: u64,
+        _buf: &mut [u8],
+        _subject: SubjectId,
+    ) -> KernelResult<usize> {
+        Err(KernelError::NotSupported)
+    }
 
-        let mut node = CgroupNode::new();
-        node.set_name("cgroup.procs");
-        node.set_value("");
-        let _ = self.groups[idx].add_node(node);
+    fn fs_write(
+        &self,
+        _handle: u32,
+        _offset: u64,
+        _buf: &[u8],
+        _subject: SubjectId,
+    ) -> KernelResult<usize> {
+        Err(KernelError::NotSupported)
+    }
 
-        self.group_count += 1;
+    fn fs_stat(&self, rel_path: &str, _subject: SubjectId) -> KernelResult<VfsStat> {
+        let subsystem = Self::ready_subsystem()?;
+        let cgroup_id = resolve_cgroup_path(subsystem, rel_path)?;
+        Ok(stat_for(cgroup_id))
+    }
+
+    fn fs_chmod(&self, _rel_path: &str, _mode: u16, _subject: SubjectId) -> KernelResult<()> {
+        Err(KernelError::PermissionDenied)
+    }
+
+    fn fs_chown(
+        &self,
+        _rel_path: &str,
+        _owner_subject: SubjectId,
+        _group_subject: SubjectId,
+        _subject: SubjectId,
+    ) -> KernelResult<()> {
+        Err(KernelError::PermissionDenied)
+    }
+
+    fn fs_mkdir(&self, rel_path: &str, subject: SubjectId) -> KernelResult<()> {
+        authorize::require_system_admin(subject)?;
+        let subsystem = Self::ready_subsystem()?;
+        let (parent_path, name) = split_parent_name(rel_path)?;
+        let parent_id = resolve_cgroup_path(subsystem, parent_path)?;
+        subsystem
+            .create_named_child(parent_id, name)
+            .map(|_| ())
+            .map_err(map_cgroup_error)
+    }
+
+    fn fs_unlink(&self, _rel_path: &str, _subject: SubjectId) -> KernelResult<()> {
+        Err(KernelError::PermissionDenied)
+    }
+
+    fn fs_rmdir(&self, rel_path: &str, subject: SubjectId) -> KernelResult<()> {
+        authorize::require_system_admin(subject)?;
+        let subsystem = Self::ready_subsystem()?;
+        let path = rel_path.trim_matches('/');
+        if path.is_empty() {
+            return Err(KernelError::Busy);
+        }
+        let cgroup_id = resolve_cgroup_path(subsystem, path)?;
+        subsystem.remove_cgroup(cgroup_id).map_err(map_cgroup_error)
+    }
+
+    fn fs_rename(&self, _old_path: &str, _new_path: &str, _subject: SubjectId) -> KernelResult<()> {
+        Err(KernelError::NotSupported)
+    }
+
+    fn fs_readdir(
+        &self,
+        _handle: u32,
+        _offset: u64,
+        _entry: &mut VfsDirEntry,
+    ) -> KernelResult<bool> {
+        Err(KernelError::NotSupported)
+    }
+
+    fn fs_resolve_path(&self, rel_path: &str) -> Option<u32> {
+        let subsystem = Self::ready_subsystem().ok()?;
+        resolve_cgroup_path(subsystem, rel_path)
+            .ok()
+            .map(dir_node_id)
+    }
+
+    fn fs_resolve_inode(&self, inode_id: u32, mount_idx: u32) -> Option<Arc<dyn Inode>> {
+        let subsystem = Self::ready_subsystem().ok()?;
+        let cgroup_id = cgroup_id_from_node_id(inode_id)?;
+        subsystem.find(cgroup_id)?;
+        Some(Arc::new(CgroupDirInode::new(cgroup_id, mount_idx)) as Arc<dyn Inode>)
+    }
+
+    fn fs_pread_inode(
+        &self,
+        _node_id: u32,
+        _offset: u64,
+        _buf: &mut [u8],
+        _subject: SubjectId,
+    ) -> KernelResult<usize> {
+        Err(KernelError::IsDirectory)
+    }
+
+    fn fs_sync(&self) -> KernelResult<()> {
         Ok(())
     }
 
-    /// 删除组
-    ///
-    /// # Errors
-    /// 当不存在名为 `name` 的组时返回 `ENOENT`.
-    pub fn delete_group(&mut self, name: &str) -> Result<(), Errno> {
-        let mut found = false;
-        for i in 0..self.group_count as usize {
-            if self.groups[i].get_name() == name {
-                found = true;
-                // 移动后面的组
-                for j in i..(self.group_count as usize - 1) {
-                    self.groups[j] = self.groups[j + 1];
-                }
-                self.group_count -= 1;
+    fn fs_create(
+        &self,
+        _parent_path: &str,
+        _name: &str,
+        _subject: SubjectId,
+    ) -> KernelResult<Arc<dyn Inode>> {
+        Err(KernelError::PermissionDenied)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloc::vec::Vec;
+
+    #[test]
+    fn node_id_round_trips_cgroup_ids() {
+        for cgroup_id in [0u64, 1, 17, 4096] {
+            let node_id = dir_node_id(cgroup_id);
+            assert_ne!(node_id, 0);
+            assert_eq!(cgroup_id_from_node_id(node_id), Some(cgroup_id));
+        }
+        assert_eq!(cgroup_id_from_node_id(1), None, "低两位非目录类型必须拒绝");
+        assert_eq!(cgroup_id_from_node_id(0), None, "节点号 0 不是合法目录");
+    }
+
+    #[test]
+    fn split_parent_name_handles_root_and_nested_paths() {
+        assert_eq!(split_parent_name("group").unwrap(), ("", "group"));
+        assert_eq!(
+            split_parent_name("parent/child").unwrap(),
+            ("parent", "child")
+        );
+        assert!(split_parent_name("").is_err());
+        assert!(split_parent_name("parent/").is_err());
+    }
+
+    #[test]
+    fn cgroup_vfs_round_trip_uses_shared_subsystem() {
+        crate::privileged::proc::cgroup::cgroup_init();
+        let fs = CgroupFs::new();
+        let subject = SubjectId::new(0);
+        let name = "cgroupfs_unit_test";
+        let _ = fs.fs_rmdir(name, subject);
+        fs.fs_mkdir(name, subject).expect("mkdir cgroup");
+        let node_id = fs.fs_resolve_path(name).expect("resolve cgroup");
+        let cgroup_id = cgroup_subsystem()
+            .child_by_name(0, name)
+            .expect("subsystem 必须持有同一目录");
+        let inode = fs.fs_open(name, 0, subject).expect("open cgroup dir");
+        assert_eq!(
+            inode.cgroup_id(),
+            Some(cgroup_id),
+            "目录 inode 必须携带 cgroup 编号"
+        );
+        assert_eq!(inode.node_id(), node_id);
+        let entries = fs.fs_resolve_inode(dir_node_id(0), 0).expect("root inode");
+        let mut names = Vec::new();
+        let mut offset = 0u64;
+        loop {
+            let (entry, _, _, next) = entries.readdir(offset).expect("readdir root");
+            if next == 0 {
                 break;
             }
+            names.push(entry);
+            offset = next;
         }
-        if found { Ok(()) } else { Err(Errno::Enoent) }
+        assert!(names.iter().any(|n| n == name), "根目录必须列出子 cgroup");
+        assert_eq!(
+            fs.fs_rmdir(name, SubjectId::new(1)),
+            Err(KernelError::PermissionDenied)
+        );
+        fs.fs_rmdir(name, subject).expect("rmdir cgroup");
+        assert!(fs.fs_resolve_path(name).is_none());
+        assert!(inode.stat(0).is_err(), "删除后旧 inode 必须报告目标不存在");
     }
-
-    /// 查找组
-    #[must_use]
-    pub fn find_group(&self, name: &str) -> Option<&CgroupGroup> {
-        self.groups[..self.group_count as usize]
-            .iter()
-            .find(|group| group.get_name() == name)
-    }
-
-    /// 读取节点值
-    ///
-    /// # Errors
-    /// 当组为空或不存在指定组/节点时返回 `ENOENT`;
-    /// 当 `buf` 长度小于节点值长度时返回 `EINVAL`.
-    pub fn read_node(&self, group: &str, node: &str, buf: &mut [u8]) -> Result<usize, Errno> {
-        let g = if group.is_empty() {
-            // 根组不存在, 返回错误
-            return Err(Errno::Enoent);
-        } else {
-            self.find_group(group).ok_or(Errno::Enoent)?
-        };
-
-        let n = g.find_node(node).ok_or(Errno::Enoent)?;
-        let value = n.get_value().as_bytes();
-        if buf.len() < value.len() {
-            return Err(Errno::Einval);
-        }
-        buf[..value.len()].copy_from_slice(value);
-        Ok(value.len())
-    }
-
-    /// 写入节点值
-    ///
-    /// # Errors
-    /// 当组为空或不存在指定组/节点时返回 `ENOENT`;
-    /// 当 `data` 不是合法 UTF-8 时返回 `EINVAL`.
-    pub fn write_node(&mut self, group: &str, node: &str, data: &[u8]) -> Result<(), Errno> {
-        let g = if group.is_empty() {
-            return Err(Errno::Enoent);
-        } else {
-            self.groups
-                .iter_mut()
-                .find(|g| g.get_name() == group)
-                .ok_or(Errno::Enoent)?
-        };
-
-        let value = core::str::from_utf8(data).map_err(|_| Errno::Einval)?;
-        g.update_node(node, value)
-    }
-}
-
-// ============================================================================
-// 全局实例
-// ============================================================================
-
-/// 全局 cgroup 文件系统实例
-static CGROUP_FS: OnceLock<Mutex<CgroupFs>> = OnceLock::new();
-
-/// 获取 cgroup 文件系统实例
-pub fn get_cgroup_fs() -> &'static Mutex<CgroupFs> {
-    CGROUP_FS.get_or_init(|slot| {
-        slot.write(Mutex::new(CgroupFs::new()));
-    })
-}
-
-// ============================================================================
-// safe API
-// ============================================================================
-
-/// 挂载 cgroupfs
-pub fn mount_cgroupfs() {
-    let fs = get_cgroup_fs();
-    let mut fs = fs.lock();
-    // 创建默认组
-    let _ = fs.create_group("system", CgroupController::Cpu);
-    let _ = fs.create_group("system", CgroupController::Memory);
-    let _ = fs.create_group("system", CgroupController::Io);
-    let _ = fs.create_group("system", CgroupController::Pids);
-}
-
-/// 卸载 cgroupfs
-pub fn umount_cgroupfs() {
-    // 重置为新实例
-    // 注意: OnceLock 无法重置, 这里只是清空数据
-    let mut fs = get_cgroup_fs().lock();
-    fs.group_count = 0;
 }

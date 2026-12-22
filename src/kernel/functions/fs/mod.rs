@@ -286,6 +286,9 @@ fn install_filesystem_registry() {
         && registry
             .register_filesystem("procfs", &crate::functions::fs::procfs_vfs::PROCFS_FS)
             .is_ok()
+        && registry
+            .register_filesystem("cgroupfs", &crate::functions::fs::cgroupfs::CGROUP_FS)
+            .is_ok()
     {
         // 重复 init 时安装失败 (表已存在) — 幂等, 保留原表
         let _ = set_fs_registry(registry);

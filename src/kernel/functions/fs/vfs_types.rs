@@ -22,7 +22,7 @@ pub const VFS_MAX_NAME: usize = 64;
 /// 同时挂载的文件系统最大数量
 pub const VFS_MAX_MOUNTS: usize = 8;
 /// 文件系统注册表最大条目数 (注册的 FS 种类上限; 超限注册 fail-closed)
-pub const FS_REGISTRY_MAX_ENTRIES: usize = 8;
+pub const FS_REGISTRY_MAX_ENTRIES: usize = 12;
 
 /// 主体标识 (不透明) — 文件系统只透传与持久化, 解释权在判定方
 ///
@@ -159,6 +159,8 @@ pub enum FsType {
     OverlayFs,
     /// procfs 伪文件系统
     ProcFs,
+    /// cgroupfs 控制组层级伪文件系统
+    CgroupFs,
     /// 未知/未识别类型
     Unknown,
 }
@@ -176,6 +178,7 @@ impl FsType {
             "tmpfs" => Self::TmpFs,
             "overlay" => Self::OverlayFs,
             "procfs" => Self::ProcFs,
+            "cgroupfs" => Self::CgroupFs,
             _ => Self::Unknown,
         }
     }
@@ -192,6 +195,7 @@ impl FsType {
             Self::TmpFs => "tmpfs",
             Self::OverlayFs => "overlay",
             Self::ProcFs => "procfs",
+            Self::CgroupFs => "cgroupfs",
             Self::Unknown => "unknown",
         }
     }
@@ -204,7 +208,12 @@ impl FsType {
     pub fn is_nodev(self) -> bool {
         matches!(
             self,
-            Self::RamFs | Self::DevFs | Self::TmpFs | Self::OverlayFs | Self::ProcFs
+            Self::RamFs
+                | Self::DevFs
+                | Self::TmpFs
+                | Self::OverlayFs
+                | Self::ProcFs
+                | Self::CgroupFs
         )
     }
 }
@@ -974,6 +983,7 @@ mod tests {
         assert_eq!(FsType::from_name("ramfs"), FsType::RamFs, "ramfs");
         assert_eq!(FsType::from_name("egfs"), FsType::Egfs, "egfs");
         assert_eq!(FsType::from_name("procfs"), FsType::ProcFs, "procfs");
+        assert_eq!(FsType::from_name("cgroupfs"), FsType::CgroupFs, "cgroupfs");
         assert_eq!(FsType::from_name("ext4"), FsType::Unknown, "未知名称");
     }
 
@@ -982,6 +992,7 @@ mod tests {
         assert_eq!(FsType::RamFs.as_str(), "ramfs", "RamFs 回写");
         assert_eq!(FsType::Egfs.as_str(), "egfs", "Egfs 回写");
         assert_eq!(FsType::ProcFs.as_str(), "procfs", "ProcFs 回写");
+        assert_eq!(FsType::CgroupFs.as_str(), "cgroupfs", "CgroupFs 回写");
         assert_eq!(FsType::Unknown.as_str(), "unknown", "Unknown 回写");
     }
 

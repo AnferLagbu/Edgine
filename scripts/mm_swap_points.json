@@ -46,8 +46,8 @@
     {
       "file": "src/kernel/privileged/proc/process.rs",
       "kind": "release",
-      "count": 1,
-      "reason": "`Process::drop` 注销自有 mm；PCB 释放发生在 `drop(table)` 之后，读者不可能拿到已摘除槽位的指针，故无需表锁。"
+      "count": 2,
+      "reason": "`Process::drop` 注销自有 mm（PCB 释放发生在 drop(table) 之后，无读者）；`inherit_mm_from` 在子进程 mm_cid 位图分配失败时撤销刚登记的 mm_retain，回滚发生在子进程发布前且父进程仍持有有效引用，不涉及跨进程读者。"
     },
     {
       "file": "src/kernel/privileged/proc/process.rs",

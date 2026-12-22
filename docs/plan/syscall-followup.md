@@ -1159,11 +1159,10 @@ src/kernel/functions/driver/usb/xhci.rs::set_command_ring
 src/kernel/functions/driver/usb/xhci.rs::set_config
 src/kernel/functions/driver/usb/xhci.rs::set_dcbaa
 src/kernel/functions/driver/virtio/net.rs::read_link_status
-src/kernel/functions/fs/cgroupfs.rs::delete_group
-src/kernel/functions/fs/cgroupfs.rs::mount_cgroupfs
-src/kernel/functions/fs/cgroupfs.rs::umount_cgroupfs
 src/kernel/functions/fs/configfs.rs::delete_dir
 src/kernel/functions/fs/configfs.rs::mount_configfs
+src/kernel/functions/fs/configfs.rs::read_node
+src/kernel/functions/fs/configfs.rs::write_node
 src/kernel/functions/fs/configfs.rs::umount_configfs
 src/kernel/functions/fs/devfs.rs::is_physical
 src/kernel/functions/fs/devfs.rs::is_virtual

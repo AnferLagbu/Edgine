@@ -95,7 +95,7 @@
   - 描述：VDSO/hwcaps/`AT_PLATFORM`、clone3 高级字段、扩展 rseq、匿名共享内存。
   - 方案：2026-12-22 用户明确不再等待触发消费者，直接落地 `LC-3-a/b/c`；`MM-01` 已由 R1-3 收口。
   - 状态：[X]
-  - 详情：`LC-3-a` 最小 vDSO（共享 4K ELF64 页、双架构符号桩、`AT_SYSINFO_EHDR`）+ 真实 hwcaps/`AT_PLATFORM`；`LC-3-b` clone3 `set_tid`（根 ns，size 0/1，PID 1..255）与 `CLONE_INTO_CGROUP`（Edgine cgroup id）；`LC-3-c` 33B 扩展 rseq（`node_id`/`mm_cid` 与刷新）；均带宿主测试与双架构 QEMU 标记（`[LC3] AUXV`、`[CLONE3]`、`[COMPAT] LC3 RSEQ`），详见 [linux-compat-maintenance.md](./linux-compat-maintenance.md)。
+  - 详情：`LC-3-a` 最小 vDSO（共享 4K ELF64 页、双架构符号桩、`AT_SYSINFO_EHDR`）+ 真实 hwcaps/`AT_PLATFORM`；`LC-3-b` clone3 `set_tid`（根 ns，size 0/1，PID 1..255）与 `CLONE_INTO_CGROUP`（cgroupfs 目录 fd 解析，含 EBADF/ENOTDIR/ENOENT 负例）；`LC-3-c` 33B 扩展 rseq（`node_id`/per-mm `mm_cid` 与刷新）；均带宿主测试与双架构 QEMU 标记（`[LC3] AUXV`、`[CLONE3]`、`[COMPAT] LC3 RSEQ`），详见 [linux-compat-maintenance.md](./linux-compat-maintenance.md)。
 
 - **LC 线验收**
   - 描述：每条 LC 条目必须同时有宿主测试、双架构 QEMU `[COMPAT]` 标记与失败分支；禁止只凭退出码 0 判绿。

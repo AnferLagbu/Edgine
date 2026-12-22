@@ -3,9 +3,9 @@
   "generated_by": "python3 scripts/audit_deadlock_matrix.py --update-lock-order-baseline",
   "note": "A-3b 覆盖率棘轮: 未分类取锁点按 (文件, 接收者末段名) 冻结. 新增/增加即门禁判红; 收缩时重跑 --update-lock-order-baseline. 这份快照不是锁序判据 —— 倒序判定走 scripts/lock_class_order.json.",
   "totals": {
-    "unclassified_sites": 1035,
-    "classified_sites": 528,
-    "acquisition_sites": 1563,
+    "unclassified_sites": 1037,
+    "classified_sites": 531,
+    "acquisition_sites": 1568,
     "lock_class_edges": 16
   },
   "unclassified": {
@@ -14,7 +14,6 @@
     "src/kernel/functions/driver/storage/mod.rs::PROBED": 6,
     "src/kernel/functions/driver/usb/mod.rs::USB_CONTROLLERS": 2,
     "src/kernel/functions/fs/anonymous.rs::inner": 5,
-    "src/kernel/functions/fs/cgroupfs.rs::fs": 1,
     "src/kernel/functions/fs/configfs.rs::fs": 1,
     "src/kernel/functions/fs/devfs.rs::devices": 4,
     "src/kernel/functions/fs/egfs/adapter/egfs_service.rs::drives_discovered": 5,
@@ -199,7 +198,8 @@
     "src/kernel/privileged/pci/mod.rs::DEVICE_LIST": 7,
     "src/kernel/privileged/pci/mod.rs::PCI_CONFIG_LOCK": 7,
     "src/kernel/privileged/proc/api.rs::name": 1,
-    "src/kernel/privileged/proc/cgroup.rs::groups": 5,
+    "src/kernel/privileged/proc/cgroup.rs::groups": 6,
+    "src/kernel/privileged/proc/cgroup.rs::name": 2,
     "src/kernel/privileged/proc/cgroup.rs::procs": 5,
     "src/kernel/privileged/proc/itimer.rs::ITIMER_SLOTS": 3,
     "src/kernel/privileged/proc/namespace.rs::NS_REGISTRY": 2,

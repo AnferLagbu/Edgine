@@ -21,7 +21,7 @@ use super::numa::NumaRangePolicy;
 use super::{PAGE_SIZE, PageFlags, VirtAddr};
 use crate::privileged::sync::IrqSpinLock as Mutex;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 /// VMA 行为属性标志 (与 `PageFlags` 区分: `PageFlags` 是硬件页表属性, `VmFlags` 是内核策略)
 ///
@@ -361,6 +361,10 @@ impl Vma {
     }
 }
 
+/// 每个地址空间可分配的 `mm_cid` 槽位数（与 `MAX_PROCESSES` 对齐）.
+pub const MM_CID_SLOTS: usize = 256;
+const MM_CID_WORDS: usize = MM_CID_SLOTS / 64;
+
 /// 进程地址空间描述符 (mm): 持有 VMA 列表、brk 边界与 mlock 状态.
 ///
 /// ## 生命周期（M5 起计数化）
@@ -388,6 +392,9 @@ pub struct MmStruct {
     pub locked_vm: AtomicUsize,
     /// 进程级 mlockall 标志 (`MCL_CURRENT` | `MCL_FUTURE` | `MCL_ONFAULT`).
     pub mlock_all_flags: AtomicU32,
+    /// per-mm `mm_cid` 占用位图：第 n 位为 1 表示编号 n+1 已分配给
+    /// 共享本地址空间的某个任务.
+    mm_cid_bits: [AtomicU64; MM_CID_WORDS],
 }
 
 /// madvise: 对完全落入 [start, `end_addr`) 的 VMA 原地打 `flag`, 并收集覆盖区间.
@@ -610,7 +617,57 @@ impl MmStruct {
             mmap_base: 0,
             locked_vm: AtomicUsize::new(0),
             mlock_all_flags: AtomicU32::new(0),
+            mm_cid_bits: core::array::from_fn(|_| AtomicU64::new(0)),
         }
+    }
+
+    /// 在本地址空间内分配一个未占用的 `mm_cid`（1..=256）.
+    ///
+    /// 分配无锁（逐字 CAS），溢出返回 `None`；时间顺序上同一任务退出前不会
+    /// 归还编号，因此并发共享本 mm 的任务之间编号互异.
+    #[must_use]
+    pub fn alloc_mm_cid(&self) -> Option<u32> {
+        for (word_index, word) in self.mm_cid_bits.iter().enumerate() {
+            loop {
+                let current = word.load(Ordering::Acquire);
+                if current == u64::MAX {
+                    break;
+                }
+                let bit = (!current).trailing_zeros();
+                let mask = 1u64 << bit;
+                if word
+                    .compare_exchange_weak(
+                        current,
+                        current | mask,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    )
+                    .is_ok()
+                {
+                    let slot = word_index
+                        .saturating_mul(64)
+                        .saturating_add(usize::try_from(bit).unwrap_or(0));
+                    return u32::try_from(slot.saturating_add(1)).ok();
+                }
+            }
+        }
+        None
+    }
+
+    /// 归还本地址空间内先前分配的 `mm_cid`；非法/未占用编号静默忽略.
+    pub fn release_mm_cid(&self, cid: u32) {
+        if cid == 0 {
+            return;
+        }
+        let Ok(index) = usize::try_from(cid - 1) else {
+            return;
+        };
+        if index >= MM_CID_SLOTS {
+            return;
+        }
+        let word = index >> 6;
+        let bit = index & 63;
+        self.mm_cid_bits[word].fetch_and(!(1u64 << bit), Ordering::AcqRel);
     }
 
     /// 查找包含 `addr` 的 VMA
@@ -1802,5 +1859,28 @@ mod tests {
         let requested = base + 0x123;
         assert_eq!(mm.set_brk(requested, 0).unwrap(), requested);
         assert_eq!(mm.brk.load(Ordering::SeqCst), requested);
+    }
+
+    #[test]
+    fn mm_cid_allocation_is_unique_bounded_and_recycled() {
+        let mm = MmStruct::new();
+        let first = mm.alloc_mm_cid().expect("首个 mm_cid");
+        let second = mm.alloc_mm_cid().expect("第二个 mm_cid");
+        assert_ne!(first, second);
+        assert!((1..=256).contains(&first));
+        assert!((1..=256).contains(&second));
+
+        let mut allocated = alloc::vec![first, second];
+        for _ in 2..MM_CID_SLOTS {
+            allocated.push(mm.alloc_mm_cid().expect("槽位未耗尽"));
+        }
+        assert_eq!(mm.alloc_mm_cid(), None, "槽位耗尽后必须失败关闭");
+        mm.release_mm_cid(first);
+        assert_eq!(mm.alloc_mm_cid(), Some(first), "归还后的编号应可复用");
+        for cid in allocated.into_iter().skip(1) {
+            mm.release_mm_cid(cid);
+        }
+        mm.release_mm_cid(0);
+        mm.release_mm_cid(9999);
     }
 }

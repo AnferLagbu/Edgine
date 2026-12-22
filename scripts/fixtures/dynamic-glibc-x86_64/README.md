@@ -42,7 +42,7 @@ cache 命中以及 loader `--inhibit-cache` 正反对照。
   `exit_signal=SIGUSR1` + `waitpid(__WALL)`、`CLONE_PIDFD` 写回/`CLOEXEC`/退出后
   零超时 `poll`（Edgine 的通用 poll 当前为单次快照，不消费 timeout）、
   `size=64` 短结构、`set_tid` 指定 PID 与 `set_tid_size=2` 拒绝、`CLONE_INTO_CGROUP`
-  直迁 Edgine cgroup 与未置标志拒绝、`exit_signal=65` 期望 `EINVAL`；
+  经 cgroupfs 目录 fd 直迁与未置标志拒绝（并覆盖 EBADF/ENOTDIR/ENOENT 负例）、`exit_signal=65` 期望 `EINVAL`；
   另含 LC-3-a auxv 腿（`AT_PLATFORM`/`AT_HWCAP*`/`AT_SYSINFO_EHDR` 与已映射 vDSO ELF 头，打印 `[LC3] AUXV ... PASS`）
 - `glibc_dlopen`：本目录 `glibc_dlopen.c` 同编译器参数加
   `-Wl,--export-dynamic` 编译（导出 `dlprobe_append`/`dlprobe_ctor_log`/
@@ -113,7 +113,7 @@ cache 命中以及 loader `--inhibit-cache` 正反对照。
 | `glibc_g2` | 10,960 B | `85d0e104fe084ff592b86e145728a1eb9dbc17bfda78cb85fbc609fd8de2e0dd` |
 | `glibc_time` | 11,248 B | `8e2035e5d0f0373c729f11e6141d5750bb19e1e821747973a14692c75a574942` |
 | `glibc_pthread` | 11,088 B | `d110b2cd4797daf43554433d7091490062dbebc9eeaf464a033b43f0438d2b3f` |
-| `glibc_clone3` | 11,160 B | `1ebc5a969d6166cb80b6505b55e7e4fabb796061d247984c75fe66c9bf665496` |
+| `glibc_clone3` | 19,456 B | `3b39931aab4432c154f87012de8959443ab0875457457873e712ab51a69a5412` |
 | `glibc_dlopen` | 15,256 B | `e09d347631cae66ddc7e3f3cbfa3d91324a7e6fdec2665bf88f1187235178e3d` |
 | `libdlprobe.so` | 9,424 B | `22c71de1d00e41469b418da82770b940598645ff3f2464beba67e1f1f97f4f73` |
 | `libdlglobal.so` | 9,120 B | `c94aa0fb568495408985504594d503a75d00b97b1889611fcd14fbf0654d781b` |
@@ -251,7 +251,7 @@ echo "pthread_rc=$?"
 echo "static_rc=$?"
 ```
 
-`glibc_clone3` 是内核语义探针：`set_tid`/`CLONE_INTO_CGROUP` 使用 Edgine 根 PID namespace 与 cgroup id，不应在普通
+`glibc_clone3` 是内核语义探针：`set_tid`/`CLONE_INTO_CGROUP` 使用 Edgine 根 PID namespace 与 cgroupfs 目录 fd，不应在普通
 Linux 宿主上直接跑（宿主内核对这两项有实现）；其验收腿只在 Edgine QEMU 串口。
 
 `0` 表示主程序、loader、libc 三者 ABI 自洽；Edgine 内核腿由 init 的

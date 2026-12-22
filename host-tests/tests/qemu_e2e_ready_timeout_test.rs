@@ -60,6 +60,6 @@ fn uefi_boot_timeout_default_has_margin_over_observed_snapshot() {
     let timeout = default_timeout(&uefi_script(), "UEFI_BOOT_TIMEOUT");
     assert!(
         timeout >= 90,
-        "UEFI 启动超时默认值 {timeout}s 过小: 实测 x86_64 约 42s 才打印 [SCHED] SNAP END, 至少应留到 90s (当前取 120s)"
+        "UEFI 启动超时默认值 {timeout}s 过小: 实测 x86_64 约 147s 才打印 [SCHED] SNAP END, 至少应留到 90s (当前取 240s)"
     );
 }

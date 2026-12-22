@@ -330,8 +330,9 @@ mod tests {
     // S-1: 表满后注册 fail-closed (`NoSpace`), 不覆盖既有条目
     #[test]
     fn test_fs_registry_capacity_fail_closed() {
-        static NAMES: [&'static str; FS_REGISTRY_MAX_ENTRIES] =
-            ["fs0", "fs1", "fs2", "fs3", "fs4", "fs5", "fs6", "fs7"];
+        static NAMES: [&'static str; FS_REGISTRY_MAX_ENTRIES] = [
+            "fs0", "fs1", "fs2", "fs3", "fs4", "fs5", "fs6", "fs7", "fs8", "fs9", "fs10", "fs11",
+        ];
         let mut registry = FsRegistry::new();
         for &name in &NAMES {
             assert!(
@@ -342,7 +343,7 @@ mod tests {
             );
         }
         let overflow =
-            registry.register_filesystem("fs8", crate::functions::fs::ramfs_core::ramfs_fs());
+            registry.register_filesystem("fs12", crate::functions::fs::ramfs_core::ramfs_fs());
         assert!(matches!(overflow, Err(KernelError::NoSpace)));
         assert!(registry.lookup("fs0").is_some(), "表满不应破坏既有条目");
     }

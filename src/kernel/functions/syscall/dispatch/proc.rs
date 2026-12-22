@@ -375,7 +375,13 @@ fn clone3_requested_pid(fields: &Clone3Fields) -> Result<u32, Errno> {
     Ok(pid)
 }
 
-/// 解析 clone3 `cgroup`：Edgine 以 cgroup id 作为 `CLONE_INTO_CGROUP` 目标.
+/// 解析 clone3 `cgroup`：`CLONE_INTO_CGROUP` 时字段是 cgroupfs 目录 fd.
+///
+/// 错误码口径：
+/// - 未置标志且字段非零 → `EINVAL`；
+/// - fd 越界/未打开/不是 inode 对象，或目录不属于 cgroupfs → `EBADF`；
+/// - fd 指向普通文件等非目录对象 → `ENOTDIR`；
+/// - fd 指向的 cgroupfs 目录所代表的 cgroup 已被删除 → `ENOENT`.
 fn clone3_target_cgroup(fields: &Clone3Fields) -> Result<u64, Errno> {
     let into_cgroup = fields.base.flags & crate::functions::syscall::types::CLONE_INTO_CGROUP != 0;
     if !into_cgroup {
@@ -385,17 +391,27 @@ fn clone3_target_cgroup(fields: &Clone3Fields) -> Result<u64, Errno> {
             Err(Errno::Einval)
         };
     }
-    if fields.cgroup == 0 {
-        return Err(Errno::Ebadf);
-    }
+    let fd = usize::try_from(fields.cgroup).map_err(|_| Errno::Ebadf)?;
+    let handle = crate::functions::fs::vfs_get_fd_handle(fd).ok_or(Errno::Ebadf)?;
+    let cgroup_id = crate::functions::fs::OPEN_FILE_TABLE
+        .with_file(handle, |open_file| {
+            let Some(inode) = open_file.as_inode() else {
+                return Err(Errno::Ebadf);
+            };
+            if !inode.is_dir() {
+                return Err(Errno::Enotdir);
+            }
+            inode.cgroup_id().ok_or(Errno::Ebadf)
+        })
+        .unwrap_or(Err(Errno::Ebadf))?;
     if !crate::functions::proc::cgroup::cgroup_is_initialized()
         || crate::functions::proc::cgroup::cgroup_subsystem()
-            .find(fields.cgroup)
+            .find(cgroup_id)
             .is_none()
     {
         return Err(Errno::Enoent);
     }
-    Ok(fields.cgroup)
+    Ok(cgroup_id)
 }
 
 /// 进程创建/等待与 robust list 系统调用

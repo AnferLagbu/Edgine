@@ -33,7 +33,7 @@ pub struct Rseq {
     pub flags: u32,
     /// 当前 CPU 所属 NUMA 节点.
     pub node_id: u32,
-    /// 地址空间内唯一并发标识（Edgine 当前用线程 PID）.
+    /// 地址空间内唯一并发标识（per-mm 小整数，非线程 PID）.
     pub mm_cid: u32,
     /// 补齐到 Linux `RSEQ_FEATURE_SIZE`（33 字节）以上的安全容量.
     pub pad: [u8; 36],

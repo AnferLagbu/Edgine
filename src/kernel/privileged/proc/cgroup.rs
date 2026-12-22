@@ -410,8 +410,14 @@ impl CgroupRq {
     /// 构造带新分配编号的子 cgroup.
     #[must_use]
     pub fn new_child(name: &str, parent_id: u64) -> Self {
+        Self::new_child_with_id(alloc_cgroup_id(), name, parent_id)
+    }
+
+    /// 用调用方已分配好的编号构造子 cgroup（供 `mkdir` 在持锁分配时使用）.
+    #[must_use]
+    pub fn new_child_with_id(id: u64, name: &str, parent_id: u64) -> Self {
         Self {
-            id: alloc_cgroup_id(),
+            id,
             name: IrqSpinLock::new(String::from(name)),
             parent_id,
             children: IrqSpinLock::new(Vec::new()),
@@ -462,6 +468,19 @@ impl Default for CgroupSubsystem {
     }
 }
 
+fn sibling_name_exists(
+    groups: &BTreeMap<u64, Arc<CgroupRq>>,
+    parent: &CgroupRq,
+    name: &str,
+) -> bool {
+    let children = parent.children.lock();
+    children.iter().any(|child_id| {
+        groups
+            .get(child_id)
+            .is_some_and(|child| child.name.lock().as_str() == name)
+    })
+}
+
 impl CgroupSubsystem {
     /// 构造管理器并建立根 cgroup.
     #[must_use]
@@ -482,29 +501,88 @@ impl CgroupSubsystem {
     }
 
     /// 在父组下创建子组并返回新编号; 父组不存在或层级已满返回 0.
+    ///
+    /// 私有 syscall 的旧口径允许调用方传入空名或重复名；这里对重复名附加
+    /// 编号后缀，保证 cgroupfs 目录树中同级名称始终可解析.
     pub fn create_cgroup(&self, parent_id: u64, name: &str) -> u64 {
+        let base_name = if name.is_empty() { "cgroup" } else { name };
         let mut groups = self.groups.lock();
 
-        if !groups.contains_key(&parent_id) {
+        let Some(parent) = groups.get(&parent_id) else {
+            return 0;
+        };
+        if parent_id != 0 && parent.parent_id != 0 {
             return 0;
         }
 
-        if parent_id != 0
-            && let Some(parent) = groups.get(&parent_id)
-            && parent.parent_id != 0
-        {
-            return 0;
-        }
-
-        let cg = Arc::new(CgroupRq::new_child(name, parent_id));
-        let id = cg.id;
-
-        if let Some(parent) = groups.get(&parent_id) {
-            parent.children.lock().push(id);
-        }
-
+        let id = alloc_cgroup_id();
+        let display_name = if sibling_name_exists(&groups, parent, base_name) {
+            alloc::format!("{base_name}_{id}")
+        } else {
+            String::from(base_name)
+        };
+        let cg = Arc::new(CgroupRq::new_child_with_id(id, &display_name, parent_id));
+        parent.children.lock().push(id);
         groups.insert(id, cg);
         id
+    }
+
+    /// 在父组下按 cgroupfs 名称创建一个子组.
+    ///
+    /// # Errors
+    ///
+    /// - 名称空、含 `/`、为 `.`/`..` 或超过 255 字节 → `EINVAL`
+    /// - 父组不存在 → `ENOENT`
+    /// - 已达到 [`CGROUP_MAX_DEPTH`] → `EINVAL`
+    /// - 同级已有同名子组 → `EEXIST`
+    pub fn create_named_child(&self, parent_id: u64, name: &str) -> Result<u64, Errno> {
+        if name.is_empty()
+            || name.len() > 255
+            || name == "."
+            || name == ".."
+            || name.contains('/')
+            || name.contains('\0')
+        {
+            return Err(Errno::Einval);
+        }
+        let mut groups = self.groups.lock();
+        let Some(parent) = groups.get(&parent_id) else {
+            return Err(Errno::Enoent);
+        };
+        if parent_id != 0 && parent.parent_id != 0 {
+            return Err(Errno::Einval);
+        }
+        if sibling_name_exists(&groups, parent, name) {
+            return Err(Errno::Eexist);
+        }
+        let id = alloc_cgroup_id();
+        let cg = Arc::new(CgroupRq::new_child_with_id(id, name, parent_id));
+        parent.children.lock().push(id);
+        groups.insert(id, cg);
+        Ok(id)
+    }
+
+    /// 列出指定 cgroup 的直接子组 `(id, name)`；目标不存在返回 `None`.
+    pub fn children_snapshot(&self, id: u64) -> Option<Vec<(u64, String)>> {
+        let cg = self.find(id)?;
+        let child_ids = cg.children.lock().clone();
+        Some(
+            child_ids
+                .into_iter()
+                .filter_map(|child_id| {
+                    let child = self.find(child_id)?;
+                    let name = child.name.lock().clone();
+                    Some((child_id, name))
+                })
+                .collect(),
+        )
+    }
+
+    /// 按名称查找指定 cgroup 的直接子组.
+    pub fn child_by_name(&self, parent_id: u64, name: &str) -> Option<u64> {
+        self.children_snapshot(parent_id)?
+            .into_iter()
+            .find_map(|(id, child_name)| (child_name == name).then_some(id))
     }
 
     /// 删除指定 cgroup.
@@ -612,6 +690,8 @@ pub enum Errno {
     Ebusy = 16,
     /// 参数非法.
     Einval = 22,
+    /// 同级 cgroup 名称已存在.
+    Eexist = 17,
 }
 
 // ============================================================================

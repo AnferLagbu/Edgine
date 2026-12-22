@@ -3,7 +3,7 @@
 //! 仅实现 Linux `struct rseq` ABI（32 字节原始区 + 33 字节可扩展 feature 区）:
 //! - `cpu_id_start` / `cpu_id` 在注册、返回用户态时写当前逻辑 CPU;
 //! - `node_id` / `mm_cid` 在扩展区可用时刷新（node = 当前 CPU 所属 NUMA
-//!   节点, mm_cid = 当前线程在所属地址空间内的唯一并发标识）;
+//!   节点, mm_cid = 当前任务在所属地址空间内分配的 per-mm 并发标识）;
 //! - `rseq_cs` 在信号投递、退出、exec 清理时写 0, 避免悬垂临界区;
 //! - 注销按 Linux 口径校验指针/长度/签名, 并写回
 //!   `cpu_id_start=0` / `cpu_id=RSEQ_CPU_ID_UNINITIALIZED`.
@@ -103,7 +103,8 @@ fn register(rseq: u64, rseq_len: u32, sig: u32) -> Result<(), Errno> {
 
     // 先写 CPU ID / 扩展字段, 成功后才发布注册状态; 失败不留下半注册.
     let cpu = crate::privileged::smp::get_current_cpu();
-    if !write_runtime_state(rseq, rseq_len, cpu, pid) {
+    let mm_cid = api::process_with(pid, |p| p.mm_cid.load(Ordering::Acquire)).unwrap_or(0);
+    if !write_runtime_state(rseq, rseq_len, cpu, mm_cid) {
         return Err(Errno::Efault);
     }
 
@@ -156,7 +157,7 @@ pub fn refresh_cpu(proc: &Process) -> bool {
     }
     let len = proc.rseq_len.load(Ordering::Acquire);
     let cpu = crate::privileged::smp::get_current_cpu();
-    write_runtime_state(ptr, len, cpu, process_get_current_pid())
+    write_runtime_state(ptr, len, cpu, proc.mm_cid.load(Ordering::Acquire))
 }
 
 /// 信号投递前清除 `rseq_cs`, 避免用户 handler 看到悬垂临界区指针.

@@ -1734,12 +1734,13 @@ extern "C" fn uaccess_ro_child(_arg: u64) {
 fn lc3_rseq_probe() {
     let mut area = Rseq::zeroed();
     let rc = rseq(&raw mut area, 33, 0, 0);
-    let tid = gettid();
-    let ok = rc == 0
-        && area.cpu_id != u32::MAX
-        && area.node_id != u32::MAX
-        && u64::from(area.mm_cid) == tid.cast_unsigned();
-    if !ok {
+    let parent_cid = area.mm_cid;
+    if rc != 0
+        || area.cpu_id == u32::MAX
+        || area.node_id == u32::MAX
+        || parent_cid == 0
+        || parent_cid == u32::MAX
+    {
         line(|w| {
             w.s("[COMPAT] LC3 RSEQ FAIL rc=")
                 .d(rc)
@@ -1748,9 +1749,53 @@ fn lc3_rseq_probe() {
                 .s(" node=")
                 .d(i64::from(area.node_id))
                 .s(" mm_cid=")
-                .d(i64::from(area.mm_cid))
-                .s(" tid=")
-                .d(tid);
+                .d(i64::from(area.mm_cid));
+        });
+        return;
+    }
+
+    // per-mm 编号：子进程继承同一 MmStruct 后应拿到不同的小整数编号，
+    // 而不是与父进程相同的线程 PID 口径.
+    let mut fds = [0i32; 2];
+    if pipe_create(&mut fds) != 0 {
+        line(|w| {
+            w.s("[COMPAT] LC3 RSEQ FAIL pipe_create");
+        });
+        return;
+    }
+    let child = fork();
+    if child == 0 {
+        let _ = fs_close(fds[0]);
+        let mut child_area = Rseq::zeroed();
+        let child_rc = rseq(&raw mut child_area, 33, 0, 0);
+        let child_cid = if child_rc == 0 {
+            child_area.mm_cid
+        } else {
+            u32::MAX
+        };
+        let bytes = child_cid.to_ne_bytes();
+        let _ = fs_write(fds[1], &bytes);
+        let _ = fs_close(fds[1]);
+        if child_rc == 0 {
+            let _ = rseq(&raw mut child_area, 33, 1, 0);
+        }
+        proc_exit(0);
+    }
+    let _ = fs_close(fds[1]);
+    let mut buf = [0u8; 4];
+    let read = fs_read(fds[0], &mut buf);
+    let _ = fs_close(fds[0]);
+    let _ = wait_pid(i32::try_from(child).expect("fork 返回的 pid 超出 i32"));
+    let child_cid = u32::from_ne_bytes(buf);
+    let ok = read == 4 && child_cid != 0 && child_cid != u32::MAX && child_cid != parent_cid;
+    if !ok {
+        line(|w| {
+            w.s("[COMPAT] LC3 RSEQ FAIL read=")
+                .d(i64::from(read))
+                .s(" parent_cid=")
+                .d(i64::from(parent_cid))
+                .s(" child_cid=")
+                .d(i64::from(child_cid));
         });
         return;
     }

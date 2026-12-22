@@ -893,9 +893,9 @@ pub extern "C" fn proc_exec_replace_with_interp(
     // 写 Zombie → 镜像摘除并归还分配 → PCB 释放 → PID 回收.
     PROCESS_TABLE.with_process(new_pid_u32, |p| {
         p.cr3.store(0, Ordering::SeqCst);
-        // mm 所有权已随地址空间转移给当前 PID；清空临时进程槽位，
-        // 避免它仍被视为该 MmStruct 的持有者（M5：转移 = 不增减计数，
-        // 故此处只清源、不得调用 `mm_release`）.
+        // 临时进程在装载期通过 `store_mm` 分到过一个 `mm_cid`；所有权已转移，
+        // 必须先归还其位图槽位，再清空 mm 槽（不得调用 `mm_release`）.
+        p.clear_mm_cid();
         p.mm.store(core::ptr::null_mut(), Ordering::Release);
     });
     USER_PROC_MANAGER.discard_unrun(new_pid_u32);

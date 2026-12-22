@@ -218,6 +218,11 @@ pub struct Process {
     /// `MmStruct`, 与页表 COW 克隆分层). 继承时对 mm 计数加一, 本字段的每次注销
     /// (进程退出 / exec 换表) 走 `mm::mm_release`, 最后一个持有者归零才回收.
     pub mm: AtomicPtr<MmStruct>,
+    /// 本任务在所属地址空间内的 `mm_cid`（1..=256）; 0 表示未分配/无地址空间.
+    ///
+    /// 编号由 `MmStruct` 的 per-mm 位图分配，同一 `mm` 的并发任务互不重复，
+    /// 以区别于线程 PID；rseq 刷新与注册时写入用户区.
+    pub mm_cid: AtomicU32,
     /// 内核栈顶高半区虚拟地址; 0 表示未分配.
     pub kernel_stack: AtomicU64,
     /// 内核栈占用页数; 0 表示未分配. 分配时写入, `Process::drop` 据此归还.
@@ -577,6 +582,7 @@ impl Process {
             context: Mutex::new(ProcessContext::new()),
             cr3: AtomicU64::new(0),
             mm: AtomicPtr::new(core::ptr::null_mut()),
+            mm_cid: AtomicU32::new(0),
             kernel_stack: AtomicU64::new(0),
             kstack_pages: AtomicU32::new(0),
             user_stack: AtomicU64::new(0),
@@ -690,13 +696,56 @@ impl Process {
         else {
             return false;
         };
-        self.mm.store(mm, Ordering::Release);
-        if !mm.is_null() {
+        let cid = if mm.is_null() {
+            0
+        } else {
             // SAFETY: mm 来自存活父进程的 `Process::mm` (非空即有效且计数 >= 1);
             // 本调用只登记子进程这一份引用, 不转移父侧所有权.
             unsafe { crate::privileged::mm::mm_retain(mm) };
-        }
+            // SAFETY: 上一步已为子进程登记一份有效持有引用, 分配只访问 per-mm
+            // 原子位图, 不改对象生命周期.
+            let Some(cid) = (unsafe { (*mm).alloc_mm_cid() }) else {
+                // SAFETY: 撤销刚登记的引用; 父进程仍持有至少一份, 不会提前释放.
+                unsafe { crate::privileged::mm::mm_release(mm) };
+                return false;
+            };
+            cid
+        };
+        self.mm.store(mm, Ordering::Release);
+        self.mm_cid.store(cid, Ordering::Release);
         true
+    }
+
+    /// 为当前挂载的地址空间分配一个 per-mm `mm_cid` 并发布到本任务.
+    ///
+    /// 调用前提：`self.mm` 指向本任务持有的一份有效引用；分配失败时置 0
+    /// （进程表容量上限内不会发生）.
+    pub fn assign_mm_cid(&self) {
+        let mm = self.mm.load(Ordering::Acquire);
+        let cid = if mm.is_null() {
+            0
+        } else {
+            // SAFETY: `self.mm` 非空时本任务持有一份 `MmStruct` 计数引用
+            // (`store_mm`/`exec`/继承路径在发布前已 retain 或转移所有权)，
+            // 本调用只访问其原子位图，不解引用 VMA.
+            unsafe { (*mm).alloc_mm_cid() }.unwrap_or(0)
+        };
+        self.mm_cid.store(cid, Ordering::Release);
+    }
+
+    /// 归还本任务持有的 `mm_cid` 并清零；必须在 `self.mm` 仍有效时调用.
+    pub fn clear_mm_cid(&self) {
+        let cid = self.mm_cid.swap(0, Ordering::AcqRel);
+        if cid == 0 {
+            return;
+        }
+        let mm = self.mm.load(Ordering::Acquire);
+        if !mm.is_null() {
+            // SAFETY: `mm_cid` 非零说明本任务曾在当前 `self.mm` 上分配过编号；
+            // 唯一调用点 exec 换表与 `Process::drop` 都在释放 mm 引用之前
+            // 执行，因此 `self.mm` 仍指向有效的 `MmStruct` 位图.
+            unsafe { (*mm).release_mm_cid(cid) };
+        }
     }
 
     /// 按给定字节数分配内核栈; 记录页数供 [`Drop`] 单点归还.
@@ -1094,6 +1143,12 @@ impl Drop for Process {
         // (创建者 1 / 每次 fork·clone 继承 +1), 先退出者只减计数; 归零时
         // `mm_release` 回收 VMA 容器. cr3 与 mm 分层计数, 二者互不代表.
         if !mm.is_null() {
+            let cid = self.mm_cid.swap(0, Ordering::AcqRel);
+            if cid != 0 {
+                // SAFETY: 本进程仍持有 mm 的有效引用（尚未执行下方 mm_release），
+                // 归还本任务在 per-mm 位图中的槽位.
+                unsafe { (*mm).release_mm_cid(cid) };
+            }
             // SAFETY: mm 非空即本进程持有的一份有效引用 (见字段文档); 本 Drop 是
             // 该份引用的唯一注销点, 其他持有者各自保有引用, 不会提前释放.
             unsafe { crate::privileged::mm::mm_release(mm) };

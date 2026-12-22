@@ -6,7 +6,8 @@
 //   2. CLONE_PIDFD: fd 写回、带 CLOEXEC、子进程退出后可零超时 poll;
 //   3. size=64 的短结构: 不得读穿 64 字节基础字段;
 //   4. set_tid/set_tid_size: 根 PID namespace 指定 PID 生效（LC-3-b）;
-//   5. cgroup/CLONE_INTO_CGROUP: 使用 Edgine cgroup id 迁移子进程（LC-3-b）;
+//   5. cgroup/CLONE_INTO_CGROUP: 通过 cgroupfs 目录 fd 迁移子进程（LC-3-b）;
+//      覆盖 fd 成功路径与 EBADF/ENOTDIR/ENOENT 负例;
 //   6. exit_signal=65: 非法信号号 EINVAL.
 //
 // 全部成功打印 "[CLONE3] PASS"，任一失败打印 "[CLONE3] FAIL: ..." 并以非零退出.
@@ -17,6 +18,8 @@
 #include <elf.h>
 #include <string.h>
 #include <sys/auxv.h>
+#include <sys/mount.h>
+#include <sys/stat.h>
 #include <linux/sched.h>
 #include <poll.h>
 #include <signal.h>
@@ -66,6 +69,22 @@ static void on_sigusr1(int sig) {
 
 static long raw_clone3(struct clone_args_probe *args, size_t size) {
     return syscall(SYS_clone3, args, size);
+}
+
+/* 挂载 cgroupfs 到固定测试路径；已挂载时容忍 EBUSY. */
+static int ensure_cgroupfs(void) {
+    if ((mkdir("/sys", 0755) != 0 && errno != EEXIST) ||
+        (mkdir("/sys/fs", 0755) != 0 && errno != EEXIST) ||
+        (mkdir("/sys/fs/cgroup", 0755) != 0 && errno != EEXIST)) {
+        printf("[CLONE3] FAIL: cgroupfs mkdir errno=%d\n", errno);
+        return 1;
+    }
+    long rc = syscall(SYS_mount, "none", "/sys/fs/cgroup", "cgroupfs", 0, NULL);
+    if (rc != 0 && errno != EBUSY) {
+        printf("[CLONE3] FAIL: cgroupfs mount rc=%ld errno=%d\n", rc, errno);
+        return 1;
+    }
+    return 0;
 }
 
 /* LC-3-a: 校验 auxv 平台/hwcaps 与已映射的 vDSO ELF 头. */
@@ -242,38 +261,111 @@ int main(void) {
     }
     printf("[CLONE3] set_tid_size=2 EINVAL PASS\n");
 
-    // 5. cgroup/CLONE_INTO_CGROUP: 创建 Edgine cgroup 并把子进程直接迁入.
-    const long private_base = 0x40000000L;
-    long cg_id = syscall(private_base + 830, 0, 0, 0);
-    if (cg_id <= 0) {
-        printf("[CLONE3] FAIL: cgroup create rc=%ld errno=%d\n", cg_id, errno);
+    // 5. cgroup/CLONE_INTO_CGROUP: cgroupfs 目录 fd → cgroup id.
+    if (ensure_cgroupfs() != 0) {
+        return 1;
+    }
+    const char *cgpath = "/sys/fs/cgroup/clone3_lc3";
+    const char *gonepath = "/sys/fs/cgroup/clone3_gone";
+    (void)rmdir(cgpath);
+    (void)rmdir(gonepath);
+
+    // 5a. 普通文件 fd 必须 ENOTDIR；关闭后的 fd 必须 EBADF.
+    int filefd = open("/proc/version", O_RDONLY | O_CLOEXEC);
+    if (filefd < 0) {
+        printf("[CLONE3] FAIL: open /proc/version errno=%d\n", errno);
+        return 1;
+    }
+    struct clone_args_probe bad_kind_args = {0};
+    bad_kind_args.flags = CLONE_INTO_CGROUP;
+    bad_kind_args.cgroup = (uint64_t)(uint32_t)filefd;
+    child = raw_clone3(&bad_kind_args, sizeof(bad_kind_args));
+    if (child == 0) {
+        _exit(0);
+    }
+    if (child != -1 || errno != ENOTDIR) {
+        printf("[CLONE3] FAIL: cgroup non-dir child=%ld errno=%d\n", child, errno);
+        return 1;
+    }
+    close(filefd);
+    child = raw_clone3(&bad_kind_args, sizeof(bad_kind_args));
+    if (child == 0) {
+        _exit(0);
+    }
+    if (child != -1 || errno != EBADF) {
+        printf("[CLONE3] FAIL: cgroup closed fd child=%ld errno=%d\n", child, errno);
+        return 1;
+    }
+    printf("[CLONE3] cgroup EBADF/ENOTDIR PASS\n");
+
+    // 5b. 打开目录 fd 后删除 cgroup，再用 fd must ENOENT.
+    if (mkdir(gonepath, 0755) != 0) {
+        printf("[CLONE3] FAIL: mkdir gone errno=%d\n", errno);
+        return 1;
+    }
+    int gonefd = open(gonepath, O_RDONLY | O_CLOEXEC);
+    if (gonefd < 0) {
+        printf("[CLONE3] FAIL: open gone dir errno=%d\n", errno);
+        return 1;
+    }
+    if (rmdir(gonepath) != 0) {
+        printf("[CLONE3] FAIL: rmdir gone errno=%d\n", errno);
+        close(gonefd);
+        return 1;
+    }
+    struct clone_args_probe gone_args = {0};
+    gone_args.flags = CLONE_INTO_CGROUP;
+    gone_args.cgroup = (uint64_t)(uint32_t)gonefd;
+    child = raw_clone3(&gone_args, sizeof(gone_args));
+    if (child == 0) {
+        _exit(0);
+    }
+    close(gonefd);
+    if (child != -1 || errno != ENOENT) {
+        printf("[CLONE3] FAIL: cgroup deleted child=%ld errno=%d\n", child, errno);
+        return 1;
+    }
+    printf("[CLONE3] cgroup ENOENT PASS\n");
+
+    // 5c. 合法 cgroupfs 目录 fd 直接迁入子进程.
+    if (mkdir(cgpath, 0755) != 0) {
+        printf("[CLONE3] FAIL: mkdir cgroup errno=%d\n", errno);
+        return 1;
+    }
+    int cgfd = open(cgpath, O_RDONLY | O_CLOEXEC);
+    if (cgfd < 0) {
+        printf("[CLONE3] FAIL: open cgroup dir errno=%d\n", errno);
+        (void)rmdir(cgpath);
         return 1;
     }
     struct clone_args_probe cgroup_args = {0};
     cgroup_args.flags = CLONE_INTO_CGROUP;
-    cgroup_args.cgroup = (uint64_t)cg_id;
+    cgroup_args.cgroup = (uint64_t)(uint32_t)cgfd;
     child = raw_clone3(&cgroup_args, sizeof(cgroup_args));
     if (child == 0) {
         _exit(0);
     }
     if (child <= 0) {
-        printf("[CLONE3] FAIL: cgroup child=%ld cg=%ld errno=%d\n", child, cg_id, errno);
+        printf("[CLONE3] FAIL: cgroup child=%ld errno=%d\n", child, errno);
+        close(cgfd);
+        (void)rmdir(cgpath);
         return 1;
     }
     if (wait_child(child, 0) != 0) {
+        close(cgfd);
+        (void)rmdir(cgpath);
         return 1;
     }
-    long destroy_rc = syscall(private_base + 831, cg_id, 0, 0);
-    if (destroy_rc != 0) {
-        printf("[CLONE3] FAIL: cgroup destroy rc=%ld cg=%ld errno=%d\n",
-               destroy_rc, cg_id, errno);
+    close(cgfd);
+    if (rmdir(cgpath) != 0) {
+        printf("[CLONE3] FAIL: rmdir cgroup errno=%d\n", errno);
         return 1;
     }
     printf("[CLONE3] cgroup PASS\n");
 
-    // 5b. 未置 CLONE_INTO_CGROUP 却提供 cgroup 必须 EINVAL.
+    // 5d. 未置 CLONE_INTO_CGROUP 却提供非零 cgroup 字段必须 EINVAL.
     struct clone_args_probe stray_cgroup_args = {0};
-    stray_cgroup_args.cgroup = (uint64_t)cg_id;
+    stray_cgroup_args.cgroup = 1;
     child = raw_clone3(&stray_cgroup_args, sizeof(stray_cgroup_args));
     if (child == 0) {
         _exit(0);

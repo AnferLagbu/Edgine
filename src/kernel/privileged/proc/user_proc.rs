@@ -328,9 +328,12 @@ pub(crate) mod raw {
         #[inline]
         pub fn store_mm(&self, mm: *mut MmStruct) {
             // SAFETY: `UserProcRef` 不变式 (见本模块 raw 段): 句柄来自 `USER_PROC_MANAGER`
-            // 的 BTreeMap, 存活期内分配有效; 本处写入其 `process` 指针指向的权威 Process.
+            // 的 BTreeMap, 存活期内分配有效; 本处写入其 `process` 指针指向的权威 Process,
+            // 并在同一权威对象上分配 per-mm `mm_cid`（`mm` 非空时）.
             unsafe {
-                (*self.0).process().mm.store(mm, Ordering::Release);
+                let process = (*self.0).process();
+                process.mm.store(mm, Ordering::Release);
+                process.assign_mm_cid();
             }
         }
 
@@ -1198,7 +1201,15 @@ impl UserProcManager {
         // 才不可能在 load 之后、retain 之前被本函数把旧 mm 释放掉 (UAF).
         // 只入这一次写: `mm_release(old_mm)` 与旧页表销毁仍在锁外, 否则构成
         // 「7 → 3」降序取锁, 静态倒序腿必红.
-        let swapped = PROCESS_TABLE.with_process(pid, |p| p.mm.store(new_mm, Ordering::Release));
+        let swapped = PROCESS_TABLE.with_process(pid, |p| {
+            // 旧 mm 仍由本进程持有效引用：先归还旧 per-mm 槽位，再换指针并
+            // 为新 mm 分配编号. 两次原子位图操作都在进程表锁内完成，跨进程
+            // `/proc/<pid>/maps` 读侧不会看到 mm 与 mm_cid 不匹配.
+            p.clear_mm_cid();
+            p.mm.store(new_mm, Ordering::Release);
+            p.assign_mm_cid();
+            true
+        });
         // 换表时进程表项必须存在 (调用者就是当前进程); 缺失即状态机损坏.
         debug_assert!(swapped.is_some(), "exec 换表: 进程表项在换表途中消失");
         // M5: 注销旧 mm 的本进程引用。fork 子进程 / CLONE_VM 兄弟各持一份,

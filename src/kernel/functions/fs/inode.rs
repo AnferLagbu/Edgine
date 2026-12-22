@@ -258,6 +258,14 @@ pub trait Inode: Send + Sync {
     fn pread_inode(&self, _offset: u64, _buf: &mut [u8], _pwm: u64) -> KernelResult<usize> {
         Err(KernelError::NotSupported)
     }
+
+    /// 若本 inode 是 cgroupfs 目录，返回其对应的 cgroup 编号.
+    ///
+    /// 非 cgroupfs inode 一律返回 `None`；调用方（如 `clone3(CLONE_INTO_CGROUP)`）
+    /// 用它区分“目录但非 cgroupfs”与“cgroupfs 目录已删除”两种失败路径.
+    fn cgroup_id(&self) -> Option<u64> {
+        None
+    }
 }
 
 // AnonymousInode 依赖 AnonymousFs (functions 侧策略)

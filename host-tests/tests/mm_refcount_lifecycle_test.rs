@@ -188,10 +188,24 @@ fn exec_releases_old_mm_and_moves_new_one_without_double_count() {
         "exec 必须在 store 新 mm 之前记住旧指针, 否则无从注销这一份引用"
     );
     assert!(
-        body.contains("PROCESS_TABLE.with_process(pid, |p| p.mm.store(new_mm")
+        body.contains("PROCESS_TABLE.with_process(pid, |p| {")
+            && body.contains("p.mm.store(new_mm, Ordering::Release)")
             && body.contains("mm_release(old_mm)"),
         "exec 是「旧 mm -1 / 新 mm 所有权转移」: 换表写必须在进程表锁内 (PF-12b 的 \
          load+retain 互斥前提), 旧 mm 的注销必须留在锁外"
+    );
+    let clear_cid = body
+        .find("p.clear_mm_cid();")
+        .expect("exec 换表前必须归还旧 per-mm mm_cid");
+    let store_mm = body
+        .find("p.mm.store(new_mm, Ordering::Release)")
+        .expect("exec 换表必须写入 new_mm");
+    let assign_cid = body
+        .find("p.assign_mm_cid();")
+        .expect("exec 换表后必须为新 mm 分配 mm_cid");
+    assert!(
+        clear_cid < store_mm && store_mm < assign_cid,
+        "mm_cid 的归还/分配必须夹住 mm 指针交换, 避免观察者看到不匹配的 mm 与 cid"
     );
     assert_eq!(
         count(&body, "mm_release(old_mm)"),

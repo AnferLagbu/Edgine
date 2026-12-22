@@ -47,9 +47,9 @@
 #   # --probe 是 OVMF 发现的**单源**: ci/audit.sh 用它决定跑腿还是 skip_leg 三态,
 #   # 不在门禁侧另抄一份候选路径清单 (两份清单必漂移).
 # 环境变量:
-#   UEFI_BOOT_TIMEOUT  等待 `[SCHED] SNAP END` 里程碑的上限秒数 (默认 120;
-#                      x86_64 全量 init 探针实测约 42s 才到 SNAP END,
-#                      40s 默认预算余量不足, 宿主波动即假红)
+#   UEFI_BOOT_TIMEOUT  等待 `[SCHED] SNAP END` 里程碑的上限秒数 (默认 240;
+#                      x86_64 全量 init 探针含 LC-2-c Python 实测 guest 约 147s
+#                      才到 SNAP END, 原 120s 上限已无余量)
 #   UEFI_BOOT_SMP      核数 (默认 2, 与既有启动门禁同口径)
 #   UEFI_OVMF_CODE / UEFI_OVMF_VARS  显式指定固件 (优先于发行版候选路径)
 #
@@ -65,7 +65,7 @@ PROJECT_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$PROJECT_ROOT"
 
 ARG="${1:-x86_64}"
-TIMEOUT="${UEFI_BOOT_TIMEOUT:-120}" # 实测 x86_64 SNAP END 约 42s, 40s 余量不足
+TIMEOUT="${UEFI_BOOT_TIMEOUT:-240}" # 实测 x86_64 SNAP END 约 147s (含 LC-2-c Python), 120s 已不足
 SMP="${UEFI_BOOT_SMP:-2}"
 LOG_DIR="other/build/log"
 mkdir -p "$LOG_DIR"
