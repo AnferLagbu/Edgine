@@ -3,8 +3,8 @@
 use super::process::proc_exit;
 use super::{
     FUTEX_PRIVATE_FLAG, FUTEX_WAIT, FUTEX_WAIT_BITSET, FUTEX_WAKE, SYS_CLONE, SYS_EXIT_GROUP,
-    SYS_FUTEX, SYS_GETTID, SYS_SET_TID_ADDRESS, SYS_TGKILL, ThreadEntry, Timespec, arg_bits, asm,
-    sys0, sys1, sys3, sys5,
+    SYS_FUTEX, SYS_GETTID, SYS_RSEQ, SYS_SET_TID_ADDRESS, SYS_TGKILL, ThreadEntry, Timespec,
+    arg_bits, asm, sys0, sys1, sys3, sys4, sys5,
 };
 
 #[must_use]
@@ -17,6 +17,62 @@ pub fn gettid() -> i64 {
 ///
 /// `tidptr` 为 0 表示取消登记. 入口不要求地址可写 (与 Linux 一致), 坏地址只在
 /// 退出清理时静默跳过; 返回当前线程 TID.
+/// `rseq` 扩展用户区（Linux 6.x feature 布局，总 33 字节）.
+///
+/// 偏移：`cpu_id_start@0`、`cpu_id@4`、`rseq_cs@8`、`flags@16`、
+/// `node_id@20`、`mm_cid@24`；按 ABI 要求 32 字节对齐.
+#[repr(C, align(32))]
+pub struct Rseq {
+    /// 上次运行时的 CPU 编号（启动值）.
+    pub cpu_id_start: u32,
+    /// 当前 CPU 编号；`u32::MAX` 表示未初始化.
+    pub cpu_id: u32,
+    /// 指向当前 `rseq_cs` 临界区描述（未使用时为 0）.
+    pub rseq_cs: u64,
+    /// 注册标志（当前必须为 0）.
+    pub flags: u32,
+    /// 当前 CPU 所属 NUMA 节点.
+    pub node_id: u32,
+    /// 地址空间内唯一并发标识（Edgine 当前用线程 PID）.
+    pub mm_cid: u32,
+    /// 补齐到 Linux `RSEQ_FEATURE_SIZE`（33 字节）以上的安全容量.
+    pub pad: [u8; 36],
+}
+
+impl Rseq {
+    /// 返回全零初始化、满足 32 字节对齐的探针区域.
+    #[must_use]
+    pub const fn zeroed() -> Self {
+        Self {
+            cpu_id_start: 0,
+            cpu_id: 0,
+            rseq_cs: 0,
+            flags: 0,
+            node_id: 0,
+            mm_cid: 0,
+            pad: [0; 36],
+        }
+    }
+}
+
+/// `rseq(area, len, flags, sig)` — 注册/注销当前线程的 `rseq` 用户区.
+///
+/// `area` 必须 32 字节对齐且至少 `len` 字节可读写；`flags=1` 为注销.
+#[must_use]
+pub fn rseq(area: *mut Rseq, len: u32, flags: u32, sig: u32) -> i64 {
+    // SAFETY: R 类 — 内核先校验指针非零、32 字节对齐与 [area, area+len) 用户可读写，
+    // 再写入 CPU/扩展字段；调用方契约保证 area 有效且生命周期覆盖本次调用.
+    unsafe {
+        sys4(
+            SYS_RSEQ,
+            area as u64,
+            u64::from(len),
+            u64::from(flags),
+            u64::from(sig),
+        )
+    }
+}
+
 #[must_use]
 pub fn set_tid_address(tidptr: *mut u32) -> i64 {
     // SAFETY: R 类 — 内核入口只保存地址数值, 不在 syscall 内解引用; 地址有效性

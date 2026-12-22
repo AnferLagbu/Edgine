@@ -153,7 +153,7 @@ fn process_new_seeds_group_parent_from_argument() {
 #[test]
 fn fork_records_parent_group_and_child_group() {
     let src = code_only(&read_src(PROC_OPS_SRC));
-    let fork = fn_body(&src, "pub extern \"C\" fn sys_fork_with_exit_signal");
+    let fork = fn_body(&src, "pub extern \"C\" fn sys_fork_with_exit_signal_ex");
 
     assert!(
         has(

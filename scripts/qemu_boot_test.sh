@@ -828,7 +828,7 @@ if [ "$ARCH" = "all" ] || [ "$ARCH" = "x86_64" ]; then
                 && grep -aq "\[G2\] PRLIMIT PASS" "$X64_LOG" \
                 && grep -aq "\[G2\] GETRLIMIT PASS" "$X64_LOG" \
                 && grep -aq "\[G2\] RSEQ PASS" "$X64_LOG" \
-                && grep -aq "\[GLIBC\] TIME PASS: no-vdso fallback" "$X64_LOG" \
+                && grep -aq "\[GLIBC\] TIME PASS: glibc time" "$X64_LOG" \
                 && grep -aq "\[TIME\] EPOCH PASS" "$X64_LOG" \
                 && grep -aq "\[TIME\] SET PASS" "$X64_LOG" \
                 && grep -aq "\[TIME\] PASS" "$X64_LOG" \
@@ -837,6 +837,8 @@ if [ "$ARCH" = "all" ] || [ "$ARCH" = "x86_64" ]; then
                 && grep -aq "\[PTHREAD\] RSEQ EXIT PASS" "$X64_LOG" \
                 && grep -aq "\[GLIBC\] CLONE3 PASS: glibc clone3" "$X64_LOG" \
                 && grep -aq "\[CLONE3\] PASS" "$X64_LOG" \
+                && grep -aq "\[LC3\] AUXV .* PASS" "$X64_LOG" \
+                && grep -aq "\[COMPAT\] LC3 RSEQ PASS" "$X64_LOG" \
                 && grep -aq "\[GLIBC\] DLOPEN PASS: glibc dlopen" "$X64_LOG" \
                 && grep -aq "\[DLOPEN\] PASS" "$X64_LOG" \
                 && ! grep -aq "\[G2\].*FAIL" "$X64_LOG" \
@@ -844,6 +846,8 @@ if [ "$ARCH" = "all" ] || [ "$ARCH" = "x86_64" ]; then
                 && ! grep -aq "\[TIME\] SET FAIL" "$X64_LOG" \
                 && ! grep -aq "\[PTHREAD\] FAIL" "$X64_LOG" \
                 && ! grep -aq "\[CLONE3\] FAIL" "$X64_LOG" \
+                && ! grep -aq "\[LC3\] AUXV .* FAIL" "$X64_LOG" \
+                && ! grep -aq "\[COMPAT\] LC3 RSEQ FAIL" "$X64_LOG" \
                 && ! grep -aq "\[DLOPEN\] FAIL" "$X64_LOG" \
                 && ! grep -aq "\[GLIBC\] FAIL" "$X64_LOG"; then
                 ok "[x86_64] glibc 动态 true/hello + G2 syscall + G3 时间 + G4 pthread + C1 clone3 + L1 dlopen 通过 (D7 G0/G1/G2/G3/G4/C1/L1)"
@@ -1267,7 +1271,7 @@ if [ "$ARCH" = "all" ] || [ "$ARCH" = "aarch64" ]; then
                 && grep -aq "\[G2\] PRLIMIT PASS" "$A64_LOG" \
                 && grep -aq "\[G2\] GETRLIMIT PASS" "$A64_LOG" \
                 && grep -aq "\[G2\] RSEQ PASS" "$A64_LOG" \
-                && grep -aq "\[GLIBC\] TIME PASS: no-vdso fallback" "$A64_LOG" \
+                && grep -aq "\[GLIBC\] TIME PASS: glibc time" "$A64_LOG" \
                 && grep -aq "\[TIME\] EPOCH PASS" "$A64_LOG" \
                 && grep -aq "\[TIME\] SET PASS" "$A64_LOG" \
                 && grep -aq "\[TIME\] PASS" "$A64_LOG" \
@@ -1276,6 +1280,8 @@ if [ "$ARCH" = "all" ] || [ "$ARCH" = "aarch64" ]; then
                 && grep -aq "\[PTHREAD\] RSEQ EXIT PASS" "$A64_LOG" \
                 && grep -aq "\[GLIBC\] CLONE3 PASS: glibc clone3" "$A64_LOG" \
                 && grep -aq "\[CLONE3\] PASS" "$A64_LOG" \
+                && grep -aq "\[LC3\] AUXV .* PASS" "$A64_LOG" \
+                && grep -aq "\[COMPAT\] LC3 RSEQ PASS" "$A64_LOG" \
                 && grep -aq "\[GLIBC\] DLOPEN PASS: glibc dlopen" "$A64_LOG" \
                 && grep -aq "\[DLOPEN\] PASS" "$A64_LOG" \
                 && ! grep -aq "\[G2\].*FAIL" "$A64_LOG" \
@@ -1283,6 +1289,8 @@ if [ "$ARCH" = "all" ] || [ "$ARCH" = "aarch64" ]; then
                 && ! grep -aq "\[TIME\] SET FAIL" "$A64_LOG" \
                 && ! grep -aq "\[PTHREAD\] FAIL" "$A64_LOG" \
                 && ! grep -aq "\[CLONE3\] FAIL" "$A64_LOG" \
+                && ! grep -aq "\[LC3\] AUXV .* FAIL" "$A64_LOG" \
+                && ! grep -aq "\[COMPAT\] LC3 RSEQ FAIL" "$A64_LOG" \
                 && ! grep -aq "\[DLOPEN\] FAIL" "$A64_LOG" \
                 && ! grep -aq "\[GLIBC\] FAIL" "$A64_LOG"; then
                 ok "[aarch64] glibc 动态 true/hello + G2 syscall + G3 时间 + G4 pthread + C1 clone3 + L1 dlopen 通过 (D7 A1/G0/G1/G2/G3/G4/C1/L1)"

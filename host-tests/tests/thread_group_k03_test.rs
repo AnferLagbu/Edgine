@@ -109,7 +109,7 @@ fn clone_files_requires_thread_and_fs_requires_shared_vm() {
         "K-07a: clone.rs 的 CLONE_* 一律经 syscall::types 出口取用"
     );
 
-    let body = fn_body(&src, "pub fn clone_syscall");
+    let body = fn_body(&src, "fn clone_with_extras");
     assert!(
         has(
             &body,
@@ -303,7 +303,7 @@ fn fork_copies_fd_and_signal_and_fs_and_rolls_back_refs() {
         "K-03a: fork 失败回滚必须撤销继承取得的 OpenFile 引用"
     );
 
-    let fork = fn_body(&src, "fn sys_fork_with_exit_signal");
+    let fork = fn_body(&src, "fn sys_fork_with_exit_signal_ex");
     assert_eq!(
         fork.matches("release_inherited_fd_refs(child);").count(),
         2,

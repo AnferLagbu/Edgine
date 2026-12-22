@@ -124,16 +124,21 @@ pub(crate) mod raw {
     pub(crate) const AT_GID: u64 = 13;
     pub(crate) const AT_EGID: u64 = 14;
     pub(crate) const AT_HWCAP: u64 = 16;
+    pub(crate) const AT_PLATFORM: u64 = 15;
     pub(crate) const AT_CLKTCK: u64 = 17;
     pub(crate) const AT_SECURE: u64 = 23;
     pub(crate) const AT_RANDOM: u64 = 25;
     pub(crate) const AT_HWCAP2: u64 = 26;
+    pub(crate) const AT_RSEQ_FEATURE_SIZE: u64 = 27;
+    pub(crate) const AT_RSEQ_ALIGN: u64 = 28;
     pub(crate) const AT_EXECFN: u64 = 31;
     pub(crate) const AT_SYSINFO_EHDR: u64 = 33;
-    pub(crate) const AUXV_ENTRIES: usize = 18;
+    pub(crate) const AUXV_ENTRIES: usize = 21;
 
-    /// 构造本进程的 auxv 静态部分；`AT_EXECFN` / `AT_RANDOM` 由栈构造器填实际地址.
+    /// 构造本进程的 auxv 静态部分；`AT_EXECFN` / `AT_PLATFORM` / `AT_RANDOM`
+    /// 由栈构造器填实际栈地址.
     pub(crate) fn auxv_for(proc_ref: UserProcRef) -> [(u64, u64); AUXV_ENTRIES] {
+        let (hwcap, hwcap2) = crate::privileged::cpu::hwcaps();
         let mut auxv = [(0u64, 0u64); AUXV_ENTRIES];
         auxv[0] = (AT_PHDR, proc_ref.load_elf_phdr());
         auxv[1] = (AT_PHENT, proc_ref.load_elf_phentsize());
@@ -145,14 +150,20 @@ pub(crate) mod raw {
         auxv[7] = (AT_EUID, 0);
         auxv[8] = (AT_GID, 0);
         auxv[9] = (AT_EGID, 0);
-        auxv[10] = (AT_HWCAP, 0);
-        auxv[11] = (AT_CLKTCK, 100);
-        auxv[12] = (AT_SECURE, 0);
-        auxv[13] = (AT_RANDOM, 0);
-        auxv[14] = (AT_HWCAP2, 0);
-        auxv[15] = (AT_EXECFN, 0);
-        auxv[16] = (AT_SYSINFO_EHDR, 0);
-        auxv[17] = (AT_NULL, 0);
+        auxv[10] = (AT_HWCAP, hwcap);
+        auxv[11] = (AT_PLATFORM, 0);
+        auxv[12] = (AT_CLKTCK, 100);
+        auxv[13] = (AT_SECURE, 0);
+        auxv[14] = (AT_RANDOM, 0);
+        auxv[15] = (AT_HWCAP2, hwcap2);
+        auxv[16] = (
+            AT_RSEQ_FEATURE_SIZE,
+            u64::from(crate::privileged::proc::rseq::RSEQ_FEATURE_SIZE),
+        );
+        auxv[17] = (AT_RSEQ_ALIGN, crate::privileged::proc::rseq::RSEQ_ALIGN);
+        auxv[18] = (AT_EXECFN, 0);
+        auxv[19] = (AT_SYSINFO_EHDR, crate::privileged::mm::vdso::vdso_address());
+        auxv[20] = (AT_NULL, 0);
         auxv
     }
 
@@ -2039,12 +2050,14 @@ impl UserProcManager {
         stack_base: usize,
         auxv_start_off: usize,
         execfn: u64,
+        platform: u64,
         random_off: usize,
         auxv: &[(u64, u64)],
     ) -> bool {
         for (i, (kind, value)) in auxv.iter().enumerate() {
             let actual = match *kind {
                 raw::AT_EXECFN => execfn,
+                raw::AT_PLATFORM => platform,
                 raw::AT_RANDOM => random_off as u64,
                 _ => *value,
             };
@@ -2055,6 +2068,42 @@ impl UserProcManager {
                 return false;
             }
         }
+        true
+    }
+
+    /// 把 `AT_PLATFORM` 字符串复制到栈镜像.
+    fn write_stack_platform(
+        stack: &mut [u8],
+        stack_base: usize,
+        platform_off: usize,
+        platform: &[u8],
+    ) -> bool {
+        let Some(rel) = platform_off.checked_sub(stack_base) else {
+            return false;
+        };
+        let Some(dst) = stack.get_mut(rel..rel.saturating_add(platform.len())) else {
+            return false;
+        };
+        dst.copy_from_slice(platform);
+        true
+    }
+
+    /// 把派生出的 `AT_RANDOM` 16 字节写入栈镜像.
+    fn write_stack_random(
+        stack: &mut [u8],
+        stack_base: usize,
+        random_off: usize,
+        stack_top: u64,
+        cr3: u64,
+    ) -> bool {
+        let random = Self::stack_random_bytes(stack_top, random_off, cr3);
+        let Some(random_rel) = random_off.checked_sub(stack_base) else {
+            return false;
+        };
+        let Some(dst) = stack.get_mut(random_rel..random_rel + 16) else {
+            return false;
+        };
+        dst.copy_from_slice(&random);
         true
     }
 
@@ -2111,10 +2160,10 @@ impl UserProcManager {
             return 0;
         };
         let string_bytes = argv_bytes + envp_bytes;
+        let platform = crate::privileged::cpu::platform_string();
         let ptr_count = 1 + (arg_count + 1) + (env_count + 1) + auxv.len() * 2;
-        // AT_RANDOM 的 16 字节也必须落在栈内.
-        let total = ptr_count * 8 + string_bytes + 16;
-        // 确保 16 字节对齐
+        // AT_RANDOM 的 16 字节与 AT_PLATFORM 字符串也必须落在栈内.
+        let total = ptr_count * 8 + string_bytes + platform.len() + 16;
         let total = (total + 15) & !15;
 
         // Linux 初始栈的 `%rsp` 在进程入口必须是 16 字节对齐；`create` 侧的
@@ -2131,17 +2180,14 @@ impl UserProcManager {
         if total as u64 + 16 > stack_limit {
             return 0; // Stack overflow (含对齐余量)
         }
-
         let new_sp = (stack_top - total as u64) & !15u64;
         let stack_base = crate::privileged::glue::usize_from_u64(new_sp);
         // 先在纯内核缓冲里构造完整初始栈; 所有用户源读取完成后再一次性
         // pin 目标页并直射写入, 任一页 pin 失败都保持用户栈原样 (零半写).
         let mut stack = alloc::vec![0u8; total];
-        let mut pos = stack_base;
-
         // 写入 argc
-        let arg_count_off = pos;
-        pos += 8;
+        let arg_count_off = stack_base;
+        let mut pos = arg_count_off + 8;
         // 跳过 argv 指针 (在字符串写完之后回填)
         let argv_start_off = pos;
         pos += (arg_count + 1) * 8;
@@ -2153,7 +2199,7 @@ impl UserProcManager {
         pos += auxv.len() * 2 * 8;
         // 字符串区起始
         let strings_off = pos;
-        let random_off = strings_off + string_bytes;
+        let random_off = strings_off + string_bytes + platform.len();
 
         // Write argc
         if !Self::stack_write_u64(&mut stack, stack_base, arg_count_off, arg_count as u64) {
@@ -2208,13 +2254,18 @@ impl UserProcManager {
             return 0;
         }
 
-        // auxv: AT_EXECFN / AT_RANDOM 需要实际栈地址，其余来自装载期事实.
+        // 写入 AT_PLATFORM 字符串（含结尾 NUL）.
+        let platform_off = random_off - platform.len();
+        if !Self::write_stack_platform(&mut stack, stack_base, platform_off, platform) {
+            return 0;
+        }
         let execfn = if arg_count > 0 { strings_off as u64 } else { 0 };
         if !Self::write_stack_auxv(
             &mut stack,
             stack_base,
             auxv_start_off,
             execfn,
+            platform_off as u64,
             random_off,
             auxv,
         ) {
@@ -2224,14 +2275,9 @@ impl UserProcManager {
         // D3 先用 ASLR 栈址 / cr3 / AT_RANDOM 地址派生 16 字节；不在装载期
         // 调时钟或 canary CAS 熵池（x86 上实测会卡住 exec 探针）。D7 再接
         // getrandom/硬件熵源.
-        let random = Self::stack_random_bytes(stack_top, random_off, cr3);
-        let Some(random_rel) = random_off.checked_sub(stack_base) else {
+        if !Self::write_stack_random(&mut stack, stack_base, random_off, stack_top, cr3) {
             return 0;
-        };
-        let Some(random_dst) = stack.get_mut(random_rel..random_rel + 16) else {
-            return 0;
-        };
-        random_dst.copy_from_slice(&random);
+        }
 
         // K-2: 目标页全部 pin 成功后才写, 失败路径零写入.
         if !raw::write_user_bytes_in_table(cr3, stack_base, &stack) {
@@ -2497,7 +2543,6 @@ impl UserProcManager {
                 Self::discard_unrun_process(proc_ref);
                 return -1;
             };
-
             mm.start_stack = crate::privileged::glue::usize_from_u64(proc_ref.load_user_stack());
             let mut mmap_base = crate::privileged::config::aslr_mmap_base();
             if interp_end > mmap_base {
@@ -2526,10 +2571,10 @@ impl UserProcManager {
         }
     }
 
-    /// 装载主映像与可选解释器，返回 `(主映像末页, 解释器末页)`.
+    /// 装载主映像与可选解释器并映射 VDSO，返回 `(主映像末页, 解释器末页)`.
     ///
-    /// 两段共用调用方新建的 `mm`；任一段失败都返回 `None`，由唯一调用点
-    /// 统一走 `discard_unrun_process` 回滚，避免双映像路径出现两套归还顺序.
+    /// 两段共用调用方新建的 `mm`；任一段或 VDSO 映射失败都返回 `None`，由唯一
+    /// 调用点统一走 `discard_unrun_process` 回滚，避免多路径出现两套归还顺序.
     ///
     /// # Safety
     /// - 两个 ELF 指针均须指向已通过 `verify_elf` 的可读缓冲
@@ -2555,6 +2600,9 @@ impl UserProcManager {
             }
             None => 0,
         };
+        if !crate::privileged::mm::vdso::map_into(cr3, mm) {
+            return None;
+        }
         Some((main_end, interp_end))
     }
 
@@ -2744,6 +2792,13 @@ pub fn init() {
 #[unsafe(no_mangle)]
 pub extern "C" fn proc_alloc_pid() -> u32 {
     PROCESS_TABLE.allocate_pid().unwrap_or(0)
+}
+
+/// 按指定 PID 分配位图槽位（供 clone3 `set_tid` 使用）；失败返回 0。
+// SAFETY: FFI 导出函数，通过 C ABI 与外部代码互操作
+#[unsafe(no_mangle)]
+pub extern "C" fn proc_alloc_pid_at(pid: u32) -> u32 {
+    PROCESS_TABLE.allocate_pid_at(pid).unwrap_or(0)
 }
 
 /// 克隆父进程的 `UserProcess` 给子进程（供 `sys_fork` 使用）

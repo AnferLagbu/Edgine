@@ -11,14 +11,14 @@ use userlib::sys::{
     AF_INET, ARCH_GET_FS, ARCH_SET_FS, CLOCK_MONOTONIC, CLONE_CHILD_CLEARTID, CLONE_CHILD_SETTID,
     CLONE_FILES, CLONE_FS, CLONE_PARENT_SETTID, CLONE_SETTLS, CLONE_SIGHAND, CLONE_THREAD,
     CLONE_VM, EAGAIN, IPPROTO_TCP, InAddr, Itimerspec, MAP_SHARED, MS_SYNC, O_CREAT, O_RDONLY,
-    O_RDWR, O_TRUNC, O_WRONLY, POLLIN, PROT_READ, PROT_WRITE, PollFd, SHUT_WR, SO_REUSEADDR,
+    O_RDWR, O_TRUNC, O_WRONLY, POLLIN, PROT_READ, PROT_WRITE, PollFd, Rseq, SHUT_WR, SO_REUSEADDR,
     SOCK_STREAM, SOL_SOCKET, SockaddrIn, TCP_NODELAY, TFD_NONBLOCK, Timespec, UserDirEntry, accept,
     ahci_qd_fault, ahci_qd_race, ahci_qd_wake, arch_prctl, bind, clock_gettime, clone_thread,
     close_socket, dup2_fd, env_chdir, env_chroot, exit_group, fork, fs_close, fs_mkdir, fs_open,
     fs_read, fs_readdir, fs_unlink, fs_write, ftruncate, futex_wait, futex_wait_bitset, futex_wake,
     getpid, getsockopt, gettid, kill, listen, lseek, mmap, msync, munmap, nanosleep, pipe_create,
-    poll, proc_exec, proc_exit, readlink, recv, rt_sigaction, sched_snapshot, sched_yield, send,
-    set_tid_address, setsockopt, shutdown, socket, tgkill, timerfd_create, timerfd_settime,
+    poll, proc_exec, proc_exit, readlink, recv, rseq, rt_sigaction, sched_snapshot, sched_yield,
+    send, set_tid_address, setsockopt, shutdown, socket, tgkill, timerfd_create, timerfd_settime,
     wait_pid, wait_pid_status, wait_pid_status_nohang,
 };
 // LC-0-d: 事件等待 `[COMPAT]` 探针用的 select/pselect6/epoll 封装.
@@ -198,6 +198,7 @@ pub extern "C" fn _start() -> ! {
     // 必须在 busy 忙等子进程 fork 之前同步完成: 本探针依赖父子进程交替让出
     // CPU 观察切换恢复, 忙等子进程独占次核会降低交替机会.
     probe_if_selftest!(selftest, tls_probe(););
+    probe_if_selftest!(selftest, lc3_rseq_probe(););
 
     // ── K-07a: 线程组运行时探针 ────────────────────────────────────────
     // 同样必须在 busy 忙等子进程 fork 之前同步完成: 线程腿依赖"父线程睡下 →
@@ -1729,6 +1730,40 @@ extern "C" fn uaccess_ro_child(_arg: u64) {
 ///
 /// 任一腿失败打印 `[COMPAT] FAIL: <tag>`, 全过打印单行 `[COMPAT] PASS`;
 /// `scripts/qemu_boot_test.sh` 对两类标记做 fail-closed 断言.
+/// LC-3-c: 注册 33 字节扩展 `rseq` 用户区并核对 `node_id`/`mm_cid` 刷新后注销.
+fn lc3_rseq_probe() {
+    let mut area = Rseq::zeroed();
+    let rc = rseq(&raw mut area, 33, 0, 0);
+    let tid = gettid();
+    let ok = rc == 0
+        && area.cpu_id != u32::MAX
+        && area.node_id != u32::MAX
+        && u64::from(area.mm_cid) == tid.cast_unsigned();
+    if !ok {
+        line(|w| {
+            w.s("[COMPAT] LC3 RSEQ FAIL rc=")
+                .d(rc)
+                .s(" cpu=")
+                .d(i64::from(area.cpu_id))
+                .s(" node=")
+                .d(i64::from(area.node_id))
+                .s(" mm_cid=")
+                .d(i64::from(area.mm_cid))
+                .s(" tid=")
+                .d(tid);
+        });
+        return;
+    }
+    let unreg = rseq(&raw mut area, 33, 1, 0);
+    if unreg == 0 {
+        println("[COMPAT] LC3 RSEQ PASS");
+    } else {
+        line(|w| {
+            w.s("[COMPAT] LC3 RSEQ FAIL unregister rc=").d(unreg);
+        });
+    }
+}
+
 fn compat_probe() {
     let poll_ok = compat_poll_leg();
     let select_ok = compat_select_leg();
@@ -4378,7 +4413,7 @@ fn glibc_probe() {
         println("[GLIBC] G2 SKIP: no carrier");
     }
     if file_present(GLIBC_TIME_PATH) {
-        let _ = glibc_exec(GLIBC_TIME_PATH, "[GLIBC] TIME PASS: no-vdso fallback");
+        let _ = glibc_exec(GLIBC_TIME_PATH, "[GLIBC] TIME PASS: glibc time");
     } else {
         println("[GLIBC] TIME SKIP: no carrier");
     }

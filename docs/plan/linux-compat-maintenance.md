@@ -174,33 +174,29 @@
   - 详情：库搜索是用户态 loader 的职责；本条目验收的是“内核文件语义足够让 loader 完成搜索”，不是在内核里实现 `ldconfig`。
   - 详情（2026-12-17，七门槛全绿）：① 夹具与构建：新增 `scripts/fixtures/build_glibc_search.sh`，双架构共用 `scripts/fixtures/dynamic-glibc-x86_64/{glibc_search,glibc_runpath,glibc_rpath,glibc_cache,liblc2d_leaf,liblc2d_mid,liblc2d_top,liblc2d_route,liblc2d_cache}.c`，在 `dynamic-glibc-{x86_64,aarch64}` 各落盘 14 个 LC-2-d 文件：`glibc_search`（无 RPATH/RUNPATH，`NEEDED=libm.so.6/libz.so.1/liblc2d_top.so/libc.so.6`）、`glibc_runpath`（`DT_RUNPATH=/opt/lc2d/runpath`）、`glibc_rpath`（`DT_RPATH=/opt/lc2d/runpath`）、`glibc_cache`（只 `NEEDED=liblc2d_cache.so`）、真实 `libm.so.6`/`libz.so.1`、三级 NEEDED 链 `liblc2d_leaf.so`/`liblc2d_mid.so`/`liblc2d_top.so`、三份同 SONAME 的 route 副本（`201/301/401`）、cache 库（`501`）与 `ld.so.cache`。x86_64 `libm` 取 Fedora 45 glibc 2.44（1,174,800 B）、`libz` 为 zlib-ng compat 1.3.1（169,536 B）；aarch64 `libm` 取 Debian 13 glibc 2.41（591,960 B）、`libz` 为 Debian 1.3.1（133,600 B）；两目录 `SHA256SUMS` 已追加并 `sha256sum -c` 通过，`.gitignore` 增加 `liblc2d_*.so` 例外。② 搜索链语义：`glibc_search` 校验 `cos(0)==1.0`、`sqrt(9)==3.0`、`zlibVersion` 以 `'1'` 开头、`crc32("123456789")==0xCBF43926` 与三级链 `top->mid->leaf`（`121`），打印 `[COMPAT] GLIBC SEARCH DEFAULT|LIBM_Z|MULTI_NEEDED PASS`；`glibc_runpath` 默认命中 301、注入 `LD_LIBRARY_PATH=/opt/lc2d/override` 命中 401（`LD_LIBRARY_PATH PASS`）；`glibc_rpath` 默认与注入 override 均命中 301（`RPATH PASS`/`RPATH_PRECEDENCE PASS`，证明 `DT_RPATH` 优先于 env）；`glibc_cache` 仅靠 `/etc/ld.so.cache` 命中 `/opt/lc2d/cachelib/liblc2d_cache.so` 返回 501（`CACHE PASS`）。暂存 cache 只登记 cachelib 库（及 libc/loader），不登记默认路径上的 libm/libz/链库/route，避免默认与 RPATH/RUNPATH 腿靠 cache 伪装。③ 正反对照与接线：init-test 新增 `glibc_search_probe()` 与 `glibc_loader_inhibit_cache_run()`，用 loader `--inhibit-cache` 直跑 `/bin/glibc_search` 必须成功、直跑 `/bin/glibc_cache` 必须失败（`[GLIBC] SEARCH CACHE_MISSING PASS`），全过才打印 `[GLIBC] SEARCH PASS`；`Makefile` 增 14 个 `USER_*` 并接入 `GLIBC_CPIO_DEPS`，`make_initramfs_cpio.py` 归档 `/etc/ld.so.cache`、四个探针、默认路径库、`/opt/lc2d/{cachelib,runpath,override}` 并做架构互斥；`qemu_boot_test.sh` 双架构 fail-closed 要求 8 条 `[COMPAT] GLIBC SEARCH <case> PASS`、`[GLIBC] SEARCH CACHE_MISSING PASS` 与 `[GLIBC] SEARCH PASS` 同时出现，并拒绝 `[COMPAT] GLIBC SEARCH .* FAIL` 与 `[GLIBC] SEARCH FAIL`。④ 宿主测试 `host-tests/tests/glibc_search_lc2d_test.rs` 2 例：解析双架构 ELF64 校验探针 `PT_INTERP`/`NEEDED`/RPATH/RUNPATH、链库 SONAME 与 route 三副本同 SONAME、cache 魔数及只登记 cachelib、`SHA256SUMS` 与 `.gitignore`；锁定 cpio 条目、Makefile 变量计数、init 接线与双架构门禁正反标记计数。⑤ 负控制（真实 QEMU x86_64）：将 `liblc2d_cache.so` 临时替换为同 SONAME、返回值改为 201 的变体并重建镜像后，门禁 `RC=1` 并打印 `! [x86_64] glibc 多库与 loader 搜索链未通过 (LC-2-d)`，串口出现 `[COMPAT] GLIBC SEARCH CACHE FAIL: got=201` 与 `[GLIBC] SEARCH FAIL: ... cache=256 ...`；恢复原夹具（`sha256sum -c` 通过）并重建后复绿。⑥ 内核零改动：搜索逻辑全在用户态 glibc loader，内核仅沿用现有 `openat/stat/mmap/read` 文件语义，不新增 syscall。⑦ 验证：`./ci/build.sh all` 6/0；`make test-host` 272 binary / 1,932 passed；`./scripts/qemu_boot_test.sh all` 2/2（P-62 4/4）；`make test-kernel-host` 1,656 passed；`make -f Makefile.ci ci-rustdoc` 双架构 exit 0；`ci/audit.sh full` RC=0（145 ✓ / 0 ✗、审计腿 19/19、P-49 11/11、未执行 0、QEMU 2/2、P-62 feature 4/4）；文档四项检查全通过。边界：只验证 glibc loader 的默认路径、cache、RPATH/RUNPATH 与 `LD_LIBRARY_PATH` 优先级，不等同于完整发行版用户态；`ld.so.cache` 为预生成夹具，不在 guest 内运行 `ldconfig`；x86_64/aarch64 动态 glibc 版本分别 2.44/2.41，不据此推断其他版本；initramfs 不支持符号链接，仍以同字节副本落盘。
 
-### 3.4 `LC-3` 平台 ABI 深度（触发式）
+### 3.4 `LC-3` 平台 ABI 深度（2026-12-22 直接落地）
 
-| 特性 | 未触发时的行为 | 触发条件 | 触发前不得做 |
-|---|---|---|---|
-| VDSO | `AT_SYSINFO_EHDR=0`，时间/CPU 全 syscall fallback | 具名程序硬依赖 VDSO 地址或性能门槛被突破 | 不映射 VDSO，不为“看起来完整”造最小页 |
-| hwcaps/`AT_PLATFORM` | `AT_HWCAP*=0`，`AT_PLATFORM` 不写 | 具名 ifunc 选择错误或程序读取 auxv 后硬失败 | 不伪造 hwcap 位，不写假平台串 |
-| clone3 `set_tid/cgroup` | 显式 `ENOSYS` | 真实 PID namespace/cgroup 消费者 | 不为字段完整而实装 namespace |
-| 扩展 rseq | 32B legacy 注册 | 真实程序注册更大结构或新 flags | 不改现有 32B 布局 |
-| `MM-01` 匿名共享 | 匿名 `MAP_SHARED` 显式 `ENOTSUP` | 真实程序使用匿名共享、`shm_open` 或 `memfd` | 不因 dlopen/真实应用失败顺手开 shmem |
+> 原为触发式（仅具名消费者出现才开工）；2026-12-22 用户明确要求不再等待消费者，直接完成 `LC-3-a/b/c`。`LC-3-d`（`MM-01`）已由 R1-3 收口。
 
-- **`LC-3-a` VDSO/hwcaps/`AT_PLATFORM` 触发评估**
-  - 描述：记录真实程序是否硬依赖 `AT_SYSINFO_EHDR`、`AT_HWCAP/AT_HWCAP2`、`AT_PLATFORM` 或 ifunc；只有出现具名消费者才开最小 VDSO 或补 auxv。
-  - 方案：先在 `LC-1`/`LC-2` 的程序矩阵上采集 auxv 使用与 ifunc 命中；VDSO 触发条件沿用 `D7-V1` 五项并新增“真实程序硬失败”一项；未触发时保持 `AT_SYSINFO_EHDR=0`。
-  - 状态：[]
-  - 详情：`AT_PLATFORM`/hwcaps 可以在不实现 VDSO 的前提下单独补；VDSO 本身仍不默认实现，避免为“兼容深度”造无载荷代码。
+- **`LC-3-a` VDSO/hwcaps/`AT_PLATFORM`**
+  - 描述：映射只读可执行的最小 vDSO 页并填充 auxv 平台能力，使 glibc/程序可读取 `AT_SYSINFO_EHDR`/`AT_HWCAP*`/`AT_PLATFORM`。
+  - 方案：内核生成 4 KiB ELF64 `ET_DYN` 共享页，导出时间/CPU 符号桩（直接转发 syscall），每进程装载时映射并写 auxv。
+  - 状态：[X]
+  - 详情（2026-12-22）：① 新增 `privileged/mm/vdso.rs`：固定基址 `VDSO_ADDR=0x0000_7FFF_F600_0000`（`USER_MMAP_BASE` 下 16 MiB，避开向下 ASLR 后的 mmap 基址与栈/PIE/堆），首次按页向 PMM 分配并生成 ELF64 `ET_DYN`（`PT_LOAD` RX + `PT_DYNAMIC`、SysV hash、symtab/strtab、`LINUX_2.6` 版本段）。x86_64 导出 `__vdso_clock_gettime/gettimeofday/time/clock_getres/getcpu` 及无前缀别名，aarch64 无 `SYS_TIME` 故导出 4 组；桩由 `mov eax/rax`+`syscall`/`svc`+`ret` 组成，直接转发对应 Linux syscall。② 映射：`load_elf_images` 在装载主/解释器映像后调用 `vdso::map_into(cr3, &mm)`，建立 `VmaType::Vdso` VMA、登记帧引用并写入页表；失败返回 `None`，由唯一 `discard_unrun_process` 回滚入口清理。③ 能力与 auxv：`privileged/cpu/mod.rs` 新增 `platform_string()`（x86_64 `x86_64` / aarch64 `aarch64`）与 `hwcaps()`（x86_64 CPUID EDX/AT_HWCAP2；aarch64 `ID_AA64PFR0_EL1`/`ID_AA64ISAR0_EL1`/`ID_AA64ISAR1_EL1` 映射 FP/ASIMD/AES/PMULL/SHA1/SHA2/CRC32/ATOMICS/SHA512/SHA3/SM3/SM4/ASIMDDP/ASIMDFHM/JSCVT/FCMA/LRCPC 等真实位）；`user_proc.rs` auxv 扩为 21 项，加入 `AT_PLATFORM=15`、`AT_HWCAP=16`、`AT_HWCAP2=26`、`AT_RSEQ_FEATURE_SIZE=27=33`、`AT_RSEQ_ALIGN=28=32`、`AT_SYSINFO_EHDR=33=vdso_address()`，并写平台字符串到初始栈。④ e2e：`glibc_clone3` 夹具新增 LC-3-a 腿，`getauxval` 断言平台串、hwcap 非零、`AT_SYSINFO_EHDR` 指向可读 ELF64 且 `e_machine` 与架构一致，打印 `[LC3] AUXV ... PASS`；`qemu_boot_test.sh` 双架构 fail-closed 要求出现且拒绝 FAIL。夹具哈希双架构更新并 `sha256sum -c` 通过；双架构 e2e 读数 `platform` 分别为 `x86_64`/`aarch64`，`hwcap=2`/`0xbef1fb`、`hwcap2=0`、`vdso=0x7ffff6000000` 且 ELF `e_machine` 校验通过。边界：vDSO 固定地址（不含 ASLR），页表只置 `PRESENT|USER`（只读、未置 `NX` 即可执行）；`vmm_map_page_in_table` 既有 void 失败语义未改，极端页表 OOM 下由后续取指失败暴露，不引入伪装成功路径。
 
 - **`LC-3-b` clone3 高级字段**
-  - 描述：`set_tid`、`set_tid_size`、`cgroup` 当前显式 `ENOSYS`；只有真实程序需要 PID namespace/cgroup 时才实现。
-  - 方案：先建触发表：哪个程序、哪个参数、失败行为；触发后按 Linux `clone3` 语义补字段校验与权限检查，未触发时保留 `ENOSYS`。
-  - 状态：[]
-  - 详情：不为“字段完整”而实装；现有 `exit_signal`、`CLONE_PIDFD`、`size>=64` 分级字段已收口，不回退。
+  - 描述：落地 `set_tid`/`set_tid_size` 与 `CLONE_INTO_CGROUP` 的 `cgroup` 字段校验和进程创建接线。
+  - 方案：仅支持 Edgine 根 PID namespace 与 Edgine cgroup id；`set_tid_size` 只能 0/1，请求 PID 精确占用并在失败路径归还。
+  - 状态：[X]
+  - 详情（2026-12-22）：① `functions/proc/clone.rs` 新增公开 `CloneExtras { requested_pid, cgroup_id }` 与 `clone3_syscall(...)`；legacy `clone_syscall` 委托共享 `clone_with_extras` 默认参数，原安全组合校验（`CLONE_THREAD⇒CLONE_VM⇒CLONE_SIGHAND`、`CLONE_FILES`/`CLONE_FS` 简化口径、8 字节栈对齐、`exit_signal<=64`）保持不变。② `functions/syscall/dispatch/proc.rs`：`read_clone3_args` 读取 set_tid/set_tid_size/cgroup；`clone3_requested_pid` 规定 `set_tid_size=0` 忽略 `set_tid`，`>1` 或 `set_tid=0` 配 size>0 返回 `EINVAL`，读 `i32 pid_t` 非正或 >=`MAX_PROCESSES=256` 返回 `EINVAL`；`clone3_target_cgroup` 规定未置 `CLONE_INTO_CGROUP` 却传非零 cgroup 返回 `EINVAL`，置标志但 cgroup=0 返回 `EBADF`，目标未初始化/不存在返回 `ENOENT`；完整 `SYS_CLONE3` 逻辑抽为 `dispatch_clone3`，复用 pidfd 校验/CLOEXEC 与栈换算。③ privileged：`ProcessTable::allocate_pid_at(pid)` 精确占用 PID；`sys_fork_with_exit_signal_ex` 按 requested_pid 分配、入表前迁移 cgroup 并写 `child.cgroup_id`，失败路径撤销 cgroup 成员并归还 PID；aarch64 保留 EL1 视图 fail-closed 回滚；`proc_ops.rs` 抽取 `alloc_fork_child_pid`/`init_fork_child_context`/`attach_fork_child_cgroup`/`detach_child_cgroup` 控制行数。④ 夹具 `glibc_clone3`：`set_tid` 请求 PID 200 并验证子进程返回 200；`set_tid_size=2` 期望 `EINVAL`；经私有 syscall `0x40000000+830` 建 cgroup、以 `CLONE_INTO_CGROUP` + cgroup id 创建并等待子进程、`+831` 销毁；未置标志带 cgroup 期望 `EINVAL`；双架构重编并更新哈希。⑤ 语义边界：`cgroup` 按 Edgine cgroup id 解释而非 Linux cgroupfs fd；当前全 uid 0，未做 Linux `CAP_CHECKPOINT_RESTORE` 权限检查。验证见 `scripts/qemu_boot_test.sh` 双架构 `[CLONE3] ... PASS`/无 `FAIL` fail-closed 断言。
 
 - **`LC-3-c` 扩展 rseq**
-  - 描述：当前 `rseq` 是 32B legacy 口径，已满足现有 glibc 自注册；只有真实程序注册更大结构或新 flags 时才扩展。
-  - 方案：记录 `rseq` 注册长度、flags、`rseq_cs` 使用；触发后补扩展结构校验与 CPU ID 刷新语义；未触发时保持现状。
-  - 状态：[]
-  - 详情：legacy 32B 不是缺陷，是当前 ABI 面；不要为了“看起来新”而改结构布局。
+  - 描述：将 rseq 用户区从 32B legacy 扩到 33B feature 布局，写回 `node_id` 与 `mm_cid`。
+  - 方案：注册长度仍接受 32..=4096 且要求 32 字节对齐；`len>=28` 时写扩展字段，刷新路径同步更新。
+  - 状态：[X]
+  - 详情（2026-12-22）：① `privileged/proc/rseq.rs` 声明 `RSEQ_FEATURE_SIZE=33`、`RSEQ_ALIGN=32`、`RSEQ_NODE_ID_OFFSET=20`、`RSEQ_MM_CID_OFFSET=24`、`RSEQ_EXT_FIELDS_END=28`；注册仍要求 `RSEQ_ORIG_SIZE..=RSEQ_MAX_SIZE`（32..=4096）且指针 32 字节对齐，`write_runtime_state` 先写 CPU 对再按长度写 `node_id`（`numa_topology().cpu_to_node(cpu)`）与 `mm_cid`（当前用线程 PID 作为地址空间内唯一并发标识）；信号/中断返回刷新同样更新扩展字段，注销写回未初始化 CPU 并清 `rseq_cs`。② `user_proc.rs` auxv 增 `AT_RSEQ_FEATURE_SIZE=27`（33）与 `AT_RSEQ_ALIGN=28`（32）。③ 用户态探针：`userlib::sys::{Rseq, rseq}` 封装 32 字节对齐 64B 探针区；init-test `lc3_rseq_probe()` 注册 `len=33` 后断言 `cpu_id!=u32::MAX`、`node_id!=u32::MAX`、`mm_cid==gettid`，再以 `flags=1` 同指针/length 注销；打印 `[COMPAT] LC3 RSEQ PASS`，`qemu_boot_test.sh` 双架构 fail-closed 要求且拒绝 FAIL。④ 兼容性：legacy 32B 注册仍成功且不要求扩展字段可写；`RSEQ_FEATURE_SIZE` 仅通过 auxv 通告，既有 32B 布局不变。
+
+- **验证（2026-12-22）**：七门槛全绿 —— `./ci/build.sh all` 6/6 通过；`make test-host` 2028 passed / 0 failed；`make test-kernel-host` 791 passed / 0 failed；`./ci/audit.sh full` exit 0（双架构 check + clippy pedantic + rustfmt + 核心审计 + QEMU/VT/lockdep 等，未执行腿 0）；`make -f Makefile.ci ci-rustdoc` 双架构通过；`./scripts/qemu_boot_test.sh all` 2/2 通过、P-62 4/4，双架构日志含 `[LC3] AUXV ... PASS`、`[CLONE3] PASS`、`[COMPAT] LC3 RSEQ PASS`。夹具 `sha256sum -c` 双架构通过；`scripts/lock_order_static.baseline.json` 仅登记 `pid_bitmap` 新增一处未分类取锁点（5→6）。
 
 - **`LC-3-d` `MM-01` 匿名共享内存**
   - 描述：匿名 `MAP_SHARED` 在 0.1 前曾于 VMA 构造前显式 `ENOTSUP`；R1-3 已按真实程序矩阵触发并转实装。

@@ -1123,8 +1123,8 @@ fn concurrent_clone_cannot_escape_group_exit() {
     let vm_path = fn_body(&clone_src, "fn clone_vm_path(");
     assert_eq!(
         vm_path.matches("api::proc_free_pid(child_pid);").count(),
-        3,
-        "K-06: alloc 后、进程表登记前的每条失败路径都要归还 PID 槽位"
+        4,
+        "K-06: alloc 后、进程表登记前的每条失败路径（含 cgroup 挂接失败）都要归还 PID 槽位"
     );
     assert!(
         !clone_src.contains("PROCESS_TABLE"),

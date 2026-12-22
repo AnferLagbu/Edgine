@@ -20,8 +20,8 @@ use crate::privileged::mm::{PageFlags, SharedAnonRange, SharedFileRange};
 use super::process::{PROCESS_TABLE, Process};
 use super::scheduler::{SCHEDULER, Scheduler};
 use super::types::{BlockReason, Pid, ProcessId, ProcessState};
-pub use super::user_proc::proc_alloc_pid;
 use super::user_proc::{USER_PROC_MANAGER, UserProcManager, user_proc_clone};
+pub use super::user_proc::{proc_alloc_pid, proc_alloc_pid_at};
 use crate::privileged::mm::{
     get_kernel_pml4, vmm_clone_user_page_table_cow, vmm_destroy_page_table, vmm_switch_page_table,
 };
@@ -1117,7 +1117,22 @@ fn fork_anon_ranges(parent_pid: Pid) -> Vec<SharedAnonRange> {
 ///
 /// `exit_signal` 在子进程进入运行队列前写入，避免 clone(2)/clone3 的
 /// `exit_signal` 在子进程已可被其他 CPU 调度后才落盘导致丢信号。
+#[must_use]
 pub extern "C" fn sys_fork_with_exit_signal(exit_signal: u64) -> Pid {
+    sys_fork_with_exit_signal_ex(exit_signal, 0, 0)
+}
+
+/// 带指定 PID 与目标 cgroup 的 fork 实现（clone3 扩展字段）.
+///
+/// `requested_pid == 0` 表示自动分配；非零时按 clone3 `set_tid` 精确占用位图，
+/// 已被占用则创建失败。`cgroup_id != 0` 时在子进程入表前迁移成员集合并写入
+/// `cgroup_id`，失败路径会撤销 cgroup 成员身份与 PID 位图。
+#[must_use]
+pub extern "C" fn sys_fork_with_exit_signal_ex(
+    exit_signal: u64,
+    requested_pid: Pid,
+    cgroup_id: u64,
+) -> Pid {
     let parent_pid = Scheduler::current().unwrap_or(0);
     if parent_pid == 0 {
         return 0;
@@ -1130,7 +1145,7 @@ pub extern "C" fn sys_fork_with_exit_signal(exit_signal: u64) -> Pid {
     }
     let shared_ranges = fork_file_ranges(parent_pid);
     let anon_ranges = fork_anon_ranges(parent_pid);
-    let child_pid = proc_alloc_pid();
+    let child_pid = alloc_fork_child_pid(requested_pid);
     if child_pid == 0 {
         return 0;
     }
@@ -1201,13 +1216,69 @@ pub extern "C" fn sys_fork_with_exit_signal(exit_signal: u64) -> Pid {
         PROCESS_TABLE.free_pid(child_pid);
         return 0;
     };
-    // 上下文初始化 (分架构: x86_64 的 cr3/rax/rsp 与 aarch64 的 x29/x25/x27 复用
-    // 同一偏移, 见 `arch/aarch64/context.rs` 头注释, 故必须按架构分别写).
+    #[cfg(not(target_arch = "aarch64"))]
+    let child_el1_view = 0u64;
+    init_fork_child_context(parent_pid, child, child_cr3, child_el1_view);
+    if !attach_fork_child_cgroup(child, child_pid, cgroup_id) {
+        raw::drop_boxed_process(child_ptr);
+        PROCESS_TABLE.free_pid(child_pid);
+        return 0;
+    }
+    // B-9.5: fork 继承父进程 fd 表 — 子进程复制父 fd 表条目, 并对每个复制出的
+    // handle_id 递增 OpenFile 引用 (POSIX: fork 后父子共享同一 open file
+    // description, offset/flags 共享; 父进程 fd 表不受影响, 各自退出时递减)。
+    // 非 CLONE_FILES 语义, 仅复制句柄映射 (K-03 待办)。
+    inherit_parent_fds(child, parent_pid);
+    if !PROCESS_TABLE.insert(core::ptr::from_ref::<Process>(child).cast_mut()) {
+        // 登记失败: 撤销 fd 继承取得的 OpenFile 引用, 再释放半成品 PCB 与 PID.
+        detach_child_cgroup(child_pid);
+        release_inherited_fd_refs(child);
+        raw::drop_boxed_process(child_ptr);
+        PROCESS_TABLE.free_pid(child_pid);
+        return 0;
+    }
+    // 为子进程创建 UserProc 镜像记录, 使 fork 子进程与父进程同源注册.
+    //
+    // 该注册是调度切换路径装配 per-CPU 用户 CR3 与"任务内核栈顶页"的前置条件:
+    // `Scheduler::schedule` 的装配块以 `USER_PROC_MANAGER.get(next)` 为门控,
+    // 未注册的子进程被投送到次核时 per-CPU user CR3 滞留旧值、其内核栈顶页也不
+    // 在其用户页表内 ⇒ 用户态被硬件中断/异常打断时按 TSS.RSP0 压帧即 #PF
+    // (cr2=内核栈顶-8). 这正是 APS-05 x86_64 偶发未成对观测的根因 —— 该注册块
+    // 在 4557cd30 重写 `sys_fork` (COW 崩溃临时改用共享页表) 时被附带删除.
+    // K-06: 父线程可能没有自己的镜像 (CLONE_THREAD 线程), `user_proc_clone`
+    // 回落到同组组长的镜像; 仍取不到源时 fail-closed (无镜像的子进程无法投运).
+    if user_proc_clone(parent_pid, child_pid) < 0 {
+        // PCB 即将被回收, 先撤销 fd 继承取得的 OpenFile 引用, 避免全局句柄泄漏.
+        detach_child_cgroup(child_pid);
+        release_inherited_fd_refs(child);
+        PROCESS_TABLE.remove_and_free(child_pid);
+        return 0;
+    }
+    PROCESS_TABLE.with_process(parent_pid, |p| {
+        p.group().add_child(child_pid);
+    });
+    let _ = child.set_state_safe(ProcessState::Ready);
+    Scheduler::add_to_run_queue(child_pid);
+    child_pid
+}
+
+/// 为 fork 子进程分配 PID（`requested_pid` 非零时精确占用）.
+fn alloc_fork_child_pid(requested_pid: Pid) -> Pid {
+    if requested_pid == 0 {
+        proc_alloc_pid()
+    } else {
+        proc_alloc_pid_at(requested_pid)
+    }
+}
+
+/// 初始化 fork 子进程的架构上下文（复制父上下文并写入子返回值/页表）.
+fn init_fork_child_context(parent_pid: Pid, child: &Process, child_cr3: u64, child_el1_view: u64) {
     if let Some(ctx) = PROCESS_TABLE.with_process(parent_pid, |p| *p.context.lock()) {
         let mut child_ctx = child.context.lock();
         *child_ctx = ctx;
         #[cfg(target_arch = "x86_64")]
         {
+            let _ = child_el1_view;
             child_ctx.cr3 = child_cr3;
             child_ctx.rax = 0;
         }
@@ -1229,40 +1300,32 @@ pub extern "C" fn sys_fork_with_exit_signal(exit_signal: u64) -> Pid {
             // `gs`(@120) / `ss`(@128) = 用户返回 PC / 用户栈指针, 随 ctx 复制而来.
         }
     }
-    // B-9.5: fork 继承父进程 fd 表 — 子进程复制父 fd 表条目, 并对每个复制出的
-    // handle_id 递增 OpenFile 引用 (POSIX: fork 后父子共享同一 open file
-    // description, offset/flags 共享; 父进程 fd 表不受影响, 各自退出时递减)。
-    // 非 CLONE_FILES 语义, 仅复制句柄映射 (K-03 待办)。
-    inherit_parent_fds(child, parent_pid);
-    if !PROCESS_TABLE.insert(core::ptr::from_ref::<Process>(child).cast_mut()) {
-        // 登记失败: 撤销 fd 继承取得的 OpenFile 引用, 再释放半成品 PCB 与 PID.
-        release_inherited_fd_refs(child);
-        raw::drop_boxed_process(child_ptr);
-        PROCESS_TABLE.free_pid(child_pid);
-        return 0;
+}
+
+/// 将 fork 子进程挂到目标 cgroup；未初始化或目标非法时返回 false.
+fn attach_fork_child_cgroup(child: &mut Process, child_pid: Pid, cgroup_id: u64) -> bool {
+    if cgroup_id == 0 {
+        return true;
     }
-    // 为子进程创建 UserProc 镜像记录, 使 fork 子进程与父进程同源注册.
-    //
-    // 该注册是调度切换路径装配 per-CPU 用户 CR3 与"任务内核栈顶页"的前置条件:
-    // `Scheduler::schedule` 的装配块以 `USER_PROC_MANAGER.get(next)` 为门控,
-    // 未注册的子进程被投送到次核时 per-CPU user CR3 滞留旧值、其内核栈顶页也不
-    // 在其用户页表内 ⇒ 用户态被硬件中断/异常打断时按 TSS.RSP0 压帧即 #PF
-    // (cr2=内核栈顶-8). 这正是 APS-05 x86_64 偶发未成对观测的根因 —— 该注册块
-    // 在 4557cd30 重写 `sys_fork` (COW 崩溃临时改用共享页表) 时被附带删除.
-    // K-06: 父线程可能没有自己的镜像 (CLONE_THREAD 线程), `user_proc_clone`
-    // 回落到同组组长的镜像; 仍取不到源时 fail-closed (无镜像的子进程无法投运).
-    if user_proc_clone(parent_pid, child_pid) < 0 {
-        // PCB 即将被回收, 先撤销 fd 继承取得的 OpenFile 引用, 避免全局句柄泄漏.
-        release_inherited_fd_refs(child);
-        PROCESS_TABLE.remove_and_free(child_pid);
-        return 0;
+    if !crate::privileged::proc::cgroup::cgroup_is_initialized()
+        || crate::privileged::proc::cgroup::cgroup_subsystem()
+            .migrate(child_pid, cgroup_id)
+            .is_err()
+    {
+        return false;
     }
-    PROCESS_TABLE.with_process(parent_pid, |p| {
-        p.group().add_child(child_pid);
-    });
-    let _ = child.set_state_safe(ProcessState::Ready);
-    Scheduler::add_to_run_queue(child_pid);
-    child_pid
+    child.cgroup_id.store(cgroup_id, Ordering::Release);
+    true
+}
+
+/// 撤销 fork 失败子进程已登记的 cgroup 成员身份.
+fn detach_child_cgroup(pid: Pid) {
+    if !crate::privileged::proc::cgroup::cgroup_is_initialized() {
+        return;
+    }
+    if let Some(group) = crate::privileged::proc::cgroup::cgroup_subsystem().cgroup_of(pid) {
+        group.detach_proc(pid);
+    }
 }
 
 /// fork: 子进程继承父进程的 rlimit / session / pgid / canary / seccomp /

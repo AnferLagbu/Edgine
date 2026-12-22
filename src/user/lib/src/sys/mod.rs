@@ -63,7 +63,7 @@ pub use edgine_abi::linux_syscall::{
     SYS_LINKAT, SYS_LISTEN, SYS_LSEEK, SYS_MKDIRAT, SYS_MMAP, SYS_MOUNT, SYS_MSYNC, SYS_MUNMAP,
     SYS_NANOSLEEP, SYS_NEWFSTATAT, SYS_OPENAT, SYS_PIPE2, SYS_PIVOT_ROOT, SYS_PPOLL, SYS_PREAD64,
     SYS_PSELECT6, SYS_PWRITE64, SYS_READ, SYS_READLINKAT, SYS_RECVFROM, SYS_RECVMSG, SYS_RENAMEAT,
-    SYS_RT_SIGACTION, SYS_RT_SIGPROCMASK, SYS_SCHED_YIELD, SYS_SENDMSG, SYS_SENDTO,
+    SYS_RSEQ, SYS_RT_SIGACTION, SYS_RT_SIGPROCMASK, SYS_SCHED_YIELD, SYS_SENDMSG, SYS_SENDTO,
     SYS_SET_TID_ADDRESS, SYS_SETPGID, SYS_SETSID, SYS_SETSOCKOPT, SYS_SHUTDOWN, SYS_SIGALTSTACK,
     SYS_SOCKET, SYS_SYMLINKAT, SYS_SYNC, SYS_SYSINFO, SYS_TGKILL, SYS_TIMERFD_CREATE,
     SYS_TIMERFD_SETTIME, SYS_TRUNCATE, SYS_UMASK, SYS_UMOUNT2, SYS_UNAME, SYS_UNLINKAT,
@@ -652,7 +652,7 @@ pub use system::{
     sethostname, sysinfo,
 };
 pub use thread::{
-    clone_thread, exit_group, futex, futex_wait, futex_wait_bitset, futex_wake, gettid,
+    Rseq, clone_thread, exit_group, futex, futex_wait, futex_wait_bitset, futex_wake, gettid, rseq,
     set_tid_address, tgkill, thread_trampoline,
 };
 pub use time::{clock_gettime, nanosleep, timerfd_create, timerfd_settime};

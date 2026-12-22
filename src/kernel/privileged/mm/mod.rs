@@ -266,6 +266,7 @@ pub mod swap;
 pub mod swap_trait;
 /// T1 G4: userfaultfd 机制 (#PF 拦截 + 事件队列 + 用户态提供页)
 pub mod uffd;
+pub mod vdso;
 pub mod vma;
 
 #[cfg(target_arch = "x86_64")]

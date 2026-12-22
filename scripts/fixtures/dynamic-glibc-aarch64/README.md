@@ -84,7 +84,7 @@ cache 命中以及 loader `--inhibit-cache` 正反对照；aarch64 默认路径�
 | `glibc_g2` | 68,080 B | `57dcc30fdb82f2115e72936fa59bad550a520c64c91c41c7d255e7f3871fbb27` |
 | `glibc_time` | 68,112 B | `ef84e4b1d40654eb52b5bc39e32534f8e79e175a07cae2299edc4fc634539182` |
 | `glibc_pthread` | 68,208 B | `3ec65429d31bf7a4255b5fca2813bc9fc5ce993327365d475923daf782d19ce5` |
-| `glibc_clone3` | 68,136 B | `39bf30a54ca108c5a9bd0cb044ac9f8518ac524572fbb724b397c9b65858d1a5` |
+| `glibc_clone3` | 68,072 B | `6fe314f3e48fedeeb2677dd1ce6dcb6f9866024d19b9480177d81879ebf90351` |
 | `glibc_dlopen` | 68,024 B | `2e76e4c115ff79eed9fcc03e0d98a19785d88d26c3fc5c6e23469a3555db4f12` |
 | `libdlprobe.so` | 66,888 B | `2cc08c905349caf322b3b8521aa3e16ed69d1884af6d658c24b15d9967aff37c` |
 | `libdlglobal.so` | 66,656 B | `c7fa50bec6e9d8a65bd4e4809e171eb899cec7a917ec7c0939eeb2c5dec8ff8f` |
@@ -194,7 +194,7 @@ NEEDED 链、route 默认副本与 LC-2-b 的八个共享对象同放 `/lib`；`
 ## 复现
 
 宿主侧用 qemu-user 做冒烟（注意 `glibc_g2` 的 `rseq` 腿依赖 Edgine 内核语义，
-qemu-user 不能作为该腿判据；`glibc_clone3` 的 `set_tid`/`cgroup` 期望 `ENOSYS`
+qemu-user 不能作为该腿判据；`glibc_clone3` 的 `set_tid`/`cgroup` 使用 Edgine 根 PID namespace 与 cgroup id
 也不应在普通 Linux 上跑）：
 
 ```bash

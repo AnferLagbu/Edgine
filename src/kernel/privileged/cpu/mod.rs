@@ -53,6 +53,105 @@ pub use cache::CacheInfo;
 pub use feature::CpuFeatures;
 pub use topology::TopologyInfo;
 
+/// 返回当前架构的 Linux `AT_PLATFORM` 字符串（含结尾 NUL）.
+#[must_use]
+pub fn platform_string() -> &'static [u8] {
+    #[cfg(target_arch = "x86_64")]
+    {
+        b"x86_64\0"
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        b"aarch64\0"
+    }
+}
+
+/// 返回当前 CPU 的 `(AT_HWCAP, AT_HWCAP2)` 值.
+///
+/// 仅报告当前硬件真实存在的特性位，不伪造 Linux ABI 未识别的能力。
+#[must_use]
+pub fn hwcaps() -> (u64, u64) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        let leaf1 = cpuid::cpuid_checked(1, 0);
+        let hwcap = leaf1.map_or(0, |(_, _, _, edx)| u64::from(edx));
+        let ext = cpuid::cpuid_checked(0x8000_0001, 0);
+        let hwcap2 = ext.map_or(0, |(_, _, _, edx)| u64::from(edx));
+        (hwcap, hwcap2)
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        // SAFETY: 两条 `mrs` 均只读 AArch64 ID 系统寄存器，无内存/状态副作用。
+        let (pfr0, isar0, isar1) = unsafe {
+            let pfr0: u64;
+            let isar0: u64;
+            let isar1: u64;
+            core::arch::asm!("mrs {}, id_aa64pfr0_el1", out(reg) pfr0, options(nomem, nostack));
+            core::arch::asm!("mrs {}, id_aa64isar0_el1", out(reg) isar0, options(nomem, nostack));
+            core::arch::asm!("mrs {}, id_aa64isar1_el1", out(reg) isar1, options(nomem, nostack));
+            (pfr0, isar0, isar1)
+        };
+        let mut hwcap = 0u64;
+        if (pfr0 >> 16) & 0xF != 0xF {
+            hwcap |= 1 << 0; // FP
+        }
+        if (pfr0 >> 20) & 0xF != 0xF {
+            hwcap |= 1 << 1; // ASIMD
+        }
+        let aes = (isar0 >> 4) & 0xF;
+        if aes != 0 {
+            hwcap |= 1 << 3; // AES
+        }
+        if aes >= 2 {
+            hwcap |= 1 << 4; // PMULL
+        }
+        if ((isar0 >> 8) & 0xF) != 0 {
+            hwcap |= 1 << 5; // SHA1
+        }
+        let sha2 = (isar0 >> 12) & 0xF;
+        if sha2 != 0 {
+            hwcap |= 1 << 6; // SHA2
+        }
+        if sha2 >= 2 {
+            hwcap |= 1 << 21; // SHA512
+        }
+        if ((isar0 >> 16) & 0xF) != 0 {
+            hwcap |= 1 << 7; // CRC32
+        }
+        if ((isar0 >> 20) & 0xF) != 0 {
+            hwcap |= 1 << 8; // ATOMICS
+        }
+        if ((isar0 >> 28) & 0xF) != 0 {
+            hwcap |= 1 << 12; // ASIMDRDM
+        }
+        if ((isar0 >> 32) & 0xF) != 0 {
+            hwcap |= 1 << 17; // SHA3
+        }
+        if ((isar0 >> 36) & 0xF) != 0 {
+            hwcap |= 1 << 18; // SM3
+        }
+        if ((isar0 >> 40) & 0xF) != 0 {
+            hwcap |= 1 << 19; // SM4
+        }
+        if ((isar0 >> 44) & 0xF) != 0 {
+            hwcap |= 1 << 20; // ASIMDDP
+        }
+        if ((isar0 >> 48) & 0xF) != 0 {
+            hwcap |= 1 << 23; // ASIMDFHM
+        }
+        if ((isar1 >> 12) & 0xF) != 0 {
+            hwcap |= 1 << 13; // JSCVT
+        }
+        if ((isar1 >> 16) & 0xF) != 0 {
+            hwcap |= 1 << 14; // FCMA
+        }
+        if ((isar1 >> 20) & 0xF) != 0 {
+            hwcap |= 1 << 15; // LRCPC
+        }
+        (hwcap, 0)
+    }
+}
+
 // ============================================================================
 // 常量定义 (编译时常量)
 // ============================================================================

@@ -75,7 +75,7 @@
 ## LC 线：Linux syscall 语义补齐
 
 - **现状**
-  - 描述：`LC-0` 已收口（poll/ppoll、epoll_wait、select/pselect6、双架构 `[COMPAT]`）；`LC-1`/`LC-2` 在 0.1 明确后置，`LC-3` 是触发式。当前“syscall 补齐”不是补编号，而是补真实程序的语义深度。
+  - 描述：`LC-0` 已收口（poll/ppoll、epoll_wait、select/pselect6、双架构 `[COMPAT]`）；`LC-1`/`LC-2` 与 `LC-3` 均已落地（`LC-3` 于 2026-12-22 按要求直接收口）。当前“syscall 补齐”不是补编号，而是补真实程序的语义深度。
   - 方案：以 [`linux-compat-maintenance.md`](./linux-compat-maintenance.md) 为唯一状态源，不另造一套 LC 编号。
   - 状态：[X]
 
@@ -92,9 +92,10 @@
   - 详情：`LC-2-a`、`LC-2-b`、`LC-2-c` 与 `LC-2-d` 四项均已收口（`LC-2-b`：双架构 glibc dlopen 五场景 `RTLD_GLOBAL`/构造析构/TLS 卸载/缺失依赖/互相引用；`LC-2-c`：双架构 Debian trixie coreutils 五件 + `bash -c` + `python3.13 -c` 最小 stdlib 任务，配套修复 uaccess 按需补页、statx 类型位、page cache 与 ramfs 容量；`LC-2-d`：双架构默认路径/`libm`/`libz`/多级 NEEDED/`RUNPATH`/`RPATH`/`LD_LIBRARY_PATH`/`ld.so.cache` 与 loader `--inhibit-cache` 正反对照；均经真实 QEMU 负控制、宿主测试与七门槛全绿；详见 [linux-compat-maintenance.md](./linux-compat-maintenance.md)）。
 
 - **LC-3：平台 ABI 深度**
-  - 描述：VDSO/hwcaps、clone3 高级字段、扩展 rseq、匿名共享内存。
-  - 方案：只按真实程序触发证据开工；没有消费者时保持 `AT_SYSINFO_EHDR=0`、`ENOSYS` 或 legacy 32B，不投机实装。`MM-01` 已由 R1-3 收口，不重复。
-  - 状态：[]
+  - 描述：VDSO/hwcaps/`AT_PLATFORM`、clone3 高级字段、扩展 rseq、匿名共享内存。
+  - 方案：2026-12-22 用户明确不再等待触发消费者，直接落地 `LC-3-a/b/c`；`MM-01` 已由 R1-3 收口。
+  - 状态：[X]
+  - 详情：`LC-3-a` 最小 vDSO（共享 4K ELF64 页、双架构符号桩、`AT_SYSINFO_EHDR`）+ 真实 hwcaps/`AT_PLATFORM`；`LC-3-b` clone3 `set_tid`（根 ns，size 0/1，PID 1..255）与 `CLONE_INTO_CGROUP`（Edgine cgroup id）；`LC-3-c` 33B 扩展 rseq（`node_id`/`mm_cid` 与刷新）；均带宿主测试与双架构 QEMU 标记（`[LC3] AUXV`、`[CLONE3]`、`[COMPAT] LC3 RSEQ`），详见 [linux-compat-maintenance.md](./linux-compat-maintenance.md)。
 
 - **LC 线验收**
   - 描述：每条 LC 条目必须同时有宿主测试、双架构 QEMU `[COMPAT]` 标记与失败分支；禁止只凭退出码 0 判绿。
@@ -257,7 +258,7 @@
 | Wave 1 | LC-1-a、LC-1-b | EG-2（索引层） | musl pthread/dlopen 基线；EG 索引 host 测试 |
 | Wave 2 | LC-1-c、LC-1-d、LC-2-a、LC-2-b、LC-2-d、SG-1、SG-2、SG-3 | FG-1（纯类型外移） | 外部应用矩阵首批；文件对象出口收敛；SG 四原语 + 进程客体；FG crate 骨架 |
 | Wave 3 | LC-2-c、SG-4、SG-5、SG-6、EG-3、EG-4 | FG-2（shadow 状态机） | SGEG M1 收口；EGFS v2 + ZIL/fsck；FREG shadow 无差异 |
-| Wave 4 | FG-3a、FG-3、FG-4、FG-5、FG-6、EG-5、EG-6、EG-7 | LC-3 仅触发项 | FREG create 化重建；EGFS ioctl/FUSE/退役；LC 深度项按触发 |
+| Wave 4 | FG-3a、FG-3、FG-4、FG-5、FG-6、EG-5、EG-6、EG-7 | LC-3 已收口 | FREG create 化重建；EGFS ioctl/FUSE/退役；LC 深度项按触发 |
 | Wave 5 | R5 残留、文档与审计收口 | — | R 线按档收口；五条线台账一致；0.1 后基线冻结 |
 | 后续工程 | NS-0..NS-5（架构原生 syscall 编号） | — | EGFS E0–E6 已全部收口；NS-0 基线已完成，NS-1 待推进；详见 [native-syscall-numbering-project.md](./native-syscall-numbering-project.md) |
 

@@ -1,11 +1,12 @@
 // D7 C1: clone3 高级字段探针.
 //
 // 覆盖:
+//   0. LC-3-a auxv: AT_PLATFORM/AT_HWCAP*/AT_SYSINFO_EHDR 与 vDSO ELF 头（[LC3] AUXV）;
 //   1. exit_signal=SIGUSR1: 子进程退出后父进程收到 SIGUSR1, waitpid(__WALL) 可回收;
 //   2. CLONE_PIDFD: fd 写回、带 CLOEXEC、子进程退出后可零超时 poll;
 //   3. size=64 的短结构: 不得读穿 64 字节基础字段;
-//   4. set_tid/set_tid_size: 当前内核显式 ENOSYS;
-//   5. cgroup/CLONE_INTO_CGROUP: 当前内核显式 ENOSYS;
+//   4. set_tid/set_tid_size: 根 PID namespace 指定 PID 生效（LC-3-b）;
+//   5. cgroup/CLONE_INTO_CGROUP: 使用 Edgine cgroup id 迁移子进程（LC-3-b）;
 //   6. exit_signal=65: 非法信号号 EINVAL.
 //
 // 全部成功打印 "[CLONE3] PASS"，任一失败打印 "[CLONE3] FAIL: ..." 并以非零退出.
@@ -13,6 +14,9 @@
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
+#include <elf.h>
+#include <string.h>
+#include <sys/auxv.h>
 #include <linux/sched.h>
 #include <poll.h>
 #include <signal.h>
@@ -64,6 +68,44 @@ static long raw_clone3(struct clone_args_probe *args, size_t size) {
     return syscall(SYS_clone3, args, size);
 }
 
+/* LC-3-a: 校验 auxv 平台/hwcaps 与已映射的 vDSO ELF 头. */
+static int check_lc3_auxv(void) {
+#if defined(__x86_64__)
+    const char *expect_platform = "x86_64";
+    const unsigned short expect_machine = 62;
+#elif defined(__aarch64__)
+    const char *expect_platform = "aarch64";
+    const unsigned short expect_machine = 183;
+#else
+    const char *expect_platform = "";
+    const unsigned short expect_machine = 0;
+#endif
+    unsigned long platform = getauxval(AT_PLATFORM);
+    unsigned long hwcap = getauxval(AT_HWCAP);
+    unsigned long hwcap2 = getauxval(AT_HWCAP2);
+    unsigned long vdso_addr = getauxval(AT_SYSINFO_EHDR);
+    const unsigned char *vdso = (const unsigned char *)(uintptr_t)vdso_addr;
+    int ok = 1;
+    if (platform == 0 || strcmp((const char *)(uintptr_t)platform, expect_platform) != 0) {
+        ok = 0;
+    }
+    if (hwcap == 0) {
+        ok = 0;
+    }
+    if (vdso == NULL || vdso[0] != 0x7f || vdso[1] != 'E' || vdso[2] != 'L' || vdso[3] != 'F') {
+        ok = 0;
+    } else {
+        unsigned short machine = (unsigned short)(vdso[18] | ((unsigned short)vdso[19] << 8));
+        if (machine != expect_machine) {
+            ok = 0;
+        }
+    }
+    printf("[LC3] AUXV platform=%s hwcap=%lx hwcap2=%lx vdso=%lx %s\n",
+           platform ? (const char *)(uintptr_t)platform : "(null)",
+           hwcap, hwcap2, vdso_addr, ok ? "PASS" : "FAIL");
+    return ok ? 0 : -1;
+}
+
 static int wait_child(long child, int expected_status) {
     int status = -1;
     int wait_rc;
@@ -80,6 +122,10 @@ static int wait_child(long child, int expected_status) {
 int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
     printf("[CLONE3] start\n");
+    if (check_lc3_auxv() != 0) {
+        printf("[CLONE3] FAIL: LC-3 auxv\n");
+        return 1;
+    }
 
     struct sigaction sa = {0};
     sa.sa_handler = on_sigusr1;
@@ -162,34 +208,81 @@ int main(void) {
     }
     printf("[CLONE3] size=64 PASS\n");
 
-    // 4. set_tid: 未实现, 必须 ENOSYS 且不得创建子进程.
+    // 4. set_tid: 根 PID namespace 指定空闲 PID，子进程必须得到该 PID.
+    const int requested_pid = 200;
     struct clone_args_probe set_tid_args = {0};
-    int tid_slot = 0;
+    int tid_slot = requested_pid;
     set_tid_args.set_tid = (uint64_t)(uintptr_t)&tid_slot;
     set_tid_args.set_tid_size = 1;
     child = raw_clone3(&set_tid_args, sizeof(set_tid_args));
     if (child == 0) {
         _exit(0);
     }
-    if (child != -1 || errno != ENOSYS) {
+    if (child != requested_pid) {
         printf("[CLONE3] FAIL: set_tid child=%ld errno=%d\n", child, errno);
         return 1;
     }
-    printf("[CLONE3] set_tid ENOSYS PASS\n");
+    if (wait_child(child, 0) != 0) {
+        return 1;
+    }
+    printf("[CLONE3] set_tid PASS\n");
 
-    // 5. cgroup 同属未实现边界.
+    // 4b. 只支持根 PID namespace：set_tid_size > 1 必须 EINVAL.
+    struct clone_args_probe bad_set_tid_args = {0};
+    int tid_pair[2] = {201, 202};
+    bad_set_tid_args.set_tid = (uint64_t)(uintptr_t)tid_pair;
+    bad_set_tid_args.set_tid_size = 2;
+    child = raw_clone3(&bad_set_tid_args, sizeof(bad_set_tid_args));
+    if (child == 0) {
+        _exit(0);
+    }
+    if (child != -1 || errno != EINVAL) {
+        printf("[CLONE3] FAIL: set_tid_size=2 child=%ld errno=%d\n", child, errno);
+        return 1;
+    }
+    printf("[CLONE3] set_tid_size=2 EINVAL PASS\n");
+
+    // 5. cgroup/CLONE_INTO_CGROUP: 创建 Edgine cgroup 并把子进程直接迁入.
+    const long private_base = 0x40000000L;
+    long cg_id = syscall(private_base + 830, 0, 0, 0);
+    if (cg_id <= 0) {
+        printf("[CLONE3] FAIL: cgroup create rc=%ld errno=%d\n", cg_id, errno);
+        return 1;
+    }
     struct clone_args_probe cgroup_args = {0};
     cgroup_args.flags = CLONE_INTO_CGROUP;
-    cgroup_args.cgroup = 1;
+    cgroup_args.cgroup = (uint64_t)cg_id;
     child = raw_clone3(&cgroup_args, sizeof(cgroup_args));
     if (child == 0) {
         _exit(0);
     }
-    if (child != -1 || errno != ENOSYS) {
-        printf("[CLONE3] FAIL: cgroup child=%ld errno=%d\n", child, errno);
+    if (child <= 0) {
+        printf("[CLONE3] FAIL: cgroup child=%ld cg=%ld errno=%d\n", child, cg_id, errno);
         return 1;
     }
-    printf("[CLONE3] cgroup ENOSYS PASS\n");
+    if (wait_child(child, 0) != 0) {
+        return 1;
+    }
+    long destroy_rc = syscall(private_base + 831, cg_id, 0, 0);
+    if (destroy_rc != 0) {
+        printf("[CLONE3] FAIL: cgroup destroy rc=%ld cg=%ld errno=%d\n",
+               destroy_rc, cg_id, errno);
+        return 1;
+    }
+    printf("[CLONE3] cgroup PASS\n");
+
+    // 5b. 未置 CLONE_INTO_CGROUP 却提供 cgroup 必须 EINVAL.
+    struct clone_args_probe stray_cgroup_args = {0};
+    stray_cgroup_args.cgroup = (uint64_t)cg_id;
+    child = raw_clone3(&stray_cgroup_args, sizeof(stray_cgroup_args));
+    if (child == 0) {
+        _exit(0);
+    }
+    if (child != -1 || errno != EINVAL) {
+        printf("[CLONE3] FAIL: stray cgroup child=%ld errno=%d\n", child, errno);
+        return 1;
+    }
+    printf("[CLONE3] stray cgroup EINVAL PASS\n");
 
     // 6. 非法信号号必须在创建子进程前拒绝.
     struct clone_args_probe bad_sig_args = {0};

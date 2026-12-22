@@ -25,6 +25,17 @@ use crate::functions::syscall::types::{
     CLONE_SIGHAND, CLONE_THREAD, CLONE_VM,
 };
 
+/// clone3 扩展字段整理后的内核参数（`set_tid` / `cgroup`）.
+///
+/// `requested_pid == 0` 表示自动分配 PID；`cgroup_id == 0` 表示不迁移 cgroup。
+#[derive(Copy, Clone, Default)]
+pub struct CloneExtras {
+    /// clone3 `set_tid` 指定的 PID（仅支持根 PID namespace，size=1）.
+    pub requested_pid: u32,
+    /// clone3 `cgroup` 指定的 Edgine cgroup id（配合 `CLONE_INTO_CGROUP`）.
+    pub cgroup_id: u64,
+}
+
 /// clone3 的栈字段换算：`stack` 是栈底、`stack_size` 是大小，clone(2) 需要初始 RSP。
 ///
 /// `stack_size == 0` 时保持 clone(2) 的“stack 即 RSP”口径；非零时返回栈顶。
@@ -68,6 +79,52 @@ pub fn clone_syscall(
     child_tidptr: u64,
     tls: u64,
     exit_signal: u64,
+) -> Result<usize, Errno> {
+    clone_with_extras(
+        flags,
+        child_stack,
+        parent_tidptr,
+        child_tidptr,
+        tls,
+        exit_signal,
+        CloneExtras::default(),
+    )
+}
+
+/// clone3 安全代理：在 legacy clone 参数基础上携带 `set_tid` / `cgroup` 扩展字段.
+///
+/// # Errors
+///
+/// 与 [`clone_syscall`] 相同；另在 `requested_pid` 越界时返回 `EINVAL`，
+/// 目标 cgroup 不存在时返回 `ENOENT`。
+pub fn clone3_syscall(
+    flags: u64,
+    child_stack: u64,
+    parent_tidptr: u64,
+    child_tidptr: u64,
+    tls: u64,
+    exit_signal: u64,
+    extras: CloneExtras,
+) -> Result<usize, Errno> {
+    clone_with_extras(
+        flags,
+        child_stack,
+        parent_tidptr,
+        child_tidptr,
+        tls,
+        exit_signal,
+        extras,
+    )
+}
+
+fn clone_with_extras(
+    flags: u64,
+    child_stack: u64,
+    parent_tidptr: u64,
+    child_tidptr: u64,
+    tls: u64,
+    exit_signal: u64,
+    extras: CloneExtras,
 ) -> Result<usize, Errno> {
     // CLONE_VM + CLONE_THREAD 必须同时设置 CLONE_SIGHAND (POSIX 线程要求)
     // 注: Rust 中 `&` 优先级高于 `==`, 括号仅为明确语义 (B05-31 审计复核).
@@ -121,6 +178,20 @@ pub fn clone_syscall(
         exit_signal
     };
 
+    if extras.requested_pid != 0
+        && extras.requested_pid as usize >= crate::privileged::config::MAX_PROCESSES
+    {
+        return Err(Errno::Einval);
+    }
+    if extras.cgroup_id != 0
+        && (!crate::functions::proc::cgroup::cgroup_is_initialized()
+            || crate::functions::proc::cgroup::cgroup_subsystem()
+                .find(extras.cgroup_id)
+                .is_none())
+    {
+        return Err(Errno::Enoent);
+    }
+
     // P-09.1: 新进程（非线程）创建前检查 `RLIMIT_NPROC`。线程不重复计入
     // 进程数，沿用本案简化口径；进程表满仍由 clone_impl 的 ENOMEM 兜底。
     if flags & CLONE_THREAD == 0 {
@@ -137,6 +208,7 @@ pub fn clone_syscall(
         child_tidptr,
         tls,
         exit_signal,
+        extras,
     );
     if ret < 0 {
         Err(Errno::from_ret(ret))
@@ -157,6 +229,19 @@ pub fn clone_syscall(
 /// `tls`: TLS 地址
 ///
 /// 成功返回子进程 PID, 失败返回负 `Errno`.
+/// 子进程 TID 写回指针对.
+#[derive(Copy, Clone, Default)]
+struct TidPtrs {
+    parent: u64,
+    child: u64,
+}
+
+impl TidPtrs {
+    fn new(parent: u64, child: u64) -> Self {
+        Self { parent, child }
+    }
+}
+
 fn clone_impl(
     flags: u64,
     child_stack: u64,
@@ -164,6 +249,7 @@ fn clone_impl(
     child_tidptr: u64,
     tls: u64,
     exit_signal: u64,
+    extras: CloneExtras,
 ) -> i64 {
     let parent_pid = match api::process_get_current_pid() {
         0 => return Errno::Echild.as_ret(),
@@ -172,18 +258,24 @@ fn clone_impl(
 
     // 如果没有 CLONE_VM, 行为等同于 fork
     if flags & CLONE_VM == 0 {
-        return clone_fork_path(flags, child_stack, parent_tidptr, child_tidptr, exit_signal);
+        return clone_fork_path(
+            flags,
+            child_stack,
+            TidPtrs::new(parent_tidptr, child_tidptr),
+            exit_signal,
+            extras,
+        );
     }
 
     // CLONE_VM: 共享地址空间 (创建线程)
     clone_vm_path(
         flags,
         child_stack,
-        parent_tidptr,
-        child_tidptr,
+        TidPtrs::new(parent_tidptr, child_tidptr),
         tls,
         exit_signal,
         parent_pid,
+        extras,
     )
 }
 
@@ -191,13 +283,20 @@ fn clone_impl(
 fn clone_fork_path(
     flags: u64,
     child_stack: u64,
-    parent_tidptr: u64,
-    child_tidptr: u64,
+    tids: TidPtrs,
     exit_signal: u64,
+    extras: CloneExtras,
 ) -> i64 {
-    let child_pid = api::sys_fork_with_exit_signal(exit_signal);
+    let parent_tidptr = tids.parent;
+    let child_tidptr = tids.child;
+    let child_pid =
+        api::sys_fork_with_exit_signal_ex(exit_signal, extras.requested_pid, extras.cgroup_id);
     if child_pid == 0 {
-        return Errno::Enomem.as_ret();
+        return if extras.requested_pid != 0 {
+            Errno::Eagain.as_ret()
+        } else {
+            Errno::Enomem.as_ret()
+        };
     }
 
     // 如果指定了 child_stack, 修改子进程的 RSP
@@ -248,11 +347,11 @@ fn clone_fork_path(
 fn clone_vm_path(
     flags: u64,
     child_stack: u64,
-    parent_tidptr: u64,
-    child_tidptr: u64,
+    tids: TidPtrs,
     tls: u64,
     exit_signal: u64,
     parent_pid: u32,
+    extras: CloneExtras,
 ) -> i64 {
     let parent_cr3 = api::process_with(parent_pid, |p| p.cr3.load(Ordering::SeqCst)).unwrap_or(0);
     if parent_cr3 == 0 {
@@ -262,10 +361,18 @@ fn clone_vm_path(
     // K-02: CLONE_THREAD 走"入组"语义; 仅 CLONE_VM 仍是共享地址空间的独立进程.
     let joins_group = flags & CLONE_THREAD != 0;
 
-    // 分配子进程 PID
-    let child_pid = api::proc_alloc_pid();
+    // 分配子进程 PID（clone3 set_tid 指定时精确占用）
+    let child_pid = if extras.requested_pid != 0 {
+        api::proc_alloc_pid_at(extras.requested_pid)
+    } else {
+        api::proc_alloc_pid()
+    };
     if child_pid == 0 {
-        return Errno::Enomem.as_ret();
+        return if extras.requested_pid != 0 {
+            Errno::Eagain.as_ret()
+        } else {
+            Errno::Enomem.as_ret()
+        };
     }
 
     // 登记前的任何失败都必须归还 PID 位图槽位: PCB 由各回滚分支自行释放,
@@ -289,22 +396,55 @@ fn clone_vm_path(
         return ret;
     }
 
-    if let Err(ret) = vm_child_register(
-        flags,
-        &mut child,
-        child_pid,
-        parent_pid,
-        parent_tidptr,
-        child_tidptr,
-        joins_group,
-    ) {
+    let cgroup_attached = if extras.cgroup_id != 0 {
+        if let Err(errno) = attach_child_cgroup(child_pid, extras.cgroup_id) {
+            api::proc_free_pid(child_pid);
+            return errno.as_ret();
+        }
+        child.with_process_mut(|child| {
+            child.cgroup_id.store(extras.cgroup_id, Ordering::Release);
+        });
+        true
+    } else {
+        false
+    };
+
+    if let Err(ret) = vm_child_register(flags, &mut child, child_pid, parent_pid, tids, joins_group)
+    {
         // `vm_child_register` 的失败分支都在进程表登记之前 (含 TID 回写失败),
         // PID 仍归本路径持有; 句柄 Drop 释放半成品 PCB.
+        if cgroup_attached {
+            detach_child_cgroup(child_pid);
+        }
         api::proc_free_pid(child_pid);
         return ret;
     }
 
     i64::from(child_pid)
+}
+
+/// 把尚未登记的新线程/子进程挂到目标 cgroup；失败返回 `ENOENT`/`EAGAIN`.
+fn attach_child_cgroup(pid: u32, cgroup_id: u64) -> Result<(), Errno> {
+    if !crate::functions::proc::cgroup::cgroup_is_initialized()
+        || crate::functions::proc::cgroup::cgroup_subsystem()
+            .find(cgroup_id)
+            .is_none()
+    {
+        return Err(Errno::Enoent);
+    }
+    crate::functions::proc::cgroup::cgroup_subsystem()
+        .migrate(pid, cgroup_id)
+        .map_err(|_| Errno::Eagain)
+}
+
+/// 撤销 clone 失败子进程已登记的 cgroup 成员身份.
+fn detach_child_cgroup(pid: u32) {
+    if !crate::functions::proc::cgroup::cgroup_is_initialized() {
+        return;
+    }
+    if let Some(group) = crate::functions::proc::cgroup::cgroup_subsystem().cgroup_of(pid) {
+        group.detach_proc(pid);
+    }
 }
 
 /// 分配子进程 PCB 并登记父进程 cr3 持有者; 失败返回 `None` (PCB 已回滚)
@@ -475,10 +615,11 @@ fn vm_child_register(
     child: &mut ForkChild,
     child_pid: u32,
     parent_pid: u32,
-    parent_tidptr: u64,
-    child_tidptr: u64,
+    tids: TidPtrs,
     joins_group: bool,
 ) -> Result<(), i64> {
+    let parent_tidptr = tids.parent;
+    let child_tidptr = tids.child;
     // TID 回写放在登记/入组之前: 失败时子 TCB 尚未进进程表、未入组,
     // 调用方归还 PID、句柄 Drop 释放 PCB; 不会留下“TID 没写进去却已登记”的
     // 半成品线程.

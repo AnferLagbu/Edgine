@@ -1163,6 +1163,22 @@ impl ProcessTable {
         None
     }
 
+    /// 按指定 PID 占用位图槽位 (clone3 `set_tid` 语义).
+    ///
+    /// PID 0 无效，越界或已被占用时返回 `None`；成功返回该 PID。
+    pub fn allocate_pid_at(&self, pid: Pid) -> Option<Pid> {
+        let idx = pid as usize;
+        if idx == 0 || idx >= MAX_PROCESSES {
+            return None;
+        }
+        let mut bitmap = self.pid_bitmap.lock();
+        if bitmap[idx] {
+            return None;
+        }
+        bitmap[idx] = true;
+        Some(pid)
+    }
+
     /// 回收 PID (在进程被释放时调用)
     ///
     /// 将 PID 对应的位图位清零，使其可被重新分配。

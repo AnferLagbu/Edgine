@@ -80,7 +80,7 @@ fn index_of(haystack: &str, needle: &str) -> usize {
 #[test]
 fn clone_thread_requires_shared_vm() {
     let src = code_only(&read_src(CLONE_SRC));
-    let body = fn_body(&src, "pub fn clone_syscall");
+    let body = fn_body(&src, "fn clone_with_extras");
     assert!(
         has(
             &body,

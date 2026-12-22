@@ -310,11 +310,19 @@ struct CloneArgs {
     tls: u64,
 }
 
+/// clone3 的完整字段视图（前 64 字节基础字段 + 扩展字段）.
+#[derive(Copy, Clone, Default)]
+struct Clone3Fields {
+    base: CloneArgs,
+    set_tid: u64,
+    set_tid_size: u64,
+    cgroup: u64,
+}
+
 /// 按 `size` 分级读取 clone3 参数；扩展字段只读到已定义上限（88 字节）。
 ///
-/// `size < 64` 拒绝；`set_tid`/`set_tid_size`/`cgroup` 当前无内核语义，
-/// 解析后由调用方显式 `ENOSYS`。
-fn read_clone3_args(arg: u64, size: u64) -> Result<CloneArgs, Errno> {
+/// `size < 64` 拒绝；缺失的扩展字段按零值处理。
+fn read_clone3_args(arg: u64, size: u64) -> Result<Clone3Fields, Errno> {
     if size < 64 {
         return Err(Errno::Einval);
     }
@@ -323,29 +331,71 @@ fn read_clone3_args(arg: u64, size: u64) -> Result<CloneArgs, Errno> {
         return Err(Errno::Efault);
     }
 
-    let mut set_tid = 0u64;
-    let mut set_tid_size = 0u64;
-    let mut cgroup = 0u64;
+    let mut fields = Clone3Fields {
+        base,
+        ..Clone3Fields::default()
+    };
     if size >= 72 {
         let addr = arg.checked_add(64).ok_or(Errno::Efault)?;
-        set_tid = crate::privileged::syscall::api::read_u64_from_user(addr).ok_or(Errno::Efault)?;
+        fields.set_tid =
+            crate::privileged::syscall::api::read_u64_from_user(addr).ok_or(Errno::Efault)?;
     }
     if size >= 80 {
         let addr = arg.checked_add(72).ok_or(Errno::Efault)?;
-        set_tid_size =
+        fields.set_tid_size =
             crate::privileged::syscall::api::read_u64_from_user(addr).ok_or(Errno::Efault)?;
     }
     if size >= 88 {
         let addr = arg.checked_add(80).ok_or(Errno::Efault)?;
-        cgroup = crate::privileged::syscall::api::read_u64_from_user(addr).ok_or(Errno::Efault)?;
+        fields.cgroup =
+            crate::privileged::syscall::api::read_u64_from_user(addr).ok_or(Errno::Efault)?;
     }
-    if set_tid != 0 || set_tid_size != 0 {
-        return Err(Errno::Enosys);
+    Ok(fields)
+}
+
+/// 解析 clone3 `set_tid`（根 PID namespace，仅支持 size=1）.
+fn clone3_requested_pid(fields: &Clone3Fields) -> Result<u32, Errno> {
+    if fields.set_tid_size == 0 {
+        return Ok(0);
     }
-    if cgroup != 0 || base.flags & crate::functions::syscall::types::CLONE_INTO_CGROUP != 0 {
-        return Err(Errno::Enosys);
+    if fields.set_tid_size > 1 || fields.set_tid == 0 {
+        return Err(Errno::Einval);
     }
-    Ok(base)
+    let mut tid = 0i32;
+    if !crate::privileged::syscall::api::read_struct_from_user(fields.set_tid, &mut tid) {
+        return Err(Errno::Efault);
+    }
+    if tid <= 0 {
+        return Err(Errno::Einval);
+    }
+    let pid = u32::try_from(tid).map_err(|_| Errno::Einval)?;
+    if pid as usize >= crate::privileged::config::MAX_PROCESSES {
+        return Err(Errno::Einval);
+    }
+    Ok(pid)
+}
+
+/// 解析 clone3 `cgroup`：Edgine 以 cgroup id 作为 `CLONE_INTO_CGROUP` 目标.
+fn clone3_target_cgroup(fields: &Clone3Fields) -> Result<u64, Errno> {
+    let into_cgroup = fields.base.flags & crate::functions::syscall::types::CLONE_INTO_CGROUP != 0;
+    if !into_cgroup {
+        return if fields.cgroup == 0 {
+            Ok(0)
+        } else {
+            Err(Errno::Einval)
+        };
+    }
+    if fields.cgroup == 0 {
+        return Err(Errno::Ebadf);
+    }
+    if !crate::functions::proc::cgroup::cgroup_is_initialized()
+        || crate::functions::proc::cgroup::cgroup_subsystem()
+            .find(fields.cgroup)
+            .is_none()
+    {
+        return Err(Errno::Enoent);
+    }
+    Ok(fields.cgroup)
 }
 
 /// 进程创建/等待与 robust list 系统调用
@@ -365,6 +415,69 @@ fn legacy_clone_tid_tls(a3: u64, a4: u64) -> (u64, u64) {
     {
         (a3, a4)
     }
+}
+
+/// clone3(2) 分发：读取 `clone_args`、校验扩展字段并创建子进程/安装 pidfd.
+fn dispatch_clone3(arg: u64, size: u64) -> Result<i64, Errno> {
+    let fields = read_clone3_args(arg, size)?;
+    let base = fields.base;
+    let requested_pid = clone3_requested_pid(&fields)?;
+    let cgroup_id = clone3_target_cgroup(&fields)?;
+
+    // CLONE_PIDFD: 在创建子进程前验证写回地址，避免“子进程已创建但
+    // 参数非法”。fd 的实际安装留在子进程创建成功之后。
+    let pidfd_requested = base.flags & crate::functions::syscall::types::CLONE_PIDFD != 0;
+    if pidfd_requested {
+        if base.pidfd == 0 {
+            return Err(Errno::Einval);
+        }
+        if !crate::privileged::syscall::api::validate_user_buf(base.pidfd, 4) {
+            return Err(Errno::Efault);
+        }
+    }
+
+    // clone3 的 `stack` 是栈底、`stack_size` 是大小；clone(2) 的
+    // `child_stack` 是初始 RSP（栈顶）。栈底直接当 RSP 会让 glibc
+    // pthread 首次压栈落进 guard page，pthread_create 只能退回 clone(2)。
+    let child_stack = crate::functions::proc::clone::clone3_stack_top(base.stack, base.stack_size)?;
+    // clone3 带 CLONE_VM 时必须有显式栈；不能像 fork 一样继承父栈。
+    if base.flags & crate::functions::syscall::types::CLONE_VM != 0 && child_stack == 0 {
+        return Err(Errno::Einval);
+    }
+    let child = crate::functions::proc::clone::clone3_syscall(
+        base.flags,
+        child_stack,
+        base.parent_tid,
+        base.child_tid,
+        base.tls,
+        base.exit_signal,
+        crate::functions::proc::clone::CloneExtras {
+            requested_pid,
+            cgroup_id,
+        },
+    )?;
+
+    if pidfd_requested {
+        let fd = crate::functions::proc::pidfd::pidfd_open(
+            crate::functions::intcast::low_u32_from_usize(child),
+            0,
+        )?;
+        // clone3 返回的 pidfd 带 close-on-exec (Linux 语义).
+        let _ = crate::privileged::proc::with_current_fd_table(|t| {
+            t.set_cloexec(fd, true);
+        });
+        let fd_i32 = crate::functions::intcast::low_i32_from_usize(fd);
+        if !crate::privileged::syscall::api::write_struct_to_user(base.pidfd, &fd_i32) {
+            // 写回失败只可能发生在验证后地址被并发解映射；关闭已安装的
+            // pidfd，避免描述符泄漏。子进程本身保持已创建状态。
+            let _ = crate::functions::fs::vfs_close_safe(
+                crate::functions::intcast::low_u32_from_usize(fd),
+            );
+            return Err(Errno::Efault);
+        }
+    }
+
+    Ok(crate::functions::intcast::i64_from_usize(child))
 }
 
 fn dispatch_proc_create(num: u64, args: [u64; 6]) -> Option<i64> {
@@ -394,76 +507,10 @@ fn dispatch_proc_create(num: u64, args: [u64; 6]) -> Option<i64> {
                 signal,
             ))
         }
-        SYS_CLONE3 => {
-            // clone3(2): `a0` 指向用户 `struct clone_args`，`a1` 为 size。
-            let base = match read_clone3_args(a0, a1) {
-                Ok(base) => base,
-                Err(errno) => return Some(errno.as_ret()),
-            };
-
-            // CLONE_PIDFD: 在创建子进程前验证写回地址，避免“子进程已创建但
-            // 参数非法”。fd 的实际安装留在子进程创建成功之后。
-            let pidfd_requested = base.flags & crate::functions::syscall::types::CLONE_PIDFD != 0;
-            if pidfd_requested {
-                if base.pidfd == 0 {
-                    return Some(Errno::Einval.as_ret());
-                }
-                if !crate::privileged::syscall::api::validate_user_buf(base.pidfd, 4) {
-                    return Some(Errno::Efault.as_ret());
-                }
-            }
-
-            // clone3 的 `stack` 是栈底、`stack_size` 是大小；clone(2) 的
-            // `child_stack` 是初始 RSP（栈顶）。栈底直接当 RSP 会让 glibc
-            // pthread 首次压栈落进 guard page，pthread_create 只能退回 clone(2)。
-            let child_stack = match crate::functions::proc::clone::clone3_stack_top(
-                base.stack,
-                base.stack_size,
-            ) {
-                Ok(top) => top,
-                Err(errno) => return Some(errno.as_ret()),
-            };
-            // clone3 带 CLONE_VM 时必须有显式栈；不能像 fork 一样继承父栈。
-            if base.flags & crate::functions::syscall::types::CLONE_VM != 0 && child_stack == 0 {
-                return Some(Errno::Einval.as_ret());
-            }
-            let child = match crate::functions::proc::clone::clone_syscall(
-                base.flags,
-                child_stack,
-                base.parent_tid,
-                base.child_tid,
-                base.tls,
-                base.exit_signal,
-            ) {
-                Ok(child) => child,
-                Err(errno) => return Some(errno.as_ret()),
-            };
-
-            if pidfd_requested {
-                let fd = match crate::functions::proc::pidfd::pidfd_open(
-                    crate::functions::intcast::low_u32_from_usize(child),
-                    0,
-                ) {
-                    Ok(fd) => fd,
-                    Err(errno) => return Some(errno.as_ret()),
-                };
-                // clone3 返回的 pidfd 带 close-on-exec (Linux 语义).
-                let _ = crate::privileged::proc::with_current_fd_table(|t| {
-                    t.set_cloexec(fd, true);
-                });
-                let fd_i32 = crate::functions::intcast::low_i32_from_usize(fd);
-                if !crate::privileged::syscall::api::write_struct_to_user(base.pidfd, &fd_i32) {
-                    // 写回失败只可能发生在验证后地址被并发解映射；关闭已安装的
-                    // pidfd，避免描述符泄漏。子进程本身保持已创建状态。
-                    let _ = crate::functions::fs::vfs_close_safe(
-                        crate::functions::intcast::low_u32_from_usize(fd),
-                    );
-                    return Some(Errno::Efault.as_ret());
-                }
-            }
-
-            crate::functions::intcast::i64_from_usize(child)
-        }
+        SYS_CLONE3 => match dispatch_clone3(a0, a1) {
+            Ok(value) => value,
+            Err(errno) => errno.as_ret(),
+        },
         SYS_WAIT4 => as_ret(crate::functions::proc::wait4::wait4_syscall(
             crate::functions::intcast::low_i32_from_u64(a0),
             a1,

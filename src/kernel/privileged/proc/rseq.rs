@@ -1,7 +1,9 @@
 //! D7 R1: `rseq` 注册/注销与用户区清理 (机制层, TCB)
 //!
-//! 仅实现 Linux 原始 32 字节 `struct rseq` ABI 与 legacy 模式:
+//! 仅实现 Linux `struct rseq` ABI（32 字节原始区 + 33 字节可扩展 feature 区）:
 //! - `cpu_id_start` / `cpu_id` 在注册、返回用户态时写当前逻辑 CPU;
+//! - `node_id` / `mm_cid` 在扩展区可用时刷新（node = 当前 CPU 所属 NUMA
+//!   节点, mm_cid = 当前线程在所属地址空间内的唯一并发标识）;
 //! - `rseq_cs` 在信号投递、退出、exec 清理时写 0, 避免悬垂临界区;
 //! - 注销按 Linux 口径校验指针/长度/签名, 并写回
 //!   `cpu_id_start=0` / `cpu_id=RSEQ_CPU_ID_UNINITIALIZED`.
@@ -12,7 +14,7 @@
 //! - 注册状态是 per-thread (`Process` 上的原子量); fork/clone 新 TCB 默认
 //!   清零, 不继承父线程; exec 在销毁旧地址空间前显式清除.
 //! - 接受 `rseq_len >= 32` (glibc 2.44 以 33 字节注册 feature 区),
-//!   指针始终按 32 字节对齐; 内核只写 legacy 前 32 字节字段.
+//!   指针始终按 32 字节对齐; 长度 >= 28 时写 node_id/mm_cid.
 
 use core::sync::atomic::Ordering;
 
@@ -24,8 +26,26 @@ use crate::privileged::userptr::{validate_user_buf, write_struct_to_user};
 /// Linux 原始 `struct rseq` 最小长度.
 pub const RSEQ_ORIG_SIZE: u32 = 32;
 
+/// 内核声明的 rseq feature 区大小（字节）.
+pub const RSEQ_FEATURE_SIZE: u32 = 33;
+
+/// 内核声明的 rseq 对齐要求（字节）.
+pub const RSEQ_ALIGN: u64 = 32;
+
 /// `struct rseq::rseq_cs` 字段偏移.
 const RSEQ_CS_OFFSET: u64 = 8;
+
+/// `struct rseq::node_id` 字段偏移.
+const RSEQ_NODE_ID_OFFSET: u64 = 20;
+
+/// `struct rseq::mm_cid` 字段偏移.
+const RSEQ_MM_CID_OFFSET: u64 = 24;
+
+/// 写入 `node_id` / `mm_cid` 所需的最小用户结构覆盖长度.
+const RSEQ_EXT_FIELDS_END: u32 = 28;
+
+/// 允许注册的最大 rseq 区域长度（防越界/误传超大长度）.
+const RSEQ_MAX_SIZE: u32 = 4096;
 
 /// `RSEQ_FLAG_UNREGISTER`.
 pub const RSEQ_FLAG_UNREGISTER: i32 = 1;
@@ -70,17 +90,20 @@ fn register(rseq: u64, rseq_len: u32, sig: u32) -> Result<(), Errno> {
     }
 
     // 接受原始 32 字节或 32 字节以上的 feature 区 (glibc 2.44 用 33);
-    // 指针始终按 32 字节对齐, 内核只写 legacy 前 32 字节.
-    if rseq_len < RSEQ_ORIG_SIZE || rseq == 0 || !rseq.is_multiple_of(32) {
+    // 指针始终按 32 字节对齐，长度不超过一页.
+    if !(RSEQ_ORIG_SIZE..=RSEQ_MAX_SIZE).contains(&rseq_len)
+        || rseq == 0
+        || !rseq.is_multiple_of(32)
+    {
         return Err(Errno::Einval);
     }
     if !validate_user_buf(rseq, u64::from(rseq_len)) {
         return Err(Errno::Efault);
     }
 
-    // 先写 CPU ID, 成功后才发布注册状态; 失败不留下半注册.
+    // 先写 CPU ID / 扩展字段, 成功后才发布注册状态; 失败不留下半注册.
     let cpu = crate::privileged::smp::get_current_cpu();
-    if !write_struct_to_user(rseq, &cpu_pair(cpu)) {
+    if !write_runtime_state(rseq, rseq_len, cpu, pid) {
         return Err(Errno::Efault);
     }
 
@@ -131,8 +154,9 @@ pub fn refresh_cpu(proc: &Process) -> bool {
     if ptr == 0 {
         return true;
     }
+    let len = proc.rseq_len.load(Ordering::Acquire);
     let cpu = crate::privileged::smp::get_current_cpu();
-    write_struct_to_user(ptr, &cpu_pair(cpu))
+    write_runtime_state(ptr, len, cpu, process_get_current_pid())
 }
 
 /// 信号投递前清除 `rseq_cs`, 避免用户 handler 看到悬垂临界区指针.
@@ -188,6 +212,21 @@ fn store_state(pid: u32, rseq_len: u32, sig: u32) {
     });
 }
 
+/// 写入扩展后的运行期字段：CPU 双字段，以及覆盖长度足够时的 `node_id` / `mm_cid`.
+fn write_runtime_state(rseq: u64, rseq_len: u32, cpu: u32, mm_cid: u32) -> bool {
+    if !write_struct_to_user(rseq, &cpu_pair(cpu)) {
+        return false;
+    }
+    if rseq_len < RSEQ_EXT_FIELDS_END {
+        return true;
+    }
+    let node = crate::privileged::mm::numa::numa_topology().cpu_to_node(cpu);
+    if !write_struct_to_user(rseq + RSEQ_NODE_ID_OFFSET, &node) {
+        return false;
+    }
+    write_struct_to_user(rseq + RSEQ_MM_CID_OFFSET, &mm_cid)
+}
+
 /// `cpu_id_start` (低 32 位) 与 `cpu_id` (高 32 位) 合并写入.
 const fn cpu_pair(cpu: u32) -> u64 {
     (cpu as u64) | ((cpu as u64) << 32)
@@ -211,6 +250,11 @@ fn test_rseq_offsets() -> crate::privileged::tests::TestResult {
     use crate::privileged::tests::{TestResult, assert_eq_test};
     // 用户 ABI: cpu_id_start@0, cpu_id@4, rseq_cs@8, 总 32 字节.
     assert_eq_test!(RSEQ_ORIG_SIZE, 32, "原始结构大小");
+    assert_eq_test!(RSEQ_FEATURE_SIZE, 33, "扩展 feature 区大小");
+    assert_eq_test!(RSEQ_ALIGN, 32, "对齐要求");
+    assert_eq_test!(RSEQ_NODE_ID_OFFSET, 20, "node_id 偏移");
+    assert_eq_test!(RSEQ_MM_CID_OFFSET, 24, "mm_cid 偏移");
+    assert_eq_test!(RSEQ_EXT_FIELDS_END, 28, "扩展字段结束偏移");
     assert_eq_test!(RSEQ_CS_OFFSET, 8, "rseq_cs 偏移");
     assert_eq_test!(RSEQ_FLAG_UNREGISTER, 1, "注销标志");
     assert_eq_test!(RSEQ_CPU_ID_UNINITIALIZED, u32::MAX, "未初始化 CPU ID");
