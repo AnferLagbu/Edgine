@@ -64,9 +64,9 @@
   - 详情：本工程与 LC 线分开记账；按 DECISION-002，RF-1..RF-5 在 LC 线全部收口后再启动，不因本立项阻塞 LC。
 
 - **关联工程：UEFI 原生引导与统一启动标准（UB）**
-  - 描述：当前 x86_64 走 GRUB2 Multiboot2 ISO，aarch64 走 QEMU `-kernel`；UEFI 原生 EFI stub/UKI、BLS、aarch64 UEFI 另立 [uefi-boot-standardization.md](./uefi-boot-standardization.md) 工程。
-  - 方案：本 RF 只负责用户态根目录与安装器目录布局，不擅自改引导协议；RF-2 定义目标根时同步冻结 `/boot`、ESP/XBOOTLDR 挂载点与安装器接口；UB-2 拍板启动布局后回填本册与安装器映射表。
-  - 状态：[]
+  - 描述：UB 已按 A 方案落地双架构 EFI stub + UKI、标准 GPT/ESP 与 BLS 条目（`/EFI/Linux/edgine.efi`、`/EFI/BOOT/BOOTX64.EFI|BOOTAA64.EFI`、`/loader/entries/edgine.conf`）；旧 GRUB2 Multiboot2 ISO 与 aarch64 `-kernel` 保留过渡。详见 [uefi-boot-standardization.md](./uefi-boot-standardization.md)。
+  - 方案：本 RF 仍只负责用户态根目录与安装器目录布局；RF-2 定义目标根时将 ESP 挂载点（约定 `/boot/efi`）与 FHS `/boot` 边界写入安装器映射表，并复用 `make uefi-disk` 的文件清单接线。
+  - 状态：[~]（UEFI 布局已拍板；安装器写 ESP 与 `/boot` 映射待 RF-2/安装器施工）
 
 - **优先解决“测试根”与“产品根”混淆**
   - 描述：initramfs 测试根需要短路径与探针载荷，产品根需要可维护的发行版层级；两者混成一个布局会让 FHS 讨论反复摇摆。

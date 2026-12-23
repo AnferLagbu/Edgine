@@ -426,8 +426,41 @@ WASI_P3_FIXTURE = scripts/fixtures/wasi_p3_probe.wasm
 STAGE1_BIN = $(ARCH_BUILD_DIR)/stage1.bin
 DISK_IMAGE = $(ARCH_BUILD_DIR)/edgine.img
 
+# ── UEFI 原生引导 (UKI): EFI stub + 内核/initrd/cmdline 打包 ─────────────
+# 产物: other/build/<arch>/edgine.efi (PE32+ UKI) 与 ESP 树.
+UEFI_DIR := src/boot/uefi
+UEFI_SRCS := $(UEFI_DIR)/main.rs $(UEFI_DIR)/common.rs
+UEFI_STUB := $(ARCH_BUILD_DIR)/edgine-stub.efi
+UKI_IMAGE := $(ARCH_BUILD_DIR)/edgine.efi
+UKI_CMDLINE_FILE := $(ARCH_BUILD_DIR)/uki-cmdline.txt
+UKI_DTB := $(ARCH_BUILD_DIR)/uefi-qemu-virt.dtb
+UKI_DTB_META := $(ARCH_BUILD_DIR)/uefi-qemu-virt.dtbmeta
+ESP_DIR := $(ARCH_BUILD_DIR)/esp
+UEFI_DISK_IMAGE := $(ARCH_BUILD_DIR)/edgine-uefi.img
+
+ifeq ($(ARCH),aarch64)
+    UEFI_TARGET := aarch64-unknown-uefi
+    UEFI_SRCS += $(UEFI_DIR)/aarch64.rs
+    UEFI_BOOT_NAME := BOOTAA64.EFI
+    UKI_CMDLINE_DEFAULT := console=ttyAMA0 rdinit=/bin/init-test
+    UKI_DTB_DEPS := $(UKI_DTB) $(UKI_DTB_META)
+    UKI_EXTRA_SECTIONS := --section .dtb=$(UKI_DTB) --section .dtbmeta=$(UKI_DTB_META)
+    UKI_QEMU_ARGS := -device virtio-net-device,netdev=n0 -netdev user,id=n0
+    UKI_FIRMWARE := AAVMF
+else
+    UEFI_TARGET := x86_64-unknown-uefi
+    UEFI_SRCS += $(UEFI_DIR)/x86_64.rs
+    UEFI_BOOT_NAME := BOOTX64.EFI
+    UKI_CMDLINE_DEFAULT := console=ttyS0 rdinit=/bin/init-test
+    UKI_DTB_DEPS :=
+    UKI_EXTRA_SECTIONS :=
+    UKI_QEMU_ARGS := -device e1000,netdev=n0 -netdev user,id=n0
+    UKI_FIRMWARE := OVMF
+endif
+UKI_CMDLINE ?= $(UKI_CMDLINE_DEFAULT)
+
 .PHONY: all clean run run-net debug log log-net iso iso-text run-iso disk run-disk user test test-host test-kernel-host test-kernel-host-release-compile test-kernel-feature-release-compile test-unit \
-         test-all test-chaos test-smp test-smp-multicore
+         test-all test-chaos test-smp test-smp-multicore uki esp uefi-disk
 
 ifeq ($(ARCH),aarch64)
 # aarch64: 内核产出统一为 arm64 Image ($(ARCH_BUILD_DIR)/kernel-aarch64.img), 供 QEMU -kernel
@@ -861,6 +894,56 @@ $(RUST_LIB_TEST_DEBUG):
 $(ARCH_BUILD_DIR)/%.o: src/kernel/privileged/%.asm
 	@mkdir -p $(dir $@)
 	$(AS) $(ASFLAGS) $< -o $@
+
+$(UEFI_STUB): $(UEFI_SRCS)
+	@mkdir -p $(ARCH_BUILD_DIR)
+	rustc --edition 2024 --target $(UEFI_TARGET) -O $(UEFI_DIR)/main.rs -o $@
+
+$(UKI_CMDLINE_FILE): FORCE
+	@mkdir -p $(ARCH_BUILD_DIR)
+	@printf '%s' '$(UKI_CMDLINE)' | cmp -s - $@ || printf '%s' '$(UKI_CMDLINE)' > $@
+
+ifeq ($(ARCH),aarch64)
+$(UKI_DTB) $(UKI_DTB_META): scripts/make_uefi_dtb.py
+	@mkdir -p $(ARCH_BUILD_DIR)
+	python3 scripts/make_uefi_dtb.py --out $(UKI_DTB) --meta $(UKI_DTB_META) \
+		--cmdline "$(UKI_CMDLINE)" --smp 2 --mem-base 0x40000000 --mem-size 0x20000000
+
+$(UKI_IMAGE): $(UEFI_STUB) $(ARCH_BUILD_DIR)/kernel.bin $(USER_CPIO) $(UKI_CMDLINE_FILE) $(UKI_DTB) $(UKI_DTB_META)
+	@mkdir -p $(ARCH_BUILD_DIR)
+	python3 scripts/make_uki.py --stub $(UEFI_STUB) --out $@ \
+		--section .linux=$(ARCH_BUILD_DIR)/kernel.bin \
+		--section .initrd=$(USER_CPIO) \
+		--section .cmdline=$(UKI_CMDLINE_FILE) $(UKI_EXTRA_SECTIONS)
+else
+$(UKI_IMAGE): $(UEFI_STUB) $(ARCH_BUILD_DIR)/kernel.bin $(USER_CPIO) $(UKI_CMDLINE_FILE)
+	@mkdir -p $(ARCH_BUILD_DIR)
+	python3 scripts/make_uki.py --stub $(UEFI_STUB) --out $@ \
+		--section .linux=$(ARCH_BUILD_DIR)/kernel.bin \
+		--section .initrd=$(USER_CPIO) \
+		--section .cmdline=$(UKI_CMDLINE_FILE)
+endif
+
+# UKI 目标: 生产/测试构建出的内核 + initramfs + 标准 EFI 应用.
+uki: all user $(UKI_IMAGE)
+
+$(ESP_DIR)/EFI/Linux/edgine.efi: $(UKI_IMAGE)
+	@mkdir -p $(dir $@)
+	cp $< $@
+
+$(ESP_DIR)/EFI/BOOT/$(UEFI_BOOT_NAME): $(UKI_IMAGE)
+	@mkdir -p $(dir $@)
+	cp $< $@
+
+$(ESP_DIR)/loader/entries/edgine.conf: $(UKI_IMAGE)
+	@mkdir -p $(dir $@)
+	@printf '%s\n' 'title Edgine' 'sort-key edgine' 'linux /EFI/Linux/edgine.efi' > $@
+
+esp: $(ESP_DIR)/EFI/Linux/edgine.efi $(ESP_DIR)/EFI/BOOT/$(UEFI_BOOT_NAME) $(ESP_DIR)/loader/entries/edgine.conf
+
+# UB-5: GPT + ESP 磁盘镜像 (标准分区类型 + UKI/BLS 文件).
+uefi-disk: uki esp
+	./scripts/make_uefi_disk.sh $(ARCH)
 
 $(STAGE1_BIN): src/kernel/privileged/boot/stage1.asm
 	@mkdir -p $(ARCH_BUILD_DIR)

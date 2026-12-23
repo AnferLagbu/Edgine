@@ -32,6 +32,15 @@
 
 > aarch64 路径**不依赖 `mkimage`**（`u-boot-tools`）。它走 U-Boot distro boot 原生的 `extlinux/extlinux.conf`，因此只需一个能写 MBR + FAT32 的工具链即可产出可引导介质。需要 `boot.scr` 的板子见下文「手工 boot.scr」。
 
+UEFI 目标机可直接使用原生 EFI stub + UKI 介质（不依赖 GRUB/U-Boot）：
+
+```bash
+make ARCH=x86_64 uefi-disk     # -> other/build/x86_64/edgine-uefi.img
+make ARCH=aarch64 uefi-disk    # -> other/build/aarch64/edgine-uefi.img
+```
+
+镜像为标准 GPT/ESP 布局（EFI System Partition 类型 GUID `C12A7328-F81F-11D2-BA4B-00A0C93EC93B`），内含 `/EFI/BOOT/BOOTX64.EFI`（x86_64）或 `/EFI/BOOT/BOOTAA64.EFI`（aarch64）、`/EFI/Linux/edgine.efi` 与 BLS 条目 `/loader/entries/edgine.conf`；实现与边界见下文「原生 UEFI（EFI stub + UKI）与旧 UEFI 腿」。aarch64 镜像当前使用构建期生成的 QEMU virt 最小 DTB 模板，真机平台需替换 DTB 来源策略。
+
 ### x86_64：GRUB2 multiboot2 ISO
 
 脚本执行 `make ARCH=x86_64 iso`，该目标把内核 ELF 与用户态 initramfs cpio 装入 `other/isodir/boot/`，生成 GRUB 配置并以 `grub2-mkrescue` 打包为 `other/build/x86_64/edgine.iso`，脚本再拷贝为 `edgine-x86_64.iso`。**严格零嵌入**：内核镜像不含任何用户态字节，PID 1 只来自引导器交付的 boot-module，故 GRUB 配置必须同时给出 `multiboot2` 与 `module2` 两行（由 [Makefile](../../Makefile) `iso` 目标生成）：
@@ -193,14 +202,37 @@ MB2 的 tag 6（内存图）是**权威**，tag 4（基本内存信息）只在�
 
 ACPI 的 RSDP 在 UEFI 下只经 MB2 tag 14/15 交付，而这两个标签的载荷是 RSDP 的**内联副本**，不是指针（Multiboot2 spec §3.6.16/17）。按指针读会把签名 `"RSD PTR "` 读成地址 `0x2052_5450_2044_5352`（非规范 → #GP）。现在按内联副本解析，两标签并存时优先 tag 15（v2，带 XSDT）且与次序无关，v1/v2 各按自身面校验和校验，v2 校验和坏则回落 v1（[acpi.rs](../../src/kernel/privileged/arch/x86_64/acpi.rs#L210)）。前提是 MB2 信息块指针真接线到 ACPI 发现面（[multiboot_info_ptr()](../../src/kernel/privileged/boot/mod.rs#L325)）——它曾硬编码 0，后果是 UEFI 下固件表全不可见、AP 枚举为零即单核。
 
-### UEFI 真跑验证与已知边界
+### 原生 UEFI（EFI stub + UKI）与旧 UEFI 腿
 
-BIOS 与 UEFI 是两条不同的固件交付路径，故 [uefi_boot_test.sh](../../scripts/uefi_boot_test.sh) 用 OVMF pflash（CODE 只读 + VARS 每轮私有可写副本）真跑一遍，判据覆盖载体链 / ACPI 经 MB2（反向禁 BIOS 扫描回退）/ 双核上线与 TLB / firmware 声明数与登记数两侧对账 / 内存图权威 / initrd 搬移 / 用户态探针可达面 / 驱动与网络。其中 firmware 区数下界 `MIN_FW_REGIONS=10`（[uefi_boot_test.sh](../../scripts/uefi_boot_test.sh#L72)）兼作 **UEFI/BIOS 判别器**：SeaBIOS e820 实测 7 区、OVMF 13–14 区，pflash 未生效退化成 BIOS 启动即红，不产生假绿。该腿已接 [ci/audit.sh](../../ci/audit.sh) full 步骤 4，OVMF 缺失走 `skip_leg` 三态而非静默通过。
+原生 UEFI 路径按 UB 决策 A（EFI stub + UKI 直接启动）实现，双架构共用同一套文件与磁盘布局；旧 GRUB2 Multiboot2 ISO（x86_64）与 QEMU `-kernel`（aarch64）保留为过渡回归。
 
-两条边界写在这里以免被读成已验证：
+| 构建命令 | 产物 | 说明 |
+|---|---|---|
+| `make ARCH=<arch> uki` | `other/build/<arch>/edgine.efi` | PE32+ UKI：骨架为 `edgine-stub.efi`，追加只读初始化 section `.linux`（内核）、`.initrd`（initramfs cpio）、`.cmdline`（命令行）；aarch64 另带 `.dtb` 与 `.dtbmeta` |
+| `make ARCH=<arch> esp` | `other/build/<arch>/esp/` | ESP 树：`EFI/BOOT/BOOTX64.EFI` 或 `BOOTAA64.EFI`、`EFI/Linux/edgine.efi`、`loader/entries/edgine.conf` |
+| `make ARCH=<arch> uefi-disk` | `other/build/<arch>/edgine-uefi.img` | 64 MiB GPT + ESP 磁盘镜像，写入上述 UKI 与 BLS 条目；[make_uefi_disk.py](../../scripts/make_uefi_disk.py) 直接写出 MBR/GPT/FAT32 结构，不依赖 `mkfs.vfat` 或 root 挂载 |
+
+构建链路由 [make_uki.py](../../scripts/make_uki.py) 手工追加 PE32+ section（修正 `NumberOfSections`/`SizeOfImage`/`SizeOfHeaders` 与既有 section 的 `PointerToRawData`），[make_uefi_dtb.py](../../scripts/make_uefi_dtb.py) 生成 aarch64 最小 QEMU virt FDT v17 模板及 8 字节 `.dtbmeta`（`linux,initrd-start`/`linux,initrd-end` 属性值偏移，小端 u32 对）。
+
+- **x86_64 stub**（[src/boot/uefi/x86_64.rs](../../src/boot/uefi/x86_64.rs)）：读取映像内 `.linux/.initrd/.cmdline`，校验 ELF64 `e_machine=62` 与物理基址 `0x100000`，按 `PT_LOAD` 复制到固定内核页；构造标准 Multiboot2 信息块（tag 1 cmdline、tag 3 module、tag 6 合并后的内存图 ≤256 项、tag 14/15 ACPI RSDP 内联副本、tag 0 结束），经 `cli` + MapKey 重试调用 `ExitBootServices`，把 32 位降环跳板放到固定低地址 `0x80000`、回填 ELF `e_entry`（真实入口 `0x101000`），进入既有 `_start`。
+- **aarch64 stub**（[src/boot/uefi/aarch64.rs](../../src/boot/uefi/aarch64.rs)）：校验 ELF64 `e_machine=183` 与基址 `0x40080000`，固定分配内核页并用 `PT_LOAD` 复制；在 `[0x40000000,0x80000000)` DRAM 窗口内为 initrd/DTB 分配任意页；按 `.dtbmeta` 偏移以大端 u64 回填 DTB `/chosen` 的 initrd 区间；`ExitBootServices` 后清理 data cache（`dc civac`）、`ic iallu; dsb ish; isb` 并清 `SCTLR_EL1` 的 M/C/I 位，以 `x0=dtb` 跳 ELF `e_entry=0x40080040`。
+- **BootInfo 收敛边界**：首版 stub 不直接在 UEFI 侧构造新 `BootInfo`，而是作为入口适配层产出内核既有入口契约——x86_64 交 MB2 信息块，aarch64 交 `x0` DTB——内核仍经既有解析路径收敛到统一的 `privileged::boot::BootInfo`。直接以 UEFI 系统表注入 BootInfo 留待后续收敛。
+
+**双架构原生门禁**：[uefi_native_test.sh](../../scripts/uefi_native_test.sh) 以 `--probe` 发现 OVMF/AAVMF（pflash CODE 只读 + 每轮私有 VARS），构建 `SELFTEST_PAYLOAD=1 KERNEL_FEATURES=kernel_selftest uefi-disk`，用 `-nic none` 从 GPT/ESP 镜像直接启动，判据覆盖：
+
+- x86_64：stub 横幅、`Multiboot: magic=0x36D76289 info=0x81000`、`RSDP found via Multiboot2`、firmware 保留区 ≥10、内存 ≥400 MB、`[SMP] online CPUs: 2`、`Entering Ring 3 (init from /bin/init-test`、`[KPTI] EL0 kernel high-half access denied`、`[SCHED] SNAP END cpus=2 ... conserve=ok`；
+- aarch64：stub 横幅、`entry=0000000040080040`、`Boot info: mem=512 MB`、`[SMP] online CPUs: 2`、`Entering EL0 (init from /bin/init-test`、KPTI 拒绝、`[COW] PASS`、`[WASM] PASS: exec+run`、`[SCHED] SNAP END cpus=2 ... conserve=ok`；
+- 公共负判据：无 `[UEFI] FAIL:`、内核 panic / triple fault、`conserve=BAD`。固件缺失在 [ci/audit.sh](../../ci/audit.sh) 步骤 4 走 `skip_leg "uefi_native"` 三态。
+
+旧 **GRUB2 Multiboot2 ISO + OVMF** 腿（[uefi_boot_test.sh](../../scripts/uefi_boot_test.sh)）继续保留：它覆盖 UEFI 固件下 GRUB2 交 MB2/ACPI/内存图与用户态可达面的回归（含 firmware 声明/登记两侧对账、`[THREAD]` 硬断言等）；两者分工不同：旧腿证过渡期 GRUB 兼容路径，原生腿证不依赖 GRUB 的 UKI/ESP 启动链。旧腿已接 `ci/audit.sh` full 步骤 4，OVMF 缺失同样走 `skip_leg` 三态。
+
+已知边界：
 
 - **aarch64 DTB `/reserved-memory` 尚未纳入早期预留**——[dtb.rs](../../src/kernel/privileged/dtb.rs) 不解析该节点，当前只预留 DTB blob 自身。真机若把固件保留区放在 DRAM 内，该区仍可能被 buddy 当空闲页分配出去。
-- **`[THREAD]` 探针在 UEFI 下显式不判**：init 线程组探针确定性挂死，已归因为预存缺陷（BIOS 同镜像 5/5 PASS），另立 [uefi-thread-exit-hang.md](../plan/uefi-thread-exit-hang.md)。脚本无条件打印横幅点名该册，不是静默跳过；修复后须把 PASS 行加回硬断言并删横幅。
+- **aarch64 UKI 的 DTB 为构建期模板**——当前 `.dtb` 由 [make_uefi_dtb.py](../../scripts/make_uefi_dtb.py) 生成的最小 QEMU virt 设备树（memory/chosen/cpus/psci/PL011/GICv3/PL031），`UKI_CMDLINE` 在构建期写入 `/chosen/bootargs`；运行时 `.cmdline` section 尚未动态回填真机平台 DTB。真机部署需改为由固件/平台提供 DTB 或建立板级模板策略。
+- **Secure Boot、签名、密钥管理与 TPM 度量**不在首版范围；当前固件测试基线为 Secure Boot 关闭。
+- **安装器写 ESP 与 FHS `/boot` 映射**尚未接线（`make uefi-disk` 已产出标准 GPT/ESP 与 BLS 文件清单，安装器仍走自有部署路径）。
+- **旧路径退役未决定**：BIOS/GRUB2 Multiboot2 ISO 与 aarch64 QEMU `-kernel` 保持可用，待后续由维护者决定是否退役。
 
 ## aarch64 SoC 契约与边界
 

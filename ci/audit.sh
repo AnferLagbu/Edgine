@@ -1301,6 +1301,33 @@ if [ "$MODE" = "full" ]; then
             skip_leg "uefi" "$UEFI_PROBE"
         fi
 
+        # UB: 原生 UEFI 引导腿 (scripts/uefi_native_test.sh) — EFI stub + UKI 直接
+        # 启动, 以 GPT + FAT32 ESP 磁盘镜像在 OVMF/AAVMF 上分别真跑 x86_64 与
+        # aarch64. 与上面旧 GRUB2 Multiboot2 ISO 腿互补: 旧腿证过渡期兼容路径,
+        # 本腿证不依赖 GRUB 的 UKI/BLS 标准启动链. 固件缺失走 skip_leg 三态.
+        UEFI_NATIVE_EVIDENCE="$EVIDENCE_DIR/audit_uefi_native_boot.log"
+        set +e
+        UEFI_NATIVE_PROBE=$("$PROJECT_ROOT/scripts/uefi_native_test.sh" --probe 2>&1)
+        UEFI_NATIVE_PROBE_RC=$?
+        set -e
+        if [ "$UEFI_NATIVE_PROBE_RC" -eq 0 ]; then
+            set +e
+            UEFI_NATIVE_OUT=$(UEFI_NATIVE_TIMEOUT=360 "$PROJECT_ROOT/scripts/uefi_native_test.sh" all 2>&1)
+            UEFI_NATIVE_RC=$?
+            set -e
+            printf '%s\n' "$UEFI_NATIVE_OUT" > "$UEFI_NATIVE_EVIDENCE"
+            printf '%s\n' "$UEFI_NATIVE_OUT" | tail -8
+            printf '   全量输出: %s\n' "$UEFI_NATIVE_EVIDENCE"
+            if [ "$UEFI_NATIVE_RC" -eq 0 ]; then
+                ok "原生 UEFI 引导真跑腿: EFI stub + UKI/ESP 双架构通过 (UB)"
+            else
+                err "原生 UEFI 引导真跑腿失败 (exit=$UEFI_NATIVE_RC, 全量输出见 $UEFI_NATIVE_EVIDENCE)"
+            fi
+        else
+            printf '%s\n' "$UEFI_NATIVE_PROBE" > "$UEFI_NATIVE_EVIDENCE"
+            skip_leg "uefi_native" "$UEFI_NATIVE_PROBE"
+        fi
+
         # P1 生产 /dev 带盘腿 (x86_64): scripts/x86_64_ahci_qd_boot_test.sh devmnt.
         # 前面所有 x86 启动腿都**不带盘**, 而生产 init 的 /dev 挂载发生在 pivot 之后;
         # 挂载点登记/解析按真实路径做, 只有带盘切根才暴露"挂载成功却不可见"这类缺陷.
