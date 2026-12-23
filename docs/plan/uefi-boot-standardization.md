@@ -23,8 +23,8 @@
 
 - **没有统一的磁盘启动布局**
   - 描述：现有介质是 ISO（GRUB2 multiboot2）和 x86_64 开发用 4 MB `stage1.asm` MBR 直启镜像；没有标准 ESP、GPT 分区类型、UKI/BLS 目录或 `/boot` 布局。安装器仍使用自有部署路径。
-  - 方案：在 UB-2 定义 UEFI 磁盘布局与文件命名，采用标准 GPT/ESP、统一内核镜像或 BLS 启动项；与 FHS RF 的 `/boot`、安装器部署路径对齐，但不在本工程直接迁 FHS 目录。
-  - 状态：[~]（`make uefi-disk` 已生成标准 GPT/ESP 镜像并含 UKI/BLS 文件；安装器写 ESP 接线待安装器/RF 工程）
+  - 方案：在 UB-2 定义 UEFI 磁盘布局与文件命名，采用标准 GPT/ESP、统一内核镜像或 BLS 启动项；与 FHS RF 的 `/boot` 边界对齐，目录迁移由 RF-4 单独负责。
+  - 状态：[X]（`make uefi-disk` 已生成标准 GPT/ESP 镜像并含 UKI/BLS 文件；FHS 目标根目录已由 RF-4 落地，实际 ESP 分区写入待安装器存储栈/UB-5b）
 
 ### 目标
 
@@ -105,7 +105,7 @@
 - **UB-5：标准镜像布局与安装器接线**
   - 描述：按 UB-2 结论生成 GPT/ESP 磁盘镜像与 UKI/BLS 文件，接入安装器部署和 FHS `/boot`/ESP 路径约定；保留 BIOS/UEFI+GRUB2 旧路径作为长期兼容。
   - 方案：宿主镜像打包脚本或构建器生成标准 ESP 树和 manifest；安装器同一计划应用到磁盘；宿主审计锁定文件路径、分区类型与负例。
-  - 状态：[~]（`make uki/esp/uefi-disk` + `scripts/make_uefi_disk.py` 已生成标准 GPT/ESP 与 UKI/BLS，并导出 `<image>.manifest.json`（`boot_manifest`: 磁盘/ESP 文件清单 + `/boot/efi` 映射）；宿主契约锁已加。安装器写 ESP 与 FHS `/boot` 接线尚未改，留待安装器存储栈/RF 工程）
+  - 状态：[~]（`make uki/esp/uefi-disk` + `scripts/make_uefi_disk.py` 已生成标准 GPT/ESP 与 UKI/BLS，并导出 `<image>.manifest.json`（`boot_manifest`: 磁盘/ESP 文件清单 + `/boot/efi` 映射）；宿主契约锁已加。RF-4 已将安装器目标根与 fstab `/boot/efi` 行迁到 FHS；实际 ESP 分区内容写入待安装器存储栈与 UB-5b）
 
 - **UB-6：双架构 UEFI 门禁、文档与收口**
   - 描述：`ci/audit.sh full`、`make test-host`、双架构 QEMU 与 FHS/安装器联动全部通过；更新 `docs/explain/` 现状文档和启动/回退说明。

@@ -351,7 +351,7 @@
 - **F-10：RF 根文件系统 FHS 对齐立项**
   - 描述：登记 initramfs 与安装器的 FHS 差异，明确“测试根”与“产品根”分界；LC 线全部收口前只立项不改目录。
   - 方案：RF 排在 LC 线（LC-1..LC-3 及 LC 线验收）全部完成之后启动；届时先冻结目录清单，再在 A/B/C 目标布局中拍板；详见 [rootfs-fhs-alignment.md](./rootfs-fhs-alignment.md)。
-  - 状态：[X]（RF-2 已按用户裁定采用 FHS 3.0 + `/boot/efi`；UB-5a 共享 `boot_manifest` 已落；RF-3..RF-5 与安装器写 ESP 待施工）
+  - 状态：[X]（RF-2 已按用户裁定采用 FHS 3.0 + `/boot/efi`；UB-5a 共享 `boot_manifest` 已落；RF-3..RF-5 已完成，安装器写 ESP 待 UB-5b）
 
 - **F-11：UB UEFI 原生引导与统一启动标准立项**
   - 描述：登记当前 x86_64 GRUB2 Multiboot2 ISO/OVMF+SeaBIOS 与 aarch64 QEMU `-kernel` 双路径，对照 EFI stub/UKI、BLS、GPT/ESP/DPS 与 aarch64 UEFI 的差距；先固化统一启动信息契约，不改代码。

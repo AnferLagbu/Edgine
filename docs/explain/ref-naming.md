@@ -37,7 +37,7 @@ edgine 自有内核代码 100% Rust（privileged unsafe + functions safe），AB
 
 ### 路径层级
 
-目标采用 Linux 标准路径层级（FHS 3.0）。当前仓库现状只沿用部分路径：initramfs 仍是最小启动树（`/init`、`/bin` 测试载荷等显式例外），安装器仍使用 `cfg/app/data/gui/temp` 自有布局；已拍板的目标根、`/boot` 与 `/boot/efi`（ESP）映射及迁移批次见 [rootfs-fhs-alignment.md](../plan/rootfs-fhs-alignment.md)。
+目标采用 Linux 标准路径层级（FHS 3.0），分两层执行：安装后的目标根由安装器按 FHS 3.0 建立（`/bin` 放系统入口，`/etc` 放主机名与 fstab，`/usr` 放应用与静态资源，`/var` 放可变状态，`/run`、`/tmp` 放运行期目录，`/boot` 放旧引导路径内核，`/boot/efi` 挂 ESP）；initramfs 仍保持最小启动树，`/init`、`/opt/edgine-test`、动态链接测试夹具路径与根级空目录作为显式例外，详见 [rootfs-fhs-alignment.md](../plan/rootfs-fhs-alignment.md)。
 
 ### 命名禁词表
 

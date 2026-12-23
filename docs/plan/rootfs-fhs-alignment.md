@@ -1,6 +1,6 @@
 # 根文件系统 FHS 对齐工程
 
-> 当前情况：FHS 3.0 是 Linux Foundation 托管的用户态目录约定，Edgine 内核不建立也不强制目录树；仓库现状只沿用了部分 Linux 路径（`/lib`、`/lib64`、`/usr/lib`、`/opt`），initramfs 与安装器仍存在明显非 FHS 布局。用户已拍板 RF-2：安装后目标根采用 FHS 3.0，ESP 挂载点定为 `/boot/efi`，`/boot` 保留旧引导路径产物；initramfs 维持最小启动树并显式登记例外。本批已落地 RF-3：测试探针/数据迁入 `/opt/edgine-test/{bin,share}`，最小启动树补齐基础 FHS 目录，`/bin` 只保留生产入口；RF-4、RF-5 待施工。
+> 当前情况：FHS 3.0 是 Linux Foundation 托管的用户态目录约定，Edgine 内核不建立也不强制目录树；用户已拍板 RF-2：安装后目标根采用 FHS 3.0，ESP 挂载点定为 `/boot/efi`，`/boot` 保留旧引导路径产物；initramfs 维持最小启动树并显式登记例外。RF-1..RF-5 已落地：RF-3 把测试探针/数据迁入 `/opt/edgine-test/{bin,share}`，`/bin` 只保留生产入口；RF-4 把安装器目标根、部署路径与 fstab 迁到 FHS 3.0；RF-5 用宿主契约测试锁定目录清单、旧路径禁止项与文档口径。实际 ESP 分区内容写入仍属 UB-5b 边界。
 
 ## 工程计划 RF: 根文件系统 FHS 对齐
 
@@ -13,8 +13,8 @@
 
 - **现有文档口径强于实现**
   - 描述：`docs/explain/ref-naming.md` 写明路径层级“采用 Linux 标准路径层级……与 Linux 完全一致”，但当前 initramfs 与安装器目录并未逐条遵循 FHS。把该表述当作现状会掩盖真实缺口。
-  - 方案：先盘点实际目录树与文档表述的差距，再决定是收敛代码还是收窄文档口径；在施工完成前不把“部分兼容”写成“完全一致”。本批已把 `docs/explain/ref-naming.md` 的“完全一致”改为如实说明目标与现状差距。
-  - 状态：[~]
+  - 方案：先盘点实际目录树与文档表述的差距，再决定是收敛代码还是收窄文档口径；在施工完成前不把“部分兼容”写成“完全一致”。RF-4 后 `docs/explain/ref-naming.md` 与 `docs/explain/guide-hardware-boot.md` 已按实际 FHS 布局改写，并由 RF-5 宿主测试锁定。
+  - 状态：[X]
 
 - **测试载荷与生产布局混在一起**
   - 描述：当前 initramfs 把 `hello.wasm`、`wasi_p3.wasm`、各类兼容性探针与测试标记放在 `/bin`，`/init` 位于根，缺少 `/etc`、`/run`、`/var`、`/usr/bin`、`/usr/share` 等 FHS 常见层次；这不是可持续的发行版根布局。
@@ -24,26 +24,28 @@
 
 - **安装器已形成自有目录体系**
   - 描述：`src/user/install/src/wizard/config.rs` 与 `deploy.rs` 在目标根下建立 `cfg/`、`app/`、`data/`、`gui/`、`temp/` 等目录，并部署到 `cfg/boot/kernel.bin`、`app/sys/init`、`app/sys/eash` 等路径，和 FHS 的 `/boot`、`/etc`、`/usr`、`/var` 不一致。
-  - 方案：将安装器体系列为独立决策点：要么迁到 FHS 路径，要么明确保留为 Edgine 自有布局并修改文档中的“完全一致”口径。
-  - 状态：[]
+  - 方案：将安装器体系列为独立决策点：要么迁到 FHS 路径，要么明确保留为 Edgine 自有布局并修改文档中的“完全一致”口径。用户按 DECISION-003 选择迁移到 FHS。
+  - 状态：[X]
+  - 详情：RF-4 已把安装器改为 FHS 目标根（`/boot/kernel.bin`、`/bin/{init,eash,installguide}`、`/etc/{hostname,fstab}`、`/usr/share/*`、`/var/lib/edgine/installed` 等），并先建立目标目录树再部署；无仓内旧路径消费者，不创建兼容符号链接。
 
 ### 目标
 
 - **明确 FHS 合规范围**
   - 描述：区分并分别定标两类目录树：① initramfs 最小启动树；② 安装后的目标根文件系统。对每类明确采用 FHS 3.0 全量、FHS 兼容子集，还是 Edgine 自有布局。
-  - 方案：输出一张根目录/二级目录归属表，逐项标注“FHS 必须/可选/Edgine 自有/仅测试载荷”，作为后续审计输入。
-  - 状态：[]
+  - 方案：输出一张根目录/二级目录归属表，逐项标注“FHS 必须/可选/Edgine 自有/仅测试载荷”，作为后续审计输入。RF-1 清单与差异表见下文。
+  - 状态：[X]
 
 - **消除非标准路径与载荷混放**
   - 描述：按定标结果迁移测试载荷、配置目录与安装目标目录；暂不迁移的项必须登记理由和影响面，不能用文档美化代替。
   - 方案：分小批改动 cpio 生成、Makefile 复制规则、init 探针路径、安装器与 QEMU 断言；每批保留旧路径回归或在同批完成全量切换。
-  - 状态：[~]
-  - 详情：initramfs 侧的 `/bin` 测试载荷清理与基础目录补齐已由 RF-3 完成；安装器 `cfg/app/data/gui/temp` 映射仍待 RF-4。
+  - 状态：[X]
+  - 详情：RF-3 清理 `/bin` 测试载荷并补齐 initramfs 基础目录，RF-4 把安装器 `cfg/app/data/gui/temp` 迁移到 FHS；宿主契约测试阻止旧路径回流。
 
 - **建立可阻断的目录审计**
   - 描述：目录合规不能只靠人工阅读脚本；需要能在宿主侧对 initramfs/安装器生成路径做清单检查，并对文档口径做对账。
   - 方案：新增宿主检查（目录清单、禁止路径、缺失层级、文档声明对账），接入现有七门槛/审计腿；新布局变动同步更新 `docs/explain/ref-naming.md` 等现状文档。
-  - 状态：[]
+  - 状态：[X]
+  - 详情：RF-5 新增 `host-tests/tests/rootfs_fhs_contract_test.rs`，随 `make test-host`（七门槛）执行；文档路径由 `ci/audit.sh full` 的 `tools/check_doc_paths.py` 腿校验，不新增审计 leg 以保持 `ci_entrypoint_unified_test` 固定清单不变。
 
 ### 现状
 
@@ -55,21 +57,21 @@
 - **当前偏离项**
   - 描述：根目录 `/init` 属 initramfs 约定而非 FHS 系统布局；`/bin` 混入测试探针与非可执行数据；缺少 `/etc`、`/sbin`、`/run`、`/var`、`/home`、`/root` 等标准顶层目录；`/usr` 仅有 `usr/lib`；安装器使用 `cfg`、`app`、`data`、`gui`、`temp` 自有目录。
   - 方案：作为 RF-1 的输入逐项定标，不在立项阶段直接改码。
-  - 状态：[~]
-  - 详情：RF-3 已消除 `/bin` 测试载荷混放并补入 `/run`、`/var`、`/var/log`、`/var/tmp`、`/usr/share`、`/opt/edgine-test/{bin,share}`；`/init`、`/sbin`、`/home`、`/root` 与安装器自有目录仍按 RF-1/RF-4 口径继续盘点或登记例外。
+  - 状态：[X]
+  - 详情：RF-1 已冻结清单与差异表；RF-3 消除 `/bin` 测试载荷混放并补入 `/run`、`/var`、`/var/log`、`/var/tmp`、`/usr/share`、`/opt/edgine-test/{bin,share}`；RF-4 消除安装器 `cfg/app/data/gui/temp` 偏离。剩余 `/init`、`/opt/edgine-test`、`/opt/lc1d`、`/opt/lc2d`、`/usr/{bin,lib}/python3.13` 与最小启动树缺席的完整系统目录均登记为显式例外。
 
 ### 方案
 
 - **先立项盘点，再分批收敛**
   - 描述：先冻结当前 initramfs 与安装器的完整目录清单，避免边改边丢基线；随后按“不影响启动兼容性的低风险项 → 影响脚本/探针的迁移项 → 安装器体系决策”排序。
   - 方案：RF-1 产出现状表与差异表；RF-2 定义目标目录归属；RF-3 以后逐项施工并跑七门槛。
-  - 状态：[]
-  - 详情：本工程与 LC 线分开记账；按 DECISION-002，RF-1..RF-5 在 LC 线全部收口后再启动，不因本立项阻塞 LC。
+  - 状态：[X]
+  - 详情：本工程与 LC 线分开记账；按 DECISION-002，RF-1..RF-5 在 LC 线全部收口后启动，现已按序完成；实际 ESP 分区内容写入留给安装器存储栈与 UB-5b。
 
 - **关联工程：UEFI 原生引导与统一启动标准（UB）**
   - 描述：UB 已按 A 方案落地双架构 EFI stub + UKI、标准 GPT/ESP 与 BLS 条目（`/EFI/Linux/edgine.efi`、`/EFI/BOOT/BOOTX64.EFI|BOOTAA64.EFI`、`/loader/entries/edgine.conf`）；旧 GRUB2 Multiboot2 ISO 与 aarch64 `-kernel` 保留过渡。详见 [uefi-boot-standardization.md](./uefi-boot-standardization.md)。
-  - 方案：本 RF 仍只负责用户态根目录与安装器目录布局；RF-2 已定 ESP 挂载点 `/boot/efi` 与 FHS `/boot` 边界。UB-5a 已在 `scripts/make_uefi_disk.py` 导出共享 `boot_manifest`（磁盘/ESP 文件清单 + `/boot/efi` 映射），安装器写入与新安装器存储栈接口待 RF-4/UB-5b 接线。
-  - 状态：[~]（UEFI 布局与共享 manifest 已落；安装器写 ESP 与 `/boot` 映射待安装器存储栈施工）
+  - 方案：本 RF 仍只负责用户态根目录与安装器目录布局；RF-2 已定 ESP 挂载点 `/boot/efi` 与 FHS `/boot` 边界。UB-5a 已在 `scripts/make_uefi_disk.py` 导出共享 `boot_manifest`（磁盘/ESP 文件清单 + `/boot/efi` 映射）；RF-4 已接线安装器目标根与 fstab `/boot/efi` 行（源设备暂以 `none` 占位），实际 ESP 分区内容写入待安装器存储栈与 UB-5b 补齐。
+  - 状态：[~]（UEFI 布局与共享 manifest 已落；RF-4 已接线安装器 FHS 路径与 fstab，安装器写 ESP 待安装器存储栈施工）
 
 - **优先解决“测试根”与“产品根”混淆**
   - 描述：initramfs 测试根需要短路径与探针载荷，产品根需要可维护的发行版层级；两者混成一个布局会让 FHS 讨论反复摇摆。
@@ -81,7 +83,8 @@
 - **RF-1：冻结 initramfs 与安装器目录现状清单**
   - 描述：从 `scripts/make_initramfs_cpio.py` 和 `src/user/install/src/wizard/` 提取实际目录/文件清单，对照 FHS 3.0 输出差异表。
   - 方案：宿主脚本或人工表；不改任何运行路径。
-  - 状态：[]
+  - 状态：[X]
+  - 详情：RF-3 后的 cpio `ARCHIVE_LAYOUT` 共 30 个目录条目、129 个文件条目（含按架构/产物缺失跳过的条目）；安装器 RF-4 后建立 34 个 FHS 目录并部署 4 个系统文件。清单与差异表见下文「RF-1 现状清单与 FHS 3.0 差异表」，完整条目由 `rootfs_fhs_contract_test.rs` 与 cpio 自测锁定。
 
 - **RF-2：定标目标根布局（A/B/C 三案选一）**
   - 描述：确认 initramfs 与安装后根各自遵循 FHS 的程度、例外项及符号链接策略（当前 initramfs 不支持 symlink，usrmerge 需先评估）。
@@ -97,12 +100,40 @@
 - **RF-4：处理安装器 `cfg/app/data/gui/temp` 体系**
   - 描述：若选 FHS，映射为 `/etc`、`/usr`、`/var`、`/boot` 等并提供迁移/兼容期；若保留自有体系，明确记录例外并修正文档“完全一致”表述。
   - 方案：先列部署路径映射表，再改 installer 与首启依赖；同步 `docs/explain/ref-naming.md`。
-  - 状态：[]
+  - 状态：[X]
+  - 详情：安装器先建立 FHS 目录树再部署；`cfg/system/hostname`→`/etc/hostname`、`cfg/system/fstab`→`/etc/fstab`、`cfg/boot/kernel.bin`→`/boot/kernel.bin`、`app/sys/{init,eash}`→`/bin/{init,eash}`、`app/sys/installguide`→`/bin/installguide`；原 `data/{id,share,var}` 分别映射到 `/var/lib/edgine`、`/usr/share`、`/var`，`gui/*` 映射到 `/etc/edgine` 与 `/usr/share/{fonts,themes,backgrounds,icons}`，`temp`→`/tmp`；安装标记改为 `/var/lib/edgine/installed`。fstab 的 `/temp` 改为 `/tmp` 并新增 `/boot/efi` 行（源设备暂以 `none` 占位，实际分区设备由 UB-5b 接线）。`ref-naming.md` 与 `guide-hardware-boot.md` 已同步。
 
 - **RF-5：目录合规审计与文档对账门禁**
   - 描述：新增宿主检查锁定目录清单、例外项、关键 probe 路径与 QEMU 断言计数；检查文档中“完全一致”等声明是否与实现一致。
   - 方案：独立 host test + 接入 `ci/audit.sh full`/`make test-host`；七门槛复跑后收口。
-  - 状态：[]
+  - 状态：[X]
+  - 详情：新增 `host-tests/tests/rootfs_fhs_contract_test.rs`（3 个用例）：精确锁定 initramfs 30 个目录与 `/bin` 五个生产入口、安装器 34 个 FHS 目录/部署路径/fstab/执行顺序、`ref-naming.md` 与 `guide-hardware-boot.md` 口径；随 `make test-host` 运行，`ci/audit.sh full` 的文档路径腿校验说明文档链接。
+
+### RF-1 现状清单与 FHS 3.0 差异表
+
+#### initramfs 最小启动树（RF-3 后冻结）
+
+- 目录条目 30 个：`.`、`bin`、`dev`、`etc`、`lib`、`lib64`、`opt`、`opt/edgine-test/{bin,share}`、`opt/lc1d/override`、`opt/lc2d/{cachelib,runpath,override}`、`run`、`usr/{bin,lib,share}`、`usr/lib/python3.13/{collections,encodings,json,re,lib-dynload}`、`var/{log,tmp}`。
+- 文件条目 129 个：`bin` 5 个生产入口（`eash`、`install`、`fbterm`、`httpsrv`、`wasmrun`）；`opt/edgine-test/bin` 29 个测试可执行/夹具；`opt/edgine-test/share` 11 个数据与标记；`lib` 29、`lib64` 24、`usr/lib` 23、`opt/lc1d` 2、`opt/lc2d` 3；根 `/init` 1、`etc/ld.so.cache` 1、`usr/bin/python3.13` 1；其余为可缺失的按架构产物，集合以 `ARCHIVE_LAYOUT` 与 cpio 自测为准。
+- 显式例外：`/init` 是 initramfs PID 1 约定的根文件；`/opt/edgine-test/{bin,share}` 是测试载荷命名空间；`/opt/lc1d`、`/opt/lc2d`、`/usr/bin/python3.13`、`/usr/lib/python3.13` 与 `/etc/ld.so.cache` 是动态链接夹具的固定 FHS 路径；initramfs 不提供安装后系统才需要的 `/boot`、`/home`、`/root`、`/sbin`、`/sys`、`/mnt`、`/media`、`/srv` 等目录。
+
+#### 安装器目标根（RF-4 后冻结）
+
+- 目录树共 34 个：`/bin`、`/boot`、`/boot/efi`、`/dev`、`/etc`、`/etc/edgine`、`/home`、`/lib`、`/lib/modules`、`/media`、`/mnt`、`/opt`、`/proc`、`/root`、`/run`、`/sbin`、`/srv`、`/sys`、`/tmp`、`/usr`、`/usr/bin`、`/usr/lib`、`/usr/sbin`、`/usr/share`、`/usr/share/{backgrounds,fonts,icons,themes}`、`/var`、`/var/cache`、`/var/lib`、`/var/lib/edgine`、`/var/log`、`/var/tmp`。
+- 部署文件 4 个：`/boot/kernel.bin`（源 `/boot/kernel.bin`）、`/bin/init`（源 `/bin/init`）、`/bin/eash`（源 `/bin/eash`）、`/bin/installguide`（源 `/bin/install`）；配置文件 `/etc/hostname`、`/etc/fstab`；安装标记 `/var/lib/edgine/installed`。
+
+#### 差异表与处置
+
+| 现状项 | FHS 3.0 口径 | 处置与去向 |
+| --- | --- | --- |
+| initramfs `/init` | FHS 无此根文件 | 保留为 initramfs PID 1 例外，由 `initramfs` 启动约定使用 |
+| initramfs `/bin` 测试探针/数据 | 系统二进制目录不应放测试载荷 | RF-3 已迁到 `/opt/edgine-test/{bin,share}`，`/bin` 仅留五个生产入口 |
+| initramfs 缺少 `/sbin`、`/home`、`/root`、`/sys`、`/mnt` 等 | FHS 顶层目录按发行版可选 | 作为最小启动树显式例外；安装后目标根由 RF-4 补齐 |
+| 动态链接夹具 `/opt/lc1d`、`/opt/lc2d`、`/usr/{bin,lib}/python3.13`、`/etc/ld.so.cache` | FHS 允许 `/opt` 附加包，其余属测试夹具路径 | 保留固定路径作为 LC 兼容基线例外，由契约测试锁定 |
+| 安装器旧 `cfg/app/data/gui/temp` | 配置归 `/etc`、程序归 `/bin` 或 `/usr`、数据归 `/usr/share`、状态归 `/var`、临时归 `/tmp` | RF-4 已全部迁到 FHS 路径，无旧路径消费者，不建兼容符号链接 |
+| 安装器 fstab `/temp` 与缺失 `/boot/efi` | ESP 应按 DECISION-003 挂 `/boot/efi`，临时目录为 `/tmp` | RF-4 已改为 `/tmp` 并写入 `/boot/efi` vfat 行；源设备占位待 UB-5b |
+| 安装器标记 `/mnt/.edgine_installed` | 可变安装状态应落在 `/var/lib` | RF-4 已迁到 `/var/lib/edgine/installed` |
+| 安装器未实际写 ESP | UEFI 启动要求 ESP 文件落地 | 本 RF 只负责目录/路径契约；真实分区与 FAT 写入仍由 UB-5b 安装器存储栈完成 |
 
 ### 决策记录
 

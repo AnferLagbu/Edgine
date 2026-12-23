@@ -232,7 +232,7 @@ ACPI 的 RSDP 在 UEFI 下只经 MB2 tag 14/15 交付，而这两个标签的载
 - **aarch64 UKI 的 DTB 为构建期模板**——当前 `.dtb` 由 [make_uefi_dtb.py](../../scripts/make_uefi_dtb.py) 生成的最小 QEMU virt 设备树（memory/chosen/cpus/psci/PL011/GICv3/PL031），`UKI_CMDLINE` 在构建期写入 `/chosen/bootargs`；运行时 `.cmdline` section 尚未动态回填真机平台 DTB。真机部署需改为由固件/平台提供 DTB 或建立板级模板策略。
 - **aarch64 双场景真机通用化尚在计划中**——嵌入式 UEFI 板（外部板级 DTB + 动态 FDT 回填）与 ARM 服务器（UEFI + ACPI RSDP）不能由 QEMU virt 模板覆盖；`/reserved-memory`、动态 DRAM 窗口/装载地址、非 PL011 串口等缺口见 [aarch64-firmware-boot.md](../plan/aarch64-firmware-boot.md)。
 - **Secure Boot、签名、密钥管理与 TPM 度量**不在首版范围；当前固件测试基线为 Secure Boot 关闭。
-- **安装器写 ESP 与 FHS `/boot` 映射**尚未接线：`make uefi-disk` 已产出标准 GPT/ESP 与 BLS 文件，并导出 `<image>.manifest.json` 共享 `boot_manifest`（含 `/boot/efi` 目标映射）；安装器仍走自有部署路径，待安装器存储栈与 RF-4 接线。
+- **安装器写 ESP 与 FHS `/boot` 映射**：安装器目标根目录与部署路径已按 FHS 3.0 改写（`/boot/kernel.bin`、`/bin/init`、`/bin/eash`、`/bin/installguide`，目录树覆盖 `/etc`、`/usr`、`/var`、`/run`、`/tmp`，fstab 写入 `/boot/efi`）；`make uefi-disk` 已产出标准 GPT/ESP 与 BLS 文件，并导出 `<image>.manifest.json` 共享 `boot_manifest`（含 `/boot/efi` 目标映射）。实际 ESP 分区内容写入仍待安装器存储栈与 UB-5b 接线。
 - **旧路径长期保留兼容（用户裁定）**：x86_64 保留 BIOS(SeaBIOS)+GRUB2 Multiboot2、OVMF+GRUB2 旧 UEFI 路径；aarch64 保留 QEMU `-kernel` 与 U-Boot extlinux 旧路径；不因原生 UEFI 落地而退役，以覆盖老旧测试机与无 UEFI 固件环境。
 
 ## aarch64 SoC 契约与边界

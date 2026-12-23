@@ -1,12 +1,12 @@
-//! 系统配置 — 主机名 + 目录树 + fstab (写入 /mnt)
+//! 系统配置 — 主机名 + 目录树 + fstab (写入 FHS 目标根 /mnt)
 
 use userlib::fs;
 use userlib::sys;
 use userlib::{print, println, read_line};
 
 const DEFAULT_HOSTNAME: &[u8] = b"localhost\0";
-const HOSTNAME_FILE: &[u8] = b"/mnt/cfg/system/hostname\0";
-const FSTAB_FILE: &[u8] = b"/mnt/cfg/system/fstab\0";
+const HOSTNAME_FILE: &[u8] = b"/mnt/etc/hostname\0";
+const FSTAB_FILE: &[u8] = b"/mnt/etc/fstab\0";
 
 fn mkdir(path: &[u8]) {
     let mut p = [0u8; 128];
@@ -49,29 +49,40 @@ pub fn hostname() {
 pub fn directory_tree() {
     println("Creating directory structure...");
     for dir in [
-        b"/mnt/cfg\0".as_slice(),
-        b"/mnt/cfg/boot\0".as_slice(),
-        b"/mnt/cfg/kernel\0".as_slice(),
-        b"/mnt/cfg/system\0".as_slice(),
-        b"/mnt/cfg/gui\0".as_slice(),
-        b"/mnt/app\0".as_slice(),
-        b"/mnt/app/bin\0".as_slice(),
-        b"/mnt/app/sys\0".as_slice(),
-        b"/mnt/data\0".as_slice(),
-        b"/mnt/data/id\0".as_slice(),
-        b"/mnt/data/share\0".as_slice(),
-        b"/mnt/data/var\0".as_slice(),
-        b"/mnt/data/var/log\0".as_slice(),
-        b"/mnt/data/var/run\0".as_slice(),
-        b"/mnt/gui\0".as_slice(),
-        b"/mnt/gui/font\0".as_slice(),
-        b"/mnt/gui/theme\0".as_slice(),
-        b"/mnt/gui/wallpaper\0".as_slice(),
-        b"/mnt/gui/cursor\0".as_slice(),
+        b"/mnt/bin\0".as_slice(),
+        b"/mnt/boot\0".as_slice(),
+        b"/mnt/boot/efi\0".as_slice(),
         b"/mnt/dev\0".as_slice(),
-        b"/mnt/proc\0".as_slice(),
-        b"/mnt/temp\0".as_slice(),
+        b"/mnt/etc\0".as_slice(),
+        b"/mnt/etc/edgine\0".as_slice(),
+        b"/mnt/home\0".as_slice(),
+        b"/mnt/lib\0".as_slice(),
+        b"/mnt/lib/modules\0".as_slice(),
+        b"/mnt/media\0".as_slice(),
         b"/mnt/mnt\0".as_slice(),
+        b"/mnt/opt\0".as_slice(),
+        b"/mnt/proc\0".as_slice(),
+        b"/mnt/root\0".as_slice(),
+        b"/mnt/run\0".as_slice(),
+        b"/mnt/sbin\0".as_slice(),
+        b"/mnt/srv\0".as_slice(),
+        b"/mnt/sys\0".as_slice(),
+        b"/mnt/tmp\0".as_slice(),
+        b"/mnt/usr\0".as_slice(),
+        b"/mnt/usr/bin\0".as_slice(),
+        b"/mnt/usr/lib\0".as_slice(),
+        b"/mnt/usr/sbin\0".as_slice(),
+        b"/mnt/usr/share\0".as_slice(),
+        b"/mnt/usr/share/backgrounds\0".as_slice(),
+        b"/mnt/usr/share/fonts\0".as_slice(),
+        b"/mnt/usr/share/icons\0".as_slice(),
+        b"/mnt/usr/share/themes\0".as_slice(),
+        b"/mnt/var\0".as_slice(),
+        b"/mnt/var/cache\0".as_slice(),
+        b"/mnt/var/lib\0".as_slice(),
+        b"/mnt/var/lib/edgine\0".as_slice(),
+        b"/mnt/var/log\0".as_slice(),
+        b"/mnt/var/tmp\0".as_slice(),
     ] {
         mkdir(dir);
     }
@@ -84,7 +95,7 @@ pub fn fstab() {
         println("  [WARN] Failed to create fstab");
         return;
     }
-    let content = b"# Edgine Filesystem Configuration\n# Format: source mountpoint type options\n\nnone    /dev    devfs   defaults\nnone    /proc   procfs  defaults\nnone    /temp   ramfs   defaults,size=64M\n";
+    let content = b"# Edgine Filesystem Configuration\n# Format: source mountpoint type options\n\nnone    /dev      devfs   defaults\nnone    /proc     procfs  defaults\nnone    /tmp      ramfs   defaults,size=64M\nnone    /boot/efi vfat    defaults 0 0\n";
     let _ = sys::fs_write(fd, content);
     let _ = sys::fs_close(fd);
     println("  [OK] fstab created");

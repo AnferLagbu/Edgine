@@ -73,6 +73,9 @@ pub fn run() {
     }
     println("  [OK] Target mounted at /mnt");
 
+    // 先建立 FHS 目标目录，部署与后续配置文件的父目录都必须已存在。
+    config::directory_tree();
+
     // Step 4: 应用部署
     if deploy::deploy_all() != 0 {
         println("Installation failed: Application deployment error.");
@@ -91,7 +94,6 @@ pub fn run() {
 
     // Step 6: 系统配置
     config::hostname();
-    config::directory_tree();
     config::fstab();
 
     // Step 7: 完成
