@@ -63,6 +63,11 @@
   - 状态：[]
   - 详情：本工程与 LC 线分开记账；按 DECISION-002，RF-1..RF-5 在 LC 线全部收口后再启动，不因本立项阻塞 LC。
 
+- **关联工程：UEFI 原生引导与统一启动标准（UB）**
+  - 描述：当前 x86_64 走 GRUB2 Multiboot2 ISO，aarch64 走 QEMU `-kernel`；UEFI 原生 EFI stub/UKI、BLS、aarch64 UEFI 另立 [uefi-boot-standardization.md](./uefi-boot-standardization.md) 工程。
+  - 方案：本 RF 只负责用户态根目录与安装器目录布局，不擅自改引导协议；RF-2 定义目标根时同步冻结 `/boot`、ESP/XBOOTLDR 挂载点与安装器接口；UB-2 拍板启动布局后回填本册与安装器映射表。
+  - 状态：[]
+
 - **优先解决“测试根”与“产品根”混淆**
   - 描述：initramfs 测试根需要短路径与探针载荷，产品根需要可维护的发行版层级；两者混成一个布局会让 FHS 讨论反复摇摆。
   - 方案：方案候选 A：initramfs 保留最小树并明确“测试载荷目录”例外，安装根严格按 FHS 3.0 规划；候选 B：两层都向 FHS 3.0 收敛，用 `/opt/edgine` 或 `/usr/libexec` 收纳自有内容；候选 C：明确 Edgine 自有根布局，仅保留动态链接所需的 FHS 路径。待 RF-1 盘点后由用户拍板。

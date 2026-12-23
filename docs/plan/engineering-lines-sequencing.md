@@ -352,3 +352,8 @@
   - 描述：登记 initramfs 与安装器的 FHS 差异，明确“测试根”与“产品根”分界；LC 线全部收口前只立项不改目录。
   - 方案：RF 排在 LC 线（LC-1..LC-3 及 LC 线验收）全部完成之后启动；届时先冻结目录清单，再在 A/B/C 目标布局中拍板；详见 [rootfs-fhs-alignment.md](./rootfs-fhs-alignment.md)。
   - 状态：[X]（仅立项；RF-1..RF-5 等 LC 线全部收口后开工）
+
+- **F-11：UB UEFI 原生引导与统一启动标准立项**
+  - 描述：登记当前 x86_64 GRUB2 Multiboot2 ISO/OVMF+SeaBIOS 与 aarch64 QEMU `-kernel` 双路径，对照 EFI stub/UKI、BLS、GPT/ESP/DPS 与 aarch64 UEFI 的差距；先固化统一启动信息契约，不改代码。
+  - 方案：详见 [uefi-boot-standardization.md](./uefi-boot-standardization.md)；UB-1 盘点契约、UB-2 由用户拍板 A/B 启动栈，UB-3..UB-6 分架构施工与接入门禁，且与 FHS RF 的 `/boot`/安装器边界联动。
+  - 状态：[X]（仅立项；UB-1..UB-6 待 RF 目标布局拍板后按批次启动）
