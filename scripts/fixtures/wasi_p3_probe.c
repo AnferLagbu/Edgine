@@ -173,7 +173,7 @@ int main(void) {
             (__wasi_fd_t)3, 0, p, 1000000000ull, 2000000000ull,
             __WASI_FSTFLAGS_ATIM | __WASI_FSTFLAGS_MTIM);
         check(e == __WASI_ERRNO_SUCCESS, "path_filestat_set_times");
-        const char *q = "/bin/wasi_p3.wasm";
+        const char *q = "/opt/edgine-test/share/wasi_p3.wasm";
         __wasi_errno_t e2 = __wasi_path_filestat_set_times(
             (__wasi_fd_t)3, 0, q, 1000000000ull, 2000000000ull,
             __WASI_FSTFLAGS_ATIM | __WASI_FSTFLAGS_MTIM);

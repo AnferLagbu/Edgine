@@ -218,7 +218,7 @@ USER_CPIO = $(USER_BUILD_DIR)/initramfs.cpio
 MK_CPIO_PY = scripts/make_initramfs_cpio.py
 
 # G6 丙: init 启动期探针载荷开关 (docs/plan/kernel-selftest-gating.md).
-#   SELFTEST_PAYLOAD=1 ⇒ 归档追加零字节标记 bin/selftest, init 才跑二十多个探针;
+#   SELFTEST_PAYLOAD=1 ⇒ 归档追加零字节标记 opt/edgine-test/share/selftest, init 才跑二十多个探针;
 #   默认 0 ⇒ 生产启动只剩 switch_root / dev_mount / stdio. 只有测试腿显式打开
 #   (ci/audit.sh 步骤 4 统一 export), 出货构建路径不带.
 # 戳记与 KERNEL_FEATURES_STAMP 同构: 值变化即让 cpio 失效, 避免开关切换后
@@ -409,15 +409,15 @@ LC2C_CPIO_DEPS =
 GLIBC_CPIO_DEPS =
 endif
 # exec 魔数派发探针载荷 (确定性最小 wasm 模块 `_start: () -> ()`), 由 initramfs 打为
-# bin/hello.wasm; 经用户态 wasmi (bin/wasmrun) 执行, 退出码 0 即通过.
+# opt/edgine-test/share/hello.wasm; 经用户态 wasmi (bin/wasmrun) 执行, 退出码 0 即通过.
 USER_PROBE_WASM = $(USER_BUILD_DIR)/hello.wasm
 MK_PROBE_WASM_PY = scripts/make_probe_wasm.py
-# P1 wasmi stdio demo 载荷 (wasi-sdk 真产物 fixture, 架构无关), 打为 bin/hello_wasi.wasm;
+# P1 wasmi stdio demo 载荷 (wasi-sdk 真产物 fixture, 架构无关), 打为 opt/edgine-test/share/hello_wasi.wasm;
 # 仅 wasm_userspace feature 腿消费. fixture 预编译入库 (无 wasi-sdk 构建期依赖),
 # 再生成见 scripts/make_wasi_demo.py.
 USER_WASI_DEMO = $(USER_BUILD_DIR)/hello_wasi.wasm
 WASI_DEMO_FIXTURE = scripts/fixtures/hello_wasi.wasm
-# P3 WASI 覆盖探针 (wasi-sdk 真产物 fixture, 架构无关), 打为 bin/wasi_p3.wasm;
+# P3 WASI 覆盖探针 (wasi-sdk 真产物 fixture, 架构无关), 打为 opt/edgine-test/share/wasi_p3.wasm;
 # 专打 P2 未在真机载荷覆盖的 fd_allocate/fd_advise/fd_renumber/fd_dup/
 # path_filestat_set_times/fd_prestat_* 与错误分支. 生成见 scripts/make_wasi_p3_probe.py.
 USER_WASI_P3 = $(USER_BUILD_DIR)/wasi_p3.wasm
@@ -442,7 +442,7 @@ ifeq ($(ARCH),aarch64)
     UEFI_TARGET := aarch64-unknown-uefi
     UEFI_SRCS += $(UEFI_DIR)/aarch64.rs
     UEFI_BOOT_NAME := BOOTAA64.EFI
-    UKI_CMDLINE_DEFAULT := console=ttyAMA0 rdinit=/bin/init-test
+    UKI_CMDLINE_DEFAULT := console=ttyAMA0 rdinit=/opt/edgine-test/bin/init-test
     UKI_DTB_DEPS := $(UKI_DTB) $(UKI_DTB_META)
     UKI_EXTRA_SECTIONS := --section .dtb=$(UKI_DTB) --section .dtbmeta=$(UKI_DTB_META)
     UKI_QEMU_ARGS := -device virtio-net-device,netdev=n0 -netdev user,id=n0
@@ -451,7 +451,7 @@ else
     UEFI_TARGET := x86_64-unknown-uefi
     UEFI_SRCS += $(UEFI_DIR)/x86_64.rs
     UEFI_BOOT_NAME := BOOTX64.EFI
-    UKI_CMDLINE_DEFAULT := console=ttyS0 rdinit=/bin/init-test
+    UKI_CMDLINE_DEFAULT := console=ttyS0 rdinit=/opt/edgine-test/bin/init-test
     UKI_DTB_DEPS :=
     UKI_EXTRA_SECTIONS :=
     UKI_QEMU_ARGS := -device e1000,netdev=n0 -netdev user,id=n0

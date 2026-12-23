@@ -1006,7 +1006,7 @@ mod tests {
         b.begin_node("chosen");
         b.prop(
             "bootargs",
-            b"console=ttyAMA0 edgine.rtc_epoch=1795700000 rdinit=/bin/init-test quiet\0",
+            b"console=ttyAMA0 edgine.rtc_epoch=1795700000 rdinit=/opt/edgine-test/bin/init-test quiet\0",
         );
         b.end_node();
 
@@ -1025,7 +1025,7 @@ mod tests {
         assert_eq!(info.rtc_base, Some(0x0901_0000));
         assert_eq!(info.rtc_epoch_hint, Some(1_795_700_000));
         let init_path = info.init_path.expect("rdinit path");
-        assert_eq!(init_path.as_str(), "/bin/init-test");
+        assert_eq!(init_path.as_str(), "/opt/edgine-test/bin/init-test");
         assert_eq!(info.psci_method, Some(PsciMethod::Hvc));
     }
 

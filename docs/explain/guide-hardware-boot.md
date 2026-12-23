@@ -220,8 +220,8 @@ ACPI 的 RSDP 在 UEFI 下只经 MB2 tag 14/15 交付，而这两个标签的载
 
 **双架构原生门禁**：[uefi_native_test.sh](../../scripts/uefi_native_test.sh) 以 `--probe` 发现 OVMF/AAVMF（pflash CODE 只读 + 每轮私有 VARS），构建 `SELFTEST_PAYLOAD=1 KERNEL_FEATURES=kernel_selftest uefi-disk`，用 `-nic none` 从 GPT/ESP 镜像直接启动，判据覆盖：
 
-- x86_64：stub 横幅、`Multiboot: magic=0x36D76289 info=0x81000`、`RSDP found via Multiboot2`、firmware 保留区 ≥10、内存 ≥400 MB、`[SMP] online CPUs: 2`、`Entering Ring 3 (init from /bin/init-test`、`[KPTI] EL0 kernel high-half access denied`、`[SCHED] SNAP END cpus=2 ... conserve=ok`；
-- aarch64：stub 横幅、`entry=0000000040080040`、`Boot info: mem=512 MB`、`[SMP] online CPUs: 2`、`Entering EL0 (init from /bin/init-test`、KPTI 拒绝、`[COW] PASS`、`[WASM] PASS: exec+run`、`[SCHED] SNAP END cpus=2 ... conserve=ok`；
+- x86_64：stub 横幅、`Multiboot: magic=0x36D76289 info=0x81000`、`RSDP found via Multiboot2`、firmware 保留区 ≥10、内存 ≥400 MB、`[SMP] online CPUs: 2`、`Entering Ring 3 (init from /opt/edgine-test/bin/init-test`、`[KPTI] EL0 kernel high-half access denied`、`[SCHED] SNAP END cpus=2 ... conserve=ok`；
+- aarch64：stub 横幅、`entry=0000000040080040`、`Boot info: mem=512 MB`、`[SMP] online CPUs: 2`、`Entering EL0 (init from /opt/edgine-test/bin/init-test`、KPTI 拒绝、`[COW] PASS`、`[WASM] PASS: exec+run`、`[SCHED] SNAP END cpus=2 ... conserve=ok`；
 - 公共负判据：无 `[UEFI] FAIL:`、内核 panic / triple fault、`conserve=BAD`。固件缺失在 [ci/audit.sh](../../ci/audit.sh) 步骤 4 走 `skip_leg "uefi_native"` 三态。
 
 旧 **GRUB2 Multiboot2 ISO + OVMF** 腿（[uefi_boot_test.sh](../../scripts/uefi_boot_test.sh)）继续保留：它覆盖 UEFI 固件下 GRUB2 交 MB2/ACPI/内存图与用户态可达面的回归（含 firmware 声明/登记两侧对账、`[THREAD]` 硬断言等）；两者分工不同：旧腿长期保留作 GRUB 兼容路径回归（覆盖 BIOS 与 UEFI 固件），原生腿证不依赖 GRUB 的 UKI/ESP 启动链。旧腿已接 `ci/audit.sh` full 步骤 4，OVMF 缺失同样走 `skip_leg` 三态。

@@ -5,7 +5,7 @@
  *
  * 由 init 的 exec 探针双腿 (cwd / chroot-root) 各 exec 一次. 本程序自己完成:
  *   - 真实 mount: mount("none", "/g1mnt", "devfs", ...) —— 两个腿的根不同,
- *     cwd 腿落在 /g1mnt, chroot 腿落在 /bin/g1mnt, 各自一次独立挂载;
+ *     cwd 腿落在 /g1mnt, chroot 腿落在 /opt/edgine-test/bin/g1mnt, 各自一次独立挂载;
  *   - mount 后 open/read/close: /g1mnt/zero 读 16 字节全零; /g1mnt/null 写;
  *   - 串口 write: fd1 由 init install_stdio 建立, 逐行单次 write;
  *   - brk: 原始 SYS_brk 查询并增长 256 KiB + 读写校验;

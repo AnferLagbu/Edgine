@@ -3,7 +3,7 @@
 
 用法:
     python3 scripts/make_uefi_dtb.py --out <edgine.dtb> --meta <edgine.dtbmeta> \
-        --cmdline "console=ttyAMA0 rdinit=/bin/init-test" [--smp 2]
+        --cmdline "console=ttyAMA0 rdinit=/opt/edgine-test/bin/init-test" [--smp 2]
 
 输出:
   - DTB 符合 Devicetree Spec v0.4 (FDT v17), 含 memory/chosen/cpus/psci/

@@ -200,7 +200,7 @@ fn assert_coreutils_and_bash(dir: &str, arch: &str, machine: u16, interp: &str) 
             assert!(contains(&elf.needed, "libtinfo.so.6"));
             assert!(
                 bytes.len() > budget,
-                "{arch} bin/bash 应大于 1 MiB 前缀预算，以锁住显式 loader 路线"
+                "{arch} opt/edgine-test/bin/bash 应大于 1 MiB 前缀预算，以锁住显式 loader 路线"
             );
         } else {
             assert!(
@@ -405,12 +405,12 @@ fn build_script_cpio_and_makefile_share_single_source() {
         "cpio 闭包依赖列表与构建脚本不同源"
     );
     for line in [
-        "(\"bin/ls\", \"file\", \"lc2c/bin/ls\")",
-        "(\"bin/cat\", \"file\", \"lc2c/bin/cat\")",
-        "(\"bin/cp\", \"file\", \"lc2c/bin/cp\")",
-        "(\"bin/mv\", \"file\", \"lc2c/bin/mv\")",
-        "(\"bin/rm\", \"file\", \"lc2c/bin/rm\")",
-        "(\"bin/bash\", \"file\", \"lc2c/bin/bash\")",
+        "(\"opt/edgine-test/bin/ls\", \"file\", \"lc2c/bin/ls\")",
+        "(\"opt/edgine-test/bin/cat\", \"file\", \"lc2c/bin/cat\")",
+        "(\"opt/edgine-test/bin/cp\", \"file\", \"lc2c/bin/cp\")",
+        "(\"opt/edgine-test/bin/mv\", \"file\", \"lc2c/bin/mv\")",
+        "(\"opt/edgine-test/bin/rm\", \"file\", \"lc2c/bin/rm\")",
+        "(\"opt/edgine-test/bin/bash\", \"file\", \"lc2c/bin/bash\")",
         "(\"usr/bin/python3.13\", \"file\", \"lc2c/usr/bin/python3.13\")",
         "(\"usr/lib/python3.13\", \"dir\", \"\")",
     ] {
@@ -448,12 +448,12 @@ fn init_probe_and_qemu_gate_are_fail_closed() {
         "lc2c_real_probe();",
         "fn lc2c_real_probe()",
         "fn lc2c_loader_run(",
-        "b\"/bin/ls\\0\"",
-        "b\"/bin/cat\\0\"",
-        "b\"/bin/cp\\0\"",
-        "b\"/bin/mv\\0\"",
-        "b\"/bin/rm\\0\"",
-        "b\"/bin/bash\\0\"",
+        "b\"/opt/edgine-test/bin/ls\\0\"",
+        "b\"/opt/edgine-test/bin/cat\\0\"",
+        "b\"/opt/edgine-test/bin/cp\\0\"",
+        "b\"/opt/edgine-test/bin/mv\\0\"",
+        "b\"/opt/edgine-test/bin/rm\\0\"",
+        "b\"/opt/edgine-test/bin/bash\\0\"",
         "b\"/usr/bin/python3.13\\0\"",
         "b\"x=lc2c; n=$((20+22)); echo \\\"$x-$n\\\" > /tmp/lc2c/bash.out\\0\"",
         "b\"lc2c-42\\n\"",

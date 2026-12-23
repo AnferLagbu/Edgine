@@ -17,7 +17,7 @@ const EEXIST: i32 = 17;
 
 /// 只读打开探测: 路径存在且可打开即真.
 ///
-/// 测试载荷标记 (`/bin/selftest` 等) 与磁盘根探测都用它；只做 open+close，
+/// 测试载荷标记 (`/opt/edgine-test/share/selftest` 等) 与磁盘根探测都用它；只做 open+close，
 /// 不读内容.
 #[must_use]
 pub fn file_present(path: &[u8]) -> bool {

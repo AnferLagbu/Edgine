@@ -120,7 +120,7 @@ if ! grep -aq '\[DEVMNT\]' "$NEG_LOG"; then
 fi
 for tag in MSYNC TIMERFD COMPAT; do
     if grep -aq "\[$tag\]" "$NEG_LOG"; then
-        err "默认启动日志出现 [$tag]（init 探针未被 /bin/selftest 标记挡住）"
+        err "默认启动日志出现 [$tag]（init 探针未被 /opt/edgine-test/share/selftest 标记挡住）"
         exit 1
     fi
 done

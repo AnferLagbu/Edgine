@@ -137,7 +137,7 @@ const MARKER_PAIRS: &[(&str, &str, &str)] = &[
     (
         FUNCTIONS_INIT,
         "[USER] Entering Ring 3 (init from {}",
-        "init from /bin/init-test",
+        "init from /opt/edgine-test/bin/init-test",
     ),
     (SCHED, "[SCHED] SNAP END", "[SCHED] SNAP END"),
     (

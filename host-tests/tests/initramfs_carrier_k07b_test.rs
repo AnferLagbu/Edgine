@@ -515,7 +515,7 @@ fn test_carrier_boot_script_asserts_milestones() {
     assert_contains(&sh, "MIN_UNPACKED", "条目数下限把嵌套目录未落盘的回归钉住");
     assert_contains(
         &sh,
-        "init from /bin/init-test",
+        "init from /opt/edgine-test/bin/init-test",
         "PID 1 必须由 rdinit 从文件系统装载",
     );
     assert_contains(

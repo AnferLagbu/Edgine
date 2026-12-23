@@ -145,97 +145,110 @@ ARCHIVE_LAYOUT: tuple[tuple[str, str, str], ...] = (
     # 按目标架构 ldconfig 生成，只登记 /opt/lc2d/cachelib 的 cache 库.
     ("etc", "dir", ""),
     ("etc/ld.so.cache", "file", "ld.so.cache"),
+    # RF-3: 最小启动树补齐 FHS 常见运行时目录; 安装后目标根的其余标准目录
+    # 由 RF-4 安装器建立, 这里只放引导期实际需要的空挂载点/包目录.
+    ("run", "dir", ""),
+    ("var", "dir", ""),
+    ("var/log", "dir", ""),
+    ("var/tmp", "dir", ""),
+    # RF-3: 测试专属载荷统一收拢到 /opt/edgine-test/{bin,share}, 不再混入 /bin.
+    # /opt 属 FHS 附加应用包区域; 目录条目先于所有子文件, 保持固定归档顺序.
+    ("opt", "dir", ""),
+    ("opt/edgine-test", "dir", ""),
+    ("opt/edgine-test/bin", "dir", ""),
+    ("opt/edgine-test/share", "dir", ""),
     # B-05: 系统级基准数据文件。仅 bench 腿在重打 cpio 前创建 4 MiB
     # `bench.dat`；普通构建缺失即跳过。放在大目录之前，避免尾段安装回归
     # 把基准载体误判成安装失败。
-    ("bench.dat", "file", "bench.dat"),
+    ("opt/edgine-test/share/bench.dat", "file", "bench.dat"),
     ("bin", "dir", ""),
     # LC-2-c: 发行版 glibc 小型用户态程序（coreutils 五件直接 exec；
     # bash/python 主 ELF 超过 1 MiB 可加载前缀预算，由探针显式经 loader 启动）.
-    ("bin/ls", "file", "lc2c/bin/ls"),
-    ("bin/cat", "file", "lc2c/bin/cat"),
-    ("bin/cp", "file", "lc2c/bin/cp"),
-    ("bin/mv", "file", "lc2c/bin/mv"),
-    ("bin/rm", "file", "lc2c/bin/rm"),
-    ("bin/bash", "file", "lc2c/bin/bash"),
+    ("opt/edgine-test/bin/ls", "file", "lc2c/bin/ls"),
+    ("opt/edgine-test/bin/cat", "file", "lc2c/bin/cat"),
+    ("opt/edgine-test/bin/cp", "file", "lc2c/bin/cp"),
+    ("opt/edgine-test/bin/mv", "file", "lc2c/bin/mv"),
+    ("opt/edgine-test/bin/rm", "file", "lc2c/bin/rm"),
+    ("opt/edgine-test/bin/bash", "file", "lc2c/bin/bash"),
     # D3 乙: 测试 init 独立 crate; 只有 `--selftest-payload` 打包才收录, 生产镜像
-    # 不带测试二进制. 生产 `/init` 见到 `bin/selftest` 时 execve 到本条目.
-    ("bin/init-test", "file", "init-test.bin"),
+    # 不带测试二进制. 生产 `/init` 见到 `opt/edgine-test/share/selftest` 时 execve 到本条目.
+    ("opt/edgine-test/bin/init-test", "file", "init-test.bin"),
     # B-04.2: 完成中断唤醒探针标记。只有 `x86_64_ahci_qd_boot_test.sh wake`
     # 在重打 cpio 前创建该零字节文件；普通构建缺失即跳过，init 的 file_present
     # 守卫保证不执行。放在归档前部，避开大文件落盘回归对尾段的干扰。
-    ("bin/ahci-wake", "file", "ahci-wake.flag"),
+    ("opt/edgine-test/share/ahci-wake", "file", "ahci-wake.flag"),
     # B-05: 基准探针标记；只有 bench 腿创建，普通启动缺失即跳过。
-    ("bin/blk-bench", "file", "blk-bench.flag"),
+    ("opt/edgine-test/share/blk-bench", "file", "blk-bench.flag"),
     # P1: 真实用户态 VT/tty 探针标记。只由 scripts/qemu_vt_test.sh 在重打 cpio
     # 前创建；普通启动缺失即跳过，init 不挂测试专用 devfs。
-    ("bin/vt-ioctl", "file", "vt-ioctl.flag"),
+    ("opt/edgine-test/share/vt-ioctl", "file", "vt-ioctl.flag"),
     # 档 B: 键盘 → 输入环 → read(0) 端到端探针标记。只由 scripts/qemu_vt_test.sh
     # 在重打 cpio 前创建；普通启动缺失即跳过，init 不会阻塞等键。
-    ("bin/kbd-in", "file", "kbd-in.flag"),
-    ("bin/jc", "file", "jc.flag"),
-    ("bin/js", "file", "js.flag"),
-    ("bin/ct", "file", "ct.flag"),
+    ("opt/edgine-test/share/kbd-in", "file", "kbd-in.flag"),
+    ("opt/edgine-test/share/jc", "file", "jc.flag"),
+    ("opt/edgine-test/share/js", "file", "js.flag"),
+    ("opt/edgine-test/share/ct", "file", "ct.flag"),
     ("bin/eash", "file", "eash.bin"),
-    ("bin/proctest", "file", "proctest.bin"),
-    ("bin/exectest", "file", "exectest.bin"),
+    ("opt/edgine-test/bin/proctest", "file", "proctest.bin"),
+    ("opt/edgine-test/bin/exectest", "file", "exectest.bin"),
     ("bin/install", "file", "install.bin"),
     ("bin/fbterm", "file", "fbterm.bin"),
     ("bin/httpsrv", "file", "httpsrv.bin"),
     # D4 零嵌入 / P4: 用户态 wasmi 运行时恒入归档, exec 的 `\0asm` 派发唯一目标.
     ("bin/wasmrun", "file", "wasmrun.bin"),
-    ("bin/hello.wasm", "file", "hello.wasm"),
+    ("opt/edgine-test/share/hello.wasm", "file", "hello.wasm"),
     # P1 wasmi stdio demo 载荷 (wasi-sdk 真产物, 见 scripts/make_wasi_demo.py);
     # 最小 WASI 子集 (fd_write + proc_exit), 由 P1 wasmi 腿消费.
-    ("bin/hello_wasi.wasm", "file", "hello_wasi.wasm"),
+    ("opt/edgine-test/share/hello_wasi.wasm", "file", "hello_wasi.wasm"),
     # P3 WASI 覆盖探针 (wasi-sdk 真产物, 见 scripts/make_wasi_p3_probe.py); 覆盖
     # P2 未在真机载荷跑过的 fd_allocate/fd_advise/fd_renumber/fd_dup/
     # path_filestat_set_times/fd_prestat_* 与错误分支. 缺失即跳过.
-    ("bin/wasi_p3.wasm", "file", "wasi_p3.wasm"),
+    ("opt/edgine-test/share/wasi_p3.wasm", "file", "wasi_p3.wasm"),
     # D5/D6 动态 musl 验收: 主程序 + 解释器 + libc 副本 (Alpine 中 libc 是 loader
     # 的符号链接, cpio 解析器不支持符号链接, 故给两份相同字节). 两架构的 loader/libc
     # 条目并列登记; 当前架构未构建的源文件由 collect_entries 跳过.
-    ("bin/dyntest", "file", "dyntest.bin"),
+    ("opt/edgine-test/bin/dyntest", "file", "dyntest.bin"),
     # D6 失败路径: 合法 ELF 头 + 一条指向不存在解释器的 PT_INTERP；内核应在
     # 读解释器阶段返回 ENOENT，不得 panic 或静默执行旧映像.
-    ("bin/dyntest_nointerp", "file", "dyntest_nointerp.bin"),
+    ("opt/edgine-test/bin/dyntest_nointerp", "file", "dyntest_nointerp.bin"),
     # D6 扩展失败路径：相对 PT_INTERP（内核应 ENOEXEC）。
-    ("bin/dyntest_badfmt", "file", "dyntest_badfmt.bin"),
+    ("opt/edgine-test/bin/dyntest_badfmt", "file", "dyntest_badfmt.bin"),
     # LC-1-a: 真实 musl 动态 pthread 探针 (create/join/TLS/mutex/detach/栈边界).
-    ("bin/musl_pthread", "file", "musl_pthread.bin"),
+    ("opt/edgine-test/bin/musl_pthread", "file", "musl_pthread.bin"),
     # LC-1-b: 真实 musl dlopen 主程序与固定路径 /lib/libdlprobe.so 的共享对象.
-    ("bin/musl_dlopen", "file", "musl_dlopen.bin"),
+    ("opt/edgine-test/bin/musl_dlopen", "file", "musl_dlopen.bin"),
     ("lib/libdlprobe.so", "file", "libdlprobe-musl.so"),
     # LC-1-c: 真实 busybox applet 组与独立 Lua 解释器.
-    ("bin/busybox", "file", "busybox.bin"),
-    ("bin/lua", "file", "lua.bin"),
+    ("opt/edgine-test/bin/busybox", "file", "busybox.bin"),
+    ("opt/edgine-test/bin/lua", "file", "lua.bin"),
     # LC-1-d: 多级 NEEDED 链（主程序 → /lib/libone.so → /usr/lib/libtwo.so）
     # 与 LD_LIBRARY_PATH 覆盖副本（/opt/lc1d/override）。
-    ("bin/musl_chain", "file", "musl_chain.bin"),
+    ("opt/edgine-test/bin/musl_chain", "file", "musl_chain.bin"),
     ("lib/libone.so", "file", "libone-musl.so"),
     ("usr/lib/libtwo.so", "file", "libtwo-musl.so"),
     ("opt/lc1d/override/libone.so", "file", "libone-override-musl.so"),
     ("opt/lc1d/override/libtwo.so", "file", "libtwo-override-musl.so"),
     # D7 G0/G1/G2/G3/G4: 真实 glibc 动态 true/hello/启动 syscall/时间路径/pthread 探针 +
     # 上游 ld-linux/libc（x86_64 专用；源缺失跳过）.
-    ("bin/glibc_true", "file", "glibc_true.bin"),
-    ("bin/glibc_hello", "file", "glibc_hello.bin"),
-    ("bin/glibc_g2", "file", "glibc_g2.bin"),
-    ("bin/glibc_time", "file", "glibc_time.bin"),
-    ("bin/glibc_pthread", "file", "glibc_pthread.bin"),
-    ("bin/glibc_clone3", "file", "glibc_clone3.bin"),
-    ("bin/glibc_dlopen", "file", "glibc_dlopen.bin"),
+    ("opt/edgine-test/bin/glibc_true", "file", "glibc_true.bin"),
+    ("opt/edgine-test/bin/glibc_hello", "file", "glibc_hello.bin"),
+    ("opt/edgine-test/bin/glibc_g2", "file", "glibc_g2.bin"),
+    ("opt/edgine-test/bin/glibc_time", "file", "glibc_time.bin"),
+    ("opt/edgine-test/bin/glibc_pthread", "file", "glibc_pthread.bin"),
+    ("opt/edgine-test/bin/glibc_clone3", "file", "glibc_clone3.bin"),
+    ("opt/edgine-test/bin/glibc_dlopen", "file", "glibc_dlopen.bin"),
     # LC-2-a: 静态 glibc 探针（无 PT_INTERP/PT_DYNAMIC，验证 TLS/brk/stdio/getrandom）.
-    ("bin/glibc_static", "file", "glibc_static.bin"),
+    ("opt/edgine-test/bin/glibc_static", "file", "glibc_static.bin"),
     # LC-2-d: 默认路径/libm+libz/多级 NEEDED/RUNPATH/RPATH/cache 探针.
-    ("bin/glibc_search", "file", "glibc_search.bin"),
-    ("bin/glibc_runpath", "file", "glibc_runpath.bin"),
-    ("bin/glibc_rpath", "file", "glibc_rpath.bin"),
-    ("bin/glibc_cache", "file", "glibc_cache.bin"),
+    ("opt/edgine-test/bin/glibc_search", "file", "glibc_search.bin"),
+    ("opt/edgine-test/bin/glibc_runpath", "file", "glibc_runpath.bin"),
+    ("opt/edgine-test/bin/glibc_rpath", "file", "glibc_rpath.bin"),
+    ("opt/edgine-test/bin/glibc_cache", "file", "glibc_cache.bin"),
     ("lib", "dir", ""),
     ("usr", "dir", ""),
     ("usr/bin", "dir", ""),
     ("usr/lib", "dir", ""),
+    ("usr/share", "dir", ""),
     # LC-2-c: Python 3.13 解释器与最小 stdlib 目录树.
     ("usr/bin/python3.13", "file", "lc2c/usr/bin/python3.13"),
     ("usr/lib/python3.13", "dir", ""),
@@ -248,7 +261,6 @@ ARCHIVE_LAYOUT: tuple[tuple[str, str, str], ...] = (
         (f"usr/lib/python3.13/{rel}", "file", f"lc2c/usr/lib/python3.13/{rel}")
         for rel in LC2C_PY_STDLIB_FILES
     ),
-    ("opt", "dir", ""),
     ("opt/lc1d", "dir", ""),
     ("opt/lc1d/override", "dir", ""),
     ("opt/lc2d", "dir", ""),
@@ -399,10 +411,10 @@ def collect_entries(
 ) -> list[tuple[str, int, bytes]]:
     """按固定布局读产物; `init.bin` 缺失即报错, 其余缺失即跳过.
 
-    `selftest_payload=True` 时追加零字节标记 `bin/selftest` —— init 以它的存在
+    `selftest_payload=True` 时追加零字节标记 `opt/edgine-test/share/selftest` —— init 以它的存在
     作为"交棒给 init-test / 跑全部启动期探针"的全局开关
     (docs/plan/kernel-selftest-gating.md G6 丙、docs/plan/init-test-split.md)。
-    `bin/init-test` 只在 `selftest_payload=True` 时收录, 生产镜像不带测试二进制.
+    `opt/edgine-test/bin/init-test` 只在 `selftest_payload=True` 时收录, 生产镜像不带测试二进制.
     标记刻意不做成源文件: 是否注入只由打包命令决定, 默认 `make` 永远不会带上它.
     """
     entries: list[tuple[str, int, bytes]] = []
@@ -421,7 +433,7 @@ def collect_entries(
         if name in other_arch_paths.get(arch, set()):
             continue
         # 测试 init 是载荷专属条目: 源产物虽恒构建, 默认打包必须跳过它.
-        if name == "bin/init-test" and not selftest_payload:
+        if name == "opt/edgine-test/bin/init-test" and not selftest_payload:
             continue
         if kind == "dir":
             entries.append((name, S_IFDIR | PERM_DIR, b""))
@@ -436,7 +448,7 @@ def collect_entries(
             continue
         entries.append((name, S_IFREG | PERM_EXEC, path.read_bytes()))
     if selftest_payload:
-        entries.append(("bin/selftest", S_IFREG | PERM_EXEC, b""))
+        entries.append(("opt/edgine-test/share/selftest", S_IFREG | PERM_EXEC, b""))
     for name in skipped:
         print(f"[cpio] 跳过缺失产物: {name}")
     return entries
@@ -508,16 +520,34 @@ def self_test() -> int:
         names = [n for n, _, _ in collect_entries(empty)]
         check(names[0] == "." and names[1] == "init", f"根目录条目先于 init: {names}")
         check("bin" in names and "bin/eash" not in names, "嵌套目录条目在、缺失产物跳过")
-        check("bin/init-test" not in names, "默认打包不含测试 init")
+        for d in (
+            "run",
+            "var",
+            "var/log",
+            "var/tmp",
+            "opt",
+            "opt/edgine-test",
+            "opt/edgine-test/bin",
+            "opt/edgine-test/share",
+            "usr/share",
+        ):
+            check(d in names, f"最小启动树缺少 FHS 目录条目: {d}")
+        layout_bin = {n for n, _, _ in ARCHIVE_LAYOUT if n.startswith("bin/")}
+        check(
+            layout_bin
+            == {"bin/eash", "bin/install", "bin/fbterm", "bin/httpsrv", "bin/wasmrun"},
+            f"测试载荷不得混入 /bin: {sorted(layout_bin)}",
+        )
+        check("opt/edgine-test/bin/init-test" not in names, "默认打包不含测试 init")
         # 测试 init 即使源产物在场, 也只有 --selftest-payload 才收录.
         (empty / "init-test.bin").write_bytes(b"\x7fELF init-test")
         check(
-            "bin/init-test" not in [n for n, _, _ in collect_entries(empty)],
+            "opt/edgine-test/bin/init-test" not in [n for n, _, _ in collect_entries(empty)],
             "源产物在场但默认打包仍跳过测试 init",
         )
         test_names = [n for n, _, _ in collect_entries(empty, selftest_payload=True)]
         check(
-            "bin/init-test" in test_names and "bin/selftest" in test_names,
+            "opt/edgine-test/bin/init-test" in test_names and "opt/edgine-test/share/selftest" in test_names,
             "测试打包收录 init-test 与 selftest 标记",
         )
         rt = dict((n, d) for n, _, d in iter_entries(build_archive(collect_entries(empty))))
@@ -540,7 +570,7 @@ def main(argv: list[str]) -> int:
     parser.add_argument(
         "--selftest-payload",
         action="store_true",
-        help="注入 init 自测标记 bin/selftest (默认不注入; 仅测试打包使用)",
+        help="注入 init 自测标记 opt/edgine-test/share/selftest (默认不注入; 仅测试打包使用)",
     )
     args = parser.parse_args(argv)
 

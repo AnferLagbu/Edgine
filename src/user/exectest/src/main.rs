@@ -124,7 +124,7 @@ extern "C" fn exectest_main(sp: u64) -> ! {
     }
     // SAFETY: argv[1] 由 init 侧按腿写入.
     let (leg, expect_cwd) = if unsafe { cstr_eq(argv1, b"cwd") } {
-        (b"cwd".as_slice(), b"/bin".as_slice())
+        (b"cwd".as_slice(), b"/opt/edgine-test/bin".as_slice())
     } else if unsafe { cstr_eq(argv1, b"root") } {
         (b"root".as_slice(), b"/".as_slice())
     } else {

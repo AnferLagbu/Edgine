@@ -128,7 +128,9 @@ fn static_glibc_fixture_is_fully_static_on_both_architectures() {
 #[test]
 fn initramfs_layout_qemu_gates_and_init_wire_static_glibc() {
     let cpio = read_text("scripts/make_initramfs_cpio.py");
-    assert!(cpio.contains("(\"bin/glibc_static\", \"file\", \"glibc_static.bin\")"));
+    assert!(
+        cpio.contains("(\"opt/edgine-test/bin/glibc_static\", \"file\", \"glibc_static.bin\")")
+    );
 
     let makefile = read_text("Makefile");
     assert!(makefile.contains("$(USER_GLIBC_STATIC): $(GLIBC_FIXTURE_DIR)/glibc_static"));
@@ -164,7 +166,7 @@ fn initramfs_layout_qemu_gates_and_init_wire_static_glibc() {
 
     let init = read_text("src/user/init-test/src/main.rs");
     assert!(init.contains("probe_if_selftest!(selftest, glibc_static_probe(););"));
-    assert!(init.contains("GLIBC_STATIC_PATH: &[u8] = b\"/bin/glibc_static\\0\""));
+    assert!(init.contains("GLIBC_STATIC_PATH: &[u8] = b\"/opt/edgine-test/bin/glibc_static\\0\""));
     assert!(init.contains("[GLIBC] STATIC PASS"));
     assert!(init.contains("[GLIBC] STATIC FAIL"));
     assert!(

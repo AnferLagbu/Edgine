@@ -311,10 +311,10 @@ fn assert_cpio_and_makefile_wiring() {
     for line in [
         "(\"etc\", \"dir\", \"\")",
         "(\"etc/ld.so.cache\", \"file\", \"ld.so.cache\")",
-        "(\"bin/glibc_search\", \"file\", \"glibc_search.bin\")",
-        "(\"bin/glibc_runpath\", \"file\", \"glibc_runpath.bin\")",
-        "(\"bin/glibc_rpath\", \"file\", \"glibc_rpath.bin\")",
-        "(\"bin/glibc_cache\", \"file\", \"glibc_cache.bin\")",
+        "(\"opt/edgine-test/bin/glibc_search\", \"file\", \"glibc_search.bin\")",
+        "(\"opt/edgine-test/bin/glibc_runpath\", \"file\", \"glibc_runpath.bin\")",
+        "(\"opt/edgine-test/bin/glibc_rpath\", \"file\", \"glibc_rpath.bin\")",
+        "(\"opt/edgine-test/bin/glibc_cache\", \"file\", \"glibc_cache.bin\")",
         "(\"opt/lc2d/cachelib/liblc2d_cache.so\", \"file\", \"liblc2d_cache.so\")",
         "(\"opt/lc2d/runpath/liblc2d_route.so\", \"file\", \"liblc2d_route_runpath.so\")",
         "(\"opt/lc2d/override/liblc2d_route.so\", \"file\", \"liblc2d_route_override.so\")",
@@ -373,10 +373,10 @@ fn assert_init_and_qemu_wiring() {
     assert!(init.contains("LC2D_INHIBIT_CACHE"));
     assert!(init.contains("GLIBC_LOADER_EXEC_PATH"));
     for path in [
-        "/bin/glibc_search",
-        "/bin/glibc_runpath",
-        "/bin/glibc_rpath",
-        "/bin/glibc_cache",
+        "/opt/edgine-test/bin/glibc_search",
+        "/opt/edgine-test/bin/glibc_runpath",
+        "/opt/edgine-test/bin/glibc_rpath",
+        "/opt/edgine-test/bin/glibc_cache",
         "/opt/lc2d/override",
     ] {
         assert!(init.contains(path), "init-test 缺少路径 {path}");

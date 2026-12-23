@@ -26,10 +26,10 @@ boot_module_build_nolockdep() {
 }
 
 # 测试载荷的 PID 1 路径: `SELFTEST_PAYLOAD=1` 时由引导器传 `rdinit=` 直接选中
-# `bin/init-test`; 默认构建返回空串, 内核走 `/init` 生产入口.
+# `opt/edgine-test/bin/init-test`; 默认构建返回空串, 内核走 `/init` 生产入口.
 boot_module_rdinit_arg() {
     if [ "${SELFTEST_PAYLOAD:-0}" = 1 ]; then
-        printf '%s' 'rdinit=/bin/init-test'
+        printf '%s' 'rdinit=/opt/edgine-test/bin/init-test'
     fi
 }
 

@@ -180,7 +180,7 @@ fn fixture_elf_chain_matches_both_architectures() {
 fn initramfs_layout_and_qemu_gates_wire_chain_probe() {
     let cpio = read_text("scripts/make_initramfs_cpio.py");
     for entry in [
-        "(\"bin/musl_chain\", \"file\", \"musl_chain.bin\")",
+        "(\"opt/edgine-test/bin/musl_chain\", \"file\", \"musl_chain.bin\")",
         "(\"lib/libone.so\", \"file\", \"libone-musl.so\")",
         "(\"usr/lib/libtwo.so\", \"file\", \"libtwo-musl.so\")",
         "(\"opt/lc1d/override/libone.so\", \"file\", \"libone-override-musl.so\")",

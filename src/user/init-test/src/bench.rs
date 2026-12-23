@@ -1,6 +1,6 @@
 //! B-05 系统级块/EGFS 基准探针.
 //!
-//! 仅在 cpio 带 `/bin/blk-bench` 标记且带 4 MiB `/bench.dat` 时运行；
+//! 仅在 cpio 带 `/opt/edgine-test/share/blk-bench` 标记且带 4 MiB `/opt/edgine-test/share/bench.dat` 时运行；
 //! 普通启动不触发. 所有计时在用户态用 `CLOCK_MONOTONIC` 完成, 读路径
 //! 经 `pread`/`ahci_qd_wake` 真正进入内核块层.
 
@@ -11,9 +11,9 @@ use userlib::sys::{
 use userlib::{print, print_char, print_dec, println};
 
 /// 触发标记；只有基准 QEMU 腿把这枚零字节文件放进 cpio.
-const FLAG_PATH: &[u8] = b"/bin/blk-bench\0";
+const FLAG_PATH: &[u8] = b"/opt/edgine-test/share/blk-bench\0";
 /// 基准文件 (cpio 预置, 4 MiB), 避免把 EGFS 写路径的建立成本算进读延迟.
-const DATA_PATH: &[u8] = b"/bench.dat\0";
+const DATA_PATH: &[u8] = b"/opt/edgine-test/share/bench.dat\0";
 /// 基准文件字节数，与 `scripts/x86_64_ahci_qd_boot_test.sh bench` 生成物一致.
 const DATA_BYTES: u64 = 4 * 1024 * 1024;
 /// 4 KiB 读块.
@@ -33,7 +33,7 @@ pub fn run() {
     }
     let _ = fs_close(fd);
     if !data_present() {
-        println("[BLK-BENCH] SKIP: /bench.dat missing");
+        println("[BLK-BENCH] SKIP: /opt/edgine-test/share/bench.dat missing");
         return;
     }
     println("[BLK-BENCH] START");
@@ -237,7 +237,7 @@ fn file_rand_qd1() -> bool {
     true
 }
 
-/// 70/30 混合访问: 单 worker 100 次 4 KiB 读, 70 次顺序读 `/bench.dat`,
+/// 70/30 混合访问: 单 worker 100 次 4 KiB 读, 70 次顺序读 `/opt/edgine-test/share/bench.dat`,
 /// 30 次随机读. EGFS 写路径对同一对象重复 4 KiB 写会在第三次左右短写
 /// (每次 syscall 被拆成 16 个 256 B COW 对象写), 本相不把该已知限制
 /// 混进读数; 写路径能力与限制在报告中单列.

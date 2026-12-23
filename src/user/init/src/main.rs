@@ -1,7 +1,7 @@
 //! Edgine Init — 生产 PID 1 入口.
 //!
 //! 只做五件事: 按需切根、挂 `/dev`、挂 `/proc`、装标准流、阻塞回收. 不含任何
-//! 自测符号; 测试载荷由内核按 `rdinit=/bin/init-test` 直接选中, 不经过本程序.
+//! 自测符号; 测试载荷由内核按 `rdinit=/opt/edgine-test/bin/init-test` 直接选中, 不经过本程序.
 
 #![no_std]
 #![no_main]

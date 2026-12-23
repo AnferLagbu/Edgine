@@ -1208,10 +1208,11 @@ mod tests {
 
     #[test]
     fn init_path_parses_rdinit_token() {
-        let path = InitPath::parse_cmdline(b"console=ttyS0 rdinit=/bin/init-test quiet\0")
-            .expect("rdinit token");
-        assert_eq!(path.as_str(), "/bin/init-test");
-        assert_eq!(path.as_bytes(), b"/bin/init-test");
+        let path =
+            InitPath::parse_cmdline(b"console=ttyS0 rdinit=/opt/edgine-test/bin/init-test quiet\0")
+                .expect("rdinit token");
+        assert_eq!(path.as_str(), "/opt/edgine-test/bin/init-test");
+        assert_eq!(path.as_bytes(), b"/opt/edgine-test/bin/init-test");
     }
 
     #[test]
@@ -1242,13 +1243,13 @@ mod tests {
 
     #[test]
     fn mb2_cmdline_selects_rdinit_path() {
-        let blob = build_mb2(&[tag1("console=ttyS0 rdinit=/bin/init-test")]);
+        let blob = build_mb2(&[tag1("console=ttyS0 rdinit=/opt/edgine-test/bin/init-test")]);
         let read = multiboot2_cmdline(blob.as_ptr());
         let path = read.init_path.expect("rdinit token");
-        assert_eq!(path.as_str(), "/bin/init-test");
+        assert_eq!(path.as_str(), "/opt/edgine-test/bin/init-test");
         assert_eq!(
             read.cmdline.as_bytes(),
-            b"console=ttyS0 rdinit=/bin/init-test"
+            b"console=ttyS0 rdinit=/opt/edgine-test/bin/init-test"
         );
     }
 

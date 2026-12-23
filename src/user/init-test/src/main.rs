@@ -1,7 +1,7 @@
 //! Edgine Init-Test — 用户态启动期探针载体 (`print_char`)
 //!
-//! 只在 `SELFTEST_PAYLOAD=1` 的测试载荷中作为 `bin/init-test` 交付; 内核按
-//! `rdinit=/bin/init-test` 直接把它装成 PID 1, 生产 `/init` 不参与.
+//! 只在 `SELFTEST_PAYLOAD=1` 的测试载荷中作为 `opt/edgine-test/bin/init-test` 交付; 内核按
+//! `rdinit=/opt/edgine-test/bin/init-test` 直接把它装成 PID 1, 生产 `/init` 不参与.
 
 #![no_std]
 #![no_main]
@@ -96,7 +96,7 @@ const KERNEL_IMAGE_ALIAS: u64 = 0xFFFF_0000_0000_0000 + 0x4008_0000;
 
 /// 探针门控: 仅当全局自测标记存在时执行 `$body`.
 ///
-/// 标记由引导根 `/bin/selftest` 承载, 只由测试打包注入
+/// 标记由引导根 `/opt/edgine-test/share/selftest` 承载, 只由测试打包注入
 /// (`make_initramfs_cpio.py --selftest-payload`); 默认打包不带 ⇒ 生产启动不跑
 /// 任何探针. 用宏而非 `if`
 /// 包裹, 是为了让启动序列四百行的缩进与探针本体的可读性保持不变.
@@ -122,8 +122,8 @@ fn panic(_info: &core::panic::PanicInfo) -> ! {
 pub extern "C" fn _start() -> ! {
     print_char(b'X');
     print_char(b'\n');
-    // G6 丙: 全局自测标记, 须在 switch_root 前取 (切根后 /bin 指向磁盘根).
-    let selftest = file_present(b"/bin/selftest\0");
+    // G6 丙: 全局自测标记, 须在 switch_root 前取 (切根后 /opt 指向磁盘根).
+    let selftest = file_present(b"/opt/edgine-test/share/selftest\0");
     // ── P8: msync 端到端 (须在 switch_root 前, 固定落引导根 ramfs) ─────────
     // 覆盖真实用户态 mmap(MAP_SHARED) → 写入 → msync → munmap/close → 重开读回;
     // 另用 5 字节短文件验证末页写回按 stat.size 截断, 不把文件扩到整页.
@@ -138,7 +138,7 @@ pub extern "C" fn _start() -> ! {
     // cpio 时注入，且只存在于引导根；切根后 `/bin` 指向磁盘根，故必须在切根前
     // 取标记，探针本体放到 `dev_mount()` 之后跑（那时 `/dev` 已由生产路径挂好）。
     #[cfg(target_arch = "x86_64")]
-    let vt_probe_enabled = file_present(b"/bin/vt-ioctl\0");
+    let vt_probe_enabled = file_present(b"/opt/edgine-test/share/vt-ioctl\0");
     // ── D5-h: Linux 式 switch_root (须在所有探针之前) ──────────────────────
     // 带盘时把视图根从引导根 (ramfs) pivot 到磁盘真实根 /disk, 此后下方所有
     // 探针的路径都落到 EGFS; 无盘时打印 SKIP, 探针仍在引导根下跑 (既有腿不变).
@@ -156,16 +156,16 @@ pub extern "C" fn _start() -> ! {
     procfs_probe();
     // 档 B: 键盘 → active VT 输入环 → read(0) 的端到端探针 (仅测试载荷).
     #[cfg(target_arch = "x86_64")]
-    probe_if_selftest!(selftest, kbd_read_probe(file_present(b"/bin/kbd-in\0")););
+    probe_if_selftest!(selftest, kbd_read_probe(file_present(b"/opt/edgine-test/share/kbd-in\0")););
     // C2a: tty 作业控制 (前台进程组 / SIGTTIN / SIGTTOU) 端到端探针.
     #[cfg(target_arch = "x86_64")]
-    probe_if_selftest!(selftest, jc_probe(file_present(b"/bin/jc\0")););
+    probe_if_selftest!(selftest, jc_probe(file_present(b"/opt/edgine-test/share/jc\0")););
     // C2b1: 真停止态 + WUNTRACED/WCONTINUED 端到端探针 (自带 /proc 挂载).
     #[cfg(target_arch = "x86_64")]
-    probe_if_selftest!(selftest, js_probe(file_present(b"/bin/js\0")););
+    probe_if_selftest!(selftest, js_probe(file_present(b"/opt/edgine-test/share/js\0")););
     // C2b2: 会话↔终端绑定 (TIOCSCTTY) + SIG_IGN 放行端到端探针.
     #[cfg(target_arch = "x86_64")]
-    probe_if_selftest!(selftest, ct_probe(file_present(b"/bin/ct\0")););
+    probe_if_selftest!(selftest, ct_probe(file_present(b"/opt/edgine-test/share/ct\0")););
     // P1 真实用户态 tty 探针: 依赖上面 dev_mount() 生产出的 `/dev`, 自身不再挂载.
     #[cfg(target_arch = "x86_64")]
     probe_if_selftest!(selftest, vt_user_probe(vt_probe_enabled););
@@ -217,7 +217,7 @@ pub extern "C" fn _start() -> ! {
     probe_if_selftest!(selftest, sig_probe(););
 
     // ── K-07b 批2: execve 运行时探针 ────────────────────────────────────
-    // 载荷 `/bin/exectest` 只来自 boot-module cpio; 载体缺失时自检打印 SKIP
+    // 载荷 `/opt/edgine-test/bin/exectest` 只来自 boot-module cpio; 载体缺失时自检打印 SKIP
     // (A-14 三态), 载荷在而腿失败才打印 FAIL, 与网络探针"无宿主服务即 FAIL
     // 并继续"同口径.
     // 必须在 busy 忙等子进程 fork 之前同步完成: 探针靠父进程 wait4 收割.
@@ -241,7 +241,7 @@ pub extern "C" fn _start() -> ! {
     probe_if_selftest!(selftest, glibc_static_probe(););
 
     // ── W-7/P4: 进程级 wasm 载体探针 ─────────────────────────────────────
-    // cpio 载荷 `/bin/hello.wasm` → fork → execve 该路径 (命中 `\0asm` 分派,
+    // cpio 载荷 `/opt/edgine-test/share/hello.wasm` → fork → execve 该路径 (命中 `\0asm` 分派,
     // 装载用户态 wasmi 运行时 /bin/wasmrun, 由其解释执行) → 父进程按
     // wstatus == 0 判定 (模块 `_start` 正常返回). 载体缺失时自检打印 SKIP;
     // 失败打印 `[WASM] FAIL` 并继续.
@@ -399,7 +399,7 @@ fn runtime_probes(selftest: bool) {
     dns_getaddrinfo_probe();
 }
 
-/// 档 B: 键盘输入端到端探针 (仅测试载荷注入 `/bin/kbd-in` 时运行).
+/// 档 B: 键盘输入端到端探针 (仅测试载荷注入 `/opt/edgine-test/share/kbd-in` 时运行).
 ///
 /// 证明链: PS/2 IRQ → active VT 输入环 → `read(0)` 阻塞 (空环 EAGAIN + 轮询
 /// 睡眠) → 取到字符. 读的 fd 0 是 [`install_stdio`] 装出来的真实终端对象,
@@ -1099,7 +1099,7 @@ fn vt_user_probe(enabled: bool) {
     }
 }
 
-/// B-04.2: 若引导载荷带 `/bin/ahci-wake` 标记，fork 一个用户进程做块 I/O。
+/// B-04.2: 若引导载荷带 `/opt/edgine-test/share/ahci-wake` 标记，fork 一个用户进程做块 I/O。
 ///
 /// 标记文件只由 `x86_64_ahci_qd_boot_test.sh wake` 在重打 cpio 时注入；普通启动腿
 /// `file_present` 即返回。fork 出的子进程 pid 已越过 `AHCI_BOOT_POLL_PID_MAX`，
@@ -1108,7 +1108,7 @@ fn vt_user_probe(enabled: bool) {
 /// 二启由启动期 `throttling.iops-total=20` 把 sd1 的单次完成拉长；等待 8 s
 /// 后对最后一块 AHCI 盘做 128 次单扇区原始读，验证睡眠等待与完成中断唤醒。
 fn ahci_wake_probe() {
-    if !file_present(b"/bin/ahci-wake\0") {
+    if !file_present(b"/opt/edgine-test/share/ahci-wake\0") {
         return;
     }
     let pid = fork();
@@ -3149,23 +3149,23 @@ fn sig_fail(tag: &'static str, code: i64) {
 // K-07b 批2: execve 运行时探针 (envp 传递 + FsContext cwd/root 解析)
 // ============================================================
 
-/// `cwd` 腿标记: 子进程先 `chdir("/bin")`, 再以**相对路径** `exectest` 执行.
+/// `cwd` 腿标记: 子进程先 `chdir("/opt/edgine-test/bin")`, 再以**相对路径** `exectest` 执行.
 const EXEC_LEG_CWD: &[u8] = b"cwd";
-/// `root` 腿标记: 子进程先 `chroot("/bin")`, 再以**视图绝对路径** `/exectest` 执行.
+/// `root` 腿标记: 子进程先 `chroot("/opt/edgine-test/bin")`, 再以**视图绝对路径** `/exectest` 执行.
 const EXEC_LEG_ROOT: &[u8] = b"root";
 
 /// execve 运行时探针: 两条腿各自 fork 子进程完成视图切换 + exec, 父进程按
 /// `wstatus == 0` 判定. 载荷 `exectest` 在自身进程内校验 argc/argv、envp 与
 /// cwd (判据写侧见 `src/user/exectest/src/main.rs`).
 ///
-/// - `cwd` 腿: 只有相对路径按进程 `FsContext.cwd` 解析成 `/bin/exectest` 才成功;
-/// - `root` 腿: 只有视图绝对路径按进程 `FsContext.root` 前缀解析成 `/bin/exectest`
+/// - `cwd` 腿: 只有相对路径按进程 `FsContext.cwd` 解析成 `/opt/edgine-test/bin/exectest` 才成功;
+/// - `root` 腿: 只有视图绝对路径按进程 `FsContext.root` 前缀解析成 `/opt/edgine-test/bin/exectest`
 ///   才成功.
 ///
 /// 任一腿失败打印 `[EXEC] FAIL` 并继续启动 (与网络探针同口径), 两条腿全过才
 /// 打印 `[EXEC] PASS`.
 ///
-/// A-14: 两腿的靶子 `/bin/exectest` 只来自 boot-module cpio, 载体缺失时根是空
+/// A-14: 两腿的靶子 `/opt/edgine-test/bin/exectest` 只来自 boot-module cpio, 载体缺失时根是空
 /// ramfs ⇒ 按设计不可能成功. 故先自检载体, 无载体打印 `[EXEC] SKIP:
 /// no carrier` 并跳过两腿 —— 否则三行「预期失败」与真回归在日志里同形.
 fn exec_probe() {
@@ -3186,7 +3186,7 @@ fn exec_probe() {
     }
 }
 
-/// 载体自检: 两腿最终解析到的都是真实路径 `/bin/exectest`, 该文件在不在即可
+/// 载体自检: 两腿最终解析到的都是真实路径 `/opt/edgine-test/bin/exectest`, 该文件在不在即可
 /// 判定载体 (boot-module cpio 解包) 是否就位. 用 `open` 而非 `stat` ——
 /// 用户态没有 stat 包装, 且 `open` 走的正是两腿要验证的那套路径解析.
 ///
@@ -3194,7 +3194,7 @@ fn exec_probe() {
 /// 坏时本函数判「有载体」, 两腿照样打印 `[EXEC] FAIL` (失败信号仍会暴露);
 /// 何时需扩展: 需要区分 ENOENT 与 EACCES 两类载体故障时给用户态补 stat 包装.
 fn carrier_present() -> bool {
-    file_present(b"/bin/exectest\0")
+    file_present(b"/opt/edgine-test/bin/exectest\0")
 }
 
 /// 单腿: fork → 子进程切换 FS 视图并 exec → 父进程收割按 `wstatus` 判定.
@@ -3211,10 +3211,10 @@ fn exec_leg(leg: &'static [u8]) -> bool {
     reaped == i64::from(pid) && status == 0
 }
 
-/// W-7 探针载荷路径: 只来自 initramfs cpio (`bin/hello.wasm`)。
-const WASM_PROBE_PATH: &[u8] = b"/bin/hello.wasm\0";
+/// W-7 探针载荷路径: 只来自 initramfs cpio (`opt/edgine-test/share/hello.wasm`)。
+const WASM_PROBE_PATH: &[u8] = b"/opt/edgine-test/share/hello.wasm\0";
 
-/// W-7/P4 进程级 wasm 载体端到端探针: fork → execve(/bin/hello.wasm) → 父进程收割.
+/// W-7/P4 进程级 wasm 载体端到端探针: fork → execve(/opt/edgine-test/share/hello.wasm) → 父进程收割.
 ///
 /// 判据 = 子进程 `wstatus == 0`: 只有 exec 识别 `\0asm` 并装载用户态 wasmi 运行时
 /// `/bin/wasmrun`、由它把模块跑到正常结束, 退出码才为 0. 任一环节断裂都会落到
@@ -3246,8 +3246,8 @@ fn wasm_probe() {
     }
 }
 
-/// P1 wasmi stdio demo 载荷路径: 只来自 initramfs cpio (`bin/hello_wasi.wasm`).
-const WASMI_PROBE_PATH: &[u8] = b"/bin/hello_wasi.wasm\0";
+/// P1 wasmi stdio demo 载荷路径: 只来自 initramfs cpio (`opt/edgine-test/share/hello_wasi.wasm`).
+const WASMI_PROBE_PATH: &[u8] = b"/opt/edgine-test/share/hello_wasi.wasm\0";
 
 /// P1 用户态 wasmi stdio demo 探针: fork → `execve(hello_wasi.wasm)` → 父进程收割.
 ///
@@ -3289,8 +3289,8 @@ fn wasmi_probe() {
     }
 }
 
-/// P3 WASI 覆盖探针路径: 只来自 initramfs cpio (`bin/wasi_p3.wasm`).
-const WASI_P3_PROBE_PATH: &[u8] = b"/bin/wasi_p3.wasm\0";
+/// P3 WASI 覆盖探针路径: 只来自 initramfs cpio (`opt/edgine-test/share/wasi_p3.wasm`).
+const WASI_P3_PROBE_PATH: &[u8] = b"/opt/edgine-test/share/wasi_p3.wasm\0";
 
 /// P3 WASI 覆盖探针: fork → execve(`wasi_p3.wasm`) → 父进程事实报告退出码.
 ///
@@ -3329,12 +3329,12 @@ fn wasi_p3_probe() {
     }
 }
 
-/// D5/D6 动态 musl 载体路径: `/bin/dyntest` 由 initramfs 带入；`x86_64` 的
+/// D5/D6 动态 musl 载体路径: `/opt/edgine-test/bin/dyntest` 由 initramfs 带入；`x86_64` 的
 /// `PT_INTERP` 指向 `/lib/ld-musl-x86_64.so.1`，aarch64 指向
 /// `/lib/ld-musl-aarch64.so.1`，二者 `NEEDED` 均为对应架构的 `libc.musl-*`.
-const DYN_PROBE_PATH: &[u8] = b"/bin/dyntest\0";
+const DYN_PROBE_PATH: &[u8] = b"/opt/edgine-test/bin/dyntest\0";
 
-/// D5 动态 musl 真运行探针: fork → `execve(/bin/dyntest)` → 父进程按 wstatus 判定.
+/// D5 动态 musl 真运行探针: fork → `execve(/opt/edgine-test/bin/dyntest)` → 父进程按 wstatus 判定.
 ///
 /// 载荷是真实带 `PT_INTERP` 的动态 PIE; 子进程退出码 0 只可能在解释器完成
 /// 装载、libc 完成符号解析并跑到 `exit(0)` 时出现. 载荷缺失 (非 x86 归档) 时
@@ -3353,9 +3353,9 @@ fn dyn_probe() {
         #[cfg(target_arch = "aarch64")]
         let argv: [*const u8; 4] = [
             // busybox 以 argv[0] 的 basename 选择 applet；execve 的是
-            // `/bin/dyntest`，但这里必须伪装成 multicall 入口名，argv[1]
+            // `/opt/edgine-test/bin/dyntest`，但这里必须伪装成 multicall 入口名，argv[1]
             // 才会被当作 applet 参数（宿主 qemu-user 同口径实测）.
-            c"/bin/busybox".as_ptr().cast::<u8>(),
+            c"/opt/edgine-test/bin/busybox".as_ptr().cast::<u8>(),
             c"echo".as_ptr().cast::<u8>(),
             c"hello dynamic musl".as_ptr().cast::<u8>(),
             core::ptr::null(),
@@ -3383,11 +3383,11 @@ fn dyn_probe() {
     }
 }
 
-/// LC-1-a: `/bin/musl_pthread` 是真实 musl 动态 pthread 探针；子进程自己打印
+/// LC-1-a: `/opt/edgine-test/bin/musl_pthread` 是真实 musl 动态 pthread 探针；子进程自己打印
 /// `[COMPAT] MUSL PTHREAD PASS`，父进程只按 `wstatus == 0` 判定。载体的创建、
 /// join、TLS、mutex、detach 与栈边界断言全部在 musl 用户态内完成，内核侧不
 /// 需要知道探针的内部结构；载体缺失时打印 SKIP，不把无载体与真回归同形。
-const MUSL_PTHREAD_PATH: &[u8] = b"/bin/musl_pthread\0";
+const MUSL_PTHREAD_PATH: &[u8] = b"/opt/edgine-test/bin/musl_pthread\0";
 
 fn musl_pthread_probe() {
     if !file_present(MUSL_PTHREAD_PATH) {
@@ -3420,10 +3420,10 @@ fn musl_pthread_probe() {
     }
 }
 
-/// LC-1-b: `/bin/musl_dlopen` 是真实 musl 动态 dlopen 探针，共享对象固定放在
+/// LC-1-b: `/opt/edgine-test/bin/musl_dlopen` 是真实 musl 动态 dlopen 探针，共享对象固定放在
 /// `/lib/libdlprobe.so`。子进程自己完成 dlopen/dlsym/缺失符号/dlclose/重装载，
 /// 父进程只按 `wstatus == 0` 判定；载体缺失时打印 SKIP。
-const MUSL_DLOPEN_PATH: &[u8] = b"/bin/musl_dlopen\0";
+const MUSL_DLOPEN_PATH: &[u8] = b"/opt/edgine-test/bin/musl_dlopen\0";
 
 fn musl_dlopen_probe() {
     if !file_present(MUSL_DLOPEN_PATH) {
@@ -3456,13 +3456,13 @@ fn musl_dlopen_probe() {
     }
 }
 
-/// LC-1-d: `/bin/musl_chain` 是真实 musl 动态程序，直接 `NEEDED=libone.so`
+/// LC-1-d: `/opt/edgine-test/bin/musl_chain` 是真实 musl 动态程序，直接 `NEEDED=libone.so`
 /// （默认由 `/lib` 解析），`libone.so` 再 `NEEDED=libtwo.so`（默认由
 /// `/usr/lib` 解析）。父进程跑两腿：默认环境期望 101；注入
 /// `LD_LIBRARY_PATH=/opt/lc1d/override` 并传 `override` 参数时期望 202
 /// （只有一级、二级都从覆盖目录装载才可能得到 202）。两腿都退出 0 才打印
 /// `[MUSL] CHAIN PASS`，子程序自行打印默认/覆盖两枚 `[COMPAT]` 标记。
-const MUSL_CHAIN_PATH: &[u8] = b"/bin/musl_chain\0";
+const MUSL_CHAIN_PATH: &[u8] = b"/opt/edgine-test/bin/musl_chain\0";
 const MUSL_CHAIN_OVERRIDE_ARG: &[u8] = b"override\0";
 const MUSL_CHAIN_OVERRIDE_ENV: &[u8] = b"LD_LIBRARY_PATH=/opt/lc1d/override\0";
 
@@ -3630,7 +3630,7 @@ fn procfs_probe_static(buf: &mut [u8]) -> Result<(), (&'static str, i32)> {
     // 6. `cat /proc/cmdline`: 必须是引导器原文（含本次启动真实使用的 rdinit），
     // 且不能是"未捕获"说明行.
     let n = procfs_read(b"/proc/cmdline\0", buf, "read-boot-cmdline")?;
-    if !lc1c_contains(&buf[..n], b"rdinit=/bin/init-test") {
+    if !lc1c_contains(&buf[..n], b"rdinit=/opt/edgine-test/bin/init-test") {
         return Err(("boot-cmdline-content", 0));
     }
     if lc1c_contains(&buf[..n], b"not captured") {
@@ -3647,7 +3647,7 @@ fn procfs_probe_process(
     buf: &mut [u8],
 ) -> Result<(), (&'static str, i32)> {
     // 5. `cat /proc/<pid>/status`: PID 必须来自当前进程；comm 在装载时按
-    // 可执行路径 basename 补齐，测试载荷恒为 `/bin/init-test`，故可直接钉
+    // 可执行路径 basename 补齐，测试载荷恒为 `/opt/edgine-test/bin/init-test`，故可直接钉
     // `Name` 的具体值，不再只验字段形状。
     let pid = getpid();
     let pid_i = i64::try_from(pid).map_err(|_| ("pid-range", 0))?;
@@ -3660,7 +3660,7 @@ fn procfs_probe_process(
     {
         return Err(("status-fields", 0));
     }
-    // comm 值校验: 测试载荷由 `/bin/init-test` 装载, basename 应为 init-test.
+    // comm 值校验: 测试载荷由 `/opt/edgine-test/bin/init-test` 装载, basename 应为 init-test.
     if !lc1c_contains(&buf[..n], b"Name:\tinit-test") {
         return Err(("status-name", 0));
     }
@@ -3980,8 +3980,8 @@ fn procfs_name_is(name: &[u8; 256], want: &[u8]) -> bool {
     &name[..len] == want
 }
 
-const LC1C_BUSYBOX: &[u8] = b"/bin/busybox\0";
-const LC1C_LUA: &[u8] = b"/bin/lua\0";
+const LC1C_BUSYBOX: &[u8] = b"/opt/edgine-test/bin/busybox\0";
+const LC1C_LUA: &[u8] = b"/opt/edgine-test/bin/lua\0";
 const LC1C_DIR: &[u8] = b"/tmp/lc1c\0";
 const LC1C_SUB: &[u8] = b"/tmp/lc1c/sub\0";
 const LC1C_INPUT: &[u8] = b"/tmp/lc1c/input.txt\0";
@@ -4291,7 +4291,7 @@ fn lc1c_applet_probe() {
 /// 期望内核在读取解释器阶段返回 `ENOENT`（-2），子进程打印固定 PASS 后 0 退出；
 /// 不得 panic、不得把旧 init 映像当成成功 exec 继续跑. 无载体 (非动态架构)
 /// 打印 SKIP，与真回归区分.
-const DYN_BAD_INTERP_PATH: &[u8] = b"/bin/dyntest_nointerp\0";
+const DYN_BAD_INTERP_PATH: &[u8] = b"/opt/edgine-test/bin/dyntest_nointerp\0";
 
 fn dyn_negative_probe() {
     if !file_present(DYN_BAD_INTERP_PATH) {
@@ -4332,7 +4332,7 @@ fn dyn_negative_probe() {
 ///
 /// 内核必须在解析 `PT_INTERP` 时返回 `ENOEXEC`（-8），不得退化成静态装载.
 /// 载荷由构建期把 `hello_dyn`/`busybox` 的路径首字节改成相对路径派生.
-const DYN_BADFMT_PATH: &[u8] = b"/bin/dyntest_badfmt\0";
+const DYN_BADFMT_PATH: &[u8] = b"/opt/edgine-test/bin/dyntest_badfmt\0";
 
 fn dyn_badfmt_probe() {
     if !file_present(DYN_BADFMT_PATH) {
@@ -4372,34 +4372,34 @@ fn dyn_badfmt_probe() {
 /// D7 G0: 真实 glibc 动态 `true` 载体路径。`x86_64` 的 `PT_INTERP` 为
 /// `/lib64/ld-linux-x86-64.so.2`，`aarch64` 为 `/lib/ld-linux-aarch64.so.1`；
 /// 两者 `NEEDED` 均含 `libc.so.6`。
-const GLIBC_PROBE_PATH: &[u8] = b"/bin/glibc_true\0";
+const GLIBC_PROBE_PATH: &[u8] = b"/opt/edgine-test/bin/glibc_true\0";
 /// D7 A1: glibc libc 的静态观测路径按架构取 loader 默认搜索目录。
 #[cfg(target_arch = "x86_64")]
 const GLIBC_LIBC_PATH: &[u8] = b"/lib64/libc.so.6\0";
 #[cfg(target_arch = "aarch64")]
 const GLIBC_LIBC_PATH: &[u8] = b"/lib/libc.so.6\0";
 /// D7 G1: 带 stdout 的真实 glibc 动态 hello 载体路径。
-const GLIBC_HELLO_PATH: &[u8] = b"/bin/glibc_hello\0";
+const GLIBC_HELLO_PATH: &[u8] = b"/opt/edgine-test/bin/glibc_hello\0";
 /// D7 G2: 原始 `set_tid_address`/`prlimit64`/`rseq` 启动 syscall 探针路径。
-const GLIBC_G2_PATH: &[u8] = b"/bin/glibc_g2\0";
+const GLIBC_G2_PATH: &[u8] = b"/opt/edgine-test/bin/glibc_g2\0";
 /// D7 G3: `clock_gettime`/`gettimeofday`/`time`/`clock_getres` 时间路径探针。
-const GLIBC_TIME_PATH: &[u8] = b"/bin/glibc_time\0";
+const GLIBC_TIME_PATH: &[u8] = b"/opt/edgine-test/bin/glibc_time\0";
 /// D7 G4: glibc `pthread_create`/TLS/`pthread_join` 探针路径。
-const GLIBC_PTHREAD_PATH: &[u8] = b"/bin/glibc_pthread\0";
+const GLIBC_PTHREAD_PATH: &[u8] = b"/opt/edgine-test/bin/glibc_pthread\0";
 /// D7 C1: clone3 高级字段 (`exit_signal`/`pidfd`/`size`/`set_tid`/`cgroup`) 探针路径。
-const GLIBC_CLONE3_PATH: &[u8] = b"/bin/glibc_clone3\0";
+const GLIBC_CLONE3_PATH: &[u8] = b"/opt/edgine-test/bin/glibc_clone3\0";
 /// D7 L1: glibc `dlopen`/`dlsym`/`dlclose` 第二共享对象探针路径。
-const GLIBC_DLOPEN_PATH: &[u8] = b"/bin/glibc_dlopen\0";
+const GLIBC_DLOPEN_PATH: &[u8] = b"/opt/edgine-test/bin/glibc_dlopen\0";
 /// LC-2-a: 静态 glibc 探针路径（无 `PT_INTERP`/`PT_DYNAMIC`，不经动态 loader）。
-const GLIBC_STATIC_PATH: &[u8] = b"/bin/glibc_static\0";
+const GLIBC_STATIC_PATH: &[u8] = b"/opt/edgine-test/bin/glibc_static\0";
 /// LC-2-d: 默认路径/`libm`/`libz`/多级 `NEEDED` 探针路径。
-const GLIBC_SEARCH_PATH: &[u8] = b"/bin/glibc_search\0";
+const GLIBC_SEARCH_PATH: &[u8] = b"/opt/edgine-test/bin/glibc_search\0";
 /// LC-2-d: `DT_RUNPATH` 与 `LD_LIBRARY_PATH` 优先级探针路径。
-const GLIBC_RUNPATH_PATH: &[u8] = b"/bin/glibc_runpath\0";
+const GLIBC_RUNPATH_PATH: &[u8] = b"/opt/edgine-test/bin/glibc_runpath\0";
 /// LC-2-d: 传统 `DT_RPATH` 优先级探针路径。
-const GLIBC_RPATH_PATH: &[u8] = b"/bin/glibc_rpath\0";
+const GLIBC_RPATH_PATH: &[u8] = b"/opt/edgine-test/bin/glibc_rpath\0";
 /// LC-2-d: 仅命中 `/etc/ld.so.cache` 的库探针路径。
-const GLIBC_CACHE_PATH: &[u8] = b"/bin/glibc_cache\0";
+const GLIBC_CACHE_PATH: &[u8] = b"/opt/edgine-test/bin/glibc_cache\0";
 /// LC-2-d: loader 自身路径（用于 `--inhibit-cache` 正反对照腿）。
 #[cfg(target_arch = "x86_64")]
 const GLIBC_LOADER_EXEC_PATH: &[u8] = b"/lib64/ld-linux-x86-64.so.2\0";
@@ -4636,12 +4636,12 @@ fn glibc_search_probe() {
 ///
 /// 载荷来自 Debian 13 (trixie) 原生包：coreutils 9.7（ls/cat/cp/mv/rm）、
 /// bash 5.2、python3.13 最小 stdlib 子集；双架构共用同一探针与验收口径.
-const LC2C_LS: &[u8] = b"/bin/ls\0";
-const LC2C_CAT: &[u8] = b"/bin/cat\0";
-const LC2C_CP: &[u8] = b"/bin/cp\0";
-const LC2C_MV: &[u8] = b"/bin/mv\0";
-const LC2C_RM: &[u8] = b"/bin/rm\0";
-const LC2C_BASH: &[u8] = b"/bin/bash\0";
+const LC2C_LS: &[u8] = b"/opt/edgine-test/bin/ls\0";
+const LC2C_CAT: &[u8] = b"/opt/edgine-test/bin/cat\0";
+const LC2C_CP: &[u8] = b"/opt/edgine-test/bin/cp\0";
+const LC2C_MV: &[u8] = b"/opt/edgine-test/bin/mv\0";
+const LC2C_RM: &[u8] = b"/opt/edgine-test/bin/rm\0";
+const LC2C_BASH: &[u8] = b"/opt/edgine-test/bin/bash\0";
 const LC2C_PYTHON: &[u8] = b"/usr/bin/python3.13\0";
 const LC2C_DIR: &[u8] = b"/tmp/lc2c\0";
 const LC2C_INPUT: &[u8] = b"/tmp/lc2c/input.txt\0";
@@ -4690,7 +4690,7 @@ fn lc2c_run(path: &[u8], argv: &[*const u8], out_path: Option<&[u8]>, envp: &[*c
 
 /// LC-2-c: 经显式 loader 调用主 ELF 超过 1 MiB 可加载前缀预算的发行版程序.
 ///
-/// `/bin/bash`（约 1.3 MiB）与 `/usr/bin/python3.13`（约 6.6 MiB）直接 exec 会
+/// `/opt/edgine-test/bin/bash`（约 1.3 MiB）与 `/usr/bin/python3.13`（约 6.6 MiB）直接 exec 会
 /// 被 ELF 可加载前缀预算拒绝；以 loader 为主程序、目标程序为其 `argv[1]` 是
 /// Linux `ld.so` 的既有调用形态，loader 用 `mmap` 映射各 `PT_LOAD`，不触发内核
 /// 前缀读取上限.
@@ -4873,9 +4873,9 @@ fn glibc_static_probe() {
 /// 子进程侧: 按腿切换视图 → `execve(exectest, argv, envp)`; exec 失败不返回.
 fn exec_leg_child(leg: &'static [u8]) -> ! {
     let view_rc = if leg == EXEC_LEG_CWD {
-        env_chdir(b"/bin\0")
+        env_chdir(b"/opt/edgine-test/bin\0")
     } else {
-        env_chroot(b"/bin\0")
+        env_chroot(b"/opt/edgine-test/bin\0")
     };
     if view_rc != 0 {
         // 失败必须把腿名与返回码带出来: 父进程只看到 wstatus, 静默退出码无法

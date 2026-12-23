@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """生成 exec 魔数派发探针载荷: 最小合法 wasm 模块 (确定性字节).
 
-产物 `hello.wasm` 被 `scripts/make_initramfs_cpio.py` 打包为 `bin/hello.wasm`,
+产物 `hello.wasm` 被 `scripts/make_initramfs_cpio.py` 打包为 `opt/edgine-test/share/hello.wasm`,
 init 的 `[WASM]` 探针 fork + exec 该路径; 内核 `exec.rs` 按魔数分派装载用户态
 wasmi 运行时 `bin/wasmrun`, 由其解释执行, 模块 `_start` 正常返回 ⇒ 退出码 0.
 

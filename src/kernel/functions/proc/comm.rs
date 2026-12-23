@@ -32,7 +32,10 @@ mod tests {
 
     #[test]
     fn comm_from_path_takes_basename() {
-        assert_eq!(comm_from_path(b"/bin/init-test"), "init-test");
+        assert_eq!(
+            comm_from_path(b"/opt/edgine-test/bin/init-test"),
+            "init-test"
+        );
         assert_eq!(comm_from_path(b"/bin/init"), "init");
         assert_eq!(comm_from_path(b"init"), "init");
         assert_eq!(comm_from_path(b""), "");

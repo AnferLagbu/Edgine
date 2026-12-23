@@ -1076,7 +1076,7 @@ popd > /dev/null
 step "4/6 QEMU 双架构真实启动测试"
 if [ "$MODE" = "full" ]; then
     if command -v qemu-system-x86_64 >/dev/null 2>&1 && command -v qemu-system-aarch64 >/dev/null 2>&1; then
-        # G6 丙: full 档全部 QEMU 腿都要带 init 探针标记 (/bin/selftest). 统一在此
+        # G6 丙: full 档全部 QEMU 腿都要带 init 探针标记 (/opt/edgine-test/share/selftest). 统一在此
         # export, 覆盖各腿内部的 `make ARCH=... all` 与 feature 腿跑完后的"复原
         # 默认构建" —— 任一条腿漏带都会让后续腿读到无标记载荷, 断言集体变红.
         # 出货构建不经过本分支, 故默认打包仍不带标记; 负向判据由

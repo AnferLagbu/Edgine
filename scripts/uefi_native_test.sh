@@ -220,7 +220,7 @@ run_arch() {
         mem_mb=$(grep -aoE 'Boot info: mem=[0-9]+ MB' "$boot_log" | head -1 | grep -oE '[0-9]+' || echo 0)
         if [ "${mem_mb:-0}" -ge 400 ]; then ok "内存图权威 (mem=${mem_mb} MB)"; else err "内存图 mem=${mem_mb} MB < 400"; fails=$((fails + 1)); fi
         require_pattern "$boot_log" "\\[SMP\\] online CPUs: ${SMP}" "SMP=${SMP} 上线" || fails=$((fails + 1))
-        require_pattern "$boot_log" 'Entering Ring 3 \(init from /bin/init-test' "进入 Ring 3 用户态" || fails=$((fails + 1))
+        require_pattern "$boot_log" 'Entering Ring 3 \(init from /opt/edgine-test/bin/init-test' "进入 Ring 3 用户态" || fails=$((fails + 1))
         require_pattern "$boot_log" '\[KPTI\] EL0 kernel high-half access denied' "KPTI 高低半区隔离" || fails=$((fails + 1))
         require_pattern "$boot_log" "\\[SCHED\\] SNAP END cpus=${SMP} .*conserve=ok" "调度快照 SNAP END conserve=ok" || fails=$((fails + 1))
     else
@@ -228,7 +228,7 @@ run_arch() {
         require_pattern "$boot_log" '\[UEFI\] entry=0*40080040' "固定内核入口 0x40080040" || fails=$((fails + 1))
         require_pattern "$boot_log" 'Boot info: mem=512 MB' "DTB 内存图 512 MB" || fails=$((fails + 1))
         require_pattern "$boot_log" "\\[SMP\\] online CPUs: ${SMP}" "SMP=${SMP} 上线" || fails=$((fails + 1))
-        require_pattern "$boot_log" 'Entering EL0 \(init from /bin/init-test' "进入 EL0 用户态" || fails=$((fails + 1))
+        require_pattern "$boot_log" 'Entering EL0 \(init from /opt/edgine-test/bin/init-test' "进入 EL0 用户态" || fails=$((fails + 1))
         require_pattern "$boot_log" '\[KPTI\] EL0 kernel high-half access denied' "KPTI 高低半区隔离" || fails=$((fails + 1))
         require_pattern "$boot_log" '\[COW\] PASS' "COW 探针" || fails=$((fails + 1))
         require_pattern "$boot_log" '\[WASM\] PASS: exec\+run' "WASM 探针" || fails=$((fails + 1))

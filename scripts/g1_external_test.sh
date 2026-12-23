@@ -10,7 +10,7 @@
 # 做法:
 #   1. 用仓库外 Zig 工具链 (ZIG_BIN 或 PATH 中的 zig) 编译
 #      scripts/fixtures/g1_external_probe.c -> x86_64-linux-musl 静态 ELF;
-#   2. 复制本架构 user 产物目录, 仅把 bin/exectest 换成外部探针, 重打 cpio;
+#   2. 复制本架构 user 产物目录, 仅把 opt/edgine-test/bin/exectest 换成外部探针, 重打 cpio;
 #   3. 以该 cpio 组 G1 专用 GRUB module2 ISO (不碰共享 boot_module.iso);
 #   4. QEMU 启动, 由 init 的现有 exec 双腿 (cwd / chroot-root) 各执行一次探针;
 #   5. fail-closed 断言: 每条腿都出现 [G1] PASS, 且无 [G1] FAIL / panic;

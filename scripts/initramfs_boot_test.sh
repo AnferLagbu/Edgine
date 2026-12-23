@@ -11,7 +11,7 @@
 #       本腿断言九条判据 (缺一即红):
 #         1. `[INITRAMFS] Unpacked N files` 且 N >= 7 —— 归档被解析且真落盘
 #            (数量下限把"只有根目录/只有 /init 落盘"的嵌套目录回归钉住);
-#         2. `init from /bin/init-test` —— PID 1 由 rdinit 从 VFS 读出 (生产默认
+#         2. `init from /opt/edgine-test/bin/init-test` —— PID 1 由 rdinit 从 VFS 读出 (生产默认
 #            `/init` 不参与; 回退路径打印的是 `Entering Ring 3 (init pid=...)`,
 #            不含该串);
 #         3. `[TIMERFD] PASS` —— 载体 init 真跑 timerfd 阻塞 read 与非阻塞 EAGAIN;
@@ -49,7 +49,7 @@
 # ============================================================================
 
 set -uo pipefail
-# G6 丙: init 探针门控 — 测试腿显式要求打包注入 /bin/selftest 标记;
+# G6 丙: init 探针门控 — 测试腿显式要求打包注入 /opt/edgine-test/share/selftest 标记;
 # 出货构建路径不带该变量, 生产启动不跑探针 (docs/plan/kernel-selftest-gating.md).
 export SELFTEST_PAYLOAD=1
 
@@ -59,7 +59,7 @@ cd "$PROJECT_ROOT"
 ARCH="${1:-all}"
 TIMEOUT="${INITRAMFS_BOOT_TIMEOUT:-120}" # 实测 x86_64 SNAP END 约 42s, 40s 余量不足
 SMP="${INITRAMFS_BOOT_SMP:-2}"
-RDINIT='rdinit=/bin/init-test'
+RDINIT='rdinit=/opt/edgine-test/bin/init-test'
 LOG_DIR="other/build/log"
 mkdir -p "$LOG_DIR"
 
@@ -154,7 +154,7 @@ boot_and_check() {
     local qpid=$!
 
     local marker_unpack="\[INITRAMFS\] Unpacked"
-    local marker_carrier="init from /bin/init-test"
+    local marker_carrier="init from /opt/edgine-test/bin/init-test"
     local marker_timerfd="\[TIMERFD\] PASS"
     local marker_uaccess="\[UACCESS\] PASS"
     local marker_thread="\[THREAD\] PASS"
@@ -166,7 +166,7 @@ boot_and_check() {
     # `[EXEC] PASS` —— 载荷每腿都会打印 `[EXEC] PASS: <腿> argv+envp+cwd`,
     # 首腿通过即会让轮询提前收尾, root 腿与聚合行随之被切掉 (假绿).
     local marker_exec="\[EXEC\] PASS: cwd+root"
-    # W-7: 载体下 wasm 端到端 —— init fork + exec /bin/hello.wasm, 内核按 \0asm
+    # W-7: 载体下 wasm 端到端 —— init fork + exec /opt/edgine-test/share/hello.wasm, 内核按 \0asm
     # 分派装载用户态 wasmi 运行时, 由它跑完模块, wstatus 0 才打印 PASS.
     local marker_wasm="\[WASM\] PASS:"
     # K-07b 批3: 载体 init 在睡醒后触发 EEVDF 观测导出, 命中 END 行且账目

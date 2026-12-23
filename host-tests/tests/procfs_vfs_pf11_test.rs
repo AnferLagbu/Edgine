@@ -55,10 +55,10 @@ fn procfs_cmdline_reports_capture_state_and_real_bytes() {
     );
 
     // 发布引导器原文后按字节输出, 行尾补换行 (Linux 语义).
-    let raw = b"console=ttyS0 rdinit=/bin/init-test quiet";
+    let raw = b"console=ttyS0 rdinit=/opt/edgine-test/bin/init-test quiet";
     cmdline::set(&BootCmdline::from_bytes(raw));
     assert_eq!(
         read_text(&fs, "cmdline"),
-        "console=ttyS0 rdinit=/bin/init-test quiet\n"
+        "console=ttyS0 rdinit=/opt/edgine-test/bin/init-test quiet\n"
     );
 }

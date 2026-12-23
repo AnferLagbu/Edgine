@@ -486,23 +486,23 @@ fn test_init_exec_probe_runs_both_path_resolution_legs() {
     let child = fn_body(&code, "fn exec_leg_child(leg: &'static [u8]) -> !");
     assert_contains(
         &child,
-        "env_chdir(b\"/bin\\0\")",
+        "env_chdir(b\"/opt/edgine-test/bin\\0\")",
         "cwd 腿必须切进程工作目录 (FsContext.cwd)",
     );
     assert_contains(
         &child,
-        "env_chroot(b\"/bin\\0\")",
+        "env_chroot(b\"/opt/edgine-test/bin\\0\")",
         "root 腿必须切进程视图根 (FsContext.root)",
     );
     assert_contains(
         &child,
         "b\"exectest\\0\"",
-        "cwd 腿用相对路径 —— 只有按 cwd 解析才命中 /bin/exectest",
+        "cwd 腿用相对路径 —— 只有按 cwd 解析才命中 /opt/edgine-test/bin/exectest",
     );
     assert_contains(
         &child,
         "b\"/exectest\\0\"",
-        "root 腿用视图绝对路径 —— 只有拼 root 前缀才命中 /bin/exectest",
+        "root 腿用视图绝对路径 —— 只有拼 root 前缀才命中 /opt/edgine-test/bin/exectest",
     );
     assert_contains(
         &child,
@@ -563,7 +563,7 @@ fn test_init_exec_probe_runs_both_path_resolution_legs() {
     let carrier = fn_body(&code, "fn carrier_present() -> bool");
     assert_contains(
         &carrier,
-        "file_present(b\"/bin/exectest\\0\")",
+        "file_present(b\"/opt/edgine-test/bin/exectest\\0\")",
         "载体自检走统一 file_present (open 路径解析, 非 stat)",
     );
     let startup = code_only(&read_src(STARTUP_LIB));
@@ -713,7 +713,11 @@ fn test_exectest_payload_checks_argc_argv_envp_cwd() {
     assert_contains(&code, "cstr_eq(env1, b\"K07B_BATCH=2\")", "第二条逐字回读");
     assert_contains(&code, "cstr_eq(argv0, b\"exectest\")", "argv[0] 回读");
     assert_contains(&code, "cstr_eq(argv2, b\"K07B\")", "argv[2] 回读");
-    assert_contains(&code, "b\"/bin\".as_slice()", "cwd 腿期望 /bin");
+    assert_contains(
+        &code,
+        "b\"/opt/edgine-test/bin\".as_slice()",
+        "cwd 腿期望 /opt/edgine-test/bin",
+    );
     assert_contains(&code, "b\"/\".as_slice()", "root 腿期望 /");
     assert_contains(&code, "env_getcwd(&mut cwd)", "cwd 由 getcwd 回读判定");
     assert_contains(&code, "print(\"[EXEC] PASS: \");", "成功横幅");
@@ -744,7 +748,7 @@ fn test_cpio_and_makefile_carry_exectest() {
     let py = read_src(CPIO_PY);
     assert_contains(
         &py,
-        "(\"bin/exectest\", \"file\", \"exectest.bin\")",
+        "(\"opt/edgine-test/bin/exectest\", \"file\", \"exectest.bin\")",
         "归档布局须含 exectest (init 两腿的载荷)",
     );
     let mk = read_src(MAKEFILE);

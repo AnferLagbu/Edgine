@@ -37,7 +37,7 @@
 # ============================================================================
 
 set -uo pipefail
-# G6 丙: init 探针门控 — 测试腿显式要求打包注入 /bin/selftest 标记;
+# G6 丙: init 探针门控 — 测试腿显式要求打包注入 /opt/edgine-test/share/selftest 标记;
 # 出货构建路径不带该变量, 生产启动不跑探针 (docs/plan/kernel-selftest-gating.md).
 export SELFTEST_PAYLOAD=1
 
@@ -103,7 +103,7 @@ boot_and_check() {
     local qpid=$!
 
     local marker_start="P3 start argc="
-    local marker_carrier="init from /bin/init-test"
+    local marker_carrier="init from /opt/edgine-test/bin/init-test"
     local marker_done="P3 done fails=0"
     local marker_exit="\[WASMI-P3\] exit=0"
     local rc=1

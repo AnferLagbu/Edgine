@@ -12,7 +12,7 @@
 # ============================================================================
 
 set -euo pipefail
-# G6 丙: init 探针门控 — 测试腿显式要求打包注入 /bin/selftest 标记;
+# G6 丙: init 探针门控 — 测试腿显式要求打包注入 /opt/edgine-test/share/selftest 标记;
 # 出货构建路径不带该变量, 生产启动不跑探针 (docs/plan/kernel-selftest-gating.md).
 export SELFTEST_PAYLOAD=1
 
@@ -31,7 +31,7 @@ mkdir -p "$LOG_DIR"
 source scripts/boot_module.sh
 
 ARCH="${1:-all}"
-RDINIT='rdinit=/bin/init-test'
+RDINIT='rdinit=/opt/edgine-test/bin/init-test'
 TIMEOUT_QEMU="${TIMEOUT_QEMU:-120}"
 # 120s 是 LC-2-c 后 x86_64 的实测整轮余量: 40s 会在 glibc 七探针后截断,
 # 60s 会在 LC-2-c 的 coreutils/bash/python3 七程序及后续 `[SCHED] SNAP END`/

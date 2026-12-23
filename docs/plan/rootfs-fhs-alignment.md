@@ -1,6 +1,6 @@
 # 根文件系统 FHS 对齐工程
 
-> 当前情况：FHS 3.0 是 Linux Foundation 托管的用户态目录约定，Edgine 内核不建立也不强制目录树；仓库现状只沿用了部分 Linux 路径（`/lib`、`/lib64`、`/usr/lib`、`/opt`），initramfs 与安装器仍存在明显非 FHS 布局。用户已拍板 RF-2：安装后目标根采用 FHS 3.0，ESP 挂载点定为 `/boot/efi`，`/boot` 保留旧引导路径产物；initramfs 维持最小启动树并显式登记例外。本册据此推进 RF-3..RF-5。
+> 当前情况：FHS 3.0 是 Linux Foundation 托管的用户态目录约定，Edgine 内核不建立也不强制目录树；仓库现状只沿用了部分 Linux 路径（`/lib`、`/lib64`、`/usr/lib`、`/opt`），initramfs 与安装器仍存在明显非 FHS 布局。用户已拍板 RF-2：安装后目标根采用 FHS 3.0，ESP 挂载点定为 `/boot/efi`，`/boot` 保留旧引导路径产物；initramfs 维持最小启动树并显式登记例外。本批已落地 RF-3：测试探针/数据迁入 `/opt/edgine-test/{bin,share}`，最小启动树补齐基础 FHS 目录，`/bin` 只保留生产入口；RF-4、RF-5 待施工。
 
 ## 工程计划 RF: 根文件系统 FHS 对齐
 
@@ -19,7 +19,8 @@
 - **测试载荷与生产布局混在一起**
   - 描述：当前 initramfs 把 `hello.wasm`、`wasi_p3.wasm`、各类兼容性探针与测试标记放在 `/bin`，`/init` 位于根，缺少 `/etc`、`/run`、`/var`、`/usr/bin`、`/usr/share` 等 FHS 常见层次；这不是可持续的发行版根布局。
   - 方案：把“最小启动 initramfs 所需布局”与“完整 FHS 根文件系统目标”分开建模，再决定测试载荷归宿（如 `/opt/edgine-test` 或 `/usr/libexec`）。
-  - 状态：[]
+  - 状态：[X]
+  - 详情：RF-3 已把测试可执行程序迁到 `/opt/edgine-test/bin`，测试数据/标记迁到 `/opt/edgine-test/share`；`/bin` 只保留 `eash`、`install`、`fbterm`、`httpsrv`、`wasmrun` 五个生产入口。`/opt/lc1d`、`/opt/lc2d`、`/usr/bin/python3.13`、`/usr/lib/python3.13` 属于动态链接夹具的既有 FHS 路径，保留原位置作为受控例外。
 
 - **安装器已形成自有目录体系**
   - 描述：`src/user/install/src/wizard/config.rs` 与 `deploy.rs` 在目标根下建立 `cfg/`、`app/`、`data/`、`gui/`、`temp/` 等目录，并部署到 `cfg/boot/kernel.bin`、`app/sys/init`、`app/sys/eash` 等路径，和 FHS 的 `/boot`、`/etc`、`/usr`、`/var` 不一致。
@@ -36,7 +37,8 @@
 - **消除非标准路径与载荷混放**
   - 描述：按定标结果迁移测试载荷、配置目录与安装目标目录；暂不迁移的项必须登记理由和影响面，不能用文档美化代替。
   - 方案：分小批改动 cpio 生成、Makefile 复制规则、init 探针路径、安装器与 QEMU 断言；每批保留旧路径回归或在同批完成全量切换。
-  - 状态：[]
+  - 状态：[~]
+  - 详情：initramfs 侧的 `/bin` 测试载荷清理与基础目录补齐已由 RF-3 完成；安装器 `cfg/app/data/gui/temp` 映射仍待 RF-4。
 
 - **建立可阻断的目录审计**
   - 描述：目录合规不能只靠人工阅读脚本；需要能在宿主侧对 initramfs/安装器生成路径做清单检查，并对文档口径做对账。
@@ -53,7 +55,8 @@
 - **当前偏离项**
   - 描述：根目录 `/init` 属 initramfs 约定而非 FHS 系统布局；`/bin` 混入测试探针与非可执行数据；缺少 `/etc`、`/sbin`、`/run`、`/var`、`/home`、`/root` 等标准顶层目录；`/usr` 仅有 `usr/lib`；安装器使用 `cfg`、`app`、`data`、`gui`、`temp` 自有目录。
   - 方案：作为 RF-1 的输入逐项定标，不在立项阶段直接改码。
-  - 状态：[]
+  - 状态：[~]
+  - 详情：RF-3 已消除 `/bin` 测试载荷混放并补入 `/run`、`/var`、`/var/log`、`/var/tmp`、`/usr/share`、`/opt/edgine-test/{bin,share}`；`/init`、`/sbin`、`/home`、`/root` 与安装器自有目录仍按 RF-1/RF-4 口径继续盘点或登记例外。
 
 ### 方案
 
@@ -88,7 +91,8 @@
 - **RF-3：清理 `/bin` 测试载荷并补齐目标目录**
   - 描述：按 RF-2 结论迁移探针/数据文件，决定是否补 `/etc`、`/run`、`/var`、`/usr/bin`、`/usr/share` 等目录；同步 `Makefile`、cpio、init 探针路径与 QEMU 门禁。
   - 方案：小批提交，保留 fail-closed 断言；每批跑相关 QEMU 与宿主测试。
-  - 状态：[]
+  - 状态：[X]
+  - 详情：cpio 布局新增 `run`、`var`、`var/log`、`var/tmp`、`usr/share`、`opt/edgine-test/{bin,share}` 目录条目；测试探针/数据/标记路径同步到 `Makefile`、QEMU/UEFI/init 门禁与宿主契约测试；WASM P3 夹具内嵌路径同步并重生成 fixture；cpio 自测钉住新增目录与 `/bin` 生产白名单（仅 eash/install/fbterm/httpsrv/wasmrun）。
 
 - **RF-4：处理安装器 `cfg/app/data/gui/temp` 体系**
   - 描述：若选 FHS，映射为 `/etc`、`/usr`、`/var`、`/boot` 等并提供迁移/兼容期；若保留自有体系，明确记录例外并修正文档“完全一致”表述。

@@ -10,7 +10,7 @@
 #       点亮 `wasm_userspace` feature 只为拿到 `[MM]` 的 mmap 用户 VA 诊断行.
 #       本腿与 K-07b 载体腿同形 (真构建 + 真启动 + 断言里程碑), 消费 P1 的
 #       `[WASMI]` 探针与既有 `[WASM]` 探针两条:
-#         1. `init from /bin/init-test` —— PID 1 由 rdinit 选中 (探针载荷来自 cpio);
+#         1. `init from /opt/edgine-test/bin/init-test` —— PID 1 由 rdinit 选中 (探针载荷来自 cpio);
 #         2. `hello from wasmi` —— 模块 fd_write 经 wasmrun host 层翻译到 write
 #            syscall, stdio 直达串口 (wasmi 真在用户态解释执行);
 #         3. `[WASMI] exit=0` —— 模块正常结束 (proc_exit(0)), 父进程收割退出码 0.
@@ -35,7 +35,7 @@
 # ============================================================================
 
 set -uo pipefail
-# G6 丙: init 探针门控 — 测试腿显式要求打包注入 /bin/selftest 标记;
+# G6 丙: init 探针门控 — 测试腿显式要求打包注入 /opt/edgine-test/share/selftest 标记;
 # 出货构建路径不带该变量, 生产启动不跑探针 (docs/plan/kernel-selftest-gating.md).
 export SELFTEST_PAYLOAD=1
 
@@ -105,7 +105,7 @@ boot_and_check() {
         -serial "file:$log" -display none -no-reboot >/dev/null 2>&1 &
     local qpid=$!
 
-    local marker_carrier="init from /bin/init-test"
+    local marker_carrier="init from /opt/edgine-test/bin/init-test"
     local marker_stdio="hello from wasmi"
     local marker_exit="\[WASMI\] exit=0"
     local marker_floor="\[MM\] user_va_lower_bound=0x"
