@@ -116,6 +116,20 @@ fn initramfs_layout_locks_fhs_and_test_namespace() {
     ] {
         assert!(cpio.contains(needle), "cpio 布局缺 FHS 锁定项: {needle}");
     }
+
+    for needle in [
+        "PRODUCTION_DIRS",
+        "PRODUCTION_FILES",
+        "INSTALL_MEDIA_LAYOUT",
+        "--install-media",
+        "boot/esp/EFI/Linux/edgine.efi",
+    ] {
+        assert!(
+            cpio.contains(needle),
+            "cpio 缺少生产/安装介质门控项: {needle}"
+        );
+    }
+
     for forbidden in [
         "(\"bin/init-test\"",
         "(\"bin/selftest\"",
@@ -183,12 +197,14 @@ fn installer_uses_fhs_target_layout() {
         "hostname/fstab 必须写入 /mnt/etc"
     );
     assert!(
-        config.contains("/tmp      ramfs") && config.contains("/boot/efi vfat"),
-        "fstab 必须把 /temp 迁到 /tmp 并列出 /boot/efi"
+        config.contains("/tmp      ramfs")
+            && config.contains("/boot/efi vfat")
+            && config.contains("LABEL=EDGINE_ESP /boot/efi"),
+        "fstab 必须把 /temp 迁到 /tmp、列出 /boot/efi 并使用真实 FAT 卷标"
     );
     assert!(
-        !config.contains("/temp   ramfs"),
-        "fstab 仍含旧 /temp 挂载点"
+        !config.contains("/temp   ramfs") && !config.contains("none    /boot/efi"),
+        "fstab 仍含旧 /temp 挂载点或 /boot/efi none 占位"
     );
 
     assert!(
@@ -239,8 +255,8 @@ fn explain_docs_match_fhs_layout() {
 
     let guide = read(GUIDE_BOOT);
     assert!(
-        guide.contains("fstab 写入 `/boot/efi`")
-            && guide.contains("实际 ESP 分区内容写入仍待安装器存储栈与 UB-5b 接线"),
+        guide.contains("fstab 的 `/boot/efi` 行使用 `LABEL=EDGINE_ESP`")
+            && guide.contains("make install-media` 生成带 `/boot/kernel.bin` 与 `/boot/esp`"),
         "guide-hardware-boot 未同步安装器 FHS/ESP 边界"
     );
     assert!(

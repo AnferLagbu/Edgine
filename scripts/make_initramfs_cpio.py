@@ -406,16 +406,59 @@ def iter_entries(blob: bytes) -> list[tuple[str, int, bytes]]:
     return entries
 
 
+# 生产 initramfs 最小启动树: 只收录 FHS 最小目录骨架与五个生产入口 + PID 1.
+# 其余 ARCHIVE_LAYOUT 条目全部属于动态链接/兼容性/功能自测载荷, 只能随
+# `--selftest-payload` 打包; 生产镜像不再把 /opt/lc*、Python stdlib、/lib*
+# 夹具或 /etc/ld.so.cache 当成"常驻例外".
+PRODUCTION_DIRS = frozenset({
+    ".", "bin", "dev", "etc", "lib", "lib64", "opt", "run", "usr", "usr/bin",
+    "usr/lib", "usr/share", "var", "var/log", "var/tmp",
+})
+PRODUCTION_FILES = frozenset({
+    "init", "bin/eash", "bin/install", "bin/fbterm", "bin/httpsrv", "bin/wasmrun",
+})
+
+# 安装介质额外载荷: /boot/esp 是安装器写 ESP 的唯一源树 (与 make_uefi_disk.py
+# 的 boot_manifest 文件路径同源), /boot/kernel.bin 供 deploy 部署目标根 /boot.
+INSTALL_MEDIA_LAYOUT: tuple[tuple[str, str, str], ...] = (
+    ("boot", "dir", ""),
+    ("boot/esp", "dir", ""),
+    ("boot/esp/EFI", "dir", ""),
+    ("boot/esp/EFI/BOOT", "dir", ""),
+    ("boot/esp/EFI/Linux", "dir", ""),
+    ("boot/esp/loader", "dir", ""),
+    ("boot/esp/loader/entries", "dir", ""),
+    ("boot/kernel.bin", "file", "boot/kernel.bin"),
+    ("boot/esp/EFI/Linux/edgine.efi", "file", "boot/esp/EFI/Linux/edgine.efi"),
+    ("boot/esp/loader/entries/edgine.conf", "file", "boot/esp/loader/entries/edgine.conf"),
+)
+
+
+def install_media_entries(arch: str) -> list[tuple[str, str, str]]:
+    """按架构返回安装介质额外条目 (含 fallback EFI 程序)."""
+    if arch == "x86_64":
+        boot_path = "boot/esp/EFI/BOOT/BOOTX64.EFI"
+    elif arch == "aarch64":
+        boot_path = "boot/esp/EFI/BOOT/BOOTAA64.EFI"
+    else:
+        raise ValueError(f"unsupported arch: {arch}")
+    return [*INSTALL_MEDIA_LAYOUT, (boot_path, "file", boot_path)]
+
+
 def collect_entries(
-    src_dir: Path, arch: str = "x86_64", selftest_payload: bool = False
+    src_dir: Path,
+    arch: str = "x86_64",
+    selftest_payload: bool = False,
+    install_media: bool = False,
 ) -> list[tuple[str, int, bytes]]:
     """按固定布局读产物; `init.bin` 缺失即报错, 其余缺失即跳过.
 
-    `selftest_payload=True` 时追加零字节标记 `opt/edgine-test/share/selftest` —— init 以它的存在
-    作为"交棒给 init-test / 跑全部启动期探针"的全局开关
-    (docs/plan/kernel-selftest-gating.md G6 丙、docs/plan/init-test-split.md)。
-    `opt/edgine-test/bin/init-test` 只在 `selftest_payload=True` 时收录, 生产镜像不带测试二进制.
-    标记刻意不做成源文件: 是否注入只由打包命令决定, 默认 `make` 永远不会带上它.
+    `selftest_payload=True` 收录所有测试/动态链接夹具并追加零字节标记
+    `opt/edgine-test/share/selftest`; 默认生产打包只收录最小启动树
+    (`PRODUCTION_DIRS` + `PRODUCTION_FILES`), 不把测试载荷带进产品镜像.
+    `install_media=True` 额外要求并打包 `/boot/kernel.bin` 与 `/boot/esp`
+    标准 ESP 文件树, 供安装器实际写入目标 ESP. 标记刻意不做成源文件:
+    是否注入只由打包命令决定, 默认 `make` 永远不会带上它.
     """
     entries: list[tuple[str, int, bytes]] = []
     skipped: list[str] = []
@@ -429,21 +472,35 @@ def collect_entries(
         | {f"lib64/{name}" for name in LC2D_GLIBC_DEFAULT_LIBS}
         | {f"lib64/{name}" for name in LC2C_GLIBC_EXTRA_LIBS},
     }
-    for name, kind, src in ARCHIVE_LAYOUT:
+    layout: list[tuple[str, str, str]] = list(ARCHIVE_LAYOUT)
+    if install_media:
+        layout.extend(install_media_entries(arch))
+    for name, kind, src in layout:
         if name in other_arch_paths.get(arch, set()):
             continue
-        # 测试 init 是载荷专属条目: 源产物虽恒构建, 默认打包必须跳过它.
-        if name == "opt/edgine-test/bin/init-test" and not selftest_payload:
-            continue
+        if not selftest_payload:
+            if kind == "dir" and name not in PRODUCTION_DIRS and not install_media:
+                continue
+            if kind == "file" and name not in PRODUCTION_FILES and not install_media:
+                continue
+            if install_media and kind == "file" and not name.startswith("boot/"):
+                if name not in PRODUCTION_FILES:
+                    continue
+            if install_media and kind == "dir" and not name.startswith("boot/"):
+                if name not in PRODUCTION_DIRS:
+                    continue
         if kind == "dir":
             entries.append((name, S_IFDIR | PERM_DIR, b""))
             continue
         path = src_dir / src
+        required_install = install_media and name.startswith("boot/")
         if not path.is_file():
             if src == REQUIRED_SRC:
                 raise FileNotFoundError(
                     f"必需产物缺失: {path} (先运行 `make ARCH=<arch> user` 生成用户态 ELF)"
                 )
+            if required_install:
+                raise FileNotFoundError(f"安装介质必需载荷缺失: {path}")
             skipped.append(name)
             continue
         entries.append((name, S_IFREG | PERM_EXEC, path.read_bytes()))
@@ -455,10 +512,14 @@ def collect_entries(
 
 
 def write_cpio(
-    src_dir: Path, out_path: Path, arch: str = "x86_64", selftest_payload: bool = False
+    src_dir: Path,
+    out_path: Path,
+    arch: str = "x86_64",
+    selftest_payload: bool = False,
+    install_media: bool = False,
 ) -> int:
     """生成归档并落盘, 返回写出的条目数."""
-    blob = build_archive(collect_entries(src_dir, arch, selftest_payload))
+    blob = build_archive(collect_entries(src_dir, arch, selftest_payload, install_media))
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_bytes(blob)
     print(f"[cpio] 写出 {out_path}: {len(blob)} 字节 (源目录 {src_dir})")
@@ -526,12 +587,17 @@ def self_test() -> int:
             "var/log",
             "var/tmp",
             "opt",
-            "opt/edgine-test",
-            "opt/edgine-test/bin",
-            "opt/edgine-test/share",
             "usr/share",
         ):
             check(d in names, f"最小启动树缺少 FHS 目录条目: {d}")
+        check(
+            "opt/edgine-test" not in names
+            and "opt/lc1d" not in names
+            and "opt/lc2d" not in names
+            and "usr/bin/python3.13" not in names
+            and "etc/ld.so.cache" not in names,
+            "生产打包仍包含测试/动态链接夹具条目",
+        )
         layout_bin = {n for n, _, _ in ARCHIVE_LAYOUT if n.startswith("bin/")}
         check(
             layout_bin
@@ -547,8 +613,13 @@ def self_test() -> int:
         )
         test_names = [n for n, _, _ in collect_entries(empty, selftest_payload=True)]
         check(
-            "opt/edgine-test/bin/init-test" in test_names and "opt/edgine-test/share/selftest" in test_names,
-            "测试打包收录 init-test 与 selftest 标记",
+            "opt/edgine-test/bin/init-test" in test_names
+            and "opt/edgine-test/share/selftest" in test_names
+            and "opt/edgine-test" in test_names
+            and "opt/lc1d" in test_names
+            and "opt/lc2d" in test_names
+            and "usr/lib/python3.13" in test_names,
+            "测试打包收录完整夹具与 selftest 标记",
         )
         rt = dict((n, d) for n, _, d in iter_entries(build_archive(collect_entries(empty))))
         check(rt.get("init") == b"\x7fELF init", "产物字节经归档写-读往返一致")
@@ -570,7 +641,12 @@ def main(argv: list[str]) -> int:
     parser.add_argument(
         "--selftest-payload",
         action="store_true",
-        help="注入 init 自测标记 opt/edgine-test/share/selftest (默认不注入; 仅测试打包使用)",
+        help="收录全部测试夹具并注入 opt/edgine-test/share/selftest (仅测试打包使用)",
+    )
+    parser.add_argument(
+        "--install-media",
+        action="store_true",
+        help="打包安装介质: 额外要求 /boot/kernel.bin 与 /boot/esp 标准 ESP 源树",
     )
     args = parser.parse_args(argv)
 
@@ -580,7 +656,7 @@ def main(argv: list[str]) -> int:
     src_dir = Path(args.src) if args.src else PROJECT_ROOT / "other/build" / args.arch / "user"
     out_path = Path(args.out) if args.out else src_dir / "initramfs.cpio"
     try:
-        write_cpio(src_dir, out_path, args.arch, args.selftest_payload)
+        write_cpio(src_dir, out_path, args.arch, args.selftest_payload, args.install_media)
     except FileNotFoundError as e:
         print(f"[cpio] 错误: {e}", file=sys.stderr)
         return 1

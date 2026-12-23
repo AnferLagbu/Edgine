@@ -163,7 +163,7 @@ for arch in $ARCH_LIST; do
         FAILED=$((FAILED + 1))
         continue
     fi
-    if ! python3 scripts/make_initramfs_cpio.py --arch "$arch" --src "$local_src" \
+    if ! python3 scripts/make_initramfs_cpio.py --arch "$arch" --selftest-payload --src "$local_src" \
         --out "other/build/${arch}/user/reboottest.cpio"; then
         err "[$arch] 专用 cpio 打包失败"
         FAILED=$((FAILED + 1))

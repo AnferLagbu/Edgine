@@ -1,6 +1,6 @@
 # UEFI 原生引导与统一启动标准工程
 
-> 当前情况：已按用户拍板的 A 方案（EFI stub + UKI 直接启动）落地双架构原生 UEFI stub、UKI 打包、GPT/ESP 磁盘镜像与 OVMF/AAVMF 双架构门禁；旧 x86_64 BIOS/GRUB2 Multiboot2 ISO、OVMF+GRUB2 UEFI 与 aarch64 QEMU `-kernel`/U-Boot extlinux 路径按用户裁定长期保留兼容。安装器写 ESP 与真机平台 DTB 发现仍未完成，登记在 UB-5 余项与已知边界中。
+> 当前情况：已按用户拍板的 A 方案（EFI stub + UKI 直接启动）落地双架构原生 UEFI stub、UKI 打包、GPT/ESP 磁盘镜像与 OVMF/AAVMF 双架构门禁；旧 x86_64 BIOS/GRUB2 Multiboot2 ISO、OVMF+GRUB2 UEFI 与 aarch64 QEMU `-kernel`/U-Boot extlinux 路径按用户裁定长期保留兼容。安装器写 ESP 已由 UB-5b 接入存储栈（GPT/FAT32/UKI/BLS 与 `LABEL=EDGINE_ESP` fstab）；真机平台 DTB 发现仍未完成，登记在 aarch64 边界中。
 
 ## 工程计划 UB: UEFI 原生引导与统一启动标准
 
@@ -24,7 +24,7 @@
 - **没有统一的磁盘启动布局**
   - 描述：现有介质是 ISO（GRUB2 multiboot2）和 x86_64 开发用 4 MB `stage1.asm` MBR 直启镜像；没有标准 ESP、GPT 分区类型、UKI/BLS 目录或 `/boot` 布局。安装器仍使用自有部署路径。
   - 方案：在 UB-2 定义 UEFI 磁盘布局与文件命名，采用标准 GPT/ESP、统一内核镜像或 BLS 启动项；与 FHS RF 的 `/boot` 边界对齐，目录迁移由 RF-4 单独负责。
-  - 状态：[X]（`make uefi-disk` 已生成标准 GPT/ESP 镜像并含 UKI/BLS 文件；FHS 目标根目录已由 RF-4 落地，实际 ESP 分区写入待安装器存储栈/UB-5b）
+  - 状态：[X]（`make uefi-disk` 已生成标准 GPT/ESP 镜像并含 UKI/BLS 文件；FHS 目标根目录已由 RF-4 落地；UB-5b 已实现安装目标盘 GPT 分区与 FAT32 ESP 内容写入）
 
 ### 目标
 
@@ -41,7 +41,7 @@
 - **可安装、可审计的标准启动布局**
   - 描述：安装介质和目标根具备标准可识别的启动分区与文件路径，宿主审计和 QEMU 门禁不依赖人工看日志。
   - 方案：UB-5/UB-6 把 ESP/GPT/UKI/BLS 文件清单、启动标记、失败回退与 QEMU 双架构 UEFI 腿接入现有门禁；不破坏现有 BIOS/ISO 回归路径。
-  - 状态：[~]（GPT/ESP/UKI/BLS 镜像生成与双架构门禁已落地；安装器写 ESP 接线未完成）
+  - 状态：[~]（GPT/ESP/UKI/BLS 镜像生成与双架构门禁已落地；安装器写 ESP 已由 UB-5b 接到 GPT/FAT32 存储栈）
 
 ### 现状
 
@@ -51,7 +51,7 @@
   - 状态：[X]
 
 - **当前未覆盖项**
-  - 描述：已覆盖 x86_64/aarch64 EFI stub/UKI、BLS 条目、GPT/ESP 镜像生成与 OVMF/AAVMF 双架构门禁；仍缺安装器写 ESP、aarch64 真机平台 DTB 来源策略与 Secure Boot/签名/TPM。
+  - 描述：已覆盖 x86_64/aarch64 EFI stub/UKI、BLS 条目、GPT/ESP 镜像生成与 OVMF/AAVMF 双架构门禁；安装器写 ESP 已接线；仍缺 aarch64 真机平台 DTB 来源策略与 Secure Boot/签名/TPM。
   - 方案：剩余项在 UB-5 与后续安装器/安全启动工程登记，不在首版扩大范围。
   - 状态：[~]
 
@@ -105,7 +105,7 @@
 - **UB-5：标准镜像布局与安装器接线**
   - 描述：按 UB-2 结论生成 GPT/ESP 磁盘镜像与 UKI/BLS 文件，接入安装器部署和 FHS `/boot`/ESP 路径约定；保留 BIOS/UEFI+GRUB2 旧路径作为长期兼容。
   - 方案：宿主镜像打包脚本或构建器生成标准 ESP 树和 manifest；安装器同一计划应用到磁盘；宿主审计锁定文件路径、分区类型与负例。
-  - 状态：[~]（`make uki/esp/uefi-disk` + `scripts/make_uefi_disk.py` 已生成标准 GPT/ESP 与 UKI/BLS，并导出 `<image>.manifest.json`（`boot_manifest`: 磁盘/ESP 文件清单 + `/boot/efi` 映射）；宿主契约锁已加。RF-4 已将安装器目标根与 fstab `/boot/efi` 行迁到 FHS；实际 ESP 分区内容写入待安装器存储栈与 UB-5b）
+  - 状态：[X]（`make uki/esp/uefi-disk` 与 `boot_manifest` 已落地；RF-4 已迁安装器目标根；UB-5b 在 `src/kernel/functions/sgeg/storage/esp.rs` 实现保护 MBR/主备份 GPT/ANTX + FAT32 ESP 安全写入，`disk_partition`/`fat_format`/`disk_format`/`boot_install` 接通真实块设备；安装介质由 `make install-media` 打包 `/boot/kernel.bin` 与 `/boot/esp`；fstab 写 `LABEL=EDGINE_ESP`。无 GPT 的 x86_64 旧盘仍走 privileged BIOS/MBR 路径；完整安装器 QEMU 端到端安装流程未纳入本工程门禁）
 
 - **UB-6：双架构 UEFI 门禁、文档与收口**
   - 描述：`ci/audit.sh full`、`make test-host`、双架构 QEMU 与 FHS/安装器联动全部通过；更新 `docs/explain/` 现状文档和启动/回退说明。

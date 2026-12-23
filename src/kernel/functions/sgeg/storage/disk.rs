@@ -17,6 +17,8 @@
 //!
 //! ## 不允许简化: 即使 sgeg 私有, 仍走 functions 业务 + 鉴权 + 校验三段式.
 
+use crate::functions::fs::egfs::adapter::egfs_service::get_egfs;
+use crate::functions::sgeg::storage::esp;
 use crate::privileged::driver::block as blk;
 use crate::privileged::sgeg;
 use crate::privileged::syscall::Errno;
@@ -117,8 +119,8 @@ pub fn disk_info(disk_id: u32, info_ptr: u64) -> Result<(), Errno> {
 /// # Errors
 /// 当指针无效时返回 `Errno::Efault`; 当 `disk_id` 超出 u8 范围时返回
 /// `Errno::Einval`; 当当前身份缺少 storage 域写能力时返回
-/// `Errno::Eacces`; 当设备不存在时返回 `Errno::Enoent`; 当前实现为占位,
-/// 始终返回 `Errno::Enosys`.
+/// `Errno::Eacces`; 当设备不存在时返回 `Errno::Enoent`; 布局非法时返回
+/// `Errno::Einval`; EGFS 格式化失败返回 `Errno::Eio`.
 pub fn disk_format(disk_id: u32, fstype_ptr: u64) -> Result<(), Errno> {
     if fstype_ptr == 0 {
         return Err(Errno::Efault);
@@ -136,10 +138,13 @@ pub fn disk_format(disk_id: u32, fstype_ptr: u64) -> Result<(), Errno> {
     if !blk::hdd_is_present(id) {
         return Err(Errno::Enoent);
     }
-    // 委托 privileged: 走 sys_disk_format 内置实现 (ATA/NVMe 各驱动的格式化路径).
-    // 实际格式化在 privileged::syscall::mod::sys_disk_format 已有完整逻辑.
-    // functions 层仅校验 + 鉴权, 真实 IO 委派.
-    Err(Errno::Enosys) // 临时占位: 详细实现后续由 privileged storage 子模块接管
+    let layout = esp::plan_layout(blk::hdd_total_sectors(id))?;
+    let start = u32::try_from(layout.egfs_start).map_err(|_| Errno::Einval)?;
+    if get_egfs().format_install_drive(id, start, layout.egfs_sectors) {
+        Ok(())
+    } else {
+        Err(Errno::Eio)
+    }
 }
 
 /// 块设备分区表写入.
@@ -148,7 +153,7 @@ pub fn disk_format(disk_id: u32, fstype_ptr: u64) -> Result<(), Errno> {
 /// 当 `total_sectors` 为 0 或超过 `u32::MAX` 时返回 `Errno::Einval`;
 /// 当 `disk_id` 超出 u8 范围时返回 `Errno::Einval`;
 /// 当当前身份缺少 storage 域写能力时返回 `Errno::Eacces`;
-/// 当设备不存在时返回 `Errno::Enoent`; 当前实现为占位, 始终返回 `Errno::Enosys`.
+/// 当设备不存在时返回 `Errno::Enoent`; 块设备写失败返回 `Errno::Eio`.
 pub fn disk_partition(disk_id: u32, total_sectors: u64) -> Result<(), Errno> {
     if total_sectors == 0 || total_sectors > u64::from(u32::MAX) {
         return Err(Errno::Einval);
@@ -162,9 +167,11 @@ pub fn disk_partition(disk_id: u32, total_sectors: u64) -> Result<(), Errno> {
     if !blk::hdd_is_present(id) {
         return Err(Errno::Enoent);
     }
-    let _ = id;
-    let _ = total_sectors;
-    Err(Errno::Enosys)
+    if total_sectors > blk::hdd_total_sectors(id) {
+        return Err(Errno::Einval);
+    }
+    esp::write_gpt(id, total_sectors)?;
+    Ok(())
 }
 
 /// FAT 格式化.
@@ -172,7 +179,8 @@ pub fn disk_partition(disk_id: u32, total_sectors: u64) -> Result<(), Errno> {
 /// # Errors
 /// 当 `disk_id` 超出 u8 范围时返回 `Errno::Einval`;
 /// 当当前身份缺少 storage 域写能力时返回 `Errno::Eacces`;
-/// 当设备不存在时返回 `Errno::Enoent`; 当前实现为占位, 始终返回 `Errno::Enosys`.
+/// 当设备不存在返回 `Errno::Enoent`; 容量不足返回 `Errno::Einval`;
+/// 块设备写失败返回 `Errno::Eio`.
 pub fn fat_format(disk_id: u32) -> Result<(), Errno> {
     let pwm = sgeg::api::pwm_get_current();
     if !sgeg::api::pwm_has_capability(pwm, PWM_DOMAIN_STORAGE, 1) {
@@ -180,22 +188,42 @@ pub fn fat_format(disk_id: u32) -> Result<(), Errno> {
     }
     // 有意窄化: 资源类型转换, u8 块设备 ID 范围 0-255
     let id = u8::try_from(disk_id).map_err(|_| Errno::Einval)?;
-    if !blk::hdd_is_present(id) {
-        return Err(Errno::Enoent);
-    }
-    let _ = id;
-    Err(Errno::Enosys)
+    esp::format_empty_esp(id)?;
+    Ok(())
 }
 
-/// `boot_install(disk_id)` 策略 — 引导安装 (T2 批 5 自 privileged 回退层迁移)
+/// `boot_install(disk_id)` 策略 — 引导安装.
 ///
-/// 委托 privileged 机制 `sys_boot_install` (磁盘扇区写 + stage1/内核拷贝,
-/// unsafe 机制库). 仅 x86_64 生产构建实装; 其余构建配置 (`kernel_test` /
-/// aarch64) 返回 ENOSYS (与原 privileged cfg 门控语义一致).
-#[cfg(all(not(feature = "kernel_test"), target_arch = "x86_64"))]
+/// GPT 磁盘走标准 ESP 写入: 从安装介质的 `/boot/esp` 读取 UKI 与 BLS,
+/// 重写 FAT32 ESP, 不动 GPT/保护 MBR; 无 GPT 的旧 x86_64 磁盘继续走
+/// privileged 的 BIOS/MBR stage1 兼容路径. aarch64 无旧路径, 返回 ENOSYS.
+#[cfg(not(feature = "kernel_test"))]
 #[must_use]
 pub fn boot_install_syscall(disk_id: u32) -> i64 {
-    crate::privileged::syscall::sys_boot_install(disk_id)
+    let pwm = sgeg::api::pwm_get_current();
+    if !sgeg::api::pwm_has_capability(pwm, PWM_DOMAIN_STORAGE, 1) {
+        return Errno::Eacces.as_ret();
+    }
+    let Ok(id) = u8::try_from(disk_id) else {
+        return Errno::Einval.as_ret();
+    };
+    if !blk::hdd_is_present(id) {
+        return Errno::Enoent.as_ret();
+    }
+    if esp::is_gpt(id) {
+        return match esp::install_esp_from_root(id, pwm) {
+            Ok(()) => 0,
+            Err(e) => e.as_ret(),
+        };
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        crate::privileged::syscall::sys_boot_install(disk_id)
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        Errno::Enosys.as_ret()
+    }
 }
 
 /// `boot_install` 非实装路径 (`kernel_test` 主机维度) — ENOSYS

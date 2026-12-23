@@ -71,7 +71,8 @@ FUNCTIONS_WHITELIST = [
 #   driver/net/mod.rs net_functions_probe 复合探测槽注册 (裸机 PCI/MMIO 枚举)
 #   virtio/mod.rs     virtio_net_registration 随唯一消费者同门控 (§5 F9 死代码防线)
 #   fs/io.rs          (档 B 已删 fd 0 键盘旁路, 对应 x86_64 门控随之消失, 登记同步移除)
-#   sgeg/storage/disk.rs + syscall/dispatch.rs  引导安装 (磁盘扇区写) 仅 x86_64 生产实装
+#   sgeg/storage/disk.rs  引导安装 (真实块设备 GPT/FAT32 ESP 写入) 双架构生产实装;
+#                     kernel_test 环境无真实块设备, 保留 `not(kernel_test)` 单端门控
 #   net/dhcpv6/mod.rs driver 门控镜像 privileged `net::init` 的 `not(kernel_test)`
 #                     (driver 依赖 `init::dhcpv6::Dhcpv6PollCtx`, 仅 privileged init
 #                     编译时可用); 且白名单文件 smoltcp_impl.rs 的 dhcpv6_state()
@@ -103,14 +104,8 @@ FUNCTIONS_WHITELIST_GATES = {
     ('src/kernel/functions/driver/virtio/mod.rs',
      '#[cfg(not(feature = "kernel_test"))]'): 1,
     ('src/kernel/functions/sgeg/storage/disk.rs',
-     '#[cfg(all(not(feature = "kernel_test"), target_arch = "x86_64"))]'): 1,
+     '#[cfg(not(feature = "kernel_test"))]'): 1,
     ('src/kernel/functions/sgeg/storage/disk.rs',
-     '#[cfg(feature = "kernel_test")]'): 1,
-    ('src/kernel/functions/syscall/dispatch/sgeg.rs',
-     '#[cfg(any(feature = "kernel_test", target_arch = "x86_64"))]'): 1,
-    ('src/kernel/functions/syscall/dispatch/sgeg.rs',
-     '#[cfg(all(not(feature = "kernel_test"), target_arch = "x86_64"))]'): 1,
-    ('src/kernel/functions/syscall/dispatch/sgeg.rs',
      '#[cfg(feature = "kernel_test")]'): 1,
     ('src/kernel/functions/net/dhcpv6/mod.rs',
      '#[cfg(not(feature = "kernel_test"))]'): 1,

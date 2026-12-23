@@ -95,7 +95,7 @@ pub fn fstab() {
         println("  [WARN] Failed to create fstab");
         return;
     }
-    let content = b"# Edgine Filesystem Configuration\n# Format: source mountpoint type options\n\nnone    /dev      devfs   defaults\nnone    /proc     procfs  defaults\nnone    /tmp      ramfs   defaults,size=64M\nnone    /boot/efi vfat    defaults 0 0\n";
+    let content = b"# Edgine Filesystem Configuration\n# Format: source mountpoint type options\n\nnone    /dev      devfs   defaults\nnone    /proc     procfs  defaults\nnone    /tmp      ramfs   defaults,size=64M\nLABEL=EDGINE_ESP /boot/efi vfat defaults 0 0\n";
     let _ = sys::fs_write(fd, content);
     let _ = sys::fs_close(fd);
     println("  [OK] fstab created");

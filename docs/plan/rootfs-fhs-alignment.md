@@ -1,6 +1,6 @@
 # 根文件系统 FHS 对齐工程
 
-> 当前情况：FHS 3.0 是 Linux Foundation 托管的用户态目录约定，Edgine 内核不建立也不强制目录树；用户已拍板 RF-2：安装后目标根采用 FHS 3.0，ESP 挂载点定为 `/boot/efi`，`/boot` 保留旧引导路径产物；initramfs 维持最小启动树并显式登记例外。RF-1..RF-5 已落地：RF-3 把测试探针/数据迁入 `/opt/edgine-test/{bin,share}`，`/bin` 只保留生产入口；RF-4 把安装器目标根、部署路径与 fstab 迁到 FHS 3.0；RF-5 用宿主契约测试锁定目录清单、旧路径禁止项与文档口径。实际 ESP 分区内容写入仍属 UB-5b 边界。
+> 当前情况：FHS 3.0 是 Linux Foundation 托管的用户态目录约定，Edgine 内核不建立也不强制目录树；用户已拍板 RF-2：安装后目标根采用 FHS 3.0，ESP 挂载点定为 `/boot/efi`，`/boot` 保留旧引导路径产物；initramfs 维持最小启动树，测试夹具只在自测打包出现。RF-1..RF-5 已落地：RF-3 把测试探针/数据迁入 `/opt/edgine-test/{bin,share}`，`/bin` 只保留生产入口；RF-4 把安装器目标根、部署路径与 fstab 迁到 FHS 3.0；RF-5 用宿主契约测试锁定目录清单、旧路径禁止项与文档口径。UB-5b 已把 GPT/FAT32 ESP 写入与 fstab `LABEL=EDGINE_ESP` 接入安装器存储栈，`make install-media` 携带 `/boot/esp` 源树；剩余只保留 `/init` 作为 initramfs PID 1 约定。
 
 ## 工程计划 RF: 根文件系统 FHS 对齐
 
@@ -20,7 +20,7 @@
   - 描述：当前 initramfs 把 `hello.wasm`、`wasi_p3.wasm`、各类兼容性探针与测试标记放在 `/bin`，`/init` 位于根，缺少 `/etc`、`/run`、`/var`、`/usr/bin`、`/usr/share` 等 FHS 常见层次；这不是可持续的发行版根布局。
   - 方案：把“最小启动 initramfs 所需布局”与“完整 FHS 根文件系统目标”分开建模，再决定测试载荷归宿（如 `/opt/edgine-test` 或 `/usr/libexec`）。
   - 状态：[X]
-  - 详情：RF-3 已把测试可执行程序迁到 `/opt/edgine-test/bin`，测试数据/标记迁到 `/opt/edgine-test/share`；`/bin` 只保留 `eash`、`install`、`fbterm`、`httpsrv`、`wasmrun` 五个生产入口。`/opt/lc1d`、`/opt/lc2d`、`/usr/bin/python3.13`、`/usr/lib/python3.13` 属于动态链接夹具的既有 FHS 路径，保留原位置作为受控例外。
+  - 详情：RF-3 已把测试可执行程序迁到 `/opt/edgine-test/bin`，测试数据/标记迁到 `/opt/edgine-test/share`；`/bin` 只保留 `eash`、`install`、`fbterm`、`httpsrv`、`wasmrun` 五个生产入口。`/opt/lc1d`、`/opt/lc2d`、`/usr/bin/python3.13`、`/usr/lib/python3.13` 及 `/lib*` 共享库夹具只在 `--selftest-payload` 时打包，默认生产 initramfs 不包含这些路径。
 
 - **安装器已形成自有目录体系**
   - 描述：`src/user/install/src/wizard/config.rs` 与 `deploy.rs` 在目标根下建立 `cfg/`、`app/`、`data/`、`gui/`、`temp/` 等目录，并部署到 `cfg/boot/kernel.bin`、`app/sys/init`、`app/sys/eash` 等路径，和 FHS 的 `/boot`、`/etc`、`/usr`、`/var` 不一致。
@@ -58,7 +58,7 @@
   - 描述：根目录 `/init` 属 initramfs 约定而非 FHS 系统布局；`/bin` 混入测试探针与非可执行数据；缺少 `/etc`、`/sbin`、`/run`、`/var`、`/home`、`/root` 等标准顶层目录；`/usr` 仅有 `usr/lib`；安装器使用 `cfg`、`app`、`data`、`gui`、`temp` 自有目录。
   - 方案：作为 RF-1 的输入逐项定标，不在立项阶段直接改码。
   - 状态：[X]
-  - 详情：RF-1 已冻结清单与差异表；RF-3 消除 `/bin` 测试载荷混放并补入 `/run`、`/var`、`/var/log`、`/var/tmp`、`/usr/share`、`/opt/edgine-test/{bin,share}`；RF-4 消除安装器 `cfg/app/data/gui/temp` 偏离。剩余 `/init`、`/opt/edgine-test`、`/opt/lc1d`、`/opt/lc2d`、`/usr/{bin,lib}/python3.13` 与最小启动树缺席的完整系统目录均登记为显式例外。
+  - 详情：RF-1 已冻结清单与差异表；RF-3 消除 `/bin` 测试载荷混放并补入 `/run`、`/var`、`/var/log`、`/var/tmp`、`/usr/share`、`/opt/edgine-test/{bin,share}`；RF-4 消除安装器 `cfg/app/data/gui/temp` 偏离。生产打包只保留最小启动树（15 个目录、6 个文件），测试夹具全部受 `--selftest-payload` 门控；唯一保留的启动约定例外是 `/init` 与最小启动树省略安装后系统目录。
 
 ### 方案
 
@@ -66,12 +66,12 @@
   - 描述：先冻结当前 initramfs 与安装器的完整目录清单，避免边改边丢基线；随后按“不影响启动兼容性的低风险项 → 影响脚本/探针的迁移项 → 安装器体系决策”排序。
   - 方案：RF-1 产出现状表与差异表；RF-2 定义目标目录归属；RF-3 以后逐项施工并跑七门槛。
   - 状态：[X]
-  - 详情：本工程与 LC 线分开记账；按 DECISION-002，RF-1..RF-5 在 LC 线全部收口后启动，现已按序完成；实际 ESP 分区内容写入留给安装器存储栈与 UB-5b。
+  - 详情：本工程与 LC 线分开记账；按 DECISION-002，RF-1..RF-5 在 LC 线全部收口后启动，现已按序完成；ESP 分区写入、EGFS 格式化与 fstab 源设备由安装器存储栈（UB-5b）承担。
 
 - **关联工程：UEFI 原生引导与统一启动标准（UB）**
   - 描述：UB 已按 A 方案落地双架构 EFI stub + UKI、标准 GPT/ESP 与 BLS 条目（`/EFI/Linux/edgine.efi`、`/EFI/BOOT/BOOTX64.EFI|BOOTAA64.EFI`、`/loader/entries/edgine.conf`）；旧 GRUB2 Multiboot2 ISO 与 aarch64 `-kernel` 保留过渡。详见 [uefi-boot-standardization.md](./uefi-boot-standardization.md)。
-  - 方案：本 RF 仍只负责用户态根目录与安装器目录布局；RF-2 已定 ESP 挂载点 `/boot/efi` 与 FHS `/boot` 边界。UB-5a 已在 `scripts/make_uefi_disk.py` 导出共享 `boot_manifest`（磁盘/ESP 文件清单 + `/boot/efi` 映射）；RF-4 已接线安装器目标根与 fstab `/boot/efi` 行（源设备暂以 `none` 占位），实际 ESP 分区内容写入待安装器存储栈与 UB-5b 补齐。
-  - 状态：[~]（UEFI 布局与共享 manifest 已落；RF-4 已接线安装器 FHS 路径与 fstab，安装器写 ESP 待安装器存储栈施工）
+  - 方案：本 RF 仍只负责用户态根目录与安装器目录布局；RF-2 已定 ESP 挂载点 `/boot/efi` 与 FHS `/boot` 边界。UB-5a 已在 `scripts/make_uefi_disk.py` 导出共享 `boot_manifest`（磁盘/ESP 文件清单 + `/boot/efi` 映射）；RF-4 已接线安装器目标根，UB-5b 把 fstab `/boot/efi` 源设备改为 `LABEL=EDGINE_ESP`，并由存储栈实际写 GPT/FAT32 ESP。
+  - 状态：[X]（UEFI 布局与共享 manifest、RF-4 安装器 FHS 路径、UB-5b GPT/FAT32 ESP 写入与 `LABEL=EDGINE_ESP` fstab 已落；默认生产打包已剔除测试夹具）
 
 - **优先解决“测试根”与“产品根”混淆**
   - 描述：initramfs 测试根需要短路径与探针载荷，产品根需要可维护的发行版层级；两者混成一个布局会让 FHS 讨论反复摇摆。
@@ -101,7 +101,7 @@
   - 描述：若选 FHS，映射为 `/etc`、`/usr`、`/var`、`/boot` 等并提供迁移/兼容期；若保留自有体系，明确记录例外并修正文档“完全一致”表述。
   - 方案：先列部署路径映射表，再改 installer 与首启依赖；同步 `docs/explain/ref-naming.md`。
   - 状态：[X]
-  - 详情：安装器先建立 FHS 目录树再部署；`cfg/system/hostname`→`/etc/hostname`、`cfg/system/fstab`→`/etc/fstab`、`cfg/boot/kernel.bin`→`/boot/kernel.bin`、`app/sys/{init,eash}`→`/bin/{init,eash}`、`app/sys/installguide`→`/bin/installguide`；原 `data/{id,share,var}` 分别映射到 `/var/lib/edgine`、`/usr/share`、`/var`，`gui/*` 映射到 `/etc/edgine` 与 `/usr/share/{fonts,themes,backgrounds,icons}`，`temp`→`/tmp`；安装标记改为 `/var/lib/edgine/installed`。fstab 的 `/temp` 改为 `/tmp` 并新增 `/boot/efi` 行（源设备暂以 `none` 占位，实际分区设备由 UB-5b 接线）。`ref-naming.md` 与 `guide-hardware-boot.md` 已同步。
+  - 详情：安装器先建立 FHS 目录树再部署；`cfg/system/hostname`→`/etc/hostname`、`cfg/system/fstab`→`/etc/fstab`、`cfg/boot/kernel.bin`→`/boot/kernel.bin`、`app/sys/{init,eash}`→`/bin/{init,eash}`、`app/sys/installguide`→`/bin/installguide`；原 `data/{id,share,var}` 分别映射到 `/var/lib/edgine`、`/usr/share`、`/var`，`gui/*` 映射到 `/etc/edgine` 与 `/usr/share/{fonts,themes,backgrounds,icons}`，`temp`→`/tmp`；安装标记改为 `/var/lib/edgine/installed`。fstab 的 `/temp` 改为 `/tmp` 并新增 `/boot/efi` 行（UB-5b 后源设备为 `LABEL=EDGINE_ESP`，与 FAT32 卷标一致）。`ref-naming.md` 与 `guide-hardware-boot.md` 已同步。
 
 - **RF-5：目录合规审计与文档对账门禁**
   - 描述：新增宿主检查锁定目录清单、例外项、关键 probe 路径与 QEMU 断言计数；检查文档中“完全一致”等声明是否与实现一致。
@@ -115,7 +115,7 @@
 
 - 目录条目 30 个：`.`、`bin`、`dev`、`etc`、`lib`、`lib64`、`opt`、`opt/edgine-test/{bin,share}`、`opt/lc1d/override`、`opt/lc2d/{cachelib,runpath,override}`、`run`、`usr/{bin,lib,share}`、`usr/lib/python3.13/{collections,encodings,json,re,lib-dynload}`、`var/{log,tmp}`。
 - 文件条目 129 个：`bin` 5 个生产入口（`eash`、`install`、`fbterm`、`httpsrv`、`wasmrun`）；`opt/edgine-test/bin` 29 个测试可执行/夹具；`opt/edgine-test/share` 11 个数据与标记；`lib` 29、`lib64` 24、`usr/lib` 23、`opt/lc1d` 2、`opt/lc2d` 3；根 `/init` 1、`etc/ld.so.cache` 1、`usr/bin/python3.13` 1；其余为可缺失的按架构产物，集合以 `ARCHIVE_LAYOUT` 与 cpio 自测为准。
-- 显式例外：`/init` 是 initramfs PID 1 约定的根文件；`/opt/edgine-test/{bin,share}` 是测试载荷命名空间；`/opt/lc1d`、`/opt/lc2d`、`/usr/bin/python3.13`、`/usr/lib/python3.13` 与 `/etc/ld.so.cache` 是动态链接夹具的固定 FHS 路径；initramfs 不提供安装后系统才需要的 `/boot`、`/home`、`/root`、`/sbin`、`/sys`、`/mnt`、`/media`、`/srv` 等目录。
+- 生产/测试分层：`ARCHIVE_LAYOUT` 的 30 目录/129 文件是测试打包并集；默认生产打包经 `PRODUCTION_DIRS`/`PRODUCTION_FILES` 过滤为 15 目录/6 文件（`PRODUCTION_FILES` 含 `/init` 与 `/bin` 五个生产入口），`/opt/edgine-test`、`/opt/lc1d`、`/opt/lc2d`、`/usr/{bin,lib}/python3.13`、`/lib*` 夹具与 `/etc/ld.so.cache` 只在 `--selftest-payload` 时收录。`/init` 是唯一 initramfs PID 1 约定例外；最小启动树不提供安装后系统才需要的 `/boot`、`/home`、`/root`、`/sbin`、`/sys`、`/mnt`、`/media`、`/srv` 等目录。
 
 #### 安装器目标根（RF-4 后冻结）
 
@@ -129,11 +129,11 @@
 | initramfs `/init` | FHS 无此根文件 | 保留为 initramfs PID 1 例外，由 `initramfs` 启动约定使用 |
 | initramfs `/bin` 测试探针/数据 | 系统二进制目录不应放测试载荷 | RF-3 已迁到 `/opt/edgine-test/{bin,share}`，`/bin` 仅留五个生产入口 |
 | initramfs 缺少 `/sbin`、`/home`、`/root`、`/sys`、`/mnt` 等 | FHS 顶层目录按发行版可选 | 作为最小启动树显式例外；安装后目标根由 RF-4 补齐 |
-| 动态链接夹具 `/opt/lc1d`、`/opt/lc2d`、`/usr/{bin,lib}/python3.13`、`/etc/ld.so.cache` | FHS 允许 `/opt` 附加包，其余属测试夹具路径 | 保留固定路径作为 LC 兼容基线例外，由契约测试锁定 |
+| 动态链接夹具 `/opt/lc1d`、`/opt/lc2d`、`/usr/{bin,lib}/python3.13`、`/etc/ld.so.cache` | 仅测试载荷，不应进入产品镜像 | 由 `--selftest-payload` 门控；生产打包剔除，测试打包保留原 FHS 路径作 LC 兼容基线 |
 | 安装器旧 `cfg/app/data/gui/temp` | 配置归 `/etc`、程序归 `/bin` 或 `/usr`、数据归 `/usr/share`、状态归 `/var`、临时归 `/tmp` | RF-4 已全部迁到 FHS 路径，无旧路径消费者，不建兼容符号链接 |
-| 安装器 fstab `/temp` 与缺失 `/boot/efi` | ESP 应按 DECISION-003 挂 `/boot/efi`，临时目录为 `/tmp` | RF-4 已改为 `/tmp` 并写入 `/boot/efi` vfat 行；源设备占位待 UB-5b |
+| 安装器 fstab `/temp` 与缺失 `/boot/efi` | ESP 应按 DECISION-003 挂 `/boot/efi`，临时目录为 `/tmp` | RF-4 改为 `/tmp` 并写入 `/boot/efi`；UB-5b 源设备改为 `LABEL=EDGINE_ESP` |
 | 安装器标记 `/mnt/.edgine_installed` | 可变安装状态应落在 `/var/lib` | RF-4 已迁到 `/var/lib/edgine/installed` |
-| 安装器未实际写 ESP | UEFI 启动要求 ESP 文件落地 | 本 RF 只负责目录/路径契约；真实分区与 FAT 写入仍由 UB-5b 安装器存储栈完成 |
+| 安装器未实际写 ESP | UEFI 启动要求 ESP 文件落地 | UB-5b 已用安全块 IO 实现 GPT + FAT32 ESP 写入，`boot_install` 从 `/boot/esp` 写 UKI/BLS，旧 x86_64 无 GPT 盘保留 MBR 路径 |
 
 ### 决策记录
 

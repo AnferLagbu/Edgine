@@ -197,13 +197,9 @@ fn dispatch_sgeg_info(num: u64, args: [u64; 6]) -> Option<i64> {
 /// SGEG 存储设备管理与格式化系统调用
 fn dispatch_sgeg_storage(num: u64, args: [u64; 6]) -> Option<i64> {
     use crate::functions::syscall::types::{
-        SYS_SGEG_DISK_FORMAT, SYS_SGEG_DISK_INFO, SYS_SGEG_DISK_LIST, SYS_SGEG_DISK_PARTITION,
-        SYS_SGEG_FAT_FORMAT, SYS_SGEG_HOTPLUG_STATUS,
+        SYS_SGEG_DISK_FORMAT, SYS_SGEG_DISK_INFO, SYS_SGEG_DISK_INSTALL, SYS_SGEG_DISK_LIST,
+        SYS_SGEG_DISK_PARTITION, SYS_SGEG_FAT_FORMAT, SYS_SGEG_HOTPLUG_STATUS,
     };
-    // SYS_SGEG_DISK_INSTALL 仅 x86_64 (非 kernel_test) 或 kernel_test 模式使用
-    // (aarch64 生产构建走 `_ =>` 兜底 ENOSYS, 与迁移前 privileged cfg 语义一致)
-    #[cfg(any(feature = "kernel_test", target_arch = "x86_64"))]
-    use crate::functions::syscall::types::SYS_SGEG_DISK_INSTALL;
     let [a0, a1, _a2, _a3, _a4, _a5] = args;
 
     Some(match num {
@@ -239,14 +235,12 @@ fn dispatch_sgeg_storage(num: u64, args: [u64; 6]) -> Option<i64> {
                 Err(e) => e.as_ret(),
             }
         }
-        // T2 批 5: 引导安装 / 热插拔状态 自 privileged 回退层迁移
-        // (委托 privileged 机制 sys_boot_install / sys_hotplug_status)
-        #[cfg(all(not(feature = "kernel_test"), target_arch = "x86_64"))]
+        // T2 批 5: 引导安装 / 热插拔状态 自 privileged 回退层迁移.
+        // 双架构 GPT 盘走标准 ESP 写入; 仅 x86_64 无 GPT 旧盘委托 privileged
+        // sys_boot_install, kernel_test 与非 x86 旧盘由实现返回 ENOSYS.
         SYS_SGEG_DISK_INSTALL => crate::functions::sgeg::storage::disk::boot_install_syscall(
             crate::functions::intcast::low_u32_from_u64(a0),
         ),
-        #[cfg(feature = "kernel_test")]
-        SYS_SGEG_DISK_INSTALL => crate::privileged::syscall::Errno::Enosys.as_ret(),
         SYS_SGEG_HOTPLUG_STATUS => crate::functions::sgeg::storage::disk::hotplug_status_syscall(
             a0,
             crate::functions::intcast::low_u32_from_u64(a1),

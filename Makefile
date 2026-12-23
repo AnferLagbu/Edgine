@@ -945,6 +945,19 @@ esp: $(ESP_DIR)/EFI/Linux/edgine.efi $(ESP_DIR)/EFI/BOOT/$(UEFI_BOOT_NAME) $(ESP
 uefi-disk: uki esp
 	./scripts/make_uefi_disk.sh $(ARCH)
 
+# UB-5b: 安装介质 initramfs — 在生产最小根上带 /boot/kernel.bin 与标准
+# /boot/esp 源树; 安装器 boot_install 从该树实际写目标盘 FAT32 ESP.
+INSTALL_CPIO = $(USER_BUILD_DIR)/initramfs-install.cpio
+INSTALL_STAGE_DIR = $(ARCH_BUILD_DIR)/install-root
+install-media: all user uki esp
+	@rm -rf $(INSTALL_STAGE_DIR)
+	@mkdir -p $(INSTALL_STAGE_DIR)/boot/esp
+	@cp $(USER_BUILD_DIR)/*.bin $(INSTALL_STAGE_DIR)/
+	@cp -a $(ESP_DIR)/. $(INSTALL_STAGE_DIR)/boot/esp/
+	@cp $(ARCH_BUILD_DIR)/kernel.bin $(INSTALL_STAGE_DIR)/boot/kernel.bin
+	@python3 $(MK_CPIO_PY) --arch $(ARCH) --src $(INSTALL_STAGE_DIR) \
+		--out $(INSTALL_CPIO) --install-media
+
 $(STAGE1_BIN): src/kernel/privileged/boot/stage1.asm
 	@mkdir -p $(ARCH_BUILD_DIR)
 	$(AS) -f bin $< -o $@

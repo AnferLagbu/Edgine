@@ -27,6 +27,11 @@ DISK_SECTORS = 131072  # 64 MiB
 ESP_START = 2048
 ESP_GUID = "c12a7328-f81f-11d2-ba4b-00a0c93ec93b"
 DISK_GUID = "ed01e0d1-0b07-4b23-9f01-ed91e0e00101"
+# 安装目标盘固定布局: ESP 36 MiB 后紧接 EGFS; 镜像脚本与内核 esp.rs 共用.
+# 单簇 512B 时 36 MiB 可提供 72544 个数据簇, 满足 FAT32 规范 >=65525 簇下限.
+INSTALL_ESP_SECTORS = 73728
+INSTALL_EGFS_START = ESP_START + INSTALL_ESP_SECTORS
+EGFS_GUID = "0fc63daf-8483-4772-8e79-3d69d8477de4"
 
 
 def guid_bytes(text: str) -> bytes:
@@ -114,7 +119,7 @@ def make_protective_mbr(total_sectors: int) -> bytes:
 
 
 class Fat32Builder:
-    """极简 FAT32 镜像构造器: 支持 8.3 名字、目录与连续簇文件."""
+    """极简 FAT32 镜像构造器: 支持 8.3 名字、LFN 条目、目录与连续簇文件."""
 
     def __init__(self, part_sectors: int, hidden_sectors: int):
         self.part_sectors = part_sectors
@@ -173,6 +178,50 @@ class Fat32Builder:
             idx += 1
         self.write_cluster(cluster, bytes(buf))
         return cluster
+
+    @staticmethod
+    def sfn_checksum(name83: bytes) -> int:
+        if len(name83) != 11:
+            raise ValueError("name must be 11-byte 8.3")
+        total = 0
+        for byte in name83:
+            total = (((total & 1) << 7) | (total >> 1)) + byte
+            total &= 0xFF
+        return total
+
+    @staticmethod
+    def lfn_entries(long_name: str, short_name: bytes) -> list[bytes]:
+        """构造 FAT32 LFN 目录项 (物理顺序为高序号到低序号)."""
+        units = [ord(ch) for ch in long_name]
+        if not units or len(units) > 255:
+            raise ValueError("bad LFN length")
+        checksum = Fat32Builder.sfn_checksum(short_name)
+        count = (len(units) + 1 + 12) // 13
+        out: list[bytes] = []
+        for seq in range(count, 0, -1):
+            ent = bytearray(32)
+            ent[0] = (0x40 | seq) if seq == count else seq
+            ent[11] = 0x0F
+            ent[12] = 0
+            ent[13] = checksum
+            start = (seq - 1) * 13
+            for pos in range(13):
+                idx = start + pos
+                if idx < len(units):
+                    unit = units[idx]
+                elif idx == len(units):
+                    unit = 0
+                else:
+                    unit = 0xFFFF
+                if pos < 5:
+                    off = 1 + pos * 2
+                elif pos < 11:
+                    off = 14 + (pos - 5) * 2
+                else:
+                    off = 28 + (pos - 11) * 2
+                struct.pack_into("<H", ent, off, unit)
+            out.append(bytes(ent))
+        return out
 
     @staticmethod
     def dirent(name83: bytes, attr: int, cluster: int, size: int) -> bytes:
@@ -252,6 +301,8 @@ def build_fat_esp(part_sectors: int, hidden_sectors: int, uki: bytes,
     linux_c = b.alloc_clusters(1)
     loader_c = b.alloc_clusters(1)
     entries_c = b.alloc_clusters(1)
+    # fallback 与规范 UKI 必须是两条独立簇链, 不能共享簇.
+    fb_c, fb_len = b.add_file(uki)
     uki_c, uki_len = b.add_file(uki)
     bls = (
         b"title Edgine\n"
@@ -264,9 +315,12 @@ def build_fat_esp(part_sectors: int, hidden_sectors: int, uki: bytes,
     def dir_buf(cluster: int, parent: int, entries: list[bytes]) -> None:
         buf = bytearray(b.cluster_size)
         idx = 0
-        for name, c, size in [(b".          ", cluster, 0), (b"..         ", parent, 0)]:
-            buf[idx * 32:(idx + 1) * 32] = b.dirent(name, 0x10, c, size)
-            idx += 1
+        # FAT 根目录不写 "." 与 ".."; 子目录的 ".." 指向根时簇号必须为 0.
+        if cluster != root:
+            dotdot = 0 if parent == root else parent
+            for name, c, size in [(b".          ", cluster, 0), (b"..         ", dotdot, 0)]:
+                buf[idx * 32:(idx + 1) * 32] = b.dirent(name, 0x10, c, size)
+                idx += 1
         for raw in entries:
             buf[idx * 32:(idx + 1) * 32] = raw
             idx += 1
@@ -275,6 +329,7 @@ def build_fat_esp(part_sectors: int, hidden_sectors: int, uki: bytes,
         b.write_cluster(cluster, bytes(buf))
 
     dir_buf(root, 0, [
+        b.dirent(b"EDGINE_ESP ", 0x08, 0, 0),
         b.dirent(b"EFI        ", 0x10, efi_c, 0),
         b.dirent(b"LOADER     ", 0x10, loader_c, 0),
     ])
@@ -283,7 +338,7 @@ def build_fat_esp(part_sectors: int, hidden_sectors: int, uki: bytes,
         b.dirent(b"LINUX      ", 0x10, linux_c, 0),
     ])
     dir_buf(boot_c, efi_c, [
-        b.dirent(boot_name, 0x20, uki_c, uki_len),
+        b.dirent(boot_name, 0x20, fb_c, fb_len),
     ])
     dir_buf(linux_c, efi_c, [
         b.dirent(b"EDGINE  EFI", 0x20, uki_c, uki_len),
@@ -291,8 +346,10 @@ def build_fat_esp(part_sectors: int, hidden_sectors: int, uki: bytes,
     dir_buf(loader_c, root, [
         b.dirent(b"ENTRIES    ", 0x10, entries_c, 0),
     ])
+    bls_short = b"EDGINE~1CON"
     dir_buf(entries_c, loader_c, [
-        b.dirent(b"EDGINE  CON", 0x20, bls_c, bls_len),
+        *Fat32Builder.lfn_entries("edgine.conf", bls_short),
+        b.dirent(bls_short, 0x20, bls_c, bls_len),
     ])
     return b.finalize(b"EDGINE_ESP")
 
@@ -318,6 +375,9 @@ def boot_manifest(arch: str, uki_len: int, part_sectors: int) -> dict:
             "esp_start_lba": ESP_START,
             "esp_sectors": part_sectors,
             "esp_type_guid": ESP_GUID,
+            "install_esp_sectors": INSTALL_ESP_SECTORS,
+            "egfs_start_lba": INSTALL_EGFS_START,
+            "egfs_type_guid": EGFS_GUID,
         },
         "esp": {
             "volume_label": "EDGINE_ESP",
@@ -395,6 +455,10 @@ def build_image(arch: str, out: str) -> None:
     esp_off = ESP_START * SECTOR
     if check[esp_off + 510:esp_off + 512] != b"\x55\xaa" or check[esp_off + 82:esp_off + 90] != b"FAT32   ":
         raise SystemExit("verify: bad FAT32 boot sector")
+    lfn_area = check[esp_off:esp_off + 8 * 1024 * 1024]
+    if ("edgin".encode("utf-16le") not in lfn_area
+            or "e.conf".encode("utf-16le") not in lfn_area):
+        raise SystemExit("verify: missing LFN edgine.conf entry")
     manifest_path = out + ".manifest.json"
     manifest_tmp = manifest_path + ".tmp"
     with open(manifest_tmp, "w", encoding="utf-8") as f:

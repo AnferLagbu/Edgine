@@ -83,7 +83,7 @@ cp -a "$USER_DIR/." "$STAGE/"
 cp "$BIN" "$STAGE/exectest.bin"
 
 echo "[G1] 重打注入外部探针的 initramfs..."
-if ! python3 scripts/make_initramfs_cpio.py --arch "$ARCH" --src "$STAGE" --out "$CPIO" >"$OUT/cpio-${ARCH}.log" 2>&1; then
+if ! python3 scripts/make_initramfs_cpio.py --arch "$ARCH" --selftest-payload --src "$STAGE" --out "$CPIO" >"$OUT/cpio-${ARCH}.log" 2>&1; then
     echo "[G1] FAIL: cpio 重打失败 (见 $OUT/cpio-${ARCH}.log)" >&2
     exit 2
 fi

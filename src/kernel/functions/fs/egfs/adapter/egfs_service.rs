@@ -217,6 +217,40 @@ impl EgfsService {
         self.format_drive(drive_id, part_start);
     }
 
+    /// 安装器格式化指定驱动器: 重置内存态并按给定量分区大小建立 EGFS v2.
+    ///
+    /// 与启动期 `format_drive` 的差别是显式清空旧挂载状态并设置 txg/datasets,
+    /// 防止重装后继续写旧 uberblock 或旧 root 数据集.
+    pub fn format_install_drive(&self, drive_id: u8, part_start: u32, part_sectors: u64) -> bool {
+        let device = KernelBlockDevice::new(drive_id);
+        if device.sector_count() == 0 {
+            return false;
+        }
+        let core = self.data();
+        core.reset();
+        self.disk_drive.store(drive_id, Ordering::Release);
+        self.partition_start.store(part_start, Ordering::Release);
+        let asize = part_sectors.saturating_mul(512);
+        if !core.format_on_device(Arc::new(device), drive_id, part_start, asize) {
+            return false;
+        }
+        core.format_version.store(2, Ordering::Release);
+        core.read_only.store(false, Ordering::Release);
+        core.snap_mgr.reset();
+        core.setup_zil_datasets();
+        core.root_ds_id.store(0, Ordering::Release);
+        core.current_dir.store(HV_DMU_OBJ_ROOT, Ordering::Release);
+        core.mounted.store(true, Ordering::Release);
+        core.initialized.store(true, Ordering::Release);
+        let mut discovered = self.drives_discovered.lock();
+        if let Some(entry) = discovered.iter_mut().find(|(id, _)| *id == drive_id) {
+            entry.1 = part_start;
+        } else {
+            discovered.push((drive_id, part_start));
+        }
+        true
+    }
+
     /// 格式化指定驱动器: 建立存储池元数据并使用给定分区起始偏移.
     pub fn format_drive(&self, drive_id: u8, part_start: u32) {
         let device = KernelBlockDevice::new(drive_id);
@@ -304,6 +338,39 @@ impl EgfsService {
         let device = KernelBlockDevice::new(drive_id);
         if device.sector_count() == 0 {
             return 0;
+        }
+        // GPT 磁盘按分区表边界返回大小, 避免把备份 GPT 区算进 EGFS 可写范围.
+        let mut hdr = [0u8; 512];
+        if device.read_sectors(1, 1, &mut hdr) >= 0 && &hdr[..8] == b"EFI PART" {
+            let entries_lba = u64::from_le_bytes(hdr[72..80].try_into().unwrap_or([0; 8]));
+            let num_entries = u32::from_le_bytes(hdr[80..84].try_into().unwrap_or([0; 4]));
+            let entry_size = u32::from_le_bytes(hdr[84..88].try_into().unwrap_or([0; 4]));
+            if entry_size == 128 && num_entries > 0 && num_entries <= 128 {
+                let mut sector = [0u8; 512];
+                let mut index = 0u32;
+                while index < num_entries {
+                    let lba = entries_lba + u64::from(index / 4);
+                    if device.read_sectors(lba, 1, &mut sector) < 0 {
+                        break;
+                    }
+                    for slot in 0..4u32 {
+                        if index + slot >= num_entries {
+                            break;
+                        }
+                        let off = (slot as usize) * 128;
+                        let first = u64::from_le_bytes(
+                            sector[off + 32..off + 40].try_into().unwrap_or([0; 8]),
+                        );
+                        let last = u64::from_le_bytes(
+                            sector[off + 40..off + 48].try_into().unwrap_or([0; 8]),
+                        );
+                        if first == u64::from(part_start) && last >= first {
+                            return (last - first + 1).saturating_mul(512);
+                        }
+                    }
+                    index += 4;
+                }
+            }
         }
         let mut lo: u32 = part_start;
         // 探测上界取设备真实扇区数, 不再硬编码 0xFFFF (原值把可用容量误截到约 32 MiB).
