@@ -1,6 +1,6 @@
 # UEFI 原生引导与统一启动标准工程
 
-> 当前情况：已按用户拍板的 A 方案（EFI stub + UKI 直接启动）落地双架构原生 UEFI stub、UKI 打包、GPT/ESP 磁盘镜像与 OVMF/AAVMF 双架构门禁；旧 BIOS/GRUB2 Multiboot2 ISO 与 aarch64 QEMU `-kernel` 路径保留为过渡回归。安装器写 ESP 与真机平台 DTB 发现仍未完成，登记在 UB-5 余项与已知边界中。
+> 当前情况：已按用户拍板的 A 方案（EFI stub + UKI 直接启动）落地双架构原生 UEFI stub、UKI 打包、GPT/ESP 磁盘镜像与 OVMF/AAVMF 双架构门禁；旧 x86_64 BIOS/GRUB2 Multiboot2 ISO、OVMF+GRUB2 UEFI 与 aarch64 QEMU `-kernel`/U-Boot extlinux 路径按用户裁定长期保留兼容。安装器写 ESP 与真机平台 DTB 发现仍未完成，登记在 UB-5 余项与已知边界中。
 
 ## 工程计划 UB: UEFI 原生引导与统一启动标准
 
@@ -61,7 +61,7 @@
   - 方案候选 A：**EFI stub + UKI 直接启动**。内核构建为 PE/COFF EFI 应用，`ukify`/最小打包器生成 UKI（内核 + initramfs + 命令行）；固件 BootOrder 或 `systemd-boot` 从 ESP `/EFI/Linux/*.efi` 启动。x86_64/aarch64 文件形态一致，最少私有组件，接近现代镜像型发行版。
   - 方案候选 B：**UEFI GRUB2 + UKI/BLS 混合**。保留 GRUB2 菜单与配置，由 GRUB2 加载 ESP 上的 UKI 或按 BLS `/loader/entries/*.conf` 加载内核+initrd；迁移兼容面较宽，但依赖 GRUB2 模块和配置生成。
   - 约束：无论选 A/B，均采用标准 PE/COFF、GPT、ESP 与统一 `BootInfo`；不新造 Edgine 私有引导协议。若引入外部工具，只作为构建期/固件工具，不把其运行时依赖强塞进内核。
-  - 状态：[X]（选定 A；双架构 stub 已落地，旧 GRUB2 腿作为过渡兼容保留）
+  - 状态：[X]（选定 A；双架构 stub 已落地，旧 GRUB2/旧引导腿按用户裁定长期保留兼容）
 
 - **统一内核启动契约**
   - 描述：`BootInfo` 固定承载内存图（usable/reserved/firmware）、initrd 物理区间、命令行、帧缓冲、固件表（ACPI/DTB/EFI 运行时）与体系结构标识；入口只负责把固件/旧协议转成 `BootInfo`。
@@ -70,8 +70,8 @@
 
 - **迁移与回退**
   - 描述：先加新路径，不先删旧路径；每个阶段保留可独立回滚提交与旧 QEMU 腿。
-  - 方案：UB-3/UB-4 双架构分别通过新 UEFI 腿后才切换安装器默认；旧 BIOS/GRUB2 Multiboot2 与 QEMU `-kernel` 至少保留到 UB-6 验证完成，是否最终退役由用户决定。
-  - 状态：[X]（两套路径并存；旧路径未退役）
+  - 方案：UB-3/UB-4 双架构分别通过新 UEFI 腿后才切换安装器默认；旧 x86_64 BIOS/UEFI+GRUB2 与 aarch64 QEMU `-kernel`/U-Boot extlinux 路径按用户裁定长期保留兼容，不设退役时点。
+  - 状态：[X]（双栈长期并存；用户裁定旧路径保留兼容）
 
 ### 非目标
 
@@ -103,14 +103,14 @@
   - 状态：[X]（`src/boot/uefi/aarch64.rs` + `scripts/make_uefi_dtb.py`：固定 `0x40080000` 内核页、DRAM 窗口内分配 initrd/DTB、按 `.dtbmeta` 回填大端 initrd 区间、清 cache 后以 `x0=dtb` 跳 `0x40080040`；AAVMF 原生 UKI+ESP 真跑通过）
 
 - **UB-5：标准镜像布局与安装器接线**
-  - 描述：按 UB-2 结论生成 GPT/ESP 磁盘镜像与 UKI/BLS 文件，接入安装器部署和 FHS `/boot`/ESP 路径约定；保留 BIOS/ISO 过渡路径。
+  - 描述：按 UB-2 结论生成 GPT/ESP 磁盘镜像与 UKI/BLS 文件，接入安装器部署和 FHS `/boot`/ESP 路径约定；保留 BIOS/UEFI+GRUB2 旧路径作为长期兼容。
   - 方案：宿主镜像打包脚本或构建器生成标准 ESP 树和 manifest；安装器同一计划应用到磁盘；宿主审计锁定文件路径、分区类型与负例。
   - 状态：[~]（`make uki/esp/uefi-disk` + `scripts/make_uefi_disk.py` 已生成标准 GPT/ESP 与 UKI/BLS；安装器写 ESP 与 FHS `/boot` 接线尚未改，留待安装器/RF 工程）
 
 - **UB-6：双架构 UEFI 门禁、文档与收口**
   - 描述：`ci/audit.sh full`、`make test-host`、双架构 QEMU 与 FHS/安装器联动全部通过；更新 `docs/explain/` 现状文档和启动/回退说明。
-  - 方案：新增 x86_64 OVMF 与 aarch64 AAVMF 真启动腿及 fail-closed 标记；七门槛全绿后由用户决定旧 BIOS/Multiboot2 路径是否退役。
-  - 状态：[X]（`scripts/uefi_native_test.sh` 双架构原生腿接入 `ci/audit.sh` 步骤 4，宿主机结构锁与 CLI 负例已加，`docs/explain/guide-hardware-boot.md` 已同步；七门槛全绿：双架构 build / clippy+fmt / audit full / host-tests / QEMU all（含原生 UEFI 双架构）/ kernel host tests / rustdoc；旧路径保留由用户后续决定）
+  - 方案：新增 x86_64 OVMF 与 aarch64 AAVMF 真启动腿及 fail-closed 标记；旧路径按用户裁定长期保留兼容（不退役）。
+  - 状态：[X]（`scripts/uefi_native_test.sh` 双架构原生腿接入 `ci/audit.sh` 步骤 4，宿主机结构锁与 CLI 负例已加，`docs/explain/guide-hardware-boot.md` 已同步；七门槛全绿：双架构 build / clippy+fmt / audit full / host-tests / QEMU all（含原生 UEFI 双架构）/ kernel host tests / rustdoc；旧路径按用户裁定长期保留兼容）
 
 ### 决策记录
 
@@ -121,5 +121,5 @@
 
 - **DECISION-002**
   - 描述：目标启动栈选择 UB-2 由用户拍板；在“EFI stub + UKI 直接启动”与“GRUB2 + UKI/BLS”两案之间不擅自替用户决定。
-  - 方案：用户已拍板 **A：EFI stub + UKI 直接启动**；采用标准 PE32+ UKI、GPT/ESP、BLS 条目；过渡期保留 GRUB2 Multiboot2 ISO 与 aarch64 QEMU `-kernel` 回归。Secure Boot/签名/TPM 与 KASLR 不纳入首版。
+  - 方案：用户已拍板 **A：EFI stub + UKI 直接启动**；采用标准 PE32+ UKI、GPT/ESP、BLS 条目；旧 x86_64 BIOS/UEFI+GRUB2 与 aarch64 QEMU `-kernel`/U-Boot extlinux 路径按用户后续裁定长期保留兼容。Secure Boot/签名/TPM 与 KASLR 不纳入首版。
   - 状态：[X]

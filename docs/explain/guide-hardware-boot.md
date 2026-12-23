@@ -204,7 +204,7 @@ ACPI 的 RSDP 在 UEFI 下只经 MB2 tag 14/15 交付，而这两个标签的载
 
 ### 原生 UEFI（EFI stub + UKI）与旧 UEFI 腿
 
-原生 UEFI 路径按 UB 决策 A（EFI stub + UKI 直接启动）实现，双架构共用同一套文件与磁盘布局；旧 GRUB2 Multiboot2 ISO（x86_64）与 QEMU `-kernel`（aarch64）保留为过渡回归。
+原生 UEFI 路径按 UB 决策 A（EFI stub + UKI 直接启动）实现，双架构共用同一套文件与磁盘布局；旧引导路径按用户裁定长期保留兼容：x86_64 为 BIOS(SeaBIOS)+GRUB2 Multiboot2 与 OVMF+GRUB2，aarch64（无传统 BIOS）为 QEMU `-kernel` 与 U-Boot extlinux。
 
 | 构建命令 | 产物 | 说明 |
 |---|---|---|
@@ -224,7 +224,7 @@ ACPI 的 RSDP 在 UEFI 下只经 MB2 tag 14/15 交付，而这两个标签的载
 - aarch64：stub 横幅、`entry=0000000040080040`、`Boot info: mem=512 MB`、`[SMP] online CPUs: 2`、`Entering EL0 (init from /bin/init-test`、KPTI 拒绝、`[COW] PASS`、`[WASM] PASS: exec+run`、`[SCHED] SNAP END cpus=2 ... conserve=ok`；
 - 公共负判据：无 `[UEFI] FAIL:`、内核 panic / triple fault、`conserve=BAD`。固件缺失在 [ci/audit.sh](../../ci/audit.sh) 步骤 4 走 `skip_leg "uefi_native"` 三态。
 
-旧 **GRUB2 Multiboot2 ISO + OVMF** 腿（[uefi_boot_test.sh](../../scripts/uefi_boot_test.sh)）继续保留：它覆盖 UEFI 固件下 GRUB2 交 MB2/ACPI/内存图与用户态可达面的回归（含 firmware 声明/登记两侧对账、`[THREAD]` 硬断言等）；两者分工不同：旧腿证过渡期 GRUB 兼容路径，原生腿证不依赖 GRUB 的 UKI/ESP 启动链。旧腿已接 `ci/audit.sh` full 步骤 4，OVMF 缺失同样走 `skip_leg` 三态。
+旧 **GRUB2 Multiboot2 ISO + OVMF** 腿（[uefi_boot_test.sh](../../scripts/uefi_boot_test.sh)）继续保留：它覆盖 UEFI 固件下 GRUB2 交 MB2/ACPI/内存图与用户态可达面的回归（含 firmware 声明/登记两侧对账、`[THREAD]` 硬断言等）；两者分工不同：旧腿长期保留作 GRUB 兼容路径回归（覆盖 BIOS 与 UEFI 固件），原生腿证不依赖 GRUB 的 UKI/ESP 启动链。旧腿已接 `ci/audit.sh` full 步骤 4，OVMF 缺失同样走 `skip_leg` 三态。
 
 已知边界：
 
@@ -232,7 +232,7 @@ ACPI 的 RSDP 在 UEFI 下只经 MB2 tag 14/15 交付，而这两个标签的载
 - **aarch64 UKI 的 DTB 为构建期模板**——当前 `.dtb` 由 [make_uefi_dtb.py](../../scripts/make_uefi_dtb.py) 生成的最小 QEMU virt 设备树（memory/chosen/cpus/psci/PL011/GICv3/PL031），`UKI_CMDLINE` 在构建期写入 `/chosen/bootargs`；运行时 `.cmdline` section 尚未动态回填真机平台 DTB。真机部署需改为由固件/平台提供 DTB 或建立板级模板策略。
 - **Secure Boot、签名、密钥管理与 TPM 度量**不在首版范围；当前固件测试基线为 Secure Boot 关闭。
 - **安装器写 ESP 与 FHS `/boot` 映射**尚未接线（`make uefi-disk` 已产出标准 GPT/ESP 与 BLS 文件清单，安装器仍走自有部署路径）。
-- **旧路径退役未决定**：BIOS/GRUB2 Multiboot2 ISO 与 aarch64 QEMU `-kernel` 保持可用，待后续由维护者决定是否退役。
+- **旧路径长期保留兼容（用户裁定）**：x86_64 保留 BIOS(SeaBIOS)+GRUB2 Multiboot2、OVMF+GRUB2 旧 UEFI 路径；aarch64 保留 QEMU `-kernel` 与 U-Boot extlinux 旧路径；不因原生 UEFI 落地而退役，以覆盖老旧测试机与无 UEFI 固件环境。
 
 ## aarch64 SoC 契约与边界
 
