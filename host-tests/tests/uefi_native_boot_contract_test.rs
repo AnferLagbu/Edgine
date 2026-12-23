@@ -251,6 +251,40 @@ fn test_native_uefi_gate_and_audit_wiring() {
 }
 
 #[test]
+fn test_uefi_boot_manifest_locks_fhs_and_esp_contract() {
+    let py = read(MAKE_DISK_PY);
+    assert!(
+        py.contains("def boot_manifest("),
+        "make_uefi_disk.py 必须导出 installer 共享的 boot_manifest"
+    );
+    let script = "import json,sys; sys.path.insert(0, '../scripts'); \
+        import make_uefi_disk as m; \
+        print(json.dumps({a: m.boot_manifest(a, 123, 456) for a in ('x86_64', 'aarch64')}, sort_keys=True))";
+    let out = Command::new("python3")
+        .args(["-c", script])
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .output()
+        .expect("spawn python3 manifest dump");
+    assert!(out.status.success(), "boot_manifest 必须可独立导出 JSON");
+    let text = String::from_utf8_lossy(&out.stdout);
+    for needle in [
+        "\"/boot/efi\"",
+        "\"/boot/efi/EFI/Linux/edgine.efi\"",
+        "\"/boot/efi/loader/entries/edgine.conf\"",
+        "\"/EFI/BOOT/BOOTX64.EFI\"",
+        "\"/EFI/BOOT/BOOTAA64.EFI\"",
+        "\"/EFI/Linux/edgine.efi\"",
+        "\"/loader/entries/edgine.conf\"",
+        "c12a7328-f81f-11d2-ba4b-00a0c93ec93b",
+    ] {
+        assert!(
+            text.contains(needle),
+            "boot_manifest 缺 UB-5/FHS 契约: {needle}"
+        );
+    }
+}
+
+#[test]
 fn test_tooling_negative_inputs_fail_closed() {
     let root = env!("CARGO_MANIFEST_DIR");
     let run = |args: &[&str]| {

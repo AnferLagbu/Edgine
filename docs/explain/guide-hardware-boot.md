@@ -210,7 +210,7 @@ ACPI 的 RSDP 在 UEFI 下只经 MB2 tag 14/15 交付，而这两个标签的载
 |---|---|---|
 | `make ARCH=<arch> uki` | `other/build/<arch>/edgine.efi` | PE32+ UKI：骨架为 `edgine-stub.efi`，追加只读初始化 section `.linux`（内核）、`.initrd`（initramfs cpio）、`.cmdline`（命令行）；aarch64 另带 `.dtb` 与 `.dtbmeta` |
 | `make ARCH=<arch> esp` | `other/build/<arch>/esp/` | ESP 树：`EFI/BOOT/BOOTX64.EFI` 或 `BOOTAA64.EFI`、`EFI/Linux/edgine.efi`、`loader/entries/edgine.conf` |
-| `make ARCH=<arch> uefi-disk` | `other/build/<arch>/edgine-uefi.img` | 64 MiB GPT + ESP 磁盘镜像，写入上述 UKI 与 BLS 条目；[make_uefi_disk.py](../../scripts/make_uefi_disk.py) 直接写出 MBR/GPT/FAT32 结构，不依赖 `mkfs.vfat` 或 root 挂载 |
+| `make ARCH=<arch> uefi-disk` | `other/build/<arch>/edgine-uefi.img` + `.manifest.json` | 64 MiB GPT + ESP 磁盘镜像，写入上述 UKI 与 BLS 条目；[make_uefi_disk.py](../../scripts/make_uefi_disk.py) 直接写出 MBR/GPT/FAT32 结构，不依赖 `mkfs.vfat` 或 root 挂载；并导出共享 `boot_manifest`（磁盘/ESP 文件清单与 `/boot/efi` 目标映射），供 UB-5 安装器接线 |
 
 构建链路由 [make_uki.py](../../scripts/make_uki.py) 手工追加 PE32+ section（修正 `NumberOfSections`/`SizeOfImage`/`SizeOfHeaders` 与既有 section 的 `PointerToRawData`），[make_uefi_dtb.py](../../scripts/make_uefi_dtb.py) 生成 aarch64 最小 QEMU virt FDT v17 模板及 8 字节 `.dtbmeta`（`linux,initrd-start`/`linux,initrd-end` 属性值偏移，小端 u32 对）。
 
@@ -230,8 +230,9 @@ ACPI 的 RSDP 在 UEFI 下只经 MB2 tag 14/15 交付，而这两个标签的载
 
 - **aarch64 DTB `/reserved-memory` 尚未纳入早期预留**——[dtb.rs](../../src/kernel/privileged/dtb.rs) 不解析该节点，当前只预留 DTB blob 自身。真机若把固件保留区放在 DRAM 内，该区仍可能被 buddy 当空闲页分配出去。
 - **aarch64 UKI 的 DTB 为构建期模板**——当前 `.dtb` 由 [make_uefi_dtb.py](../../scripts/make_uefi_dtb.py) 生成的最小 QEMU virt 设备树（memory/chosen/cpus/psci/PL011/GICv3/PL031），`UKI_CMDLINE` 在构建期写入 `/chosen/bootargs`；运行时 `.cmdline` section 尚未动态回填真机平台 DTB。真机部署需改为由固件/平台提供 DTB 或建立板级模板策略。
+- **aarch64 双场景真机通用化尚在计划中**——嵌入式 UEFI 板（外部板级 DTB + 动态 FDT 回填）与 ARM 服务器（UEFI + ACPI RSDP）不能由 QEMU virt 模板覆盖；`/reserved-memory`、动态 DRAM 窗口/装载地址、非 PL011 串口等缺口见 [aarch64-firmware-boot.md](../plan/aarch64-firmware-boot.md)。
 - **Secure Boot、签名、密钥管理与 TPM 度量**不在首版范围；当前固件测试基线为 Secure Boot 关闭。
-- **安装器写 ESP 与 FHS `/boot` 映射**尚未接线（`make uefi-disk` 已产出标准 GPT/ESP 与 BLS 文件清单，安装器仍走自有部署路径）。
+- **安装器写 ESP 与 FHS `/boot` 映射**尚未接线：`make uefi-disk` 已产出标准 GPT/ESP 与 BLS 文件，并导出 `<image>.manifest.json` 共享 `boot_manifest`（含 `/boot/efi` 目标映射）；安装器仍走自有部署路径，待安装器存储栈与 RF-4 接线。
 - **旧路径长期保留兼容（用户裁定）**：x86_64 保留 BIOS(SeaBIOS)+GRUB2 Multiboot2、OVMF+GRUB2 旧 UEFI 路径；aarch64 保留 QEMU `-kernel` 与 U-Boot extlinux 旧路径；不因原生 UEFI 落地而退役，以覆盖老旧测试机与无 UEFI 固件环境。
 
 ## aarch64 SoC 契约与边界

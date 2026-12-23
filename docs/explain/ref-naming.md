@@ -37,7 +37,7 @@ edgine 自有内核代码 100% Rust（privileged unsafe + functions safe），AB
 
 ### 路径层级
 
-采用 Linux 标准路径层级。`/bin/` + `/usr/bin/` + `/usr/lib/` + `/usr/lib64/` + `/etc/` + `/proc/` + `/sys/` + `/dev/` — 与 Linux 完全一致。
+目标采用 Linux 标准路径层级（FHS 3.0）。当前仓库现状只沿用部分路径：initramfs 仍是最小启动树（`/init`、`/bin` 测试载荷等显式例外），安装器仍使用 `cfg/app/data/gui/temp` 自有布局；已拍板的目标根、`/boot` 与 `/boot/efi`（ESP）映射及迁移批次见 [rootfs-fhs-alignment.md](../plan/rootfs-fhs-alignment.md)。
 
 ### 命名禁词表
 

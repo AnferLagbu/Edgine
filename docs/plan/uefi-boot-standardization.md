@@ -100,12 +100,12 @@
 - **UB-4：aarch64 PE/COFF EFI stub 与 AAVMF 启动腿**
   - 描述：实现 AArch64 EFI 应用入口、EFI 配置表/DTB 交接与 `BootInfo` 填充，补齐 QEMU AAVMF 启动腿。
   - 方案：与 x86_64 共用同一契约测试；先在 QEMU virt + AAVMF 验证内存图/initrd/命令行，再补安装介质打包与双架构 CI 断言。
-  - 状态：[X]（`src/boot/uefi/aarch64.rs` + `scripts/make_uefi_dtb.py`：固定 `0x40080000` 内核页、DRAM 窗口内分配 initrd/DTB、按 `.dtbmeta` 回填大端 initrd 区间、清 cache 后以 `x0=dtb` 跳 `0x40080040`；AAVMF 原生 UKI+ESP 真跑通过）
+  - 状态：[X]（`src/boot/uefi/aarch64.rs` + `scripts/make_uefi_dtb.py`：固定 `0x40080000` 内核页、DRAM 窗口内分配 initrd/DTB、按 `.dtbmeta` 回填大端 initrd 区间、清 cache 后以 `x0=dtb` 跳 `0x40080040`；AAVMF 原生 UKI+ESP 真跑通过。aarch64 真机双场景（嵌入式 UEFI 外部 DTB + ARM 服务器 UEFI ACPI）另见 [aarch64-firmware-boot.md](./aarch64-firmware-boot.md)）
 
 - **UB-5：标准镜像布局与安装器接线**
   - 描述：按 UB-2 结论生成 GPT/ESP 磁盘镜像与 UKI/BLS 文件，接入安装器部署和 FHS `/boot`/ESP 路径约定；保留 BIOS/UEFI+GRUB2 旧路径作为长期兼容。
   - 方案：宿主镜像打包脚本或构建器生成标准 ESP 树和 manifest；安装器同一计划应用到磁盘；宿主审计锁定文件路径、分区类型与负例。
-  - 状态：[~]（`make uki/esp/uefi-disk` + `scripts/make_uefi_disk.py` 已生成标准 GPT/ESP 与 UKI/BLS；安装器写 ESP 与 FHS `/boot` 接线尚未改，留待安装器/RF 工程）
+  - 状态：[~]（`make uki/esp/uefi-disk` + `scripts/make_uefi_disk.py` 已生成标准 GPT/ESP 与 UKI/BLS，并导出 `<image>.manifest.json`（`boot_manifest`: 磁盘/ESP 文件清单 + `/boot/efi` 映射）；宿主契约锁已加。安装器写 ESP 与 FHS `/boot` 接线尚未改，留待安装器存储栈/RF 工程）
 
 - **UB-6：双架构 UEFI 门禁、文档与收口**
   - 描述：`ci/audit.sh full`、`make test-host`、双架构 QEMU 与 FHS/安装器联动全部通过；更新 `docs/explain/` 现状文档和启动/回退说明。

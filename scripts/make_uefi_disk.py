@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import argparse
 import binascii
+import json
 import os
 import struct
 import sys
@@ -296,6 +297,49 @@ def build_fat_esp(part_sectors: int, hidden_sectors: int, uki: bytes,
     return b.finalize(b"EDGINE_ESP")
 
 
+def boot_manifest(arch: str, uki_len: int, part_sectors: int) -> dict:
+    """返回 UB-5 安装器共享的启动布局清单 (JSON 可序列化).
+
+    该清单是宿主打包脚本与安装器之间的唯一布局契约: 磁盘/ESP 写入面与
+    FHS 挂载映射 (`/boot/efi` 挂 ESP, `/boot` 留给旧引导内核产物) 必须同源.
+    """
+    if arch == "x86_64":
+        boot_path = "/EFI/BOOT/BOOTX64.EFI"
+    elif arch == "aarch64":
+        boot_path = "/EFI/BOOT/BOOTAA64.EFI"
+    else:
+        raise ValueError(f"unsupported arch: {arch}")
+    return {
+        "schema": 1,
+        "arch": arch,
+        "disk": {
+            "size_bytes": DISK_SECTORS * SECTOR,
+            "sector_size": SECTOR,
+            "esp_start_lba": ESP_START,
+            "esp_sectors": part_sectors,
+            "esp_type_guid": ESP_GUID,
+        },
+        "esp": {
+            "volume_label": "EDGINE_ESP",
+            "files": [
+                {"path": boot_path, "role": "fallback", "size": uki_len},
+                {"path": "/EFI/Linux/edgine.efi", "role": "uki", "size": uki_len},
+                {"path": "/loader/entries/edgine.conf", "role": "bls-entry"},
+            ],
+        },
+        "fhs": {
+            "install_root_mode": "fhs3",
+            "boot_dir": "/boot",
+            "esp_mount": "/boot/efi",
+            "targets": {
+                "native_uki": "/boot/efi/EFI/Linux/edgine.efi",
+                "native_fallback": f"/boot/efi{boot_path}",
+                "bls_entry": "/boot/efi/loader/entries/edgine.conf",
+            },
+        },
+    }
+
+
 def build_image(arch: str, out: str) -> None:
     if arch == "x86_64":
         boot_name = b"BOOTX64 EFI"
@@ -351,7 +395,15 @@ def build_image(arch: str, out: str) -> None:
     esp_off = ESP_START * SECTOR
     if check[esp_off + 510:esp_off + 512] != b"\x55\xaa" or check[esp_off + 82:esp_off + 90] != b"FAT32   ":
         raise SystemExit("verify: bad FAT32 boot sector")
+    manifest_path = out + ".manifest.json"
+    manifest_tmp = manifest_path + ".tmp"
+    with open(manifest_tmp, "w", encoding="utf-8") as f:
+        json.dump(boot_manifest(arch, len(uki), part_sectors), f,
+                  ensure_ascii=False, indent=2, sort_keys=True)
+        f.write("\n")
+    os.replace(manifest_tmp, manifest_path)
     print(f"make_uefi_disk: {out} ({len(check)} bytes, ESP start LBA {ESP_START}, {part_sectors} sectors)")
+    print(f"make_uefi_disk: manifest {manifest_path}")
 
 
 def main() -> None:
