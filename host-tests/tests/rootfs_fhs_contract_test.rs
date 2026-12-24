@@ -8,10 +8,8 @@
 use std::fs;
 
 const MAKE_INITRAMFS: &str = "../scripts/make_initramfs_cpio.py";
-const INSTALL_CONFIG: &str = "../src/user/install/src/wizard/config.rs";
-const INSTALL_DEPLOY: &str = "../src/user/install/src/wizard/deploy.rs";
-const INSTALL_FINISH: &str = "../src/user/install/src/wizard/finish.rs";
-const INSTALL_MOD: &str = "../src/user/install/src/wizard/mod.rs";
+const INSTALL_FLOW: &str = "../src/user/install/src/flow.rs";
+const INSTALL_MANIFEST: &str = "../src/user/install/src/manifest.rs";
 const REF_NAMING: &str = "../docs/explain/ref-naming.md";
 const GUIDE_BOOT: &str = "../docs/explain/guide-hardware-boot.md";
 
@@ -35,6 +33,20 @@ fn archive_entries<'a>(cpio: &'a str, kind: &str) -> Vec<&'a str> {
             let (name, tail) = rest.split_once('"')?;
             tail.starts_with(&suffix).then_some(name)
         })
+        .collect()
+}
+
+fn quoted_block<'a>(src: &'a str, start: &str) -> Vec<&'a str> {
+    let at = src.find(start).unwrap_or_else(|| panic!("缺少 {start}"));
+    let rest = &src[at..];
+    let end = rest
+        .find("})")
+        .or_else(|| rest.find('}'))
+        .unwrap_or(rest.len());
+    rest[..end]
+        .split('"')
+        .enumerate()
+        .filter_map(|(i, s)| (i % 2 == 1).then_some(s))
         .collect()
 }
 
@@ -120,7 +132,7 @@ fn initramfs_layout_locks_fhs_and_test_namespace() {
     for needle in [
         "PRODUCTION_DIRS",
         "PRODUCTION_FILES",
-        "INSTALL_MEDIA_LAYOUT",
+        "INSTALL_ROOT_LAYOUT",
         "--install-media",
         "boot/esp/EFI/Linux/edgine.efi",
     ] {
@@ -146,96 +158,122 @@ fn initramfs_layout_locks_fhs_and_test_namespace() {
 }
 
 #[test]
+fn installer_target_dirs_cover_fhs() {
+    let cpio = read(MAKE_INITRAMFS);
+    // 目标根目录树由安装介质清单的 D 条目建立: 解析两组目录集合并断言 FHS 目录.
+    let mut target_dirs: Vec<&str> = quoted_block(&cpio, "PRODUCTION_DIRS = frozenset({")
+        .into_iter()
+        .chain(quoted_block(
+            &cpio,
+            "INSTALL_TARGET_EXTRA_DIRS = frozenset({",
+        ))
+        .filter(|d| *d != ".")
+        .collect();
+    target_dirs.sort_unstable();
+    target_dirs.dedup();
+    for dir in [
+        "bin",
+        "boot",
+        "boot/efi",
+        "boot/esp",
+        "dev",
+        "etc",
+        "etc/edgine",
+        "home",
+        "lib",
+        "lib/modules",
+        "media",
+        "mnt",
+        "opt",
+        "proc",
+        "root",
+        "run",
+        "sbin",
+        "srv",
+        "sys",
+        "tmp",
+        "usr",
+        "usr/bin",
+        "usr/lib",
+        "usr/sbin",
+        "usr/share",
+        "usr/share/backgrounds",
+        "usr/share/fonts",
+        "usr/share/icons",
+        "usr/share/themes",
+        "var",
+        "var/cache",
+        "var/lib",
+        "var/lib/edgine",
+        "var/log",
+        "var/tmp",
+    ] {
+        assert!(
+            target_dirs.contains(&dir),
+            "安装器目标根目录树缺 FHS 目录: {dir}"
+        );
+    }
+}
+
+#[test]
 fn installer_uses_fhs_target_layout() {
-    let config = read(INSTALL_CONFIG);
-    let deploy = read(INSTALL_DEPLOY);
-    let finish = read(INSTALL_FINISH);
-    let wizard = read(INSTALL_MOD);
+    let flow = read(INSTALL_FLOW);
+    let manifest = read(INSTALL_MANIFEST);
+    let cpio = read(MAKE_INITRAMFS);
 
     for legacy in ["/mnt/cfg", "/mnt/app", "/mnt/data", "/mnt/gui", "/mnt/temp"] {
-        assert!(!config.contains(legacy), "安装器仍创建旧目录 {legacy}");
+        assert!(
+            !flow.contains(legacy) && !manifest.contains(legacy),
+            "安装器仍创建旧目录 {legacy}"
+        );
     }
-    for dir in [
-        "/mnt/bin",
-        "/mnt/boot",
-        "/mnt/boot/efi",
-        "/mnt/dev",
-        "/mnt/etc",
-        "/mnt/home",
-        "/mnt/lib",
-        "/mnt/lib/modules",
-        "/mnt/media",
-        "/mnt/mnt",
-        "/mnt/opt",
-        "/mnt/proc",
-        "/mnt/root",
-        "/mnt/run",
-        "/mnt/sbin",
-        "/mnt/srv",
-        "/mnt/sys",
-        "/mnt/tmp",
-        "/mnt/usr",
-        "/mnt/usr/bin",
-        "/mnt/usr/lib",
-        "/mnt/usr/sbin",
-        "/mnt/usr/share",
-        "/mnt/usr/share/backgrounds",
-        "/mnt/usr/share/fonts",
-        "/mnt/usr/share/icons",
-        "/mnt/usr/share/themes",
-        "/mnt/var",
-        "/mnt/var/cache",
-        "/mnt/var/lib",
-        "/mnt/var/lib/edgine",
-        "/mnt/var/log",
-        "/mnt/var/tmp",
-    ] {
-        assert!(config.contains(dir), "安装器目录树缺 FHS 目标目录: {dir}");
-    }
+
     assert!(
-        config.contains("/mnt/etc/hostname") && config.contains("/mnt/etc/fstab"),
-        "hostname/fstab 必须写入 /mnt/etc"
-    );
-    assert!(
-        config.contains("/tmp      ramfs")
-            && config.contains("/boot/efi vfat")
-            && config.contains("LABEL=EDGINE_ESP /boot/efi"),
+        flow.contains("none /tmp ramfs")
+            && flow.contains("/boot/efi vfat")
+            && flow.contains("LABEL=EDGINE_ESP /boot/efi"),
         "fstab 必须把 /temp 迁到 /tmp、列出 /boot/efi 并使用真实 FAT 卷标"
     );
     assert!(
-        !config.contains("/temp   ramfs") && !config.contains("none    /boot/efi"),
+        !flow.contains("/temp   ramfs") && !flow.contains("none    /boot/efi"),
         "fstab 仍含旧 /temp 挂载点或 /boot/efi none 占位"
     );
 
-    assert!(
-        deploy.contains("dst_rel: b\"boot/kernel.bin\\0\"")
-            && deploy.contains("dst_rel: b\"bin/init\\0\"")
-            && deploy.contains("dst_rel: b\"bin/eash\\0\"")
-            && deploy.contains("dst_rel: b\"bin/installguide\\0\""),
-        "部署清单必须使用 FHS 目标路径"
-    );
-    for legacy in ["cfg/", "app/", "data/", "gui/", "temp/"] {
-        assert!(!deploy.contains(legacy), "部署清单仍含旧相对路径 {legacy}");
+    // 目标文件清单与部署前缀: 清单条目相对目标根, 部署到 /mnt.
+    for rel in [
+        "\"init\": \"init.bin\"",
+        "\"bin/eash\": \"eash.bin\"",
+        "\"bin/fbterm\": \"fbterm.bin\"",
+        "\"bin/httpsrv\": \"httpsrv.bin\"",
+        "\"bin/wasmrun\": \"wasmrun.bin\"",
+        "\"boot/kernel.bin\": \"boot/kernel.bin\"",
+    ] {
+        assert!(cpio.contains(rel), "安装目标根清单缺 FHS 目标路径: {rel}");
     }
     assert!(
-        finish.contains("/mnt/var/lib/edgine/installed")
-            && !finish.contains("/mnt/.edgine_installed"),
-        "安装标记必须落在 /var/lib/edgine"
+        manifest.contains("const MOUNT_PREFIX: &[u8] = b\"/mnt\";"),
+        "manifest 部署前缀必须是 /mnt"
     );
 
-    let tree = wizard
-        .find("config::directory_tree()")
-        .unwrap_or_else(|| panic!("wizard 未调用 directory_tree"));
-    let deploy_at = wizard
-        .find("deploy::deploy_all()")
-        .unwrap_or_else(|| panic!("wizard 未调用 deploy_all"));
-    let hostname_at = wizard
-        .find("config::hostname()")
-        .unwrap_or_else(|| panic!("wizard 未调用 hostname"));
     assert!(
-        tree < deploy_at && tree < hostname_at,
-        "directory_tree 必须先于部署与 hostname/fstab 执行"
+        flow.contains("/mnt/var/lib/edgine/install.complete")
+            && flow.contains("/mnt/var/lib/edgine/installing")
+            && !flow.contains("/mnt/.edgine_installed"),
+        "安装标记必须落在 /var/lib/edgine (未完成标记与完成标记)"
     );
+
+    let verify_at = flow
+        .find("manifest.preflight()?")
+        .expect("flow 未调用 manifest.preflight");
+    let apply_at = flow
+        .find("apply_install(&manifest")
+        .expect("flow 未调用 apply_install");
+    assert!(verify_at < apply_at, "载荷预检必须先于擦盘与部署");
+    let deploy_at = flow
+        .find("manifest.deploy()?")
+        .expect("flow 未调用 manifest.deploy");
+    let marker_at = flow.find("installing").expect("flow 未写未完成标记");
+    assert!(deploy_at < marker_at, "必须先部署目标根再写未完成标记");
 }
 
 #[test]

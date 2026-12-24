@@ -34,6 +34,23 @@ pub fn hdd_write_sector(drive: u8, sector: u64, buf: &[u8]) -> i32 {
     crate::privileged::egdf::egdf_blk_write(drive, sector, buf)
 }
 
+/// 向指定块设备连续写入多个扇区, 返回 0 表示成功
+///
+/// `buf.len()` 必须是 512 的整数倍; 底层按设备单次请求上限分块提交。
+#[must_use]
+pub fn hdd_write_sectors(drive: u8, sector: u64, buf: &[u8]) -> i32 {
+    if buf.is_empty() || !buf.len().is_multiple_of(512) {
+        return crate::privileged::error::KernelError::InvalidArgument.as_i32();
+    }
+    let Ok(count) = u32::try_from(buf.len() / 512) else {
+        return crate::privileged::error::KernelError::InvalidArgument.as_i32();
+    };
+    match crate::privileged::egdf::egdf_blk_write_sectors(drive, sector, count, buf) {
+        Ok(()) => 0,
+        Err(error) => error.as_i32(),
+    }
+}
+
 /// 向指定块设备下发持久化屏障, 返回 0 表示成功
 #[must_use]
 pub fn hdd_flush(drive: u8) -> i32 {

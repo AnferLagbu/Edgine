@@ -302,7 +302,7 @@ fn test_membership_change_requires_claim_and_claim_never_blocks() {
     // 一切归属变更都经认领 (搬定主体 = eevdf_place_on_inner, 公有入口只做委托).
     for (sig, needle) in [
         (
-            "fneevdf_place_on_inner(pid:Pid,dst_cpu:u32,owner_landing:bool,kind:PlacementKind",
+            "fneevdf_place_on_critical(pid:Pid,dst_cpu:u32,owner_landing:bool,kind:PlacementKind",
             "Self::claim_rq(pid)",
         ),
         ("fneevdf_deactivate(pid:Pid)", "Self::claim_rq(pid)"),
@@ -359,9 +359,9 @@ fn test_enqueue_is_single_entry_under_ascending_double_lock() {
     );
     let place = fn_body(
         &sched,
-        "fneevdf_place_on_inner(pid:Pid,dst_cpu:u32,owner_landing:bool,kind:PlacementKind",
+        "fneevdf_place_on_critical(pid:Pid,dst_cpu:u32,owner_landing:bool,kind:PlacementKind",
     )
-    .expect("eevdf_place_on_inner 不存在");
+    .expect("eevdf_place_on_critical 不存在");
     assert!(
         place.contains("ifsrc_cpu==NO_RQ_CPU||src_cpu==dst_cpu{")
             && place.contains("}elseifsrc_cpu<dst_cpu{"),

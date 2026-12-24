@@ -313,7 +313,20 @@ pub fn handle_user_page_fault(info: PageFaultInfo) -> PfResult {
         };
     }
 
-    if info.access.user && is_stack_expansion_candidate(addr) {
+    // 仅对不存在的页做栈扩展; 已存在页的保护/取指故障不得重映射覆盖原页.
+    // 错误码 present=0 可能来自陈旧 TLB / 并发映射窗口, 此时页表叶项实际已存在:
+    // 若仍按缺页分配新零页并覆盖 PTE, 会抹掉原栈页内容, 返回后直接 RIP=0 崩溃.
+    if info.access.user
+        && !info.page.present
+        && !info.access.instruction
+        && is_stack_expansion_candidate(addr)
+    {
+        let pte_present = super::Vmm::get_pte_value(user_cr3, VirtAddr(info.fault_addr))
+            .is_some_and(|pte| (pte & 1) != 0);
+        if pte_present {
+            super::arch::tlb_flush_page(addr);
+            return PfResult::Fixed;
+        }
         return handle_stack_expansion_simple(addr, user_cr3);
     }
 

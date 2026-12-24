@@ -37,7 +37,7 @@ edgine 自有内核代码 100% Rust（privileged unsafe + functions safe），AB
 
 ### 路径层级
 
-目标采用 Linux 标准路径层级（FHS 3.0），分两层执行：安装后的目标根由安装器按 FHS 3.0 建立（`/bin` 放系统入口，`/etc` 放主机名与 fstab，`/usr` 放应用与静态资源，`/var` 放可变状态，`/run`、`/tmp` 放运行期目录，`/boot` 放旧引导路径内核，`/boot/efi` 挂 ESP 且 fstab 使用 `LABEL=EDGINE_ESP`）；默认 initramfs 只打包最小启动树（`/init` 与 `/bin` 五个生产入口及标准空目录），`/opt/edgine-test`、`/opt/lc1d`、`/opt/lc2d`、`/usr/{bin,lib}/python3.13`、`/lib*` 动态库夹具与 `/etc/ld.so.cache` 仅随 `--selftest-payload` 测试打包进入，不再常驻产品镜像，详见 [rootfs-fhs-alignment.md](../plan/rootfs-fhs-alignment.md)。
+目标采用 Linux 标准路径层级（FHS 3.0），分两层执行：安装后的目标根由安装器按 FHS 3.0 建立（`/bin` 放系统入口，`/etc` 放主机名、fstab、os-release 与安装配置，`/usr` 放应用与静态资源，`/var` 放可变状态与 `/var/lib/edgine` 安装标记，`/run`、`/tmp` 放运行期目录，`/boot` 放旧引导路径内核，`/boot/efi` 挂 ESP 且 fstab 使用 `LABEL=EDGINE_ESP`）；安装器 v2 从安装介质 `/payload/manifest` 的目录/文件清单校验并部署 36 个 FHS 目标目录与六个载荷文件（`/boot/kernel.bin`、`/bin/{init,eash,fbterm,httpsrv,wasmrun}`），不再使用旧 `wizard` 的自家目录体系。默认 initramfs 只打包最小启动树（`/init` 与 `/bin` 五个生产入口及标准空目录），`/opt/edgine-test`、`/opt/lc1d`、`/opt/lc2d`、`/usr/{bin,lib}/python3.13`、`/lib*` 动态库夹具与 `/etc/ld.so.cache` 仅随 `--selftest-payload` 测试打包进入，不再常驻产品镜像，详见 [rootfs-fhs-alignment.md](../plan/rootfs-fhs-alignment.md)。
 
 ### 命名禁词表
 

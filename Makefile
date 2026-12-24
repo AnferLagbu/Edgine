@@ -945,18 +945,53 @@ esp: $(ESP_DIR)/EFI/Linux/edgine.efi $(ESP_DIR)/EFI/BOOT/$(UEFI_BOOT_NAME) $(ESP
 uefi-disk: uki esp
 	./scripts/make_uefi_disk.sh $(ARCH)
 
-# UB-5b: 安装介质 initramfs — 在生产最小根上带 /boot/kernel.bin 与标准
-# /boot/esp 源树; 安装器 boot_install 从该树实际写目标盘 FAT32 ESP.
+# 安装介质 (v2): 独立安装器 initramfs — 根 `/init` 为 install.bin,
+# `/payload/rootfs` + `/payload/manifest` 为目标根载荷与校验清单,
+# `/boot/esp` 为目标系统 ESP 源树; 由安装器自身 UKI 启动, 与目标 UKI 分离.
 INSTALL_CPIO = $(USER_BUILD_DIR)/initramfs-install.cpio
 INSTALL_STAGE_DIR = $(ARCH_BUILD_DIR)/install-root
-install-media: all user uki esp
+TARGET_CMDLINE := $(if $(filter aarch64,$(ARCH)),console=ttyAMA0 rdinit=/init,console=ttyS0 rdinit=/init)
+TARGET_CMDLINE_FILE = $(ARCH_BUILD_DIR)/target-cmdline.txt
+TARGET_DTB = $(ARCH_BUILD_DIR)/uefi-target.dtb
+TARGET_DTB_META = $(ARCH_BUILD_DIR)/uefi-target.dtbmeta
+TARGET_UKI_EXTRA_SECTIONS = $(if $(filter aarch64,$(ARCH)),--section .dtb=$(TARGET_DTB) --section .dtbmeta=$(TARGET_DTB_META),)
+INSTALLER_DTB = $(ARCH_BUILD_DIR)/uefi-installer.dtb
+INSTALLER_DTB_META = $(ARCH_BUILD_DIR)/uefi-installer.dtbmeta
+INSTALLER_UKI_EXTRA_SECTIONS = $(if $(filter aarch64,$(ARCH)),--section .dtb=$(INSTALLER_DTB) --section .dtbmeta=$(INSTALLER_DTB_META),)
+INSTALLER_CMDLINE := $(if $(filter aarch64,$(ARCH)),console=ttyAMA0 rdinit=/init egfs.memory=1,console=ttyS0 rdinit=/init egfs.memory=1)
+INSTALLER_CMDLINE_FILE = $(ARCH_BUILD_DIR)/installer-cmdline.txt
+INSTALLER_UKI = $(ARCH_BUILD_DIR)/edgine-installer.efi
+INSTALLER_DISK_IMAGE = $(ARCH_BUILD_DIR)/edgine-installer.img
+install-media: all user $(UEFI_STUB)
 	@rm -rf $(INSTALL_STAGE_DIR)
-	@mkdir -p $(INSTALL_STAGE_DIR)/boot/esp
-	@cp $(USER_BUILD_DIR)/*.bin $(INSTALL_STAGE_DIR)/
-	@cp -a $(ESP_DIR)/. $(INSTALL_STAGE_DIR)/boot/esp/
+	@mkdir -p $(INSTALL_STAGE_DIR)/boot/esp/EFI/Linux $(INSTALL_STAGE_DIR)/boot/esp/EFI/BOOT $(INSTALL_STAGE_DIR)/boot/esp/loader/entries
+	@cp $(USER_BUILD_DIR)/init.bin $(USER_BUILD_DIR)/install.bin \
+		$(USER_BUILD_DIR)/eash.bin $(USER_BUILD_DIR)/fbterm.bin \
+		$(USER_BUILD_DIR)/httpsrv.bin $(USER_BUILD_DIR)/wasmrun.bin \
+		$(INSTALL_STAGE_DIR)/
 	@cp $(ARCH_BUILD_DIR)/kernel.bin $(INSTALL_STAGE_DIR)/boot/kernel.bin
+	@printf '%s' '$(TARGET_CMDLINE)' > $(TARGET_CMDLINE_FILE)
+ifeq ($(ARCH),aarch64)
+	@python3 scripts/make_uefi_dtb.py --out $(TARGET_DTB) --meta $(TARGET_DTB_META) \
+		--cmdline '$(TARGET_CMDLINE)' --smp 2 --mem-base 0x40000000 --mem-size 0x20000000
+	@python3 scripts/make_uefi_dtb.py --out $(INSTALLER_DTB) --meta $(INSTALLER_DTB_META) \
+		--cmdline '$(INSTALLER_CMDLINE)' --smp 2 --mem-base 0x40000000 --mem-size 0x20000000
+endif
+	@python3 scripts/make_uki.py --stub $(UEFI_STUB) --out $(INSTALL_STAGE_DIR)/boot/esp/EFI/Linux/edgine.efi \
+		--section .linux=$(ARCH_BUILD_DIR)/kernel.bin \
+		--section .initrd=$(USER_CPIO) \
+		--section .cmdline=$(TARGET_CMDLINE_FILE) $(TARGET_UKI_EXTRA_SECTIONS)
+	@cp $(INSTALL_STAGE_DIR)/boot/esp/EFI/Linux/edgine.efi $(INSTALL_STAGE_DIR)/boot/esp/EFI/BOOT/$(UEFI_BOOT_NAME)
+	@printf '%s\n' 'title Edgine' 'sort-key edgine' 'linux /EFI/Linux/edgine.efi' > $(INSTALL_STAGE_DIR)/boot/esp/loader/entries/edgine.conf
 	@python3 $(MK_CPIO_PY) --arch $(ARCH) --src $(INSTALL_STAGE_DIR) \
 		--out $(INSTALL_CPIO) --install-media
+	@printf '%s' '$(INSTALLER_CMDLINE)' > $(INSTALLER_CMDLINE_FILE)
+	@python3 scripts/make_uki.py --stub $(UEFI_STUB) --out $(INSTALLER_UKI) \
+		--section .linux=$(ARCH_BUILD_DIR)/kernel.bin \
+		--section .initrd=$(INSTALL_CPIO) \
+		--section .cmdline=$(INSTALLER_CMDLINE_FILE) $(INSTALLER_UKI_EXTRA_SECTIONS)
+	@python3 scripts/make_uefi_disk.py $(ARCH) --uki $(INSTALLER_UKI) \
+		--out $(INSTALLER_DISK_IMAGE) --disk-mib 128
 
 $(STAGE1_BIN): src/kernel/privileged/boot/stage1.asm
 	@mkdir -p $(ARCH_BUILD_DIR)

@@ -1,6 +1,6 @@
 # UEFI 原生引导与统一启动标准工程
 
-> 当前情况：已按用户拍板的 A 方案（EFI stub + UKI 直接启动）落地双架构原生 UEFI stub、UKI 打包、GPT/ESP 磁盘镜像与 OVMF/AAVMF 双架构门禁；旧 x86_64 BIOS/GRUB2 Multiboot2 ISO、OVMF+GRUB2 UEFI 与 aarch64 QEMU `-kernel`/U-Boot extlinux 路径按用户裁定长期保留兼容。安装器写 ESP 已由 UB-5b 接入存储栈（GPT/FAT32/UKI/BLS 与 `LABEL=EDGINE_ESP` fstab）；真机平台 DTB 发现仍未完成，登记在 aarch64 边界中。
+> 当前情况：已按用户拍板的 A 方案（EFI stub + UKI 直接启动）落地双架构原生 UEFI stub、UKI 打包、GPT/ESP 磁盘镜像与 OVMF/AAVMF 双架构门禁；旧 x86_64 BIOS/GRUB2 Multiboot2 ISO、OVMF+GRUB2 UEFI 与 aarch64 QEMU `-kernel`/U-Boot extlinux 路径按用户裁定长期保留兼容。安装器写 ESP 已由 UB-5b 接入存储栈（GPT/FAT32/UKI/BLS 与 `LABEL=EDGINE_ESP` fstab），安装器 v2 已重写为清单 CRC 预检 → GPT/ESP/EGFS 格式化 → FHS 目标根部署 → `boot_install` 的完整流程，并在 x86_64/aarch64 QEMU 自动安装中验证目标盘二次启动；真机平台 DTB 发现仍未完成，登记在 aarch64 边界中。
 
 ## 工程计划 UB: UEFI 原生引导与统一启动标准
 
@@ -105,7 +105,7 @@
 - **UB-5：标准镜像布局与安装器接线**
   - 描述：按 UB-2 结论生成 GPT/ESP 磁盘镜像与 UKI/BLS 文件，接入安装器部署和 FHS `/boot`/ESP 路径约定；保留 BIOS/UEFI+GRUB2 旧路径作为长期兼容。
   - 方案：宿主镜像打包脚本或构建器生成标准 ESP 树和 manifest；安装器同一计划应用到磁盘；宿主审计锁定文件路径、分区类型与负例。
-  - 状态：[X]（`make uki/esp/uefi-disk` 与 `boot_manifest` 已落地；RF-4 已迁安装器目标根；UB-5b 在 `src/kernel/functions/sgeg/storage/esp.rs` 实现保护 MBR/主备份 GPT/ANTX + FAT32 ESP 安全写入，`disk_partition`/`fat_format`/`disk_format`/`boot_install` 接通真实块设备；安装介质由 `make install-media` 打包 `/boot/kernel.bin` 与 `/boot/esp`；fstab 写 `LABEL=EDGINE_ESP`。无 GPT 的 x86_64 旧盘仍走 privileged BIOS/MBR 路径；完整安装器 QEMU 端到端安装流程未纳入本工程门禁）
+  - 状态：[X]（`make uki/esp/uefi-disk` 与 `boot_manifest` 已落地；RF-4 已迁安装器目标根，安装器 v2 已重写 `src/user/install/src/{flow,manifest,boot}.rs` 并删除旧 `wizard`；UB-5b 在 `src/kernel/functions/sgeg/storage/esp.rs` 实现保护 MBR/主备份 GPT/ANTX + FAT32 ESP 安全写入，`disk_partition`/`fat_format`/`disk_format`/`boot_install` 接通真实块设备；安装介质由 `make install-media` 打包 `/boot/kernel.bin` 与 `/boot/esp`；fstab 写 `LABEL=EDGINE_ESP`。安装器 v2 已通过双架构 QEMU 自动安装与目标盘二次启动专项验证；完整安装端到端由专项脚本覆盖，尚不是七门槛固定 leg。无 GPT 的 x86_64 旧盘仍走 privileged BIOS/MBR 路径，但当前安装器流程总是先创建 GPT/ESP；旧 BIOS + GRUB2 Multiboot2 ISO 与 OVMF + GRUB2 路径继续由 `qemu_boot_test.sh`/`uefi_boot_test.sh` 验证并长期保留）
 
 - **UB-6：双架构 UEFI 门禁、文档与收口**
   - 描述：`ci/audit.sh full`、`make test-host`、双架构 QEMU 与 FHS/安装器联动全部通过；更新 `docs/explain/` 现状文档和启动/回退说明。

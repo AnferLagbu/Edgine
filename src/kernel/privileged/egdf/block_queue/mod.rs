@@ -128,6 +128,7 @@ impl BlockCompletion {
             // 本 pid 并尝试唤醒. 若唤醒落在置 Blocked 之前, 下面的复核
             // 会看到 done 并调用 scheduler_unblock 撤销阻塞.
             self.pid.store(pid, Ordering::Release);
+            crate::klog_warn!(Driver, "[BLKQ-DBG] completion wait sleep pid={}", pid);
             scheduler_block(BlockReason::WaitingForIo);
             if let Some(result) = self.try_result() {
                 scheduler_unblock(pid);

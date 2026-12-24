@@ -47,6 +47,7 @@ impl EgfsData {
         self.clear_dirty_tracking();
         {
             let mut datasets = self.datasets.lock();
+            datasets.clear();
             let root_ds = EgfsDataset::new(0, "root", 0);
             datasets.push(root_ds);
         }
@@ -85,7 +86,7 @@ impl EgfsData {
     pub(crate) fn format_on_device(
         &self,
         device: Arc<dyn EgfsBlockDevice>,
-        drive_id: u8,
+        _drive_id: u8,
         part_start: u32,
         asize: u64,
     ) -> bool {
@@ -102,11 +103,14 @@ impl EgfsData {
             part_start
         );
         self.spa.disk_present.store(true, Ordering::Release);
-        let mut vdev_cfg = crate::functions::fs::egfs::vdev::EgfsVdevConfig::new_disk(
-            u16::from(drive_id),
-            "disk",
-            12,
-        );
+        // 格式化必须重置内存态 uberblock/txg, 避免沿用挂载失败路径留下的旧根指针.
+        self.spa.txg_current.store(1, Ordering::Release);
+        self.spa.alloc_watermark.store(0, Ordering::Release);
+        self.spa.reset_uberblock();
+        // 池内主 vdev 使用稳定逻辑号 0, 物理驱动号只属于本次运行的块设备绑定;
+        // 块指针/spacemap 持久化的是逻辑 vdev_id, 重启后驱动号变化不能改变它.
+        let mut vdev_cfg =
+            crate::functions::fs::egfs::vdev::EgfsVdevConfig::new_disk(0, "disk", 12);
         vdev_cfg.asize = asize;
         vdev_cfg.partition_start = part_start;
         self.spa.add_vdev_with_device(vdev_cfg, device);
@@ -168,11 +172,10 @@ impl EgfsData {
         self.apply_budget_limits();
         // vdev 必须先于 uberblock 读注册: SPA 扇区 I/O 的 drive 唯一权威来源是 vdev 列表,
         // 未注册即无 drive ⇒ 128 个槽位全读失败 → 每次启动误判空盘并重新格式化.
-        let mut vdev_cfg = crate::functions::fs::egfs::vdev::EgfsVdevConfig::new_disk(
-            u16::from(drive_id),
-            "disk",
-            12,
-        );
+        // 主 vdev 的持久身份恒为 0; 物理块设备由注入的 device 承载, drive_id 仅用于诊断.
+        let _ = drive_id;
+        let mut vdev_cfg =
+            crate::functions::fs::egfs::vdev::EgfsVdevConfig::new_disk(0, "disk", 12);
         vdev_cfg.asize = asize;
         vdev_cfg.partition_start = part_start;
         self.spa.add_vdev_with_device(vdev_cfg, device);
@@ -228,6 +231,7 @@ impl EgfsData {
         self.snap_mgr.reset();
         {
             let mut datasets = self.datasets.lock();
+            datasets.clear();
             let root_ds = EgfsDataset::new(0, "root", 0);
             datasets.push(root_ds);
         }

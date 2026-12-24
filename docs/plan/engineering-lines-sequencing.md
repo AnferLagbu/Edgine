@@ -356,7 +356,7 @@
 - **F-11：UB UEFI 原生引导与统一启动标准立项**
   - 描述：登记当前 x86_64 GRUB2 Multiboot2 ISO/OVMF+SeaBIOS 与 aarch64 QEMU `-kernel` 双路径，对照 EFI stub/UKI、BLS、GPT/ESP/DPS 与 aarch64 UEFI 的差距；先固化统一启动信息契约，不改代码。
   - 方案：详见 [uefi-boot-standardization.md](./uefi-boot-standardization.md)；UB-1 盘点契约、UB-2 由用户拍板 A/B 启动栈，UB-3..UB-6 分架构施工与接入门禁，且与 FHS RF 的 `/boot`/安装器边界联动。
-  - 状态：[X]（已按用户决策 A 落地 UB-1..UB-4/UB-6：双架构 EFI stub + UKI、GPT/ESP/BLS 镜像与 OVMF/AAVMF 原生门禁；UB-5b 安装器写 ESP 已接存储栈；旧 x86_64 BIOS/UEFI+GRUB2 与 aarch64 QEMU `-kernel`/U-Boot extlinux 按用户裁定长期保留兼容）
+  - 状态：[X]（已按用户决策 A 落地 UB-1..UB-4/UB-6：双架构 EFI stub + UKI、GPT/ESP/BLS 镜像与 OVMF/AAVMF 原生门禁；UB-5b 安装器写 ESP 已接存储栈；安装器 v2 已重写并经双架构 QEMU 自动安装验证；旧 x86_64 BIOS/UEFI+GRUB2 与 aarch64 QEMU `-kernel`/U-Boot extlinux 按用户裁定长期保留兼容）
 
 - **F-12：aarch64 双场景固件启动立项**
   - 描述：aarch64 原生 UEFI 目前只验证 QEMU virt 模板；用户要求通用内核对嵌入式 UEFI 板（DTB）与 ARM 服务器（UEFI + ACPI）两种场景都覆盖。

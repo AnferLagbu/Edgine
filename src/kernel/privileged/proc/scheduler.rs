@@ -227,6 +227,7 @@ static LAST_REAP_TICK: AtomicU64 = AtomicU64::new(0);
 /// 该恢复正常不应命中; 命中即说明屏障延迟投送与 reap 补投都漏投, 属需要留证的
 /// 协议失效, 但长期持续时逐 tick 打印会把串口写成瓶颈, 故只留前若干行定性.
 static ORPHAN_RECOVERED: AtomicU64 = AtomicU64::new(0);
+static DOUBLE_RUN_DIAG: AtomicU64 = AtomicU64::new(0);
 const ORPHAN_REPORT_BUDGET: u64 = 8;
 
 /// 调度策略 — 决定任务进入哪条运行队列及其抢占语义。
@@ -509,6 +510,9 @@ struct RqClaim {
     prev_cpu: u32,
     /// 是否已把归属提交为新值; `false` 时 Drop 回滚.
     committed: bool,
+    /// 认领前本核中断标志. 认领到提交/回滚期间必须关中断, 否则 RAII 凭证
+    /// 会随被抢占切走的任务栈悬置, 把 `MIGRATE_PENDING` 永久留在进程上.
+    irq_flags: usize,
 }
 
 impl RqClaim {
@@ -526,6 +530,7 @@ impl Drop for RqClaim {
         if !self.committed {
             Scheduler::set_rq_cpu(self.pid, self.prev_cpu);
         }
+        crate::arch!(interrupt_restore(self.irq_flags));
     }
 }
 
@@ -627,6 +632,19 @@ fn find_subreaper_ancestor(start_tgid: u32) -> u32 {
         tgid = parent;
     }
     1
+}
+
+/// `Scheduler::cancel_block` 的撤销结果.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum BlockCancelOutcome {
+    /// 任务仍处于 `Blocked`, 已恢复为 `Running` (未进运行队列).
+    Canceled,
+    /// 任务已被并发完成中断唤醒为 `Ready`, 应由调用方走正常阻塞收尾.
+    AlreadyAwake,
+    /// 任务已被中断退出路径重新调度回 `Running`, 调用方直接继续即可.
+    AlreadyRunning,
+    /// 任务不是本核当前线程, 或状态不可撤销.
+    NotCurrent,
 }
 
 impl Scheduler {
@@ -967,7 +985,8 @@ impl Scheduler {
     /// 等待者手里可能正攥着对方需要的 rq 锁 (见 `process::MIGRATE_PENDING`).
     /// 成功返回认领凭证, 未提交即 Drop 自动回滚.
     fn try_claim_rq(pid: Pid) -> Option<RqClaim> {
-        PROCESS_TABLE
+        let irq_flags = crate::arch!(interrupt_disable());
+        let prev_cpu = PROCESS_TABLE
             .with_process(pid, |p| {
                 let cur = p.eevdf_rq_cpu.load(Ordering::Acquire);
                 if cur == MIGRATE_PENDING {
@@ -978,12 +997,18 @@ impl Scheduler {
                     .ok()
                     .map(|_| cur)
             })
-            .flatten()
-            .map(|prev_cpu| RqClaim {
+            .flatten();
+        if let Some(prev_cpu) = prev_cpu {
+            Some(RqClaim {
                 pid,
                 prev_cpu,
                 committed: false,
+                irq_flags,
             })
+        } else {
+            crate::arch!(interrupt_restore(irq_flags));
+            None
+        }
     }
 
     /// 认领 + 有限重试 ([`Self::try_claim_rq`] 的等待者语义在锁外完成, 不持 PCB 锁自旋).
@@ -1039,6 +1064,24 @@ impl Scheduler {
     /// 若这里也拒收, prev 的可运行性会被藏到下一次切换 (`reap_off_cpu`) 为止,
     /// 本核的抢占判据在这段区间里看不见它.
     fn eevdf_place_on_inner(
+        pid: Pid,
+        dst_cpu: u32,
+        owner_landing: bool,
+        kind: PlacementKind,
+    ) -> PlacementOutcome {
+        // 认领归属到提交/回滚之间必须原子于本核中断: RqClaim 是栈上 RAII,
+        // 若在 claim 已置 MIGRATE_PENDING 后被定时器/软中断抢占并在中断退出路径
+        // 发生 schedule 切走, 该凭证会随被切走的任务栈悬置, 期间该 pid 的唤醒
+        // 全部认领失败甚至跨核重复投送. 保存并恢复调用前 IF, 允许已关中断的
+        // 调度器入口复用.
+        let saved_flags = crate::arch!(interrupt_disable());
+        let outcome = Self::eevdf_place_on_critical(pid, dst_cpu, owner_landing, kind);
+        crate::arch!(interrupt_restore(saved_flags));
+        outcome
+    }
+
+    /// [`Self::eevdf_place_on_inner`] 的中断屏蔽临界区主体: 入参已关中断.
+    fn eevdf_place_on_critical(
         pid: Pid,
         dst_cpu: u32,
         owner_landing: bool,
@@ -1345,43 +1388,29 @@ impl Scheduler {
                         Ordering::Release,
                     );
                 }
-                true
+                let owner = p.eevdf_on_cpu_cpu.load(Ordering::Acquire);
+                (
+                    true,
+                    (owner < crate::privileged::smp::get_cpu_count()).then_some(owner),
+                )
             } else {
-                false
+                (false, None)
             }
         });
         match still_on_cpu {
             // 屏障仍在位: 已在本临界区把状态翻成 Ready, 落地交占用者核 reap 补投.
             // 同时找出占用者核，令调用方在锁外踢它一次：它可能正停在 idle
             // 的 hlt/wfi 上，不会主动进入 schedule() 来 reap 这次补投.
-            Some(true) => Some(PlacementOutcome {
+            Some((true, owner)) => Some(PlacementOutcome {
                 landed: true,
                 need_resched: false,
-                kick_cpu: Self::on_cpu_owner(pid),
+                kick_cpu: owner,
             }),
             // 屏障已在本快照之后被清除: 由调用方把任务投进目的核的树.
-            Some(false) => None,
+            Some((false, _)) => None,
             // pid 已从进程表消失: 无权投送, 认领凭证 Drop 自动回滚归属.
             None => Some(PlacementOutcome::FAILED),
         }
-    }
-
-    /// 查找 `eevdf_on_cpu` 任务的占用者核.
-    ///
-    /// 占用者要么仍是该核 `current`（`schedule()` 尚未切走），要么已写入
-    /// 该核 `prev`（上下文已切走、`reap_off_cpu` 尚未消费）。两者都查不到
-    /// 时，占用者核正处在 `reap_off_cpu` 的 `prev.swap(0)` 之后、清屏障
-    /// 之前；该路径已持有/在等进程表锁，会在本次 `place_barrier` 释放
-    /// 表锁后继续完成清位与补投，无需再发 IPI.
-    fn on_cpu_owner(pid: Pid) -> Option<u32> {
-        let online = crate::privileged::smp::get_cpu_count();
-        for cpu in 0..online {
-            let pc = per_cpu_for(cpu);
-            if pc.current.load(Ordering::SeqCst) == pid || pc.prev.load(Ordering::SeqCst) == pid {
-                return Some(cpu);
-            }
-        }
-        None
     }
 
     /// 屏障延迟投送后叫醒占用者核执行 `reap_off_cpu`.
@@ -1725,9 +1754,26 @@ impl Scheduler {
         // 的情况下发生第二次切换 ⇒ 无遗漏.
         Self::reap_off_cpu(per_cpu);
 
-        let next_pid = Self::pick_next_task(per_cpu, current_pid);
+        // 入睡前被并发唤醒: 任务已由 `place_barrier` 翻成 `Ready` 且仍占着
+        // 本核 (`eevdf_on_cpu`), 尚未进运行树. 此时不得切到 idle 后等下一次
+        // 中断补投 (tickless 下会拖到超时死线), 直接撤销本次入睡继续运行.
+        if current_pid != 0 && Self::woken_while_current(current_pid) {
+            PROCESS_TABLE.with_process(current_pid, Self::restore_current_running);
+            if saved_flags & 0x200 != 0 {
+                crate::arch!(interrupt_enable());
+            }
+            return Some(current_pid);
+        }
 
-        let Some(next) = next_pid else {
+        let Some(next) = Self::pick_next_task(per_cpu, current_pid) else {
+            if saved_flags & 0x200 != 0 {
+                crate::arch!(interrupt_enable());
+            }
+            return None;
+        };
+
+        // 双核诊断 + 防护: 同一任务不得同时出现在两个核的 current 上.
+        let Some(next) = Self::resolve_double_dispatch(per_cpu, current_pid, next) else {
             if saved_flags & 0x200 != 0 {
                 crate::arch!(interrupt_enable());
             }
@@ -1775,6 +1821,8 @@ impl Scheduler {
             let state = proc.get_state();
             let _ = proc.set_state_safe(ProcessState::Running);
             proc.eevdf_on_cpu.store(true, Ordering::Release);
+            proc.eevdf_on_cpu_cpu
+                .store(crate::privileged::smp::get_current_cpu(), Ordering::Release);
             (
                 proc.kernel_stack.load(Ordering::SeqCst),
                 state,
@@ -2279,6 +2327,56 @@ impl Scheduler {
         next
     }
 
+    /// 当前任务是否在入睡前被并发唤醒 (已翻成 `Ready` 且仍占着本核).
+    fn woken_while_current(current_pid: Pid) -> bool {
+        PROCESS_TABLE
+            .with_process(current_pid, |p| {
+                p.get_state() == ProcessState::Ready && p.eevdf_on_cpu.load(Ordering::Acquire)
+            })
+            .unwrap_or(false)
+    }
+
+    /// 双核防重入: 若 `next` 已被其他核占为 current 或仍带 `eevdf_on_cpu` 屏障,
+    /// 本轮放弃切换该任务并退回本核 idle; `None` 表示无 idle 可退, 调用方直接放弃.
+    fn resolve_double_dispatch(per_cpu: &PerCpuSched, current_pid: Pid, next: Pid) -> Option<Pid> {
+        let my_cpu = crate::privileged::smp::get_current_cpu();
+        let online = crate::privileged::smp::get_cpu_count();
+        let mut other_cpu = u32::MAX;
+        for cpu in 0..online {
+            if cpu != my_cpu && per_cpu_for(cpu).current.load(Ordering::SeqCst) == next {
+                other_cpu = cpu;
+                break;
+            }
+        }
+        let next_on_cpu = PROCESS_TABLE
+            .with_process(next, |p| {
+                (
+                    p.eevdf_on_cpu.load(Ordering::Acquire),
+                    p.eevdf_on_cpu_cpu.load(Ordering::Acquire),
+                )
+            })
+            .unwrap_or((false, 0));
+        if next == current_pid || (other_cpu == u32::MAX && !next_on_cpu.0) {
+            return Some(next);
+        }
+        if DOUBLE_RUN_DIAG.fetch_add(1, Ordering::Relaxed) < 32 {
+            crate::klog_err!(
+                Process,
+                "[SCHED] DOUBLE-DISPATCH blocked pid={} next_cpu={} other_current_cpu={} on_cpu={} owner={}",
+                next,
+                my_cpu,
+                other_cpu,
+                u8::from(next_on_cpu.0),
+                next_on_cpu.1
+            );
+        }
+        let idle_pid = per_cpu.idle.load(Ordering::SeqCst);
+        if idle_pid == 0 || idle_pid == next {
+            return None;
+        }
+        Some(idle_pid)
+    }
+
     /// 方案 B: 在 `schedule()` 入口完成上一轮被切走任务的退出回收.
     ///
     /// 调用时机保证: 本函数运行在**新任务**上下文中, 即被切走者 (prev) 的上下文
@@ -2304,10 +2402,18 @@ impl Scheduler {
         if prev == 0 {
             return;
         }
+        let my_cpu = crate::privileged::smp::get_current_cpu();
         // 锁序 PROCESS_TABLE 单独加锁 (不持 rq 锁): 补投走 `eevdf_place_on`, 它自己取
         // `eevdf_rq` 锁, 在本闭包里取会构成 `with_process` 重入 (同核自死锁).
         let snap = PROCESS_TABLE.with_process(prev, |p| {
-            p.eevdf_on_cpu.store(false, Ordering::Release);
+            let on_cpu = p.eevdf_on_cpu.load(Ordering::Acquire);
+            let owner_cpu = p.eevdf_on_cpu_cpu.load(Ordering::Acquire);
+            let claimed_here = on_cpu && owner_cpu == my_cpu;
+            if claimed_here {
+                p.eevdf_on_cpu.store(false, Ordering::Release);
+                p.eevdf_on_cpu_cpu
+                    .store(super::process::NO_RQ_CPU, Ordering::Release);
+            }
             // 本函数只对确已上过核的 prev 执行 —— 这正是 `eevdf_placed_once` 的
             // 第二个置位点: 下方补投腿的归属认领只有 32 次有界重试, 持有方被
             // 宿主抢占时可能耗尽而放弃. 若该任务此前从未入过队 (首个用户进程
@@ -2319,9 +2425,11 @@ impl Scheduler {
                 p.eevdf_on_rq.load(Ordering::Acquire),
                 p.get_sched_policy(),
                 p.exiting.swap(false, Ordering::AcqRel),
+                claimed_here,
+                p.eevdf_on_cpu.load(Ordering::Acquire),
             )
         });
-        let Some((state, on_rq, policy, was_exiting)) = snap else {
+        let Some((state, on_rq, policy, was_exiting, claimed_here, still_on_cpu)) = snap else {
             return;
         };
         if was_exiting {
@@ -2329,13 +2437,15 @@ impl Scheduler {
         }
         // 补投: 只针对 EEVDF 可运行集 (RT/DL 的 `eevdf_on_rq` 恒为 false, 不据此判据);
         // idle 任务不属任何运行队列 (见 `schedule()` 的 prev 排除条件), 同样跳过.
-        if state == ProcessState::Ready
+        if claimed_here
+            && !still_on_cpu
+            && state == ProcessState::Ready
             && !on_rq
             && policy == SchedPolicy::Normal
             && !was_exiting
             && per_cpu.idle.load(Ordering::SeqCst) != prev
         {
-            Self::eevdf_place_on(
+            let _ = Self::eevdf_place_on(
                 prev,
                 crate::privileged::smp::get_current_cpu(),
                 PlacementKind::Requeue,
@@ -2441,6 +2551,46 @@ impl Scheduler {
             Self::eevdf_deactivate(pid);
             per_cpu.need_reschedule.store(true, Ordering::SeqCst);
         }
+    }
+
+    /// 撤销本核当前任务刚刚置下的 [`Self::block`] 阻塞态 (尚在核上时).
+    ///
+    /// 只供「置 Blocked 后复核完成/中断纪元, 发现无需睡眠」的等待循环使用:
+    /// - 仍为 `Blocked`: 经状态机转 `Ready` 再转 `Running`, 清掉超时死线与
+    ///   阻塞原因, 任务不在运行队列上, 可继续执行;
+    /// - 已被并发完成中断唤醒为 `Ready` (已在运行队列): 不抢占调度结果,
+    ///   返回 [`BlockCancelOutcome::AlreadyAwake`], 由调用方走正常 `finish`
+    ///   入睡/唤醒收尾, 避免把在树节点留在队列上造成重复入队.
+    #[must_use]
+    pub fn cancel_block(pid: Pid) -> BlockCancelOutcome {
+        let current = Self::current().unwrap_or(0);
+        if pid == 0 || current != pid {
+            return BlockCancelOutcome::NotCurrent;
+        }
+        PROCESS_TABLE
+            .with_process(pid, |p| {
+                let state = p.get_state();
+                if state == ProcessState::Ready {
+                    return BlockCancelOutcome::AlreadyAwake;
+                }
+                if state == ProcessState::Running {
+                    return BlockCancelOutcome::AlreadyRunning;
+                }
+                if state != ProcessState::Blocked {
+                    return BlockCancelOutcome::NotCurrent;
+                }
+                p.sleep_until.store(0, Ordering::SeqCst);
+                p.block_reason
+                    .store(BlockReason::Unknown as u32, Ordering::SeqCst);
+                if p.set_state_safe(ProcessState::Ready).is_err() {
+                    return BlockCancelOutcome::NotCurrent;
+                }
+                if p.set_state_safe(ProcessState::Running).is_err() {
+                    return BlockCancelOutcome::NotCurrent;
+                }
+                BlockCancelOutcome::Canceled
+            })
+            .unwrap_or(BlockCancelOutcome::NotCurrent)
     }
 
     /// 作业控制停止: 把任务摘出可运行集 (`Stopped` 状态由调用方经状态机写入).

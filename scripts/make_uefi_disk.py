@@ -354,7 +354,7 @@ def build_fat_esp(part_sectors: int, hidden_sectors: int, uki: bytes,
     return b.finalize(b"EDGINE_ESP")
 
 
-def boot_manifest(arch: str, uki_len: int, part_sectors: int) -> dict:
+def boot_manifest(arch: str, uki_len: int, part_sectors: int, total_sectors: int = DISK_SECTORS) -> dict:
     """返回 UB-5 安装器共享的启动布局清单 (JSON 可序列化).
 
     该清单是宿主打包脚本与安装器之间的唯一布局契约: 磁盘/ESP 写入面与
@@ -370,7 +370,7 @@ def boot_manifest(arch: str, uki_len: int, part_sectors: int) -> dict:
         "schema": 1,
         "arch": arch,
         "disk": {
-            "size_bytes": DISK_SECTORS * SECTOR,
+            "size_bytes": total_sectors * SECTOR,
             "sector_size": SECTOR,
             "esp_start_lba": ESP_START,
             "esp_sectors": part_sectors,
@@ -400,7 +400,7 @@ def boot_manifest(arch: str, uki_len: int, part_sectors: int) -> dict:
     }
 
 
-def build_image(arch: str, out: str) -> None:
+def build_image(arch: str, out: str, uki_path: str | None = None, disk_mib: int = 64) -> None:
     if arch == "x86_64":
         boot_name = b"BOOTX64 EFI"
     elif arch == "aarch64":
@@ -408,7 +408,8 @@ def build_image(arch: str, out: str) -> None:
     else:
         raise SystemExit(f"unsupported arch: {arch}")
     root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    uki_path = os.path.join(root, "other", "build", arch, "edgine.efi")
+    if uki_path is None:
+        uki_path = os.path.join(root, "other", "build", arch, "edgine.efi")
     if not os.path.isfile(uki_path):
         raise SystemExit(f"missing UKI: {uki_path}; run make ARCH={arch} uki first")
     with open(uki_path, "rb") as f:
@@ -416,7 +417,7 @@ def build_image(arch: str, out: str) -> None:
     if uki[:2] != b"MZ":
         raise SystemExit("UKI is not a PE image")
 
-    total_sectors = DISK_SECTORS
+    total_sectors = disk_mib * 2048
     gpt_region, part_end, part_sectors = make_gpt(total_sectors, ESP_START)
     fat = build_fat_esp(part_sectors, ESP_START, uki, boot_name)
 
@@ -462,7 +463,7 @@ def build_image(arch: str, out: str) -> None:
     manifest_path = out + ".manifest.json"
     manifest_tmp = manifest_path + ".tmp"
     with open(manifest_tmp, "w", encoding="utf-8") as f:
-        json.dump(boot_manifest(arch, len(uki), part_sectors), f,
+        json.dump(boot_manifest(arch, len(uki), part_sectors, total_sectors), f,
                   ensure_ascii=False, indent=2, sort_keys=True)
         f.write("\n")
     os.replace(manifest_tmp, manifest_path)
@@ -474,11 +475,13 @@ def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("arch", choices=["x86_64", "aarch64"])
     ap.add_argument("--out", default=None)
+    ap.add_argument("--uki", default=None, help="alternate UKI path (default edgine.efi)")
+    ap.add_argument("--disk-mib", type=int, default=64, help="disk image size in MiB")
     args = ap.parse_args()
     out = args.out or os.path.join(
         os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
         "other", "build", args.arch, "edgine-uefi.img")
-    build_image(args.arch, out)
+    build_image(args.arch, out, args.uki, args.disk_mib)
 
 
 if __name__ == "__main__":

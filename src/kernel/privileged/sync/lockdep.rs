@@ -987,6 +987,7 @@ impl StateSnapshot {
     }
 
     /// 类名查询 (越界/未注册返回 `(unknown)`, 与 `LockDepMap::class_name` 同口径)
+    #[cfg(any(debug_assertions, feature = "lockdep", test))]
     fn name_of(&self, id: LockClassId) -> &'static str {
         let idx = id.0 as usize;
         if idx < self.num_classes {

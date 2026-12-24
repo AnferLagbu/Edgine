@@ -172,6 +172,54 @@ pub fn read_file_prefix_to_vec(
     Some(buf)
 }
 
+/// 内核态无 fd 的流式文件读取器 (按 offset 分块读, 不整文件分配).
+///
+/// 供安装器向 ESP/FAT32 写入大文件 (UKI/fallback EFI, 数 MiB 级) 使用:
+/// 整文件 `Vec` 在内核堆上会触发超出 buddy 最大块的连续分配, 必须流式读.
+pub struct KernelFileReader {
+    inode: alloc::sync::Arc<dyn super::inode::Inode>,
+    size: usize,
+}
+
+impl KernelFileReader {
+    /// 打开 `path` 并校验大小不超过 `max_size`; 空文件或失败返回 `None`.
+    #[must_use]
+    pub fn open(path: &str, pwm: u64, max_size: usize) -> Option<Self> {
+        let mut pbuf = [0u8; VFS_MAX_PATH];
+        let resolved = VFS_MANAGER.resolve_user_path(path, &mut pbuf)?;
+        let Some((mount_idx, _fs_type, Some(fs))) = VFS_MANAGER.resolve_mount_fs(resolved) else {
+            return None;
+        };
+        let rel_path = VFS_MANAGER.get_relative_path(resolved, mount_idx);
+        let stat = fs.fs_stat(rel_path, SubjectId::new(pwm)).ok()?;
+        let size = usize::try_from(stat.size).ok()?;
+        if size == 0 || size > max_size {
+            return None;
+        }
+        let inode = fs.fs_open(rel_path, 0, SubjectId::new(pwm)).ok()?;
+        Some(Self { inode, size })
+    }
+
+    /// 文件字节数.
+    #[must_use]
+    pub fn size(&self) -> usize {
+        self.size
+    }
+
+    /// 从 `offset` 读取至多 `buf.len()` 字节, 返回实际读取字节数.
+    pub fn read_at(&self, offset: usize, buf: &mut [u8], pwm: u64) -> Option<usize> {
+        if offset >= self.size {
+            return Some(0);
+        }
+        let end = offset.checked_add(buf.len())?.min(self.size);
+        let n = self
+            .inode
+            .read(offset as u64, &mut buf[..end - offset], pwm)
+            .ok()?;
+        Some(n)
+    }
+}
+
 /// 内核态**无 fd** 读文件 (启动期载体用).
 ///
 /// 与 [`read_file_to_vec`] 的差别只在"不经过 fd": 后者要先 `vfs_open` 把句柄挂到

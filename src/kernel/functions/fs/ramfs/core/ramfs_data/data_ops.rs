@@ -35,6 +35,7 @@ impl RamFsData {
                 &mut self.data_area,
                 &mut self.block_bitmap,
                 &self.free_blocks,
+                &mut self.total_blocks,
                 block_idx,
             );
 
@@ -78,6 +79,7 @@ impl RamFsData {
                 &mut self.data_area,
                 &mut self.block_bitmap,
                 &self.free_blocks,
+                &mut self.total_blocks,
                 block_idx,
             );
 
@@ -159,6 +161,7 @@ impl RamFsData {
                 &mut self.data_area,
                 &mut self.block_bitmap,
                 &self.free_blocks,
+                &mut self.total_blocks,
                 block_idx,
             );
 
@@ -212,6 +215,7 @@ impl RamFsData {
                 &mut self.data_area,
                 &mut self.block_bitmap,
                 &self.free_blocks,
+                &mut self.total_blocks,
                 block_idx,
             );
 
@@ -348,6 +352,7 @@ impl RamFsData {
             &mut self.data_area,
             &mut self.block_bitmap,
             &self.free_blocks,
+            &mut self.total_blocks,
             block_idx,
         );
 

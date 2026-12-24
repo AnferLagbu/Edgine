@@ -62,10 +62,16 @@ pub fn disk_list(disks_ptr: u64, max_count: u32) -> Result<usize, Errno> {
     if !api::validate_user_buf(disks_ptr, bytes) {
         return Err(Errno::Efault);
     }
-    let count = blk::block_device_count();
-    let limit = (max_count as usize).min(count);
-    for i in 0..limit {
-        if !api::write_u64_to_user(disks_ptr + (i as u64) * 8, i as u64) {
+    // 设备 ID 是 EGDF 全局设备表下标，块设备与输入/网络等设备共享同一张表，
+    // 因此必须使用真实下标（block_device_list 的第一元组项），不能把块设备
+    // 压缩编号 0..count 当作 ID。
+    let devices = blk::block_device_list();
+    let limit = (max_count as usize).min(devices.len());
+    for (slot, (device_index, _, _)) in devices.iter().take(limit).enumerate() {
+        if !api::write_u64_to_user(
+            disks_ptr + (slot as u64) * 8,
+            u64::try_from(*device_index).unwrap_or(u64::MAX),
+        ) {
             return Err(Errno::Efault);
         }
     }

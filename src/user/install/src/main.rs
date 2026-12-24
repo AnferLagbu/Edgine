@@ -1,10 +1,11 @@
-//! Edgine 独立安装程序
-//! 可作为独立二进制运行，执行完整 6 步系统安装。
+//! Edgine 安装器入口。
+//!
+//! 安装器作为独立 UEFI 安装介质 initramfs 的 `/init` 运行，完成预检、目标盘
+//! 初始化、目标根部署与引导安装；所有失败路径返回非零退出码。
 
 #![no_std]
 #![no_main]
 
-use userlib::print_dec;
 use userlib::sys::proc_exit;
 
 #[panic_handler]
@@ -14,7 +15,7 @@ fn panic(info: &core::panic::PanicInfo) -> ! {
         userlib::print("at ");
         userlib::print(loc.file());
         userlib::print(":");
-        print_dec(i64::from(loc.line()));
+        userlib::print_dec(i64::from(loc.line()));
     }
     userlib::print("\n");
     proc_exit(1);
@@ -22,6 +23,6 @@ fn panic(info: &core::panic::PanicInfo) -> ! {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn _start() -> ! {
-    install::wizard::run();
-    proc_exit(0);
+    let code = install::flow::run();
+    proc_exit(code);
 }

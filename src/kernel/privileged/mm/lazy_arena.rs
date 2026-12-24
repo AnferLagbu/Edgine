@@ -1,9 +1,8 @@
 //! 惰性页池 — 按需分配 4KB 物理页的后备存储.
 //!
-//! 用于替代子系统级 `static [u8; N]` 容量数组: 静态只保留一个槽表
-//! (`PAGES` 个 `usize`), 实际页在首次写入时惰性分配, 未分配区间读为 0
-//! (与原静态零初始化数组语义一致). 典型收益: 将开机即占的 N MiB 静态区
-//! 压缩为 `PAGES * 8` 字节槽表, 页用量随实际数据增长.
+//! 用于替代子系统级 `static [u8; N]` 容量数组: 只保留动态槽表 (`Vec<usize>`),
+//! 槽表与实际物理页均在首次写入时按需分配, 未分配区间读为 0 (与原静态零初始化
+//! 数组语义一致). 典型收益: 不预留固定容量, 页用量与槽表随实际数据增长.
 //!
 //! ## 载体选择
 //!
@@ -20,6 +19,7 @@
 //! 该前提与框架既有 [`Frame::zero`](crate::privileged::frame::Frame::zero)
 //! 一致, 属框架当前直接映射范围的固有约束.
 
+use alloc::vec::Vec;
 use core::ptr;
 
 #[cfg(any(test, feature = "host-test"))]
@@ -94,36 +94,52 @@ pub(crate) fn alloc_zeroed_page_as<T>() -> Option<*mut T> {
 
 /// 惰性页池 — 以 4KB 页为单位按需分配后备存储的字节区间容器.
 ///
-/// 静态体量为 `PAGES * 8` 字节 (槽表), 不含数据页本身. 未分配页的读取一律
-/// 返回 0, 故对上层表现为一个容量 `PAGES * PAGE_SIZE` 的零初始化字节数组.
-/// 分配失败时写入类的操作返回 `false` 且不产生部分可见的页状态.
-pub struct LazyPageArena<const PAGES: usize> {
+/// 槽表为动态 `Vec`: 页号增长时按需扩容, 不含固定页数上限 (只受物理内存与
+/// 地址空间约束). 未分配页的读取一律返回 0. 分配失败时写入类的操作返回
+/// `false` 且不产生部分可见的页状态.
+pub struct LazyPageArena {
     /// 每槽存对应页的可直接解引用虚拟地址, 0 表示未分配
-    slots: [usize; PAGES],
+    slots: Vec<usize>,
 }
 
-impl<const PAGES: usize> Default for LazyPageArena<PAGES> {
+impl Default for LazyPageArena {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl<const PAGES: usize> LazyPageArena<PAGES> {
-    /// 构造空页池 (全部槽位未分配), 可用于 `static` 零初始化.
+impl LazyPageArena {
+    /// 构造空页池 (槽表为空), 可用于 `static` 零初始化.
     #[must_use]
     pub const fn new() -> Self {
-        Self { slots: [0; PAGES] }
+        Self { slots: Vec::new() }
     }
 
-    /// 容量字节数 (= `PAGES * PAGE_SIZE`).
+    /// 已登记页槽的容量字节数 (= 槽表长度 * `PAGE_SIZE`).
     #[must_use]
-    pub const fn capacity_bytes(&self) -> usize {
+    pub fn capacity_bytes(&self) -> usize {
         self.slots.len() * PAGE_BYTES
     }
 
     /// 取页号对应的槽位地址; 越界页号返回 0 (视作未分配).
     fn page_addr(&self, page: usize) -> usize {
-        if page < PAGES { self.slots[page] } else { 0 }
+        self.slots.get(page).copied().unwrap_or(0)
+    }
+
+    /// 确保页号对应的槽位存在; 扩容失败返回 `false`.
+    fn ensure_slot(&mut self, page: usize) -> bool {
+        if page < self.slots.len() {
+            return true;
+        }
+        let Some(new_len) = page.checked_add(1) else {
+            return false;
+        };
+        let additional = new_len - self.slots.len();
+        if self.slots.try_reserve(additional).is_err() {
+            return false;
+        }
+        self.slots.resize(new_len, 0);
+        true
     }
 
     /// 读取 `offset..offset + dst.len()` 区间到 `dst`.
@@ -152,7 +168,7 @@ impl<const PAGES: usize> LazyPageArena<PAGES> {
 
     /// 将 `src` 写入 `offset..` 区间 (透明跨页, 未分配页按需分配并清零).
     ///
-    /// 返回 `false` = 目标页超出容量或分配失败, 此时不保证已完整写入.
+    /// 返回 `false` = 槽表扩容或页分配失败, 此时不保证已完整写入.
     pub fn write(&mut self, offset: usize, src: &[u8]) -> bool {
         let mut done = 0usize;
         while done < src.len() {
@@ -160,7 +176,7 @@ impl<const PAGES: usize> LazyPageArena<PAGES> {
             let page = pos / PAGE_BYTES;
             let in_page = pos % PAGE_BYTES;
             let n = (PAGE_BYTES - in_page).min(src.len() - done);
-            if page >= PAGES {
+            if !self.ensure_slot(page) {
                 return false;
             }
             if self.slots[page] == 0 {
@@ -182,7 +198,7 @@ impl<const PAGES: usize> LazyPageArena<PAGES> {
 
     /// 将 `offset..offset + len` 区间清零 (未分配页按需分配).
     ///
-    /// 返回 `false` = 目标页超出容量或分配失败.
+    /// 返回 `false` = 槽表扩容或页分配失败.
     pub fn zero(&mut self, offset: usize, len: usize) -> bool {
         let mut done = 0usize;
         while done < len {
@@ -190,7 +206,7 @@ impl<const PAGES: usize> LazyPageArena<PAGES> {
             let page = pos / PAGE_BYTES;
             let in_page = pos % PAGE_BYTES;
             let n = (PAGE_BYTES - in_page).min(len - done);
-            if page >= PAGES {
+            if !self.ensure_slot(page) {
                 return false;
             }
             if self.slots[page] == 0 {
@@ -228,7 +244,9 @@ impl<const PAGES: usize> LazyPageArena<PAGES> {
                 *addr = 0;
             }
         }
+        self.slots.clear();
+        self.slots.shrink_to_fit();
     }
 }
 
-// LazyPageArena 仅含 `[usize; PAGES]`, 自动实现 Send + Sync.
+// LazyPageArena 仅含 `Vec<usize>`, 自动实现 Send + Sync.

@@ -42,9 +42,10 @@ use crate::privileged::egdf::{BlockBatchOp, BlockBatchRequest};
 use crate::privileged::error::KernelError;
 use crate::privileged::iomem::IoMem;
 use crate::privileged::mm::PhysAddr;
+use crate::privileged::proc::scheduler::BlockCancelOutcome;
 use crate::privileged::proc::{
-    BlockReason, process_block_finish, process_block_prepare, process_get_current_pid,
-    process_sleep_until_clear, scheduler_unblock,
+    BlockReason, Scheduler, process_block_finish, process_block_prepare, process_get_current_pid,
+    process_sleep_until_clear,
 };
 use crate::privileged::timer::{get_ticks, ms_to_ticks, poll_until_ms};
 use crate::sync::interrupt_enable;
@@ -927,11 +928,19 @@ impl AhciPort {
         self.set_port_cmd_issue(hba, 1 << slot);
 
         // 6. 等待完成 (错误完成 TFES 同样视为完成信号, 否则越界/中止类
-        //    失败只置 TFES 不置 DHRS, 会白烧满超时 — 首次带盘冒烟实证)
+        //    失败只置 TFES 不置 DHRS, 会白烧满超时 — 首次带盘冒烟实证).
+        //    MSI 完成中断会先清 PxIS.DHRS/SDBS 并唤醒阻塞等待者, 同步轮询
+        //    必须同时观察 PxCI 位是否已由硬件清零, 否则 FLUSH 等走轮询的
+        //    单命令会被 ISR 偷走完成位后误判超时.
+        let slot_mask = 1u32 << slot;
         let completed = crate::privileged::timer::poll_until_ms(
             AHCI_COMMAND_TIMEOUT_MS,
             AHCI_COMMAND_POLL_ITERS,
-            || self.interrupt_status(hba) & (PX_IS_DHRS | PX_IS_DPS | PX_IS_PCS | PX_IS_TFE) != 0,
+            || {
+                self.port_cmd_issue(hba) & slot_mask == 0
+                    || self.interrupt_status(hba) & (PX_IS_DHRS | PX_IS_DPS | PX_IS_PCS | PX_IS_TFE)
+                        != 0
+            },
         );
 
         if !completed {
@@ -1256,12 +1265,11 @@ impl AhciPort {
     ) {
         let mask = state.mask;
         let pending = (self.port_cmd_issue(hba) | self.port_sata_active(hba)) & mask;
-        let failed = !completed
-            || pending != 0
+        let hardware_failed = pending != 0
             || self.interrupt_status(hba) & PX_IS_TFE != 0
             || self.port_has_error(hba)
             || self.port_read32(hba, PX_SERR) != 0;
-        if failed {
+        if hardware_failed {
             slog_warn!(
                 Driver,
                 "端口 {} NCQ 批失败: completed={} PxIS={:#010x} TFD={:#010x} SERR={:#010x} CI={:#010x} SACT={:#010x}",
@@ -1901,6 +1909,9 @@ impl AhciBlockDevice {
         let mut completed = false;
         let mut waiter_pid = 0u32;
         loop {
+            // 每轮先取中断纪元, 再检查完成: 若完成中断落在检查之后、登记之前,
+            // 纪元变化会在阻塞前复核中被发现, 避免丢失唯一一次唤醒.
+            let epoch = crate::privileged::driver::storage::ahci_irq_epoch();
             // `process_block_finish` 切回后可能带回 IF=0 的任务标志;
             // 每轮重新开中断, 保证下一轮阻塞仍可被 IRQ/tick 唤醒.
             interrupt_enable();
@@ -1922,7 +1933,6 @@ impl AhciBlockDevice {
             };
             waiter_pid = registered;
 
-            let epoch = crate::privileged::driver::storage::ahci_irq_epoch();
             let prepared = process_block_prepare(waiter_pid, BlockReason::Sleeping, deadline);
             #[cfg(feature = "ahci-wake")]
             crate::slog_info!(
@@ -1944,12 +1954,22 @@ impl AhciBlockDevice {
                 });
                 break;
             }
-            if crate::privileged::driver::storage::ahci_irq_epoch() != epoch {
-                // 完成中断落在“检查完成 → 置 Blocked”之间: 唤醒可能已被
-                // Running 判据丢弃, 这里撤销阻塞并重新登记/检查.
+            let epoch_changed = crate::privileged::driver::storage::ahci_irq_epoch() != epoch;
+            // 完成可能落在“登记等待者/读纪元 → 置 Blocked”之间: 若软中断
+            // 在任务仍 Running 时先跑掉, 唤醒会被丢弃, 单看纪元变化不够,
+            // 必须同时复核硬件完成位.
+            let done_after_block = Self::ncq_batch_done(controller_index, port_index, mask);
+            if epoch_changed || done_after_block {
                 ahci_irq_unregister_waiter(waiter_pid);
-                scheduler_unblock(waiter_pid);
-                continue;
+                let outcome = Scheduler::cancel_block(waiter_pid);
+                match outcome {
+                    BlockCancelOutcome::Canceled | BlockCancelOutcome::AlreadyRunning => continue,
+                    BlockCancelOutcome::AlreadyAwake => {
+                        process_block_finish(waiter_pid);
+                        continue;
+                    }
+                    BlockCancelOutcome::NotCurrent => break,
+                }
             }
             process_block_finish(waiter_pid);
             #[cfg(feature = "ahci-wake")]

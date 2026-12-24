@@ -16,7 +16,7 @@ use std::path::PathBuf;
 const API: &str = "src/kernel/privileged/syscall/api.rs";
 const RAW: &str = "src/kernel/privileged/syscall/mod.rs";
 const EASH: &str = "src/user/eash/src/commands/system.rs";
-const INSTALL_FINISH: &str = "src/user/install/src/wizard/finish.rs";
+const INSTALL_FINISH: &str = "src/user/install/src/flow.rs";
 
 fn repo_root() -> PathBuf {
     let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));

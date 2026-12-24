@@ -94,7 +94,7 @@ fn boot_entry_barrier(body: &str) -> bool {
     let Some(init) = body.find("init_first_entry_context(proc);") else {
         return false;
     };
-    let Some(store) = body.find("(*proc).process().eevdf_on_cpu.store(true,Ordering::Release);")
+    let Some(store) = body.find("proc_ref.process().eevdf_on_cpu.store(true,Ordering::Release);")
     else {
         return false;
     };

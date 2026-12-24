@@ -308,7 +308,7 @@ pub fn write_syscall(fd: i32, buf: u64, count: u64) -> Result<usize, Errno> {
     // 管道写端在阻塞模式 (未置 `O_NONBLOCK`) 下满缓冲返回 `EAGAIN` ⇒ 在此处
     // 睡眠等待后重试 (见 [`wait_pipe_eagain`]).
     let total = crate::functions::intcast::usize_from_u64(count).min(4096);
-    let mut kernel_buf = [0u8; 256];
+    let mut kernel_buf = alloc::vec![0u8; 4096];
     let mut written: usize = 0;
     while written < total {
         let chunk = (total - written).min(kernel_buf.len());

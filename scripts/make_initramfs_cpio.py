@@ -34,6 +34,7 @@ from __future__ import annotations
 import argparse
 import sys
 import tempfile
+import zlib
 from pathlib import Path
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -418,31 +419,95 @@ PRODUCTION_FILES = frozenset({
     "init", "bin/eash", "bin/install", "bin/fbterm", "bin/httpsrv", "bin/wasmrun",
 })
 
-# 安装介质额外载荷: /boot/esp 是安装器写 ESP 的唯一源树 (与 make_uefi_disk.py
-# 的 boot_manifest 文件路径同源), /boot/kernel.bin 供 deploy 部署目标根 /boot.
-INSTALL_MEDIA_LAYOUT: tuple[tuple[str, str, str], ...] = (
-    ("boot", "dir", ""),
-    ("boot/esp", "dir", ""),
-    ("boot/esp/EFI", "dir", ""),
-    ("boot/esp/EFI/BOOT", "dir", ""),
-    ("boot/esp/EFI/Linux", "dir", ""),
-    ("boot/esp/loader", "dir", ""),
-    ("boot/esp/loader/entries", "dir", ""),
-    ("boot/kernel.bin", "file", "boot/kernel.bin"),
-    ("boot/esp/EFI/Linux/edgine.efi", "file", "boot/esp/EFI/Linux/edgine.efi"),
-    ("boot/esp/loader/entries/edgine.conf", "file", "boot/esp/loader/entries/edgine.conf"),
+# 安装介质独立布局:
+# 根 `/init` 是安装器本身 (install.bin), 目标根文件放在 `/payload/rootfs/`,
+# 清单 `/payload/manifest` 记录每个目标文件的大小与 CRC-32; `/boot/esp` 是
+# 目标系统 ESP 源树 (目标 UKI/BLS), 由内核 boot_install 写入目标 FAT32 ESP.
+TARGET_ROOTFS_FILES: dict[str, str] = {
+    "init": "init.bin",
+    "bin/eash": "eash.bin",
+    "bin/fbterm": "fbterm.bin",
+    "bin/httpsrv": "httpsrv.bin",
+    "bin/wasmrun": "wasmrun.bin",
+    "boot/kernel.bin": "boot/kernel.bin",
+}
+
+INSTALL_TARGET_EXTRA_DIRS = frozenset({
+    "boot", "boot/efi", "boot/esp", "etc/edgine", "home", "lib/modules",
+    "media", "mnt", "proc", "root", "sbin", "srv", "sys", "tmp", "usr/sbin",
+    "usr/share/backgrounds", "usr/share/fonts", "usr/share/icons",
+    "usr/share/themes", "var/cache", "var/lib", "var/lib/edgine",
+})
+
+INSTALL_ROOT_LAYOUT: tuple[str, ...] = (
+    ".", "dev", "proc", "mnt", "boot", "boot/esp", "boot/esp/EFI",
+    "boot/esp/EFI/BOOT", "boot/esp/EFI/Linux", "boot/esp/loader",
+    "boot/esp/loader/entries", "payload", "payload/rootfs",
 )
 
 
-def install_media_entries(arch: str) -> list[tuple[str, str, str]]:
-    """按架构返回安装介质额外条目 (含 fallback EFI 程序)."""
+def install_target_dirs() -> list[str]:
+    dirs = (set(PRODUCTION_DIRS) - {"."}) | INSTALL_TARGET_EXTRA_DIRS
+    return sorted(dirs)
+
+
+def install_media_entries(src_dir: Path, arch: str) -> list[tuple[str, int, bytes]]:
+    """构建独立安装介质归档条目: 安装器 + 目标根载荷 + 清单 + 目标 ESP 树."""
     if arch == "x86_64":
         boot_path = "boot/esp/EFI/BOOT/BOOTX64.EFI"
     elif arch == "aarch64":
         boot_path = "boot/esp/EFI/BOOT/BOOTAA64.EFI"
     else:
         raise ValueError(f"unsupported arch: {arch}")
-    return [*INSTALL_MEDIA_LAYOUT, (boot_path, "file", boot_path)]
+
+    required = [
+        "install.bin",
+        "init.bin",
+        "eash.bin",
+        "fbterm.bin",
+        "httpsrv.bin",
+        "wasmrun.bin",
+        "boot/kernel.bin",
+        "boot/esp/EFI/Linux/edgine.efi",
+        "boot/esp/loader/entries/edgine.conf",
+        boot_path,
+    ]
+    for rel in required:
+        if not (src_dir / rel).is_file():
+            raise FileNotFoundError(f"安装介质必需产物缺失: {src_dir / rel}")
+
+    target_dirs = install_target_dirs()
+    entries: list[tuple[str, int, bytes]] = []
+    for d in sorted(set(INSTALL_ROOT_LAYOUT) | {f"payload/rootfs/{x}" for x in target_dirs}):
+        entries.append((d, S_IFDIR | PERM_DIR, b""))
+
+    def add_file(name: str, src_rel: str) -> bytes:
+        data = (src_dir / src_rel).read_bytes()
+        entries.append((name, S_IFREG | PERM_EXEC, data))
+        return data
+
+    add_file("init", "install.bin")
+    # 根 /boot/esp 为目标系统引导树; boot_install 只读这些固定路径.
+    for rel in (
+        "boot/esp/EFI/Linux/edgine.efi",
+        "boot/esp/loader/entries/edgine.conf",
+        boot_path,
+    ):
+        add_file(rel, rel)
+    # 兼容既有契约: 安装介质根仍保留 /boot/kernel.bin 供检查, 目标根另有副本.
+    add_file("boot/kernel.bin", "boot/kernel.bin")
+
+    manifest = ["# edgine installer payload v1"]
+    for d in target_dirs:
+        manifest.append(f"D {d}")
+    for dst in sorted(TARGET_ROOTFS_FILES):
+        data = (src_dir / TARGET_ROOTFS_FILES[dst]).read_bytes()
+        entries.append((f"payload/rootfs/{dst}", S_IFREG | PERM_EXEC, data))
+        crc = zlib.crc32(data) & 0xFFFF_FFFF
+        manifest.append(f"F {dst} {len(data)} {crc:08x}")
+    manifest_bytes = ("\n".join(manifest) + "\n").encode("utf-8")
+    entries.append(("payload/manifest", S_IFREG | 0o644, manifest_bytes))
+    return entries
 
 
 def collect_entries(
@@ -472,35 +537,29 @@ def collect_entries(
         | {f"lib64/{name}" for name in LC2D_GLIBC_DEFAULT_LIBS}
         | {f"lib64/{name}" for name in LC2C_GLIBC_EXTRA_LIBS},
     }
-    layout: list[tuple[str, str, str]] = list(ARCHIVE_LAYOUT)
     if install_media:
-        layout.extend(install_media_entries(arch))
+        entries.extend(install_media_entries(src_dir, arch))
+        if selftest_payload:
+            entries.append(("opt/edgine-test/share/selftest", S_IFREG | PERM_EXEC, b""))
+        return entries
+    layout: list[tuple[str, str, str]] = list(ARCHIVE_LAYOUT)
     for name, kind, src in layout:
         if name in other_arch_paths.get(arch, set()):
             continue
         if not selftest_payload:
-            if kind == "dir" and name not in PRODUCTION_DIRS and not install_media:
+            if kind == "dir" and name not in PRODUCTION_DIRS:
                 continue
-            if kind == "file" and name not in PRODUCTION_FILES and not install_media:
+            if kind == "file" and name not in PRODUCTION_FILES:
                 continue
-            if install_media and kind == "file" and not name.startswith("boot/"):
-                if name not in PRODUCTION_FILES:
-                    continue
-            if install_media and kind == "dir" and not name.startswith("boot/"):
-                if name not in PRODUCTION_DIRS:
-                    continue
         if kind == "dir":
             entries.append((name, S_IFDIR | PERM_DIR, b""))
             continue
         path = src_dir / src
-        required_install = install_media and name.startswith("boot/")
         if not path.is_file():
             if src == REQUIRED_SRC:
                 raise FileNotFoundError(
                     f"必需产物缺失: {path} (先运行 `make ARCH=<arch> user` 生成用户态 ELF)"
                 )
-            if required_install:
-                raise FileNotFoundError(f"安装介质必需载荷缺失: {path}")
             skipped.append(name)
             continue
         entries.append((name, S_IFREG | PERM_EXEC, path.read_bytes()))

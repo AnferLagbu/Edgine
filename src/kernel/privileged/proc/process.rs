@@ -315,6 +315,12 @@ pub struct Process {
     /// 完成 (语义同 Linux `finish_task_switch` 的 `prev->on_cpu = 0`). 不得提前清:
     /// 上下文未保存完就允许别核投送 = 两个核交叠使用同一块进程内核栈.
     pub eevdf_on_cpu: AtomicBool,
+    /// `eevdf_on_cpu` 的占用者核编号; 离核后复位 [`NO_RQ_CPU`].
+    ///
+    /// 与布尔屏障分开记账, 使 `reap_off_cpu` 只清理**本核**仍持有的屏障,
+    /// 不会因旧 `prev` 延迟收尾误清已迁移到别核运行任务的在核标志;
+    /// `place_barrier` 也据此直接定位需要踢醒的占用者核.
+    pub eevdf_on_cpu_cpu: AtomicU32,
     /// 本任务是否**曾经**进入过 EEVDF 可运行记账 (入树 / 被拣上核).
     ///
     /// 与 [`Process::eevdf_on_rq`] 不同, 置位后不再清除: 它界定 tick「Ready
@@ -606,6 +612,7 @@ impl Process {
             eevdf_last_cpu: AtomicU32::new(super::process::NO_RQ_CPU),
             eevdf_last_avg: AtomicU64::new(0),
             eevdf_on_cpu: AtomicBool::new(false),
+            eevdf_on_cpu_cpu: AtomicU32::new(super::process::NO_RQ_CPU),
             eevdf_placed_once: AtomicBool::new(false),
             eevdf_vdeadline: AtomicU64::new(0),
             eevdf_slice_real: AtomicU64::new(0),

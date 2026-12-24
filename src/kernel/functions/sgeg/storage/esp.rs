@@ -8,7 +8,7 @@
 //!
 //! 本模块只通过 functions/EGDF 的安全块设备 API 读写扇区, 不引入 unsafe.
 
-use crate::functions::fs::api::read_file_kernel;
+use crate::functions::fs::api::{KernelFileReader, read_file_kernel};
 use crate::functions::intcast::{
     low_u8_from_usize, low_u16_from_u32, low_u16_from_usize, low_u32_from_u64, low_u32_from_usize,
     usize_from_u64,
@@ -56,16 +56,18 @@ pub struct DiskLayout {
     pub egfs_sectors: u64,
 }
 
-/// ESP 源文件内容集合.
+/// ESP 源文件描述集合 (仅路径/权限, 不驻留文件内容; 大文件流式写入).
 pub struct EspPayloads<'a> {
     /// `x86_64/aarch64` fallback EFI 文件名 (11 字节 8.3 形式).
     pub fallback_name: &'a [u8; 11],
-    /// fallback EFI 程序内容.
-    pub fallback: &'a [u8],
-    /// 规范 UKI 文件 `/EFI/Linux/edgine.efi` 内容.
-    pub uki: &'a [u8],
+    /// fallback EFI 源路径.
+    pub fallback_path: &'a str,
+    /// 规范 UKI 文件 `/EFI/Linux/edgine.efi` 源路径.
+    pub uki_path: &'a str,
     /// BLS 条目 `/loader/entries/edgine.conf` 内容.
     pub bls: &'a [u8],
+    /// 读取源文件的权限凭证.
+    pub pwm: u64,
 }
 
 /// 读取一个扇区到栈缓冲.
@@ -80,6 +82,17 @@ fn read_sector(disk_id: u8, lba: u64) -> Result<[u8; SECTOR_SIZE], Errno> {
 /// 写出一个扇区并检查返回值.
 fn write_sector(disk_id: u8, lba: u64, data: &[u8; SECTOR_SIZE]) -> Result<(), Errno> {
     if blk::hdd_write_sector(disk_id, lba, data) != 0 {
+        return Err(Errno::Eio);
+    }
+    Ok(())
+}
+
+/// 连续写入多个完整扇区 (data 长度须为 512 的整数倍).
+fn write_sectors(disk_id: u8, lba: u64, data: &[u8]) -> Result<(), Errno> {
+    if data.is_empty() || !data.len().is_multiple_of(SECTOR_SIZE) {
+        return Err(Errno::Einval);
+    }
+    if blk::hdd_write_sectors(disk_id, lba, data) != 0 {
         return Err(Errno::Eio);
     }
     Ok(())
@@ -296,9 +309,8 @@ pub fn write_gpt(disk_id: u8, total_sectors: u64) -> Result<DiskLayout, Errno> {
 
     write_sector(disk_id, 0, &protective_mbr(total_sectors))?;
     write_sector(disk_id, 1, &primary_hdr)?;
-    for (i, chunk) in entries.as_chunks::<SECTOR_SIZE>().0.iter().enumerate() {
-        write_tail_sector(disk_id, 2 + u64::from(low_u32_from_usize(i)), chunk)?;
-    }
+    // 两个分区项数组各 32 扇区连续落盘, 避免逐扇区同步请求.
+    write_sectors(disk_id, 2, &entries)?;
     let mut meta = [0u8; SECTOR_SIZE];
     meta[0] = b'A';
     meta[1] = b'N';
@@ -306,13 +318,7 @@ pub fn write_gpt(disk_id: u8, total_sectors: u64) -> Result<DiskLayout, Errno> {
     meta[3] = b'X';
     put_u32(&mut meta, 4, low_u32_from_u64(layout.egfs_start));
     write_sector(disk_id, META_LBA, &meta)?;
-    for (i, chunk) in entries.as_chunks::<SECTOR_SIZE>().0.iter().enumerate() {
-        write_tail_sector(
-            disk_id,
-            backup_entries_lba + u64::from(low_u32_from_usize(i)),
-            chunk,
-        )?;
-    }
+    write_sectors(disk_id, backup_entries_lba, &entries)?;
     write_sector(disk_id, total_sectors - 1, &backup_hdr)?;
     if blk::hdd_flush(disk_id) != 0 {
         return Err(Errno::Eio);
@@ -493,19 +499,75 @@ impl<'a> Fat32Writer<'a> {
     }
 
     fn add_file(&mut self, data: &[u8]) -> Result<(u32, u32), Errno> {
+        // 大块连续写减少单扇区同步请求数 (8MiB UKI 从 16384 次降到 ~128 次).
+        const CHUNK_BYTES: usize = 64 * 1024;
         let len = u32::try_from(data.len()).map_err(|_| Errno::Enospc)?;
         if data.is_empty() {
             return Ok((0, 0));
         }
         let clusters = len.div_ceil(SECTOR_SIZE_U32);
         let start = self.alloc_clusters(clusters)?;
-        for (i, chunk) in data.chunks(SECTOR_SIZE).enumerate() {
-            let mut buf = [0u8; SECTOR_SIZE];
-            buf[..chunk.len()].copy_from_slice(chunk);
-            let lba = self.cluster_lba(start) + u64::from(low_u32_from_usize(i));
-            write_sector(self.disk_id, lba, &buf)?;
+        let base_lba = self.cluster_lba(start);
+        let full_sectors = data.len() / SECTOR_SIZE;
+        let full_bytes = full_sectors * SECTOR_SIZE;
+        let mut sector_off = 0usize;
+        for chunk in data[..full_bytes].chunks(CHUNK_BYTES) {
+            write_sectors(self.disk_id, base_lba + sector_off as u64, chunk)?;
+            sector_off += chunk.len() / SECTOR_SIZE;
+        }
+        if full_bytes < data.len() {
+            write_tail_sector(
+                self.disk_id,
+                base_lba + sector_off as u64,
+                &data[full_bytes..],
+            )?;
         }
         Ok((start, len))
+    }
+
+    /// 从根文件系统流式读取 `path` 并写入一条连续簇链, 返回 (起始簇, 字节数).
+    fn add_file_from_path(&mut self, path: &str, pwm: u64) -> Result<(u32, u32), Errno> {
+        // 堆上 64KiB 分块缓冲: 避免内核栈溢出, 也避免为整份 8MiB UKI 申请大块连续内存.
+        const CHUNK_BYTES: usize = 64 * 1024;
+        let reader = KernelFileReader::open(path, pwm, MAX_EFI_FILE).ok_or(Errno::Enoent)?;
+        let len = reader.size();
+        let len_u32 = u32::try_from(len).map_err(|_| Errno::Enospc)?;
+        let clusters = len_u32.div_ceil(SECTOR_SIZE_U32);
+        let start = self.alloc_clusters(clusters)?;
+        let base_lba = self.cluster_lba(start);
+        let mut buf = vec![0u8; CHUNK_BYTES];
+        let mut offset = 0usize;
+        while offset < len {
+            let want = (len - offset).min(CHUNK_BYTES);
+            let mut filled = 0usize;
+            while filled < want {
+                let n = reader
+                    .read_at(offset + filled, &mut buf[filled..want], pwm)
+                    .ok_or(Errno::Eio)?;
+                if n == 0 {
+                    return Err(Errno::Eio);
+                }
+                filled += n;
+            }
+            let full = filled / SECTOR_SIZE;
+            let full_bytes = full * SECTOR_SIZE;
+            if full_bytes > 0 {
+                write_sectors(
+                    self.disk_id,
+                    base_lba + (offset / SECTOR_SIZE) as u64,
+                    &buf[..full_bytes],
+                )?;
+            }
+            if full_bytes < filled {
+                write_tail_sector(
+                    self.disk_id,
+                    base_lba + (offset / SECTOR_SIZE) as u64 + full as u64,
+                    &buf[full_bytes..filled],
+                )?;
+            }
+            offset += filled;
+        }
+        Ok((start, len_u32))
     }
 
     fn write_boot_and_fs_info(&self) -> Result<(), Errno> {
@@ -556,19 +618,22 @@ impl<'a> Fat32Writer<'a> {
     }
 
     fn write_fats(&self) -> Result<(), Errno> {
-        let mut sector = [0u8; SECTOR_SIZE];
-        let entries_per_sector = SECTOR_SIZE / 4;
+        // 一次构造完整 FAT 镜像并按 copy 连续写出, 避免上千次同步单扇区写.
+        let fat_bytes = usize::try_from(self.fat_size)
+            .ok()
+            .and_then(|sectors| sectors.checked_mul(SECTOR_SIZE))
+            .ok_or(Errno::Enospc)?;
+        let mut image = vec![0u8; fat_bytes];
         for (i, val) in self.fat.iter().enumerate() {
-            let slot = i % entries_per_sector;
-            put_u32(&mut sector, slot * 4, *val);
-            if slot + 1 == entries_per_sector || i + 1 == self.fat.len() {
-                let sec_no = u64::from(low_u32_from_usize(i / entries_per_sector));
-                for copy in 0..2u64 {
-                    let lba = ESP_START_LBA + 32 + copy * u64::from(self.fat_size) + sec_no;
-                    write_sector(self.disk_id, lba, &sector)?;
-                }
-                sector = [0u8; SECTOR_SIZE];
+            let off = i.checked_mul(4).ok_or(Errno::Enospc)?;
+            if off + 4 > image.len() {
+                break;
             }
+            image[off..off + 4].copy_from_slice(&val.to_le_bytes());
+        }
+        for copy in 0..2u64 {
+            let lba = ESP_START_LBA + 32 + copy * u64::from(self.fat_size);
+            write_sectors(self.disk_id, lba, &image)?;
         }
         Ok(())
     }
@@ -582,8 +647,8 @@ impl<'a> Fat32Writer<'a> {
             let loader = self.alloc_clusters(1)?;
             let entries = self.alloc_clusters(1)?;
             // fallback 与规范 UKI 必须是两条独立簇链, 不能共享簇.
-            let (fb_c, fb_len) = self.add_file(p.fallback)?;
-            let (uki_c, uki_len) = self.add_file(p.uki)?;
+            let (fb_c, fb_len) = self.add_file_from_path(p.fallback_path, p.pwm)?;
+            let (uki_c, uki_len) = self.add_file_from_path(p.uki_path, p.pwm)?;
             let (bls_c, bls_len) = self.add_file(p.bls)?;
             self.write_boot_and_fs_info()?;
             self.write_fats()?;
@@ -693,20 +758,24 @@ pub fn format_empty_esp(disk_id: u8) -> Result<(), Errno> {
 /// 空间不足返回 `Errno::Enospc`; 块设备写失败返回 `Errno::Eio`.
 pub fn install_esp_from_root(disk_id: u8, pwm: u64) -> Result<(), Errno> {
     verify_esp_partition(disk_id)?;
-    let uki = read_file_kernel("/boot/esp/EFI/Linux/edgine.efi", pwm, MAX_EFI_FILE)
-        .ok_or(Errno::Enoent)?;
     #[cfg(target_arch = "aarch64")]
     let (fallback_path, fallback_name) = ("/boot/esp/EFI/BOOT/BOOTAA64.EFI", b"BOOTAA64EFI");
     #[cfg(not(target_arch = "aarch64"))]
     let (fallback_path, fallback_name) = ("/boot/esp/EFI/BOOT/BOOTX64.EFI", b"BOOTX64 EFI");
-    let fallback = read_file_kernel(fallback_path, pwm, MAX_EFI_FILE).ok_or(Errno::Enoent)?;
+    let uki_path = "/boot/esp/EFI/Linux/edgine.efi";
+    // 预检两个大文件可打开且不超限, 避免格式化到一半才失败.
+    let uki = KernelFileReader::open(uki_path, pwm, MAX_EFI_FILE).ok_or(Errno::Enoent)?;
+    let _ = uki.size();
+    let fallback = KernelFileReader::open(fallback_path, pwm, MAX_EFI_FILE).ok_or(Errno::Enoent)?;
+    let _ = fallback.size();
     let bls = read_file_kernel("/boot/esp/loader/entries/edgine.conf", pwm, 4096)
         .unwrap_or_else(|| b"linux /EFI/Linux/edgine.efi\n".to_vec());
     let payloads = EspPayloads {
         fallback_name,
-        fallback: &fallback,
-        uki: &uki,
+        fallback_path,
+        uki_path,
         bls: &bls,
+        pwm,
     };
     write_fat32(disk_id, Some(&payloads))
 }

@@ -378,11 +378,22 @@ impl EgfsSpa {
         if buf.len() < 512 {
             return KernelError::InvalidArgument.as_i32();
         }
+        self.write_sectors(sector, &buf[..512])
+    }
+
+    /// 连续写入多个扇区到首个 vdev (调用方保证长度是 512 的整数倍).
+    fn write_sectors(&self, sector: u32, buf: &[u8]) -> i32 {
+        if buf.is_empty() || !buf.len().is_multiple_of(512) {
+            return KernelError::InvalidArgument.as_i32();
+        }
+        let Ok(count) = u32::try_from(buf.len() / 512) else {
+            return KernelError::InvalidArgument.as_i32();
+        };
         let Some((device, part_start)) = self.sector_io_target() else {
             return KernelError::NotInitialized.as_i32();
         };
-        let phys = sector + part_start;
-        device.write_sectors(u64::from(phys), 1, &buf[..512])
+        let phys = u64::from(sector) + u64::from(part_start);
+        device.write_sectors(phys, count, buf)
     }
 
     /// 以给定名称初始化池: 生成 GUID、激活 ARC、置 Active 并写入首个 uberblock.
@@ -400,13 +411,22 @@ impl EgfsSpa {
         self.state
             .store(EgfsPoolState::Active as u8, Ordering::Release);
         self.initialized.store(true, Ordering::Release);
-        {
-            let mut ub = self.uberblock.lock();
-            ub.magic = HV_SPA_MAGIC;
-            ub.txg = 1;
-            ub.pool_guid = self.config.lock().guid;
-            ub.root_dataset_obj = 0;
-        }
+        self.reset_uberblock();
+    }
+
+    /// 重置内存态 uberblock 为当前池的新空根 (清掉旧 `root_bp` / ZIL 头等持久字段).
+    ///
+    /// 挂载失败转格式化时, `mount_on_device` 已把旧盘 uberblock 写入内存;
+    /// 若格式化前不清空这些字段, 新盘会继续携带旧 `root_bp`, 导致重启后解析
+    /// 到已废弃元数据或误判为已有持久根.
+    pub fn reset_uberblock(&self) {
+        let guid = self.config.lock().guid;
+        let mut ub = self.uberblock.lock();
+        *ub = EgfsUberblock::null();
+        ub.magic = HV_SPA_MAGIC;
+        ub.txg = 1;
+        ub.pool_guid = guid;
+        ub.root_dataset_obj = 0;
     }
 
     /// 加入 vdev 并按容量切分 metaslab; 超过 `max_vdevs` 时返回 `false`.
@@ -1007,13 +1027,12 @@ impl EgfsSpa {
     /// 挂载按最高有效 txg 选槽; 若只写一个新 txg=1 槽而不清理旧槽, 重新格式化
     /// 后会把旧文件系统的 uberblock 重新选回来.
     pub fn clear_uberblock_ring(&self) -> i32 {
-        let zeros = [0u8; 512];
-        for i in 0..HV_UBERBLOCK_COUNT {
-            let sector = HV_UBERBLOCK_SECTOR + crate::functions::intcast::low_u32_from_usize(i);
-            let rc = self.write_sector(sector, &zeros);
-            if rc != 0 {
-                return rc;
-            }
+        // 128 个环形槽位连续排列, 一次性批量清零; 逐扇区同步写会让格式化在
+        // 慢盘上退化成上百次等待轮次.
+        let zeros = alloc::vec![0u8; HV_UBERBLOCK_COUNT * 512];
+        let rc = self.write_sectors(HV_UBERBLOCK_SECTOR, &zeros);
+        if rc != 0 {
+            return rc;
         }
         self.flush_device()
     }

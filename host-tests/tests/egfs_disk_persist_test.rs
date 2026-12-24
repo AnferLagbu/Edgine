@@ -43,6 +43,7 @@ use std::time::Duration;
 
 use edgine::kernel::functions::fs::FileSystem;
 use edgine::kernel::functions::fs::SubjectId;
+use edgine::kernel::functions::fs::egfs::adapter::kernel_device::KernelBlockDevice;
 use edgine::kernel::functions::fs::egfs::bp::{
     EgfsBlockPointer, EgfsCksumType, EgfsCompType, EgfsDva,
 };
@@ -291,6 +292,19 @@ fn register_bad_and_good() -> RamDisk {
     good
 }
 
+/// 构造冷重启 SPA: 物理块设备取 `good_drive`, 池内持久逻辑 vdev 恒为 0。
+///
+/// 生产挂载 (`mount_on_device`) 已把主 vdev 的持久身份固定为 0, 物理驱动号只由
+/// 注入的块设备承载; 冷读必须按同一约定绑定, 否则块指针里的 vdev 0 会找不到盘。
+fn cold_spa(good_drive: u16) -> EgfsSpa {
+    let cold = EgfsSpa::new();
+    cold.init("cold-boot");
+    let drive = u8::try_from(good_drive).expect("测试 drive 下标应在 u8 范围");
+    let device = Arc::new(KernelBlockDevice::new(drive));
+    assert!(cold.add_vdev_with_device(disk_vdev(0), device));
+    cold
+}
+
 /// 构造指向给定全局 drive 的单盘 vdev 配置。
 fn disk_vdev(vdev_id: u16) -> EgfsVdevConfig {
     let mut cfg = EgfsVdevConfig::new_disk(vdev_id, "disk", 12);
@@ -471,9 +485,7 @@ fn write_bp_pads_non_sector_multiple_payload() {
 /// 只判「元数据块本身可读且 magic 自洽」; 名字→对象的绑定是否正确由调用方随后的
 /// 冷挂载 + 按名打开读回判定 (仅查名字字节出现过无法发现绑定丢失)。
 fn assert_cold_read(good_drive: u16) {
-    let cold = EgfsSpa::new();
-    cold.init("cold-boot");
-    assert!(cold.add_vdev(disk_vdev(good_drive)));
+    let cold = cold_spa(good_drive);
     let ub = cold
         .read_uberblock_from_disk()
         .expect("二次启动应能从盘上读回 uberblock (否则每次启动重新格式化)");
@@ -550,9 +562,7 @@ fn cold_start(egfs: &EgfsData) {
 
 /// 读盘上 uberblock 的 txg (另建独立 SPA, 不借被测单例的内存态)。
 fn disk_txg(good_drive: u16) -> u64 {
-    let cold = EgfsSpa::new();
-    cold.init("txg-authority");
-    assert!(cold.add_vdev(disk_vdev(good_drive)));
+    let cold = cold_spa(good_drive);
     cold.read_uberblock_from_disk()
         .expect("盘上应有有效 uberblock")
         .txg

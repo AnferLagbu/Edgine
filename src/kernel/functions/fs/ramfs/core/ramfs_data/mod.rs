@@ -7,7 +7,7 @@ use core::sync::atomic::{AtomicU32, Ordering};
 use super::ramfs_node::{RamFsACE, RamFsDirEntry, RamFsNode};
 use super::{
     DIRECT_BLOCKS, FS_CAP_CREATE, FS_CAP_READ, FS_CAP_WRITE, INDIRECT_BLOCKS_PER_BLOCK,
-    RAMFS_BLOCK_SIZE, RAMFS_MAX_ACES, RAMFS_MAX_BLOCKS, RAMFS_MAX_NODES, SENSITIVITY_PUBLIC,
+    RAMFS_BLOCK_SIZE, RAMFS_MAX_ACES, RAMFS_MAX_NODES, SENSITIVITY_PUBLIC,
 };
 use crate::functions::fs::KernelError;
 use crate::functions::fs::authorize::{self, AccessDecision, ObjectLabel};
@@ -42,11 +42,11 @@ pub struct RamFsData {
     pub mount_idx: u32,
     /// 节点表 — 惰性堆置 (见 [`RamFsData::allocate`]), 避免 BSS 常驻大数组
     pub nodes: Vec<RamFsNode>,
-    /// 文件数据区 — 惰性页池 (每块 4KB, 首次写入时按需向 PMM 申请物理页)
-    pub data_area: LazyPageArena<RAMFS_MAX_BLOCKS>,
+    /// 文件数据区 — 动态惰性页池 (每块 4KB, 首次写入时按需向 PMM 申请物理页)
+    pub data_area: LazyPageArena,
     /// 节点位图 — 惰性堆置
     pub node_bitmap: Vec<u8>,
-    /// 数据块位图 — 惰性堆置
+    /// 数据块位图 — 随块号增长动态扩容
     pub block_bitmap: Vec<u8>,
     /// ACE 访问控制表 — 惰性堆置
     pub aces: Vec<RamFsACE>,
@@ -60,6 +60,8 @@ pub struct RamFsData {
     pub free_nodes: AtomicU32,
     /// 空闲数据块计数
     pub free_blocks: AtomicU32,
+    /// 已登记的数据块槽数量 (块号 0 保留, 随分配按需增长)
+    pub total_blocks: u32,
 }
 
 // RamFsData 全部字段自动实现 Send + Sync, 无需手动 impl.
@@ -105,6 +107,7 @@ impl RamFsData {
             root_node: 0,
             free_nodes: AtomicU32::new(0),
             free_blocks: AtomicU32::new(0),
+            total_blocks: 0,
         }
     }
 
@@ -116,7 +119,9 @@ impl RamFsData {
     pub fn allocate(&mut self) {
         self.nodes = (0..RAMFS_MAX_NODES).map(|_| RamFsNode::new()).collect();
         self.node_bitmap = (0..RAMFS_MAX_NODES / 8).map(|_| 0u8).collect();
-        self.block_bitmap = (0..RAMFS_MAX_BLOCKS / 8).map(|_| 0u8).collect();
+        self.block_bitmap = Vec::new();
+        // 块号 0 永久保留为「未分配」哨兵, 首个真实数据块从 1 开始按需追加.
+        self.total_blocks = 1;
         self.aces = (0..RAMFS_MAX_ACES).map(|_| RamFsACE::new()).collect();
         self.symlink_targets = (0..RAMFS_MAX_NODES).map(|_| [0u8; 128]).collect();
         self.symlink_lens = (0..RAMFS_MAX_NODES).map(|_| 0u8).collect();
@@ -135,40 +140,27 @@ impl RamFsData {
         crate::arch!(timestamp())
     }
 
-    fn block_is_free(&self, block_num: u32) -> bool {
-        if block_num == 0 || block_num as usize >= RAMFS_MAX_BLOCKS {
-            return false;
-        }
-        let byte_idx = (block_num / 8) as usize;
-        let bit_idx = (block_num % 8) as usize;
-        (self.block_bitmap[byte_idx] & (1 << bit_idx)) == 0
-    }
-
-    fn block_set_used(&mut self, block_num: u32) {
-        if block_num == 0 || block_num as usize >= RAMFS_MAX_BLOCKS {
-            return;
-        }
-        let byte_idx = (block_num / 8) as usize;
-        let bit_idx = (block_num % 8) as usize;
-        self.block_bitmap[byte_idx] |= 1 << bit_idx;
-        self.free_blocks.fetch_sub(1, Ordering::SeqCst);
-    }
-
     fn block_set_free(&mut self, block_num: u32) {
-        if block_num == 0 || block_num as usize >= RAMFS_MAX_BLOCKS {
+        if block_num == 0 || block_num >= self.total_blocks {
             return;
         }
         let byte_idx = (block_num / 8) as usize;
         let bit_idx = (block_num % 8) as usize;
-        self.block_bitmap[byte_idx] &= !(1 << bit_idx);
-        self.free_blocks.fetch_add(1, Ordering::SeqCst);
+        let Some(byte) = self.block_bitmap.get_mut(byte_idx) else {
+            return;
+        };
+        if (*byte & (1 << bit_idx)) != 0 {
+            *byte &= !(1 << bit_idx);
+            self.free_blocks.fetch_add(1, Ordering::SeqCst);
+        }
     }
 
     fn get_or_alloc_block(
         node: &mut RamFsNode,
-        data_area: &mut LazyPageArena<RAMFS_MAX_BLOCKS>,
-        block_bitmap: &mut [u8],
+        data_area: &mut LazyPageArena,
+        block_bitmap: &mut Vec<u8>,
         free_blocks: &AtomicU32,
+        total_blocks: &mut u32,
         block_idx: usize,
     ) -> Option<u32> {
         let direct_limit = DIRECT_BLOCKS;
@@ -178,7 +170,8 @@ impl RamFsData {
 
         if block_idx < direct_limit {
             if node.direct_blocks[block_idx] == 0 {
-                let new_block = Self::alloc_block_internal(data_area, block_bitmap, free_blocks);
+                let new_block =
+                    Self::alloc_block_internal(data_area, block_bitmap, free_blocks, total_blocks);
                 if new_block == u32::MAX {
                     return None;
                 }
@@ -187,7 +180,8 @@ impl RamFsData {
             Some(node.direct_blocks[block_idx])
         } else if block_idx < indirect_limit {
             if node.indirect_block == 0 {
-                let new_indirect = Self::alloc_block_internal(data_area, block_bitmap, free_blocks);
+                let new_indirect =
+                    Self::alloc_block_internal(data_area, block_bitmap, free_blocks, total_blocks);
                 if new_indirect == u32::MAX {
                     return None;
                 }
@@ -202,7 +196,7 @@ impl RamFsData {
 
             if existing_block == 0 {
                 let new_data_block =
-                    Self::alloc_block_internal(data_area, block_bitmap, free_blocks);
+                    Self::alloc_block_internal(data_area, block_bitmap, free_blocks, total_blocks);
                 if new_data_block == u32::MAX {
                     return None;
                 }
@@ -218,7 +212,7 @@ impl RamFsData {
         } else if block_idx < double_indirect_limit {
             if node.double_indirect_block == 0 {
                 let new_double_indirect =
-                    Self::alloc_block_internal(data_area, block_bitmap, free_blocks);
+                    Self::alloc_block_internal(data_area, block_bitmap, free_blocks, total_blocks);
                 if new_double_indirect == u32::MAX {
                     return None;
                 }
@@ -235,7 +229,8 @@ impl RamFsData {
             let existing_indirect: u32 = data_area.read_u32(indirect_ptr_addr);
 
             let indirect_block_num = if existing_indirect == 0 {
-                let new_indirect = Self::alloc_block_internal(data_area, block_bitmap, free_blocks);
+                let new_indirect =
+                    Self::alloc_block_internal(data_area, block_bitmap, free_blocks, total_blocks);
                 if new_indirect == u32::MAX {
                     return None;
                 }
@@ -256,7 +251,7 @@ impl RamFsData {
 
             if existing_data == 0 {
                 let new_data_block =
-                    Self::alloc_block_internal(data_area, block_bitmap, free_blocks);
+                    Self::alloc_block_internal(data_area, block_bitmap, free_blocks, total_blocks);
                 if new_data_block == u32::MAX {
                     return None;
                 }
@@ -274,43 +269,75 @@ impl RamFsData {
         }
     }
 
+    /// 确保块位图覆盖到 `block_num` (含该位所在字节), 必要时按需扩容.
+    fn ensure_block_bitmap(block_bitmap: &mut Vec<u8>, block_num: u32) -> bool {
+        let needed = (block_num as usize / 8) + 1;
+        if needed <= block_bitmap.len() {
+            return true;
+        }
+        let additional = needed - block_bitmap.len();
+        if block_bitmap.try_reserve(additional).is_err() {
+            return false;
+        }
+        block_bitmap.resize(needed, 0);
+        true
+    }
+
     fn alloc_block_internal(
-        data_area: &mut LazyPageArena<RAMFS_MAX_BLOCKS>,
-        block_bitmap: &mut [u8],
+        data_area: &mut LazyPageArena,
+        block_bitmap: &mut Vec<u8>,
         free_blocks: &AtomicU32,
+        total_blocks: &mut u32,
     ) -> u32 {
-        for i in 1..RAMFS_MAX_BLOCKS {
-            let byte_idx = i / 8;
-            let bit_idx = i % 8;
-            if (block_bitmap[byte_idx] & (1 << bit_idx)) == 0 {
-                block_bitmap[byte_idx] |= 1 << bit_idx;
+        for i in 1..*total_blocks {
+            let byte_idx = i as usize / 8;
+            let bit_idx = i as usize % 8;
+            if let Some(byte) = block_bitmap.get_mut(byte_idx)
+                && (*byte & (1 << bit_idx)) == 0
+            {
+                *byte |= 1 << bit_idx;
                 free_blocks.fetch_sub(1, Ordering::SeqCst);
 
                 // 页池分配失败时回滚位图与计数, 保持与原「无可用块」语义一致
-                if !data_area.zero(i * RAMFS_BLOCK_SIZE, RAMFS_BLOCK_SIZE) {
-                    block_bitmap[byte_idx] &= !(1 << bit_idx);
+                if !data_area.zero(i as usize * RAMFS_BLOCK_SIZE, RAMFS_BLOCK_SIZE) {
+                    *byte &= !(1 << bit_idx);
                     free_blocks.fetch_add(1, Ordering::SeqCst);
                     return u32::MAX;
                 }
-                return crate::functions::intcast::low_u32_from_usize(i);
+                return i;
             }
         }
-        u32::MAX
+
+        // 位图范围内无空闲块: 在末尾按需追加一个新块号 (只受 u32 编号空间与
+        // 物理内存约束, 不再有固定块数上限).
+        let i = *total_blocks;
+        if i == u32::MAX || !Self::ensure_block_bitmap(block_bitmap, i) {
+            return u32::MAX;
+        }
+        let byte_idx = i as usize / 8;
+        let bit_idx = i as usize % 8;
+        if let Some(byte) = block_bitmap.get_mut(byte_idx) {
+            *byte |= 1 << bit_idx;
+        }
+        *total_blocks = i + 1;
+
+        if !data_area.zero(i as usize * RAMFS_BLOCK_SIZE, RAMFS_BLOCK_SIZE) {
+            if let Some(byte) = block_bitmap.get_mut(byte_idx) {
+                *byte &= !(1 << bit_idx);
+            }
+            *total_blocks = i;
+            return u32::MAX;
+        }
+        i
     }
 
     fn block_alloc(&mut self) -> u32 {
-        for i in 1..RAMFS_MAX_BLOCKS {
-            if self.block_is_free(crate::functions::intcast::low_u32_from_usize(i)) {
-                self.block_set_used(crate::functions::intcast::low_u32_from_usize(i));
-                // 页池分配失败时回滚, 返回 u32::MAX (与原「无可用块」语义一致)
-                if !self.data_area.zero(i * RAMFS_BLOCK_SIZE, RAMFS_BLOCK_SIZE) {
-                    self.block_set_free(crate::functions::intcast::low_u32_from_usize(i));
-                    return u32::MAX;
-                }
-                return crate::functions::intcast::low_u32_from_usize(i);
-            }
-        }
-        u32::MAX
+        Self::alloc_block_internal(
+            &mut self.data_area,
+            &mut self.block_bitmap,
+            &self.free_blocks,
+            &mut self.total_blocks,
+        )
     }
 
     fn node_set_used(&mut self, node_id: u32) {
@@ -324,18 +351,14 @@ impl RamFsData {
     }
 
     /// 从页池读取一个目录项 (72 字节, 可能跨页, 经 72B 栈缓冲中转)
-    fn read_dirent(arena: &LazyPageArena<RAMFS_MAX_BLOCKS>, offset: usize) -> RamFsDirEntry {
+    fn read_dirent(arena: &LazyPageArena, offset: usize) -> RamFsDirEntry {
         let mut buf = [0u8; core::mem::size_of::<RamFsDirEntry>()];
         arena.read(offset, &mut buf);
         RamFsDirEntry::read_at(&buf, 0)
     }
 
     /// 将目录项写入页池; 返回 `false` = 目标页分配失败
-    fn write_dirent(
-        arena: &mut LazyPageArena<RAMFS_MAX_BLOCKS>,
-        offset: usize,
-        entry: &RamFsDirEntry,
-    ) -> bool {
+    fn write_dirent(arena: &mut LazyPageArena, offset: usize, entry: &RamFsDirEntry) -> bool {
         let mut buf = [0u8; core::mem::size_of::<RamFsDirEntry>()];
         entry.write_at(&mut buf, 0);
         arena.write(offset, &buf)

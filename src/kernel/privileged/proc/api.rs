@@ -291,10 +291,15 @@ pub fn enter_user_process(pid: u32) {
         // SAFETY: proc 来自 USER_PROC_MANAGER.get(pid) 且尚未卸载, 分配生命周期有效.
         unsafe {
             super::user_proc::UserProcManager::init_first_entry_context(proc);
-            (*proc)
+            let proc_ref = &*proc;
+            proc_ref
                 .process()
                 .eevdf_on_cpu
                 .store(true, Ordering::Release);
+            proc_ref
+                .process()
+                .eevdf_on_cpu_cpu
+                .store(crate::privileged::smp::get_current_cpu(), Ordering::Release);
         }
     }
 

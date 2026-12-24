@@ -443,17 +443,32 @@ impl KernelHeap {
 
         let flags = self.acquire_lock();
 
-        let mut result = if self.initialized.load(Ordering::Acquire) {
+        let initialized = self.initialized.load(Ordering::Acquire);
+        let result = if initialized {
             self.allocate_first_fit(actual_size)
         } else {
             self.early_allocate(crate::privileged::glue::usize_from_u64(actual_size))
         };
 
-        result = result.inspect(|ptr| {
+        if let Some(ptr) = result {
+            // 记账必须按实际拿到块的大小（可能因不拆分或扩堆而大于请求值），
+            // 否则 deallocate 按 header.size() 回收会把差额累计成 current_usage
+            // 负漂移并最终下溢回绕。
+            let allocated_size = if initialized {
+                // SAFETY: ptr 来自初始化后的 allocate_first_fit, 指向合法堆块；
+                // 当前持有堆锁, 头部可安全读取.
+                let header = unsafe { raw::HeaderRef::from_data_ptr(ptr) };
+                header.size()
+            } else {
+                actual_size
+            };
             self.alloc_count.fetch_add(1, Ordering::Relaxed);
             self.total_allocated
-                .fetch_add(actual_size, Ordering::Relaxed);
-            let usage = self.current_usage.fetch_add(actual_size, Ordering::Relaxed) + actual_size;
+                .fetch_add(allocated_size, Ordering::Relaxed);
+            let usage = self
+                .current_usage
+                .fetch_add(allocated_size, Ordering::Relaxed)
+                + allocated_size;
 
             let mut peak = self.peak_usage.load(Ordering::Relaxed);
             while usage > peak {
@@ -467,8 +482,7 @@ impl KernelHeap {
                     Err(p) => peak = p,
                 }
             }
-            let _ = ptr;
-        });
+        }
         if result.is_none() {
             self.failed_allocs.fetch_add(1, Ordering::Relaxed);
         }
@@ -568,10 +582,17 @@ impl KernelHeap {
         let actual_size =
             (new_aligned as u64 + core::mem::size_of::<HeapHeader>() as u64).max(MIN_BLOCK_SIZE);
         let new_ptr = if let Some(p) = self.allocate_first_fit(actual_size) {
+            // SAFETY: p 来自初始化后的 allocate_first_fit, 指向合法堆块；当前
+            // 持有堆锁, 头部可安全读取. 记账按实际块大小, 与释放侧 header.size()
+            // 对称, 避免未拆分/扩堆差额累积成 current_usage 负漂移.
+            let allocated_size = unsafe { HeaderRef::from_data_ptr(p) }.size();
             self.alloc_count.fetch_add(1, Ordering::Relaxed);
             self.total_allocated
-                .fetch_add(actual_size, Ordering::Relaxed);
-            let usage = self.current_usage.fetch_add(actual_size, Ordering::Relaxed) + actual_size;
+                .fetch_add(allocated_size, Ordering::Relaxed);
+            let usage = self
+                .current_usage
+                .fetch_add(allocated_size, Ordering::Relaxed)
+                + allocated_size;
             let mut peak = self.peak_usage.load(Ordering::Relaxed);
             while usage > peak {
                 match self.peak_usage.compare_exchange_weak(
@@ -1027,4 +1048,38 @@ pub const fn align_up(value: u64, alignment: u64) -> u64 {
 #[must_use]
 pub const fn align_down(value: u64, alignment: u64) -> u64 {
     value & !(alignment - 1)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloc::boxed::Box;
+
+    #[repr(align(4096))]
+    struct HeapBacking([u8; 65536]);
+
+    #[test]
+    fn test_allocate_accounts_actual_block_size_for_unsplit_block() {
+        let mut backing = Box::new(HeapBacking([0u8; 65536]));
+        let mut heap = Box::new(KernelHeap::new());
+        heap.init(
+            VirtAddr(backing.0.as_mut_ptr() as u64),
+            backing.0.len() as u64,
+        );
+
+        // 使实际块大小落在不拆分区间 (剩余 < MIN_BLOCK_SIZE + 头部),
+        // allocate_first_fit 会返回整个 65536 字节块.
+        let request = backing.0.len() - core::mem::size_of::<HeapHeader>() - 16;
+        let ptr = heap.allocate(request).expect("single-block allocation");
+        let stats = heap.get_stats();
+        assert_eq!(stats.total_allocated, 65536);
+        assert_eq!(stats.current_usage, 65536);
+        // SAFETY: ptr 来自同一 heap 分配且仅释放一次, 测试独占该 heap.
+        unsafe {
+            heap.deallocate(ptr);
+        }
+        let stats = heap.get_stats();
+        assert_eq!(stats.total_freed, 65536);
+        assert_eq!(stats.current_usage, 0);
+    }
 }

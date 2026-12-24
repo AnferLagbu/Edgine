@@ -83,6 +83,33 @@ impl BootCmdline {
     pub fn is_truncated(&self) -> bool {
         self.truncated
     }
+
+    /// 命令行中是否存在按 ASCII 空白分隔的完整 token.
+    ///
+    /// 用于内核启动开关（如 `egfs.memory=1`）的精确匹配；不做前缀匹配，
+    /// 避免 `egfs.memory=1` 误命中 `egfs.memory=10`.
+    #[must_use]
+    pub fn contains_token(&self, token: &[u8]) -> bool {
+        if token.is_empty() {
+            return false;
+        }
+        let bytes = self.as_bytes();
+        let mut start = 0usize;
+        while start < bytes.len() {
+            while start < bytes.len() && bytes[start].is_ascii_whitespace() {
+                start += 1;
+            }
+            let mut end = start;
+            while end < bytes.len() && !bytes[end].is_ascii_whitespace() {
+                end += 1;
+            }
+            if end > start && &bytes[start..end] == token {
+                return true;
+            }
+            start = end;
+        }
+        false
+    }
 }
 
 /// 引导器命令行 (启动期写一次)
@@ -146,5 +173,15 @@ mod tests {
     fn empty_constant_is_empty() {
         assert!(BootCmdline::EMPTY.is_empty());
         assert_eq!(BootCmdline::EMPTY.as_bytes(), b"");
+    }
+
+    #[test]
+    fn contains_token_matches_exact_whitespace_separated_token() {
+        let cmdline = BootCmdline::from_bytes(b"console=ttyS0  egfs.memory=1\trdinit=/init");
+        assert!(cmdline.contains_token(b"egfs.memory=1"));
+        assert!(cmdline.contains_token(b"rdinit=/init"));
+        assert!(!cmdline.contains_token(b"egfs.memory"));
+        assert!(!cmdline.contains_token(b"egfs.memory=10"));
+        assert!(!cmdline.contains_token(b""));
     }
 }

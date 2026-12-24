@@ -103,7 +103,7 @@ impl OverlayFsData {
     ///
     /// 关键约束: `OverlayFsData` 内含 `upper_data` + `work_data` 两个 `RamFsData`,
     /// 其大表已改为惰性堆置, 静态体量主要来自各自内联页池索引 (`data_area`, 各约
-    /// 16 KiB)。故 `fs_mount` 一律就地写字段, 不得按值构造本结构。
+    /// 动态槽表)。故 `fs_mount` 一律就地写字段, 不得按值构造本结构。
     #[must_use]
     pub const fn empty() -> Self {
         Self {

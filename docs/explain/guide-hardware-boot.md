@@ -168,7 +168,7 @@ x86_64 侧关键里程碑为 `VFS ready` → `e1000: 初始化完成` → `Enter
 
 ### 带盘 aarch64 的磁盘根与用户态切根
 
-引导根恒为 ramfs（boot-module cpio 解包到 `/`），EGFS 只挂**非根挂载点** `/disk`；内核随后把同一份 cpio 全量安装进磁盘根（[init.rs](../../src/kernel/functions/init.rs) 的 `install_disk_root`，按 `/disk/init` 是否已在做幂等），用户态 init 则在所有探针之前 `pivot_root("/disk", "/disk/oldroot")` 把视图根切进磁盘根（Linux 式 `switch_root`）。切根会摘除旧根挂载，故此后视图路径 `/init` 只能解析到 EGFS —— 读回字节即证明用户态文件访问真落在盘上，而不是只改了根前缀。带盘首启的必查项：
+引导根恒为 ramfs（boot-module cpio 解包到 `/`）；其数据区 `LazyPageArena` 的页槽表与 `RamFsData` 的块位图/块号随实际写入按需增长，不再有固定 `RAMFS_MAX_BLOCKS` 容量上限（只受物理内存与地址空间约束，空闲块仍优先复用）。EGFS 只挂**非根挂载点** `/disk`；内核随后把同一份 cpio 全量安装进磁盘根（[init.rs](../../src/kernel/functions/init.rs) 的 `install_disk_root`，按 `/disk/init` 是否已在做幂等），用户态 init 则在所有探针之前 `pivot_root("/disk", "/disk/oldroot")` 把视图根切进磁盘根（Linux 式 `switch_root`）。切根会摘除旧根挂载，故此后视图路径 `/init` 只能解析到 EGFS —— 读回字节即证明用户态文件访问真落在盘上，而不是只改了根前缀。带盘首启的必查项：
 
 ```
 [BOOT] EGFS mounted at /disk (disk)
@@ -232,7 +232,7 @@ ACPI 的 RSDP 在 UEFI 下只经 MB2 tag 14/15 交付，而这两个标签的载
 - **aarch64 UKI 的 DTB 为构建期模板**——当前 `.dtb` 由 [make_uefi_dtb.py](../../scripts/make_uefi_dtb.py) 生成的最小 QEMU virt 设备树（memory/chosen/cpus/psci/PL011/GICv3/PL031），`UKI_CMDLINE` 在构建期写入 `/chosen/bootargs`；运行时 `.cmdline` section 尚未动态回填真机平台 DTB。真机部署需改为由固件/平台提供 DTB 或建立板级模板策略。
 - **aarch64 双场景真机通用化尚在计划中**——嵌入式 UEFI 板（外部板级 DTB + 动态 FDT 回填）与 ARM 服务器（UEFI + ACPI RSDP）不能由 QEMU virt 模板覆盖；`/reserved-memory`、动态 DRAM 窗口/装载地址、非 PL011 串口等缺口见 [aarch64-firmware-boot.md](../plan/aarch64-firmware-boot.md)。
 - **Secure Boot、签名、密钥管理与 TPM 度量**不在首版范围；当前固件测试基线为 Secure Boot 关闭。
-- **安装器写 ESP 与 FHS `/boot` 映射**：安装器目标根目录与部署路径已按 FHS 3.0 改写（`/boot/kernel.bin`、`/bin/init`、`/bin/eash`、`/bin/installguide`，目录树覆盖 `/etc`、`/usr`、`/var`、`/run`、`/tmp`）；fstab 的 `/boot/efi` 行使用 `LABEL=EDGINE_ESP`，与安装器实际写入的 FAT32 卷标一致。`disk_partition`/`fat_format`/`disk_format`/`boot_install` 已接到真实块设备写入：GPT 固定 ESP 2048..75775（36 MiB，满足 FAT32 65525 簇下限）、EGFS 自 75776 起，`boot_install` 在 GPT 盘上从安装介质 `/boot/esp` 读取 UKI/BLS 重写 FAT32 ESP（保留无 GPT 的 x86_64 旧 BIOS/MBR 路径）；`make install-media` 生成带 `/boot/kernel.bin` 与 `/boot/esp` 的安装介质 initramfs。`make uefi-disk` 继续产出标准 GPT/ESP 镜像与共享 `boot_manifest`。
+- **安装器 v2 写 ESP 与 FHS `/boot` 映射**：独立安装器已从旧 `wizard` 推倒重写为 `src/user/install/src/{flow,manifest,boot,disk,fsutil,console,crc32,error}.rs` 的分阶段流程：解析 `/payload/manifest` 的文件大小与 CRC-32 预检 → 选择目标盘 → GPT 分区/FAT32 ESP/EGFS 格式化 → 挂载 `/mnt` 按清单部署目标根 → 写 `/etc/hostname`、`/etc/fstab`、`/etc/os-release`、`/etc/edgine/install.conf` 与 `/var/lib/edgine/{installing,install.complete}` 状态标记 → `sys::boot_install` 写目标引导 → 重启（支持 `edgine.install=auto`、`edgine.install.disk=N`、`edgine.install.no-reboot=1`）。目标根按 FHS 3.0 建立 36 个目录并部署 `/boot/kernel.bin`、`/bin/{init,eash,fbterm,httpsrv,wasmrun}` 六个载荷文件；fstab 的 `/boot/efi` 行使用 `LABEL=EDGINE_ESP`，与安装器实际写入的 FAT32 卷标一致。`disk_partition`/`fat_format`/`disk_format`/`boot_install` 已接到真实块设备写入：GPT 固定 ESP 2048..75775（36 MiB，满足 FAT32 65525 簇下限）、EGFS 自 75776 起，`boot_install` 在 GPT 盘上从安装介质 `/boot/esp` 读取 UKI/BLS 重写 FAT32 ESP（无 GPT 的 x86_64 旧盘仍保留 privileged BIOS/MBR 路径，但当前安装器流程总是先写 GPT/ESP；aarch64 无该旧路径，返回 `ENOSYS`）；`make install-media` 生成带 `/boot/kernel.bin` 与 `/boot/esp` 的安装介质 initramfs。`make uefi-disk` 继续产出标准 GPT/ESP 镜像与共享 `boot_manifest`。安装器 v2 已在 x86_64 与 aarch64 QEMU 自动安装流程中验证目标盘二次启动；旧 BIOS + GRUB2 Multiboot2 ISO 回归路径继续由 `scripts/qemu_boot_test.sh` 覆盖。
 - **旧路径长期保留兼容（用户裁定）**：x86_64 保留 BIOS(SeaBIOS)+GRUB2 Multiboot2、OVMF+GRUB2 旧 UEFI 路径；aarch64 保留 QEMU `-kernel` 与 U-Boot extlinux 旧路径；不因原生 UEFI 落地而退役，以覆盖老旧测试机与无 UEFI 固件环境。
 
 ## aarch64 SoC 契约与边界

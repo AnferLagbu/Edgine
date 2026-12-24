@@ -167,11 +167,12 @@ fn every_mover_funnels_through_the_guarded_entry() {
         3,
         "place_locked 新增调用点会绕过单入口口径, 必须重新核对锁序与认领前提"
     );
-    let inner = fn_body(&sched, "fneevdf_place_on_inner(").expect("eevdf_place_on_inner 不存在");
+    let inner =
+        fn_body(&sched, "fneevdf_place_on_critical(").expect("eevdf_place_on_critical 不存在");
     assert_eq!(
         inner.matches("Self::place_locked(").count(),
         3,
-        "三个 place_locked 调用 (同核 / 升序 / 降序双持) 必须全部落在单入口体内"
+        "三个 place_locked 调用 (同核 / 升序 / 降序双持) 必须全部落在持有 rq 锁的临界区体内"
     );
     // tick 恢复腿只走公开入口 —— 不直呼 _inner, 因而不享有 owner_landing 豁免.
     let recover =

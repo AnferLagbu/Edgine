@@ -534,21 +534,27 @@ fn init_probe_and_qemu_gate_are_fail_closed() {
 
 #[test]
 fn kernel_compat_invariants_locked() {
-    // ramfs 容量必须覆盖双架构 cpio 载荷 (LC-2-c 首次暴露 16 MiB 上限).
+    // ramfs 数据区必须按需增长, 不得再保留固定 RAMFS_MAX_BLOCKS 上限
+    // (aarch64 安装介质 36 MiB 已证明固定容量会截断 payload).
     for rel in [
         "src/kernel/functions/fs/ramfs/mod.rs",
         "src/kernel/functions/fs/ramfs/core/mod.rs",
     ] {
         let text = read_text(rel);
         assert!(
-            text.contains("RAMFS_MAX_BLOCKS: usize = 8192;"),
-            "{rel} ramfs 容量须为 32 MiB (8192 页)"
+            !text.contains("RAMFS_MAX_BLOCKS"),
+            "{rel} ramfs 不得再设固定块数上限"
         );
         assert!(
             text.contains("RAMFS_MAX_NODES: usize = 256;"),
             "{rel} ramfs 节点上限漂移"
         );
     }
+    let arena = read_text("src/kernel/privileged/mm/lazy_arena.rs");
+    assert!(
+        arena.contains("slots: Vec<usize>"),
+        "LazyPageArena 槽表须动态增长"
+    );
 
     // page cache 几何必须容纳 Python 单文件约 6.6 MiB 加 loader/glibc/库.
     let pcache = read_text("src/kernel/privileged/mm/pcache.rs");

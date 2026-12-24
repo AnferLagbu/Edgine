@@ -71,3 +71,38 @@ fn test_root_dir_block_is_nonzero_and_read_preserves_entries() {
         "读取根目录后条目仍应可解析"
     );
 }
+
+/// 数据块位图与页池必须随写入按需增长, 不得再在旧 16384 块 (64 MiB) 处截断.
+#[test]
+fn test_dynamic_blocks_grow_beyond_old_fixed_cap() {
+    const OLD_CAP_BLOCKS: usize = 16384;
+    let mut fs = RamFsData::new();
+    assert_eq!(fs.mount("/"), 0);
+    let file = fs.create_file("/", "big", 0).expect("create big file");
+
+    let marker = [0x5Au8];
+    for i in 0..=OLD_CAP_BLOCKS {
+        let mut offset = (i * RAMFS_BLOCK_SIZE) as u64;
+        let n = fs.write(file, &mut offset, &marker, 0);
+        assert_eq!(n, 1, "第 {i} 块写入必须成功");
+    }
+
+    let last_offset = (OLD_CAP_BLOCKS * RAMFS_BLOCK_SIZE) as u64;
+    let mut read_off = last_offset;
+    let mut back = [0u8; 1];
+    let rc = fs.read(file, &mut read_off, &mut back, 0);
+    assert_eq!(rc, 1);
+    assert_eq!(back, marker, "高块号数据读回必须一致");
+    assert!(
+        fs.total_blocks as usize > OLD_CAP_BLOCKS,
+        "块槽已登记数量必须超过旧 16384 块上限"
+    );
+
+    assert_eq!(fs.truncate(file, 0, 0), 0);
+    let stat = fs.get_stat(file, 0).expect("stat after truncate");
+    assert_eq!(stat.size, 0);
+    assert!(
+        fs.free_blocks.load(Ordering::Acquire) > 0,
+        "截断释放的块必须进入可复用空闲计数"
+    );
+}

@@ -1,8 +1,10 @@
 //! `RamFS` 路径解析、挂载、打开与节点分配。
 
+use core::sync::atomic::Ordering;
+
 use super::{
-    FS_CAP_READ, Ordering, RAMFS_BLOCK_SIZE, RAMFS_MAX_BLOCKS, RAMFS_MAX_NODES, RamFsData,
-    RamFsDirEntry, RamFsNode, SENSITIVITY_PUBLIC, VFS_MAX_NAME, VfsFileType, alloc_fs_id, dcache,
+    FS_CAP_READ, RAMFS_BLOCK_SIZE, RAMFS_MAX_NODES, RamFsData, RamFsDirEntry, RamFsNode,
+    SENSITIVITY_PUBLIC, VFS_MAX_NAME, VfsFileType, alloc_fs_id, dcache,
 };
 
 impl RamFsData {
@@ -95,13 +97,10 @@ impl RamFsData {
             crate::functions::intcast::low_u32_from_usize(RAMFS_MAX_NODES - 1),
             Ordering::SeqCst,
         );
-        // 块号 0 保留: `direct_blocks`/间接表均以 0 表示「未分配」, 若把 0 号
-        // 数据块分给文件或根目录, `get_or_alloc_block` 会把它当成空洞重新分配并
-        // 清零, 覆盖原内容 (根目录块 0 被 readdir 触发换块后根条目全部丢失).
-        self.free_blocks.store(
-            crate::functions::intcast::low_u32_from_usize(RAMFS_MAX_BLOCKS - 1),
-            Ordering::SeqCst,
-        );
+        // 块号 0 保留: `direct_blocks`/间接表均以 0 表示「未分配」. 块槽按需增长,
+        // 初始仅保留块号 0, 首个数据块 (根目录) 由 block_alloc 追加为块号 1.
+        self.free_blocks.store(0, Ordering::SeqCst);
+        self.total_blocks = 1;
         self.root_node = 1;
 
         let block = self.block_alloc();

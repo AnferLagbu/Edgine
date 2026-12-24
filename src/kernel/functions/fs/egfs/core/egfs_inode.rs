@@ -93,8 +93,13 @@ impl Inode for EgfsInode {
             })
     }
 
-    fn truncate(&self, _size: u64, _pwm: u64) -> KernelResult<()> {
-        Err(KernelError::NotSupported)
+    fn truncate(&self, size: u64, _pwm: u64) -> KernelResult<()> {
+        let rc = get_egfs().truncate(&self.rel_path, size);
+        if rc == 0 {
+            Ok(())
+        } else {
+            Err(KernelError::Io)
+        }
     }
 
     fn seek(&self, offset: i64, whence: VfsSeekWhence, current_offset: u64) -> KernelResult<u64> {

@@ -78,20 +78,20 @@ fn barrier_records_owner(code: &str) -> bool {
     let Some(barrier) = fn_body(code, "fnplace_barrier(") else {
         return false;
     };
-    let Some(reap_branch) = barrier.find("Some(true)=>Some(PlacementOutcome{") else {
+    let Some(reap_branch) = barrier.find("Some((true,owner))=>Some(PlacementOutcome{") else {
         return false;
     };
     let branch_tail = &barrier[reap_branch..];
     let branch_end = branch_tail.find("})").unwrap_or(branch_tail.len());
-    branch_tail[..branch_end].contains("kick_cpu:Self::on_cpu_owner(pid)")
+    branch_tail[..branch_end].contains("kick_cpu:owner")
 }
 
-fn owner_scan_checks_current_and_prev(code: &str) -> bool {
-    let Some(scan) = fn_body(code, "fnon_cpu_owner(pid:Pid)") else {
+fn owner_source_is_tcb_cpu(code: &str) -> bool {
+    let Some(barrier) = fn_body(code, "fnplace_barrier(") else {
         return false;
     };
-    scan.contains("pc.current.load(Ordering::SeqCst)==pid")
-        && scan.contains("pc.prev.load(Ordering::SeqCst)==pid")
+    barrier.contains("letowner=p.eevdf_on_cpu_cpu.load(Ordering::Acquire);")
+        && barrier.contains("(owner<crate::privileged::smp::get_cpu_count()).then_some(owner)")
 }
 
 fn kick_helper_sends_ipi(code: &str) -> bool {
@@ -127,9 +127,8 @@ fn placement_outcome_carries_barrier_owner_kick() {
         "place_barrier 的“已翻 Ready、交 reap 补投”分支必须记录 on_cpu_owner(pid)"
     );
     assert!(
-        owner_scan_checks_current_and_prev(&code),
-        "on_cpu_owner 必须同时查各核 current 与 prev：占用者可能尚未切走 (current) \
-         或已切到 idle 、prev 待 reap (prev)"
+        owner_source_is_tcb_cpu(&code),
+        "place_barrier 必须从 TCB 的 eevdf_on_cpu_cpu 取占用者核并按在线 CPU 数做边界校验"
     );
     assert!(
         kick_helper_sends_ipi(&code),
@@ -169,12 +168,12 @@ fn negative_controls_reject_old_shapes() {
     );
     assert!(!barrier_records_owner(&old_barrier));
 
-    // 半修: 只查 current 不查 prev (已切到 idle 的占用者漏掉)
-    let current_only = squash(
-        "fn on_cpu_owner(pid: Pid) -> Option<u32> {\
-         if pc.current.load(Ordering::SeqCst) == pid { return Some(cpu); } None }",
+    // 半修: 未从 TCB 读取并校验占用者核号
+    let missing_owner_cpu = squash(
+        "fn place_barrier(pid: Pid, on_cpu: bool, owner_landing: bool, plan: &PlacementPlan) -> Option<PlacementOutcome> {\
+         let owner = 0u32; match still_on_cpu { Some((true, owner)) => Some(PlacementOutcome { landed: true, need_resched: false, kick_cpu: Some(owner) }), _ => None } }",
     );
-    assert!(!owner_scan_checks_current_and_prev(&current_only));
+    assert!(!owner_source_is_tcb_cpu(&missing_owner_cpu));
 
     // 旧形态: 调用方丢弃 outcome，不转发 kick
     let old_caller = squash(
