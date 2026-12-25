@@ -54,6 +54,10 @@ fn aarch64_script_consumes_external_installed_image_and_judges_direct_root() {
             "aarch64 已安装盘判据缺失: {needle}"
         );
     }
+    assert!(
+        !installed.contains(r#"need "$log" "$MSYNC_PASS""#),
+        "aarch64 已安装盘根是生产 init, 不跑 init-test 的 MSYNC 探针"
+    );
     assert_eq!(
         installed.matches(r#"boot_once "$I"#).count(),
         2,
@@ -82,7 +86,6 @@ fn x86_script_adds_installed_mode_with_two_boots() {
         r"EGFS mounted at / \(disk\)",
         r"root is EGFS \(direct boot\), skip ramfs mount",
         r"EGFS root present \(installed root\)",
-        r"\[MSYNC\] PASS",
         r"\[DEVMNT\] PASS",
         r"\[PROCFS\] PASS: /proc procfs mounted",
         "formatting first drive",
@@ -93,6 +96,10 @@ fn x86_script_adds_installed_mode_with_two_boots() {
     ] {
         assert!(branch.contains(needle), "x86 installed 判据缺失: {needle}");
     }
+    assert!(
+        !branch.contains(r"\[MSYNC\] PASS"),
+        "已安装盘根是安装器部署的生产 init, 不跑 init-test 的 MSYNC 探针"
+    );
     assert_eq!(
         branch.matches("run_until installed_").count(),
         2,

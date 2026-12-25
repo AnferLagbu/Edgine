@@ -211,7 +211,6 @@ if [ -n "${AARCH64_EGFS_INSTALLED_IMG:-}" ]; then
         need "$log" "$DIRECT_BOOT" "$label: 走直根分支跳过 ramfs"
         need "$log" "$INSTALLED_PRESENT" "$label: 识别已安装根并装载 /init"
         need "$log" "$MILESTONE" "$label: 进入 EL0"
-        need "$log" "$MSYNC_PASS" "$label: 已安装盘根上 msync 探针通过"
         need "$log" "$DEVMNT_PASS" "$label: 已安装盘根上 /dev 挂载可达"
         need "$log" "$PROCFS_PASS" "$label: 已安装盘根上 /proc 挂载可达"
         count_eq "$log" "$CPIO_BLOB" 0 "$label: 直根启动不得解包引导载体"

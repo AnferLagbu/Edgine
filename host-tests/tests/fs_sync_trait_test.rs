@@ -131,8 +131,8 @@ fn vfs_sync_uses_trait_dispatch() {
         "P3-I-18: 同步 helper 必须锁挂载命名空间表遍历"
     );
     assert!(
-        helper.contains("VFS_MAX_MOUNTS"),
-        "P3-I-18: 同步 helper 必须按 VFS_MAX_MOUNTS 遍历"
+        helper.contains("for mount in &table.mounts") || helper.contains("table.mounts.iter()"),
+        "P3-I-18: 同步 helper 必须遍历挂载表全部槽位"
     );
     assert!(
         helper.contains("fs.fs_sync()"),

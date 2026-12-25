@@ -276,7 +276,6 @@ judge_installed_log() {
         'EGFS mounted at / \(disk\)' \
         'root is EGFS \(direct boot\), skip ramfs mount' \
         'EGFS root present \(installed root\)' \
-        '\[MSYNC\] PASS' \
         '\[DEVMNT\] PASS' \
         '\[PROCFS\] PASS: /proc procfs mounted'
     forbid "$log" 'formatting first drive' 'FORMAT: Complete' 'EGFS root installed:' \
