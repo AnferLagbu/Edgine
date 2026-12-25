@@ -87,11 +87,13 @@ fn devfs_inherits_default() {
     );
 }
 
-/// 取 `VfsManager::sync_mounted_filesystems` 的方法体 (vfs_sync 的实际实现).
+/// 取 `VfsManager::sync_mounted_filesystems` 的方法体 (`vfs_sync` 的实际实现).
 fn sync_helper_body() -> String {
     let src = read_src("src/kernel/functions/fs/vfs_manager.rs");
     let marker = "pub fn sync_mounted_filesystems(&self) -> i32 {";
-    let start = src.find(marker).expect("sync_mounted_filesystems not found");
+    let start = src
+        .find(marker)
+        .expect("sync_mounted_filesystems not found");
     let next_fn = src[start + marker.len()..]
         .find("\n    /// ")
         .map_or(src.len(), |o| start + marker.len() + o);

@@ -20,15 +20,24 @@ fn devmnt_judges_blank_disk_rescue_without_writes() {
     let script = read(AHCI_SCRIPT);
     let lib = read(BOOT_RS);
     let svc = read(EGFS_SERVICE_RS);
-    assert!(lib.contains("EGFS: running in memory mode (no valid installed root; disks untouched)"));
+    assert!(
+        lib.contains("EGFS: running in memory mode (no valid installed root; disks untouched)")
+    );
     assert!(svc.contains("leaving disks untouched (installer required)"));
+    assert!(script.contains(
+        r"'No valid uberblock on 1 disk\(s\); leaving disks untouched \(installer required\)'"
+    ));
     assert!(
-        script.contains(r"'No valid uberblock on 1 disk\(s\); leaving disks untouched \(installer required\)'")
+        script.contains(
+            r"'EGFS: running in memory mode \(no valid installed root; disks untouched\)'"
+        )
     );
-    assert!(
-        script.contains(r"'EGFS: running in memory mode \(no valid installed root; disks untouched\)'")
-    );
-    for needle in ["ramfs mount result=0", "\\[MSYNC\\] PASS", "\\[DEVMNT\\] PASS", "\\[PROCFS\\] PASS: /proc procfs mounted"] {
+    for needle in [
+        "ramfs mount result=0",
+        "\\[MSYNC\\] PASS",
+        "\\[DEVMNT\\] PASS",
+        "\\[PROCFS\\] PASS: /proc procfs mounted",
+    ] {
         assert!(script.contains(needle), "devmnt 缺判据 {needle}");
     }
     let block = script
@@ -40,8 +49,8 @@ fn devmnt_judges_blank_disk_rescue_without_writes() {
         .expect("devmnt 块边界");
     for tag in ["LOG1", "LOG2"] {
         assert!(
-            block.contains(&format!("forbid \"${tag}\"")) ||
-                block.contains(&format!("forbid \"${tag}\" ")),
+            block.contains(&format!("forbid \"${tag}\""))
+                || block.contains(&format!("forbid \"${tag}\" ")),
             "{tag} 缺 forbid 判据"
         );
     }
@@ -55,7 +64,9 @@ fn devmnt_judges_blank_disk_rescue_without_writes() {
         assert!(block.contains(needle), "devmnt 未禁 {needle:?}");
     }
     assert!(
-        script.contains("DEV_SHA_BEFORE") && script.contains("DEV_SHA_AFTER") && script.contains("sha256sum"),
+        script.contains("DEV_SHA_BEFORE")
+            && script.contains("DEV_SHA_AFTER")
+            && script.contains("sha256sum"),
         "devmnt 缺两启后空盘 SHA-256 未变判据"
     );
     assert!(

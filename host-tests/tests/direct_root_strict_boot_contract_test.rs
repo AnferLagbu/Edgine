@@ -7,7 +7,7 @@
 //!    真实磁盘 vdev/不调用格式化路径, 改挂零容量内存 vdev 保持内存模式.
 //! 3. `load_init_from_egfs_root` 只装载已安装盘上的 init; 函数体不得再出现
 //!    boot-module cpio 解包、`vfs_sync` 或 `/init` 回读安装逻辑.
-//! 4. 进程级挂载命名空间接线: unshare / clone(CLONE_NEWNS) / setns 均通知 VFS.
+//! 4. 进程级挂载命名空间接线: `unshare` / `clone(CLONE_NEWNS)` / `setns` 均通知 VFS.
 
 use std::fs;
 use std::path::PathBuf;
@@ -58,7 +58,8 @@ fn boot_uses_strict_existing_only_entry_and_blank_disk_rescue_log() {
 fn strict_init_branch_does_not_touch_real_disk_or_format() {
     let svc = read_src("src/kernel/functions/fs/egfs/adapter/egfs_service.rs");
     assert!(
-        svc.contains("pub fn init_existing_only(&self)") && svc.contains("self.init_with_policy(false)"),
+        svc.contains("pub fn init_existing_only(&self)")
+            && svc.contains("self.init_with_policy(false)"),
         "EgfsService 必须提供 init_existing_only -> init_with_policy(false)"
     );
     assert!(
@@ -126,8 +127,7 @@ fn egfs_root_loader_only_loads_installed_init() {
 fn mount_namespace_syscalls_notify_vfs_tables() {
     let unshare = read_src("src/kernel/functions/proc/namespace.rs");
     assert!(
-        unshare.contains("clone_mount_namespace")
-            && unshare.contains("ensure_mount_namespace"),
+        unshare.contains("clone_mount_namespace") && unshare.contains("ensure_mount_namespace"),
         "unshare/setns 路径必须同步 VFS 挂载命名空间表"
     );
     let clone = read_src("src/kernel/functions/proc/clone.rs");

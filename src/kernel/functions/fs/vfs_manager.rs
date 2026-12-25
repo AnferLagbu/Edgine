@@ -130,7 +130,7 @@ pub struct ResolvedMount {
 /// 初始挂载命名空间固定 ID (与 `MountNamespace::new` 的初值一致)
 const INIT_MOUNT_NS_ID: u64 = 0;
 
-/// 单个挂载命名空间的挂载表 (按 MountNamespace id 隔离).
+/// 单个挂载命名空间的挂载表 (按 `MountNamespace` id 隔离).
 #[derive(Clone)]
 struct MountNamespaceTable {
     id: u64,
@@ -198,7 +198,7 @@ fn find_mount_idx(mounts: &[VfsMount; VFS_MAX_MOUNTS], path: &str) -> Option<usi
 
 /// 全局 VFS 管理器 (挂载表 / cwd / 根前缀 / 快照)
 pub struct VfsManager {
-    /// 按 MountNamespace id 分组的挂载表集合
+    /// 按 `MountNamespace` id 分组的挂载表集合
     mount_tables: Mutex<Vec<MountNamespaceTable>>,
     cwd: Mutex<[u8; VFS_MAX_PATH]>,
     /// 根前缀 (`chroot` / `pivot_root` 机制) — 用户视图 "/" 对应的真实路径
@@ -255,14 +255,10 @@ impl VfsManager {
     ///
     /// 先取当前进程 mount namespace id (只短持 namespaces 锁), 再进入挂载表锁;
     /// 两者不嵌套. 无进程上下文时按初始命名空间 (id 0) 处理.
-    fn with_current_mounts<R>(
-        &self,
-        f: impl FnOnce(&[VfsMount; VFS_MAX_MOUNTS]) -> R,
-    ) -> R {
-        let (id, parent_id) = crate::privileged::proc::with_current_mount_namespace(|ns| {
-            (ns.id, ns.parent_id)
-        })
-        .unwrap_or((INIT_MOUNT_NS_ID, INIT_MOUNT_NS_ID));
+    fn with_current_mounts<R>(&self, f: impl FnOnce(&[VfsMount; VFS_MAX_MOUNTS]) -> R) -> R {
+        let (id, parent_id) =
+            crate::privileged::proc::with_current_mount_namespace(|ns| (ns.id, ns.parent_id))
+                .unwrap_or((INIT_MOUNT_NS_ID, INIT_MOUNT_NS_ID));
         let mut tables = self.mount_tables.lock();
         let idx = ensure_mount_table(&mut tables, id, parent_id);
         f(&tables[idx].mounts)
@@ -273,10 +269,9 @@ impl VfsManager {
         &self,
         f: impl FnOnce(&mut [VfsMount; VFS_MAX_MOUNTS]) -> R,
     ) -> R {
-        let (id, parent_id) = crate::privileged::proc::with_current_mount_namespace(|ns| {
-            (ns.id, ns.parent_id)
-        })
-        .unwrap_or((INIT_MOUNT_NS_ID, INIT_MOUNT_NS_ID));
+        let (id, parent_id) =
+            crate::privileged::proc::with_current_mount_namespace(|ns| (ns.id, ns.parent_id))
+                .unwrap_or((INIT_MOUNT_NS_ID, INIT_MOUNT_NS_ID));
         let mut tables = self.mount_tables.lock();
         let idx = ensure_mount_table(&mut tables, id, parent_id);
         f(&mut tables[idx].mounts)
@@ -420,8 +415,7 @@ impl VfsManager {
         let mut last_err: i32 = 0;
         let mut seen: Vec<&'static dyn FileSystem> = Vec::new();
         for table in tables.iter() {
-            for index in 0..VFS_MAX_MOUNTS {
-                let mount = &table.mounts[index];
+            for mount in &table.mounts {
                 if !mount.used {
                     continue;
                 }
@@ -817,7 +811,7 @@ impl VfsManager {
         let Some(snap) = self.snapshot.lock().clone() else {
             return;
         };
-        *self.mount_tables.lock() = snap.mount_tables.clone();
+        self.mount_tables.lock().clone_from(&snap.mount_tables);
         *self.cwd.lock() = snap.cwd;
         *self.root.lock() = snap.root;
         // K-03: 有进程 FS 快照时同步回滚; 先恢复根 (其内部重置 cwd)

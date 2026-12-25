@@ -191,11 +191,7 @@ fn init_reads_prefix_and_disk_root_has_no_whole_file_read() {
         &code,
         "fn load_init_from_egfs_root(init_path: &str) -> (i32, bool)",
     );
-    assert_contains(
-        &installed,
-        "vfs_stat_safe(",
-        "已安装根必须先做存在性检查",
-    );
+    assert_contains(&installed, "vfs_stat_safe(", "已安装根必须先做存在性检查");
     assert_contains(
         &installed,
         "load_init_elf_with_fallback(",

@@ -406,7 +406,7 @@ impl MountNamespace {
 
     /// 创建独立的子 Mount namespace (新 ID, 记录父 ID, 复制父挂载计数与根路径)
     ///
-    /// VFS 挂载表由 `functions::proc` 在 unshare/clone(CLONE_NEWNS) 成功后按
+    /// VFS 挂载表由 `functions::proc` 在 `unshare`/`clone(CLONE_NEWNS)` 成功后按
     /// `(父 ID, 子 ID)` 克隆; 本函数只负责 namespace 机制的 ID/元数据.
     pub fn new_from(parent: &Arc<Self>) -> Arc<Self> {
         let new = Self {

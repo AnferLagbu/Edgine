@@ -132,7 +132,8 @@ fn test_disk_boot_is_strict_no_write_rescue() {
         "boot.rs 缺有盘无有效根的 memory mode 救援日志"
     );
     assert!(
-        !lib.contains("EGFS mounted at /disk") && !lib.contains("vfs_mount_safe(\"/disk\", \"egfs\")"),
+        !lib.contains("EGFS mounted at /disk")
+            && !lib.contains("vfs_mount_safe(\"/disk\", \"egfs\")"),
         "boot.rs 仍保留 /disk 双树拓扑"
     );
     assert!(
@@ -198,7 +199,9 @@ fn test_every_judgement_has_a_red_branch() {
         "相 1 未禁 EGFS 直根挂载行"
     );
     assert!(
-        script.contains("sha256sum") && script.contains("P1_SHA_BEFORE") && script.contains("P1_SHA_AFTER"),
+        script.contains("sha256sum")
+            && script.contains("P1_SHA_BEFORE")
+            && script.contains("P1_SHA_AFTER"),
         "相 1 缺空白盘 SHA-256 未变判据"
     );
     assert!(
@@ -235,7 +238,12 @@ fn test_two_boots_reuse_same_blank_disk_and_keep_it_untouched() {
         script.contains("count_eq \"$P2_LOG\" \"$CPIO_BLOB\" 1 "),
         "相 2 未锁救援载体恰解包一次"
     );
-    for needle in ["$FORMAT_FIRST", "$FORMAT_DONE", "$DIRECT_BOOT", "$ROOT_INSTALLED"] {
+    for needle in [
+        "$FORMAT_FIRST",
+        "$FORMAT_DONE",
+        "$DIRECT_BOOT",
+        "$ROOT_INSTALLED",
+    ] {
         assert!(
             script.contains(&format!("forbid \"$P2_LOG\" \"{needle}\" ")),
             "相 2 缺硬零判据 {needle:?}"
@@ -314,9 +322,7 @@ fn test_leg_runs_on_real_aarch64_boot_with_one_disk() {
         "已安装盘分支恰挂 1 块盘, 注册数判据的 \"1\" 才有依据"
     );
     assert_eq!(
-        blank
-            .matches("-device virtio-blk-device,drive=vd0")
-            .count(),
+        blank.matches("-device virtio-blk-device,drive=vd0").count(),
         0,
         "空盘分支复用顶层 DISK_ARGS, 不得再另挂第二块盘"
     );
@@ -387,10 +393,7 @@ fn test_strict_boot_boundary_is_wired_and_judged() {
         !install.contains("unpack_boot_initramfs"),
         "EGFS 直根路径不得再解包 boot-module"
     );
-    assert!(
-        !install.contains("vfs_sync()"),
-        "EGFS 直根路径不再安装同步"
-    );
+    assert!(!install.contains("vfs_sync()"), "EGFS 直根路径不再安装同步");
     assert!(
         !install.contains("read_file_kernel"),
         "EGFS 直根路径不再做安装回读"

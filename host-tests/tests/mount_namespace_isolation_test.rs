@@ -36,10 +36,7 @@ impl TestProc {
         let proc = Box::new(Process::new(pid, name, None));
         PROCESS_TABLE.insert(Box::into_raw(proc));
         Scheduler::set_current(pid);
-        Self {
-            pid,
-            active: true,
-        }
+        Self { pid, active: true }
     }
 
     fn activate(&mut self) {
@@ -100,7 +97,11 @@ fn unshare_mount_namespace_isolates_mount_and_unmount() {
     let parent_ns_id = mount_ns_id(child.pid);
     assert_eq!(parent_ns_id, 0, "新进程启动时应在初始命名空间");
 
-    assert_eq!(unshare_syscall(CLONE_NEWNS), 0, "unshare(CLONE_NEWNS) 应成功");
+    assert_eq!(
+        unshare_syscall(CLONE_NEWNS),
+        0,
+        "unshare(CLONE_NEWNS) 应成功"
+    );
     let child_ns_id = mount_ns_id(child.pid);
     assert_ne!(child_ns_id, parent_ns_id, "unshare 后必须切换到新命名空间");
     assert!(

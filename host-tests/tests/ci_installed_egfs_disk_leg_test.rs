@@ -49,7 +49,10 @@ fn aarch64_script_consumes_external_installed_image_and_judges_direct_root() {
         r#"forbid "$log" "$ROOT_INSTALLED""#,
         r#"forbid "$log" "$RAMFS_BOOT""#,
     ] {
-        assert!(installed.contains(needle), "aarch64 已安装盘判据缺失: {needle}");
+        assert!(
+            installed.contains(needle),
+            "aarch64 已安装盘判据缺失: {needle}"
+        );
     }
     assert_eq!(
         installed.matches(r#"boot_once "$I"#).count(),
@@ -101,9 +104,13 @@ fn x86_script_adds_installed_mode_with_two_boots() {
 fn audit_full_wires_both_installed_legs_with_env_and_skip_ledger() {
     let audit = read(AUDIT_SCRIPT);
     assert!(audit.contains(r#"AHCI_QD_INSTALLED_IMG="$EGFS_INSTALLED_IMG_X86_64""#));
-    assert!(audit.contains(r#""$PROJECT_ROOT/scripts/x86_64_ahci_qd_boot_test.sh" installed 2>&1"#));
+    assert!(
+        audit.contains(r#""$PROJECT_ROOT/scripts/x86_64_ahci_qd_boot_test.sh" installed 2>&1"#)
+    );
     assert!(audit.contains(r#"AARCH64_EGFS_INSTALLED_IMG="$EGFS_INSTALLED_IMG_AARCH64""#));
-    assert!(audit.contains(r#""$PROJECT_ROOT/scripts/aarch64_egfs_disk_boot_test.sh" aarch64 2>&1"#));
+    assert!(
+        audit.contains(r#""$PROJECT_ROOT/scripts/aarch64_egfs_disk_boot_test.sh" aarch64 2>&1"#)
+    );
     assert!(audit.contains("audit_x86_64_installed_root.log"));
     assert!(audit.contains("audit_aarch64_installed_root.log"));
     assert!(audit.contains(r#"skip_leg "x86_64_egfs_installed""#));
