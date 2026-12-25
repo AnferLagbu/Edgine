@@ -87,7 +87,7 @@ EG 现在同时有固定 LMA、内核侧 initrd 搬移、boot 时连续 swap；�
 2. **L1**：PMM 早期分配只从固件 usable 区间取页；元数据 bottom-up，initrd/swap top-down。
 3. **L2**：x86_64/aarch64 可重定位内核与运行时物理基址。
 4. **L3**：KASLR（物理/虚拟偏移），带负控制与布局扫描。
-5. **L4**：swap 运行时化；磁盘根安装移到用户态（内核 boot 空盘不写盘 + ramfs 救援已完成，已安装盘直根两启的真 QEMU 验证待受控环境用安装器产出的镜像补跑）。
+5. **L4**：swap 运行时化；磁盘根安装移到用户态（内核 boot 空盘不写盘 + ramfs 救援已完成；已安装盘直根两启已通过 `EGFS_INSTALLED_IMG_AARCH64` / `EGFS_INSTALLED_IMG_X86_64` 门控临时接入 `ci/audit.sh full`，缺镜像时走 `skip_leg` 台账，真 QEMU 执行待受控环境提供安装器产出的镜像）。
 6. **L5**：CI 布局扫描（+0/4/8/16/32 KiB padding）与 boot memmap 断言。
 
 ## 开放议题

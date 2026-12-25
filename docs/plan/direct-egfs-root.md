@@ -50,7 +50,8 @@
   - 描述：正常安装器路径由用户态 `src/user/install` 写目标盘；内核 boot 不再对空盘格式化或安装，仅在存在有效 uberblock 时挂载已安装 EGFS 根，否则保持磁盘不动并回落 ramfs 救援/安装介质环境。
   - 方案：`EgfsService` 拆分 `init()`（旧 auto-format 语义）与 `init_existing_only()`（严格启动入口）；`boot.rs` 改调严格入口；`init.rs::load_init_from_egfs_root` 仅检查 `/init` 是否存在，缺失时返回失败并提示运行安装器，不再解包 cpio/vfs_sync/整文件回读。
   - 状态：[X]
-  - 详情：新增 `host-tests/tests/direct_root_strict_boot_contract_test.rs`（4 例）与 `ci_x86_64_ahci_qd_leg_test.rs`（3 例），并同步 `ci_aarch64_egfs_disk_leg_test.rs`（9 例）与 `elf_no_whole_file_read_test.rs`；`scripts/aarch64_egfs_disk_boot_test.sh`、`scripts/x86_64_ahci_qd_boot_test.sh devmnt` 临时改为空盘不写盘 + ramfs 救援判据（含 SHA-256 未变与格式化/安装标记硬零），诊断腿改为需 `AHCI_QD_INSTALLED_IMG` 提供已安装盘；`ci/audit.sh` 注释/错误串同步。上述宿主测试随 `make test-host` 自动纳入临时 CI。空盘首次安装已完全移出内核 boot 临界路径；已安装盘直根两启的真 QEMU 验证需用户态安装器产出的盘镜像，由受控环境单独执行。
+  - 详情：新增 `host-tests/tests/direct_root_strict_boot_contract_test.rs`（4 例）、`ci_x86_64_ahci_qd_leg_test.rs`（3 例）与 `ci_installed_egfs_disk_leg_test.rs`（4 例），并同步 `ci_aarch64_egfs_disk_leg_test.rs`（9 例）与 `elf_no_whole_file_read_test.rs`；`scripts/aarch64_egfs_disk_boot_test.sh`、`scripts/x86_64_ahci_qd_boot_test.sh devmnt` 临时改为空盘不写盘 + ramfs 救援判据（含 SHA-256 未变与格式化/安装标记硬零），诊断腿改为需 `AHCI_QD_INSTALLED_IMG` 提供已安装盘；`ci/audit.sh` 注释/错误串同步。上述宿主测试随 `make test-host` 自动纳入临时 CI。空盘首次安装已完全移出内核 boot 临界路径。
+  - 受控已安装盘直根腿（临时 CI）：`scripts/aarch64_egfs_disk_boot_test.sh`（设置 `AARCH64_EGFS_INSTALLED_IMG` 后切换为外部镜像两启）与 `scripts/x86_64_ahci_qd_boot_test.sh installed`（要求 `AHCI_QD_INSTALLED_IMG`）只消费用户态安装器产出的镜像，不在脚本内格式化/安装；`ci/audit.sh full` 步骤 4 通过 `EGFS_INSTALLED_IMG_AARCH64` / `EGFS_INSTALLED_IMG_X86_64` 接入并早停于 `[PROCFS]`，未提供时调用 `skip_leg` 记入未执行腿台账（不假绿）。真 QEMU 两启执行仍需受控环境提供该外部镜像。
 
 ### 关联
 

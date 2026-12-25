@@ -86,8 +86,12 @@ fn diagnostic_modes_require_installed_disk_and_expect_installed_root() {
     );
     assert_eq!(
         script.matches("EGFS root installed:").count(),
-        2,
-        "EGFS root installed 只能出现在 devmnt 两相 forbid 判据中, 不得再被 need 要求"
+        3,
+        "EGFS root installed 只能出现在 devmnt 两相与 installed 腿的 forbid 判据中, 不得再被 need 要求"
+    );
+    assert!(
+        script.contains("installed)\n") && script.contains("judge_installed_log()"),
+        "x86 脚本缺少受控已安装盘直根两启模式"
     );
 }
 
@@ -97,4 +101,12 @@ fn audit_full_still_runs_x86_devmnt_leg() {
     assert!(audit.contains("\"$PROJECT_ROOT/scripts/x86_64_ahci_qd_boot_test.sh\" devmnt 2>&1"));
     assert!(audit.contains("disks untouched"));
     assert!(audit.contains("EGFS 空盘边界"));
+    assert!(
+        audit.contains("AHCI_QD_INSTALLED_IMG=\"$EGFS_INSTALLED_IMG_X86_64\" \"$PROJECT_ROOT/scripts/x86_64_ahci_qd_boot_test.sh\" installed 2>&1"),
+        "audit 未接线受控已安装盘 x86_64 直根两启腿"
+    );
+    assert!(
+        audit.contains("skip_leg \"x86_64_egfs_installed\""),
+        "未提供已安装盘镜像时必须记入未执行腿台账"
+    );
 }

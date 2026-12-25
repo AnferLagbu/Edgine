@@ -193,7 +193,18 @@ x86_64 侧关键里程碑为 `VFS ready` → `e1000: 初始化完成` → `Enter
 [BOOT] [USER] ramfs mount result=0
 ```
 
-临时 CI 口径：[aarch64_egfs_disk_boot_test.sh](../../scripts/aarch64_egfs_disk_boot_test.sh) 三相（空盘首启 / 同盘二启 / 无盘负控制）验证空盘不写盘并回落 ramfs，含磁盘 SHA-256 前后一致与 `formatting first drive`、`FORMAT: Complete`、`EGFS root installed:`、`EGFS mounted at / (disk)`、`root is EGFS (direct boot)` 硬零；[x86_64_ahci_qd_boot_test.sh](../../scripts/x86_64_ahci_qd_boot_test.sh) 的 `devmnt` 同样验证空盘两启不写盘 + `/dev`/`/proc` 挂载，`ncq`/`ncq-off`/`wake`/`bench` 诊断腿改为要求 `AHCI_QD_INSTALLED_IMG` 提供用户态安装器产出的已安装盘。已安装盘直根两启的真 QEMU 验证需该已安装镜像，由受控环境单独执行。`pivot_root` 系统调用仍保留（以 `move_mount` 把旧根搬到 `put_old`），但正常磁盘启动不再依赖它在开机时切根。
+临时 CI 口径：[aarch64_egfs_disk_boot_test.sh](../../scripts/aarch64_egfs_disk_boot_test.sh) 默认三相（空盘首启 / 同盘二启 / 无盘负控制）验证空盘不写盘并回落 ramfs，含磁盘 SHA-256 前后一致与 `formatting first drive`、`FORMAT: Complete`、`EGFS root installed:`、`EGFS mounted at / (disk)`、`root is EGFS (direct boot)` 硬零；[x86_64_ahci_qd_boot_test.sh](../../scripts/x86_64_ahci_qd_boot_test.sh) 的 `devmnt` 同样验证空盘两启不写盘 + `/dev`/`/proc` 挂载，`ncq`/`ncq-off`/`wake`/`bench` 诊断腿改为要求 `AHCI_QD_INSTALLED_IMG` 提供用户态安装器产出的已安装盘。
+
+受控已安装盘直根两启也已临时接入 `ci/audit.sh full` 步骤 4：设置 `EGFS_INSTALLED_IMG_AARCH64` 与/或 `EGFS_INSTALLED_IMG_X86_64` 后，audit 分别以 `AARCH64_EGFS_INSTALLED_IMG` / `AHCI_QD_INSTALLED_IMG` 驱动两条腿（x86 走 `installed` 模式）对同一外部镜像连续两启，判据为 `EGFS mounted at / (disk)`、`root is EGFS (direct boot)`、`EGFS root present (installed root)`、`[MSYNC]/[DEVMNT]/[PROCFS] PASS`，且格式化/安装/空盘回落/ramfs 挂载标记硬零；未提供镜像时调用 `skip_leg` 记入未执行腿台账（不假绿）。单独执行：
+
+```bash
+AARCH64_EGFS_INSTALLED_IMG=/path/to/aarch64-installed.img \
+  bash scripts/aarch64_egfs_disk_boot_test.sh aarch64
+AHCI_QD_INSTALLED_IMG=/path/to/x86_64-installed.img \
+  bash scripts/x86_64_ahci_qd_boot_test.sh installed
+```
+
+`pivot_root` 系统调用仍保留（以 `move_mount` 把旧根搬到 `put_old`），但正常磁盘启动不再依赖它在开机时切根。
 
 ## 引导交付区的地址布局与固件表
 

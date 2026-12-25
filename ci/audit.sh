@@ -1373,6 +1373,46 @@ if [ "$MODE" = "full" ]; then
             err "aarch64 EGFS 空盘边界真跑腿失败 (exit=$EGFS_DISK_RC, 全量输出见 $EGFS_DISK_EVIDENCE)"
         fi
 
+        # 受控已安装盘直根两启腿 (双架构): 盘镜像必须由用户态安装器产出, 通过环境变量提供.
+        # 未提供时记入未执行腿台账(不假绿); 提供后每架构用默认镜像连续两启, 判据:
+        # EGFS mounted at / (disk) + direct boot + EGFS root present (installed root)
+        # + MSYNC/DEVMNT/PROCFS; 格式化/安装/空盘回落/ramfs 挂载与 panic / FAIL 硬零.
+        if [ -n "${EGFS_INSTALLED_IMG_X86_64:-}" ]; then
+            X86_INSTALLED_EVIDENCE="$EVIDENCE_DIR/audit_x86_64_installed_root.log"
+            set +e
+            X86_INSTALLED_OUT=$(AHCI_QD_INSTALLED_IMG="$EGFS_INSTALLED_IMG_X86_64" "$PROJECT_ROOT/scripts/x86_64_ahci_qd_boot_test.sh" installed 2>&1)
+            X86_INSTALLED_RC=$?
+            set -e
+            printf '%s\n' "$X86_INSTALLED_OUT" > "$X86_INSTALLED_EVIDENCE"
+            printf '%s\n' "$X86_INSTALLED_OUT" | tail -6
+            printf '   全量输出: %s\n' "$X86_INSTALLED_EVIDENCE"
+            if [ "$X86_INSTALLED_RC" -eq 0 ]; then
+                ok "x86_64 已安装 EGFS 直根两启: 判据全符合 (受控盘)"
+            else
+                err "x86_64 已安装 EGFS 直根两启失败 (exit=$X86_INSTALLED_RC, 全量输出见 $X86_INSTALLED_EVIDENCE)"
+            fi
+        else
+            skip_leg "x86_64_egfs_installed" "未提供 EGFS_INSTALLED_IMG_X86_64 (用户态安装器产出的已安装 EGFS 盘镜像)"
+        fi
+
+        if [ -n "${EGFS_INSTALLED_IMG_AARCH64:-}" ]; then
+            AARCH64_INSTALLED_EVIDENCE="$EVIDENCE_DIR/audit_aarch64_installed_root.log"
+            set +e
+            AARCH64_INSTALLED_OUT=$(AARCH64_EGFS_INSTALLED_IMG="$EGFS_INSTALLED_IMG_AARCH64" "$PROJECT_ROOT/scripts/aarch64_egfs_disk_boot_test.sh" aarch64 2>&1)
+            AARCH64_INSTALLED_RC=$?
+            set -e
+            printf '%s\n' "$AARCH64_INSTALLED_OUT" > "$AARCH64_INSTALLED_EVIDENCE"
+            printf '%s\n' "$AARCH64_INSTALLED_OUT" | tail -6
+            printf '   全量输出: %s\n' "$AARCH64_INSTALLED_EVIDENCE"
+            if [ "$AARCH64_INSTALLED_RC" -eq 0 ]; then
+                ok "aarch64 已安装 EGFS 直根两启: 判据全符合 (受控盘)"
+            else
+                err "aarch64 已安装 EGFS 直根两启失败 (exit=$AARCH64_INSTALLED_RC, 全量输出见 $AARCH64_INSTALLED_EVIDENCE)"
+            fi
+        else
+            skip_leg "aarch64_egfs_installed" "未提供 EGFS_INSTALLED_IMG_AARCH64 (用户态安装器产出的已安装 EGFS 盘镜像)"
+        fi
+
         # R3: reboot 双路径真重启腿 (专项脚本 scripts/qemu_reboot_test.sh).
         # 既有启动腿一律带 `-no-reboot`, 故"重启真的发生"从未被任何门禁观测过;
         # 本腿以专用 PID 1 载荷 (src/user/reboottest) 调 reboot 后**允许 QEMU 复位**,

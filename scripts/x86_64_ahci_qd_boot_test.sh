@@ -12,6 +12,7 @@
 #   scripts/x86_64_ahci_qd_boot_test.sh wake-fault # 唤醒 + 完成后超时/竞态负控制
 #   scripts/x86_64_ahci_qd_boot_test.sh bench      # B-05 系统级块/EGFS 基准
 #   scripts/x86_64_ahci_qd_boot_test.sh devmnt     # 默认镜像 + 空盘不写盘 + ramfs 救援 /dev 挂载
+#   scripts/x86_64_ahci_qd_boot_test.sh installed  # 默认镜像 + AHCI_QD_INSTALLED_IMG 已安装盘直根两启
 #
 # 仅诊断用: 构建时点亮 ahci-qd-probe (+ ahci-ncq-off), 日常镜像不含.
 set -euo pipefail
@@ -43,8 +44,12 @@ case "$MODE" in
         # 生产面腿: 不切任何诊断 feature, 用出货默认镜像跑带盘启动.
         FEATURES=""
         ;;
+    installed)
+        # 受控已安装盘直根腿: 不切诊断 feature, 消费外部安装器产出的盘镜像跑两启.
+        FEATURES=""
+        ;;
     *)
-        echo "usage: $0 [ncq|ncq-off|wake|wake-fault|bench|devmnt]" >&2
+        echo "usage: $0 [ncq|ncq-off|wake|wake-fault|bench|devmnt|installed]" >&2
         exit 2
         ;;
 esac
@@ -95,7 +100,8 @@ source scripts/boot_module.sh
 boot_module_iso_x86 >>"$BUILD_LOG" 2>&1
 
 # 内核 boot 不再准备空白盘: devmnt 腿重建空盘验证「不写盘 + ramfs 救援」;
-# 诊断腿(ncq/wake/bench)必须通过 AHCI_QD_INSTALLED_IMG 提供已安装 EGFS 盘.
+# 诊断腿(ncq/wake/bench)与受控 installed 腿必须通过 AHCI_QD_INSTALLED_IMG
+# 提供已安装 EGFS 盘.
 if [ "$MODE" = "devmnt" ]; then
     dd if=/dev/zero of="$IMG" bs=1M count=128 status=none
 else
@@ -259,6 +265,34 @@ if [ "$MODE" = "devmnt" ]; then
     echo "[ahci-qd:${MODE}] PASS"
     echo "  blank:  $LOG1"
     echo "  blank2: $LOG2"
+    exit 0
+fi
+
+# installed: 受控已安装盘 + 默认镜像直根两启. 只消费外部安装器产出的盘镜像,
+# 不在脚本内格式化/安装; 看到 [PROCFS] 终态即收工, 不跑满 QEMU 超时.
+judge_installed_log() {
+    local log="$1"
+    need "$log" \
+        'EGFS mounted at / \(disk\)' \
+        'root is EGFS \(direct boot\), skip ramfs mount' \
+        'EGFS root present \(installed root\)' \
+        '\[MSYNC\] PASS' \
+        '\[DEVMNT\] PASS' \
+        '\[PROCFS\] PASS: /proc procfs mounted'
+    forbid "$log" 'formatting first drive' 'FORMAT: Complete' 'EGFS root installed:' \
+        'No valid uberblock' 'running in memory mode' \
+        'ramfs mount result=0' 'EGFS mounted at /disk' 'initramfs from boot module' \
+        'kernel panic' '\[MSYNC\] FAIL' '\[DEVMNT\] FAIL' '\[PROCFS\] FAIL' '\[SWROOT\]'
+}
+
+if [ "$MODE" = "installed" ]; then
+    INSTALLED_LOG1="$(run_until installed_first '\[PROCFS\] (PASS|FAIL)')"
+    judge_installed_log "$INSTALLED_LOG1"
+    INSTALLED_LOG2="$(run_until installed_remount '\[PROCFS\] (PASS|FAIL)')"
+    judge_installed_log "$INSTALLED_LOG2"
+    echo "[ahci-qd:${MODE}] PASS"
+    echo "  installed: $INSTALLED_LOG1"
+    echo "  remount:   $INSTALLED_LOG2"
     exit 0
 fi
 

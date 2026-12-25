@@ -9,9 +9,11 @@
 #         - 同盘二启仍保持空盘未写 (SHA-256 不变);
 #         - 无盘仍走原有 memory mode + ramfs 引导路径.
 #
-#       已安装 EGFS 盘的直根两启验证需由安装器产出的盘镜像驱动, 属受控环境
-#       单独验证; 本腿在 CI 中先锁住「空盘绝不写盘」这一新边界, 防止 boot
-#       再次偷偷格式化/安装.
+#       已安装 EGFS 盘的直根两启验证由安装器产出的盘镜像驱动: 设置
+#       AARCH64_EGFS_INSTALLED_IMG 后本脚本改跑已安装直根两启分支 (不新建/
+#       不格式化目标盘, 只复制外部镜像后两启验证); 未设置时保留空盘边界三相.
+#       本腿在 CI 中先锁住「空盘绝不写盘」这一新边界, 防止 boot 再次偷偷
+#       格式化/安装.
 #
 # 三相判据 (缺一即红):
 #   相 1 空盘首启: 设备注册 1 块 + `leaving disks untouched` + no valid installed
@@ -28,6 +30,7 @@
 #   AARCH64_EGFS_DISK_TIMEOUT  等待终态里程碑的上限秒数 (默认 120)
 #   AARCH64_EGFS_DISK_SMP      核数 (默认 2)
 #   AARCH64_EGFS_DISK_MB       空白盘容量 MiB (默认 128)
+#   AARCH64_EGFS_INSTALLED_IMG 受控已安装 EGFS 盘镜像路径 (设置后跑直根两启分支)
 #
 # 退出码: 0 = 三相判据全符合, 1 = 任一判据红
 # ============================================================================
@@ -183,6 +186,65 @@ count_eq() {
 disk_sha256() {
     sha256sum "$1" | awk '{print $1}'
 }
+
+# ── 受控已安装盘直根两启 (AARCH64_EGFS_INSTALLED_IMG) ─────────────────────────
+# 该分支仅消费外部安装器产出的已安装 EGFS 盘镜像, 不在脚本内格式化/安装;
+# 复制到构建目录后同一镜像连续两启, 验证已安装根直根装载与持久化.
+if [ -n "${AARCH64_EGFS_INSTALLED_IMG:-}" ]; then
+    info "[aarch64] 受控已安装盘直根两启: $AARCH64_EGFS_INSTALLED_IMG"
+    if [ ! -r "$AARCH64_EGFS_INSTALLED_IMG" ]; then
+        err "[aarch64] 已安装盘镜像不可读: $AARCH64_EGFS_INSTALLED_IMG"
+        exit 1
+    fi
+    DISK="other/build/aarch64/egfs_installed_disk.img"
+    DISK_ARGS=(-drive "file=$DISK,if=none,id=vd0,format=raw" -device virtio-blk-device,drive=vd0)
+    mkdir -p "$(dirname "$DISK")"
+    if ! cp "$AARCH64_EGFS_INSTALLED_IMG" "$DISK"; then
+        err "[aarch64] 已安装盘镜像复制失败: $DISK"
+        exit 1
+    fi
+    INSTALLED_PRESENT='EGFS root present (installed root)'
+    judge_installed_boot() {
+        local log="$1" label="$2"
+        need "$log" "virtio-blk: 1 device(s) registered" "$label: 注册 1 块已安装盘"
+        need "$log" "${DISK_ROOT_PREFIX} (disk)" "$label: EGFS 直接挂 /"
+        need "$log" "$DIRECT_BOOT" "$label: 走直根分支跳过 ramfs"
+        need "$log" "$INSTALLED_PRESENT" "$label: 识别已安装根并装载 /init"
+        need "$log" "$MILESTONE" "$label: 进入 EL0"
+        need "$log" "$MSYNC_PASS" "$label: 已安装盘根上 msync 探针通过"
+        need "$log" "$DEVMNT_PASS" "$label: 已安装盘根上 /dev 挂载可达"
+        need "$log" "$PROCFS_PASS" "$label: 已安装盘根上 /proc 挂载可达"
+        count_eq "$log" "$CPIO_BLOB" 0 "$label: 直根启动不得解包引导载体"
+        forbid "$log" "$BLANK_NO_UBER" "$label: 不得回落空盘日志"
+        forbid "$log" "$BLANK_MEM" "$label: 不得回落空盘 memory mode"
+        forbid "$log" "$RAMFS_BOOT" "$label: 不得挂 ramfs 引导根"
+        forbid "$log" "$FORMAT_FIRST" "$label: 不得格式化已安装盘"
+        forbid "$log" "$FORMAT_DONE" "$label: 不得出现格式化完成日志"
+        forbid "$log" "$ROOT_INSTALLED" "$label: 内核不得重新安装根"
+        forbid "$log" "$ROOT_MISSING" "$label: 不得报缺 /init"
+        forbid "$log" "EGFS mounted at /disk" "$label: 不得出现 /disk 双根"
+        forbid "$log" "$MSYNC_FAIL" "$label: msync 探针失败"
+        forbid "$log" "$DEVMNT_FAIL" "$label: /dev 挂载失败"
+        forbid "$log" "$PROCFS_FAIL" "$label: /proc 挂载失败"
+        forbid "$log" "virtio-blk: 请求超时" "$label: virtio-blk I/O 超时"
+        forbid "$log" "EGFS mount failed" "$label: 挂载失败"
+        forbid "$log" "kernel panic" "$label: kernel panic"
+        forbid "$log" "[SWROOT]" "$label: 旧用户态切根路径已退役"
+    }
+    I1_LOG="$LOG_DIR/aarch64_egfs_installed_first_boot.log"
+    boot_once "$I1_LOG" "$PROCFS_PASS" "${DISK_ARGS[@]}"
+    judge_installed_boot "$I1_LOG" "已安装直根首启"
+    I2_LOG="$LOG_DIR/aarch64_egfs_installed_second_boot.log"
+    boot_once "$I2_LOG" "$PROCFS_PASS" "${DISK_ARGS[@]}"
+    judge_installed_boot "$I2_LOG" "已安装直根二启"
+    echo "================================================================"
+    if [ "$FAILED" -ne 0 ]; then
+        err "aarch64 已安装 EGFS 直根两启失败: $FAILED 项"
+        exit 1
+    fi
+    ok "aarch64 已安装 EGFS 直根两启判据全符合"
+    exit 0
+fi
 
 # ── 相 1: 空白盘首启 (绝不写盘 → 回落 ramfs 救援) ────────────────────────────
 info "[aarch64] 相 1: 新建 ${DISK_MB}MiB 空白盘, 首启判不写盘 + ramfs 救援..."

@@ -295,12 +295,30 @@ fn test_leg_runs_on_real_aarch64_boot_with_one_disk() {
         script.contains("本腿判据对象是 aarch64 EGFS 空盘边界"),
         "x86_64 必须显式拒绝 (红), 不能静默跳过"
     );
+    let installed = script
+        .split("# ── 受控已安装盘直根两启")
+        .nth(1)
+        .expect("已安装盘分支")
+        .split("# ── 相 1: 空白盘首启")
+        .next()
+        .expect("已安装盘分支边界");
+    let blank = script
+        .split("# ── 相 1: 空白盘首启")
+        .nth(1)
+        .expect("空盘分支");
     assert_eq!(
-        script
+        installed
             .matches("-device virtio-blk-device,drive=vd0")
             .count(),
         1,
-        "恰挂 1 块盘, 注册数判据的 \"1\" 才有依据"
+        "已安装盘分支恰挂 1 块盘, 注册数判据的 \"1\" 才有依据"
+    );
+    assert_eq!(
+        blank
+            .matches("-device virtio-blk-device,drive=vd0")
+            .count(),
+        0,
+        "空盘分支复用顶层 DISK_ARGS, 不得再另挂第二块盘"
     );
 }
 
@@ -313,8 +331,16 @@ fn test_audit_full_invokes_egfs_disk_leg_with_err_on_fail() {
     );
     assert_eq!(
         audit.matches("aarch64_egfs_disk_boot_test.sh").count(),
-        2,
-        "本腿在 audit 里应只有「注释点名脚本 + 真调用」两处"
+        3,
+        "本腿在 audit 里应有「注释点名脚本 + 空盘调用 + 受控已安装盘调用」三处"
+    );
+    assert!(
+        audit.contains("AARCH64_EGFS_INSTALLED_IMG=\"$EGFS_INSTALLED_IMG_AARCH64\" \"$PROJECT_ROOT/scripts/aarch64_egfs_disk_boot_test.sh\" aarch64 2>&1"),
+        "audit 未接线受控已安装盘 aarch64 直根两启腿"
+    );
+    assert!(
+        audit.contains("skip_leg \"aarch64_egfs_installed\""),
+        "未提供已安装盘镜像时必须记入未执行腿台账"
     );
     assert_before(
         &audit,
