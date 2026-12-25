@@ -7,7 +7,8 @@ use core::sync::atomic::{AtomicU32, Ordering};
 use super::ramfs_node::{RamFsACE, RamFsDirEntry, RamFsNode};
 use super::{
     DIRECT_BLOCKS, FS_CAP_CREATE, FS_CAP_READ, FS_CAP_WRITE, INDIRECT_BLOCKS_PER_BLOCK,
-    RAMFS_BLOCK_SIZE, RAMFS_MAX_ACES, RAMFS_MAX_NODES, SENSITIVITY_PUBLIC,
+    RAMFS_BLOCK_SIZE, RAMFS_INITIAL_NODES, RAMFS_MAX_ACES, RAMFS_NODE_GROW_STEP,
+    SENSITIVITY_PUBLIC,
 };
 use crate::functions::fs::KernelError;
 use crate::functions::fs::authorize::{self, AccessDecision, ObjectLabel};
@@ -117,14 +118,19 @@ impl RamFsData {
     /// 由 [`RamFsData::mount`] 在挂载时调用, 或由无挂载路径的实例
     /// (如 `ANONYMOUS_FS`) 通过 [`RamFsData::ensure_allocated`] 触发.
     pub fn allocate(&mut self) {
-        self.nodes = (0..RAMFS_MAX_NODES).map(|_| RamFsNode::new()).collect();
-        self.node_bitmap = (0..RAMFS_MAX_NODES / 8).map(|_| 0u8).collect();
+        self.nodes = (0..RAMFS_INITIAL_NODES).map(|_| RamFsNode::new()).collect();
+        self.node_bitmap = (0..RAMFS_INITIAL_NODES.div_ceil(8)).map(|_| 0u8).collect();
         self.block_bitmap = Vec::new();
         // 块号 0 永久保留为「未分配」哨兵, 首个真实数据块从 1 开始按需追加.
         self.total_blocks = 1;
         self.aces = (0..RAMFS_MAX_ACES).map(|_| RamFsACE::new()).collect();
-        self.symlink_targets = (0..RAMFS_MAX_NODES).map(|_| [0u8; 128]).collect();
-        self.symlink_lens = (0..RAMFS_MAX_NODES).map(|_| 0u8).collect();
+        self.symlink_targets = (0..RAMFS_INITIAL_NODES).map(|_| [0u8; 128]).collect();
+        self.symlink_lens = (0..RAMFS_INITIAL_NODES).map(|_| 0u8).collect();
+        // 节点 0 为保留哨兵, 其余槽位初始均空闲 (mount 后根节点占用会再扣减).
+        self.free_nodes.store(
+            crate::functions::intcast::low_u32_from_usize(self.nodes.len().saturating_sub(1)),
+            Ordering::SeqCst,
+        );
     }
 
     /// 幂等惰性堆置: 若各表尚未分配则调用 [`RamFsData::allocate`].
@@ -340,14 +346,105 @@ impl RamFsData {
         )
     }
 
+    /// 标记节点槽为已使用 (幂等; 仅在位从空闲翻转为占用时扣减 `free_nodes`).
     fn node_set_used(&mut self, node_id: u32) {
-        if node_id as usize >= RAMFS_MAX_NODES {
+        let idx = node_id as usize;
+        if idx >= self.nodes.len() {
             return;
         }
-        let byte_idx = (node_id / 8) as usize;
-        let bit_idx = (node_id % 8) as usize;
-        self.node_bitmap[byte_idx] |= 1 << bit_idx;
-        self.free_nodes.fetch_sub(1, Ordering::SeqCst);
+        let byte_idx = idx / 8;
+        let bit_idx = idx % 8;
+        let Some(byte) = self.node_bitmap.get_mut(byte_idx) else {
+            return;
+        };
+        let mask = 1u8 << bit_idx;
+        if (*byte & mask) == 0 {
+            *byte |= mask;
+            self.free_nodes.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+
+    /// 释放节点槽: 清位图并归还未使用节点计数 (幂等).
+    fn node_set_free(&mut self, node_id: u32) {
+        let idx = node_id as usize;
+        if idx >= self.nodes.len() {
+            return;
+        }
+        let byte_idx = idx / 8;
+        let bit_idx = idx % 8;
+        if let Some(byte) = self.node_bitmap.get_mut(byte_idx) {
+            let mask = 1u8 << bit_idx;
+            if (*byte & mask) != 0 {
+                *byte &= !mask;
+                self.free_nodes.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+    }
+
+    /// 确保节点表覆盖到 `min_len` 个槽: 按 `RAMFS_NODE_GROW_STEP` 成块追加
+    /// `nodes` / 位图 / 符号链接目标与长度表; 分配失败时保持原状并返回 `false`.
+    fn ensure_node_capacity(&mut self, min_len: usize) -> bool {
+        if min_len <= self.nodes.len() {
+            return true;
+        }
+        let current = self.nodes.len();
+        let mut target = current.saturating_add(RAMFS_NODE_GROW_STEP);
+        while target < min_len {
+            target = match target.checked_add(RAMFS_NODE_GROW_STEP) {
+                Some(next) => next,
+                None => return false,
+            };
+        }
+        let add = target - current;
+        let bitmap_target = target.div_ceil(8);
+        let bitmap_add = bitmap_target.saturating_sub(self.node_bitmap.len());
+        if self.nodes.try_reserve(add).is_err()
+            || self.node_bitmap.try_reserve(bitmap_add).is_err()
+            || self.symlink_targets.try_reserve(add).is_err()
+            || self.symlink_lens.try_reserve(add).is_err()
+        {
+            return false;
+        }
+        for _ in 0..add {
+            self.nodes.push(RamFsNode::new());
+            self.symlink_targets.push([0u8; 128]);
+            self.symlink_lens.push(0);
+        }
+        self.node_bitmap.resize(bitmap_target, 0);
+        self.free_nodes.fetch_add(
+            crate::functions::intcast::low_u32_from_usize(add),
+            Ordering::SeqCst,
+        );
+        true
+    }
+
+    /// 释放节点槽并清空其元数据 (不含数据块回收; 调用方需先 `truncate`).
+    pub(crate) fn release_node(&mut self, node_id: u32) {
+        let idx = node_id as usize;
+        if idx >= self.nodes.len() {
+            return;
+        }
+        {
+            let node = &mut self.nodes[idx];
+            node.used = false;
+            node.file_type = 0;
+            node.link_count = 0;
+            node.owner_pwm = 0;
+            node.size = 0;
+        }
+        if let Some(lens) = self.symlink_lens.get_mut(idx) {
+            *lens = 0;
+        }
+        if let Some(target) = self.symlink_targets.get_mut(idx) {
+            target.fill(0);
+        }
+        self.node_set_free(node_id);
+    }
+
+    /// 按需扩容节点表 (供 `alloc_node` 在现有槽全部占用时调用).
+    fn grow_nodes(&mut self) -> bool {
+        let target = self.nodes.len().saturating_add(RAMFS_NODE_GROW_STEP);
+        self.ensure_node_capacity(target)
     }
 
     /// 从页池读取一个目录项 (72 字节, 可能跨页, 经 72B 栈缓冲中转)

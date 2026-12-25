@@ -339,9 +339,7 @@ impl FileSystem for TmpFsFileSystem {
         let bsz = u64::from(block_size.max(1));
         let total_blocks = fs.max_size() / bsz;
         let free_blocks = fs.free_size() / bsz;
-        let total_nodes = crate::functions::intcast::u64_from_usize(
-            crate::functions::fs::ramfs_core::RAMFS_MAX_NODES,
-        );
+        let total_nodes = crate::functions::intcast::u64_from_usize(fs.inner.nodes.len());
         let free_nodes = u64::from(fs.inner.free_nodes.load(Ordering::Acquire));
         Ok(VfsStatFs::new(
             0x0102_1994,

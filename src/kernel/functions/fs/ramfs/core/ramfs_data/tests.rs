@@ -37,7 +37,7 @@ fn test_set_times_owner_omit_and_permission() {
     // 未使用节点 → FileNotFound; 越界节点 → FileNotFound
     assert_eq!(fs.set_times(2, 1, 1, 7), KernelError::FileNotFound.as_i32());
     assert_eq!(
-        fs.set_times(RAMFS_MAX_NODES as u32, 1, 1, 7),
+        fs.set_times(u32::MAX, 1, 1, 7),
         KernelError::FileNotFound.as_i32()
     );
 }
@@ -105,4 +105,83 @@ fn test_dynamic_blocks_grow_beyond_old_fixed_cap() {
         fs.free_blocks.load(Ordering::Acquire) > 0,
         "截断释放的块必须进入可复用空闲计数"
     );
+}
+
+/// 节点表必须随使用按需增长, 超过初始 256 个节点后仍可创建, 且释放后
+/// 位图/空闲计数可回收并复用槽位.
+#[test]
+fn test_dynamic_nodes_grow_beyond_initial_cap_and_reclaim() {
+    use crate::functions::fs::ramfs_core::{RAMFS_INITIAL_NODES, RAMFS_NODE_GROW_STEP};
+    use alloc::format;
+
+    let mut fs = RamFsData::new();
+    assert_eq!(fs.mount("/"), 0);
+    assert_eq!(fs.nodes.len(), RAMFS_INITIAL_NODES);
+    assert_eq!(
+        fs.free_nodes.load(Ordering::Acquire),
+        (RAMFS_INITIAL_NODES - 2) as u32,
+        "根节点占用一个槽, 节点 0 为保留哨兵"
+    );
+
+    let dir_count = 6;
+    let files_per_dir = 50;
+    let mut dirs = Vec::new();
+    for d in 0..dir_count {
+        let name = format!("d{d}");
+        assert_eq!(fs.mkdir("/", &name, 0), 0, "mkdir {name}");
+        dirs.push(format!("/{name}"));
+    }
+    let mut files = Vec::new();
+    for (d, dir) in dirs.iter().enumerate() {
+        for f in 0..files_per_dir {
+            let name = format!("f{f}");
+            let _node = fs.create_file(dir, &name, 0).expect("create file");
+            files.push((d, name));
+        }
+    }
+
+    let total_created = 1 + dir_count + dir_count * files_per_dir;
+    assert!(
+        total_created > RAMFS_INITIAL_NODES,
+        "测试规模必须超过初始节点容量"
+    );
+    assert_eq!(
+        fs.nodes.len(),
+        RAMFS_INITIAL_NODES + RAMFS_NODE_GROW_STEP,
+        "超量后节点表按块扩容一次"
+    );
+    let used_slots = total_created;
+    assert_eq!(
+        fs.free_nodes.load(Ordering::Acquire) as usize,
+        fs.nodes.len() - used_slots - 1,
+        "扩容与逐节点占用后的空闲计数必须与位图一致"
+    );
+    assert!(
+        fs.resolve_path("/d5/f49").is_some(),
+        "扩容后高编号节点仍可解析"
+    );
+
+    for (d, name) in &files {
+        let path = format!("/d{d}/{name}");
+        assert_eq!(fs.unlink(&path, 0), 0, "unlink {path}");
+    }
+    for d in 0..dir_count {
+        let path = format!("/d{d}");
+        assert_eq!(fs.rmdir(&path, 0), 0, "rmdir {path}");
+    }
+    assert_eq!(
+        fs.free_nodes.load(Ordering::Acquire) as usize,
+        fs.nodes.len() - 2,
+        "全部释放后除根节点与哨兵外均应为空闲"
+    );
+    assert_eq!(
+        fs.free_blocks.load(Ordering::Acquire) as usize,
+        dir_count,
+        "空文件不预占数据块, 目录释放后其数据块应全部回收"
+    );
+
+    let before = fs.nodes.len();
+    let reused = fs.create_file("/", "after", 0).expect("recreate");
+    assert_eq!(reused, 2, "释放槽位应从低编号开始复用");
+    assert_eq!(fs.nodes.len(), before, "复用空闲槽不得继续扩容");
 }

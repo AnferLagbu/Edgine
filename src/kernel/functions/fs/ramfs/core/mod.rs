@@ -32,7 +32,8 @@ use crate::functions::fs::{
 };
 use crate::privileged::sync::IrqSpinLock as Mutex;
 
-pub(crate) const RAMFS_MAX_NODES: usize = 256;
+pub(crate) const RAMFS_INITIAL_NODES: usize = 256;
+pub(crate) const RAMFS_NODE_GROW_STEP: usize = 64;
 pub(crate) const RAMFS_BLOCK_SIZE: usize =
     crate::functions::intcast::usize_from_u64(crate::privileged::mm::PAGE_SIZE);
 pub(crate) const RAMFS_MAX_ACES: usize = 128;
@@ -217,7 +218,7 @@ impl FileSystem for RamFsFileSystem {
         // 数据区按需增长: 块 0 为保留哨兵, 对外报告已登记可用块槽与其中空闲块.
         let total_blocks = u64::from(ramfs.total_blocks.saturating_sub(1));
         let free_blocks = u64::from(ramfs.free_blocks.load(Ordering::Acquire));
-        let total_nodes = crate::functions::intcast::u64_from_usize(RAMFS_MAX_NODES);
+        let total_nodes = crate::functions::intcast::u64_from_usize(ramfs.nodes.len());
         let free_nodes = u64::from(ramfs.free_nodes.load(Ordering::Acquire));
         Ok(VfsStatFs::new(
             0x8584_58f6,

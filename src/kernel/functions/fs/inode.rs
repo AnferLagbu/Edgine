@@ -508,8 +508,8 @@ impl Inode for RamFsInode {
     fn is_dir(&self) -> bool {
         use crate::functions::fs::ramfs_core::RAMFS_DATA;
         let ramfs = RAMFS_DATA.lock();
-        // B06-09: 用 RAMFS_MAX_NODES 常量替代硬编码 256, 用 VfsFileType::Dir 替代魔法数 1
-        if (self.inode_id as usize) < crate::functions::fs::ramfs_core::RAMFS_MAX_NODES {
+        // B06-09: 节点号范围按节点表当前长度判断, 用 VfsFileType::Dir 替代魔法数 1
+        if (self.inode_id as usize) < ramfs.nodes.len() {
             ramfs.nodes[self.inode_id as usize].file_type == VfsFileType::Dir.as_u8()
         } else {
             false

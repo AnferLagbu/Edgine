@@ -73,8 +73,10 @@ impl Inode for Ext2Inode {
         })
     }
 
-    fn truncate(&self, _size: u64, _pwm: u64) -> KernelResult<()> {
-        Err(KernelError::ReadOnlyFilesystem)
+    fn truncate(&self, size: u64, _pwm: u64) -> KernelResult<()> {
+        let mut fs_guard = EXT2_FS.lock();
+        let fs = fs_guard.as_mut().ok_or(KernelError::NotInitialized)?;
+        fs.truncate_file(self.inode_num, size)
     }
 
     fn seek(&self, offset: i64, whence: VfsSeekWhence, current_offset: u64) -> KernelResult<u64> {
@@ -212,6 +214,21 @@ impl FileSystem for Ext2FileSystem {
         Ok(alloc::sync::Arc::new(Ext2Inode::new(inode_num, 0)))
     }
 
+    fn fs_create(
+        &self,
+        parent_path: &str,
+        name: &str,
+        subject: SubjectId,
+    ) -> KernelResult<alloc::sync::Arc<dyn crate::functions::fs::inode::Inode>> {
+        let mut fs_guard = EXT2_FS.lock();
+        let fs = fs_guard.as_mut().ok_or(KernelError::NotInitialized)?;
+        let inode_num = fs.create_file(parent_path, name)?;
+        let uid = u16::try_from(subject::uid_of(subject)).unwrap_or(0);
+        let gid = u16::try_from(subject::gid_of(subject)).unwrap_or(0);
+        let _ = fs.set_owner(inode_num, uid, gid);
+        Ok(alloc::sync::Arc::new(Ext2Inode::new(inode_num, 0)))
+    }
+
     fn fs_close(&self, _handle: u32) -> KernelResult<()> {
         Ok(())
     }
@@ -299,18 +316,38 @@ impl FileSystem for Ext2FileSystem {
         ))
     }
 
-    fn fs_chmod(&self, _rel_path: &str, _mode: u16, _subject: SubjectId) -> KernelResult<()> {
-        Err(KernelError::ReadOnlyFilesystem)
+    fn fs_chmod(&self, rel_path: &str, mode: u16, subject: SubjectId) -> KernelResult<()> {
+        let mut fs_guard = EXT2_FS.lock();
+        let fs = fs_guard.as_mut().ok_or(KernelError::NotInitialized)?;
+        let inode_num = fs.lookup_path(rel_path)?;
+        let inode = fs.read_inode(inode_num)?;
+        if u32::from(inode.uid) != subject::uid_of(subject)
+            && !authorize::is_system_privileged(subject)
+        {
+            return Err(KernelError::PermissionDenied);
+        }
+        fs.set_mode(inode_num, mode)
     }
 
     fn fs_chown(
         &self,
-        _rel_path: &str,
-        _owner_subject: SubjectId,
-        _group_subject: SubjectId,
-        _subject: SubjectId,
+        rel_path: &str,
+        owner_subject: SubjectId,
+        group_subject: SubjectId,
+        subject: SubjectId,
     ) -> KernelResult<()> {
-        Err(KernelError::ReadOnlyFilesystem)
+        let mut fs_guard = EXT2_FS.lock();
+        let fs = fs_guard.as_mut().ok_or(KernelError::NotInitialized)?;
+        let inode_num = fs.lookup_path(rel_path)?;
+        let inode = fs.read_inode(inode_num)?;
+        if u32::from(inode.uid) != subject::uid_of(subject)
+            && !authorize::is_system_privileged(subject)
+        {
+            return Err(KernelError::PermissionDenied);
+        }
+        let uid = u16::try_from(subject::uid_of(owner_subject)).unwrap_or(u16::MAX);
+        let gid = u16::try_from(subject::gid_of(group_subject)).unwrap_or(u16::MAX);
+        fs.set_owner(inode_num, uid, gid)
     }
 
     fn fs_mkdir(&self, rel_path: &str, _subject: SubjectId) -> KernelResult<()> {
@@ -334,39 +371,7 @@ impl FileSystem for Ext2FileSystem {
         let mut fs_guard = EXT2_FS.lock();
         let fs = fs_guard.as_mut().ok_or(KernelError::NotInitialized)?;
 
-        // 解析路径
-        let (parent_path, name) = rel_path.rfind('/').map_or(("/", rel_path), |pos| {
-            if pos == 0 {
-                ("/", &rel_path[1..])
-            } else {
-                (&rel_path[..pos], &rel_path[pos + 1..])
-            }
-        });
-
-        // 获取父目录 inode
-        let parent_inode_num = fs.lookup_path(parent_path)?;
-        let inode_num = fs.remove_dir_entry(parent_inode_num, name)?;
-
-        // 释放 inode 和块
-        let inode = fs.read_inode(inode_num)?;
-        for &block_num in &inode.block[..12] {
-            if block_num != 0 {
-                fs.deallocate_block(block_num)?;
-            }
-        }
-
-        let group_idx =
-            (inode_num - fs.super_block.first_inode()) / fs.super_block.s_inodes_per_group;
-        if (group_idx as usize) < fs.block_groups.len() {
-            super::alloc::free_inode(
-                fs.device_idx,
-                &fs.super_block,
-                &fs.block_groups[group_idx as usize],
-                inode_num,
-            )?;
-        }
-
-        Ok(())
+        fs.unlink(rel_path)
     }
 
     fn fs_rmdir(&self, rel_path: &str, _subject: SubjectId) -> KernelResult<()> {
@@ -386,8 +391,17 @@ impl FileSystem for Ext2FileSystem {
         Ok(())
     }
 
-    fn fs_rename(&self, _old_path: &str, _new_path: &str, _subject: SubjectId) -> KernelResult<()> {
-        Err(KernelError::NotSupported)
+    fn fs_rename(&self, old_path: &str, new_path: &str, _subject: SubjectId) -> KernelResult<()> {
+        let mut fs_guard = EXT2_FS.lock();
+        let fs = fs_guard.as_mut().ok_or(KernelError::NotInitialized)?;
+        fs.rename(old_path, new_path)?;
+        Ok(())
+    }
+
+    fn fs_truncate(&self, handle: u32, size: u64, _subject: SubjectId) -> KernelResult<()> {
+        let mut fs_guard = EXT2_FS.lock();
+        let fs = fs_guard.as_mut().ok_or(KernelError::NotInitialized)?;
+        fs.truncate_file(handle, size)
     }
 
     fn fs_readdir(&self, handle: u32, offset: u64, entry: &mut VfsDirEntry) -> KernelResult<bool> {

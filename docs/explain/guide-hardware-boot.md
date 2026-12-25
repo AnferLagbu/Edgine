@@ -168,7 +168,7 @@ x86_64 侧关键里程碑为 `VFS ready` → `e1000: 初始化完成` → `Enter
 
 ### 带盘 aarch64 的磁盘根与用户态切根
 
-引导根恒为 ramfs（boot-module cpio 解包到 `/`）；其数据区 `LazyPageArena` 的页槽表与 `RamFsData` 的块位图/块号随实际写入按需增长，不再有固定 `RAMFS_MAX_BLOCKS` 容量上限（只受物理内存与地址空间约束，空闲块仍优先复用）。EGFS 只挂**非根挂载点** `/disk`；内核随后把同一份 cpio 全量安装进磁盘根（[init.rs](../../src/kernel/functions/init.rs) 的 `install_disk_root`，按 `/disk/init` 是否已在做幂等），用户态 init 则在所有探针之前 `pivot_root("/disk", "/disk/oldroot")` 把视图根切进磁盘根（Linux 式 `switch_root`）。切根会摘除旧根挂载，故此后视图路径 `/init` 只能解析到 EGFS —— 读回字节即证明用户态文件访问真落在盘上，而不是只改了根前缀。带盘首启的必查项：
+引导根恒为 ramfs（boot-module cpio 解包到 `/`）；其数据区 `LazyPageArena` 的页槽表与 `RamFsData` 的块位图/块号随实际写入按需增长，不再有固定 `RAMFS_MAX_BLOCKS` 容量上限（只受物理内存与地址空间约束，空闲块仍优先复用）；节点表从 `RAMFS_INITIAL_NODES=256` 起按 `RAMFS_NODE_GROW_STEP=64` 动态扩容，不再有固定节点数上限，释放的节点槽与数据块记入位图并可复用。EGFS 只挂**非根挂载点** `/disk`；内核随后把同一份 cpio 全量安装进磁盘根（[init.rs](../../src/kernel/functions/init.rs) 的 `install_disk_root`，按 `/disk/init` 是否已在做幂等），用户态 init 则在所有探针之前 `pivot_root("/disk", "/disk/oldroot")` 把视图根切进磁盘根（Linux 式 `switch_root`）。切根会摘除旧根挂载，故此后视图路径 `/init` 只能解析到 EGFS —— 读回字节即证明用户态文件访问真落在盘上，而不是只改了根前缀。带盘首启的必查项：
 
 ```
 [BOOT] EGFS mounted at /disk (disk)

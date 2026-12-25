@@ -1,8 +1,8 @@
 //! `RamFS` 目录项、属性、链接与定位操作。
 
 use super::{
-    FS_CAP_CREATE, FS_CAP_WRITE, KernelError, RAMFS_BLOCK_SIZE, RAMFS_MAX_NODES, RamFsData,
-    RamFsDirEntry, SubjectId, VFS_MAX_NAME, VfsFileType, VfsSeekWhence, VfsStat, authorize, dcache,
+    FS_CAP_CREATE, FS_CAP_WRITE, KernelError, RAMFS_BLOCK_SIZE, RamFsData, RamFsDirEntry,
+    SubjectId, VFS_MAX_NAME, VfsFileType, VfsSeekWhence, VfsStat, authorize, dcache,
     split_parent_name,
 };
 
@@ -74,13 +74,7 @@ impl RamFsData {
         }
 
         self.truncate(node_id, 0, pwm);
-        {
-            let node = &mut self.nodes[node_id as usize];
-            node.used = false;
-            node.file_type = 0;
-            node.link_count = 0;
-            node.owner_pwm = 0;
-        }
+        self.release_node(node_id);
 
         dcache::dcache_invalidate_parent(self.fs_id, parent_num);
         dcache::icache_invalidate(self.fs_id, node_id);
@@ -100,7 +94,7 @@ impl RamFsData {
         let Some(node_id) = self.resolve_path(old_path) else {
             return KernelError::FileNotFound.as_i32();
         };
-        if node_id as usize >= RAMFS_MAX_NODES || !self.nodes[node_id as usize].used {
+        if node_id as usize >= self.nodes.len() || !self.nodes[node_id as usize].used {
             return KernelError::FileNotFound.as_i32();
         }
 
@@ -267,13 +261,7 @@ impl RamFsData {
 
         // 释放节点 (空目录无数据块, truncate 仅归零 size / 释放块表).
         self.truncate(node_id, 0, pwm);
-        {
-            let node = &mut self.nodes[node_id as usize];
-            node.used = false;
-            node.file_type = 0;
-            node.link_count = 0;
-            node.owner_pwm = 0;
-        }
+        self.release_node(node_id);
         self.nodes[parent_num as usize].mtime = Self::get_time();
         dcache::dcache_invalidate_parent(self.fs_id, parent_num);
         dcache::icache_invalidate(self.fs_id, node_id);
@@ -337,7 +325,7 @@ impl RamFsData {
             .ok_or(KernelError::FileNotFound)?;
 
         let parent_idx = parent_num as usize;
-        if parent_idx >= RAMFS_MAX_NODES || !self.nodes[parent_idx].used {
+        if parent_idx >= self.nodes.len() || !self.nodes[parent_idx].used {
             return Err(KernelError::FileNotFound);
         }
         if self.nodes[parent_idx].file_type != VfsFileType::Dir as u8 {
@@ -382,15 +370,18 @@ impl RamFsData {
         }
 
         let parent_block = self.nodes[parent_idx].direct_blocks[0];
+        if parent_block == u32::MAX {
+            self.truncate(new_node_id, 0, pwm);
+            self.release_node(new_node_id);
+            return Err(KernelError::NoSpace);
+        }
         let num_entries = self.nodes[parent_idx].size as usize / dirent_size;
         let offset = (parent_block as usize) * RAMFS_BLOCK_SIZE + num_entries * dirent_size;
 
         if offset + dirent_size > self.data_area.capacity_bytes() {
-            // 回滚已分配节点，避免目录项写不下时泄漏 inode.
-            let node = &mut self.nodes[new_node_id as usize];
-            node.used = false;
-            node.file_type = 0;
-            node.link_count = 0;
+            // 回滚已分配节点 (含预分配数据块), 避免目录项写不下时泄漏 inode.
+            self.truncate(new_node_id, 0, pwm);
+            self.release_node(new_node_id);
             return Err(KernelError::NoSpace);
         }
 
@@ -419,7 +410,7 @@ impl RamFsData {
             return KernelError::FileNotFound.as_i32();
         };
 
-        if parent_num as usize >= RAMFS_MAX_NODES {
+        if parent_num as usize >= self.nodes.len() {
             return KernelError::InvalidArgument.as_i32();
         }
 
@@ -466,6 +457,8 @@ impl RamFsData {
 
         let block = self.nodes[new_node_id as usize].direct_blocks[0];
         if block == u32::MAX {
+            self.truncate(new_node_id, 0, pwm);
+            self.release_node(new_node_id);
             return KernelError::FileNotFound.as_i32();
         }
 
@@ -493,6 +486,8 @@ impl RamFsData {
         let offset = (parent_block as usize) * RAMFS_BLOCK_SIZE + num_entries * dirent_size;
 
         if offset + dirent_size > self.data_area.capacity_bytes() {
+            self.truncate(new_node_id, 0, pwm);
+            self.release_node(new_node_id);
             return KernelError::NoSpace.as_i32();
         }
 
@@ -600,7 +595,7 @@ impl RamFsData {
     /// - 节点号越界或节点未使用: `KernelError::FileNotFound`;
     /// - 非属主且特权级非 0: `KernelError::PermissionDenied`。
     pub fn set_times(&mut self, node_id: u32, atime: u64, mtime: u64, pwm: u64) -> i32 {
-        if node_id as usize >= RAMFS_MAX_NODES {
+        if node_id as usize >= self.nodes.len() {
             return KernelError::FileNotFound.as_i32();
         }
         let node = &mut self.nodes[node_id as usize];
@@ -631,7 +626,7 @@ impl RamFsData {
         offset: i64,
         whence: VfsSeekWhence,
     ) -> Option<u64> {
-        if node_id as usize >= RAMFS_MAX_NODES {
+        if node_id as usize >= self.nodes.len() {
             return None;
         }
 
@@ -660,7 +655,7 @@ impl RamFsData {
 
     /// 获取节点文件大小; 节点无效或未使用返回 `None`
     pub fn get_file_size(&self, node_id: u32) -> Option<u32> {
-        if node_id as usize >= RAMFS_MAX_NODES {
+        if node_id as usize >= self.nodes.len() {
             return None;
         }
 
@@ -677,7 +672,7 @@ impl RamFsData {
         if name.is_empty() || name.contains('/') {
             return KernelError::InvalidArgument.as_i32();
         }
-        if parent_node as usize >= RAMFS_MAX_NODES || target_node as usize >= RAMFS_MAX_NODES {
+        if parent_node as usize >= self.nodes.len() || target_node as usize >= self.nodes.len() {
             return KernelError::InvalidArgument.as_i32();
         }
         if !self.nodes[parent_node as usize].used || !self.nodes[target_node as usize].used {
@@ -745,7 +740,7 @@ impl RamFsData {
         let Some(parent_num) = self.resolve_path(parent_path) else {
             return KernelError::FileNotFound.as_i32();
         };
-        if parent_num as usize >= RAMFS_MAX_NODES || !self.nodes[parent_num as usize].used {
+        if parent_num as usize >= self.nodes.len() || !self.nodes[parent_num as usize].used {
             return KernelError::FileNotFound.as_i32();
         }
         if self.nodes[parent_num as usize].file_type != VfsFileType::Dir as u8 {
@@ -801,11 +796,8 @@ impl RamFsData {
 
         let offset = (parent_block as usize) * RAMFS_BLOCK_SIZE + num_entries * dirent_size;
         if offset + dirent_size > self.data_area.capacity_bytes() {
-            let n = &mut self.nodes[new_id as usize];
-            n.used = false;
-            n.file_type = 0;
-            n.link_count = 0;
-            self.symlink_lens[new_id as usize] = 0;
+            self.truncate(new_id, 0, pwm);
+            self.release_node(new_id);
             return KernelError::NoSpace.as_i32();
         }
         let mut entry = RamFsDirEntry::new();
@@ -826,7 +818,7 @@ impl RamFsData {
 
     /// 读取符号链接目标到 `buf`; 返回字节数 (负值为错误码)
     pub fn readlink(&self, node_id: u32, buf: &mut [u8]) -> i32 {
-        if node_id as usize >= RAMFS_MAX_NODES {
+        if node_id as usize >= self.nodes.len() {
             return KernelError::InvalidArgument.as_i32();
         }
         let node = &self.nodes[node_id as usize];

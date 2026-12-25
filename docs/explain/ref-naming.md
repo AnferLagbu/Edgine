@@ -94,7 +94,7 @@ pub const EG_FW_LOAD: u64 = edgine_abi::linux_syscall::PRIVATE_BASE + 730;
 
 ### 设计（学 Asterinas）
 
-直接 ABI 兼容（syscall 编号与 ELF 装载直连，无翻译层；覆盖边界见 §七）。(1) 实现 Linux syscall 接口（编号一致）；(2) **procfs/devfs 已验证**（procfs 为只读 `/proc` 子集加 PF-7 三个写节点：`mount("procfs")` 与用户态 `ls/cat/status/cmdline/fd/comm` 及 hostname/domainname 读写双架构 e2e；PF-8 起无写后端返回 `EIO`、`chmod` / `chown` 返回 `EPERM`；PF-9 起 `readlink("/proc/self")` 返回当前 PID、`/proc/self/<子项>` 路径别名与 `/proc/<pid>/limits` 只读；PF-10 起 `/proc/filesystems` 读取运行时 FS 注册表并输出 `nodev` 标记；PF-11 起 `/proc/cmdline` 输出 boot 层同一次读取的引导器原始命令行；不含 Linux procfs 全量语义）；ext2 后端已注册，但 0.1 证据链未覆盖真实挂载/读写；(3) 支持 Linux ELF 格式（PT_INTERP 检测并加载 ld-linux.so，已验证 hello/pthread/dlopen 定向探针）。
+直接 ABI 兼容（syscall 编号与 ELF 装载直连，无翻译层；覆盖边界见 §七）。(1) 实现 Linux syscall 接口（编号一致）；(2) **procfs/devfs 已验证**（procfs 为只读 `/proc` 子集加 PF-7 三个写节点：`mount("procfs")` 与用户态 `ls/cat/status/cmdline/fd/comm` 及 hostname/domainname 读写双架构 e2e；PF-8 起无写后端返回 `EIO`、`chmod` / `chown` 返回 `EPERM`；PF-9 起 `readlink("/proc/self")` 返回当前 PID、`/proc/self/<子项>` 路径别名与 `/proc/<pid>/limits` 只读；PF-10 起 `/proc/filesystems` 读取运行时 FS 注册表并输出 `nodev` 标记；PF-11 起 `/proc/cmdline` 输出 boot 层同一次读取的引导器原始命令行；不含 Linux procfs 全量语义）；ext2 后端已注册，宿主行为测试覆盖最小镜像上的挂载、创建、读写、截断、删除、重命名、权限与重挂载持久化（0.1 QEMU 证据链尚未覆盖真实磁盘挂载）；exFAT 后端已注册并明确为只读实现，宿主行为测试覆盖目录/文件读取、时间戳、EOF 截断与写操作返回 `EROFS`（完整写路径未实现）；ramfs/tmpfs 的节点表与数据块均按需动态增长，不再有固定节点数或块数上限；(3) 支持 Linux ELF 格式（PT_INTERP 检测并加载 ld-linux.so，已验证 hello/pthread/dlopen 定向探针）。
 
 ### 关键设计点
 

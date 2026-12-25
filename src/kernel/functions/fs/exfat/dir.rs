@@ -44,6 +44,18 @@ pub struct ExfatDirItem {
     pub first_cluster: u32,
     /// 是否为子目录（目录属性位 0x10）
     pub is_dir: bool,
+    /// 流扩展 DataLength（文件逻辑大小）
+    pub size: u64,
+    /// 文件条目 `ValidDataLength`
+    pub valid_size: u64,
+    /// 文件属性位
+    pub attributes: u16,
+    /// 访问时间 (Unix 秒, 按 UTC 解码)
+    pub atime: u64,
+    /// 修改时间 (Unix 秒, 按 UTC 解码)
+    pub mtime: u64,
+    /// 创建时间 (Unix 秒, 按 UTC 解码)
+    pub ctime: u64,
 }
 
 impl ExfatDirEntry {
@@ -92,15 +104,88 @@ impl ExfatDirEntry {
         }
     }
 
-    /// 获取文件条目的起始簇号
+    /// 获取流扩展条目的起始簇号 (文件条目本身不携带起始簇).
     #[must_use]
     pub fn first_cluster(&self) -> u32 {
-        if self.is_file() || self.is_stream() {
-            // 起始簇在磁盘 byte 20..24; `data[0]` 对应磁盘 byte 1.
+        if self.is_stream() {
+            // 起始簇在流扩展磁盘 byte 20..24; `data[0]` 对应磁盘 byte 1.
             u32::from_le_bytes([self.data[19], self.data[20], self.data[21], self.data[22]])
         } else {
             0
         }
+    }
+
+    fn timestamp_word(&self, offset_in_data: usize) -> u32 {
+        if offset_in_data + 4 > self.data.len() {
+            return 0;
+        }
+        u32::from_le_bytes([
+            self.data[offset_in_data],
+            self.data[offset_in_data + 1],
+            self.data[offset_in_data + 2],
+            self.data[offset_in_data + 3],
+        ])
+    }
+
+    /// 文件条目的创建时间戳 (exFAT packed date/time, 磁盘 byte 8..12).
+    #[must_use]
+    pub fn create_timestamp(&self) -> u32 {
+        if self.is_file() {
+            self.timestamp_word(7)
+        } else {
+            0
+        }
+    }
+
+    /// 文件条目的修改时间戳 (磁盘 byte 12..16).
+    #[must_use]
+    pub fn modify_timestamp(&self) -> u32 {
+        if self.is_file() {
+            self.timestamp_word(11)
+        } else {
+            0
+        }
+    }
+
+    /// 文件条目的访问时间戳 (磁盘 byte 16..20).
+    #[must_use]
+    pub fn access_timestamp(&self) -> u32 {
+        if self.is_file() {
+            self.timestamp_word(15)
+        } else {
+            0
+        }
+    }
+
+    /// 把 exFAT packed date/time 解码成 Unix 秒 (UTC).
+    #[must_use]
+    pub fn decode_timestamp(packed: u32) -> u64 {
+        let second = u64::from((packed & 0x1F) * 2);
+        let minute = u64::from((packed >> 5) & 0x3F);
+        let hour = u64::from((packed >> 11) & 0x1F);
+        let day = i64::from((packed >> 16) & 0x1F);
+        let month = i64::from((packed >> 21) & 0x0F);
+        let year = 1980 + i64::from((packed >> 25) & 0x7F);
+        if !(1..=12).contains(&month)
+            || !(1..=31).contains(&day)
+            || hour > 23
+            || minute > 59
+            || second > 59
+        {
+            return 0;
+        }
+        // Howard Hinnant civil-from-days 逆算法: 公历日期 -> 1970-01-01 起的天数.
+        let y = year - i64::from(month <= 2);
+        let era = if y >= 0 { y } else { y - 399 } / 400;
+        let yoe = y - era * 400;
+        let mp = month + if month > 2 { -3 } else { 9 };
+        let doy = (153 * mp + 2) / 5 + day - 1;
+        let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+        let days = era * 146_097 + doe - 719_468;
+        if days < 0 {
+            return 0;
+        }
+        u64::try_from(days).unwrap_or(0) * 86_400 + hour * 3_600 + minute * 60 + second
     }
 
     /// 获取流扩展条目的文件大小
@@ -123,11 +208,10 @@ impl ExfatDirEntry {
         }
     }
 
-    /// 获取文件条目的有效数据长度
+    /// 获取流扩展条目的有效数据长度 (磁盘 byte 8..16).
     #[must_use]
     pub fn valid_length(&self) -> u64 {
-        if self.is_file() {
-            // 文件条目的 ValidDataLength 在磁盘 byte 8..16.
+        if self.is_stream() {
             u64::from_le_bytes([
                 self.data[7],
                 self.data[8],
@@ -173,10 +257,18 @@ impl ExfatDirEntry {
             let name_units = usize::from(stream.data[2]);
             let name = Self::decode_name(&entries[index + 2..end], name_units);
             if let Some(name) = name {
+                let size = stream.stream_length();
+                let valid_size = stream.valid_length().min(size);
                 items.push(ExfatDirItem {
                     name,
-                    first_cluster: file.first_cluster(),
+                    first_cluster: stream.first_cluster(),
                     is_dir: file.file_attributes() & 0x10 != 0,
+                    size,
+                    valid_size,
+                    attributes: file.file_attributes(),
+                    atime: Self::decode_timestamp(file.access_timestamp()),
+                    mtime: Self::decode_timestamp(file.modify_timestamp()),
+                    ctime: Self::decode_timestamp(file.create_timestamp()),
                 });
             }
             index = end.max(index + 1);
@@ -295,12 +387,10 @@ mod tests {
     }
 
     #[test]
-    fn parses_file_cluster_and_directory_flag_at_spec_offsets() {
-        let file = make_entry(
-            0x85,
-            &[(1, 2), (4, 0x10), (20, 5), (21, 0), (22, 0), (23, 0)],
-        );
-        assert_eq!(file.first_cluster(), 5);
+    fn parses_stream_cluster_and_file_attributes_at_spec_offsets() {
+        let file = make_entry(0x85, &[(1, 2), (4, 0x10)]);
+        let stream = make_entry(0xC0, &[(20, 5), (21, 0), (22, 0), (23, 0)]);
+        assert_eq!(stream.first_cluster(), 5);
         assert_eq!(file.file_attributes() & 0x10, 0x10);
     }
 
@@ -309,12 +399,14 @@ mod tests {
         let mut file_raw = [0u8; 32];
         file_raw[0] = 0x85;
         file_raw[1] = 2; // 文件条目 + 流扩展 + 1 条文件名条目
-        file_raw[20..24].copy_from_slice(&7u32.to_le_bytes());
         let file = ExfatDirEntry::from_bytes(&file_raw).unwrap();
 
         let mut stream_raw = [0u8; 32];
         stream_raw[0] = 0xC0;
         stream_raw[3] = 3; // 文件名长度 (UTF-16 code unit), 位于磁盘 byte 3
+        stream_raw[8..16].copy_from_slice(&3u64.to_le_bytes()); // ValidDataLength
+        stream_raw[20..24].copy_from_slice(&7u32.to_le_bytes()); // FirstCluster
+        stream_raw[24..32].copy_from_slice(&3u64.to_le_bytes()); // DataLength
         let stream = ExfatDirEntry::from_bytes(&stream_raw).unwrap();
 
         let mut name_raw = [0u8; 32];
@@ -329,7 +421,15 @@ mod tests {
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].name, "abc");
         assert_eq!(items[0].first_cluster, 7);
+        assert_eq!(items[0].size, 3);
         assert!(!items[0].is_dir);
+    }
+
+    #[test]
+    fn decodes_exfat_timestamp_utc() {
+        // 1980-01-01 00:00:02
+        let packed = (1 << 21) | (1 << 16) | 1;
+        assert_eq!(ExfatDirEntry::decode_timestamp(packed), 315_532_802);
     }
 
     #[test]

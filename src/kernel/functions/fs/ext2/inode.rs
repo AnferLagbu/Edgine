@@ -60,6 +60,20 @@ impl Ext2Inode {
         }
     }
 
+    /// ext2 目录项 `file_type` 编码 (与 VFS `VfsFileType` 枚举值不同).
+    #[must_use]
+    pub fn dir_entry_type(&self) -> u8 {
+        match self.mode & 0xF000 {
+            0x4000 => 2, // 目录
+            0x2000 => 3, // 字符设备
+            0x6000 => 4, // 块设备
+            0x1000 => 5, // FIFO
+            0xC000 => 6, // socket
+            0xA000 => 7, // 符号链接
+            _ => 1,      // 普通文件
+        }
+    }
+
     /// 权限位 (低 12 位)
     #[must_use]
     pub fn perm(&self) -> u16 {

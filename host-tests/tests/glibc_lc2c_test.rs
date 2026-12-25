@@ -546,8 +546,16 @@ fn kernel_compat_invariants_locked() {
             "{rel} ramfs 不得再设固定块数上限"
         );
         assert!(
-            text.contains("RAMFS_MAX_NODES: usize = 256;"),
-            "{rel} ramfs 节点上限漂移"
+            !text.contains("RAMFS_MAX_NODES"),
+            "{rel} ramfs 不得再设固定节点数上限"
+        );
+        assert!(
+            text.contains("RAMFS_INITIAL_NODES: usize = 256;"),
+            "{rel} ramfs 节点表初始容量基线漂移"
+        );
+        assert!(
+            text.contains("RAMFS_NODE_GROW_STEP: usize = 64;"),
+            "{rel} ramfs 节点表扩容步长漂移"
         );
     }
     let arena = read_text("src/kernel/privileged/mm/lazy_arena.rs");

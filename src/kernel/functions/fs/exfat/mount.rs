@@ -3,7 +3,7 @@
 //! @SAFE: 本文件不含 unsafe 代码。
 //! exFAT `FileSystem` trait 实现
 
-use super::read::ExfatFs;
+use super::read::{ExfatFs, ExfatMeta};
 use crate::functions::fs::KernelError;
 use crate::functions::fs::vfs_types::{
     FileSystem, KernelResult, SubjectId, VfsDirEntry, VfsSeekWhence, VfsStat, VfsStatFs,
@@ -19,22 +19,35 @@ static EXFAT_FS: Mutex<Option<ExfatFs>> = Mutex::new(None);
 
 use crate::functions::fs::inode::Inode;
 
-/// exFAT 文件 Inode — 直接持有 cluster 编号
+/// exFAT 文件 Inode — 持有目录项解析出的元数据与起始簇号.
 pub struct ExfatInode {
-    cluster: u32,
+    meta: ExfatMeta,
     mount_idx: u32,
-    is_dir: bool,
 }
 
 impl ExfatInode {
-    /// 由起始簇号与挂载索引构造 exFAT inode。
+    /// 由起始簇号、挂载索引与目录标志构造 (无大小信息; 用于仅有 node id 的恢复路径).
     #[must_use]
     pub fn new(cluster: u32, mount_idx: u32, is_dir: bool) -> Self {
         Self {
-            cluster,
+            meta: ExfatMeta {
+                first_cluster: cluster,
+                is_dir,
+                size: 0,
+                valid_size: 0,
+                attributes: if is_dir { 0x10 } else { 0 },
+                atime: 0,
+                mtime: 0,
+                ctime: 0,
+            },
             mount_idx,
-            is_dir,
         }
+    }
+
+    /// 由完整元数据构造 inode.
+    #[must_use]
+    pub fn from_meta(meta: ExfatMeta, mount_idx: u32) -> Self {
+        Self { meta, mount_idx }
     }
 }
 
@@ -42,47 +55,65 @@ impl Inode for ExfatInode {
     fn read(&self, offset: u64, buf: &mut [u8], _pwm: u64) -> KernelResult<usize> {
         let fs_guard = EXFAT_FS.lock();
         let fs = fs_guard.as_ref().ok_or(KernelError::NotInitialized)?;
-        fs.read_file(self.cluster, offset, buf)
+        fs.read_file(self.meta.first_cluster, self.meta.size, offset, buf)
     }
 
-    fn write(&self, offset: u64, buf: &[u8], _pwm: u64) -> KernelResult<usize> {
+    fn write(&self, _offset: u64, _buf: &[u8], _pwm: u64) -> KernelResult<usize> {
         let fs_guard = EXFAT_FS.lock();
-        let fs = fs_guard.as_ref().ok_or(KernelError::NotInitialized)?;
-        fs.write_file(self.cluster, offset, buf)
+        let _fs = fs_guard.as_ref().ok_or(KernelError::NotInitialized)?;
+        // exFAT 写路径需同步更新目录项 DataLength/ValidDataLength/SetChecksum 与
+        // 分配位图; 在完整实现前明确拒绝, 不再执行不更新目录项的裸簇写入.
+        Err(KernelError::ReadOnlyFilesystem)
     }
 
     fn stat(&self, _pwm: u64) -> KernelResult<VfsStat> {
-        let file_type = if self.is_dir {
+        let file_type = if self.meta.is_dir {
             crate::functions::fs::VfsFileType::Dir
         } else {
             crate::functions::fs::VfsFileType::File
         };
         Ok(VfsStat {
-            node_id: self.cluster,
-            mode: if self.is_dir { 0o040_755 } else { 0o100_777 },
-            perm: if self.is_dir { 0o755 } else { 0o777 },
+            node_id: self.meta.first_cluster,
+            mode: if self.meta.is_dir {
+                0o040_755
+            } else {
+                0o100_777
+            },
+            uid: 0,
+            gid: 0,
+            size: u32::try_from(self.meta.size).unwrap_or(u32::MAX),
+            atime: self.meta.atime,
+            mtime: self.meta.mtime,
+            ctime: self.meta.ctime,
+            owner_pwm: 0,
+            group_pwm: 0,
+            perm: if self.meta.is_dir { 0o755 } else { 0o777 },
             file_type: file_type.as_u8(),
-            ..VfsStat::default()
+            rdev: 0,
+            sensitivity: 0,
         })
     }
 
     fn truncate(&self, _size: u64, _pwm: u64) -> KernelResult<()> {
-        Err(KernelError::NotSupported)
+        Err(KernelError::ReadOnlyFilesystem)
     }
 
     fn seek(&self, offset: i64, whence: VfsSeekWhence, current_offset: u64) -> KernelResult<u64> {
-        let new_offset = match whence {
-            VfsSeekWhence::Set => offset.cast_unsigned(),
-            // exFAT 简化: 无 size 信息, Cur/End 均按当前偏移起算
-            VfsSeekWhence::Cur | VfsSeekWhence::End => {
-                current_offset.saturating_add(offset.cast_unsigned())
-            }
-        };
-        Ok(new_offset)
+        match whence {
+            VfsSeekWhence::Set => u64::try_from(offset).map_err(|_| KernelError::InvalidArgument),
+            VfsSeekWhence::Cur => current_offset
+                .checked_add_signed(offset)
+                .ok_or(KernelError::InvalidArgument),
+            VfsSeekWhence::End => self
+                .meta
+                .size
+                .checked_add_signed(offset)
+                .ok_or(KernelError::InvalidArgument),
+        }
     }
 
     fn is_dir(&self) -> bool {
-        self.is_dir
+        self.meta.is_dir
     }
 
     fn readdir(
@@ -94,12 +125,12 @@ impl Inode for ExfatInode {
         u32,
         u64,
     )> {
-        if !self.is_dir {
+        if !self.meta.is_dir {
             return Err(KernelError::NotADirectory);
         }
         let fs_guard = EXFAT_FS.lock();
         let fs = fs_guard.as_ref().ok_or(KernelError::NotInitialized)?;
-        let entries = fs.list_dir(self.cluster)?;
+        let entries = fs.list_dir(self.meta.first_cluster)?;
         let idx = crate::functions::intcast::usize_from_u64(offset);
         let Some(item) = entries.get(idx) else {
             return Ok((
@@ -122,20 +153,11 @@ impl Inode for ExfatInode {
     }
 
     // `set_times` 刻意不覆写: 原覆写直接 `Ok(())` 既不写回也不做事, 对上层
-    // 伪装成功 (与 B1 同类"静默成功"风险) — 删覆写后落回 trait 默认
-    // `Err(KernelError::NotSupported)`, 如实上报"不支持"。
-    //
-    // exFAT 正式任务 (C1/T6-③; 登记 docs/plan/archive/audit-fix-09-hard-rules-deadcode.md D-5)
-    // 三项前置仍缺:
-    //   1. 无目录项定位 — `ExfatFs::lookup_path` 只返回首簇号, 丢弃目录项
-    //      所在扇区偏移, 无法回写条目 (exfat/read.rs);
-    //   2. 无时间戳编解码 — `ExfatDirEntry` 未解析 exFAT 时间戳 (2 秒精度
-    //      + 10ms + UTC 偏移) 且无 SetChecksum 重算 (exfat/dir.rs);
-    //   3. 无验证载体 — `ExfatFileSystem` 未注册到任何文件系统表, 且无
-    //      exFAT 镜像/块设备 mock.
+    // 伪装成功; 落回 trait 默认 `Err(KernelError::NotSupported)`, 如实上报不支持。
+    // 写路径(创建/改大小/改时间戳/SetChecksum)仍是后续独立工作.
 
     fn node_id(&self) -> u32 {
-        self.cluster
+        self.meta.first_cluster
     }
 
     fn mount_idx(&self) -> u32 {
@@ -171,9 +193,8 @@ impl FileSystem for ExfatFileSystem {
         let fs_guard = EXFAT_FS.lock();
         let fs = fs_guard.as_ref().ok_or(KernelError::NotInitialized)?;
 
-        let (cluster, is_dir) = fs.lookup_path(rel_path)?;
-
-        Ok(alloc::sync::Arc::new(ExfatInode::new(cluster, 0, is_dir)))
+        let meta = fs.lookup_meta(rel_path)?;
+        Ok(alloc::sync::Arc::new(ExfatInode::from_meta(meta, 0)))
     }
 
     fn fs_close(&self, _handle: u32) -> KernelResult<()> {
@@ -190,45 +211,48 @@ impl FileSystem for ExfatFileSystem {
         let fs_guard = EXFAT_FS.lock();
         let fs = fs_guard.as_ref().ok_or(KernelError::NotInitialized)?;
 
-        fs.read_file(handle, offset, buf)
+        let meta = fs
+            .meta_by_cluster(handle)
+            .ok_or(KernelError::FileNotFound)?;
+        fs.read_file(meta.first_cluster, meta.size, offset, buf)
     }
 
     fn fs_write(
         &self,
-        handle: u32,
-        offset: u64,
-        buf: &[u8],
+        _handle: u32,
+        _offset: u64,
+        _buf: &[u8],
         _subject: SubjectId,
     ) -> KernelResult<usize> {
         let fs_guard = EXFAT_FS.lock();
-        let fs = fs_guard.as_ref().ok_or(KernelError::NotInitialized)?;
-
-        fs.write_file(handle, offset, buf)
+        let _fs = fs_guard.as_ref().ok_or(KernelError::NotInitialized)?;
+        Err(KernelError::ReadOnlyFilesystem)
     }
 
     fn fs_stat(&self, rel_path: &str, _subject: SubjectId) -> KernelResult<VfsStat> {
         let fs_guard = EXFAT_FS.lock();
         let fs = fs_guard.as_ref().ok_or(KernelError::NotInitialized)?;
 
-        let (cluster, is_dir) = fs.lookup_path(rel_path)?;
+        let meta = fs.lookup_meta(rel_path)?;
+        let file_type = if meta.is_dir {
+            crate::functions::fs::VfsFileType::Dir
+        } else {
+            crate::functions::fs::VfsFileType::File
+        };
 
         Ok(VfsStat {
-            node_id: cluster,
-            mode: if is_dir { 0o040_755 } else { 0o100_777 },
+            node_id: meta.first_cluster,
+            mode: if meta.is_dir { 0o040_755 } else { 0o100_777 },
             uid: 0,
             gid: 0,
-            size: 0,
-            atime: 0,
-            mtime: 0,
-            ctime: 0,
+            size: u32::try_from(meta.size).unwrap_or(u32::MAX),
+            atime: meta.atime,
+            mtime: meta.mtime,
+            ctime: meta.ctime,
             owner_pwm: 0,
             group_pwm: 0,
-            perm: if is_dir { 0o755 } else { 0o777 },
-            file_type: if is_dir {
-                crate::functions::fs::VfsFileType::Dir.as_u8()
-            } else {
-                crate::functions::fs::VfsFileType::File.as_u8()
-            },
+            perm: if meta.is_dir { 0o755 } else { 0o777 },
+            file_type: file_type.as_u8(),
             rdev: 0,
             sensitivity: 0,
         })
@@ -245,7 +269,7 @@ impl FileSystem for ExfatFileSystem {
     }
 
     fn fs_chmod(&self, _rel_path: &str, _mode: u16, _subject: SubjectId) -> KernelResult<()> {
-        Ok(())
+        Err(KernelError::ReadOnlyFilesystem)
     }
 
     fn fs_chown(
@@ -255,23 +279,23 @@ impl FileSystem for ExfatFileSystem {
         _group_subject: SubjectId,
         _subject: SubjectId,
     ) -> KernelResult<()> {
-        Ok(())
+        Err(KernelError::ReadOnlyFilesystem)
     }
 
     fn fs_mkdir(&self, _rel_path: &str, _subject: SubjectId) -> KernelResult<()> {
-        Err(KernelError::NotSupported)
+        Err(KernelError::ReadOnlyFilesystem)
     }
 
     fn fs_unlink(&self, _rel_path: &str, _subject: SubjectId) -> KernelResult<()> {
-        Err(KernelError::NotSupported)
+        Err(KernelError::ReadOnlyFilesystem)
     }
 
     fn fs_rmdir(&self, _rel_path: &str, _subject: SubjectId) -> KernelResult<()> {
-        Err(KernelError::NotSupported)
+        Err(KernelError::ReadOnlyFilesystem)
     }
 
     fn fs_rename(&self, _old_path: &str, _new_path: &str, _subject: SubjectId) -> KernelResult<()> {
-        Err(KernelError::NotSupported)
+        Err(KernelError::ReadOnlyFilesystem)
     }
 
     fn fs_readdir(&self, handle: u32, offset: u64, entry: &mut VfsDirEntry) -> KernelResult<bool> {
@@ -295,7 +319,6 @@ impl FileSystem for ExfatFileSystem {
         Ok(true)
     }
 
-    // L4 重构: 扩展方法实现 (override trait 默认实现)
     fn fs_symlink(&self, _target: &str, _link_path: &str, _subject: SubjectId) -> KernelResult<()> {
         Err(KernelError::ReadOnlyFilesystem)
     }
@@ -313,9 +336,17 @@ impl FileSystem for ExfatFileSystem {
         inode_id: u32,
         mount_idx: u32,
     ) -> Option<alloc::sync::Arc<dyn crate::functions::fs::inode::Inode>> {
-        Some(alloc::sync::Arc::new(ExfatInode::new(
-            inode_id, mount_idx, false,
-        )))
+        let fs_guard = EXFAT_FS.lock();
+        let fs = fs_guard.as_ref()?;
+        if let Some(meta) = fs.meta_by_cluster(inode_id) {
+            Some(alloc::sync::Arc::new(ExfatInode::from_meta(
+                meta, mount_idx,
+            )))
+        } else {
+            Some(alloc::sync::Arc::new(ExfatInode::new(
+                inode_id, mount_idx, false,
+            )))
+        }
     }
 }
 

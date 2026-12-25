@@ -2,7 +2,7 @@
 
 use super::{
     DIRECT_BLOCKS, FS_CAP_CREATE, FS_CAP_READ, FS_CAP_WRITE, INDIRECT_BLOCKS_PER_BLOCK,
-    KernelError, RAMFS_BLOCK_SIZE, RAMFS_MAX_NODES, RamFsData, Vec, VfsStat, dcache,
+    KernelError, RAMFS_BLOCK_SIZE, RamFsData, Vec, VfsStat, dcache,
 };
 
 impl RamFsData {
@@ -256,7 +256,7 @@ impl RamFsData {
     /// 当节点未使用 (不存在) 时返回 `FileNotFound`.
     pub fn get_stat(&self, node_id: u32, _pwm: u64) -> crate::functions::fs::KernelResult<VfsStat> {
         use crate::functions::fs::KernelError as KE;
-        if node_id as usize >= RAMFS_MAX_NODES {
+        if node_id as usize >= self.nodes.len() {
             return Err(KE::InvalidArgument);
         }
         let node = &self.nodes[node_id as usize];
@@ -283,7 +283,7 @@ impl RamFsData {
 
     /// 将节点截断到 `new_size`: 收缩时释放尾部块, 归零时释放全部数据块
     pub fn truncate(&mut self, node_id: u32, new_size: u64, pwm: u64) -> i32 {
-        if node_id as usize >= RAMFS_MAX_NODES {
+        if node_id as usize >= self.nodes.len() {
             return KernelError::InvalidArgument.as_i32();
         }
 
@@ -301,7 +301,8 @@ impl RamFsData {
             u64::from(node.size)
         };
 
-        if new_size == old_size {
+        // 非零等长无需处理; 零长度仍走归零路径, 回收可能残留的预分配块.
+        if new_size == old_size && new_size != 0 {
             return 0;
         }
 

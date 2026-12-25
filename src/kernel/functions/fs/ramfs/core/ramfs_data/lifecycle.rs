@@ -3,8 +3,8 @@
 use core::sync::atomic::Ordering;
 
 use super::{
-    FS_CAP_READ, RAMFS_BLOCK_SIZE, RAMFS_MAX_NODES, RamFsData, RamFsDirEntry, RamFsNode,
-    SENSITIVITY_PUBLIC, VFS_MAX_NAME, VfsFileType, alloc_fs_id, dcache,
+    FS_CAP_READ, RAMFS_BLOCK_SIZE, RamFsData, RamFsDirEntry, RamFsNode, SENSITIVITY_PUBLIC,
+    VFS_MAX_NAME, VfsFileType, alloc_fs_id, dcache,
 };
 
 impl RamFsData {
@@ -93,8 +93,9 @@ impl RamFsData {
         self.allocate();
         self.data_area.clear();
 
+        // 节点 0 保留为位图哨兵; 其余节点槽在首次使用时按需增长.
         self.free_nodes.store(
-            crate::functions::intcast::low_u32_from_usize(RAMFS_MAX_NODES - 1),
+            crate::functions::intcast::low_u32_from_usize(self.nodes.len().saturating_sub(1)),
             Ordering::SeqCst,
         );
         // 块号 0 保留: `direct_blocks`/间接表均以 0 表示「未分配」. 块槽按需增长,
@@ -153,7 +154,7 @@ impl RamFsData {
 
         let node_id = self.resolve_path(path)?;
 
-        if node_id as usize >= RAMFS_MAX_NODES || !self.nodes[node_id as usize].used {
+        if node_id as usize >= self.nodes.len() || !self.nodes[node_id as usize].used {
             return None;
         }
 
@@ -166,39 +167,63 @@ impl RamFsData {
         Some((node_id, 0, self.nodes[node_id as usize].file_type))
     }
 
-    /// 分配空节点槽并初始化 (目录预置数据块); 无空槽返回 `None`
+    /// 分配空节点槽并初始化 (目录预置数据块); 节点表满时按需扩容.
+    ///
+    /// 仅受物理内存与 u32 节点号空间约束, 不再有固定节点上限.
     pub fn alloc_node(&mut self, file_type: u8, pwm: u64) -> Option<u32> {
-        for i in 1..RAMFS_MAX_NODES {
-            if !self.nodes[i].used {
-                let block = self.block_alloc();
-                self.nodes[i] = RamFsNode {
-                    node_id: crate::functions::intcast::low_u32_from_usize(i),
-                    file_type,
-                    sensitivity: SENSITIVITY_PUBLIC,
-                    owner_pwm: pwm,
-                    group_pwm: pwm,
-                    perm: 0o644,
-                    rdev: 0,
-                    size: if file_type == VfsFileType::Dir as u8 {
-                        crate::functions::intcast::low_u32_from_usize(
-                            2 * core::mem::size_of::<RamFsDirEntry>(),
-                        )
-                    } else {
-                        0
-                    },
-                    atime: Self::get_time(),
-                    mtime: Self::get_time(),
-                    ctime: Self::get_time(),
-                    direct_blocks: [block, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
-                    indirect_block: 0,
-                    double_indirect_block: 0,
-                    link_count: 1,
-                    used: true,
-                };
-                self.node_set_used(crate::functions::intcast::low_u32_from_usize(i));
-                return Some(crate::functions::intcast::low_u32_from_usize(i));
+        let slot = self
+            .nodes
+            .iter()
+            .enumerate()
+            .skip(1)
+            .find_map(|(i, node)| (!node.used).then_some(i));
+        let idx = if let Some(idx) = slot {
+            idx
+        } else {
+            let idx = self.nodes.len();
+            if !self.grow_nodes() {
+                return None;
             }
+            idx
+        };
+        let block = if file_type == VfsFileType::Dir as u8 {
+            let block = self.block_alloc();
+            if block == u32::MAX {
+                return None;
+            }
+            block
+        } else {
+            0
+        };
+        let node_id = crate::functions::intcast::low_u32_from_usize(idx);
+        self.nodes[idx] = RamFsNode {
+            node_id,
+            file_type,
+            sensitivity: SENSITIVITY_PUBLIC,
+            owner_pwm: pwm,
+            group_pwm: pwm,
+            perm: 0o644,
+            rdev: 0,
+            size: if file_type == VfsFileType::Dir as u8 {
+                crate::functions::intcast::low_u32_from_usize(
+                    2 * core::mem::size_of::<RamFsDirEntry>(),
+                )
+            } else {
+                0
+            },
+            atime: Self::get_time(),
+            mtime: Self::get_time(),
+            ctime: Self::get_time(),
+            direct_blocks: [block, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+            indirect_block: 0,
+            double_indirect_block: 0,
+            link_count: 1,
+            used: true,
+        };
+        if let Some(lens) = self.symlink_lens.get_mut(idx) {
+            *lens = 0;
         }
-        None
+        self.node_set_used(node_id);
+        Some(node_id)
     }
 }

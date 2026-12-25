@@ -241,16 +241,6 @@ impl Ext2SuperBlock {
         }
     }
 
-    /// 第一个 inode
-    #[must_use]
-    pub fn first_inode(&self) -> u32 {
-        if self.s_rev_level >= 1 {
-            self.s_first_ino
-        } else {
-            1
-        }
-    }
-
     /// 块组描述符表起始块
     #[must_use]
     pub fn bgd_block(&self) -> u32 {

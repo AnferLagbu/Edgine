@@ -28,6 +28,10 @@ pub fn read_fat_chain(
         if current < 2 || current >= super_block.cluster_count + 2 {
             break;
         }
+        // 上限等于簇总数, 防止损坏 FAT 成环导致无限循环.
+        if chain.len() >= usize::try_from(super_block.cluster_count).unwrap_or(usize::MAX) {
+            break;
+        }
 
         chain.push(current);
 

@@ -5,7 +5,7 @@
 use super::fat::FAT_END;
 use super::super_block::ExfatSuperBlock;
 use crate::functions::fs::KernelError;
-use crate::privileged::egdf::{egdf_blk_read_sectors, egdf_blk_write_sectors};
+use crate::privileged::egdf::egdf_blk_read_sectors;
 use alloc::vec;
 
 /// 分配一个空闲簇
@@ -58,43 +58,6 @@ pub fn free_cluster_chain(
 
     for cluster in chain {
         super::fat::write_fat_entry(device_idx, super_block, cluster, 0)?;
-    }
-
-    Ok(())
-}
-
-/// 写入一个簇的数据
-///
-/// # Errors
-/// 当 `data` 长度超过簇大小时返回 `InvalidArgument`;
-/// 当底层扇区写入失败时返回 `Io`.
-pub fn write_cluster(
-    device_idx: u8,
-    super_block: &ExfatSuperBlock,
-    cluster: u32,
-    data: &[u8],
-) -> Result<(), KernelError> {
-    let bytes_per_sector = super_block.bytes_per_sector() as usize;
-    let sectors_per_cluster = super_block.sectors_per_cluster() as usize;
-    let cluster_size = bytes_per_sector * sectors_per_cluster;
-
-    if data.len() > cluster_size {
-        return Err(KernelError::InvalidArgument);
-    }
-
-    let mut buf = vec![0u8; cluster_size];
-    buf[..data.len()].copy_from_slice(data);
-
-    let sector = super_block.cluster_to_sector(cluster);
-
-    for i in 0..sectors_per_cluster {
-        let offset = i * bytes_per_sector;
-        egdf_blk_write_sectors(
-            device_idx,
-            u64::from(sector + crate::functions::intcast::low_u32_from_usize(i)),
-            1,
-            &buf[offset..offset + bytes_per_sector],
-        )?;
     }
 
     Ok(())

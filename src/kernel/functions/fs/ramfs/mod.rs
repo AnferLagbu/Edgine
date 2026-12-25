@@ -35,8 +35,10 @@ use crate::functions::fs::ramfs_core::RamFsData;
 /// 内存文件系统的块大小 (等于内核页大小)。
 pub const RAMFS_BLOCK_SIZE: usize =
     crate::functions::intcast::usize_from_u64(crate::privileged::mm::PAGE_SIZE);
-/// 内存文件系统支持的最大节点数。
-pub const RAMFS_MAX_NODES: usize = 256;
+/// 内存文件系统初始节点表容量 (超出后按 `RAMFS_NODE_GROW_STEP` 动态扩容)。
+pub const RAMFS_INITIAL_NODES: usize = 256;
+/// 内存文件系统节点表每次扩容追加的节点槽数。
+pub const RAMFS_NODE_GROW_STEP: usize = 64;
 pub use crate::functions::fs::{
     VFS_MAX_NAME, VfsDirEntry, VfsFileType, VfsOpenFlags, VfsSeekWhence, VfsStat,
 };
