@@ -400,15 +400,11 @@ pub fn vfs_read_kernel(fd: u32, dst: &mut [u8]) -> i32 {
 
 /// 按挂载点索引取已挂载的 `FileSystem` (调用方持有返回的 `'static` 引用).
 ///
-/// 单点封装 `VFS_MANAGER.mounts` 取锁: 按 inode 寻址的读写路径共用, 避免
-/// 每新增一个 helper 就多一处未分类取锁点.
+/// 单点封装 `VFS_MANAGER.fs_by_mount_idx`: 按 inode 寻址的读写路径共用,
+/// 并在当前进程的挂载命名空间表内解析槽位.
 fn fs_for_mount(mount_idx: Option<usize>) -> Option<&'static dyn FileSystem> {
-    let mount_idx = mount_idx?;
-    let mounts = VFS_MANAGER.mounts.lock();
-    match mounts.get(mount_idx) {
-        Some(m) if m.used => m.get_fs(),
-        _ => None,
-    }
+    let mount_idx = u32::try_from(mount_idx?).ok()?;
+    VFS_MANAGER.fs_by_mount_idx(mount_idx)
 }
 
 /// 按 `inode_id` 直接读取文件数据 (B2: mmap prewarm 用)

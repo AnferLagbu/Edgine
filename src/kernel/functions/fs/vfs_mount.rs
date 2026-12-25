@@ -9,7 +9,7 @@
 use super::api::ptr_to_str;
 use super::backend_trait::current_fs_backend;
 use super::vfs_manager::VFS_MANAGER;
-use super::vfs_types::{FsType, IntoI32, KernelError, VFS_MAX_MOUNTS, VFS_MAX_PATH};
+use super::vfs_types::{FsType, IntoI32, KernelError, VFS_MAX_PATH};
 use crate::functions::fs::ramfs_core::RAMFS_DATA;
 
 static RAMFS_MOUNTED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
@@ -185,37 +185,11 @@ pub extern "C" fn vfs_umount(path: *const u8, flags: i32) -> i32 {
 
 // 注意: 保持 Rust ABI — vfs_sync 为内核内部调用 (fs_sync trait 分发),
 //        P3-I-18 契约测试按 Rust ABI 签名匹配该函数.
-/// 遍历所有挂载点并同步各文件系统, 返回 0 或最近一次负 errno
+/// 遍历所有挂载命名空间中的挂载点并同步各文件系统, 返回 0 或最近一次负 errno
 pub fn vfs_sync() -> i32 {
-    // P3-I-18: 遍历所有挂载点, 通过 FileSystem trait 的 fs_sync 分发.
-    // 替换原 egfs_sync_internal() 单 FS 写死的实现.
-    let mounts = VFS_MANAGER.mounts.lock();
-    let mut last_err: i32 = 0;
-    let mut synced: u32 = 0;
-    for i in 0..VFS_MAX_MOUNTS {
-        let m = &mounts[i];
-        if !m.used {
-            continue;
-        }
-        if let Some(fs) = m.get_fs() {
-            // SAFETY: 见本函数旧实现, fs_sync 不引用 raw pointer, 是
-            // 内部纯粹计算 (EGFS 走 txg commit). 互斥由 VFS_MANAGER 维护.
-            match fs.fs_sync() {
-                Ok(()) => {
-                    synced += 1;
-                }
-                Err(e) => {
-                    last_err = e.as_i32();
-                    // 继续遍历其它挂载点, 不因单个 FS 失败而中断
-                }
-            }
-        }
-    }
-    if synced == 0 {
-        // 没有任何挂载点: 仍然返回 0 保持兼容性 (老代码语义)
-        // 业务上 mount 0 个 FS 时 vfs_sync 是 no-op
-    }
-    last_err
+    // P3-I-18: 统一委托 VfsManager::sync_mounted_filesystems, 遍历所有挂载
+    // 命名空间并通过 FileSystem trait 的 fs_sync 分发 (同实例只同步一次).
+    VFS_MANAGER.sync_mounted_filesystems()
 }
 
 // `vfs_format_internal` 已删除 (同族 C-FFI 残壳, 见上方注释块): 格式化能力

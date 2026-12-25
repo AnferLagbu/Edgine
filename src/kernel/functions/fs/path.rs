@@ -200,12 +200,9 @@ fn is_strictly_under(child: &str, parent: &str) -> bool {
 
 /// `pivot_root(new_root`, `put_old`) — 把当前根挂载搬到 `put_old` 并切换视图根.
 ///
-/// K-03: 根前缀存于进程 FS 上下文 (`CLONE_FS` 线程共享); 旧根挂载搬移与挂载表
-/// 更新是全局的 (无 mount namespace), 见下方简化说明.
-///
-// SIMPLIFIED: 挂载表全局共享 (无 per-process mount namespace), 旧根搬移到
-// `put_old` 与根前缀切换对所有进程可见; 影响面: 无命名空间隔离, 多进程并发
-// 使用 pivot_root 时以最后一次全局切换为准; 何时需扩展: 引入 mount namespace.
+/// K-03: 根前缀存于进程 FS 上下文 (`CLONE_FS` 线程共享); 旧根挂载搬移作用于
+/// 当前进程的挂载命名空间 (共享该命名空间的进程均可见), 需要私有挂载视图时
+/// 调用方先 `unshare(CLONE_NEWNS)` 派生新挂载表.
 ///
 /// # Errors
 /// 指针为空/越界返回 `EFAULT`; 缺少 `CAP_SYS_ADMIN` 返回 `EACCES`;

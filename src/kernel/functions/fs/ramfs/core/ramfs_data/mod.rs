@@ -36,7 +36,7 @@ pub struct RamFsData {
     /// `SafeRamFs` / `TmpFsData`) 根 inode 同为 1、节点号重叠, 独立的 `fs_id`
     /// 使共享的全局 dcache/icache 不会跨实例污染.
     pub fs_id: u32,
-    /// 该实例在 `VFS_MANAGER.mounts` 中的实际挂载槽位.
+    /// 该实例在当前进程挂载命名空间挂载表中的实际挂载槽位.
     ///
     /// `fs_open` / `fs_create` 生成 inode 时必须携带真实槽位；不能硬编码 0,
     /// 否则根切换后 0 号槽可能已是另一个文件系统，mmap 写回会按错误挂载解析.

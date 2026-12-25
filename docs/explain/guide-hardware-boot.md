@@ -154,7 +154,7 @@ aarch64 启动日志按以下顺序出现（前几行来自 [entry.rs](../../src
 
 x86_64 侧关键里程碑为 `VFS ready` → `e1000: 初始化完成` → `Entering Ring 3`（以及 KPTI 断言）。
 
-**载体链里程碑（双架构同串，无盘/ramfs 引导根路径）**：严格零嵌入后，用户态能否起来完全取决于 boot-module 是否被交付并解包，故以下三行是无盘或 `egfs.memory=1` 安装介质路径的真机验证必查项（出自 [init.rs](../../src/kernel/functions/init.rs)）；带盘直根首启改由 `EGFS root installed` 一行证明同一份归档已解到盘上，见下节：
+**载体链里程碑（双架构同串，无盘/ramfs 救援引导根路径）**：严格零嵌入后，用户态能否起来完全取决于 boot-module 是否被交付并解包，故以下三行是无盘、`egfs.memory=1` 或空盘救援路径的真机验证必查项（出自 [init.rs](../../src/kernel/functions/init.rs)）；已安装 EGFS 盘直根启动改由 `[USER] EGFS root present (installed root)` 一行证明盘上根可用，见下节：
 
 ```
 [USER] initramfs from boot module (<N> bytes)
@@ -166,23 +166,34 @@ x86_64 侧关键里程碑为 `VFS ready` → `e1000: 初始化完成` → `Enter
 
 **看不到 `[BOOT] Edgine starting...`** = 内核尚未执行到 UART 输出，问题在更早（固件装载 / Image 头 / 异常级 / MMU），不在内核逻辑。
 
-### 带盘 aarch64 的 EGFS 直接根
+### 带盘 aarch64 的 EGFS 直接根与空盘边界
 
-有盘且未设 `egfs.memory=1` 时，内核在 [boot.rs](../../src/kernel/boot.rs) 直接把 EGFS 挂到 `/`（`vfs_mount_safe("/", "egfs")`，打印 `EGFS mounted at / (disk)` / `(N drives)`），不再先挂 ramfs 再挂 `/disk`，因此不存在双根并存、首启二次解压或用户态 `switch_root`。随后 [init.rs](../../src/kernel/functions/init.rs) 的 `launch_first_user_process` 按 `/` 是否已是挂载点选路：
+内核 boot 不再对空盘格式化或安装根。`EgfsService::init_existing_only()` 只在磁盘已有有效 uberblock 时挂载 EGFS；无有效 uberblock 时打印 `[EGFS] No valid uberblock on <N> disk(s); leaving disks untouched (installer required)`，不注册真实块设备、不写盘，随后 [boot.rs](../../src/kernel/boot.rs) 打印 `EGFS: running in memory mode (no valid installed root; disks untouched)` 并回落 ramfs 救援/安装介质引导根；无盘则保留 `EGFS: running in memory mode (no disk)`。
 
-- **已安装盘二启**：根上 `/init` 存在 ⇒ 打印 `[USER] EGFS root present (skip install)`，直接从盘上装载 `/init`，不解包 boot-module。
-- **空盘首启**：根上 `/init` 不存在 ⇒ 把 boot-module cpio 只解包一次到 `/`（`unpack_boot_initramfs("/")`），`vfs_sync()` 落盘后整文件回读 `/init` 验证写路径真落盘（`[USER] EGFS root installed: <F> files, /init read back <B> bytes`）；回读不到即打印 `EGFS root install incomplete`。
-- **无盘 memory mode / `egfs.memory=1` 安装器或救援介质**：`/` 未挂载 ⇒ 继续走 ramfs 引导根：`EGFS: running in memory mode (no disk)` → `[USER] ramfs mount result=0` → 解包 cpio 一次并装载 `rdinit`/`/init`。
+有有效 uberblock 且未设 `egfs.memory=1` 时，内核在 [boot.rs](../../src/kernel/boot.rs) 直接把 EGFS 挂到 `/`（`vfs_mount_safe("/", "egfs")`，打印 `EGFS mounted at / (disk)` / `(N drives)`），不再先挂 ramfs 再挂 `/disk`，因此不存在双根并存、首启二次解压或用户态 `switch_root`。随后 [init.rs](../../src/kernel/functions/init.rs) 的 `launch_first_user_process` 按 `/` 是否已是挂载点选路：
 
-带盘首启的必查项（[aarch64_egfs_disk_boot_test.sh](../../scripts/aarch64_egfs_disk_boot_test.sh) 三相判据逐条消费）：
+- **已安装盘直根**：根上 `/init` 存在 ⇒ 打印 `[USER] EGFS root present (installed root)`，直接从盘上装载 `/init`，不解包 boot-module、不安装、不回读。
+- **有盘但无有效根（空盘）**：`/` 未挂载 ⇒ 由 memory mode 救援路径接管并走 ramfs 引导根；内核不再在 boot 临界路径替空盘安装。
+- **已挂直根但盘上 `/init` 缺失**：打印 `[USER] EGFS root missing /init (kernel install disabled; run installer)` 并返回失败，不再由内核解包 cpio 或安装根。
+- **无盘 memory mode / `egfs.memory=1` 安装器或救援介质**：`/` 未挂载 ⇒ 走 ramfs 引导根：`EGFS: running in memory mode (no disk)` → `[USER] ramfs mount result=0` → 解包 cpio 一次并装载 `rdinit`/`/init`。
+
+已安装盘直根的必查项：
 
 ```
 [BOOT] EGFS mounted at / (disk)
 [BOOT] [USER] root is EGFS (direct boot), skip ramfs mount
-[BOOT] [USER] EGFS root installed: <F> files, /init read back <B> bytes
+[BOOT] [USER] EGFS root present (installed root)
 ```
 
-同一块盘二启时第三行换成 `[USER] EGFS root present (skip install)`，且不得再现 `formatting first drive`、`EGFS root installed:` 或 `initramfs from boot module`（后者计数必须为 0）——这些证明 uberblock 与已安装根都真落在盘上、未被覆盖。带盘路径必须硬零 `ramfs mount result=0` 与 `EGFS mounted at /disk`；无盘负控制则在 memory mode 下保持 `ramfs mount result=0` 且硬零任何 `EGFS mounted at /` 行。`pivot_root` 系统调用仍保留（以 `move_mount` 把旧根搬到 `put_old`），但正常磁盘启动不再依赖它在开机时切根。三相判据由 [aarch64_egfs_disk_boot_test.sh](../../scripts/aarch64_egfs_disk_boot_test.sh) 消费；x86_64 带盘直根由 [x86_64_ahci_qd_boot_test.sh](../../scripts/x86_64_ahci_qd_boot_test.sh) 的 `devmnt` 模式覆盖。
+空盘边界的必查项（内核不得写盘）：
+
+```
+[BOOT] [EGFS] No valid uberblock on 1 disk(s); leaving disks untouched (installer required)
+[BOOT] EGFS: running in memory mode (no valid installed root; disks untouched)
+[BOOT] [USER] ramfs mount result=0
+```
+
+临时 CI 口径：[aarch64_egfs_disk_boot_test.sh](../../scripts/aarch64_egfs_disk_boot_test.sh) 三相（空盘首启 / 同盘二启 / 无盘负控制）验证空盘不写盘并回落 ramfs，含磁盘 SHA-256 前后一致与 `formatting first drive`、`FORMAT: Complete`、`EGFS root installed:`、`EGFS mounted at / (disk)`、`root is EGFS (direct boot)` 硬零；[x86_64_ahci_qd_boot_test.sh](../../scripts/x86_64_ahci_qd_boot_test.sh) 的 `devmnt` 同样验证空盘两启不写盘 + `/dev`/`/proc` 挂载，`ncq`/`ncq-off`/`wake`/`bench` 诊断腿改为要求 `AHCI_QD_INSTALLED_IMG` 提供用户态安装器产出的已安装盘。已安装盘直根两启的真 QEMU 验证需该已安装镜像，由受控环境单独执行。`pivot_root` 系统调用仍保留（以 `move_mount` 把旧根搬到 `put_old`），但正常磁盘启动不再依赖它在开机时切根。
 
 ## 引导交付区的地址布局与固件表
 

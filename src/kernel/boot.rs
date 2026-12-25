@@ -457,7 +457,8 @@ fn boot_deferred_init() {
 fn boot_rootfs_and_probes() {
     // EGFS + 磁盘挂载 — BlockDevice 注册表自动发现多块磁盘 (支持 ATA/NVMe/virtio-blk).
     // 双架构真机路径 (D5): aarch64 经 virtio-blk (QEMU -M virt 主战场) 消费, 去 x86-only 门控;
-    // 空盘由内核自格式化 (egfs 无有效 uberblock 即 format), 故无需 host mkfs 工具.
+    // 内核 boot 只挂载已安装 EGFS (有效 uberblock); 空盘/无有效根不写盘, 回落 ramfs
+    // 救援/安装介质路径, 磁盘安装归用户态安装器.
     // 门控语义 (T1 G7): 真机路径 = not(any(kernel_test, host-test)).
     #[cfg(not(any(feature = "kernel_test", feature = "host-test")))]
     {
@@ -469,18 +470,17 @@ fn boot_rootfs_and_probes() {
             // 自动格式化任何目标磁盘，由用户态安装器显式选择并格式化目标盘。
             crate::klog_boot_info!("EGFS: memory mode forced by egfs.memory=1");
         } else {
-            // init() 会自动扫描所有块设备, 发现 Edgine 签名的磁盘并挂载
-            egfs.init();
+            // 严格启动初始化: 只探测/挂载已有有效 uberblock 的磁盘, 不格式化空盘.
+            egfs.init_existing_only();
 
             if egfs.is_disk_mode() {
                 crate::functions::fs::egfs::entry::get_egfs()
                     .spa
                     .disk_present
                     .store(true, core::sync::atomic::Ordering::Release);
-                // 已安装/空盘 EGFS 直接占根: 不再挂 ramfs 与 /disk 双树, 也不在
-                // 内核里二次解压 cpio. 空盘首次由 functions::init 在根就绪后只解包
-                // 一次到 EGFS; 已安装盘直接读盘上 /init. 安装器介质用 egfs.memory=1
-                // 跳过本分支, 保留 ramfs 引导环境.
+                // 已安装 EGFS 直接占根: 不再挂 ramfs 与 /disk 双树, 也不在
+                // 内核里解包 cpio. 已安装盘直接读盘上 /init; 安装器介质用
+                // egfs.memory=1 跳过本分支, 保留 ramfs 引导环境.
                 let r = crate::functions::fs::api::vfs_mount_safe("/", "egfs");
                 if r == 0 {
                     let n_drives = crate::functions::fs::egfs::entry::get_egfs()
@@ -494,6 +494,11 @@ fn boot_rootfs_and_probes() {
                 } else {
                     crate::klog_boot_info!("EGFS mount failed (r={})", r);
                 }
+            } else if !egfs.drives_discovered().is_empty() {
+                // 有盘但无有效 uberblock: 内核未写盘, 留空盘给安装器; 本次走 ramfs 救援.
+                crate::klog_boot_info!(
+                    "EGFS: running in memory mode (no valid installed root; disks untouched)"
+                );
             } else {
                 crate::klog_boot_info!("EGFS: running in memory mode (no disk)");
             }

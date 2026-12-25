@@ -73,6 +73,7 @@
     { "level": 9, "name": "fs_context.root", "anchor": "symbol" },
     { "level": 10, "name": "TIMER_MANAGER", "anchor": "symbol" },
     { "level": 11, "name": "DCACHE", "anchor": "symbol", "note": "VFS 全局面 (dentry 缓存)" },
+    { "level": 11, "name": "mount_tables", "anchor": "symbol", "doc_token": "VFS_MANAGER.mount_tables", "note": "VFS 按 MountNamespace id 分表的挂载表锁; 调用方先短取 namespaces 读 id 后释放, 再取本锁, 两锁不嵌套" },
     { "level": 11, "name": "ICACHE", "anchor": "symbol", "note": "VFS 全局面 (inode 缓存)" },
     { "level": 11, "name": "RAMFS_DATA", "anchor": "symbol", "note": "文件系统特定锁的代表条目; EGFS/devfs 走各自对象锁, 见文档说明" },
     { "level": 11, "name": "EXT2_FS", "anchor": "symbol", "note": "ext2 全局挂载/元数据锁; 与 RAMFS_DATA 同层, 持锁期间只访问块设备注册表与 VFS 缓存" },

@@ -401,6 +401,25 @@ where
     Some(f(&proc.fs_context))
 }
 
+/// 对当前进程的 mount namespace 执行只读闭包操作.
+///
+/// 返回 `None` 表示当前无进程上下文 (内核早期启动阶段 / host 侧单元测试),
+/// 调用方此时按初始挂载命名空间 (id 0) 处理.
+///
+/// 闭包执行期间持有当前进程 `namespaces` 锁; 调用方不得在闭包内再取 VFS
+/// 挂载表锁 (保持 namespaces → VFS 的单向顺序由调用方在取 VFS 锁前完成).
+pub fn with_current_mount_namespace<F, R>(f: F) -> Option<R>
+where
+    F: FnOnce(&super::namespace::MountNamespace) -> R,
+{
+    let ptr = Scheduler::get_current_process()?;
+    // SAFETY: 同 `with_current_fd_table`: ptr 指向已注册的当前进程 PCB,
+    // 当前进程在本次调用期间不会被释放.
+    let proc = unsafe { &*ptr };
+    let namespaces = proc.namespaces.lock();
+    Some(f(namespaces.mount.as_ref()))
+}
+
 // SAFETY: FFI 导出函数，通过 C ABI 与外部代码互操作
 #[unsafe(no_mangle)]
 /// 按 PID 返回进程表项地址 (0 = 未找到); 命中当前进程时返回缓存指针.

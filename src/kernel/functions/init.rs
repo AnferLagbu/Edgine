@@ -11,9 +11,10 @@
 //!
 //! ## 启动流程 (由本模块 [`launch_first_user_process`] 编排驱动)
 //!
-//! 1. 挂载 ramfs 为 `/`
-//! 2. 解压 boot-module 交付的 initramfs cpio 到 ramfs
-//! 3. 加载 `/init` ELF, 创建 PID 1
+//! 1. `/` 已是已安装 EGFS: 只装载盘上 `init_path`/`/init`, 不在内核解包 cpio
+//! 2. 否则挂载 ramfs 为 `/`, 解压 boot-module 交付的 initramfs cpio (无盘/救援/
+//!    安装介质; 空盘无有效 EGFS 也走此路径)
+//! 3. 加载 ELF, 创建 PID 1
 //! 4. 加入调度器, 切换 Ring 3
 
 // ============================================================================
@@ -114,41 +115,24 @@ fn load_init_from_initramfs(init_path: &str) -> (i32, bool) {
     load_init_elf_with_fallback(init_path)
 }
 
-/// EGFS 直接根路径: 已安装盘跳过解包, 空盘首次只解包一次到 EGFS 根后装载.
+/// EGFS 直接根路径: 只装载已安装盘上的 init, 不在内核解包/安装 boot-module cpio.
 ///
-/// 幂等判据是根上 `/init` 是否存在: 存在即持久根已安装, 不覆盖用户改动;
-/// 不存在则把同一份 cpio 直接解包到 `/` (不再经过 `/disk` 二次挂载/复制),
-/// sync 后回读 `/init` 验证写路径真落盘. 返回 `(pid, 是否回退)`.
+/// 已安装判据是 `init_path` 或 `/init` 存在; 两者都缺失说明盘上没有可启动根
+/// (空盘或安装不完整), 明确失败而不尝试写盘 —— 安装归用户态安装器.
+/// 返回 `(pid, 是否回退)`.
 fn load_init_from_egfs_root(init_path: &str) -> (i32, bool) {
-    if crate::functions::fs::api::vfs_stat_safe(c"/init".as_ptr().cast(), 0).is_some() {
-        crate::klog_boot_info!("[USER] EGFS root present (skip install)");
-    } else {
-        let count = match unpack_boot_initramfs("/") {
-            Ok(count) => count,
-            Err(code) => return (code, false),
-        };
-        let sync_rc = crate::functions::fs::api::vfs_sync();
-        if sync_rc != 0 {
-            crate::privileged::klog_warn!(FS, "EGFS root sync failed before readback: {}", sync_rc);
-        }
-        // 写路径曾静默丢数据 (#345/#348): 只数解压条目证不了字节真落盘, 必须回读.
-        let readback = crate::functions::fs::api::read_file_kernel(
-            "/init",
-            0,
-            crate::functions::proc::exec::ELF_MAX_SIZE,
+    let init_exists =
+        crate::functions::fs::api::vfs_stat_safe(init_path.as_ptr().cast(), 0).is_some();
+    let default_init_exists =
+        crate::functions::fs::api::vfs_stat_safe(c"/init".as_ptr().cast(), 0).is_some();
+    if !init_exists && !default_init_exists {
+        crate::klog_err!(
+            Boot,
+            "[USER] EGFS root missing /init (kernel install disabled; run installer)"
         );
-        match readback {
-            Some(elf) if !elf.is_empty() => crate::klog_boot_info!(
-                "[USER] EGFS root installed: {} files, /init read back {} bytes",
-                count,
-                elf.len()
-            ),
-            _ => crate::klog_boot_info!(
-                "[USER] EGFS root install incomplete: {} files unpacked, /init unreadable",
-                count
-            ),
-        }
+        return (-6, false);
     }
+    crate::klog_boot_info!("[USER] EGFS root present (installed root)");
     load_init_elf_with_fallback(init_path)
 }
 
@@ -198,10 +182,10 @@ fn load_init_elf(path: &str) -> i32 {
 /// 启动首个用户进程 (init) — 阶段 4b 自 privileged 下沉的 boot 编排.
 ///
 /// 根选择:
-/// - `/` 已被 EGFS 占据 (磁盘正常启动/空盘首启): 不挂 ramfs, 已安装盘直接装载
-///   盘上 `init_path`; 空盘仅在根上解包一次 boot-module 后装载.
-/// - `/` 未挂载 (无盘 memory mode / `egfs.memory=1` 安装器介质): 挂 ramfs 到 `/`,
-///   解包 boot-module, 装载 `init_path`.
+/// - `/` 已被 EGFS 占据 (已安装磁盘正常启动): 不挂 ramfs, 直接装载盘上
+///   `init_path`/`/init`; 缺 init 明确失败, 内核不安装/不写盘.
+/// - `/` 未挂载 (无盘 memory mode / 空盘无有效根 / `egfs.memory=1` 安装器介质):
+///   挂 ramfs 到 `/`, 解包 boot-module, 装载 `init_path`.
 ///
 /// 正常路径下进入用户态不返回; 若机制入口返回, 尾部停机兜底.
 pub fn launch_first_user_process() -> ! {

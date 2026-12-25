@@ -2,16 +2,16 @@
 # B-04 QEMU AHCI 腿: q35 + ich9-ahci + ide-hd, 验证
 #   - 端口识别为 NCQ depth=32, MSI 完成中断注册并触发
 #   - 块队列一次积压 32 个请求, 驱动按 NCQ 多 tag 同时下发并全部完成
-#   - NCQ 读写可格式化 EGFS, 复启能读回 uberblock (数据通路正确)
+#   - NCQ 读写已安装 EGFS 盘, 复启能读回 uberblock (数据通路正确)
 #   - 完成中断真实投递; ISR → Block softirq 的等待者记账由 host 单测覆盖
 #
 # 用法:
-#   scripts/x86_64_ahci_qd_boot_test.sh          # 默认 NCQ depth=32 正控制
+#   scripts/x86_64_ahci_qd_boot_test.sh ncq      # NCQ depth=32 正控制 (需 AHCI_QD_INSTALLED_IMG)
 #   scripts/x86_64_ahci_qd_boot_test.sh ncq-off  # NCQ 强制关闭负控制
 #   scripts/x86_64_ahci_qd_boot_test.sh wake       # 第二盘启动期节流 + 用户进程唤醒
 #   scripts/x86_64_ahci_qd_boot_test.sh wake-fault # 唤醒 + 完成后超时/竞态负控制
 #   scripts/x86_64_ahci_qd_boot_test.sh bench      # B-05 系统级块/EGFS 基准
-#   scripts/x86_64_ahci_qd_boot_test.sh devmnt     # 默认镜像 + 带盘: 切根后 /dev 仍挂上
+#   scripts/x86_64_ahci_qd_boot_test.sh devmnt     # 默认镜像 + 空盘不写盘 + ramfs 救援 /dev 挂载
 #
 # 仅诊断用: 构建时点亮 ahci-qd-probe (+ ahci-ncq-off), 日常镜像不含.
 set -euo pipefail
@@ -94,8 +94,17 @@ fi
 source scripts/boot_module.sh
 boot_module_iso_x86 >>"$BUILD_LOG" 2>&1
 
-# 每次重建空盘, 保证第一启必然走 FORMAT 分支; 第二启验证持久化.
-dd if=/dev/zero of="$IMG" bs=1M count=128 status=none
+# 内核 boot 不再准备空白盘: devmnt 腿重建空盘验证「不写盘 + ramfs 救援」;
+# 诊断腿(ncq/wake/bench)必须通过 AHCI_QD_INSTALLED_IMG 提供已安装 EGFS 盘.
+if [ "$MODE" = "devmnt" ]; then
+    dd if=/dev/zero of="$IMG" bs=1M count=128 status=none
+else
+    if [ -z "${AHCI_QD_INSTALLED_IMG:-}" ]; then
+        echo "[ahci-qd:${MODE}] requires AHCI_QD_INSTALLED_IMG (installed EGFS disk image); kernel boot no longer prepares a blank disk" >&2
+        exit 2
+    fi
+    cp "$AHCI_QD_INSTALLED_IMG" "$IMG"
+fi
 
 run_once() {
     local tag="$1"
@@ -213,42 +222,48 @@ forbid() {
     done
 }
 
-# devmnt: 出货默认镜像 + 带盘两启. 判据只取用户态启动面 (EGFS 直根 / 首启一次
-# 解包安装 / 二启跳过安装 / 生产 /dev 与 /proc 挂载), 不涉及 NCQ 与块队列;
+# devmnt: 出货默认镜像 + 空盘两启. 判据只取用户态启动面 (空盘不写盘 + memory
+# mode 回落 ramfs 救援 / 生产 /dev 与 /proc 挂载), 不涉及 NCQ 与块队列;
 # 看到 [PROCFS] 终态即收工, 不让 QEMU 空转.
 if [ "$MODE" = "devmnt" ]; then
-    LOG1="$(run_until format '\[PROCFS\] (PASS|FAIL)')"
+    DEV_SHA_BEFORE="$(sha256sum "$IMG" | awk '{print $1}')"
+    LOG1="$(run_until blank '\[PROCFS\] (PASS|FAIL)')"
     need "$LOG1" \
-        'No valid uberblock found, formatting first drive' \
-        'FORMAT: Complete' \
-        'EGFS mounted at / \(disk\)' \
-        'root is EGFS \(direct boot\), skip ramfs mount' \
-        'EGFS root installed:' \
-        '/init read back' \
+        'No valid uberblock on 1 disk\(s\); leaving disks untouched \(installer required\)' \
+        'EGFS: running in memory mode \(no valid installed root; disks untouched\)' \
+        'ramfs mount result=0' \
         '\[MSYNC\] PASS' \
         '\[DEVMNT\] PASS' \
         '\[PROCFS\] PASS: /proc procfs mounted'
-    forbid "$LOG1" '\[MSYNC\] FAIL' '\[DEVMNT\] FAIL' '\[PROCFS\] FAIL' 'kernel panic' \
-        'EGFS mounted at /disk' 'ramfs mount result=0' '\[SWROOT\]'
-    LOG2="$(run_until remount '\[PROCFS\] (PASS|FAIL)')"
+    forbid "$LOG1" 'formatting first drive' 'FORMAT: Complete' 'Valid uberblock found' \
+        'EGFS mounted at /' 'root is EGFS \(direct boot\)' 'EGFS root present' \
+        'EGFS root installed:' 'kernel panic' \
+        '\[MSYNC\] FAIL' '\[DEVMNT\] FAIL' '\[PROCFS\] FAIL' '\[SWROOT\]'
+    LOG2="$(run_until blank2 '\[PROCFS\] (PASS|FAIL)')"
     need "$LOG2" \
-        'Valid uberblock found' \
-        'EGFS mounted at / \(disk\)' \
-        'root is EGFS \(direct boot\), skip ramfs mount' \
-        'EGFS root present \(skip install\)' \
+        'No valid uberblock on 1 disk\(s\); leaving disks untouched \(installer required\)' \
+        'EGFS: running in memory mode \(no valid installed root; disks untouched\)' \
+        'ramfs mount result=0' \
         '\[MSYNC\] PASS' \
         '\[DEVMNT\] PASS' \
         '\[PROCFS\] PASS: /proc procfs mounted'
-    forbid "$LOG2" '\[MSYNC\] FAIL' '\[DEVMNT\] FAIL' '\[PROCFS\] FAIL' 'kernel panic' \
-        'EGFS mounted at /disk' 'ramfs mount result=0' '\[SWROOT\]' 'EGFS root installed:'
+    forbid "$LOG2" 'formatting first drive' 'FORMAT: Complete' 'Valid uberblock found' \
+        'EGFS mounted at /' 'root is EGFS \(direct boot\)' 'EGFS root present' \
+        'EGFS root installed:' 'kernel panic' \
+        '\[MSYNC\] FAIL' '\[DEVMNT\] FAIL' '\[PROCFS\] FAIL' '\[SWROOT\]'
+    DEV_SHA_AFTER="$(sha256sum "$IMG" | awk '{print $1}')"
+    if [ "$DEV_SHA_BEFORE" != "$DEV_SHA_AFTER" ]; then
+        echo "[ahci-qd:${MODE}] FAIL: blank disk changed during rescue boots" >&2
+        exit 1
+    fi
     echo "[ahci-qd:${MODE}] PASS"
-    echo "  format:  $LOG1"
-    echo "  remount: $LOG2"
+    echo "  blank:  $LOG1"
+    echo "  blank2: $LOG2"
     exit 0
 fi
 
-# 第一启: 空盘格式化, 同时跑 QD 探针；wake 腿首启不节流（安装/格式化阶段
-# 节流会拖死 pid 4 的首次 EGFS 读），只让唤醒探针在无节流下先跑一遍。
+# 第一启(已安装盘): 读回有效 uberblock 并直接挂根, 同时跑 QD 探针；wake 腿首启
+# 不节流, 只让唤醒探针在无节流下先跑一遍。
 LOG1="$(run_once format)"
 
 # 生产 /dev 挂载 (dev_mount) 的带盘判据: EGFS 直根启动后 devfs 仍要可见,
@@ -269,7 +284,7 @@ if [ "$MODE" = "bench" ]; then
         'phase=egfs-rand4k-qd32' \
         'phase=egfs-mix70-30-qd1' \
         '\[BLK-BENCH\] PASS' \
-        'EGFS root installed:' \
+        'EGFS root present \(installed root\)' \
         'EGFS mounted at / \(disk\)'
     forbid "$LOG1" '\[BLK-BENCH\] FAIL' '\[BLK-BENCH\] SKIP'
     echo "[ahci-qd:${MODE}] PASS"
@@ -297,14 +312,14 @@ if [ "$MODE" = "ncq" ]; then
         'AHCI: MSI completion IRQ enabled' \
         'NCQ 启用 depth=32' \
         'AHCI QD probe: submitted=32 completed=32' \
-        'FORMAT: Complete' \
-        'EGFS root installed:' \
+        'Valid uberblock found' \
+        'EGFS root present \(installed root\)' \
         'EGFS mounted at / \(disk\)'
     need "$LOG2" \
         'AHCI QD probe: submitted=32 completed=32' \
         'Valid uberblock found' \
         'EGFS mounted at / \(disk\)' \
-        'EGFS root present \(skip install\)'
+        'EGFS root present \(installed root\)'
     # 完成中断必须真实投递; 启动期内核线程的块 I/O 在 IF=0 上下文,
     # 等待走轮询 (见 process_current_is_kernel), 故本腿不断言 woke 日志,
     # ISR → Block softirq 的唤醒记账由 host 单测覆盖.
@@ -319,14 +334,14 @@ else
         need "$LOG1" \
             'NCQ 回退单命令 depth=1' \
             'AHCI QD probe: submitted=1 completed=1' \
-            'FORMAT: Complete' \
-            'EGFS root installed:' \
+            'Valid uberblock found' \
+            'EGFS root present \(installed root\)' \
             'EGFS mounted at / \(disk\)'
         need "$LOG2" \
             'AHCI QD probe: submitted=1 completed=1' \
             'Valid uberblock found' \
             'EGFS mounted at / \(disk\)' \
-            'EGFS root present \(skip install\)'
+            'EGFS root present \(installed root\)'
         # 强制关闭后不得出现 depth=32 / 32 并发完成读数.
         forbid "$LOG1" 'NCQ 启用 depth=32' 'submitted=32 completed=32'
         forbid "$LOG2" 'NCQ 启用 depth=32' 'submitted=32 completed=32'
@@ -337,14 +352,14 @@ if [ "$MODE" = "wake" ] || [ "$MODE" = "wake-fault" ]; then
     need "$LOG1" \
         'AHCI: MSI completion IRQ enabled' \
         'NCQ 启用 depth=32' \
-        'FORMAT: Complete' \
-        'EGFS root installed:' \
+        'Valid uberblock found' \
+        'EGFS root present \(installed root\)' \
         'EGFS mounted at / \(disk\)' \
         '\[AHCI-WAKE\] PASS'
     need "$LOG2" \
         'Valid uberblock found' \
         'EGFS mounted at / \(disk\)' \
-        'EGFS root present \(skip install\)' \
+        'EGFS root present \(installed root\)' \
         '\[AHCI-WAKE\] PASS' \
         '\[AHCI\] completion IRQ woke pid=[0-9]+'
     forbid "$LOG1" '\[AHCI-WAKE\] FAIL'

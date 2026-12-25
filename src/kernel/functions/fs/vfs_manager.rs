@@ -27,6 +27,7 @@ use crate::functions::fs::vfs_types::{
 };
 use crate::privileged::sync::IrqSpinLock as Mutex;
 use alloc::string::String;
+use alloc::vec::Vec;
 
 // 路径上限必须与进程 FS 上下文缓冲同宽: 双方经 `root_into` / `cwd_into`
 // 直接交换定长数组, 宽度漂移会静默截断根前缀.
@@ -36,6 +37,7 @@ const _: () = assert!(
 );
 
 /// 单个挂载点条目 (路径 + 文件系统标识)
+#[derive(Clone, Copy)]
 pub struct VfsMount {
     /// 挂载点在真实路径空间中的位置 (NUL 结尾)
     pub path: [u8; VFS_MAX_PATH],
@@ -44,17 +46,6 @@ pub struct VfsMount {
     fs: Option<&'static dyn FileSystem>,
     /// 该槽位是否已被占用
     pub used: bool,
-}
-
-impl Clone for VfsMount {
-    fn clone(&self) -> Self {
-        Self {
-            path: self.path,
-            fs_type: self.fs_type,
-            fs: self.fs,
-            used: self.used,
-        }
-    }
 }
 
 impl Default for VfsMount {
@@ -136,10 +127,79 @@ pub struct ResolvedMount {
     pub fs: Option<&'static dyn FileSystem>,
 }
 
+/// 初始挂载命名空间固定 ID (与 `MountNamespace::new` 的初值一致)
+const INIT_MOUNT_NS_ID: u64 = 0;
+
+/// 单个挂载命名空间的挂载表 (按 MountNamespace id 隔离).
+#[derive(Clone)]
+struct MountNamespaceTable {
+    id: u64,
+    mounts: [VfsMount; VFS_MAX_MOUNTS],
+}
+
+impl MountNamespaceTable {
+    fn empty(id: u64) -> Self {
+        Self {
+            id,
+            mounts: [VfsMount::new(); VFS_MAX_MOUNTS],
+        }
+    }
+}
+
+/// 确保 `id` 对应的挂载表存在; 若不存在则从父表复制.
+///
+/// 父表缺失时回落初始表 (或空表); 正常 unshare/clone 路径先建父表,
+/// 仅 host 单元测试 / 异常 setns 目标会遇到缺失.
+fn ensure_mount_table(tables: &mut Vec<MountNamespaceTable>, id: u64, parent_id: u64) -> usize {
+    if let Some(idx) = tables.iter().position(|t| t.id == id) {
+        return idx;
+    }
+    let mounts = if id == INIT_MOUNT_NS_ID {
+        [VfsMount::new(); VFS_MAX_MOUNTS]
+    } else if let Some(parent) = tables.iter().find(|t| t.id == parent_id) {
+        parent.mounts
+    } else if let Some(root) = tables.iter().find(|t| t.id == INIT_MOUNT_NS_ID) {
+        root.mounts
+    } else {
+        [VfsMount::new(); VFS_MAX_MOUNTS]
+    };
+    tables.push(MountNamespaceTable { id, mounts });
+    tables.len() - 1
+}
+
+/// 在挂载表中查找覆盖 `path` 的最长挂载点.
+fn find_mount_idx(mounts: &[VfsMount; VFS_MAX_MOUNTS], path: &str) -> Option<usize> {
+    let mut best_idx: Option<usize> = None;
+    let mut best_len = 0usize;
+
+    for (i, mount) in mounts.iter().enumerate() {
+        if !mount.used {
+            continue;
+        }
+
+        let mount_path = mount.get_path();
+
+        if path == mount_path {
+            if mount_path.len() > best_len {
+                best_len = mount_path.len();
+                best_idx = Some(i);
+            }
+        } else if path.starts_with(mount_path) {
+            let next_char = path.as_bytes().get(mount_path.len());
+            if (mount_path == "/" || next_char == Some(&b'/')) && mount_path.len() > best_len {
+                best_len = mount_path.len();
+                best_idx = Some(i);
+            }
+        }
+    }
+
+    best_idx
+}
+
 /// 全局 VFS 管理器 (挂载表 / cwd / 根前缀 / 快照)
 pub struct VfsManager {
-    /// 挂载点表
-    pub mounts: Mutex<[VfsMount; VFS_MAX_MOUNTS]>,
+    /// 按 MountNamespace id 分组的挂载表集合
+    mount_tables: Mutex<Vec<MountNamespaceTable>>,
     cwd: Mutex<[u8; VFS_MAX_PATH]>,
     /// 根前缀 (`chroot` / `pivot_root` 机制) — 用户视图 "/" 对应的真实路径
     root: Mutex<[u8; VFS_MAX_PATH]>,
@@ -156,7 +216,7 @@ const DEFAULT_ROOT: [u8; VFS_MAX_PATH] = {
 
 #[derive(Clone)]
 struct VfsSnapshot {
-    mounts: [VfsMount; VFS_MAX_MOUNTS],
+    mount_tables: Vec<MountNamespaceTable>,
     cwd: [u8; VFS_MAX_PATH],
     root: [u8; VFS_MAX_PATH],
     /// 捕获时的进程 FS 上下文 `(cwd, root)`; 无进程上下文为 `None`.
@@ -183,16 +243,7 @@ impl VfsManager {
     #[must_use]
     pub const fn new() -> Self {
         Self {
-            mounts: Mutex::new([
-                VfsMount::new(),
-                VfsMount::new(),
-                VfsMount::new(),
-                VfsMount::new(),
-                VfsMount::new(),
-                VfsMount::new(),
-                VfsMount::new(),
-                VfsMount::new(),
-            ]),
+            mount_tables: Mutex::new(Vec::new()),
             cwd: Mutex::new([0; VFS_MAX_PATH]),
             root: Mutex::new(DEFAULT_ROOT),
             initialized: Mutex::new(false),
@@ -200,13 +251,72 @@ impl VfsManager {
         }
     }
 
-    /// 复位挂载表 / cwd / 根前缀, 并置初始化完成
+    /// 在当前进程的挂载命名空间表上执行只读闭包.
+    ///
+    /// 先取当前进程 mount namespace id (只短持 namespaces 锁), 再进入挂载表锁;
+    /// 两者不嵌套. 无进程上下文时按初始命名空间 (id 0) 处理.
+    fn with_current_mounts<R>(
+        &self,
+        f: impl FnOnce(&[VfsMount; VFS_MAX_MOUNTS]) -> R,
+    ) -> R {
+        let (id, parent_id) = crate::privileged::proc::with_current_mount_namespace(|ns| {
+            (ns.id, ns.parent_id)
+        })
+        .unwrap_or((INIT_MOUNT_NS_ID, INIT_MOUNT_NS_ID));
+        let mut tables = self.mount_tables.lock();
+        let idx = ensure_mount_table(&mut tables, id, parent_id);
+        f(&tables[idx].mounts)
+    }
+
+    /// 在当前进程的挂载命名空间表上执行可变闭包.
+    fn with_current_mounts_mut<R>(
+        &self,
+        f: impl FnOnce(&mut [VfsMount; VFS_MAX_MOUNTS]) -> R,
+    ) -> R {
+        let (id, parent_id) = crate::privileged::proc::with_current_mount_namespace(|ns| {
+            (ns.id, ns.parent_id)
+        })
+        .unwrap_or((INIT_MOUNT_NS_ID, INIT_MOUNT_NS_ID));
+        let mut tables = self.mount_tables.lock();
+        let idx = ensure_mount_table(&mut tables, id, parent_id);
+        f(&mut tables[idx].mounts)
+    }
+
+    /// 确保指定挂载命名空间表存在 (不存在时从父表复制).
+    ///
+    /// `setns` 切换到已有 mount namespace 时调用, 保证目标表可立即承接查询.
+    pub fn ensure_mount_namespace(&self, id: u64, parent_id: u64) {
+        let mut tables = self.mount_tables.lock();
+        let _ = ensure_mount_table(&mut tables, id, parent_id);
+    }
+
+    /// 为 `unshare(CLONE_NEWNS)` / `clone(CLONE_NEWNS)` 创建子挂载表.
+    ///
+    /// 复制父表当前全部挂载点 (槽位索引保持不变, 共享后端的 inode
+    /// `mount_idx` 在父子命名空间内一致); 后续任一方的 mount/unmount 只改
+    /// 自己那张表.
+    pub fn clone_mount_namespace(&self, parent_id: u64, child_id: u64) {
+        if parent_id == child_id {
+            return;
+        }
+        let mut tables = self.mount_tables.lock();
+        if tables.iter().any(|t| t.id == child_id) {
+            return;
+        }
+        let parent_idx = ensure_mount_table(&mut tables, parent_id, INIT_MOUNT_NS_ID);
+        let mounts = tables[parent_idx].mounts;
+        tables.push(MountNamespaceTable {
+            id: child_id,
+            mounts,
+        });
+    }
+
+    /// 复位初始挂载表 / cwd / 根前缀, 并置初始化完成
     pub fn init(&self) {
-        let mut mounts = self.mounts.lock();
-        for mount in mounts.iter_mut() {
-            mount.used = false;
-            mount.set_path("");
-            mount.fs_type = FsType::Unknown;
+        {
+            let mut tables = self.mount_tables.lock();
+            tables.clear();
+            tables.push(MountNamespaceTable::empty(INIT_MOUNT_NS_ID));
         }
 
         let mut cwd = self.cwd.lock();
@@ -223,44 +333,23 @@ impl VfsManager {
 
     /// 查找覆盖给定路径的最长挂载点, 返回其槽位索引
     pub fn find_mount(&self, path: &str) -> Option<usize> {
-        let mounts = self.mounts.lock();
-        let mut best_idx: Option<usize> = None;
-        let mut best_len = 0usize;
-
-        for (i, mount) in mounts.iter().enumerate() {
-            if !mount.used {
-                continue;
-            }
-
-            let mount_path = mount.get_path();
-
-            if path == mount_path {
-                if mount_path.len() > best_len {
-                    best_len = mount_path.len();
-                    best_idx = Some(i);
-                }
-            } else if path.starts_with(mount_path) {
-                let next_char = path.as_bytes().get(mount_path.len());
-                if (mount_path == "/" || next_char == Some(&b'/')) && mount_path.len() > best_len {
-                    best_len = mount_path.len();
-                    best_idx = Some(i);
-                }
-            }
-        }
-
-        best_idx
+        self.with_current_mounts(|mounts| find_mount_idx(mounts, path))
     }
 
     /// 去掉挂载点前缀后的相对路径 (去掉前导 '/'; 恰好落在挂载点时返回 "/")
     pub fn get_relative_path<'a>(&self, path: &'a str, mount_idx: usize) -> &'a str {
-        let mounts = self.mounts.lock();
-        if mount_idx >= VFS_MAX_MOUNTS {
+        let mount_path_len = self.with_current_mounts(|mounts| {
+            if mount_idx < VFS_MAX_MOUNTS {
+                mounts[mount_idx].get_path().len()
+            } else {
+                usize::MAX
+            }
+        });
+        if mount_path_len == usize::MAX || mount_path_len > path.len() {
             return path;
         }
 
-        let mount_path = mounts[mount_idx].get_path();
-        let rel_path = &path[mount_path.len()..];
-
+        let rel_path = &path[mount_path_len..];
         let rel_path = rel_path.trim_start_matches('/');
 
         if rel_path.is_empty() { "/" } else { rel_path }
@@ -268,19 +357,18 @@ impl VfsManager {
 
     /// 解析路径命中的挂载点及其文件系统类型 (类型未知时返回 `None`)
     pub fn resolve_mount(&self, path: &str) -> Option<(usize, FsType)> {
-        let mount_idx = self.find_mount(path)?;
-        let fs_type = {
-            let mounts = self.mounts.lock();
-            if mount_idx < VFS_MAX_MOUNTS && mounts[mount_idx].used {
-                mounts[mount_idx].get_fs_type()
-            } else {
-                FsType::Unknown
+        self.with_current_mounts(|mounts| {
+            let mount_idx = find_mount_idx(mounts, path)?;
+            let mount = &mounts[mount_idx];
+            if !mount.used {
+                return None;
             }
-        };
-        if fs_type == FsType::Unknown {
-            return None;
-        }
-        Some((mount_idx, fs_type))
+            let fs_type = mount.get_fs_type();
+            if fs_type == FsType::Unknown {
+                return None;
+            }
+            Some((mount_idx, fs_type))
+        })
     }
 
     /// E6-4: 解析挂载点, 同时返回 trait object (优先于 `fs_type`)
@@ -288,19 +376,19 @@ impl VfsManager {
         &self,
         path: &str,
     ) -> Option<(usize, FsType, Option<&'static dyn FileSystem>)> {
-        let mount_idx = self.find_mount(path)?;
-        let (fs_type, fs) = {
-            let mounts = self.mounts.lock();
-            if mount_idx < VFS_MAX_MOUNTS && mounts[mount_idx].used {
-                (mounts[mount_idx].get_fs_type(), mounts[mount_idx].get_fs())
-            } else {
-                (FsType::Unknown, None)
+        self.with_current_mounts(|mounts| {
+            let mount_idx = find_mount_idx(mounts, path)?;
+            let mount = &mounts[mount_idx];
+            if !mount.used {
+                return None;
             }
-        };
-        if fs_type == FsType::Unknown && fs.is_none() {
-            return None;
-        }
-        Some((mount_idx, fs_type, fs))
+            let fs_type = mount.get_fs_type();
+            let fs = mount.get_fs();
+            if fs_type == FsType::Unknown && fs.is_none() {
+                return None;
+            }
+            Some((mount_idx, fs_type, fs))
+        })
     }
 
     /// 按挂载槽位取后端 `FileSystem` trait object（`fstatfs` 用）.
@@ -309,12 +397,52 @@ impl VfsManager {
     #[must_use]
     pub fn fs_by_mount_idx(&self, mount_idx: u32) -> Option<&'static dyn FileSystem> {
         let idx = usize::try_from(mount_idx).ok()?;
-        let mounts = self.mounts.lock();
-        if idx < VFS_MAX_MOUNTS && mounts[idx].used {
-            mounts[idx].get_fs()
-        } else {
-            None
+        if idx >= VFS_MAX_MOUNTS {
+            return None;
         }
+        self.with_current_mounts(|mounts| {
+            let mount = &mounts[idx];
+            if mount.used { mount.get_fs() } else { None }
+        })
+    }
+
+    /// 复制当前进程挂载命名空间的挂载表快照 (`/proc/mounts` 渲染用).
+    #[must_use]
+    pub fn current_mounts(&self) -> [VfsMount; VFS_MAX_MOUNTS] {
+        self.with_current_mounts(|mounts| *mounts)
+    }
+
+    /// 同步全部挂载命名空间中的文件系统, 返回 0 或最近一次负 errno.
+    ///
+    /// 同一 `FileSystem` 实例被多个挂载表共享时只同步一次.
+    pub fn sync_mounted_filesystems(&self) -> i32 {
+        let tables = self.mount_tables.lock();
+        let mut last_err: i32 = 0;
+        let mut seen: Vec<&'static dyn FileSystem> = Vec::new();
+        for table in tables.iter() {
+            for index in 0..VFS_MAX_MOUNTS {
+                let mount = &table.mounts[index];
+                if !mount.used {
+                    continue;
+                }
+                if let Some(fs) = mount.get_fs() {
+                    if seen.iter().any(|existing| core::ptr::eq(*existing, fs)) {
+                        continue;
+                    }
+                    seen.push(fs);
+                    // SAFETY: fs_sync 为 FileSystem trait 的纯机制调用, 不引用
+                    // 裸指针; 互斥由 VFS_MANAGER 挂载表锁维护.
+                    match fs.fs_sync() {
+                        Ok(()) => {}
+                        Err(e) => {
+                            last_err = e.as_i32();
+                            // 继续遍历其它挂载点, 不因单个 FS 失败而中断
+                        }
+                    }
+                }
+            }
+        }
+        last_err
     }
 
     /// 挂载文件系统到指定路径.
@@ -322,25 +450,25 @@ impl VfsManager {
     /// # Errors
     /// 当该路径已挂载时返回 `AlreadyExists`; 当挂载表已满时返回 `NoSpace`.
     pub fn mount(&self, path: &str, fs_name: &str) -> Result<(), KernelError> {
-        let mut mounts = self.mounts.lock();
-
-        for mount in mounts.iter() {
-            if mount.used && mount.get_path() == path {
-                return Err(KernelError::AlreadyExists);
+        self.with_current_mounts_mut(|mounts| {
+            for mount in mounts.iter() {
+                if mount.used && mount.get_path() == path {
+                    return Err(KernelError::AlreadyExists);
+                }
             }
-        }
 
-        for mount in mounts.iter_mut() {
-            if !mount.used {
-                mount.set_path(path);
-                mount.set_fs_type(fs_name);
-                mount.used = true;
+            for mount in mounts.iter_mut() {
+                if !mount.used {
+                    mount.set_path(path);
+                    mount.set_fs_type(fs_name);
+                    mount.used = true;
 
-                return Ok(());
+                    return Ok(());
+                }
             }
-        }
 
-        Err(KernelError::NoSpace)
+            Err(KernelError::NoSpace)
+        })
     }
 
     /// E6-4: 带 trait object 的挂载 (优先于 `fs_name` match)
@@ -369,26 +497,26 @@ impl VfsManager {
         fs_name: &str,
         fs: &'static dyn FileSystem,
     ) -> Result<usize, KernelError> {
-        let mut mounts = self.mounts.lock();
-
-        for mount in mounts.iter() {
-            if mount.used && mount.get_path() == path {
-                return Err(KernelError::AlreadyExists);
+        self.with_current_mounts_mut(|mounts| {
+            for mount in mounts.iter() {
+                if mount.used && mount.get_path() == path {
+                    return Err(KernelError::AlreadyExists);
+                }
             }
-        }
 
-        for (idx, mount) in mounts.iter_mut().enumerate() {
-            if !mount.used {
-                mount.set_path(path);
-                mount.set_fs_type(fs_name);
-                mount.set_fs(fs);
-                mount.used = true;
+            for (idx, mount) in mounts.iter_mut().enumerate() {
+                if !mount.used {
+                    mount.set_path(path);
+                    mount.set_fs_type(fs_name);
+                    mount.set_fs(fs);
+                    mount.used = true;
 
-                return Ok(idx);
+                    return Ok(idx);
+                }
             }
-        }
 
-        Err(KernelError::NoSpace)
+            Err(KernelError::NoSpace)
+        })
     }
 
     /// 指定路径是否恰为某个已用挂载点 (精确匹配, 不做最长前缀归并).
@@ -397,10 +525,11 @@ impl VfsManager {
     /// 本判据只认挂载点本身 —— `pivot_root` 要求 `new_root` 是挂载点 (Linux 语义).
     #[must_use]
     pub fn is_mount_point(&self, path: &str) -> bool {
-        let mounts = self.mounts.lock();
-        mounts
-            .iter()
-            .any(|mount| mount.used && mount.get_path() == path)
+        self.with_current_mounts(|mounts| {
+            mounts
+                .iter()
+                .any(|mount| mount.used && mount.get_path() == path)
+        })
     }
 
     /// 把一个已挂载点搬到另一路径 (Linux `mount --move` / `pivot_root` 的 `put_old` 语义).
@@ -411,17 +540,18 @@ impl VfsManager {
     /// # Errors
     /// 源路径未挂载返回 `FileNotFound`; 目标路径已有挂载返回 `AlreadyExists`.
     pub fn move_mount(&self, from: &str, to: &str) -> Result<(), KernelError> {
-        let mut mounts = self.mounts.lock();
-        if mounts.iter().any(|m| m.used && m.get_path() == to) {
-            return Err(KernelError::AlreadyExists);
-        }
-        let Some(idx) = mounts.iter().position(|m| m.used && m.get_path() == from) else {
-            return Err(KernelError::FileNotFound);
-        };
-        // 搬移会改变真实路径到挂载的映射; 先清 dcache/icache, 避免旧路径缓存跨根命中.
-        crate::functions::fs::dcache::flush_all();
-        mounts[idx].set_path(to);
-        Ok(())
+        self.with_current_mounts_mut(|mounts| {
+            if mounts.iter().any(|m| m.used && m.get_path() == to) {
+                return Err(KernelError::AlreadyExists);
+            }
+            let Some(idx) = mounts.iter().position(|m| m.used && m.get_path() == from) else {
+                return Err(KernelError::FileNotFound);
+            };
+            // 搬移会改变真实路径到挂载的映射; 先清 dcache/icache, 避免旧路径缓存跨根命中.
+            crate::functions::fs::dcache::flush_all();
+            mounts[idx].set_path(to);
+            Ok(())
+        })
     }
 
     /// 卸载指定路径的挂载.
@@ -429,18 +559,18 @@ impl VfsManager {
     /// # Errors
     /// 当该路径未挂载时返回 `FileNotFound`.
     pub fn unmount(&self, path: &str) -> Result<(), KernelError> {
-        let mut mounts = self.mounts.lock();
-
-        for mount in mounts.iter_mut() {
-            if mount.used && mount.get_path() == path {
-                // 卸载前清空 dcache/icache
-                crate::functions::fs::dcache::flush_all();
-                mount.used = false;
-                return Ok(());
+        self.with_current_mounts_mut(|mounts| {
+            for mount in mounts.iter_mut() {
+                if mount.used && mount.get_path() == path {
+                    // 卸载前清空 dcache/icache
+                    crate::functions::fs::dcache::flush_all();
+                    mount.used = false;
+                    return Ok(());
+                }
             }
-        }
 
-        Err(KernelError::FileNotFound)
+            Err(KernelError::FileNotFound)
+        })
     }
 
     /// 设置当前工作目录 (视图路径; 超长部分截断)
@@ -661,10 +791,7 @@ impl VfsManager {
 
     /// 捕获当前挂载表 / cwd / 根前缀快照 (供 freg 回滚)
     pub fn capture_snapshot(&self) {
-        let mounts_data = {
-            let m = self.mounts.lock();
-            m.clone()
-        };
+        let tables_data = self.mount_tables.lock().clone();
         let cwd_data = *self.cwd.lock();
         let root_data = *self.root.lock();
         // K-03: 进程 FS 上下文存在时单独快照 —— 它才是路径解析的权威来源.
@@ -676,7 +803,7 @@ impl VfsManager {
             (cwd, root)
         });
         *self.snapshot.lock() = Some(VfsSnapshot {
-            mounts: mounts_data,
+            mount_tables: tables_data,
             cwd: cwd_data,
             root: root_data,
             process_fs,
@@ -690,7 +817,7 @@ impl VfsManager {
         let Some(snap) = self.snapshot.lock().clone() else {
             return;
         };
-        self.mounts.lock().clone_from(&snap.mounts);
+        *self.mount_tables.lock() = snap.mount_tables.clone();
         *self.cwd.lock() = snap.cwd;
         *self.root.lock() = snap.root;
         // K-03: 有进程 FS 快照时同步回滚; 先恢复根 (其内部重置 cwd)

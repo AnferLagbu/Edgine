@@ -172,14 +172,10 @@ pub fn open_by_handle_at_syscall(
         return Err(Errno::Einval);
     }
 
-    // 验证 mount_idx 有效并获取 FileSystem trait object
-    let fs = {
-        let mounts = VFS_MANAGER.mounts.lock();
-        if (mount_idx as usize) >= mounts.len() || !mounts[mount_idx as usize].used {
-            return Err(Errno::Einval);
-        }
-        mounts[mount_idx as usize].get_fs().ok_or(Errno::Einval)?
-    };
+    // 验证 mount_idx 有效并获取当前挂载命名空间对应的 FileSystem trait object
+    let fs = VFS_MANAGER
+        .fs_by_mount_idx(mount_idx)
+        .ok_or(Errno::Einval)?;
 
     // 通过 FileSystem trait 构造原生 Inode
     // fs_resolve_inode 返回原生 Arc<dyn Inode>; 句柄无法解析 (inode_id/mount_idx 失效)

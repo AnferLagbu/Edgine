@@ -4,8 +4,8 @@
 //! 锁的是**读入形态**, 不是具体调用点行号:
 //! 1. `execve` 的主映像 / wasm 运行时 / `PT_INTERP` 三类读入只走前缀 API,
 //!    不得再用 `ELF_MAX_SIZE` 调 `read_file_to_vec` / `read_file_kernel`;
-//! 2. `init` 的 `/init` 与 `PT_INTERP` 只走前缀 API; 唯一允许的整文件读是
-//!    `load_init_from_egfs_root` 对 `/init` 的落盘完整性回读 (不进装载器);
+//! 2. `init` 的 `/init` 与 `PT_INTERP` 只走前缀 API; 内核 boot 不再安装根,
+//!    因此 `load_init_from_egfs_root` 也不得做任何整文件回读, 只做存在性检查后进装载器;
 //! 3. wasm 魔数探测固定 4 字节, 不得回退成 128 KiB 探测窗口.
 
 use std::fs;
@@ -132,7 +132,7 @@ fn execve_reads_only_prefix_not_whole_file() {
 }
 
 #[test]
-fn init_reads_prefix_and_only_disk_readback_is_whole_file() {
+fn init_reads_prefix_and_disk_root_has_no_whole_file_read() {
     let code = code_only(&read_src(INIT_RS));
     let wrapper = fn_body(
         &code,
@@ -186,25 +186,35 @@ fn init_reads_prefix_and_only_disk_readback_is_whole_file() {
         "主映像与 PT_INTERP 两个前缀读点必须同时存在"
     );
 
-    // 直根首启的 `/init` 回读是唯一例外: 它只判落盘完整性, 不进装载器.
-    let install = fn_body(
+    // 内核 boot 不安装/回读根: 已安装根只做存在性检查, 传入装载器走前缀读.
+    let installed = fn_body(
         &code,
         "fn load_init_from_egfs_root(init_path: &str) -> (i32, bool)",
     );
     assert_contains(
-        &install,
+        &installed,
+        "vfs_stat_safe(",
+        "已安装根必须先做存在性检查",
+    );
+    assert_contains(
+        &installed,
+        "load_init_elf_with_fallback(",
+        "已安装根必须交给同一 ELF 装载链",
+    );
+    assert_absent(
+        &installed,
         "read_file_kernel(",
-        "/init 完整性回读保留整文件 API",
+        "内核 boot 不再做 /init 完整性回读",
     );
     assert_eq!(
         count_needle(&code, "read_file_kernel("),
-        1,
-        "init.rs 只允许 EGFS 直根首启一处整文件回读"
+        0,
+        "init.rs 不得再出现整文件回读"
     );
     assert_eq!(
         count_needle(&code, "ELF_MAX_SIZE"),
-        1,
-        "ELF_MAX_SIZE 只允许出现在 /init 回读上限"
+        0,
+        "init.rs 不得再引用整文件回读上限"
     );
     assert_eq!(
         count_needle(&code, "read_file_to_vec("),

@@ -10,6 +10,7 @@ use crate::functions::fs::egfs::egfs_core::Egfs;
 use crate::functions::fs::egfs::egfs_data::{EgfsData, EgfsMode};
 use crate::functions::fs::egfs::kernel_device::KernelBlockDevice;
 use crate::functions::fs::egfs::portable::block::EgfsBlockDevice;
+use crate::functions::fs::egfs::portable::mem::MemBlockDevice;
 use crate::functions::fs::egfs::vdev::{EgfsVdevConfig, EgfsVdevState};
 use crate::functions::sync::irq_lock::IrqSpinLock as Mutex;
 use crate::functions::sync::once::OnceCell;
@@ -98,7 +99,22 @@ impl EgfsService {
     }
 
     /// 首次初始化: 探测并挂载磁盘 (磁盘模式) 或建立内存数据集, 幂等.
+    ///
+    /// 保留旧 auto-format 行为供显式初始化入口使用; 内核启动路径改用
+    /// [`EgfsService::init_existing_only`], 不在 boot 临界路径写入空盘.
     pub fn init(&self) {
+        self.init_with_policy(true);
+    }
+
+    /// 严格启动初始化: 只挂载已有有效 uberblock 的磁盘, 绝不格式化空盘.
+    ///
+    /// 所有已发现磁盘都无有效 uberblock 时保持磁盘原样, 回落内存模式;
+    /// 调用方 (boot) 随后因 `is_disk_mode()==false` 走 ramfs 救援/安装介质路径.
+    pub fn init_existing_only(&self) {
+        self.init_with_policy(false);
+    }
+
+    fn init_with_policy(&self, allow_format: bool) {
         // J-03 (2026-09-08, G-10 方案 C): init 幂等化 — 重复 init 不再重建 objset.
         // 原行为: 重复 init 经 setup_zil_datasets → EgfsObjSet::init 清空 objects,
         // 静默清空磁盘数据 (挂载重试/热插拔重建/FREG故障恢复场景灾难性).
@@ -141,8 +157,8 @@ impl EgfsService {
                 }
             }
 
-            if !mounted_any {
-                // Step 3: 格式化第一个磁盘 (全新 EGFS)
+            if !mounted_any && allow_format {
+                // 旧入口: 格式化第一个磁盘 (全新 EGFS)
                 crate::slog_warn!(
                     FS,
                     "[EGFS] No valid uberblock found, formatting first drive..."
@@ -164,15 +180,30 @@ impl EgfsService {
                 }
             }
 
-            // 恢复到 primary drive
-            self.disk_drive.store(discovered[0].0, Ordering::Release);
-            self.partition_start
-                .store(discovered[0].1, Ordering::Release);
-            crate::slog_info!(
-                FS,
-                "[EGFS] Initialized: pool=edgine-pool (disk, {} drive(s))",
-                discovered.len()
-            );
+            if !mounted_any && !allow_format {
+                // 严格模式: 空盘/未安装盘不写入, 不注册为 vdev, 回落内存模式
+                crate::slog_warn!(
+                    FS,
+                    "[EGFS] No valid uberblock on {} disk(s); leaving disks untouched (installer required)",
+                    discovered.len()
+                );
+                core.spa.disk_present.store(false, Ordering::Release);
+                core.mode.store(EgfsMode::Memory as u8, Ordering::Release);
+                core.spa.add_vdev_with_device(
+                    EgfsVdevConfig::new_disk(0, "memory", 12),
+                    Arc::new(MemBlockDevice::new(0)),
+                );
+            } else {
+                // 恢复到 primary drive
+                self.disk_drive.store(discovered[0].0, Ordering::Release);
+                self.partition_start
+                    .store(discovered[0].1, Ordering::Release);
+                crate::slog_info!(
+                    FS,
+                    "[EGFS] Initialized: pool=edgine-pool (disk, {} drive(s))",
+                    discovered.len()
+                );
+            }
         } else {
             crate::slog_info!(FS, "[EGFS] No disk, running in memory mode");
             core.spa.add_vdev_with_device(
@@ -194,7 +225,7 @@ impl EgfsService {
         if !core.is_disk_mode() {
             core.mode.store(EgfsMode::Memory as u8, Ordering::Release);
         }
-        if !has_any_disk {
+        if !core.is_disk_mode() {
             crate::slog_info!(FS, "[EGFS] Initialized: pool=edgine-pool (memory)");
         }
 

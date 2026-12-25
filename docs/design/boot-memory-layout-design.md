@@ -61,10 +61,10 @@ Linux 的 initrd 由 bootloader 放在 `initrd_addr_max` 以下，内核只 `mem
 
 Linux 的 swap 是运行时 `swapon` 的块设备/swapfile，root 由 initramfs 的 `/init` mount 后 `switch_root`；内核不在 boot 时预留连续物理 swap 区，也不负责把整份 cpio 安装进磁盘根。
 
-EG 的磁盘根拓扑已按“已安装 EGFS 直接作 `/`”收口：有盘正常启动时 [boot.rs](../../src/kernel/boot.rs) 直接把 EGFS 挂到 `/`，ramfs/initramfs 仅保留给无盘 memory mode、安装器或救援介质；空盘首启仍由内核 [init.rs](../../src/kernel/functions/init.rs) 的 `load_init_from_egfs_root` 把 boot-module cpio 只解包一次到 EGFS 根并 `sync`+回读 `/init`，已安装盘二启按 `/init` 存在跳过安装；旧 `install_disk_root`、`/disk` 双根与开机期用户态 `switch_root` 均已退役。`SwapArea::init` 仍在 boot 时 `find_contig_range` 预留 16 MB，内核侧空盘首启安装也仍属于 boot 编排。长期应改为：
+EG 的磁盘根拓扑已按“已安装 EGFS 直接作 `/`”收口：有盘正常启动时 [boot.rs](../../src/kernel/boot.rs) 调用 `EgfsService::init_existing_only()`，仅在磁盘已有有效 uberblock 时把 EGFS 直接挂到 `/`，随后 [init.rs](../../src/kernel/functions/init.rs) 检查 `/init` 存在后直接装载；空盘/无有效 uberblock 时只打印 `[EGFS] No valid uberblock on <N> disk(s); leaving disks untouched (installer required)`，不格式化、不安装、不写盘，并以 `EGFS: running in memory mode (no valid installed root; disks untouched)` 回落 ramfs 救援/安装介质引导根。内核不再在 boot 临界路径解包或回读安装磁盘根，空盘首次安装已移到用户态安装器/安装介质流程；旧 `install_disk_root`、`/disk` 双根与开机期用户态 `switch_root` 均已退役。`SwapArea::init` 仍在 boot 时 `find_contig_range` 预留 16 MB，swap 运行时化仍属于 boot 编排待改项。长期剩余目标：
 
 - swap 存储由块设备/文件后端提供，`swapon` 在 root 就绪后执行；
-- 空盘首次安装移到安装器/用户态流程，内核 boot 只保留“已安装根直接启动”和“无盘/安装介质 ramfs 救援”两条路径，不与 PMM 布局共用同一临界路径。
+- 保持内核 boot 只保留“已安装根直接启动”和“无盘/安装介质/空盘 ramfs 救援”两类路径，不再把安装写盘放回 boot 临界路径。
 
 ### 8. 失败必须显式
 
@@ -79,7 +79,7 @@ seL4 / xv6 也使用固定链接地址，但它们把映像大小变成**构建�
 - seL4 的 `ki_end` 与平台配置绑定，image 超限是构建/平台错误；
 - xv6 只有 `end` 到 `PHYSTOP` 的 freelist，没有 initrd/swap 这类第二个 boot 对象。
 
-EG 现在同时有固定 LMA、内核侧 initrd 搬移、boot 时连续 swap、内核侧磁盘根安装，四者叠加才让 4 KiB 成为正确性问题。长期方案不是“把固定布局做得更宽”，而是把其中三者移出 boot 布局。
+EG 现在同时有固定 LMA、内核侧 initrd 搬移、boot 时连续 swap；内核侧磁盘根安装已移出 boot 临界路径。长期方案不是“把固定布局做得更宽”，而是继续把 initrd/swap 相关对象移出 boot 布局。
 
 ## 阶段
 
@@ -87,7 +87,7 @@ EG 现在同时有固定 LMA、内核侧 initrd 搬移、boot 时连续 swap、�
 2. **L1**：PMM 早期分配只从固件 usable 区间取页；元数据 bottom-up，initrd/swap top-down。
 3. **L2**：x86_64/aarch64 可重定位内核与运行时物理基址。
 4. **L3**：KASLR（物理/虚拟偏移），带负控制与布局扫描。
-5. **L4**：swap 运行时化、磁盘根安装移到用户态。
+5. **L4**：swap 运行时化；磁盘根安装移到用户态（内核 boot 空盘不写盘 + ramfs 救援已完成，已安装盘直根两启的真 QEMU 验证待受控环境用安装器产出的镜像补跑）。
 6. **L5**：CI 布局扫描（+0/4/8/16/32 KiB padding）与 boot memmap 断言。
 
 ## 开放议题

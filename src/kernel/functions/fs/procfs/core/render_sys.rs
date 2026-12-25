@@ -486,7 +486,7 @@ impl ProcfsData {
         // 必须按当前进程根前缀归一到视图路径 (`/proc`). 先取根再取挂载表:
         // 两者不嵌套持锁, 且切根后不会把旧根路径泄露给用户.
         let root = VFS_MANAGER.current_root_string();
-        let mounts = VFS_MANAGER.mounts.lock();
+        let mounts = VFS_MANAGER.current_mounts();
         Self::render_mounts(&mounts[..], &root, buf)
     }
 

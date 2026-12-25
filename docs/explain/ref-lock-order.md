@@ -56,6 +56,8 @@
   TIMER_MANAGER
 
 层级 11: VFS / FS（文件系统）
+  VFS_MANAGER.mount_tables（挂载表锁；调用方先以层级 9 的 namespaces 短锁读出
+  namespace id 后释放, 再取本锁, 两锁不嵌套）,
   DCACHE, ICACHE, RAMFS_DATA（文件系统特定锁的代表条目；EGFS / devfs 走各自对象锁）,
   EXT2_FS（ext2 全局挂载/元数据锁；与 RAMFS_DATA 同层）,
   EXFAT_FS（exFAT 全局挂载/元数据锁；与 RAMFS_DATA 同层）,

@@ -87,18 +87,28 @@ fn devfs_inherits_default() {
     );
 }
 
+/// 取 `VfsManager::sync_mounted_filesystems` 的方法体 (vfs_sync 的实际实现).
+fn sync_helper_body() -> String {
+    let src = read_src("src/kernel/functions/fs/vfs_manager.rs");
+    let marker = "pub fn sync_mounted_filesystems(&self) -> i32 {";
+    let start = src.find(marker).expect("sync_mounted_filesystems not found");
+    let next_fn = src[start + marker.len()..]
+        .find("\n    /// ")
+        .map_or(src.len(), |o| start + marker.len() + o);
+    src[start..next_fn].to_string()
+}
+
 #[test]
 fn vfs_sync_uses_trait_dispatch() {
-    // 阶段 4b: vfs_sync 已随 VFS 完整下沉迁至 functions/fs/vfs_mount.rs
+    // 阶段 4b: vfs_sync 委托 VfsManager::sync_mounted_filesystems; 该 helper
+    // 遍历所有挂载命名空间的挂载表并按 trait object 分发 fs_sync.
     let src = read_src("src/kernel/functions/fs/vfs_mount.rs");
     let marker = "pub fn vfs_sync() -> i32 {";
     let start = src.find(marker).expect("vfs_sync not found");
-    // 找下一个 `pub extern "C" fn` 之前的范围 (4b 后已无 #[no_mangle])
     let next_fn = src[start..]
         .find("\npub extern \"C\" fn ")
         .map_or(src.len(), |o| start + o);
     let body = &src[start..next_fn];
-    // 必须 NOT 调 egfs_sync_internal(). 排除注释行
     let code_lines: Vec<&str> = body
         .lines()
         .filter(|l| !l.trim_start().starts_with("//"))
@@ -109,53 +119,45 @@ fn vfs_sync_uses_trait_dispatch() {
         "P3-I-18: vfs_sync 不应再直调 egfs_sync_internal (允许注释提及历史)"
     );
     assert!(
-        body.contains("VFS_MANAGER.mounts.lock()"),
-        "P3-I-18: vfs_sync 必须 mount 表加锁遍历"
+        code_body.contains("VFS_MANAGER.sync_mounted_filesystems()"),
+        "P3-I-18: vfs_sync 必须委托 VfsManager 同步 helper"
+    );
+
+    let helper = sync_helper_body();
+    assert!(
+        helper.contains("self.mount_tables.lock()"),
+        "P3-I-18: 同步 helper 必须锁挂载命名空间表遍历"
     );
     assert!(
-        body.contains("VFS_MAX_MOUNTS"),
-        "P3-I-18: vfs_sync 必须按 VFS_MAX_MOUNTS 遍历"
+        helper.contains("VFS_MAX_MOUNTS"),
+        "P3-I-18: 同步 helper 必须按 VFS_MAX_MOUNTS 遍历"
     );
     assert!(
-        body.contains("fs.fs_sync()"),
-        "P3-I-18: vfs_sync 必须通过 trait 的 fs_sync 分发 (E6-4 模式)"
+        helper.contains("fs.fs_sync()"),
+        "P3-I-18: 同步 helper 必须通过 trait 的 fs_sync 分发 (E6-4 模式)"
     );
     assert!(
-        body.contains("m.get_fs()"),
-        "P3-I-18: vfs_sync 必须从 mount 取 trait object"
+        helper.contains("mount.get_fs()"),
+        "P3-I-18: 同步 helper 必须从 mount 取 trait object"
     );
 }
 
 #[test]
 fn vfs_sync_continues_on_error() {
-    // 阶段 4b: vfs_sync 已随 VFS 完整下沉迁至 functions/fs/vfs_mount.rs
-    let src = read_src("src/kernel/functions/fs/vfs_mount.rs");
-    let marker = "pub fn vfs_sync() -> i32 {";
-    let start = src.find(marker).expect("vfs_sync not found");
-    let next_fn = src[start..]
-        .find("\npub extern \"C\" fn ")
-        .map_or(src.len(), |o| start + o);
-    let body = &src[start..next_fn];
     // 单个 FS 失败不应该 return, 而应继续遍历. 检查 `last_err` 变量存在
+    let helper = sync_helper_body();
     assert!(
-        body.contains("last_err"),
+        helper.contains("last_err"),
         "P3-I-18: vfs_sync 须有 last_err 累积, 单 FS 失败不中断"
     );
 }
 
 #[test]
 fn no_naked_match_fs_type_in_vfs_sync() {
-    // 阶段 4b: vfs_sync 已随 VFS 完整下沉迁至 functions/fs/vfs_mount.rs
-    let src = read_src("src/kernel/functions/fs/vfs_mount.rs");
-    let marker = "pub fn vfs_sync() -> i32 {";
-    let start = src.find(marker).expect("vfs_sync not found");
-    let next_fn = src[start..]
-        .find("\npub extern \"C\" fn ")
-        .map_or(src.len(), |o| start + o);
-    let body = &src[start..next_fn];
     // 验证: 没有 match FsType / match fs_type 这类写死分支
+    let helper = sync_helper_body();
     assert!(
-        !body.contains("match fs_type") && !body.contains("match FsType::"),
+        !helper.contains("match fs_type") && !helper.contains("match FsType::"),
         "P3-I-18: vfs_sync 内部不应再 match fs_type (应走 trait object)"
     );
 }

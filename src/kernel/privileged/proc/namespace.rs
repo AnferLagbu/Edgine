@@ -368,8 +368,10 @@ impl PidNamespace {
 /// Mount Namespace — 文件系统挂载点隔离
 #[derive(Debug)]
 pub struct MountNamespace {
-    /// 命名空间全局 ID
+    /// 命名空间全局 ID (初始命名空间固定为 0, 与 VFS 初始挂载表对应)
     pub id: u64,
+    /// 父挂载命名空间 ID (初始命名空间为 0; 新建命名空间记录派生来源)
+    pub parent_id: u64,
     /// 挂载点数量
     pub mount_count: AtomicU32,
     /// 根文件系统路径
@@ -383,11 +385,15 @@ impl Default for MountNamespace {
 }
 
 impl MountNamespace {
-    /// 创建新的 Mount namespace (根路径为 `/`, 挂载计数 0)
+    /// 创建初始 Mount namespace (固定 id 0, 根路径 `/`, 挂载计数 0)
+    ///
+    /// 初始命名空间在进程间共享 (fork 默认 `Arc::clone`); 需要隔离时由
+    /// [`MountNamespace::new_from`] 派生新 id.
     #[must_use]
     pub fn new() -> Self {
         Self {
-            id: alloc_ns_id(),
+            id: 0,
+            parent_id: 0,
             mount_count: AtomicU32::new(0),
             root: IrqSpinLock::new(alloc::string::String::from("/")),
         }
@@ -398,10 +404,14 @@ impl MountNamespace {
         Arc::clone(parent)
     }
 
-    /// 创建独立的新 Mount namespace (复制父挂载计数与根路径)
+    /// 创建独立的子 Mount namespace (新 ID, 记录父 ID, 复制父挂载计数与根路径)
+    ///
+    /// VFS 挂载表由 `functions::proc` 在 unshare/clone(CLONE_NEWNS) 成功后按
+    /// `(父 ID, 子 ID)` 克隆; 本函数只负责 namespace 机制的 ID/元数据.
     pub fn new_from(parent: &Arc<Self>) -> Arc<Self> {
         let new = Self {
             id: alloc_ns_id(),
+            parent_id: parent.id,
             mount_count: AtomicU32::new(parent.mount_count.load(Ordering::SeqCst)),
             root: IrqSpinLock::new(parent.root.lock().clone()),
         };

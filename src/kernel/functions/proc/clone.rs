@@ -329,15 +329,27 @@ fn clone_fork_path(
     // D1: CLONE_NEW* — 为子进程创建新 namespace
     let new_ns_flags = flags & crate::privileged::proc::namespace::CLONE_NEW_ALL;
     if new_ns_flags != 0 {
-        let _ = api::process_with_mut(child_pid, |p| {
-            let parent_ns = {
+        let mount_pair = api::process_with_mut(child_pid, |p| {
+            let (old_mount_id, parent_ns) = {
                 // 子进程已通过 fork 继承了父进程的 namespace
                 // 现在根据 CLONE_NEW* 创建新实例
                 let current_ns = p.namespaces.lock();
-                crate::privileged::proc::NamespaceSet::clone_from(&current_ns, new_ns_flags)
+                (
+                    current_ns.mount.id,
+                    crate::privileged::proc::NamespaceSet::clone_from(&current_ns, new_ns_flags),
+                )
             };
+            let new_mount_id = parent_ns.mount.id;
             *p.namespaces.lock() = parent_ns;
+            (old_mount_id, new_mount_id)
         });
+        // VFS 挂载表在进程表锁外克隆: 子表复制父表当前全部挂载点.
+        if let Some((parent_mount_id, child_mount_id)) = mount_pair
+            && parent_mount_id != child_mount_id
+        {
+            crate::functions::fs::vfs_manager::VFS_MANAGER
+                .clone_mount_namespace(parent_mount_id, child_mount_id);
+        }
     }
 
     i64::from(child_pid)

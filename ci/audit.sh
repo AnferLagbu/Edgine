@@ -1328,12 +1328,14 @@ if [ "$MODE" = "full" ]; then
             skip_leg "uefi_native" "$UEFI_NATIVE_PROBE"
         fi
 
-        # P1 生产 /dev 带盘腿 (x86_64): scripts/x86_64_ahci_qd_boot_test.sh devmnt.
-        # 前面所有 x86 启动腿都**不带盘**, 而生产 init 的 /dev 挂载发生在根布局就绪之后;
-        # 挂载点登记/解析按真实路径做, 只有带盘直根才暴露"挂载成功却不可见"这类缺陷.
-        # 本腿用出货默认镜像 (不切诊断 feature) 跑空盘首启 + 同盘二启, 判据:
-        # 首启 FORMAT Complete + EGFS mounted at / (disk) + EGFS root installed + [DEVMNT] PASS;
-        # 二启 Valid uberblock found + EGFS root present (skip install) + 同上 PASS; 两启 panic / FAIL 硬零.
+        # P1 空盘不写盘救援 + 生产 /dev 腿 (x86_64): scripts/x86_64_ahci_qd_boot_test.sh devmnt.
+        # 内核 boot 已把空盘格式化/安装移出临界路径: 空盘只报 No valid uberblock、
+        # 保持盘内容不变并回落 ramfs 救援环境. 本腿用出货默认镜像 (不切诊断 feature)
+        # 跑空盘首启 + 同盘二启, 判据:
+        # 两启磁盘未变 (SHA-256) + disks untouched + memory mode (no valid installed root)
+        # + ramfs 挂载 + [MSYNC]/[DEVMNT]/[PROCFS] PASS; 格式化/安装/直根挂载行与 panic / FAIL 硬零.
+        # 已安装 EGFS 盘直根启动由用户态安装器产出的镜像单独验证; 诊断腿(ncq/wake/bench)
+        # 需通过 AHCI_QD_INSTALLED_IMG 提供该已安装盘.
         # 脚本自带 devmnt 模式 (看到判据行即结束 QEMU), 单次约 10s.
         X86_DEVMNT_EVIDENCE="$EVIDENCE_DIR/audit_x86_64_disk_devmnt.log"
         set +e
@@ -1344,18 +1346,18 @@ if [ "$MODE" = "full" ]; then
         printf '%s\n' "$X86_DEVMNT_OUT" | tail -6
         printf '   全量输出: %s\n' "$X86_DEVMNT_EVIDENCE"
         if [ "$X86_DEVMNT_RC" -eq 0 ]; then
-            ok "x86_64 带盘切根 + 生产 /dev 挂载真跑腿: 两启判据全符合 (P1)"
+            ok "x86_64 空盘不写盘救援 + 生产 /dev 挂载真跑腿: 两启判据全符合 (P1)"
         else
-            err "x86_64 带盘切根 + 生产 /dev 挂载真跑腿失败 (exit=$X86_DEVMNT_RC, 全量输出见 $X86_DEVMNT_EVIDENCE)"
+            err "x86_64 空盘不写盘救援 + 生产 /dev 挂载真跑腿失败 (exit=$X86_DEVMNT_RC, 全量输出见 $X86_DEVMNT_EVIDENCE)"
         fi
 
-        # D5-b: aarch64 EGFS 磁盘挂载真跑腿 (专项脚本 scripts/aarch64_egfs_disk_boot_test.sh).
-        # 既有启动腿一律**不带盘**, 故全绿证不了磁盘挂载成立 —— D5 的三处修复 (virtio-blk
-        # legacy 初始化序 / 挂载调用处 NUL 终止 / 去 x86-only 门控) 只在带盘真启动下暴露.
-        # 拓扑 (EGFS 直接根): 有盘时 EGFS 直接挂 /, ramfs/initramfs 只留给无盘或安装介质.
-        # 三相判据: 空盘首启 (注册 1 块 + 自格式化 + 挂 / + 单次解包 + 回读 /init + EL0,
-        # 请求超时与挂载失败硬零) + 同盘二启 (/ 仍直接挂盘且跳过安装, 不得重新格式化/解包
-        # ⇒ uberblock 与已安装根真落盘) + 无盘负控制 (memory mode + ramfs 挂载在, 直根行硬零).
+        # D5-b: aarch64 EGFS 空盘边界真跑腿 (专项脚本 scripts/aarch64_egfs_disk_boot_test.sh).
+        # 内核 boot 不再对空盘格式化/安装: 有盘但无有效 uberblock 时只打印 disks untouched
+        # 并以 memory mode 回落 ramfs 救援/安装介质环境. 已安装 EGFS 盘直根启动需用户态
+        # 安装器写出的盘镜像, 属受控环境单独验证.
+        # 三相判据: 空盘首启 (注册 1 块 + 不写盘 + ramfs 挂载 + 单次解包 + MSYNC/DEVMNT/
+        # PROCFS/EL0, 格式化/安装/直根挂载/超时/挂载失败硬零) + 同盘二启 (同判据且 SHA-256
+        # 仍未变, 证明内核未写盘) + 无盘负控制 (memory mode + ramfs 挂载在, 直根行硬零).
         # 排在本步骤最后: 本腿构建 aarch64 出货默认镜像, 不切 feature, 无需尾部复原.
         EGFS_DISK_EVIDENCE="$EVIDENCE_DIR/audit_aarch64_egfs_disk_boot.log"
         set +e
@@ -1366,9 +1368,9 @@ if [ "$MODE" = "full" ]; then
         printf '%s\n' "$EGFS_DISK_OUT" | tail -8
         printf '   全量输出: %s\n' "$EGFS_DISK_EVIDENCE"
         if [ "$EGFS_DISK_RC" -eq 0 ]; then
-            ok "aarch64 EGFS 磁盘挂载真跑腿: 三相判据全符合 (D5)"
+            ok "aarch64 EGFS 空盘边界真跑腿: 三相判据全符合 (D5)"
         else
-            err "aarch64 EGFS 磁盘挂载真跑腿失败 (exit=$EGFS_DISK_RC, 全量输出见 $EGFS_DISK_EVIDENCE)"
+            err "aarch64 EGFS 空盘边界真跑腿失败 (exit=$EGFS_DISK_RC, 全量输出见 $EGFS_DISK_EVIDENCE)"
         fi
 
         # R3: reboot 双路径真重启腿 (专项脚本 scripts/qemu_reboot_test.sh).

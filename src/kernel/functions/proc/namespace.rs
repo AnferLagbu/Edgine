@@ -31,8 +31,22 @@ use crate::privileged::syscall::Errno;
 pub fn unshare_syscall(flags: u64) -> i64 {
     let pid = process_get_current_pid();
 
-    match process_with_mut(pid, |p| p.namespaces.lock().unshare(flags)) {
-        Some(Ok(())) => 0,
+    let outcome = process_with_mut(pid, |p| {
+        let mut namespaces = p.namespaces.lock();
+        let old_mount_id = namespaces.mount.id;
+        match namespaces.unshare(flags) {
+            Ok(()) => Ok((old_mount_id, namespaces.mount.id)),
+            Err(e) => Err(e),
+        }
+    });
+    match outcome {
+        Some(Ok((old_mount_id, new_mount_id))) => {
+            if old_mount_id != new_mount_id {
+                crate::functions::fs::vfs_manager::VFS_MANAGER
+                    .clone_mount_namespace(old_mount_id, new_mount_id);
+            }
+            0
+        }
         Some(Err(e)) => e.as_ret(),
         None => Errno::Esrch.as_ret(),
     }
@@ -69,10 +83,23 @@ pub fn setns_syscall(ns_type: u64, target_ns_id: u64) -> i64 {
 
     let pid = process_get_current_pid();
 
-    match process_with_mut(pid, |p| {
-        p.namespaces.lock().setns_by_type(ns_t, target_ns_id)
-    }) {
-        Some(Ok(())) => 0,
+    let outcome = process_with_mut(pid, |p| {
+        let mut namespaces = p.namespaces.lock();
+        let result = namespaces.setns_by_type(ns_t, target_ns_id);
+        let mount_ids = (namespaces.mount.id, namespaces.mount.parent_id);
+        match result {
+            Ok(()) => Ok(mount_ids),
+            Err(e) => Err(e),
+        }
+    });
+    match outcome {
+        Some(Ok((mount_id, parent_id))) => {
+            if ns_t == NsType::Mount {
+                crate::functions::fs::vfs_manager::VFS_MANAGER
+                    .ensure_mount_namespace(mount_id, parent_id);
+            }
+            0
+        }
         Some(Err(e)) => e.as_ret(),
         None => Errno::Esrch.as_ret(),
     }

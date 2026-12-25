@@ -1,6 +1,6 @@
 # EGFS 直接根与启动拓扑根治
 
-> 当前情况：审计核对 D5-e「引导根恒为 ramfs、EGFS 仅挂 `/disk`、首启二次解压、`pivot_root` 不搬 `put_old`、切根后不 `exec` 磁盘根 `/init`」后，按用户裁定从根因收口：有盘时 EGFS 直接作为 `/` 启动，ramfs/initramfs 只留给空盘首启之外的安装介质/无盘/救援场景；同时补完 `pivot_root` 的 `put_old` 搬移语义并退役用户态开机 `switch_root` 探针。
+> 当前情况：审计核对 D5-e「引导根恒为 ramfs、EGFS 仅挂 `/disk`、首启二次解压、`pivot_root` 不搬 `put_old`、切根后不 `exec` 磁盘根 `/init`」后，按用户裁定从根因收口：有盘时 EGFS 直接作为 `/` 启动，ramfs/initramfs 只留给安装介质/无盘/救援场景；同时补完 `pivot_root` 的 `put_old` 搬移语义、退役用户态开机 `switch_root` 探针，并补齐 per-process mount namespace 与「空盘首次安装移出 boot 临界路径」两项遗留边界。
 
 ## 工程计划 DIR-ROOT: EGFS 直接根启动
 
@@ -10,7 +10,7 @@
   - 描述：旧方案在任何带盘启动中都先以 ramfs 为引导根，再把 EGFS 挂 `/disk`；内核把同一份 cpio 二次安装到磁盘根，用户态 init 再 `pivot_root("/disk", "/disk/oldroot")` 切视图根。该方案带来：`/` 与 `/disk` 双根并存、首启 cpio 解压两次、`pivot_root` 未按 Linux `put_old` 语义搬移旧根、`switch_root_probe` 只改视图根前缀却不 `exec` 磁盘根 `/init`。
   - 方案：把「已安装 EGFS 直接作 `/`」定为唯一正常磁盘启动路径，删除 `/disk` 双树与旧内核安装函数；`pivot_root` 系统调用仍保留且按 `move_mount` 真搬旧根到 `put_old`，但开机不再依赖它切根。
   - 状态：[X]
-  - 详情：`src/kernel/boot.rs` 的 `boot_rootfs_and_probes()` 在 `is_disk_mode()` 时直接 `vfs_mount_safe("/", "egfs")`；`src/kernel/functions/init.rs` 的 `launch_first_user_process()` 以 `vfs_is_mount_point_safe("/")` 分流——已挂根按 `/init` 是否存在幂等跳过或仅解包一次到 `/` 并 `vfs_sync()` 后回读 `/init`；无盘/`egfs.memory=1` 继续 ramfs 解包。`VfsManager::move_mount` 与 `vfs_is_mount_point_safe` 落地，旧 `install_disk_root` / `switch_root_probe` 删除。
+  - 详情：`src/kernel/boot.rs` 的 `boot_rootfs_and_probes()` 在 `is_disk_mode()` 时直接 `vfs_mount_safe("/", "egfs")`；`src/kernel/functions/init.rs` 的 `launch_first_user_process()` 以 `vfs_is_mount_point_safe("/")` 分流——已挂根检查 `/init` 存在后直接装载；无盘/`egfs.memory=1` 继续 ramfs 解包。`VfsManager::move_mount` 与 `vfs_is_mount_point_safe` 落地，旧 `install_disk_root` / `switch_root_probe` 删除。后续已按遗留边界收口把空盘首次安装彻底移出内核 boot：`boot.rs` 改走 `init_existing_only()`，无有效 uberblock 时保持磁盘不动并回落 ramfs 救援，不再在 `load_init_from_egfs_root` 解包或回读安装。
 
 ### 实施条目
 
@@ -41,14 +41,16 @@
 ### 非目标与遗留边界
 
 - **per-process mount namespace**
-  - 描述：`pivot_root` 仍是全局视图根语义，没有 per-process mount namespace；本轮只按要求修 `put_old` 搬移与退役开机切根依赖。
-  - 方案：若后续需要容器式独立视图根，再单独立项 mount namespace。
-  - 状态：[ ]
+  - 描述：`pivot_root` 曾是全局视图根语义，没有 per-process mount namespace；本轮按要求补齐按进程隔离挂载表，并继续保留 `put_old` 搬移与退役开机切根依赖。
+  - 方案：`MountNamespace` 初始 id=0 并记录 `parent_id`；`VfsManager` 以 `mount_tables` 按 mount namespace 分表，`unshare(CLONE_NEWNS)`/`setns`/`clone` 分别 clone/ensure 挂载表；`sync_mounted_filesystems` 遍历全部命名空间并按 `FileSystem` 指针去重同步。
+  - 状态：[X]
+  - 详情：改动落在 `src/kernel/functions/fs/vfs_manager.rs`、`src/kernel/privileged/proc/namespace.rs`、`src/kernel/privileged/proc/proc_ops.rs`、`src/kernel/functions/proc/{namespace,clone}.rs` 及 VFS/EGFS handler 适配点；新增 `host-tests/tests/mount_namespace_isolation_test.rs`（3 例）通过。已知边界：`mount_idx` 仍是当前命名空间挂载表槽位，跨 `setns` 的 fd 解析仍按当前进程命名空间表，未做 inode 级超级块绑定。
 
 - **安装器 v2 与空盘内核安装分工**
-  - 描述：正常安装器路径由用户态 `src/user/install` 写目标盘；内核 `load_init_from_egfs_root` 仍保留空盘首启自安装，作为旧引导介质/测试空盘的兜底。
-  - 方案：长期按 [boot-memory-layout-design.md](../design/boot-memory-layout-design.md) §7 把空盘首次安装完全移出 boot 临界路径。
-  - 状态：[ ]
+  - 描述：正常安装器路径由用户态 `src/user/install` 写目标盘；内核 boot 不再对空盘格式化或安装，仅在存在有效 uberblock 时挂载已安装 EGFS 根，否则保持磁盘不动并回落 ramfs 救援/安装介质环境。
+  - 方案：`EgfsService` 拆分 `init()`（旧 auto-format 语义）与 `init_existing_only()`（严格启动入口）；`boot.rs` 改调严格入口；`init.rs::load_init_from_egfs_root` 仅检查 `/init` 是否存在，缺失时返回失败并提示运行安装器，不再解包 cpio/vfs_sync/整文件回读。
+  - 状态：[X]
+  - 详情：新增 `host-tests/tests/direct_root_strict_boot_contract_test.rs`（4 例）与 `ci_x86_64_ahci_qd_leg_test.rs`（3 例），并同步 `ci_aarch64_egfs_disk_leg_test.rs`（9 例）与 `elf_no_whole_file_read_test.rs`；`scripts/aarch64_egfs_disk_boot_test.sh`、`scripts/x86_64_ahci_qd_boot_test.sh devmnt` 临时改为空盘不写盘 + ramfs 救援判据（含 SHA-256 未变与格式化/安装标记硬零），诊断腿改为需 `AHCI_QD_INSTALLED_IMG` 提供已安装盘；`ci/audit.sh` 注释/错误串同步。上述宿主测试随 `make test-host` 自动纳入临时 CI。空盘首次安装已完全移出内核 boot 临界路径；已安装盘直根两启的真 QEMU 验证需用户态安装器产出的盘镜像，由受控环境单独执行。
 
 ### 关联
 

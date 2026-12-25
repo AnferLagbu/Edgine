@@ -184,10 +184,10 @@ pub struct Vma {
     /// 文件映射: 创建该 VMA 的 pwm (用于 #PF 时 `vfs_pread_inode` 权限校验).
     /// 匿名/堆/栈/设备/保护 VMA 始终为 0.
     pub file_pwm: u64,
-    /// 文件映射: 挂载点在 `VFS_MANAGER.mounts` 中的索引. None = 匿名 VMA
+    /// 文件映射: 挂载点在当前进程挂载命名空间挂载表中的索引. None = 匿名 VMA
     /// 或未注册挂载 (退到根). #PF miss 时由 `page_fault` 读此字段
-    /// 查 `VFS_MANAGER.mounts` `[idx].fs` trait object, 调对应 `FileSystem` 的
-    /// `fs_pread_inode` 完成 mmap prewarm. 用 usize 而非 &str 避免
+    /// 经挂载表解析对应 `FileSystem` 的 `fs_pread_inode` 完成 mmap prewarm.
+    /// 用 usize 而非 &str 避免
     /// 'static 借用 / 静态 buffer 泄漏的复杂度.
     pub mount_idx: Option<usize>,
     /// 内核策略标志 (madvice/mlock/fork 行为). 与 `PageFlags` 解耦.
@@ -213,7 +213,7 @@ pub struct FileBackedVma {
     pub pwm: u64,
     /// 是否为 `MAP_SHARED` (true) 或 `MAP_PRIVATE` (false)
     pub shared: bool,
-    /// 挂载点在 `VFS_MANAGER.mounts` 中的索引
+    /// 挂载点在当前进程挂载命名空间挂载表中的索引
     pub mount_idx: Option<usize>,
 }
 

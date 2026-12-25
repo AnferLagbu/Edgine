@@ -1,22 +1,21 @@
 // SPDX-License-Identifier: MPL-2.0
-// D5 回归锁: aarch64 EGFS 磁盘直根真跑腿的**接线**契约.
+// 直根边界回归锁(临时 CI接入版): aarch64 EGFS 空盘真跑腿的接线契约.
 //
 // 背景:
-//   磁盘首启不再把引导根固定为 ramfs、EGFS 只挂 /disk, 而是把 EGFS 直接挂到 "/":
-//   空盘首启在 EGFS 根上只解包一次 boot-module cpio 并回读 /init; 已安装盘二启直接
-//   读盘上 /init 跳过安装, 不再有双根并存或二次解包. 无盘 memory mode / 安装器介质
-//   仍走 ramfs 引导根. 本文件把脚本判据与源码产出方钉在一起, 不重复真构建真启动.
+//   内核 boot 不再把空盘根格式化/安装; 空盘/无有效 uberblock 时只打印
+//   disks untouched 并回落 ramfs 救援/安装介质环境. 已安装盘直根启动仍需
+//   用户态安装器写出的盘镜像, 属受控环境单独验证.
 //
 // 验收 (八条, 缺一即红):
 //   1. 判据串与产出方同源 (改名即判据空转).
 //   2. 三相判据各有红分支, 硬零/精确计数判据经 `count_of` 取数 (非十进制即红).
-//   3. 持久化判据非恒真: 空白盘只新建一次, 相 2 复用同盘并禁格式化/重装/解包.
-//   4. 负控制: 相 3 摘盘后 memory mode 与 ramfs 挂载必须在, 直根行必须硬零.
+//   3. 空盘只新建一次, 两启复用同盘; SHA-256 前后一致证明内核未写盘.
+//   4. 负控制: 相 3 摘盘后 memory mode 与 ramfs 挂载必须在, 直根行硬零.
 //   5. 判据落在真启动产物上: boot-module 载体 + 串口日志 + 架构自检早于启动;
 //      x86_64 显式拒绝; 恰挂 1 块盘.
 //   6. `ci/audit.sh` full 档步骤 4 真调用本脚本, 失败走 `err`, 有独立取证日志.
-//   7. 空盘首启直根安装: boot.rs 在有盘分支直接把 egfs 挂 "/", init.rs 在已挂载根
-//      缺 /init 时只解包一次并回读 /init; 源码形状与三相判据同时锁住.
+//   7. 空盘不写盘边界: boot 走 init_existing_only, init 缺 /init 只报错不安装;
+//      脚本对格式化/安装/直根安装标记硬零.
 //   8. 用户态旧 switch_root_probe 已退役, 生产输出零旧标记; 终态等 DEVMNT/PROCFS.
 
 mod common;
@@ -32,10 +31,10 @@ const INIT: &str = "../src/kernel/functions/init.rs";
 const USER_INIT_COMMON: &str = "../src/user/init-common/src/lib.rs";
 const USER_INIT_TEST: &str = "../src/user/init-test/src/main.rs";
 
-const DISK_ROOT: &str = "EGFS mounted at / (disk)";
 const DISK_ROOT_PREFIX: &str = "EGFS mounted at /";
-const OLD_DISK_MOUNT: &str = "EGFS mounted at /disk";
 const ROOT_MEM: &str = "EGFS: running in memory mode (no disk)";
+const BLANK_MEM: &str = "EGFS: running in memory mode (no valid installed root; disks untouched)";
+const UNTOUCHED: &str = "leaving disks untouched (installer required)";
 const MOUNT_FAIL: &str = "EGFS mount failed";
 const FORMAT_DONE: &str = "[EGFS] FORMAT: Complete";
 const FORMAT_FIRST: &str = "formatting first drive";
@@ -43,10 +42,9 @@ const BLK_TIMEOUT: &str = "virtio-blk: 请求超时";
 const BLK_REGISTERED: &str = "virtio-blk: 1 device(s) registered";
 const EL0: &str = "Entering EL0";
 const DIRECT_BOOT: &str = "root is EGFS (direct boot), skip ramfs mount";
-const ROOT_PRESENT: &str = "EGFS root present (skip install)";
+const ROOT_PRESENT: &str = "EGFS root present";
 const ROOT_INSTALLED: &str = "EGFS root installed:";
-const ROOT_READBACK: &str = "/init read back";
-const ROOT_INCOMPLETE: &str = "EGFS root install incomplete";
+const ROOT_MISSING: &str = "EGFS root missing /init";
 const RAMFS_BOOT: &str = "ramfs mount result=0";
 const CPIO_BLOB: &str = "initramfs from boot module";
 const MSYNC_PASS: &str = "[MSYNC] PASS";
@@ -66,13 +64,14 @@ fn assert_before(hay: &str, a: &str, b: &str) {
     assert!(ia < ib, "{a:?} 必须出现在 {b:?} 之前");
 }
 
-/// 1. 判据串与产出方同源 (改名即双向脱钩, 判据空转).
 #[test]
 fn test_boot_markers_are_derived_from_kernel_producers() {
     let script = read(BOOT_SCRIPT);
     for (marker, producer, path) in [
-        (DISK_ROOT, LIB, "boot.rs"),
+        (DISK_ROOT_PREFIX, LIB, "boot.rs"),
         (ROOT_MEM, LIB, "boot.rs"),
+        (BLANK_MEM, LIB, "boot.rs"),
+        (UNTOUCHED, EGFS_SERVICE, "egfs_service.rs"),
         (MOUNT_FAIL, LIB, "boot.rs"),
         (FORMAT_DONE, EGFS_DATA, "egfs_data.rs"),
         (FORMAT_FIRST, EGFS_SERVICE, "egfs_service.rs"),
@@ -80,9 +79,7 @@ fn test_boot_markers_are_derived_from_kernel_producers() {
         (EL0, INIT, "init.rs"),
         (DIRECT_BOOT, INIT, "init.rs"),
         (ROOT_PRESENT, INIT, "init.rs"),
-        (ROOT_INSTALLED, INIT, "init.rs"),
-        (ROOT_READBACK, INIT, "init.rs"),
-        (ROOT_INCOMPLETE, INIT, "init.rs"),
+        (ROOT_MISSING, INIT, "init.rs"),
         (RAMFS_BOOT, INIT, "init.rs"),
         (CPIO_BLOB, INIT, "init.rs"),
         (MSYNC_PASS, USER_INIT_TEST, "init-test/main.rs"),
@@ -94,6 +91,8 @@ fn test_boot_markers_are_derived_from_kernel_producers() {
     ] {
         let producer_marker = if marker == RAMFS_BOOT {
             "ramfs mount result={}"
+        } else if marker == UNTOUCHED {
+            "leaving disks untouched (installer required)"
         } else {
             marker
         };
@@ -111,27 +110,30 @@ fn test_boot_markers_are_derived_from_kernel_producers() {
         "virtio/mod.rs 的注册打印模板漂移 ⇒ 脚本的设备发现判据空转"
     );
     assert!(script.contains(BLK_REGISTERED));
+    assert!(
+        script.contains(&format!("ROOT_INSTALLED='{ROOT_INSTALLED}'")),
+        "脚本缺少旧 root installed 标记的硬零常量"
+    );
 }
 
-/// 1b. 有盘直根挂 "/" 的两形态与无盘分支同在; 不得残留 /disk 挂载.
 #[test]
-fn test_disk_mount_is_direct_root_and_old_disk_mount_is_gone() {
+fn test_disk_boot_is_strict_no_write_rescue() {
     let lib = read(LIB);
     assert!(
-        lib.contains("EGFS mounted at / ({} drives)") && lib.contains(DISK_ROOT),
-        "boot.rs 的直根挂载打印只剩一种形态 ⇒ 本腿的单盘判据与真机读数会静默脱钩"
+        lib.contains("egfs.init_existing_only();"),
+        "boot.rs 必须走严格入口 init_existing_only"
     );
     assert!(
-        lib.contains("if n_drives > 1"),
-        "挂载形态的驱动数据判据被改 ⇒ 挂 1 块盘时不再走 (disk) 形态"
+        !lib.contains("egfs.init();"),
+        "boot.rs 不得调用旧 auto-format 入口 egfs.init()"
     );
     assert!(
-        lib.contains("vfs_mount_safe(\"/\", \"egfs\")"),
-        "boot.rs 未把 EGFS 直接挂到 / ⇒ 回到双根/切根旧拓扑"
+        lib.contains(BLANK_MEM),
+        "boot.rs 缺有盘无有效根的 memory mode 救援日志"
     );
     assert!(
-        !lib.contains(OLD_DISK_MOUNT) && !lib.contains("vfs_mount_safe(\"/disk\", \"egfs\")"),
-        "boot.rs 仍保留 /disk 挂载 ⇒ 双树拓扑残留"
+        !lib.contains("EGFS mounted at /disk") && !lib.contains("vfs_mount_safe(\"/disk\", \"egfs\")"),
+        "boot.rs 仍保留 /disk 双树拓扑"
     );
     assert!(
         read(INIT).contains("vfs_is_mount_point_safe(\"/\")"),
@@ -139,7 +141,6 @@ fn test_disk_mount_is_direct_root_and_old_disk_mount_is_gone() {
     );
 }
 
-/// 2. 三相判据各有红分支, 硬零/精确计数判据经 `count_of` 取数.
 #[test]
 fn test_every_judgement_has_a_red_branch() {
     let script = read(BOOT_SCRIPT);
@@ -150,7 +151,6 @@ fn test_every_judgement_has_a_red_branch() {
         "正/反/精确计数判据 helper 缺失 ⇒ 判据可能只打印不判红"
     );
     assert_before(&script, "need() {", "forbid() {");
-    assert!(script.contains("count_eq() {"), "缺精确计数判据 helper");
     assert!(
         script.contains("FAILED=$((FAILED + 1))") && script.contains("if [ \"$FAILED\" -ne 0 ]"),
         "失败计数未汇总到退出码 ⇒ 判红被吞"
@@ -161,17 +161,16 @@ fn test_every_judgement_has_a_red_branch() {
     );
     assert!(
         script.contains("grep -caF") && script.contains("grep -qaF"),
-        "日志含 NUL, 计数与匹配都必须带 -a (否则按二进制处理时读数为 0)"
+        "日志含 NUL, 计数与匹配都必须带 -a"
     );
     for needle in [
-        "$ROOT_DISK",
-        "$DIRECT_BOOT",
-        "[EGFS] FORMAT: Complete",
-        "formatting first drive",
-        "virtio-blk: 1 device(s) registered",
-        "$ROOT_INSTALLED",
-        "$ROOT_READBACK",
+        "$BLANK_NO_UBER",
+        "$BLANK_MEM",
+        "$RAMFS_BOOT",
+        "$MILESTONE",
         "$MSYNC_PASS",
+        "$DEVMNT_PASS",
+        "$PROCFS_PASS",
     ] {
         assert!(
             script.contains(&format!("need \"$P1_LOG\" \"{needle}\" ")),
@@ -180,35 +179,45 @@ fn test_every_judgement_has_a_red_branch() {
     }
     assert!(
         script.contains("count_eq \"$P1_LOG\" \"$CPIO_BLOB\" 1 "),
-        "相 1 未锁引导载体只解包一次 (D5 直根关键代价判据)"
+        "相 1 未锁救援载体恰解包一次"
+    );
+    for needle in [
+        "$FORMAT_FIRST",
+        "$FORMAT_DONE",
+        "$DIRECT_BOOT",
+        "$ROOT_PRESENT",
+        "$ROOT_INSTALLED",
+    ] {
+        assert!(
+            script.contains(&format!("forbid \"$P1_LOG\" \"{needle}\" ")),
+            "相 1 缺硬零判据 {needle:?}"
+        );
+    }
+    assert!(
+        script.contains("forbid \"$P1_LOG\" \"${DISK_ROOT_PREFIX} (disk)\" "),
+        "相 1 未禁 EGFS 直根挂载行"
     );
     assert!(
-        script.contains("MILESTONE='Entering EL0'")
-            && script.contains("need \"$P1_LOG\" \"$MILESTONE\" "),
-        "相 1 未判进 EL0 ⇒ 磁盘挂上但用户态没跑也算绿"
-    );
-    assert!(
-        script.contains("forbid \"$P1_LOG\" \"$RAMFS_BOOT\" "),
-        "相 1 未禁 ramfs 挂载 ⇒ 回归双根拓扑无锁"
+        script.contains("sha256sum") && script.contains("P1_SHA_BEFORE") && script.contains("P1_SHA_AFTER"),
+        "相 1 缺空白盘 SHA-256 未变判据"
     );
     assert!(
         script.contains(&format!("forbid \"$P1_LOG\" \"{BLK_TIMEOUT}\" ")),
-        "相 1 未禁 virtio-blk 超时 ⇒ D5-PR legacy 初始化序回归无锁"
+        "相 1 未禁 virtio-blk 超时"
     );
     assert!(
         script.contains(&format!("forbid \"$P1_LOG\" \"{MOUNT_FAIL}\" ")),
-        "相 1 未禁挂载失败 ⇒ NUL 终止 bug 回归无锁"
+        "相 1 未禁挂载失败"
     );
 }
 
-/// 3. 持久化判据非恒真: 空白盘只新建一次, 相 2 复用同盘并禁重新格式化/重装/解包.
 #[test]
-fn test_second_boot_reuses_the_same_disk() {
+fn test_two_boots_reuse_same_blank_disk_and_keep_it_untouched() {
     let script = read(BOOT_SCRIPT);
     assert_eq!(
         script.matches("dd if=/dev/zero of=\"$DISK\"").count(),
         1,
-        "空白盘新建必须恰一次 —— 相 2 前再重置盘会让持久化判据恒真"
+        "空白盘新建必须恰一次 —— 相 2 前再重置盘会让未写盘判据恒真"
     );
     assert_before(
         &script,
@@ -216,63 +225,61 @@ fn test_second_boot_reuses_the_same_disk() {
         "boot_once \"$P1_LOG\"",
     );
     assert_before(&script, "boot_once \"$P1_LOG\"", "boot_once \"$P2_LOG\"");
+    for needle in ["$BLANK_NO_UBER", "$BLANK_MEM", "$RAMFS_BOOT", "$MILESTONE"] {
+        assert!(
+            script.contains(&format!("need \"$P2_LOG\" \"{needle}\" ")),
+            "相 2 缺正向判据 {needle:?}"
+        );
+    }
     assert!(
-        script.contains("need \"$P2_LOG\" \"$ROOT_PRESENT\" "),
-        "相 2 未判盘上 /init 仍在并跳过安装"
+        script.contains("count_eq \"$P2_LOG\" \"$CPIO_BLOB\" 1 "),
+        "相 2 未锁救援载体恰解包一次"
     );
+    for needle in ["$FORMAT_FIRST", "$FORMAT_DONE", "$DIRECT_BOOT", "$ROOT_INSTALLED"] {
+        assert!(
+            script.contains(&format!("forbid \"$P2_LOG\" \"{needle}\" ")),
+            "相 2 缺硬零判据 {needle:?}"
+        );
+    }
     assert!(
-        script.contains("forbid \"$P2_LOG\" \"formatting first drive\" "),
-        "相 2 未禁重新格式化 ⇒ uberblock 写盘丢失与写盘成功读数一样"
-    );
-    assert!(
-        script.contains("forbid \"$P2_LOG\" \"$ROOT_INSTALLED\" "),
-        "相 2 未禁重装磁盘根 ⇒ 覆盖用户改动也全绿"
-    );
-    assert!(
-        script.contains("count_eq \"$P2_LOG\" \"$CPIO_BLOB\" 0 "),
-        "相 2 未锁引导载体解包次数为 0 ⇒ 二启重复解包无判据"
-    );
-    assert!(
-        script.contains("need \"$P2_LOG\" \"$ROOT_DISK\" "),
-        "相 2 未判 EGFS 仍直接挂到 /"
+        script.contains("P2_SHA_BEFORE") && script.contains("P2_SHA_AFTER"),
+        "相 2 缺空白盘 SHA-256 未变判据"
     );
 }
 
-/// 4. 负控制在: 相 3 摘盘后 memory mode 与 ramfs 挂载在, 直根行硬零.
 #[test]
 fn test_no_disk_negative_control_is_present() {
     let script = read(BOOT_SCRIPT);
     assert_before(&script, "boot_once \"$P2_LOG\"", "boot_once \"$P3_LOG\"");
     assert!(
         script.contains("boot_once \"$P3_LOG\" \"$PROCFS_PASS\"\n"),
-        "相 3 必须不带盘启动且等到 /proc 挂载终态 (追加盘参数即负控制失效)"
+        "相 3 必须不带盘启动且等到 /proc 挂载终态"
     );
     assert!(
         script.contains("need \"$P3_LOG\" \"EGFS: running in memory mode (no disk)\" "),
-        "相 3 未判 memory mode ⇒ 摘盘负控制不成立"
+        "相 3 未判 memory mode"
     );
     assert!(
         script.contains("need \"$P3_LOG\" \"$RAMFS_BOOT\" "),
-        "相 3 未判 ramfs 引导根挂上 ⇒ 无盘安装器介质路径无锁"
+        "相 3 未判 ramfs 引导根挂上"
     );
     assert!(
-        script.contains(&format!("forbid \"$P3_LOG\" \"{DISK_ROOT_PREFIX}\" ")),
-        "相 3 未禁直根挂载行 ⇒ 磁盘分支被无条件接管也能全绿"
+        script.contains("forbid \"$P3_LOG\" \"${DISK_ROOT_PREFIX} (disk)\" "),
+        "相 3 未禁直根挂载行"
     );
     assert!(
         script.contains("forbid \"$P3_LOG\" \"$ROOT_INSTALLED\" "),
-        "相 3 未禁磁盘根安装行 ⇒ 无盘却写根也全绿"
+        "相 3 未禁磁盘根安装行"
     );
 }
 
-/// 5. 判据落在真启动产物上; 架构自检早于启动; x86_64 显式拒绝; 恰挂 1 块盘.
 #[test]
 fn test_leg_runs_on_real_aarch64_boot_with_one_disk() {
     let script = read(BOOT_SCRIPT);
     assert!(
         script.contains("boot_module_build aarch64")
             && script.contains("boot_module_carrier_args aarch64"),
-        "D4 载体: 必须构建出货默认核并经 boot-module 交付 cpio (不嵌入内核)"
+        "D4 载体: 必须构建出货默认核并经 boot-module 交付 cpio"
     );
     assert!(
         script.contains("-serial \"file:$log\""),
@@ -285,8 +292,8 @@ fn test_leg_runs_on_real_aarch64_boot_with_one_disk() {
     );
     assert_before(&script, "x86_64)", "exit 1");
     assert!(
-        script.contains("本腿判据对象是 aarch64 EGFS 直根"),
-        "x86_64 必须显式拒绝 (红), 不能静默跳过 —— 静默跳过在 full 档读起来和通过一样"
+        script.contains("本腿判据对象是 aarch64 EGFS 空盘边界"),
+        "x86_64 必须显式拒绝 (红), 不能静默跳过"
     );
     assert_eq!(
         script
@@ -297,13 +304,12 @@ fn test_leg_runs_on_real_aarch64_boot_with_one_disk() {
     );
 }
 
-/// 6. full 档步骤 4 真调用本脚本, 失败即 err, 且有独立取证日志.
 #[test]
 fn test_audit_full_invokes_egfs_disk_leg_with_err_on_fail() {
     let audit = read(AUDIT_SCRIPT);
     assert!(
         audit.contains("scripts/aarch64_egfs_disk_boot_test.sh\" aarch64 2>&1"),
-        "ci/audit.sh 未真调用本腿脚本 (缺调用即本腿空转)"
+        "ci/audit.sh 未真调用本腿脚本"
     );
     assert_eq!(
         audit.matches("aarch64_egfs_disk_boot_test.sh").count(),
@@ -316,65 +322,62 @@ fn test_audit_full_invokes_egfs_disk_leg_with_err_on_fail() {
         "aarch64_egfs_disk_boot_test.sh\" aarch64 2>&1",
     );
     assert!(
-        audit.contains("err \"aarch64 EGFS 磁盘挂载真跑腿失败"),
-        "本腿失败必须走 err (audit.sh 的 err 内建 exit 1, 判红不被吞)"
+        audit.contains("err \"aarch64 EGFS 空盘边界真跑腿失败"),
+        "本腿失败必须走 err (audit.sh 的 err 内建 exit 1)"
     );
     assert!(
         audit.contains("audit_aarch64_egfs_disk_boot.log"),
-        "本腿必须有独立取证日志 —— 偶发红要靠完整判定链归因"
+        "本腿必须有独立取证日志"
     );
 }
 
-/// 7. 直根首启安装: boot.rs 直挂 root, init.rs 幂等跳过 + 单次解包 + 回读 /init.
 #[test]
-fn test_direct_root_install_is_wired_idempotent_and_judged() {
+fn test_strict_boot_boundary_is_wired_and_judged() {
     let script = read(BOOT_SCRIPT);
-    let lib = read(LIB);
     let init = read(INIT);
+    let svc = read(EGFS_SERVICE);
     assert!(
-        lib.contains("vfs_mount_safe(\"/\", \"egfs\")"),
-        "boot.rs 未直挂 EGFS 到 /"
-    );
-    assert_before(
-        &lib,
-        "vfs_mount_safe(\"/\", \"egfs\")",
-        "crate::functions::init::launch_first_user_process();",
+        svc.contains("pub fn init_existing_only(&self)")
+            && svc.contains("self.init_with_policy(false)")
+            && svc.contains("if !mounted_any && !allow_format"),
+        "EgfsService 严格启动入口缺失"
     );
     let install = init
         .split("fn load_init_from_egfs_root(init_path: &str)")
         .nth(1)
         .expect("load_init_from_egfs_root 定义")
-        .split("// ====")
+        .split("/// 从已解包的根装载一个 ELF")
         .next()
         .expect("load_init_from_egfs_root 函数体");
     assert!(
-        install.contains("vfs_stat_safe(c\"/init\".as_ptr().cast(), 0).is_some()"),
-        "直根安装失去幂等跳过 ⇒ 二启重装会覆盖用户改动"
+        install.contains("EGFS root present (installed root)"),
+        "直根读取路径不再打 installed root 标记"
     );
     assert!(
-        install.contains("unpack_boot_initramfs(\"/\")"),
-        "安装必须把归档解到 / (解到别处等于没装)"
+        install.contains("EGFS root missing /init (kernel install disabled; run installer)"),
+        "直根缺 init 时必须明确失败并指向安装器"
     );
     assert!(
-        install.contains("vfs_sync()"),
-        "安装后未 sync ⇒ 回读可能命中缓存而非盘上字节"
+        !install.contains("unpack_boot_initramfs"),
+        "EGFS 直根路径不得再解包 boot-module"
     );
     assert!(
-        install.contains("read_file_kernel("),
-        "直根安装未回读 /init ⇒ 写路径静默丢数据无判据"
+        !install.contains("vfs_sync()"),
+        "EGFS 直根路径不再安装同步"
     );
     assert!(
-        install.contains("EGFS root present (skip install)"),
-        "直根安装函数不再打跳过串"
+        !install.contains("read_file_kernel"),
+        "EGFS 直根路径不再做安装回读"
     );
     for (phase, kind, needle) in [
-        ("$P1_LOG", "need", "$ROOT_INSTALLED"),
-        ("$P1_LOG", "need", "$ROOT_READBACK"),
-        ("$P1_LOG", "forbid", "$ROOT_INCOMPLETE"),
-        ("$P2_LOG", "need", "$ROOT_PRESENT"),
+        ("$P1_LOG", "need", "$BLANK_NO_UBER"),
+        ("$P1_LOG", "need", "$BLANK_MEM"),
+        ("$P1_LOG", "forbid", "$FORMAT_FIRST"),
+        ("$P1_LOG", "forbid", "$ROOT_INSTALLED"),
+        ("$P2_LOG", "need", "$BLANK_NO_UBER"),
+        ("$P2_LOG", "forbid", "$FORMAT_FIRST"),
         ("$P2_LOG", "forbid", "$ROOT_INSTALLED"),
         ("$P3_LOG", "forbid", "$ROOT_INSTALLED"),
-        ("$P3_LOG", "forbid", "$ROOT_INCOMPLETE"),
     ] {
         assert!(
             script.contains(&format!("{kind} \"{phase}\" \"{needle}\" ")),
@@ -383,14 +386,13 @@ fn test_direct_root_install_is_wired_idempotent_and_judged() {
     }
 }
 
-/// 8. 用户态旧 `switch_root_probe` 退役; 用户态判据仍等 dev/proc 终态.
 #[test]
 fn test_old_switch_root_probe_retired_and_terminal_markers_kept() {
     let script = read(BOOT_SCRIPT);
     let user_init = read(USER_INIT_COMMON);
     assert!(
         !user_init.contains("switch_root_probe"),
-        "init-common 仍保留 switch_root_probe ⇒ 旧切根路径未退役"
+        "init-common 仍保留 switch_root_probe"
     );
     for (var, marker) in [
         ("DEVMNT_PASS", DEVMNT_PASS),
@@ -400,11 +402,11 @@ fn test_old_switch_root_probe_retired_and_terminal_markers_kept() {
     ] {
         assert!(
             user_init.contains(marker),
-            "用户态 init 不再产出 {marker:?} ⇒ dev/proc 挂载判据与产出方脱钩"
+            "用户态 init 不再产出 {marker:?}"
         );
         assert!(
             script.contains(&format!("{var}='{marker}'")),
-            "腿侧 {var} 定义与用户态产出串不同源 ⇒ 判据空转"
+            "腿侧 {var} 定义与用户态产出串不同源"
         );
     }
     assert!(
@@ -414,7 +416,7 @@ fn test_old_switch_root_probe_retired_and_terminal_markers_kept() {
     assert!(
         script.contains("grep -qaF \"$DEVMNT_FAIL\" \"$log\"")
             && script.contains("grep -qaF \"$PROCFS_FAIL\" \"$log\""),
-        "挂载失败未纳入提前收尾 ⇒ 失败归因被拖慢"
+        "挂载失败未纳入提前收尾"
     );
     for phase in ["$P1_LOG", "$P2_LOG"] {
         assert!(
