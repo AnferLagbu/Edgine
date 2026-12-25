@@ -154,7 +154,7 @@ aarch64 启动日志按以下顺序出现（前几行来自 [entry.rs](../../src
 
 x86_64 侧关键里程碑为 `VFS ready` → `e1000: 初始化完成` → `Entering Ring 3`（以及 KPTI 断言）。
 
-**载体链里程碑（双架构同串）**：严格零嵌入后，用户态能否起来完全取决于 boot-module 是否被交付并解包，故以下三行是真机验证的必查项（出自 [init.rs](../../src/kernel/functions/init.rs)）：
+**载体链里程碑（双架构同串，无盘/ramfs 引导根路径）**：严格零嵌入后，用户态能否起来完全取决于 boot-module 是否被交付并解包，故以下三行是无盘或 `egfs.memory=1` 安装介质路径的真机验证必查项（出自 [init.rs](../../src/kernel/functions/init.rs)）；带盘直根首启改由 `EGFS root installed` 一行证明同一份归档已解到盘上，见下节：
 
 ```
 [USER] initramfs from boot module (<N> bytes)
@@ -166,17 +166,23 @@ x86_64 侧关键里程碑为 `VFS ready` → `e1000: 初始化完成` → `Enter
 
 **看不到 `[BOOT] Edgine starting...`** = 内核尚未执行到 UART 输出，问题在更早（固件装载 / Image 头 / 异常级 / MMU），不在内核逻辑。
 
-### 带盘 aarch64 的磁盘根与用户态切根
+### 带盘 aarch64 的 EGFS 直接根
 
-引导根恒为 ramfs（boot-module cpio 解包到 `/`）；其数据区 `LazyPageArena` 的页槽表与 `RamFsData` 的块位图/块号随实际写入按需增长，不再有固定 `RAMFS_MAX_BLOCKS` 容量上限（只受物理内存与地址空间约束，空闲块仍优先复用）；节点表从 `RAMFS_INITIAL_NODES=256` 起按 `RAMFS_NODE_GROW_STEP=64` 动态扩容，不再有固定节点数上限，释放的节点槽与数据块记入位图并可复用。EGFS 只挂**非根挂载点** `/disk`；内核随后把同一份 cpio 全量安装进磁盘根（[init.rs](../../src/kernel/functions/init.rs) 的 `install_disk_root`，按 `/disk/init` 是否已在做幂等），用户态 init 则在所有探针之前 `pivot_root("/disk", "/disk/oldroot")` 把视图根切进磁盘根（Linux 式 `switch_root`）。切根会摘除旧根挂载，故此后视图路径 `/init` 只能解析到 EGFS —— 读回字节即证明用户态文件访问真落在盘上，而不是只改了根前缀。带盘首启的必查项：
+有盘且未设 `egfs.memory=1` 时，内核在 [boot.rs](../../src/kernel/boot.rs) 直接把 EGFS 挂到 `/`（`vfs_mount_safe("/", "egfs")`，打印 `EGFS mounted at / (disk)` / `(N drives)`），不再先挂 ramfs 再挂 `/disk`，因此不存在双根并存、首启二次解压或用户态 `switch_root`。随后 [init.rs](../../src/kernel/functions/init.rs) 的 `launch_first_user_process` 按 `/` 是否已是挂载点选路：
+
+- **已安装盘二启**：根上 `/init` 存在 ⇒ 打印 `[USER] EGFS root present (skip install)`，直接从盘上装载 `/init`，不解包 boot-module。
+- **空盘首启**：根上 `/init` 不存在 ⇒ 把 boot-module cpio 只解包一次到 `/`（`unpack_boot_initramfs("/")`），`vfs_sync()` 落盘后整文件回读 `/init` 验证写路径真落盘（`[USER] EGFS root installed: <F> files, /init read back <B> bytes`）；回读不到即打印 `EGFS root install incomplete`。
+- **无盘 memory mode / `egfs.memory=1` 安装器或救援介质**：`/` 未挂载 ⇒ 继续走 ramfs 引导根：`EGFS: running in memory mode (no disk)` → `[USER] ramfs mount result=0` → 解包 cpio 一次并装载 `rdinit`/`/init`。
+
+带盘首启的必查项（[aarch64_egfs_disk_boot_test.sh](../../scripts/aarch64_egfs_disk_boot_test.sh) 三相判据逐条消费）：
 
 ```
-[BOOT] EGFS mounted at /disk (disk)
-[BOOT] [USER] disk root installed: <F> files, /disk/init read back <B> bytes
-[SWROOT] PASS: pivot to /disk, read /init bytes=<N>
+[BOOT] EGFS mounted at / (disk)
+[BOOT] [USER] root is EGFS (direct boot), skip ramfs mount
+[BOOT] [USER] EGFS root installed: <F> files, /init read back <B> bytes
 ```
 
-同一块盘二启时第二行换成 `/disk/init present (skip disk-root install)`，且不得再现 `formatting first drive`（再现即 uberblock 或磁盘根没真落盘）。无盘时走 `EGFS: running in memory mode (no disk)` + `[SWROOT] SKIP: no disk root`，探针仍在引导根下跑。三相判据（空盘首启 / 同盘二启 / 摘盘负控制）由 [aarch64_egfs_disk_boot_test.sh](../../scripts/aarch64_egfs_disk_boot_test.sh) 消费；x86_64 走 PCI AHCI/NVMe，不在该腿射程。
+同一块盘二启时第三行换成 `[USER] EGFS root present (skip install)`，且不得再现 `formatting first drive`、`EGFS root installed:` 或 `initramfs from boot module`（后者计数必须为 0）——这些证明 uberblock 与已安装根都真落在盘上、未被覆盖。带盘路径必须硬零 `ramfs mount result=0` 与 `EGFS mounted at /disk`；无盘负控制则在 memory mode 下保持 `ramfs mount result=0` 且硬零任何 `EGFS mounted at /` 行。`pivot_root` 系统调用仍保留（以 `move_mount` 把旧根搬到 `put_old`），但正常磁盘启动不再依赖它在开机时切根。三相判据由 [aarch64_egfs_disk_boot_test.sh](../../scripts/aarch64_egfs_disk_boot_test.sh) 消费；x86_64 带盘直根由 [x86_64_ahci_qd_boot_test.sh](../../scripts/x86_64_ahci_qd_boot_test.sh) 的 `devmnt` 模式覆盖。
 
 ## 引导交付区的地址布局与固件表
 

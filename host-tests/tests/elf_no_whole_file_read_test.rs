@@ -5,7 +5,7 @@
 //! 1. `execve` 的主映像 / wasm 运行时 / `PT_INTERP` 三类读入只走前缀 API,
 //!    不得再用 `ELF_MAX_SIZE` 调 `read_file_to_vec` / `read_file_kernel`;
 //! 2. `init` 的 `/init` 与 `PT_INTERP` 只走前缀 API; 唯一允许的整文件读是
-//!    `install_disk_root` 对 `/disk/init` 的落盘完整性回读 (不进装载器);
+//!    `load_init_from_egfs_root` 对 `/init` 的落盘完整性回读 (不进装载器);
 //! 3. wasm 魔数探测固定 4 字节, 不得回退成 128 KiB 探测窗口.
 
 use std::fs;
@@ -136,7 +136,7 @@ fn init_reads_prefix_and_only_disk_readback_is_whole_file() {
     let code = code_only(&read_src(INIT_RS));
     let wrapper = fn_body(
         &code,
-        "fn load_init_from_initramfs(init_path: &str) -> (i32, bool)",
+        "fn load_init_elf_with_fallback(init_path: &str) -> (i32, bool)",
     );
     let loader = fn_body(&code, "fn load_init_elf(path: &str) -> i32");
     let wrapper_flat = norm(&wrapper);
@@ -186,22 +186,25 @@ fn init_reads_prefix_and_only_disk_readback_is_whole_file() {
         "主映像与 PT_INTERP 两个前缀读点必须同时存在"
     );
 
-    // `/disk/init` 回读是唯一例外: 它只判落盘完整性, 不进装载器.
-    let install = fn_body(&code, "pub fn install_disk_root()");
+    // 直根首启的 `/init` 回读是唯一例外: 它只判落盘完整性, 不进装载器.
+    let install = fn_body(
+        &code,
+        "fn load_init_from_egfs_root(init_path: &str) -> (i32, bool)",
+    );
     assert_contains(
         &install,
         "read_file_kernel(",
-        "/disk/init 完整性回读保留整文件 API",
+        "/init 完整性回读保留整文件 API",
     );
     assert_eq!(
         count_needle(&code, "read_file_kernel("),
         1,
-        "init.rs 只允许 install_disk_root 一处整文件回读"
+        "init.rs 只允许 EGFS 直根首启一处整文件回读"
     );
     assert_eq!(
         count_needle(&code, "ELF_MAX_SIZE"),
         1,
-        "ELF_MAX_SIZE 只允许出现在 /disk/init 回读上限"
+        "ELF_MAX_SIZE 只允许出现在 /init 回读上限"
     );
     assert_eq!(
         count_needle(&code, "read_file_to_vec("),

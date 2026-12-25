@@ -151,6 +151,15 @@ pub fn vfs_mount_safe(path: &str, fs_name: &str) -> i32 {
     vfs_mount_internal(path_buf.as_ptr(), fs_buf.as_ptr())
 }
 
+/// 查询路径是否恰为已挂载点 (精确匹配, 不做最长前缀归并).
+///
+/// 启动编排用它在挂载 ramfs 前确认 `/` 是否已被 EGFS 直接根占据, 避免第二次
+/// 根挂载与解包; 也供 `pivot_root` 等需要精确挂载点语义的策略调用.
+#[must_use]
+pub fn vfs_is_mount_point_safe(path: &str) -> bool {
+    VFS_MANAGER.is_mount_point(path)
+}
+
 /// C ABI 内部卸载入口: 卸载指定挂载点, 返回 0 或负 errno
 pub extern "C" fn vfs_umount_internal(path: *const u8, _flags: i32) -> i32 {
     if path.is_null() {

@@ -43,6 +43,7 @@ use std::time::Duration;
 
 use edgine::kernel::functions::fs::FileSystem;
 use edgine::kernel::functions::fs::SubjectId;
+use edgine::kernel::functions::fs::VfsFileType;
 use edgine::kernel::functions::fs::egfs::adapter::kernel_device::KernelBlockDevice;
 use edgine::kernel::functions::fs::egfs::bp::{
     EgfsBlockPointer, EgfsCksumType, EgfsCompType, EgfsDva,
@@ -746,6 +747,79 @@ fn second_boot_restored_disk_root_stays_writeable() {
         data.len()
     );
     assert_eq!(new_back, data, "二启新写入必须逐字节读回");
+
+    cold_start(egfs);
+}
+
+/// EGFS 逻辑目录的 `Inode::readdir`: 平坦 ZAP 必须按 `parent/` 前缀收敛到
+/// 直接子项 (排序后以游标下标续读), 否则直根 `/tmp` 上 busybox `ls/find`
+/// 会得到空目录且 exit 0.
+#[test]
+fn disk_root_readdir_lists_direct_children_sorted() {
+    let _guard = REGISTRY_LOCK.lock().expect("REGISTRY_LOCK 中毒");
+    clear_registry();
+    let _good = register_bad_and_good();
+
+    let egfs = get_egfs();
+    cold_start(egfs);
+    egfs.init();
+    assert!(egfs.is_disk_mode(), "发现好盘后应进入磁盘模式");
+
+    let pwm = test_pwm();
+    assert_eq!(egfs.mkdir("/dir", pwm), 0, "建父目录应成功");
+    assert_eq!(egfs.mkdir("/dir/sub", pwm), 0, "建子目录应成功");
+    let _b = egfs
+        .fs_create("/dir", "b.txt", SubjectId::new(pwm))
+        .expect("建 b.txt 应成功");
+    let _a = egfs
+        .fs_create("/dir", "a.txt", SubjectId::new(pwm))
+        .expect("建 a.txt 应成功");
+    let _nested = egfs
+        .fs_create("/dir/sub", "nested.txt", SubjectId::new(pwm))
+        .expect("建 nested.txt 应成功");
+    let _root = egfs
+        .fs_create("/", "root.txt", SubjectId::new(pwm))
+        .expect("建根文件应成功");
+
+    let dir = egfs
+        .fs_open("/dir", 0x0001, SubjectId::new(pwm))
+        .expect("打开 /dir 应成功");
+    let mut entries = Vec::new();
+    let mut offset = 0u64;
+    loop {
+        let (name, file_type, node, next) = dir.readdir(offset).expect("readdir 应成功");
+        if next == 0 {
+            assert!(name.is_empty(), "EOF 条目的名字必须为空");
+            break;
+        }
+        assert_ne!(node, 0, "d_ino 必须来自对象号");
+        entries.push((name, file_type));
+        offset = next;
+    }
+    assert_eq!(
+        entries,
+        vec![
+            (String::from("a.txt"), VfsFileType::File),
+            (String::from("b.txt"), VfsFileType::File),
+            (String::from("sub"), VfsFileType::Dir),
+        ],
+        "必须恰好列出直接子项且按名字稳定排序"
+    );
+
+    let root = egfs
+        .fs_open("/", 0x0001, SubjectId::new(pwm))
+        .expect("打开根目录应成功");
+    let (first_name, first_type, _, first_next) = root.readdir(0).expect("根目录 readdir 应成功");
+    assert_eq!(first_name, "dir");
+    assert_eq!(first_type, VfsFileType::Dir);
+    assert_eq!(first_next, 1);
+    let (second_name, second_type, _, second_next) =
+        root.readdir(first_next).expect("根目录续读应成功");
+    assert_eq!(second_name, "root.txt");
+    assert_eq!(second_type, VfsFileType::File);
+    assert_eq!(second_next, 2);
+    let (_, _, _, eof) = root.readdir(second_next).expect("根目录 EOF 应成功");
+    assert_eq!(eof, 0, "根目录不得泄漏孙级文件");
 
     cold_start(egfs);
 }

@@ -92,9 +92,9 @@ fn read(path: &str) -> Vec<u8> {
     fs::api::read_file_kernel(path, 0, 64).unwrap_or_else(|| panic!("read_file_kernel {path} 失败"))
 }
 
-/// headline: 切根后视图路径落到新根 FS, 旧根挂载被摘除且不再覆盖任何路径.
+/// headline: 切根后视图路径落到新根 FS, 旧根挂载搬到 `put_old` 且原 `/` 不再命中.
 #[test]
-fn pivot_root_switches_view_and_detaches_old_root() {
+fn pivot_root_switches_view_and_moves_old_root_to_put_old() {
     let _guard = GLOBAL.lock().expect("全局测试锁");
     let _proc = TestProc::new("pivot-switch");
     mount_boot_root_and_disk();
@@ -203,10 +203,10 @@ fn pivot_root_fails_whole_when_old_root_not_mounted() {
 
 /// 机制锁: syscall 面的四步次序与失败传播形态.
 ///
-/// 行为用例覆盖不到"次序被换回先切后摘"的全部形态 (例如摘除失败被 `let _ =` 吞掉
-/// 后仍切根), 故按源码形状钉住: plan → 挂载点判据 → unmount(`?`) → 切前缀.
+/// 行为用例覆盖不到"次序被换回先切后搬"的全部形态 (例如搬移失败被 `let _ =` 吞掉
+/// 后仍切根), 故按源码形状钉住: plan → 挂载点判据 → `move_mount`(`?`) → 切前缀.
 #[test]
-fn pivot_root_orders_plan_mountpoint_unmount_then_switch() {
+fn pivot_root_orders_plan_mountpoint_move_then_switch() {
     let src =
         std::fs::read_to_string("../src/kernel/functions/fs/path.rs").expect("读取 path.rs 失败");
     let body = src
@@ -218,21 +218,21 @@ fn pivot_root_orders_plan_mountpoint_unmount_then_switch() {
     let mountpoint = flat
         .find("VFS_MANAGER.is_mount_point(new_real)")
         .expect("必须精确判定 new_root 是挂载点 (find_mount 归并即恒真)");
-    let unmount = flat
-        .find("VFS_MANAGER.unmount(&current_root)")
-        .expect("必须摘除旧根挂载点");
+    let move_old = flat
+        .find("VFS_MANAGER.move_mount(&current_root,old_real)")
+        .expect("必须把旧根挂载搬到 put_old");
     let switch = flat
         .find("VFS_MANAGER.set_current_root(new_real)")
         .expect("必须切换根前缀");
     assert!(plan < mountpoint, "关系校验必须先于挂载点判据");
-    assert!(mountpoint < unmount, "挂载点判据必须先于摘除旧根");
+    assert!(mountpoint < move_old, "挂载点判据必须先于搬移旧根");
     assert!(
-        unmount < switch,
-        "必须先摘旧根再切前缀: 反过来会在摘除失败时留下根已切的半完成态"
+        move_old < switch,
+        "必须先搬移旧根再切前缀: 反过来会在搬移失败时留下根已切的半完成态"
     );
-    let tail = &flat[unmount..switch];
+    let tail = &flat[move_old..switch];
     assert!(
         tail.contains(".map_err(|_|Errno::Einval)?"),
-        "摘除失败必须经 `?` 传播 (let _ = 吞错即回归)"
+        "搬移失败必须经 `?` 传播 (let _ = 吞错即回归)"
     );
 }

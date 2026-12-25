@@ -403,6 +403,27 @@ impl VfsManager {
             .any(|mount| mount.used && mount.get_path() == path)
     }
 
+    /// 把一个已挂载点搬到另一路径 (Linux `mount --move` / `pivot_root` 的 `put_old` 语义).
+    ///
+    /// 只改挂载表登记路径, 不卸载/重建文件系统实例; 旧路径在搬运后不再命中,
+    /// 新路径开始覆盖对应子树. 调用方须保证目标路径已在目标文件系统中存在.
+    ///
+    /// # Errors
+    /// 源路径未挂载返回 `FileNotFound`; 目标路径已有挂载返回 `AlreadyExists`.
+    pub fn move_mount(&self, from: &str, to: &str) -> Result<(), KernelError> {
+        let mut mounts = self.mounts.lock();
+        if mounts.iter().any(|m| m.used && m.get_path() == to) {
+            return Err(KernelError::AlreadyExists);
+        }
+        let Some(idx) = mounts.iter().position(|m| m.used && m.get_path() == from) else {
+            return Err(KernelError::FileNotFound);
+        };
+        // 搬移会改变真实路径到挂载的映射; 先清 dcache/icache, 避免旧路径缓存跨根命中.
+        crate::functions::fs::dcache::flush_all();
+        mounts[idx].set_path(to);
+        Ok(())
+    }
+
     /// 卸载指定路径的挂载.
     ///
     /// # Errors
@@ -760,6 +781,29 @@ mod tests {
             .mount_with_fs_idx("/data", "ramfs", ramfs)
             .expect("第二个挂载应成功");
         assert_eq!(idx, 1, "0 号槽已占用时第二个挂载应落在 1 号槽");
+    }
+
+    #[test]
+    fn test_move_mount_rehomes_and_rejects_conflicts() {
+        let mgr = VfsManager::new();
+        assert!(mgr.mount("/", "ramfs").is_ok());
+        assert!(mgr.mount("/disk", "egfs").is_ok());
+        assert!(mgr.mount("/target", "ramfs").is_ok());
+
+        assert!(matches!(
+            mgr.move_mount("/disk", "/target"),
+            Err(KernelError::AlreadyExists)
+        ));
+        assert!(matches!(
+            mgr.move_mount("/missing", "/oldroot"),
+            Err(KernelError::FileNotFound)
+        ));
+        assert!(mgr.move_mount("/disk", "/disk/oldroot").is_ok());
+        assert!(!mgr.is_mount_point("/disk"));
+        assert_eq!(
+            mgr.resolve_mount("/disk/oldroot").map(|(_, fs)| fs),
+            Some(FsType::Egfs)
+        );
     }
 
     #[test]

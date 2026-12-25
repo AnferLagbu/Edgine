@@ -45,12 +45,7 @@ fn production_init_has_no_test_symbols() {
             "生产 init 又出现测试符号 {forbidden:?} —— G7 要求生产入口零测试知识"
         );
     }
-    for primitive in [
-        "switch_root_probe",
-        "dev_mount",
-        "install_stdio",
-        "idle_reap",
-    ] {
+    for primitive in ["dev_mount", "install_stdio", "idle_reap"] {
         assert!(
             init.contains(primitive),
             "生产 init 缺启动原语 {primitive:?}"

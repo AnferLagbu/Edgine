@@ -48,9 +48,7 @@ use userlib::sys::{
 };
 use userlib::{line, print, print_char, print_dec, println};
 // 生产/测试共用的启动原语 (根切换、/dev 挂载、标准流、休眠与终态回收).
-use init_common::{
-    delay_ms, dev_mount, file_present, idle_reap, install_stdio, proc_mount, switch_root_probe,
-};
+use init_common::{delay_ms, dev_mount, file_present, idle_reap, install_stdio, proc_mount};
 // DHCPv6 运行时策略配置面 (#298): 纯配置 syscall, 不依赖网络/NIC, 双架构通用.
 use userlib::sys::{EgDhcpv6Policy, dhcpv6_get_policy, dhcpv6_set_policy};
 
@@ -122,16 +120,16 @@ fn panic(_info: &core::panic::PanicInfo) -> ! {
 pub extern "C" fn _start() -> ! {
     print_char(b'X');
     print_char(b'\n');
-    // G6 丙: 全局自测标记, 须在 switch_root 前取 (切根后 /opt 指向磁盘根).
+    // G6 丙: 全局自测标记, 从当前最终根 (EGFS 直根或 ramfs) 读取.
     let selftest = file_present(b"/opt/edgine-test/share/selftest\0");
-    // ── P8: msync 端到端 (须在 switch_root 前, 固定落引导根 ramfs) ─────────
+    // ── P8: msync 端到端 (落在当前最终根: EGFS 直根或 ramfs) ───────────────
     // 覆盖真实用户态 mmap(MAP_SHARED) → 写入 → msync → munmap/close → 重开读回;
     // 另用 5 字节短文件验证末页写回按 stat.size 截断, 不把文件扩到整页.
     probe_if_selftest!(selftest, msync_probe(););
     // EGDF 用户态驱动 E2E（仅 x86_64；普通构建下无 capable 节点则打印 SKIP）.
     probe_if_selftest!(selftest, egdf_user_driver_probe(););
     // MM-01 匿名共享 e2e: 父写 → fork → 子读可见 → 子写 → 父读可见;
-    // 同时用 MAP_PRIVATE 负测试锁 COW 隔离. 须在 switch_root 前完成, 不依赖文件.
+    // 同时用 MAP_PRIVATE 负测试锁 COW 隔离. 探针跑在引导根/直根上, 不依赖盘上文件.
     #[cfg(target_arch = "x86_64")]
     probe_if_selftest!(selftest, anon_shared_probe(););
     // P1: 真实用户态 tty/VT_ACTIVATE 探针标记。标记只在 qemu_vt_test.sh 重打
@@ -139,10 +137,6 @@ pub extern "C" fn _start() -> ! {
     // 取标记，探针本体放到 `dev_mount()` 之后跑（那时 `/dev` 已由生产路径挂好）。
     #[cfg(target_arch = "x86_64")]
     let vt_probe_enabled = file_present(b"/opt/edgine-test/share/vt-ioctl\0");
-    // ── D5-h: Linux 式 switch_root (须在所有探针之前) ──────────────────────
-    // 带盘时把视图根从引导根 (ramfs) pivot 到磁盘真实根 /disk, 此后下方所有
-    // 探针的路径都落到 EGFS; 无盘时打印 SKIP, 探针仍在引导根下跑 (既有腿不变).
-    switch_root_probe();
     // 生产启动: 在最终根把 DevFS 挂到 `/dev`, 此后 `/dev/tty` 等标准设备节点
     // 对所有用户进程可达 (不再依赖测试载荷自挂).
     dev_mount();
@@ -1422,7 +1416,7 @@ fn egdf_unmap_unbind_stage(node: u32, va: usize) -> bool {
 // msync 端到端探针
 // ============================================================
 
-/// 探针文件路径 (引导根 ramfs, 固定放在 `switch_root` 之前).
+/// 探针文件路径 (落在当前引导根/EGFS 直根上).
 const MSYNC_PROBE_PATH: &[u8] = b"/msync-probe\0";
 /// 探针页大小; 与内核页大小一致 (用户 ABI 固定 4 KiB).
 const MSYNC_PROBE_PAGE: usize = 4096;
@@ -2027,6 +2021,10 @@ fn compat_epoll_leg() -> bool {
         return false;
     }
 
+    // 计时起点必须早于 fork: 若父进程在 fork 返回后被宿主抢占到子进程
+    // 睡完 25ms 之后才记起点, `delayed_elapsed` 会把真实阻塞等待误判成
+    // 不足 5ms 的假红; 从 fork 前起算, 判窗覆盖子进程完整延迟链.
+    let delayed_start = monotonic_ms().unwrap_or(0);
     let child = fork();
     if child == 0 {
         let delay = Timespec {
@@ -2041,16 +2039,17 @@ fn compat_epoll_leg() -> bool {
         compat_fail("epoll-fork", -1, -1);
         return false;
     };
-    let delayed_start = monotonic_ms().unwrap_or(0);
     let ready_rc = epoll_wait(epfd, &mut out, 300);
     let delayed_elapsed = compat_elapsed(delayed_start);
     let _ = wait_pid(child_pid);
     let flags = out[0].events;
     let user_data = out[0].data;
+    // 上界放宽到 1000ms: epoll_wait 自身 300ms 超时由 rc 担保, 上限只防时钟异常,
+    // 留出宿主抢占余量避免把「事件已到但父进程 resume 晚」误判成假红.
     if ready_rc != 1
         || flags & EPOLLIN == 0
         || user_data != 0xC0DE_1234
-        || !compat_in_window(delayed_elapsed, 5, 400)
+        || !compat_in_window(delayed_elapsed, 5, 1000)
     {
         compat_fail("epoll-ready", ready_rc, delayed_elapsed);
         return false;

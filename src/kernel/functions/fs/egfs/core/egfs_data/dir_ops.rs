@@ -1,5 +1,8 @@
 //! 目录、链接与属性操作。
 
+use alloc::string::String;
+use alloc::vec::Vec;
+
 use super::{
     EgfsArcBufType, EgfsCksumType, EgfsCompType, EgfsData, EgfsDmuObject, EgfsMetaProjection,
     EgfsObjType, EgfsZilRecord, HV_POOL_BLOCK_SIZE, KernelError,
@@ -108,6 +111,15 @@ impl EgfsData {
     }
 
     /// 查询路径对应对象元数据, 不存在时返回 None.
+    /// 按对象号取元数据 (不依赖路径/fd), 供按 inode 寻址的 VFS 路径使用.
+    pub fn stat_obj(&self, obj_id: u64) -> Option<EgfsDmuObject> {
+        if !self.is_initialized() {
+            return None;
+        }
+        self.object_lazy(obj_id)
+    }
+
+    /// 按路径取元数据.
     pub fn stat(&self, path: &str, _pwm: u64) -> Option<EgfsDmuObject> {
         if !self.is_initialized() {
             return None;
@@ -122,6 +134,46 @@ impl EgfsData {
         }
         let obj_id = ds.lookup_lazy(&self.spa, name)?;
         ds.get_obj_lazy(&self.spa, obj_id)
+    }
+
+    /// 列出目录的直接子项 `(name, obj_id, is_dir)`，按名字排序.
+    ///
+    /// EGFS 以平坦全路径 ZAP 承载逻辑目录；此处按 `parent_path/` 前缀过滤
+    /// 仅保留单层子项，供 `Inode::readdir` 提供稳定游标（排序后下标）.
+    #[must_use]
+    pub fn list_dir_children(&self, parent_path: &str) -> Option<Vec<(String, u64, bool)>> {
+        if !self.is_initialized() {
+            return None;
+        }
+        let parent = parent_path.trim_matches('/');
+        let datasets = self.datasets.lock();
+        let ds = &datasets[0];
+        if !ds.ensure_dir_loaded(&self.spa) {
+            return None;
+        }
+        let prefix = if parent.is_empty() {
+            String::new()
+        } else {
+            alloc::format!("{parent}/")
+        };
+        let mut children = Vec::new();
+        for key in ds.dir_zap.keys() {
+            let Some(rest) = key.strip_prefix(&prefix) else {
+                continue;
+            };
+            if rest.is_empty() || rest.contains('/') {
+                continue;
+            }
+            let Some(obj_id) = ds.dir_zap.lookup_u64(&key) else {
+                continue;
+            };
+            let Some(obj) = ds.get_obj_lazy(&self.spa, obj_id) else {
+                continue;
+            };
+            children.push((String::from(rest), obj_id, obj.is_dir()));
+        }
+        children.sort_by(|a, b| a.0.cmp(&b.0));
+        Some(children)
     }
 
     /// 修改文件权限位, 成功返回 0.

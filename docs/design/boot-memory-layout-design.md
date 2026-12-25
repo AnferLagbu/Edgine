@@ -61,10 +61,10 @@ Linux 的 initrd 由 bootloader 放在 `initrd_addr_max` 以下，内核只 `mem
 
 Linux 的 swap 是运行时 `swapon` 的块设备/swapfile，root 由 initramfs 的 `/init` mount 后 `switch_root`；内核不在 boot 时预留连续物理 swap 区，也不负责把整份 cpio 安装进磁盘根。
 
-EG 当前 `SwapArea::init` 在 boot 时 `find_contig_range` 预留 16 MB，`install_disk_root` 在内核/引导期把 cpio 写入 EGFS。这两个设计都会把“磁盘路径”绑到 boot 布局上。长期应改为：
+EG 的磁盘根拓扑已按“已安装 EGFS 直接作 `/`”收口：有盘正常启动时 [boot.rs](../../src/kernel/boot.rs) 直接把 EGFS 挂到 `/`，ramfs/initramfs 仅保留给无盘 memory mode、安装器或救援介质；空盘首启仍由内核 [init.rs](../../src/kernel/functions/init.rs) 的 `load_init_from_egfs_root` 把 boot-module cpio 只解包一次到 EGFS 根并 `sync`+回读 `/init`，已安装盘二启按 `/init` 存在跳过安装；旧 `install_disk_root`、`/disk` 双根与开机期用户态 `switch_root` 均已退役。`SwapArea::init` 仍在 boot 时 `find_contig_range` 预留 16 MB，内核侧空盘首启安装也仍属于 boot 编排。长期应改为：
 
 - swap 存储由块设备/文件后端提供，`swapon` 在 root 就绪后执行；
-- 磁盘根安装移到用户态 init，或至少作为独立、可失败的 boot 阶段，不与 PMM 布局共用同一临界路径。
+- 空盘首次安装移到安装器/用户态流程，内核 boot 只保留“已安装根直接启动”和“无盘/安装介质 ramfs 救援”两条路径，不与 PMM 布局共用同一临界路径。
 
 ### 8. 失败必须显式
 

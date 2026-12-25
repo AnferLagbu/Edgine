@@ -16,9 +16,8 @@ fn xattr_error(code: i32) -> KernelError {
     }
 }
 
-/// `EGFS` 文件 Inode — 直接持有 fd 编号
+/// `EGFS` 文件 Inode — 以持久对象号寻址 (fd 仅用于打开时解析对象号)
 pub struct EgfsInode {
-    fd: u32,
     mount_idx: u32,
     rel_path: alloc::string::String,
     /// 打开时对应的 EGFS 对象号，供 `f*xattr` 在 unlink/rename 后仍定位对象。
@@ -31,22 +30,29 @@ impl EgfsInode {
     pub fn new(fd: u32, mount_idx: u32, rel_path: &str) -> Self {
         let obj_id = get_egfs().fd_obj_id(fd).unwrap_or(0);
         Self {
-            fd,
             mount_idx,
             rel_path: alloc::string::String::from(rel_path),
+            obj_id,
+        }
+    }
+
+    /// 由持久对象号还原 inode (fd 已关闭后仍可读写/取元数据).
+    #[must_use]
+    pub fn from_obj_id(obj_id: u64, mount_idx: u32) -> Self {
+        Self {
+            mount_idx,
+            rel_path: alloc::string::String::new(),
             obj_id,
         }
     }
 }
 
 impl Inode for EgfsInode {
-    fn read(&self, _offset: u64, buf: &mut [u8], _pwm: u64) -> KernelResult<usize> {
-        let egfs = get_egfs();
-        let result = egfs.read(
-            self.fd,
-            buf,
-            crate::functions::intcast::low_u32_from_usize(buf.len()),
-        );
+    fn read(&self, offset: u64, buf: &mut [u8], _pwm: u64) -> KernelResult<usize> {
+        if self.obj_id == 0 {
+            return Err(KernelError::BadFd);
+        }
+        let result = get_egfs().read_obj_at(self.obj_id, offset, buf);
         if result < 0 {
             Err(KernelError::Io)
         } else {
@@ -54,13 +60,11 @@ impl Inode for EgfsInode {
         }
     }
 
-    fn write(&self, _offset: u64, buf: &[u8], _pwm: u64) -> KernelResult<usize> {
-        let egfs = get_egfs();
-        let result = egfs.write(
-            self.fd,
-            buf,
-            crate::functions::intcast::low_u32_from_usize(buf.len()),
-        );
+    fn write(&self, offset: u64, buf: &[u8], _pwm: u64) -> KernelResult<usize> {
+        if self.obj_id == 0 {
+            return Err(KernelError::BadFd);
+        }
+        let result = get_egfs().write_obj_at(self.obj_id, offset, buf);
         if result < 0 {
             Err(KernelError::Io)
         } else {
@@ -70,27 +74,32 @@ impl Inode for EgfsInode {
 
     fn stat(&self, pwm: u64) -> KernelResult<VfsStat> {
         let egfs = get_egfs();
-        egfs.stat(&self.rel_path, pwm)
-            .map_or(Err(KernelError::FileNotFound), |obj| {
-                Ok(VfsStat {
-                    node_id: crate::functions::intcast::low_u32_from_u64(obj.obj_id),
-                    mode: obj.access_bits,
-                    size: crate::functions::intcast::low_u32_from_u64(obj.size),
-                    owner_pwm: obj.owner_subject,
-                    group_pwm: obj.group_subject,
-                    perm: obj.access_bits,
-                    sensitivity: obj.label_level,
-                    atime: obj.atime,
-                    mtime: obj.mtime,
-                    ctime: obj.ctime,
-                    file_type: if obj.is_dir() {
-                        VfsFileType::Dir.as_u8()
-                    } else {
-                        VfsFileType::File.as_u8()
-                    },
-                    ..Default::default()
-                })
+        let object = if self.obj_id != 0 {
+            egfs.stat_obj(self.obj_id)
+        } else {
+            None
+        }
+        .or_else(|| egfs.stat(&self.rel_path, pwm));
+        object.map_or(Err(KernelError::FileNotFound), |obj| {
+            Ok(VfsStat {
+                node_id: crate::functions::intcast::low_u32_from_u64(obj.obj_id),
+                mode: obj.access_bits,
+                size: crate::functions::intcast::low_u32_from_u64(obj.size),
+                owner_pwm: obj.owner_subject,
+                group_pwm: obj.group_subject,
+                perm: obj.access_bits,
+                sensitivity: obj.label_level,
+                atime: obj.atime,
+                mtime: obj.mtime,
+                ctime: obj.ctime,
+                file_type: if obj.is_dir() {
+                    VfsFileType::Dir.as_u8()
+                } else {
+                    VfsFileType::File.as_u8()
+                },
+                ..Default::default()
             })
+        })
     }
 
     fn truncate(&self, size: u64, _pwm: u64) -> KernelResult<()> {
@@ -103,19 +112,60 @@ impl Inode for EgfsInode {
     }
 
     fn seek(&self, offset: i64, whence: VfsSeekWhence, current_offset: u64) -> KernelResult<u64> {
+        let egfs = get_egfs();
+        let file_size = if self.obj_id != 0 {
+            egfs.stat_obj(self.obj_id).map(|obj| obj.size)
+        } else {
+            None
+        }
+        .or_else(|| egfs.stat(&self.rel_path, 0).map(|obj| obj.size))
+        .unwrap_or(0);
         let new_offset = match whence {
             VfsSeekWhence::Set => offset.cast_unsigned(),
-            VfsSeekWhence::Cur | VfsSeekWhence::End => {
-                current_offset.saturating_add(offset.cast_unsigned())
-            }
+            VfsSeekWhence::Cur => current_offset.saturating_add(offset.cast_unsigned()),
+            VfsSeekWhence::End => file_size.saturating_add(offset.cast_unsigned()),
         };
         Ok(new_offset)
     }
 
     fn is_dir(&self) -> bool {
-        get_egfs()
-            .stat(&self.rel_path, 0)
-            .is_some_and(|obj| obj.is_dir())
+        let egfs = get_egfs();
+        let object = if self.obj_id != 0 {
+            egfs.stat_obj(self.obj_id)
+        } else {
+            None
+        }
+        .or_else(|| egfs.stat(&self.rel_path, 0));
+        object.is_some_and(|obj| obj.is_dir())
+    }
+
+    fn readdir(&self, offset: u64) -> KernelResult<(alloc::string::String, VfsFileType, u32, u64)> {
+        if self.rel_path.is_empty() && self.obj_id != 0 {
+            // 根目录对象以空相对路径表示；非根对象缺路径时无法从平坦 ZAP 反查目录.
+            let root_id = get_egfs().stat("", 0).map(|obj| obj.obj_id);
+            if root_id != Some(self.obj_id) {
+                return Err(KernelError::NotADirectory);
+            }
+        }
+        let children = get_egfs()
+            .list_dir_children(&self.rel_path)
+            .ok_or(KernelError::NotADirectory)?;
+        let index = crate::functions::intcast::usize_from_u64(offset);
+        let Some((name, obj_id, is_dir)) = children.get(index) else {
+            return Ok((alloc::string::String::new(), VfsFileType::File, 0, 0));
+        };
+        let next = crate::functions::intcast::u64_from_usize(index.saturating_add(1));
+        let file_type = if *is_dir {
+            VfsFileType::Dir
+        } else {
+            VfsFileType::File
+        };
+        Ok((
+            name.clone(),
+            file_type,
+            crate::functions::intcast::low_u32_from_u64(*obj_id),
+            next,
+        ))
     }
 
     fn io_control(&self, cmd: u32, arg: usize, pwm: u64) -> KernelResult<usize> {
@@ -163,7 +213,9 @@ impl Inode for EgfsInode {
     }
 
     fn node_id(&self) -> u32 {
-        self.fd
+        // 对象号而非 fd: dup/close/重开同一文件必须共享同一 pcache/inode 命名空间键,
+        // 否则 mmap 写回与页缓存预读会命中错误对象.
+        crate::functions::intcast::low_u32_from_u64(self.obj_id)
     }
 
     fn mount_idx(&self) -> u32 {
@@ -567,13 +619,29 @@ impl crate::functions::fs::FileSystem for EgfsService {
         if r == 0 { Ok(()) } else { Err(KernelError::Io) }
     }
 
+    fn fs_pread_inode(
+        &self,
+        node_id: u32,
+        offset: u64,
+        buf: &mut [u8],
+        _subject: SubjectId,
+    ) -> KernelResult<usize> {
+        let result = get_egfs().read_obj_at(u64::from(node_id), offset, buf);
+        if result < 0 {
+            Err(KernelError::Io)
+        } else {
+            Ok(crate::functions::intcast::usize_from_i32(result))
+        }
+    }
+
     fn fs_resolve_inode(
         &self,
         inode_id: u32,
         mount_idx: u32,
     ) -> Option<alloc::sync::Arc<dyn crate::functions::fs::inode::Inode>> {
-        Some(alloc::sync::Arc::new(EgfsInode::new(
-            inode_id, mount_idx, "",
+        Some(alloc::sync::Arc::new(EgfsInode::from_obj_id(
+            u64::from(inode_id),
+            mount_idx,
         )))
     }
 

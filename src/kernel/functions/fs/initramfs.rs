@@ -3,9 +3,9 @@
 //! 把引导器作 boot-module 交付的 initramfs cpio 归档解压到指定挂载点
 //! (D4 严格零嵌入: 归档不编译期进镜像). 两个调用面:
 //!
-//! - 引导根: 解压到 ramfs 的 `/`, 由 `functions::init::launch_first_user_process` 驱动;
-//! - 磁盘首启安装: 解压到 EGFS 的 `/disk`, 由 `functions::init::install_disk_root`
-//!   驱动, 供用户态 init 切根后使用 (Linux 式 `switch_root`).
+//! - 引导根: 解压到 `/`, 由 `functions::init::launch_first_user_process` 驱动;
+//! - 有盘空盘首启: 同一份归档直接解压到已挂 `/` 的 EGFS 根 (只解包一次),
+//!   由 `functions::init::load_init_from_egfs_root` 驱动; 已安装盘二启跳过解包.
 //!
 //! ## cpio newc 格式
 //!
@@ -223,9 +223,9 @@ fn ensure_parent_dirs(path: &mut [u8], path_len: usize, pwm: u64) {
 
 /// 将 cpio 归档解压到 `target_root` 挂载点
 ///
-/// 引导根 (`target_root = "/"`) 在内核启动末尾调用, 把 initramfs 内容解压到 ramfs;
-/// 磁盘首启安装 (`target_root = "/disk"`) 把同一份归档全量落到 EGFS 盘上, 供用户态
-/// init 切根后使用 (Linux 式 `switch_root`, 见 `functions::init::install_disk_root`).
+/// 内核启动末尾调用, 把 initramfs 内容解压到 `target_root = "/"`: 无盘/安装器
+/// 介质落到 ramfs 引导根, 有盘空盘首启落到已直接挂为 `/` 的 EGFS 根. 已安装盘
+/// 二启不会走到这里 (见 `functions::init::load_init_from_egfs_root` 的幂等跳过).
 ///
 /// # Arguments
 /// * `data` - cpio 归档数据切片

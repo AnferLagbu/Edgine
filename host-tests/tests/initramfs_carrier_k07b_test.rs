@@ -381,8 +381,13 @@ fn test_init_loads_init_from_filesystem_on_both_arms() {
     let flat = norm(&code);
     assert_eq!(
         count_needle(&code, "load_init_from_initramfs(init_path)"),
-        2,
-        "x86_64 与 aarch64 两条 boot 分支都必须按 rdinit 路径试载体"
+        1,
+        "ramfs 引导根分支必须按 rdinit 路径装载 PID 1"
+    );
+    assert_eq!(
+        count_needle(&code, "load_init_from_egfs_root(init_path)"),
+        1,
+        "EGFS 直根分支必须按 rdinit 路径装载 PID 1"
     );
     assert_contains(
         &flat,

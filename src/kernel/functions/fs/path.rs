@@ -198,13 +198,14 @@ fn is_strictly_under(child: &str, parent: &str) -> bool {
         && child.as_bytes().get(parent.len()) == Some(&b'/')
 }
 
-/// `pivot_root(new_root`, `put_old`) — 替换视图根。
+/// `pivot_root(new_root`, `put_old`) — 把当前根挂载搬到 `put_old` 并切换视图根.
 ///
-/// K-03: 根前缀存于进程 FS 上下文 (`CLONE_FS` 线程共享), 只影响本进程.
+/// K-03: 根前缀存于进程 FS 上下文 (`CLONE_FS` 线程共享); 旧根挂载搬移与挂载表
+/// 更新是全局的 (无 mount namespace), 见下方简化说明.
 ///
-// SIMPLIFIED: 摘除旧根挂载点是全局的 (无 per-process mount namespace), 且旧根
-// 不搬到 `put_old`; 影响面: 同进程组外共享挂载表的进程也失去旧根, `put_old` 仅
-// 参与关系校验; 何时需扩展: 引入 mount namespace 后改为按命名空间摘除 + 搬移.
+// SIMPLIFIED: 挂载表全局共享 (无 per-process mount namespace), 旧根搬移到
+// `put_old` 与根前缀切换对所有进程可见; 影响面: 无命名空间隔离, 多进程并发
+// 使用 pivot_root 时以最后一次全局切换为准; 何时需扩展: 引入 mount namespace.
 ///
 /// # Errors
 /// 指针为空/越界返回 `EFAULT`; 缺少 `CAP_SYS_ADMIN` 返回 `EACCES`;
@@ -231,9 +232,10 @@ pub fn pivot_root_syscall(new_root_ptr: u64, put_old_ptr: u64) -> Result<usize, 
     if !VFS_MANAGER.is_mount_point(new_real) {
         return Err(Errno::Einval);
     }
-    // 先摘旧根再切前缀: 摘除失败即整体失败, 不留下"根已切但旧根仍可达"的半完成态.
+    // 先把旧根挂载搬到 put_old 再切前缀: 搬移失败即整体失败, 不留下"根已切但
+    // 旧根丢失/仍占用 /" 的半完成态; 旧根在 put_old 下可持续到调用方卸载.
     VFS_MANAGER
-        .unmount(&current_root)
+        .move_mount(&current_root, old_real)
         .map_err(|_| Errno::Einval)?;
     VFS_MANAGER.set_current_root(new_real);
     Ok(0)

@@ -122,6 +122,20 @@ impl EgfsData {
             }
             (fds[idx].obj_id, fds[idx].offset)
         };
+        let cap = (count as usize).min(buf.len());
+        let result = self.read_obj_at(obj_id, offset, &mut buf[..cap]);
+        if result > 0 {
+            let mut fds = self.fds.lock();
+            fds[fd as usize].offset += u64::from(result.cast_unsigned());
+        }
+        result
+    }
+
+    /// 按对象号与显式偏移读取 (不依赖 fd, 也不推进 fd 偏移).
+    ///
+    /// 供 VFS 按 inode 寻址的路径使用: `mmap` 页缺失预读 (`fs_pread_inode`) 与
+    /// `msync` 写回前的 `stat` 都需要在 close fd 后仍能定位同一对象.
+    pub fn read_obj_at(&self, obj_id: u64, offset: u64, buf: &mut [u8]) -> i32 {
         let Some(obj) = self.object_lazy(obj_id) else {
             return KernelError::FileNotFound.as_i32();
         };
@@ -130,7 +144,7 @@ impl EgfsData {
         } else {
             0
         };
-        let to_read = (count as usize).min(available).min(buf.len());
+        let to_read = available.min(buf.len());
         if to_read == 0 {
             return 0;
         }
@@ -168,10 +182,6 @@ impl EgfsData {
             }
             done += chunk;
         }
-        {
-            let mut fds = self.fds.lock();
-            fds[fd as usize].offset += to_read as u64;
-        }
         crate::functions::intcast::low_i32_from_usize(to_read)
     }
 
@@ -200,6 +210,22 @@ impl EgfsData {
         if flags & 0x0001 != 0 && flags & 0x0002 == 0 {
             return KernelError::PermissionDenied.as_i32();
         }
+        let to_write = (count as usize).min(buf.len());
+        self.write_obj_at_impl(obj_id, offset, &buf[..to_write], Some(fd))
+    }
+
+    /// 按对象号与显式偏移写入 (不依赖 fd, 也不推进 fd 偏移).
+    ///
+    /// 供 msync 写回路径使用; 长度由调用方按文件大小截断, 不扩张文件.
+    pub fn write_obj_at(&self, obj_id: u64, offset: u64, buf: &[u8]) -> i32 {
+        if let Some(code) = self.reject_if_read_only() {
+            return code;
+        }
+        self.write_obj_at_impl(obj_id, offset, buf, None)
+    }
+
+    /// 显式对象/偏移写入主体; `fd` 仅用于兼容旧 fd 写路径的偏移推进.
+    fn write_obj_at_impl(&self, obj_id: u64, offset: u64, buf: &[u8], fd: Option<u32>) -> i32 {
         let obj = {
             let datasets = self.datasets.lock();
             match datasets[0].get_obj_lazy(&self.spa, obj_id) {
@@ -207,7 +233,7 @@ impl EgfsData {
                 None => return KernelError::FileNotFound.as_i32(),
             }
         };
-        let to_write = (count as usize).min(buf.len());
+        let to_write = buf.len();
         if to_write == 0 {
             return 0;
         }
@@ -304,7 +330,7 @@ impl EgfsData {
     /// 提交一次写入后的对象元数据、事务组脏记录与文件偏移推进.
     pub(super) fn finish_write(
         &self,
-        fd: u32,
+        fd: Option<u32>,
         mut obj: EgfsDmuObject,
         new_root: EgfsBlockPointer,
         new_nblocks: u64,
@@ -332,7 +358,7 @@ impl EgfsData {
             offset,
             crate::functions::intcast::low_u32_from_usize(to_write),
         ));
-        {
+        if let Some(fd) = fd {
             let mut fds = self.fds.lock();
             fds[fd as usize].offset += to_write as u64;
         }

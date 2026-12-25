@@ -227,9 +227,9 @@ pub struct Process {
     pub kernel_stack: AtomicU64,
     /// 内核栈占用页数; 0 表示未分配. 分配时写入, `Process::drop` 据此归还.
     ///
-    /// 用户 TCB 用 `USER_KSTACK_SIZE` (16 KiB), 内核线程 (idle) 用
-    /// `KERNEL_STACK_SIZE` (64 KiB); 两条分配路径的尺寸不同, 释放必须以
-    /// 分配时记录的页数为准.
+    /// 用户 TCB 与内核线程 (idle) 的栈尺寸统一为 64 KiB
+    /// (`USER_KSTACK_SIZE` / `KERNEL_STACK_SIZE`); 释放仍以分配时记录的
+    /// 页数为准, 避免两路径未来分叉时归还尺寸失配.
     pub kstack_pages: AtomicU32,
     /// 用户栈顶虚拟地址 (fork/exec 初始化时使用).
     pub user_stack: AtomicU64,

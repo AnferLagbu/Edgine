@@ -50,7 +50,11 @@ pub const USER_STACK_GUARD: u64 = PAGE_SIZE;
 pub const USER_STACK_TOP: u64 = 0x7FFF_FFFF_E000;
 
 /// 用户进程的内核栈大小 (字节).
-pub const USER_KSTACK_SIZE: u64 = 16384;
+///
+/// 与内核线程栈 `KERNEL_STACK_SIZE` 对齐为 64 KiB: 用户 syscall 会深入
+/// VFS → EGFS → 块队列批量下发链, Rust 帧布局下实测峰值已超过 16 KiB;
+/// 16 KiB + 无 guard 页的旧配置会把栈溢出写成相邻页表帧损坏.
+pub const USER_KSTACK_SIZE: u64 = 65536;
 
 /// 用户栈的最大自动扩展大小.
 pub const USER_STACK_MAX_SIZE: u64 = 8 * 1024 * 1024;

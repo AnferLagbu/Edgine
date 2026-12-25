@@ -54,32 +54,32 @@ pub fn is_init_running() -> bool {
 // initramfs cpio 不再编译期嵌入 (用户裁定 D3 严格零嵌入): 由引导器作为 boot-module
 // 交付内存, 经 `privileged::boot::initrd_blob()` 取用 (见下方 `load_init_from_initramfs`).
 
-/// 解压 initramfs 并把 `init_path` 指定的 ELF 载入为 PID 1, 返回 `(pid, 是否回退)`.
+/// 把 boot-module 交付的 initramfs 解包到目标根 `target`.
 ///
-/// 返回 `pid <= 0` 表示载体不可用 (归档为空 / 解压失败 / 读不到目标 / ELF 装载
-/// 失败). `init_path` 由引导器 `rdinit=` 选择; 缺省 `/init`. 路径装载失败且
-/// 不是 `/init` 时回退 `/init` 一次 (测试载荷路径写错不升级成停机), 第二项为
-/// `true` 时调用方的成功日志必须按实际路径 `/init` 记录.
-/// 严格零嵌入 (D4): 无内嵌 `init.bin` 回退, 调用方按失败处理 (报错 + 停机 /
-/// `qemu_exit`). 本函数**不**切入用户态: 进入方式与失败兜底按架构不同, 由调用方决定.
-///
-/// 取镜像链路: PID 1 经 VFS 读出 → 读 `PT_INTERP` 并读入解释器 → 纯机制双映像
-/// 装载, 即 `execve` 同款路径, 是 K-07b 用户态运行射程的入口.
-fn load_init_from_initramfs(init_path: &str) -> (i32, bool) {
-    // 严格零嵌入 (裁定 A): cpio 只来自引导器 boot-module; 无模块无 cpio → -1 (上层按失败停机).
+/// 返回解压条目数; 无 boot-module 返回 `-1`, 解包失败返回 `-2`. 只负责解包与
+/// 日志, 不装载 ELF —— 磁盘根直启与 ramfs 引导根共用同一份引导载体.
+fn unpack_boot_initramfs(target: &str) -> Result<usize, i32> {
     let Some(blob) = crate::privileged::boot::initrd_blob() else {
         crate::klog_boot_info!("[USER] no boot-module initrd (cpio must come from bootloader)");
-        return (-1, false);
+        return Err(-1);
     };
     crate::klog_boot_info!("[USER] initramfs from boot module ({} bytes)", blob.len());
-    let count = match crate::functions::fs::initramfs::unpack(blob, "/", 0) {
-        Ok(count) => count,
+    match crate::functions::fs::initramfs::unpack(blob, target, 0) {
+        Ok(count) => {
+            crate::klog_boot_info!("[USER] initramfs: {} files unpacked", count);
+            Ok(count)
+        }
         Err(e) => {
             crate::klog_boot_info!("[USER] initramfs unpack failed: {}", e);
-            return (-2, false);
+            Err(-2)
         }
-    };
-    crate::klog_boot_info!("[USER] initramfs: {} files unpacked", count);
+    }
+}
+
+/// 在既有根文件系统上装载 `init_path`, 失败且不是 `/init` 时回退 `/init` 一次.
+///
+/// 只读 ELF 前缀, 不负责解包/挂载. 返回 `(pid, 是否回退)`, 失败 `pid <= 0`.
+fn load_init_elf_with_fallback(init_path: &str) -> (i32, bool) {
     crate::klog_boot_info!("[USER] init path: {}", init_path);
     crate::privileged::proc::set_init_status(INIT_STATUS_LOADING);
 
@@ -103,9 +103,59 @@ fn load_init_from_initramfs(init_path: &str) -> (i32, bool) {
     (pid, fell_back)
 }
 
-/// 从已解包的 initramfs 装载一个 ELF 及其 `PT_INTERP`, 返回 pid 或负错误码.
+/// ramfs 引导根路径: 解压 boot-module initramfs 到 `/` 并装载 `init_path`.
 ///
-/// 调用方须先完成 cpio 解包; 本函数只做只读前缀读取与双映像装载, 不切用户态.
+/// 用于无盘 memory mode 与安装器/救援介质 (`egfs.memory=1`). 返回
+/// `(pid, 是否回退)`, `pid <= 0` 表示载体不可用或 ELF 装载失败.
+fn load_init_from_initramfs(init_path: &str) -> (i32, bool) {
+    if let Err(code) = unpack_boot_initramfs("/") {
+        return (code, false);
+    }
+    load_init_elf_with_fallback(init_path)
+}
+
+/// EGFS 直接根路径: 已安装盘跳过解包, 空盘首次只解包一次到 EGFS 根后装载.
+///
+/// 幂等判据是根上 `/init` 是否存在: 存在即持久根已安装, 不覆盖用户改动;
+/// 不存在则把同一份 cpio 直接解包到 `/` (不再经过 `/disk` 二次挂载/复制),
+/// sync 后回读 `/init` 验证写路径真落盘. 返回 `(pid, 是否回退)`.
+fn load_init_from_egfs_root(init_path: &str) -> (i32, bool) {
+    if crate::functions::fs::api::vfs_stat_safe(c"/init".as_ptr().cast(), 0).is_some() {
+        crate::klog_boot_info!("[USER] EGFS root present (skip install)");
+    } else {
+        let count = match unpack_boot_initramfs("/") {
+            Ok(count) => count,
+            Err(code) => return (code, false),
+        };
+        let sync_rc = crate::functions::fs::api::vfs_sync();
+        if sync_rc != 0 {
+            crate::privileged::klog_warn!(FS, "EGFS root sync failed before readback: {}", sync_rc);
+        }
+        // 写路径曾静默丢数据 (#345/#348): 只数解压条目证不了字节真落盘, 必须回读.
+        let readback = crate::functions::fs::api::read_file_kernel(
+            "/init",
+            0,
+            crate::functions::proc::exec::ELF_MAX_SIZE,
+        );
+        match readback {
+            Some(elf) if !elf.is_empty() => crate::klog_boot_info!(
+                "[USER] EGFS root installed: {} files, /init read back {} bytes",
+                count,
+                elf.len()
+            ),
+            _ => crate::klog_boot_info!(
+                "[USER] EGFS root install incomplete: {} files unpacked, /init unreadable",
+                count
+            ),
+        }
+    }
+    load_init_elf_with_fallback(init_path)
+}
+
+/// 从已解包的根装载一个 ELF 及其 `PT_INTERP`, 返回 pid 或负错误码.
+///
+/// 调用方须先完成根文件系统挂载与必要的 cpio 解包; 本函数只做只读前缀读取与
+/// 双映像装载, 不切用户态.
 fn load_init_elf(path: &str) -> i32 {
     let Ok(elf) = crate::functions::proc::elf::read_elf_prefix_kernel(path, 0) else {
         return -3;
@@ -142,88 +192,42 @@ fn load_init_elf(path: &str) -> i32 {
 }
 
 // ============================================================================
-// 磁盘根首启安装 (D5-g: Linux 式 switch_root 的前置, 载体全量落到 EGFS 盘)
-// ============================================================================
-
-/// 磁盘首启时把 boot-module 的 initramfs 全量安装到 `/disk`, 供用户态 init 切根.
-///
-/// 引导根恒为 ramfs (D5-e 裁定), EGFS 只挂非根挂载点 `/disk`; 盘上若无 `/init`,
-/// 用户态切根后就没有可执行体, 故挂载成功后把同一份 cpio 归档再解压一遍到 `/disk`.
-///
-/// 幂等: 盘上已有 `/disk/init` 即整段跳过 —— 磁盘根是持久化的, 二启重装会覆盖
-/// 用户改动 (与 uberblock 持久化同一立场).
-///
-/// 失败只记日志不中止启动: 引导根仍是 ramfs, 用户态照跑; 切根侧按失败继续.
-pub fn install_disk_root() {
-    if crate::functions::fs::api::vfs_stat_safe(c"/disk/init".as_ptr().cast(), 0).is_some() {
-        crate::klog_boot_info!("[USER] /disk/init present (skip disk-root install)");
-        return;
-    }
-    let Some(blob) = crate::privileged::boot::initrd_blob() else {
-        crate::klog_boot_info!("[USER] disk-root install skipped: no boot-module initrd");
-        return;
-    };
-    let count = match crate::functions::fs::initramfs::unpack(blob, "/disk", 0) {
-        Ok(count) => count,
-        Err(e) => {
-            crate::klog_boot_info!("[USER] disk-root unpack failed: {}", e);
-            return;
-        }
-    };
-    let sync_rc = crate::functions::fs::api::vfs_sync();
-    if sync_rc != 0 {
-        crate::privileged::klog_warn!(FS, "disk-root sync failed before readback: {}", sync_rc);
-    }
-    // 写路径曾静默丢数据 (#345/#348): 只数解压条目证不了字节真落盘, 必须回读.
-    let readback = crate::functions::fs::api::read_file_kernel(
-        "/disk/init",
-        0,
-        crate::functions::proc::exec::ELF_MAX_SIZE,
-    );
-    match readback {
-        Some(elf) if !elf.is_empty() => crate::klog_boot_info!(
-            "[USER] disk root installed: {} files, /disk/init read back {} bytes",
-            count,
-            elf.len()
-        ),
-        _ => crate::klog_boot_info!(
-            "[USER] disk root install incomplete: {} files unpacked, /disk/init unreadable",
-            count
-        ),
-    }
-}
-
-// ============================================================================
 // boot 启动编排 (阶段 4b: 自 privileged::proc::launch_first_user_process 下沉)
 // ============================================================================
 
 /// 启动首个用户进程 (init) — 阶段 4b 自 privileged 下沉的 boot 编排.
 ///
-/// 编排步骤:
-/// 1. 挂载 ramfs 为 `/`
-/// 2. 解压 boot-module 交付的 initramfs cpio 到 ramfs
-/// 3. 加载 `/init` ELF (仅 boot-module, 无内嵌回退), 创建 PID 1
-/// 4. 经 privileged 机制入口进入 Ring 3 / EL0
+/// 根选择:
+/// - `/` 已被 EGFS 占据 (磁盘正常启动/空盘首启): 不挂 ramfs, 已安装盘直接装载
+///   盘上 `init_path`; 空盘仅在根上解包一次 boot-module 后装载.
+/// - `/` 未挂载 (无盘 memory mode / `egfs.memory=1` 安装器介质): 挂 ramfs 到 `/`,
+///   解包 boot-module, 装载 `init_path`.
 ///
 /// 正常路径下进入用户态不返回; 若机制入口返回, 尾部停机兜底.
 pub fn launch_first_user_process() -> ! {
     crate::klog_boot_info!("[USER] Launching init process...");
 
-    // 1. 挂载 ramfs 为根文件系统
-    let mount_result = crate::functions::fs::vfs_mount_safe("/", "ramfs");
-    crate::klog_boot_info!("[USER] ramfs mount result={}", mount_result);
-    if mount_result < 0 {
-        crate::klog_boot_info!("[USER] Warning: ramfs mount on / failed ({})", mount_result);
-    }
-
-    // 2. 解压 boot-module initramfs 并从 ramfs 加载 rdinit 选中的 PID 1 (缺省 /init)
     crate::privileged::proc::set_init_status(INIT_STATUS_UNPACKING);
     let init_path = crate::privileged::boot::get_boot_info().init_path.as_str();
 
+    let (pid, fell_back) = if crate::functions::fs::api::vfs_is_mount_point_safe("/") {
+        crate::klog_boot_info!("[USER] root is EGFS (direct boot), skip ramfs mount");
+        load_init_from_egfs_root(init_path)
+    } else {
+        // 1. 挂载 ramfs 为根文件系统 (无盘 memory mode / 安装器/救援介质)
+        let mount_result = crate::functions::fs::vfs_mount_safe("/", "ramfs");
+        crate::klog_boot_info!("[USER] ramfs mount result={}", mount_result);
+        if mount_result < 0 {
+            crate::klog_boot_info!("[USER] Warning: ramfs mount on / failed ({})", mount_result);
+        }
+        // 2. 解压 boot-module initramfs 并装载 rdinit 选中的 PID 1 (缺省 /init)
+        load_init_from_initramfs(init_path)
+    };
+
     #[cfg(target_arch = "x86_64")]
     {
-        // 严格零嵌入 (D4): init 只来自引导器 boot-module (initramfs cpio); 无内嵌 init.bin 回退.
-        let (pid, fell_back) = load_init_from_initramfs(init_path);
+        // 严格零嵌入 (D4): init 只来自引导器 boot-module 或已安装 EGFS 根;
+        // 无内嵌 init.bin 回退.
         if pid > 0 {
             crate::privileged::proc::set_init_status(INIT_STATUS_RUNNING);
             let loaded_path = if fell_back { "/init" } else { init_path };
@@ -250,9 +254,6 @@ pub fn launch_first_user_process() -> ! {
         // 与本处 EL1 侧的中断屏蔽状态无关, 故无需恢复.
         let _saved = crate::arch!(interrupt_disable());
 
-        // 严格零嵌入 (D4): init 只来自 boot-module (DTB /chosen initrd); 无内嵌 init.bin 回退;
-        // 无 module /init ⇒ 落到下方 halt 循环 (不再回退 init.bin).
-        let (pid, fell_back) = load_init_from_initramfs(init_path);
         if pid > 0 {
             crate::privileged::proc::set_init_status(INIT_STATUS_RUNNING);
             let loaded_path = if fell_back { "/init" } else { init_path };

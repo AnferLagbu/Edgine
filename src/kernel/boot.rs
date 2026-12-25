@@ -477,25 +477,20 @@ fn boot_rootfs_and_probes() {
                     .spa
                     .disk_present
                     .store(true, core::sync::atomic::Ordering::Release);
-                // 引导根恒为 ramfs/initramfs (Linux 式): EGFS 只挂非根挂载点 /disk, 由用户态
-                // init 经 pivot_root 切进去. 抢占 "/" 会让随后的 ramfs 挂载撞 AlreadyExists,
-                // initramfs 解包与 /init 读取全部落空 ⇒ 带盘反而进不了用户态.
-                // 用安全接口 (自动 NUL 终止); 原 b"/".as_ptr() / b"egfs".as_ptr() 无终止符,
-                // ptr_to_str 越界读 → fs_name 非 "egfs" → from_name Unknown → -EOPNOTSUPP(潜藏 bug).
-                let r = crate::functions::fs::api::vfs_mount_safe("/disk", "egfs");
+                // 已安装/空盘 EGFS 直接占根: 不再挂 ramfs 与 /disk 双树, 也不在
+                // 内核里二次解压 cpio. 空盘首次由 functions::init 在根就绪后只解包
+                // 一次到 EGFS; 已安装盘直接读盘上 /init. 安装器介质用 egfs.memory=1
+                // 跳过本分支, 保留 ramfs 引导环境.
+                let r = crate::functions::fs::api::vfs_mount_safe("/", "egfs");
                 if r == 0 {
                     let n_drives = crate::functions::fs::egfs::entry::get_egfs()
                         .drives_discovered()
                         .len() as u64;
                     if n_drives > 1 {
-                        crate::klog_boot_info!("EGFS mounted at /disk ({} drives)", n_drives);
+                        crate::klog_boot_info!("EGFS mounted at / ({} drives)", n_drives);
                     } else {
-                        crate::klog_boot_info!("EGFS mounted at /disk (disk)");
+                        crate::klog_boot_info!("EGFS mounted at / (disk)");
                     }
-                    // D5-g: 盘上首启把载体全量安装到 /disk, 用户态 init 切根后才有可执行体.
-                    // 放在挂载成功之后、ramfs 挂根之前: /disk 前缀已可被 find_mount 命中,
-                    // 与引导根是否就位无关 (最长前缀匹配不要求 "/" 先挂).
-                    crate::functions::init::install_disk_root();
                 } else {
                     crate::klog_boot_info!("EGFS mount failed (r={})", r);
                 }
