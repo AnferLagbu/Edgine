@@ -116,6 +116,20 @@ pub trait File: Send + Sync + 'static {
         None
     }
 
+    /// 设备共享对象映射钩子: 返回 `offset` / 页对齐长度 `len` 对应的匿名
+    /// 共享页对象; 默认 `None`, 走页缓存文件映射路径.
+    ///
+    /// 供 DRM dumb buffer 一类"只能映射内核拥有的缓冲对象、不能映射物理
+    /// scanout"的设备 fd 使用; `mmap` 在解析到 `Some` 时要求 `MAP_SHARED`
+    /// 并直接建立共享匿名映射, 不再进入页缓存路径.
+    fn mmap_shared_object(
+        &self,
+        _offset: u64,
+        _len: usize,
+    ) -> Option<alloc::sync::Arc<crate::privileged::mm::AnonShared>> {
+        None
+    }
+
     /// 对象在 VFS inode 命名空间 (`pcache` / `inotify` 键空间) 中的编号.
     ///
     /// 默认 `None`: 伪 inode 对象 (管道端点等) 的编号是合成值, 不是命名空间
@@ -265,5 +279,13 @@ impl File for RegularFile {
                 usize::try_from(mount).ok()
             },
         })
+    }
+
+    fn mmap_shared_object(
+        &self,
+        offset: u64,
+        len: usize,
+    ) -> Option<alloc::sync::Arc<crate::privileged::mm::AnonShared>> {
+        self.inode.mmap_shared_object(offset, len)
     }
 }

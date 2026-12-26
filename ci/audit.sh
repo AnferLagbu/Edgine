@@ -1155,6 +1155,38 @@ if [ "$MODE" = "full" ]; then
             err "QEMU aarch64 virtio-input 键盘全链路失败 (exit=$INPUT_A64_RC, 全量输出见 $INPUT_A64_EVIDENCE)"
         fi
 
+        # GFX-2 x86_64 DRM/KMS legacy 腿: /dev/dri/card0 所有/缓冲/呈现全链路,
+        # QEMU monitor screendump 校验 SETCRTC 红块 -> PAGE_FLIP 绿块.
+        DRM_EVIDENCE="$EVIDENCE_DIR/audit_qemu_drm_x86_64.log"
+        set +e
+        DRM_OUT=$("$PROJECT_ROOT/scripts/qemu_drm_test.sh" 2>&1)
+        DRM_RC=$?
+        set -e
+        printf '%s\n' "$DRM_OUT" > "$DRM_EVIDENCE"
+        printf '%s\n' "$DRM_OUT" | tail -6
+        printf '   全量输出: %s\n' "$DRM_EVIDENCE"
+        if [ "$DRM_RC" -eq 0 ]; then
+            ok "QEMU x86_64 simpledrm DRM 全链路通过 (GFX-2: ioctl/master/dumb/setcrtc/flip/event/screendump/cleanup)"
+        else
+            err "QEMU x86_64 simpledrm DRM 全链路失败 (exit=$DRM_RC, 全量输出见 $DRM_EVIDENCE)"
+        fi
+
+        # GFX-2 aarch64 DRM/KMS legacy 腿: DTB 注入 simple-framebuffer,
+        # QEMU monitor pmemsave 读显存首像素验证红->绿块切换.
+        DRM_A64_EVIDENCE="$EVIDENCE_DIR/audit_qemu_drm_aarch64.log"
+        set +e
+        DRM_A64_OUT=$("$PROJECT_ROOT/scripts/qemu_drm_a64_test.sh" 2>&1)
+        DRM_A64_RC=$?
+        set -e
+        printf '%s\n' "$DRM_A64_OUT" > "$DRM_A64_EVIDENCE"
+        printf '%s\n' "$DRM_A64_OUT" | tail -6
+        printf '   全量输出: %s\n' "$DRM_A64_EVIDENCE"
+        if [ "$DRM_A64_RC" -eq 0 ]; then
+            ok "QEMU aarch64 simpledrm DRM 全链路通过 (GFX-2: ioctl/master/dumb/setcrtc/flip/event/pmemsave/cleanup)"
+        else
+            err "QEMU aarch64 simpledrm DRM 全链路失败 (exit=$DRM_A64_RC, 全量输出见 $DRM_A64_EVIDENCE)"
+        fi
+
         # K-07a: 线程组判据的固定轮次压力 (专项脚本 scripts/thread_stress_test.sh).
         # 多线程缺陷 (丢唤醒 / join 竞态 / 跨核时序) 天然偶发, 单次启动不足以判稳;
         # full 档固定每架构 N 轮 (默认 3, THREAD_STRESS_ROUNDS 可上调). 与上一子腿

@@ -176,6 +176,18 @@ impl MutexInner {
     pub fn new() -> Self {
         Self::default()
     }
+
+    /// 常量构造互斥锁内部状态 — 供 `static` 锁对象使用.
+    #[must_use]
+    pub const fn new_const() -> Self {
+        Self {
+            locked: AtomicU32::new(0),
+            owner: AtomicI32::new(-1),
+            depth: AtomicU32::new(0),
+            acquire_time: AtomicU64::new(0),
+            inner_spinlock: SpinLockInner::new(),
+        }
+    }
 }
 
 /// 读写锁 (`RwLock`) 内部状态 (与 C 版本 `rwlock_t` 兼容)

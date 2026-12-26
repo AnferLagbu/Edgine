@@ -47,6 +47,8 @@ const PHYS_HEADER_SECTIONS: &[&str] = &[".multiboot1", ".multiboot2", ".image_he
 
 /// SHT_* / SHF_* 常量（ELF64 规范值）。
 const SHT_PROGBITS: u32 = 1;
+/// 绝对符号节索引（常量/尺寸等非装载地址, 不构成合法 LMA 指针目标）.
+const SHN_ABS: u16 = 0xfff1;
 const SHT_SYMTAB: u32 = 2;
 const SHT_NOBITS: u32 = 8;
 const SHF_ALLOC: u64 = 0x2;
@@ -129,7 +131,9 @@ fn symbol_lmas(elf: &Elf, kb: u64) -> HashSet<u64> {
         for k in 0..n {
             let o = usize::try_from(s.off).expect("section offset fits usize") + k * 24;
             let shndx = rd_u16(&elf.raw, o + 6);
-            if shndx == 0 {
+            // 未定义与绝对符号（如 `_image_size`）不是装载地址, 跳过;
+            // 否则与位图元数据里的普通常量碰巧同值时会误报烘焙 LMA 指针.
+            if shndx == 0 || shndx == SHN_ABS {
                 continue;
             }
             let val = rd_u64(&elf.raw, o + 8);

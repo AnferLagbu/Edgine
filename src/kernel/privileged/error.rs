@@ -20,6 +20,8 @@ use crate::privileged::errno::Errno;
 pub enum KernelError {
     /// 权限不足 (EPERM=1)
     PermissionDenied,
+    /// 访问被拒绝 — 操作对象存在但调用方无权执行 (EACCES=13)
+    AccessDenied,
     /// I/O 错误 (EIO=5)
     Io,
     /// 文件/路径不存在 (ENOENT=2)
@@ -100,6 +102,7 @@ impl core::fmt::Display for KernelError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             Self::PermissionDenied => write!(f, "权限不足"),
+            Self::AccessDenied => write!(f, "访问被拒绝"),
             Self::Io => write!(f, "I/O 错误"),
             Self::FileNotFound => write!(f, "文件不存在"),
             Self::NoSuchProcess => write!(f, "进程不存在"),
@@ -147,6 +150,7 @@ impl KernelError {
     pub const fn from_i32(rc: i32) -> Self {
         match rc {
             1 => Self::PermissionDenied,
+            13 => Self::AccessDenied,
             5 => Self::Io,
             2 => Self::FileNotFound,
             3 => Self::NoSuchProcess,
@@ -189,6 +193,7 @@ impl KernelError {
     pub const fn as_errno(self) -> Errno {
         match self {
             Self::PermissionDenied => Errno::Eperm,
+            Self::AccessDenied => Errno::Eacces,
             Self::Io => Errno::Eio,
             Self::FileNotFound => Errno::Enoent,
             Self::NoSuchProcess => Errno::Esrch,

@@ -16,6 +16,7 @@
 
 pub mod arch_prctl;
 pub mod dhcpv6;
+pub mod drm;
 pub mod egdf;
 pub mod input;
 pub mod linux_syscall;

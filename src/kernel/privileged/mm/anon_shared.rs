@@ -48,6 +48,27 @@ impl AnonShared {
         self.len == 0
     }
 
+    /// 顺序快照对象覆盖的全部页的物理地址（不存在则分配清零）.
+    ///
+    /// 调用方必须持有本对象的 `Arc`（保证快照的有效期内页不会被 `Drop`
+    /// 归还），且**不得**在驱动锁/内核堆锁内调用：本方法返回堆分配的
+    /// `Vec`，其析构同样要求在锁外完成。对象页只增不删，逐页取用
+    /// [`Self::get_or_alloc`] 不会与并发缺页产生生命周期竞争.
+    #[must_use]
+    pub fn snapshot_pages(&self) -> Option<alloc::vec::Vec<PhysAddr>> {
+        let page = crate::privileged::glue::usize_from_u64(PAGE_SIZE);
+        if page == 0 {
+            return None;
+        }
+        let count = self.len.div_ceil(page);
+        let mut out = alloc::vec::Vec::with_capacity(count);
+        for idx in 0..count {
+            let offset = idx.checked_mul(page)?;
+            out.push(self.get_or_alloc(offset)?);
+        }
+        Some(out)
+    }
+
     /// 取指定页内偏移的物理页；不存在时分配并清零.
     ///
     /// `offset` 必须页对齐且落在对象范围内，否则返回 `None`（调用侧按 OOM /
@@ -74,6 +95,53 @@ impl AnonShared {
         pages.insert(offset, phys);
         Some(phys)
     }
+}
+
+/// 从页物理地址快照按字节偏移拷贝一段数据到调用方切片.
+///
+/// `pages` 必须是 [`AnonShared::snapshot_pages`] 返回的快照且调用方仍持有对象
+/// `Arc`; `offset` 以对象起始为 0, 允许跨页; 越界、页缺失或偏移溢出返回
+/// `false` 且不保证 `dst` 内容. 成功返回 `true`.
+#[must_use]
+pub fn copy_pages_to_slice(pages: &[PhysAddr], offset: usize, dst: &mut [u8]) -> bool {
+    let page_bytes = crate::privileged::glue::usize_from_u64(PAGE_SIZE);
+    if page_bytes == 0 {
+        return dst.is_empty();
+    }
+    let Some(end) = offset.checked_add(dst.len()) else {
+        return false;
+    };
+    let Some(total) = pages.len().checked_mul(page_bytes) else {
+        return false;
+    };
+    if end > total {
+        return false;
+    }
+    let mut src_off = offset;
+    let mut done = 0usize;
+    while done < dst.len() {
+        let page_idx = src_off / page_bytes;
+        let page_off = src_off % page_bytes;
+        let seg_len = (dst.len() - done).min(page_bytes - page_off);
+        let Some(page) = pages.get(page_idx) else {
+            return false;
+        };
+        let src = crate::privileged::mm::phys_to_virt(page.as_u64()) + page_off as u64;
+        // SAFETY: `src` 指向 `pages[page_idx]` 拥有的有效单页帧内的可读直射区
+        // 字节区间 (`page_off + seg_len <= page_bytes`); `dst[done..]` 是本函数
+        // 调用方的独立切片, 两区间不重叠; 调用方持有快照对应对象的 Arc 保证页
+        // 未归还.
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                src as *const u8,
+                dst[done..done + seg_len].as_mut_ptr(),
+                seg_len,
+            );
+        }
+        done += seg_len;
+        src_off += seg_len;
+    }
+    true
 }
 
 impl fmt::Debug for AnonShared {

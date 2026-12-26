@@ -5,9 +5,10 @@ pub mod vga_text;
 /// VT 层 — 16 个用户槽位, 按需分配与 active 切换
 pub mod vt;
 
-use crate::privileged::driver::Framebuffer;
+use crate::privileged::driver::{Framebuffer, PixelFormat};
+use crate::privileged::mm::{PAGE_SIZE, PhysAddr};
 use crate::privileged::sync::IrqSpinLock;
-use core::sync::atomic::{AtomicU8, Ordering};
+use core::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use gfx_console::GfxConsole;
 
 /// 可见显示权的当前持有者.
@@ -22,17 +23,217 @@ enum DisplayOwner {
     Unclaimed = 0,
     /// `GfxConsole` 持有 scanout, 日志写入帧缓冲.
     Gfx = 1,
+    /// 用户态 DRM master 持有 scanout; 图形控制台挂起、日志不再镜像.
+    Gui = 2,
 }
 
 /// 显示权令牌 — `GfxConsole` 只有在 `resume` 成功后才会置位.
 static DISPLAY_OWNER: AtomicU8 = AtomicU8::new(DisplayOwner::Unclaimed as u8);
 
+/// 当前 GUI 显示权令牌; 0 表示没有 GUI 持有者.
+///
+/// 令牌值即 DRM master 的 file cookie, `display_gui_claim` 与
+/// `display_gui_release` 只认可匹配 cookie 的持有者. 令牌只在
+/// `GFX_CONSOLE` 锁内改写（panic 抢占路径为无锁原子标记）.
+static GUI_OWNER: AtomicU64 = AtomicU64::new(0);
+
 /// 读取当前显示权持有者.
 fn display_owner() -> DisplayOwner {
     match DISPLAY_OWNER.load(Ordering::Acquire) {
         x if x == DisplayOwner::Gfx as u8 => DisplayOwner::Gfx,
+        x if x == DisplayOwner::Gui as u8 => DisplayOwner::Gui,
         _ => DisplayOwner::Unclaimed,
     }
+}
+
+/// 当前 GUI 显示权令牌 — 没有 GUI 持有显示时返回 `None`.
+#[must_use]
+pub fn display_gui_owner() -> Option<u64> {
+    if display_owner() != DisplayOwner::Gui {
+        return None;
+    }
+    match GUI_OWNER.load(Ordering::Acquire) {
+        0 => None,
+        cookie => Some(cookie),
+    }
+}
+
+/// 用户态 GUI 认领显示权 — 挂起图形控制台并停止日志镜像.
+///
+/// 只有当前处于 `Gfx` 状态且存在 active 控制台时才成功; 已由 `Gui` 或
+/// `Unclaimed` 持有时返回 `false`, 不抢占. 成功后在 `GFX_CONSOLE` 锁内
+/// 先 suspend 控制台再置令牌, `mirror_line` 在锁内复核 owner, 不会出现
+/// 认领竞态下日志写入新画面.
+pub fn display_gui_claim(cookie: u64) -> bool {
+    if cookie == 0 {
+        return false;
+    }
+    let mut table = GFX_CONSOLE.lock();
+    if display_owner() != DisplayOwner::Gfx {
+        return false;
+    }
+    let Some(console) = table.active_console() else {
+        return false;
+    };
+    console.suspend();
+    GUI_OWNER.store(cookie, Ordering::Release);
+    DISPLAY_OWNER.store(DisplayOwner::Gui as u8, Ordering::Release);
+    true
+}
+
+/// 释放用户态 GUI 显示权并恢复图形控制台.
+///
+/// 令牌不匹配（不是当前持有者）时返回 `false` 且不动显示状态. 匹配时清除
+/// GUI 令牌并尝试 `resume` active 控制台; 帧缓冲不可用时 owner 退回
+/// `Unclaimed` 以保证后续 fail-closed. 返回值只表示“确实由该 cookie 释放”.
+pub fn display_gui_release(cookie: u64) -> bool {
+    if cookie == 0 {
+        return false;
+    }
+    let mut table = GFX_CONSOLE.lock();
+    if display_owner() != DisplayOwner::Gui || GUI_OWNER.load(Ordering::Acquire) != cookie {
+        return false;
+    }
+    let resumed = if let Some(mut guard) = crate::privileged::driver::get_framebuffer() {
+        if let Some(fb) = guard.as_mut() {
+            if let Some(console) = table.active_console() {
+                console.resume(fb);
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        }
+    } else {
+        false
+    };
+    GUI_OWNER.store(0, Ordering::Release);
+    let next_owner = if resumed {
+        DisplayOwner::Gfx
+    } else {
+        DisplayOwner::Unclaimed
+    };
+    DISPLAY_OWNER.store(next_owner as u8, Ordering::Release);
+    true
+}
+
+/// 在已持有 `GFX_CONSOLE` 锁时撤销 GUI 持有者（VT 切换路径用）.
+///
+/// 把 owner 置回 `Gfx`, 由调用方随后 suspend 旧控制台、resume 新控制台.
+pub(crate) fn revoke_gui_owner_locked() {
+    GUI_OWNER.store(0, Ordering::Release);
+    if display_owner() == DisplayOwner::Gui {
+        DISPLAY_OWNER.store(DisplayOwner::Gfx as u8, Ordering::Release);
+    }
+}
+
+/// panic 抢占: 无锁标记 GUI 已暂停, 把显示权交回图形/文本兜底路径.
+///
+/// panic 上下文不能阻塞等 `GFX_CONSOLE`; 先清 GUI 令牌再 CAS owner, 使随后
+/// 到达的 DRM present/release 看到 owner 失配而失败, 不会继续改写 panic 画面.
+fn mark_gui_paused() {
+    GUI_OWNER.store(0, Ordering::Release);
+    let _ = DISPLAY_OWNER.compare_exchange(
+        DisplayOwner::Gui as u8,
+        DisplayOwner::Gfx as u8,
+        Ordering::AcqRel,
+        Ordering::Acquire,
+    );
+}
+
+/// 用户态 GUI 呈现一帧到物理 scanout（CPU 拷贝）.
+///
+/// 调用方在无锁阶段完成 `AnonShared::snapshot_pages` 并持有对象 `Arc`,
+/// 本函数只在 `GFX_CONSOLE` → `GLOBAL_FRAMEBUFFER` 锁内把 `pages` 描述的
+/// 缓冲按行拷到显存, 不触碰 `AnonShared.pages` 锁, 不分配堆内存.
+///
+/// 返回 `false` 表示令牌失配（VT 切换/panic/已释放）、帧缓冲不可用或
+/// 尺寸/格式/行距/页表越界; 任何失败都不改写显存.
+#[must_use]
+pub fn display_gui_present(
+    cookie: u64,
+    width: u32,
+    height: u32,
+    pitch: u32,
+    format: PixelFormat,
+    pages: &[PhysAddr],
+) -> bool {
+    const CHUNK: usize = 512;
+    if cookie == 0 {
+        return false;
+    }
+    let mut table = GFX_CONSOLE.lock();
+    if display_owner() != DisplayOwner::Gui || GUI_OWNER.load(Ordering::Acquire) != cookie {
+        return false;
+    }
+    if table.active_console().is_none() {
+        return false;
+    }
+    let Some(mut guard) = crate::privileged::driver::get_framebuffer() else {
+        return false;
+    };
+    let Some(fb) = guard.as_mut() else {
+        return false;
+    };
+    if width != fb.width() || height != fb.height() || format != fb.format() {
+        return false;
+    }
+    let Ok(row_len) = usize::try_from(width)
+        .ok()
+        .and_then(|w| w.checked_mul(format.bytes_per_pixel()))
+        .ok_or(())
+    else {
+        return false;
+    };
+    let Ok(pitch_usize) = usize::try_from(pitch) else {
+        return false;
+    };
+    if pitch_usize < row_len {
+        return false;
+    }
+    let Ok(height_usize) = usize::try_from(height) else {
+        return false;
+    };
+    let Some(required) = pitch_usize.checked_mul(height_usize) else {
+        return false;
+    };
+    let Ok(page_bytes) = usize::try_from(PAGE_SIZE) else {
+        return false;
+    };
+    if page_bytes == 0 {
+        return false;
+    }
+    let Some(buf_bytes) = pages.len().checked_mul(page_bytes) else {
+        return false;
+    };
+    if required > buf_bytes {
+        return false;
+    }
+
+    let mut buf = [0u8; CHUNK];
+    for y in 0..height_usize {
+        let Some(row_base) = y.checked_mul(pitch_usize) else {
+            return false;
+        };
+        let mut copied = 0usize;
+        while copied < row_len {
+            let chunk_len = (row_len - copied).min(CHUNK);
+            if !crate::privileged::mm::anon_shared::copy_pages_to_slice(
+                pages,
+                row_base + copied,
+                &mut buf[..chunk_len],
+            ) {
+                return false;
+            }
+            let Ok(y_u32) = u32::try_from(y) else {
+                return false;
+            };
+            fb.write_row_segment(y_u32, copied, &buf[..chunk_len]);
+            copied += chunk_len;
+        }
+    }
+    true
 }
 
 // B04-08 / B04-AUDIT-005 #5: 控制台实例放在 `GFX_CONSOLE` 锁里, 锁本身就是访问
@@ -256,9 +457,23 @@ where
 /// **并发**: 任意 CPU 可调用. 帧缓冲这条腿由 `GFX_CONSOLE` 锁串行 (整行原子落屏),
 /// 文本这条腿由 `vga_text` 自己的 `SCREEN` 锁串行; 两者都无"仅 BSP"约束.
 pub fn mirror_line(line: &[u8]) {
+    // GUI 持有时日志不镜像到 scanout, 也不落 VGA 文本控制台.
+    if display_owner() == DisplayOwner::Gui {
+        return;
+    }
     let gfx_written = display_owner() == DisplayOwner::Gfx
-        && core::str::from_utf8(line)
-            .is_ok_and(|s| with_console(|c, fb| c.write_str(fb, s)).is_some());
+        && core::str::from_utf8(line).is_ok_and(|s| {
+            with_console(|c, fb| {
+                // 锁内复核 owner: 与 display_gui_claim / VT 切换串行, 避免认领
+                // 窗口里把日志写进新画面或挂起中的控制台.
+                if display_owner() != DisplayOwner::Gfx {
+                    return false;
+                }
+                c.write_str(fb, s);
+                true
+            })
+            .unwrap_or(false)
+        });
     #[cfg(target_arch = "x86_64")]
     if !gfx_written {
         vga_text::write_bytes(line);
@@ -273,6 +488,8 @@ pub fn mirror_line(line: &[u8]) {
 /// 优先使用已存在的 `GfxConsole` 实例; 未建立 (或两把锁被占) 时退到 VGA 文本
 /// 控制台, 两者都没有 (aarch64 或文本控制台也未接管) 时什么也不做 (至少串口已输出)。
 pub fn gfx_console_panic_reclaim(msg: &str) {
+    // panic 无条件抢占: 先标记 GUI 暂停, 再尝试接管显示.
+    mark_gui_paused();
     if with_console_try(|c, fb| c.panic_reclaim(fb, msg)).is_none() {
         #[cfg(target_arch = "x86_64")]
         vga_text::panic_reclaim();

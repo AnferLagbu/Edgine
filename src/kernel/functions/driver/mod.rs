@@ -50,6 +50,8 @@ pub mod virtio;
 
 /// 显示子系统 (DDC + HDMI) 安全封装
 pub mod display;
+/// DRM/KMS legacy 卡片控制面 (`/dev/dri/card0`; GFX-2)
+pub mod drm;
 /// 帧缓冲 syscall 安全代理 (fb_open/fb_mmap/fb_release, T2 批 5)
 pub mod fb;
 /// 输入设备核心 (evdev `/dev/input/eventN` 与每 open 队列; GFX-1)

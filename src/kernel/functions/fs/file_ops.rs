@@ -137,7 +137,12 @@ pub fn ioctl_syscall(fd: i32, request: u64, arg: u64) -> i64 {
     if request == TIOCSCTTY {
         return tty_ctty_ioctl(handle_id, arg);
     }
-    if arg == 0 {
+    // DRM ioctl 的 type 字节固定为 'd': SET_MASTER/DROP_MASTER 参数就是 0,
+    // 结构指针命令的 0 参数则应交对象层按 EFAULT 判, 不能套用下面的
+    // "arg == 0 即非法" 通用前置.
+    let request_low = crate::functions::intcast::low_u32_from_u64(request);
+    let is_drm_request = ((request_low >> 8) & 0xff) == u32::from(b'd');
+    if arg == 0 && !is_drm_request {
         return Errno::Einval.as_ret();
     }
     // VT_ACTIVATE 是 tty 专属 ioctl: 先验证 fd 确实是打开的终端, 再执行.

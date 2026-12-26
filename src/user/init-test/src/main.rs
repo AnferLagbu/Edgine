@@ -169,6 +169,8 @@ pub extern "C" fn _start() -> ! {
     // GFX-1 aarch64: virtio-input 键盘全链路探针 (与 x86 共用 input-evdev 标记).
     #[cfg(target_arch = "aarch64")]
     probe_if_selftest!(selftest, virtio_evdev_probe(file_present(b"/opt/edgine-test/share/input-evdev\0")););
+    // GFX-2 DRM/KMS legacy 探针: /dev/dri/card0 全链路 (双架构 simpledrm).
+    probe_if_selftest!(selftest, drm_probe(file_present(b"/opt/edgine-test/share/gfx-drm\0")););
     // IPC 机制探针: 覆盖 `kernel_init` 的 `ipc_init()` 接线 (未接线时首次
     // `pipe()` 会按 0..IPC_MAX_PIPES 索引空 Vec 而越界 panic). 须在 fork 前
     // 同步完成, 避免与 echo 子进程的 fd 分配交错.
@@ -773,6 +775,1174 @@ fn evdev_probe(enabled: bool) {
                 .d(i64::from(mouse_ok));
         });
     }
+}
+
+/// GFX-2: 按扫描输出布局生成纯色像素字节 (返回 `(字节, 每像素字节数)`).
+fn drm_solid_pixel(bpp: u32, fourcc: u32, red: bool) -> ([u8; 4], usize) {
+    use userlib::sys::drm::{
+        DRM_FORMAT_ABGR8888, DRM_FORMAT_ARGB8888, DRM_FORMAT_BGR888, DRM_FORMAT_BGRA8888,
+        DRM_FORMAT_BGRX8888, DRM_FORMAT_RGB565, DRM_FORMAT_RGB888, DRM_FORMAT_RGBA8888,
+        DRM_FORMAT_RGBX8888, DRM_FORMAT_XBGR8888, DRM_FORMAT_XRGB8888,
+    };
+    let (r, g, b) = if red {
+        (0xFFu8, 0u8, 0u8)
+    } else {
+        (0u8, 0xFFu8, 0u8)
+    };
+    match (bpp, fourcc) {
+        (16, DRM_FORMAT_RGB565) => {
+            let v = (u16::from(r >> 3) << 11) | (u16::from(g >> 2) << 5) | u16::from(b >> 3);
+            let [lo, hi] = v.to_le_bytes();
+            ([lo, hi, 0, 0], 2)
+        }
+        (24, DRM_FORMAT_RGB888) => ([b, g, r, 0], 3),
+        (24, DRM_FORMAT_BGR888) => ([r, g, b, 0], 3),
+        (32, DRM_FORMAT_XRGB8888 | DRM_FORMAT_ARGB8888) => ([b, g, r, 0xFF], 4),
+        (32, DRM_FORMAT_XBGR8888 | DRM_FORMAT_ABGR8888) => ([r, g, b, 0xFF], 4),
+        (32, DRM_FORMAT_RGBX8888 | DRM_FORMAT_RGBA8888) => ([0xFF, b, g, r], 4),
+        (32, DRM_FORMAT_BGRX8888 | DRM_FORMAT_BGRA8888) => ([0xFF, r, g, b], 4),
+        _ => ([0, 0, 0, 0], 0),
+    }
+}
+
+/// GFX-2: ADDFB2 的候选 fourcc 列表 (按模式 bpp; 顺序覆盖全部兼容布局).
+fn drm_fourcc_candidates(bpp: u32) -> &'static [u32] {
+    use userlib::sys::drm::{
+        DRM_FORMAT_ABGR8888, DRM_FORMAT_ARGB8888, DRM_FORMAT_BGR888, DRM_FORMAT_BGRA8888,
+        DRM_FORMAT_BGRX8888, DRM_FORMAT_RGB565, DRM_FORMAT_RGB888, DRM_FORMAT_RGBA8888,
+        DRM_FORMAT_RGBX8888, DRM_FORMAT_XBGR8888, DRM_FORMAT_XRGB8888,
+    };
+    match bpp {
+        16 => &[DRM_FORMAT_RGB565],
+        24 => &[DRM_FORMAT_RGB888, DRM_FORMAT_BGR888],
+        _ => &[
+            DRM_FORMAT_XRGB8888,
+            DRM_FORMAT_ARGB8888,
+            DRM_FORMAT_XBGR8888,
+            DRM_FORMAT_ABGR8888,
+            DRM_FORMAT_RGBX8888,
+            DRM_FORMAT_RGBA8888,
+            DRM_FORMAT_BGRX8888,
+            DRM_FORMAT_BGRA8888,
+        ],
+    }
+}
+
+/// GFX-2: 按行距/宽度/像素布局把映射缓冲填成纯色 (行尾填充字节不动).
+fn drm_fill(addr: u64, width: u32, height: u32, pitch: u32, pixel: [u8; 4], pixlen: usize) {
+    let row_bytes = usize::try_from(width).unwrap_or(0) * pixlen;
+    // SAFETY: `addr` 来自成功返回的 `mmap(..., MAP_SHARED, fd, map_offset)`,
+    // 映射长度覆盖 `pitch * height` 字节且 `PROT_WRITE`; 每行切片严格限制在
+    // `row_bytes <= pitch` 内, 调用期间映射未解除.
+    unsafe {
+        for y in 0..usize::try_from(height).unwrap_or(0) {
+            let row_addr = addr + (y as u64) * u64::from(pitch);
+            let row = core::slice::from_raw_parts_mut(row_addr as *mut u8, row_bytes);
+            for px in row.chunks_exact_mut(pixlen) {
+                px.copy_from_slice(&pixel[..pixlen]);
+            }
+        }
+    }
+}
+
+/// GFX-2: 创建 dumb buffer 并回读实际宽高/行距/长度填充.
+fn drm_make_dumb(
+    fd: i32,
+    width: u32,
+    height: u32,
+    bpp: u32,
+    step: &str,
+) -> Option<(u32, u32, u64)> {
+    use userlib::sys::drm::{DRM_IOCTL_MODE_CREATE_DUMB, DrmModeCreateDumb};
+    let mut req = DrmModeCreateDumb {
+        width,
+        height,
+        bpp,
+        ..DrmModeCreateDumb::default()
+    };
+    let rc = userlib::sys::ioctl(
+        fd,
+        u64::from(DRM_IOCTL_MODE_CREATE_DUMB),
+        (&raw mut req).cast::<u8>() as u64,
+    );
+    let min_pitch = width.saturating_mul(bpp / 8);
+    if rc != 0 || req.handle == 0 || req.pitch < min_pitch || req.size == 0 {
+        line(|w| {
+            w.s("[DRM] FAIL step=").s(step).s(" rc=").d(i64::from(rc));
+        });
+        return None;
+    }
+    Some((req.handle, req.pitch, req.size))
+}
+
+/// GFX-2: `MAP_DUMB` 并 `mmap` 映射 dumb buffer, 返回 (映射地址, 偏移).
+fn drm_map_dumb(fd: i32, handle: u32, aligned_len: u64, step: &str) -> Option<(u64, u64)> {
+    use userlib::sys::drm::{DRM_IOCTL_MODE_MAP_DUMB, DrmModeMapDumb};
+    let mut req = DrmModeMapDumb {
+        handle,
+        ..DrmModeMapDumb::default()
+    };
+    let rc = userlib::sys::ioctl(
+        fd,
+        u64::from(DRM_IOCTL_MODE_MAP_DUMB),
+        (&raw mut req).cast::<u8>() as u64,
+    );
+    if rc != 0 || req.offset == 0 || req.pad != 0 {
+        line(|w| {
+            w.s("[DRM] FAIL step=").s(step).s(" rc=").d(i64::from(rc));
+        });
+        return None;
+    }
+    let addr = mmap(
+        0,
+        aligned_len,
+        PROT_READ | PROT_WRITE,
+        MAP_SHARED,
+        fd,
+        req.offset.cast_signed(),
+    );
+    if addr <= 0 {
+        line(|w| {
+            w.s("[DRM] FAIL step=").s(step).s(" mmap=").d(addr);
+        });
+        return None;
+    }
+    Some((addr.cast_unsigned(), req.offset))
+}
+
+macro_rules! drm_fail_rc {
+    ($step:expr, $rc:expr) => {
+        line(|w| {
+            w.s("[DRM] FAIL step=").s($step).s(" rc=").d(i64::from($rc));
+        });
+    };
+}
+
+macro_rules! drm_need {
+    ($cond:expr, $step:expr) => {
+        if !$cond {
+            line(|w| {
+                w.s("[DRM] FAIL step=").s($step);
+            });
+            return Err(());
+        }
+    };
+}
+
+macro_rules! drm_rc_eq {
+    ($expr:expr, $want:expr, $step:expr) => {{
+        let rc = $expr;
+        if rc != $want {
+            drm_fail_rc!($step, rc);
+            return Err(());
+        }
+    }};
+}
+
+/// GFX-2: 检查 `/dev/dri` 目录项、缺失节点与打开 `/dev/dri/card0`.
+fn drm_open_card() -> Result<i32, ()> {
+    let mut dir_ok = false;
+    let dir_fd = fs_open(b"/dev/dri\0", O_RDONLY, 0);
+    if dir_fd >= 0 {
+        for _ in 0..8 {
+            let mut entry = UserDirEntry {
+                node: 0,
+                file_type: 0,
+                name: [0u8; 256],
+            };
+            let rc = fs_readdir(dir_fd, &mut entry);
+            if rc <= 0 {
+                break;
+            }
+            if entry.name.starts_with(b"card0") && entry.name.get(5).copied() == Some(0) {
+                dir_ok = true;
+            }
+        }
+        let _ = fs_close(dir_fd);
+    }
+    drm_need!(dir_ok, "dir");
+    drm_rc_eq!(
+        fs_open(b"/dev/dri/renderD128\0", O_RDONLY, 0),
+        -2,
+        "missing_render"
+    );
+    drm_rc_eq!(
+        fs_open(b"/dev/dri/controlD64\0", O_RDONLY, 0),
+        -2,
+        "missing_control"
+    );
+    let fd = fs_open(b"/dev/dri/card0\0", O_RDWR, 0);
+    if fd < 0 {
+        drm_fail_rc!("open", fd);
+        return Err(());
+    }
+    Ok(fd)
+}
+
+/// GFX-2: `VERSION` 正例与截断/坏指针负控制.
+fn drm_check_version(fd: i32) -> Result<(), ()> {
+    use userlib::sys::drm::{DRM_IOCTL_VERSION, DrmVersion};
+    use userlib::sys::ioctl;
+    let mut name_buf = [0u8; 16];
+    let mut date_buf = [0u8; 8];
+    let mut desc_buf = [0u8; 48];
+    let mut ver = DrmVersion {
+        name_len: name_buf.len(),
+        name: name_buf.as_mut_ptr() as u64,
+        date_len: date_buf.len(),
+        date: date_buf.as_mut_ptr() as u64,
+        desc_len: desc_buf.len(),
+        desc: desc_buf.as_mut_ptr() as u64,
+        ..DrmVersion::default()
+    };
+    drm_rc_eq!(
+        ioctl(
+            fd,
+            u64::from(DRM_IOCTL_VERSION),
+            (&raw mut ver).cast::<u8>() as u64
+        ),
+        0,
+        "version"
+    );
+    drm_need!(
+        ver.version_major == 0
+            && ver.version_minor == 1
+            && ver.name_len == 7
+            && name_buf.starts_with(b"edgine\0")
+            && date_buf.starts_with(b"2026\0")
+            && desc_buf.starts_with(b"Edgine"),
+        "version_fields"
+    );
+    let mut tiny = [0u8; 2];
+    let mut ver_tiny = DrmVersion {
+        name_len: tiny.len(),
+        name: tiny.as_mut_ptr() as u64,
+        ..DrmVersion::default()
+    };
+    drm_rc_eq!(
+        ioctl(
+            fd,
+            u64::from(DRM_IOCTL_VERSION),
+            (&raw mut ver_tiny).cast::<u8>() as u64
+        ),
+        0,
+        "version_trunc"
+    );
+    drm_need!(
+        ver_tiny.name_len == 7 && &tiny == b"ed",
+        "version_trunc_out"
+    );
+    drm_rc_eq!(
+        ioctl(fd, u64::from(DRM_IOCTL_VERSION), 0),
+        -14,
+        "version_fault"
+    );
+    Ok(())
+}
+
+/// GFX-2: `GET_CAP` 正例/未知能力负控制, 返回首选每像素位数.
+fn drm_check_caps(fd: i32) -> Result<u32, ()> {
+    use userlib::sys::drm::{
+        DRM_CAP_DUMB_BUFFER, DRM_CAP_DUMB_PREFERRED_DEPTH, DRM_CAP_PRIME, DRM_IOCTL_GET_CAP,
+        DrmGetCap,
+    };
+    use userlib::sys::ioctl;
+    let mut cap = DrmGetCap {
+        capability: DRM_CAP_DUMB_BUFFER,
+        ..DrmGetCap::default()
+    };
+    drm_rc_eq!(
+        ioctl(
+            fd,
+            u64::from(DRM_IOCTL_GET_CAP),
+            (&raw mut cap).cast::<u8>() as u64
+        ),
+        0,
+        "cap_dumb"
+    );
+    drm_need!(cap.value == 1, "cap_dumb_value");
+    let mut cap_depth = DrmGetCap {
+        capability: DRM_CAP_DUMB_PREFERRED_DEPTH,
+        ..DrmGetCap::default()
+    };
+    drm_rc_eq!(
+        ioctl(
+            fd,
+            u64::from(DRM_IOCTL_GET_CAP),
+            (&raw mut cap_depth).cast::<u8>() as u64
+        ),
+        0,
+        "cap_depth"
+    );
+    let bpp = u32::try_from(cap_depth.value).unwrap_or(0);
+    drm_need!(bpp == 16 || bpp == 24 || bpp == 32, "cap_depth_value");
+    let mut cap_prime = DrmGetCap {
+        capability: DRM_CAP_PRIME,
+        ..DrmGetCap::default()
+    };
+    drm_rc_eq!(
+        ioctl(
+            fd,
+            u64::from(DRM_IOCTL_GET_CAP),
+            (&raw mut cap_prime).cast::<u8>() as u64
+        ),
+        0,
+        "cap_prime"
+    );
+    drm_need!(cap_prime.value == 0, "cap_prime_value");
+    let mut cap_bad = DrmGetCap {
+        capability: 99,
+        ..DrmGetCap::default()
+    };
+    drm_rc_eq!(
+        ioctl(
+            fd,
+            u64::from(DRM_IOCTL_GET_CAP),
+            (&raw mut cap_bad).cast::<u8>() as u64
+        ),
+        -22,
+        "cap_unknown"
+    );
+    Ok(bpp)
+}
+
+/// GFX-2: `GETRESOURCES` 计数与 ID 数组查询.
+fn drm_check_resources(fd: i32) -> Result<(), ()> {
+    use userlib::sys::drm::{DRM_IOCTL_MODE_GETRESOURCES, DrmModeCardRes};
+    use userlib::sys::ioctl;
+    let mut res = DrmModeCardRes::default();
+    drm_rc_eq!(
+        ioctl(
+            fd,
+            u64::from(DRM_IOCTL_MODE_GETRESOURCES),
+            (&raw mut res).cast::<u8>() as u64
+        ),
+        0,
+        "resources"
+    );
+    drm_need!(
+        res.count_crtcs == 1
+            && res.count_connectors == 1
+            && res.count_encoders == 1
+            && res.count_fbs == 0,
+        "resources_counts"
+    );
+    let mut fbs = [0u32; 4];
+    let mut crtcs = [0u32; 4];
+    let mut connectors = [0u32; 4];
+    let mut encoders = [0u32; 4];
+    let mut res_arr = DrmModeCardRes {
+        fbs_ptr: fbs.as_mut_ptr() as u64,
+        crtcs_ptr: crtcs.as_mut_ptr() as u64,
+        connectors_ptr: connectors.as_mut_ptr() as u64,
+        encoders_ptr: encoders.as_mut_ptr() as u64,
+        count_fbs: 4,
+        count_crtcs: 4,
+        count_connectors: 4,
+        count_encoders: 4,
+        ..DrmModeCardRes::default()
+    };
+    drm_rc_eq!(
+        ioctl(
+            fd,
+            u64::from(DRM_IOCTL_MODE_GETRESOURCES),
+            (&raw mut res_arr).cast::<u8>() as u64
+        ),
+        0,
+        "resources_arrays"
+    );
+    drm_need!(
+        crtcs[0] == 1 && connectors[0] == 1 && encoders[0] == 1,
+        "resources_ids"
+    );
+    Ok(())
+}
+
+/// GFX-2: 唯一编码器与连接器基本字段查询.
+fn drm_check_encoder_connector(fd: i32) -> Result<(), ()> {
+    use userlib::sys::drm::{
+        DRM_IOCTL_MODE_GETCONNECTOR, DRM_IOCTL_MODE_GETENCODER, DrmModeGetConnector,
+        DrmModeGetEncoder,
+    };
+    use userlib::sys::ioctl;
+    let mut enc = DrmModeGetEncoder {
+        encoder_id: 1,
+        ..DrmModeGetEncoder::default()
+    };
+    drm_rc_eq!(
+        ioctl(
+            fd,
+            u64::from(DRM_IOCTL_MODE_GETENCODER),
+            (&raw mut enc).cast::<u8>() as u64
+        ),
+        0,
+        "encoder"
+    );
+    drm_need!(
+        enc.encoder_type == 5 && enc.crtc_id == 1 && enc.possible_crtcs == 1,
+        "encoder_fields"
+    );
+    let mut conn = DrmModeGetConnector {
+        connector_id: 1,
+        ..DrmModeGetConnector::default()
+    };
+    drm_rc_eq!(
+        ioctl(
+            fd,
+            u64::from(DRM_IOCTL_MODE_GETCONNECTOR),
+            (&raw mut conn).cast::<u8>() as u64
+        ),
+        0,
+        "connector"
+    );
+    drm_need!(
+        conn.count_modes == 1
+            && conn.count_encoders == 1
+            && conn.connection == 1
+            && conn.encoder_id == 1
+            && conn.connector_type == 15,
+        "connector_fields"
+    );
+    Ok(())
+}
+
+/// GFX-2: 查询连接器唯一模式 (宽高与模式信息).
+fn drm_query_mode(fd: i32) -> Result<userlib::sys::drm::DrmModeModeinfo, ()> {
+    use userlib::sys::drm::{DRM_IOCTL_MODE_GETCONNECTOR, DrmModeGetConnector, DrmModeModeinfo};
+    use userlib::sys::ioctl;
+    let mut mode = DrmModeModeinfo::default();
+    let mut conn_enc = [0u32; 1];
+    let mut conn = DrmModeGetConnector {
+        connector_id: 1,
+        modes_ptr: (&raw mut mode) as u64,
+        encoders_ptr: conn_enc.as_mut_ptr() as u64,
+        count_modes: 1,
+        count_encoders: 1,
+        ..DrmModeGetConnector::default()
+    };
+    drm_rc_eq!(
+        ioctl(
+            fd,
+            u64::from(DRM_IOCTL_MODE_GETCONNECTOR),
+            (&raw mut conn).cast::<u8>() as u64
+        ),
+        0,
+        "connector_mode"
+    );
+    drm_need!(
+        mode.hdisplay > 0 && mode.vdisplay > 0 && conn_enc[0] == 1,
+        "connector_mode_fields"
+    );
+    Ok(mode)
+}
+
+/// GFX-2: `GETCRTC` 初始状态与连接器回写查询.
+fn drm_check_crtc(fd: i32, mode: userlib::sys::drm::DrmModeModeinfo) -> Result<(), ()> {
+    use userlib::sys::drm::{DRM_IOCTL_MODE_GETCRTC, DrmModeCrtc};
+    use userlib::sys::ioctl;
+    let mut crtc = DrmModeCrtc {
+        crtc_id: 1,
+        ..DrmModeCrtc::default()
+    };
+    drm_rc_eq!(
+        ioctl(
+            fd,
+            u64::from(DRM_IOCTL_MODE_GETCRTC),
+            (&raw mut crtc).cast::<u8>() as u64
+        ),
+        0,
+        "crtc"
+    );
+    drm_need!(
+        crtc.mode_valid == 0
+            && crtc.mode.hdisplay == mode.hdisplay
+            && crtc.mode.vdisplay == mode.vdisplay
+            && crtc.fb_id == 0,
+        "crtc_fields"
+    );
+    let mut conn_id = [1u32; 1];
+    let mut crtc_conn = DrmModeCrtc {
+        set_connectors_ptr: conn_id.as_mut_ptr() as u64,
+        count_connectors: 1,
+        crtc_id: 1,
+        ..DrmModeCrtc::default()
+    };
+    drm_rc_eq!(
+        ioctl(
+            fd,
+            u64::from(DRM_IOCTL_MODE_GETCRTC),
+            (&raw mut crtc_conn).cast::<u8>() as u64
+        ),
+        0,
+        "crtc_connectors"
+    );
+    drm_need!(
+        crtc_conn.count_connectors == 1 && conn_id[0] == 1,
+        "crtc_connectors_out"
+    );
+    Ok(())
+}
+
+/// GFX-2: 首次 `SET_MASTER` 与重复调用幂等.
+fn drm_acquire_master(fd: i32) -> Result<(), ()> {
+    use userlib::sys::drm::DRM_IOCTL_SET_MASTER;
+    use userlib::sys::ioctl;
+    drm_rc_eq!(
+        ioctl(fd, u64::from(DRM_IOCTL_SET_MASTER), 0),
+        0,
+        "set_master"
+    );
+    drm_rc_eq!(
+        ioctl(fd, u64::from(DRM_IOCTL_SET_MASTER), 0),
+        0,
+        "set_master_again"
+    );
+    Ok(())
+}
+
+/// GFX-2: 按候选 fourcc 依次尝试 `ADDFB2`, 返回首个成功的 `(fb_id, fourcc)`.
+fn drm_addfb2_any(
+    fd: i32,
+    width: u32,
+    height: u32,
+    bpp: u32,
+    handle: u32,
+    pitch: u32,
+) -> Option<(u32, u32)> {
+    use userlib::sys::drm::{DRM_IOCTL_MODE_ADDFB2, DrmModeFbCmd2};
+    use userlib::sys::ioctl;
+    for candidate in drm_fourcc_candidates(bpp) {
+        let mut cmd = DrmModeFbCmd2 {
+            width,
+            height,
+            pixel_format: *candidate,
+            handles: [handle, 0, 0, 0],
+            pitches: [pitch, 0, 0, 0],
+            ..DrmModeFbCmd2::default()
+        };
+        let rc = ioctl(
+            fd,
+            u64::from(DRM_IOCTL_MODE_ADDFB2),
+            (&raw mut cmd).cast::<u8>() as u64,
+        );
+        if rc == 0 && cmd.fb_id != 0 {
+            return Some((cmd.fb_id, *candidate));
+        }
+    }
+    None
+}
+
+/// GFX-2: 非 master 第二 fd 的权限隔离与关闭后句柄/fb 失效验证.
+fn drm_check_nonmaster(fd: i32, width: u32, height: u32, bpp: u32) -> Result<(), ()> {
+    use userlib::sys::drm::{
+        DRM_IOCTL_MODE_ADDFB2, DRM_IOCTL_MODE_PAGE_FLIP, DRM_IOCTL_MODE_RMFB,
+        DRM_IOCTL_MODE_SETCRTC, DRM_IOCTL_SET_MASTER, DRM_MODE_PAGE_FLIP_EVENT, DrmModeCrtc,
+        DrmModeCrtcPageFlip, DrmModeFbCmd2,
+    };
+    use userlib::sys::ioctl;
+    let fd2 = fs_open(b"/dev/dri/card0\0", O_RDWR, 0);
+    drm_need!(fd2 >= 0, "open2");
+    drm_rc_eq!(
+        ioctl(fd2, u64::from(DRM_IOCTL_SET_MASTER), 0),
+        -13,
+        "set_master_conflict"
+    );
+    let Some((handle2, pitch2, size2)) = drm_make_dumb(fd2, width, height, bpp, "dumb_nonmaster")
+    else {
+        return Err(());
+    };
+    let aligned2 = size2.div_ceil(4096) * 4096;
+    let Some((_addr2, _)) = drm_map_dumb(fd2, handle2, aligned2, "map_nonmaster") else {
+        return Err(());
+    };
+    let fb2 = drm_addfb2_any(fd2, width, height, bpp, handle2, pitch2);
+    drm_need!(fb2.is_some(), "addfb2_nonmaster");
+    let Some((fb2_id, _)) = fb2 else {
+        return Err(());
+    };
+    let mut conn_id = [1u32; 1];
+    let mut sc2 = DrmModeCrtc {
+        set_connectors_ptr: conn_id.as_mut_ptr() as u64,
+        count_connectors: 1,
+        crtc_id: 1,
+        fb_id: fb2_id,
+        mode_valid: 1,
+        ..DrmModeCrtc::default()
+    };
+    drm_rc_eq!(
+        ioctl(
+            fd2,
+            u64::from(DRM_IOCTL_MODE_SETCRTC),
+            (&raw mut sc2).cast::<u8>() as u64
+        ),
+        -13,
+        "setcrtc_nonmaster"
+    );
+    let mut pf_nonmaster = DrmModeCrtcPageFlip {
+        crtc_id: 1,
+        fb_id: fb2_id,
+        flags: DRM_MODE_PAGE_FLIP_EVENT,
+        reserved: 0,
+        user_data: 1,
+    };
+    drm_rc_eq!(
+        ioctl(
+            fd2,
+            u64::from(DRM_IOCTL_MODE_PAGE_FLIP),
+            (&raw mut pf_nonmaster).cast::<u8>() as u64
+        ),
+        -13,
+        "pageflip_nonmaster"
+    );
+    drm_rc_eq!(fs_close(fd2), 0, "close2");
+    drm_rc_eq!(
+        drm_map_dumb_expect_err(fd, handle2),
+        -22,
+        "handle_after_close"
+    );
+    let mut old_fb2 = fb2_id;
+    drm_rc_eq!(
+        ioctl(
+            fd,
+            u64::from(DRM_IOCTL_MODE_RMFB),
+            (&raw mut old_fb2).cast::<u8>() as u64
+        ),
+        -22,
+        "fb_after_close"
+    );
+    let mut stale_addfb = DrmModeFbCmd2 {
+        width,
+        height,
+        pixel_format: drm_fourcc_candidates(bpp)[0],
+        handles: [handle2, 0, 0, 0],
+        pitches: [pitch2, 0, 0, 0],
+        ..DrmModeFbCmd2::default()
+    };
+    drm_rc_eq!(
+        ioctl(
+            fd,
+            u64::from(DRM_IOCTL_MODE_ADDFB2),
+            (&raw mut stale_addfb).cast::<u8>() as u64
+        ),
+        -22,
+        "addfb2_stale_handle"
+    );
+    Ok(())
+}
+
+/// GFX-2: 创建帧 A (ADDFB2) 并填红色像素.
+fn drm_create_frame_a(
+    fd: i32,
+    width: u32,
+    height: u32,
+    bpp: u32,
+) -> Result<(u32, u32, u32, u32), ()> {
+    let Some((handle_a, pitch_a, size_a)) = drm_make_dumb(fd, width, height, bpp, "dumb_a") else {
+        return Err(());
+    };
+    let aligned_a = size_a.div_ceil(4096) * 4096;
+    let Some((addr_a, _)) = drm_map_dumb(fd, handle_a, aligned_a, "map_a") else {
+        return Err(());
+    };
+    let fb_a = drm_addfb2_any(fd, width, height, bpp, handle_a, pitch_a);
+    drm_need!(fb_a.is_some(), "addfb2_a");
+    let Some((fb_a, chosen_fourcc)) = fb_a else {
+        return Err(());
+    };
+    drm_need!(chosen_fourcc != 0, "addfb2_a_format");
+    let (red_px, pixlen) = drm_solid_pixel(bpp, chosen_fourcc, true);
+    drm_need!(pixlen != 0, "pixel_layout_a");
+    drm_fill(addr_a, width, height, pitch_a, red_px, pixlen);
+    Ok((handle_a, pitch_a, fb_a, chosen_fourcc))
+}
+
+/// GFX-2: 创建帧 B (旧式 ADDFB) 并填绿色像素.
+fn drm_create_frame_b(
+    fd: i32,
+    width: u32,
+    height: u32,
+    bpp: u32,
+    fourcc: u32,
+) -> Result<(u32, u32), ()> {
+    use userlib::sys::drm::{DRM_IOCTL_MODE_ADDFB, DrmModeFbCmd};
+    use userlib::sys::ioctl;
+    let Some((handle_b, pitch_b, size_b)) = drm_make_dumb(fd, width, height, bpp, "dumb_b") else {
+        return Err(());
+    };
+    let aligned_b = size_b.div_ceil(4096) * 4096;
+    let Some((addr_b, _)) = drm_map_dumb(fd, handle_b, aligned_b, "map_b") else {
+        return Err(());
+    };
+    let (green_px, pixlen_b) = drm_solid_pixel(bpp, fourcc, false);
+    let (_, pixlen_a) = drm_solid_pixel(bpp, fourcc, true);
+    drm_need!(pixlen_b == pixlen_a, "pixel_layout_b");
+    drm_fill(addr_b, width, height, pitch_b, green_px, pixlen_b);
+    let legacy_depth = if bpp == 32 { 24 } else { bpp };
+    let mut cmd = DrmModeFbCmd {
+        width,
+        height,
+        pitch: pitch_b,
+        bpp,
+        depth: legacy_depth,
+        handle: handle_b,
+        ..DrmModeFbCmd::default()
+    };
+    drm_rc_eq!(
+        ioctl(
+            fd,
+            u64::from(DRM_IOCTL_MODE_ADDFB),
+            (&raw mut cmd).cast::<u8>() as u64
+        ),
+        0,
+        "addfb_b"
+    );
+    drm_need!(cmd.fb_id != 0, "addfb_b_id");
+    Ok((handle_b, cmd.fb_id))
+}
+
+/// GFX-2: 以帧 A `SETCRTC` 上屏、回读 CRTC 并等待截图窗口.
+fn drm_setcrtc_a(fd: i32, fb_a: u32, mode: userlib::sys::drm::DrmModeModeinfo) -> Result<(), ()> {
+    use userlib::sys::drm::{DRM_IOCTL_MODE_GETCRTC, DRM_IOCTL_MODE_SETCRTC, DrmModeCrtc};
+    use userlib::sys::ioctl;
+    let mut conn_id = [1u32; 1];
+    let mut sc = DrmModeCrtc {
+        set_connectors_ptr: conn_id.as_mut_ptr() as u64,
+        count_connectors: 1,
+        crtc_id: 1,
+        fb_id: fb_a,
+        mode_valid: 1,
+        mode,
+        ..DrmModeCrtc::default()
+    };
+    drm_rc_eq!(
+        ioctl(
+            fd,
+            u64::from(DRM_IOCTL_MODE_SETCRTC),
+            (&raw mut sc).cast::<u8>() as u64
+        ),
+        0,
+        "setcrtc_a"
+    );
+    let mut got = DrmModeCrtc {
+        crtc_id: 1,
+        ..DrmModeCrtc::default()
+    };
+    drm_rc_eq!(
+        ioctl(
+            fd,
+            u64::from(DRM_IOCTL_MODE_GETCRTC),
+            (&raw mut got).cast::<u8>() as u64
+        ),
+        0,
+        "getcrtc_after_a"
+    );
+    drm_need!(got.fb_id == fb_a, "getcrtc_after_a_fb");
+    println("[DRM] frame-a-ready");
+    // 900ms×2: 避免 tv_nsec 越过 1s 的非法值, 给宿主机 screendump 留窗口.
+    delay_ms(900);
+    delay_ms(900);
+    Ok(())
+}
+
+/// GFX-2: 等待 `PAGE_FLIP` completion 事件并校验各字段.
+fn drm_wait_flip_event(fd: i32, user_data: u64) -> Result<(), ()> {
+    use userlib::sys::drm::DRM_EVENT_FLIP_COMPLETE;
+    let mut pollfd = [PollFd {
+        fd,
+        events: POLLIN,
+        revents: 0,
+    }];
+    let pr = poll(&mut pollfd, 0);
+    drm_need!(pr >= 1 && (pollfd[0].revents & POLLIN) != 0, "poll_event");
+    let mut evbuf = [0u8; 32];
+    let ev_len = fs_read(fd, &mut evbuf);
+    drm_need!(ev_len == 32, "read_event_len");
+    let ev_type = u32::from_le_bytes([evbuf[0], evbuf[1], evbuf[2], evbuf[3]]);
+    let ev_size = u32::from_le_bytes([evbuf[4], evbuf[5], evbuf[6], evbuf[7]]);
+    let ev_ud = u64::from_le_bytes([
+        evbuf[8], evbuf[9], evbuf[10], evbuf[11], evbuf[12], evbuf[13], evbuf[14], evbuf[15],
+    ]);
+    let ev_seq = u32::from_le_bytes([evbuf[24], evbuf[25], evbuf[26], evbuf[27]]);
+    let ev_crtc = u32::from_le_bytes([evbuf[28], evbuf[29], evbuf[30], evbuf[31]]);
+    drm_need!(
+        ev_type == DRM_EVENT_FLIP_COMPLETE
+            && ev_size == 32
+            && ev_ud == user_data
+            && ev_seq > 0
+            && ev_crtc == 1,
+        "event_fields"
+    );
+    Ok(())
+}
+
+/// GFX-2: 以帧 B `PAGE_FLIP` 切帧、等待事件、回读 CRTC 并等待截图窗口.
+fn drm_pageflip_b(fd: i32, fb_b: u32) -> Result<(), ()> {
+    use userlib::sys::drm::{
+        DRM_IOCTL_MODE_GETCRTC, DRM_IOCTL_MODE_PAGE_FLIP, DRM_MODE_PAGE_FLIP_EVENT, DrmModeCrtc,
+        DrmModeCrtcPageFlip,
+    };
+    use userlib::sys::ioctl;
+    let user_data: u64 = 0x1122_3344_5566_7788;
+    let mut pf = DrmModeCrtcPageFlip {
+        crtc_id: 1,
+        fb_id: fb_b,
+        flags: DRM_MODE_PAGE_FLIP_EVENT,
+        reserved: 0,
+        user_data,
+    };
+    drm_rc_eq!(
+        ioctl(
+            fd,
+            u64::from(DRM_IOCTL_MODE_PAGE_FLIP),
+            (&raw mut pf).cast::<u8>() as u64
+        ),
+        0,
+        "pageflip_b"
+    );
+    drm_wait_flip_event(fd, user_data)?;
+    println("[DRM] frame-b-ready");
+    delay_ms(900);
+    delay_ms(900);
+    let mut got = DrmModeCrtc {
+        crtc_id: 1,
+        ..DrmModeCrtc::default()
+    };
+    drm_rc_eq!(
+        ioctl(
+            fd,
+            u64::from(DRM_IOCTL_MODE_GETCRTC),
+            (&raw mut got).cast::<u8>() as u64
+        ),
+        0,
+        "getcrtc_after_b"
+    );
+    drm_need!(got.fb_id == fb_b, "getcrtc_after_b_fb");
+    Ok(())
+}
+
+/// GFX-2: 负控制之一 — 短读、`WAIT_VBLANK`、未知 ioctl 与非法 flip 标志.
+fn drm_check_negative_basic(fd: i32, fb_b: u32) -> Result<(), ()> {
+    use userlib::sys::drm::{
+        DRM_IOCTL_MODE_PAGE_FLIP, DRM_IOCTL_WAIT_VBLANK, DRM_MODE_PAGE_FLIP_ASYNC,
+        DRM_MODE_PAGE_FLIP_EVENT, DrmModeCrtcPageFlip, DrmWaitVblank,
+    };
+    use userlib::sys::ioctl;
+    let mut short = [0u8; 8];
+    drm_rc_eq!(fs_read(fd, &mut short), -22, "read_short");
+    let mut wv = DrmWaitVblank::default();
+    drm_rc_eq!(
+        ioctl(
+            fd,
+            u64::from(DRM_IOCTL_WAIT_VBLANK),
+            (&raw mut wv).cast::<u8>() as u64
+        ),
+        -22,
+        "wait_vblank_unsupported"
+    );
+    // type='d' (bits 8..15 = 0x64) 的未知 DRM ioctl 必须回落 ENOTTY.
+    drm_rc_eq!(ioctl(fd, 0x0000_64ff, 0), -25, "unknown_ioctl");
+    let mut pf_async = DrmModeCrtcPageFlip {
+        crtc_id: 1,
+        fb_id: fb_b,
+        flags: DRM_MODE_PAGE_FLIP_ASYNC,
+        reserved: 0,
+        user_data: 2,
+    };
+    drm_rc_eq!(
+        ioctl(
+            fd,
+            u64::from(DRM_IOCTL_MODE_PAGE_FLIP),
+            (&raw mut pf_async).cast::<u8>() as u64
+        ),
+        -22,
+        "pageflip_async_reject"
+    );
+    let mut pf_zero = DrmModeCrtcPageFlip {
+        crtc_id: 1,
+        fb_id: 0,
+        flags: DRM_MODE_PAGE_FLIP_EVENT,
+        reserved: 0,
+        user_data: 3,
+    };
+    drm_rc_eq!(
+        ioctl(
+            fd,
+            u64::from(DRM_IOCTL_MODE_PAGE_FLIP),
+            (&raw mut pf_zero).cast::<u8>() as u64
+        ),
+        -22,
+        "pageflip_zero_fb"
+    );
+    Ok(())
+}
+
+/// GFX-2: 负控制之二 — 非法 fourcc、非法 bpp 与未知 `fb_id`.
+fn drm_check_negative_ids(
+    fd: i32,
+    width: u32,
+    height: u32,
+    handle_a: u32,
+    pitch_a: u32,
+) -> Result<(), ()> {
+    use userlib::sys::drm::{
+        DRM_IOCTL_MODE_ADDFB2, DRM_IOCTL_MODE_CREATE_DUMB, DRM_IOCTL_MODE_RMFB, DrmModeCreateDumb,
+        DrmModeFbCmd2,
+    };
+    use userlib::sys::ioctl;
+    let mut bad_fmt = DrmModeFbCmd2 {
+        width,
+        height,
+        pixel_format: 0x1234_5678,
+        handles: [handle_a, 0, 0, 0],
+        pitches: [pitch_a, 0, 0, 0],
+        ..DrmModeFbCmd2::default()
+    };
+    drm_rc_eq!(
+        ioctl(
+            fd,
+            u64::from(DRM_IOCTL_MODE_ADDFB2),
+            (&raw mut bad_fmt).cast::<u8>() as u64
+        ),
+        -22,
+        "addfb2_bad_format"
+    );
+    let mut bad_bpp = DrmModeCreateDumb {
+        width,
+        height,
+        bpp: 7,
+        ..DrmModeCreateDumb::default()
+    };
+    drm_rc_eq!(
+        ioctl(
+            fd,
+            u64::from(DRM_IOCTL_MODE_CREATE_DUMB),
+            (&raw mut bad_bpp).cast::<u8>() as u64
+        ),
+        -22,
+        "dumb_bad_bpp"
+    );
+    let mut bad_fbid = 0xFFFFu32;
+    drm_rc_eq!(
+        ioctl(
+            fd,
+            u64::from(DRM_IOCTL_MODE_RMFB),
+            (&raw mut bad_fbid).cast::<u8>() as u64
+        ),
+        -22,
+        "rmfb_unknown"
+    );
+    Ok(())
+}
+
+/// GFX-2: 删除非活动/活动 fb 与 dumb buffer 的生命周期验证.
+fn drm_check_rmfb_lifecycle(
+    fd: i32,
+    fb_a: u32,
+    fb_b: u32,
+    handle_a: u32,
+    handle_b: u32,
+) -> Result<(), ()> {
+    use userlib::sys::drm::{
+        DRM_IOCTL_MODE_DESTROY_DUMB, DRM_IOCTL_MODE_GETCRTC, DRM_IOCTL_MODE_PAGE_FLIP,
+        DRM_IOCTL_MODE_RMFB, DRM_MODE_PAGE_FLIP_EVENT, DrmModeCrtc, DrmModeCrtcPageFlip,
+        DrmModeDestroyDumb,
+    };
+    use userlib::sys::ioctl;
+    let mut rm_a = fb_a;
+    drm_rc_eq!(
+        ioctl(
+            fd,
+            u64::from(DRM_IOCTL_MODE_RMFB),
+            (&raw mut rm_a).cast::<u8>() as u64
+        ),
+        0,
+        "rmfb_a"
+    );
+    let mut pf_removed = DrmModeCrtcPageFlip {
+        crtc_id: 1,
+        fb_id: fb_a,
+        flags: DRM_MODE_PAGE_FLIP_EVENT,
+        reserved: 0,
+        user_data: 4,
+    };
+    drm_rc_eq!(
+        ioctl(
+            fd,
+            u64::from(DRM_IOCTL_MODE_PAGE_FLIP),
+            (&raw mut pf_removed).cast::<u8>() as u64
+        ),
+        -22,
+        "flip_removed_fb"
+    );
+    let mut rm_b = fb_b;
+    drm_rc_eq!(
+        ioctl(
+            fd,
+            u64::from(DRM_IOCTL_MODE_RMFB),
+            (&raw mut rm_b).cast::<u8>() as u64
+        ),
+        0,
+        "rmfb_b"
+    );
+    let mut got_zero = DrmModeCrtc {
+        crtc_id: 1,
+        ..DrmModeCrtc::default()
+    };
+    drm_rc_eq!(
+        ioctl(
+            fd,
+            u64::from(DRM_IOCTL_MODE_GETCRTC),
+            (&raw mut got_zero).cast::<u8>() as u64
+        ),
+        0,
+        "getcrtc_after_rmfb"
+    );
+    drm_need!(got_zero.fb_id == 0, "getcrtc_after_rmfb_fb");
+    let mut destroy_b = DrmModeDestroyDumb { handle: handle_b };
+    drm_rc_eq!(
+        ioctl(
+            fd,
+            u64::from(DRM_IOCTL_MODE_DESTROY_DUMB),
+            (&raw mut destroy_b).cast::<u8>() as u64
+        ),
+        0,
+        "destroy_b"
+    );
+    drm_rc_eq!(
+        ioctl(
+            fd,
+            u64::from(DRM_IOCTL_MODE_DESTROY_DUMB),
+            (&raw mut destroy_b).cast::<u8>() as u64
+        ),
+        -22,
+        "destroy_b_again"
+    );
+    drm_rc_eq!(drm_destroy_dumb(fd, handle_a), 0, "destroy_a");
+    Ok(())
+}
+
+/// GFX-2: `DROP_MASTER`、关闭 fd 自动释放与重新取 master 验证.
+fn drm_drop_and_auto_release(fd: i32) -> Result<(), ()> {
+    use userlib::sys::drm::{
+        DRM_IOCTL_DROP_MASTER, DRM_IOCTL_MODE_GETRESOURCES, DRM_IOCTL_MODE_SETCRTC,
+        DRM_IOCTL_SET_MASTER, DrmModeCardRes, DrmModeCrtc,
+    };
+    use userlib::sys::ioctl;
+    drm_rc_eq!(
+        ioctl(fd, u64::from(DRM_IOCTL_DROP_MASTER), 0),
+        0,
+        "drop_master"
+    );
+    drm_rc_eq!(
+        ioctl(fd, u64::from(DRM_IOCTL_DROP_MASTER), 0),
+        -22,
+        "drop_master_again"
+    );
+    let mut conn_id = [1u32; 1];
+    let mut sc_after_drop = DrmModeCrtc {
+        set_connectors_ptr: conn_id.as_mut_ptr() as u64,
+        count_connectors: 1,
+        crtc_id: 1,
+        fb_id: 0,
+        ..DrmModeCrtc::default()
+    };
+    drm_rc_eq!(
+        ioctl(
+            fd,
+            u64::from(DRM_IOCTL_MODE_SETCRTC),
+            (&raw mut sc_after_drop).cast::<u8>() as u64
+        ),
+        -13,
+        "setcrtc_after_drop"
+    );
+    drm_rc_eq!(fs_close(fd), 0, "close");
+    let fd3 = fs_open(b"/dev/dri/card0\0", O_RDWR, 0);
+    drm_need!(fd3 >= 0, "open3");
+    drm_rc_eq!(
+        ioctl(fd3, u64::from(DRM_IOCTL_SET_MASTER), 0),
+        0,
+        "set_master_after_close"
+    );
+    let mut res3 = DrmModeCardRes::default();
+    drm_rc_eq!(
+        ioctl(
+            fd3,
+            u64::from(DRM_IOCTL_MODE_GETRESOURCES),
+            (&raw mut res3).cast::<u8>() as u64
+        ),
+        0,
+        "resources_after_close"
+    );
+    drm_need!(res3.count_fbs == 0, "resources_after_close_fbs");
+    drm_rc_eq!(fs_close(fd3), 0, "close3_auto_master");
+    let fd4 = fs_open(b"/dev/dri/card0\0", O_RDWR, 0);
+    drm_need!(fd4 >= 0, "open4");
+    drm_rc_eq!(
+        ioctl(fd4, u64::from(DRM_IOCTL_SET_MASTER), 0),
+        0,
+        "set_master_after_auto_release"
+    );
+    drm_rc_eq!(ioctl(fd4, u64::from(DRM_IOCTL_DROP_MASTER), 0), 0, "drop4");
+    drm_rc_eq!(fs_close(fd4), 0, "close4");
+    println("[DRM] PASS: version+cap+resources+master+setcrtc+pageflip+event+cleanup");
+    Ok(())
+}
+
+/// GFX-2 探针主流程: 依次执行各段校验, 任一步失败即打印 `[DRM] FAIL step=...`.
+fn drm_probe_inner() -> Result<(), ()> {
+    let fd = drm_open_card()?;
+    drm_check_version(fd)?;
+    let bpp = drm_check_caps(fd)?;
+    drm_check_resources(fd)?;
+    drm_check_encoder_connector(fd)?;
+    let mode = drm_query_mode(fd)?;
+    let width = u32::from(mode.hdisplay);
+    let height = u32::from(mode.vdisplay);
+    drm_check_crtc(fd, mode)?;
+    drm_acquire_master(fd)?;
+    drm_check_nonmaster(fd, width, height, bpp)?;
+    let (handle_a, pitch_a, fb_a, chosen_fourcc) = drm_create_frame_a(fd, width, height, bpp)?;
+    let (handle_b, fb_b) = drm_create_frame_b(fd, width, height, bpp, chosen_fourcc)?;
+    drm_setcrtc_a(fd, fb_a, mode)?;
+    drm_pageflip_b(fd, fb_b)?;
+    drm_check_negative_basic(fd, fb_b)?;
+    drm_check_negative_ids(fd, width, height, handle_a, pitch_a)?;
+    drm_check_rmfb_lifecycle(fd, fb_a, fb_b, handle_a, handle_b)?;
+    drm_drop_and_auto_release(fd)?;
+    Ok(())
+}
+
+/// GFX-2: `/dev/dri/card0` legacy DRM/KMS 全链路探针 (双架构 simpledrm).
+fn drm_probe(enabled: bool) {
+    if !enabled {
+        return;
+    }
+    let _ = drm_probe_inner();
+}
+
+/// GFX-2: 校验某 handle 在 `MAP_DUMB` 中已失效 (期望返回 `-22`).
+fn drm_map_dumb_expect_err(fd: i32, handle: u32) -> i32 {
+    use userlib::sys::drm::{DRM_IOCTL_MODE_MAP_DUMB, DrmModeMapDumb};
+    let mut req = DrmModeMapDumb {
+        handle,
+        ..DrmModeMapDumb::default()
+    };
+    userlib::sys::ioctl(
+        fd,
+        u64::from(DRM_IOCTL_MODE_MAP_DUMB),
+        (&raw mut req).cast::<u8>() as u64,
+    )
+}
+
+/// GFX-2: 销毁指定 handle 的 dumb buffer (负控制期望 `-22`).
+fn drm_destroy_dumb(fd: i32, handle: u32) -> i32 {
+    use userlib::sys::drm::{DRM_IOCTL_MODE_DESTROY_DUMB, DrmModeDestroyDumb};
+    let mut req = DrmModeDestroyDumb { handle };
+    userlib::sys::ioctl(
+        fd,
+        u64::from(DRM_IOCTL_MODE_DESTROY_DUMB),
+        (&raw mut req).cast::<u8>() as u64,
+    )
 }
 
 /// GFX-1 aarch64: 校验 virtio-input 键盘 ioctl 子集与负控制.

@@ -24,7 +24,7 @@
 - **GFX-2 显示所有权、缓冲对象与呈现接口**
   - 描述：按 DECISION-003 方案 B 提供 `/dev/dri/card0` 的最小 Linux DRM/KMS legacy 控制面：用户态显示服务器按标准 master/dumb buffer/modeset/page flip/vblank ioctl 取得并管理显示，不再使用私有显示 ioctl；持有显示期间控制台与内核日志不写 scanout，VT 切换撤销 master 并挂起 GUI、恢复时重画控制台，panic 强制回收；进程退出或关闭 card fd 自动清理缓冲与所有权。
   - 方案：建立 DRM file/handle/master 语义与后端抽象；boot framebuffer/simpledrm 后端先以固定模式 + CPU 拷贝 present 实现，作为 KMS 前的机制基线；详见 GFX-2。
-  - 状态：[]
+  - 状态：[X]
 - **GFX-3 最小 KMS**
   - 描述：至少一个可 modeset 的后端通过 `/dev/dri/card0` legacy KMS ioctl 完成模式枚举/设置、VRAM dumb buffer、page flip 与 vblank 事件；首轮选 QEMU Bochs/DISPI，AMD R5-3500U 真机与 virtio-gpu 后置。
   - 方案：在 functions 层建立最小 KMS 核心（CRTC/connector/encoder/mode 的最小模型）并对接 GFX-2 的 DRM legacy 控制面，privileged 层提供 Bochs DISPI MMIO/PIO 与 VGA 时序读取；详见 GFX-3。
@@ -112,8 +112,9 @@
     3. 所有权与 VT：master 绑定当前 active VT；只有 master 能 `SETCRTC`/`PAGE_FLIP` 接管 scanout，另一进程重复 `SET_MASTER` 返回 `EACCES`；`CREATE_DUMB`/`ADDFB`/`ADDFB2` 等缓冲构造操作允许非 master card fd 执行，但只有 master 能把 framebuffer 送上 CRTC 或翻页；取得 master 时挂起 `GfxConsole`、停止 `klog` 对 scanout 的镜像；VT 切换时撤销 master 并挂起 GUI、恢复文本控制台，切回该 VT 后由用户态重新 `SET_MASTER` 并提交一帧；`DROP_MASTER`、关闭 card fd 或进程退出自动释放；panic 路径无条件抢占并标记 GUI 已暂停。
     4. 缓冲与呈现：`CREATE_DUMB` 由内核分配缓冲对象并返回 handle/pitch/size，`MAP_DUMB` 返回仅供 `mmap` 的 offset，映射只能覆盖内核分配的 dumb buffer，不能映射物理 scanout；framebuffer 对象引用 dumb buffer 并校验尺寸/格式/stride；DRM file 关闭时自动销毁其全部 buffer/framebuffer。simpledrm 后端把 `SETCRTC`/`PAGE_FLIP` 落为受所有权锁保护的 CPU 拷贝到固定 scanout，`PAGE_FLIP` 完成后向 card fd 排入 DRM completion event；`WAIT_VBLANK` 在该后端返回不支持，不伪造硬件 vblank。
     5. 旧路定位：`SYS_FB_*` 与 `fbterm` 暂保留到 GFX-5 退役，但内核内部不再新增裸 scanout 映射面；GFX-2 的测试探针直接按 DRM legacy ioctl 驱动 `/dev/dri/card0`。
-  - 状态：[]
+  - 状态：[X]
   - 详情：验收 = host 状态机测试覆盖 master 取得/冲突/撤销、`Console → master → drop → Console`、VT 切换挂起/恢复、关闭 fd 与进程退出自动清理、无效 ioctl/handle/fb_id、非法 dumb 尺寸/pitch/格式、用户指针错误；QEMU x86_64 与 aarch64 各跑一次 simpledrm DRM 探针：打开 `/dev/dri/card0` → `VERSION/GET_CAP` → `GETRESOURCES` → `SET_MASTER` → `CREATE_DUMB/MAP_DUMB/ADDFB` → 双缓冲交替 `SETCRTC`/`PAGE_FLIP` 并读 completion event → `DROP_MASTER`/close；退出后控制台恢复，QEMU `screendump` 或像素断言验证色块切换；负控制至少覆盖“非 master 执行 SETCRTC/PAGE_FLIP 被拒（EACCES）”“释放后旧 handle/fb_id 失效”“未实现 DRM ioctl 返回 ENOTTY/EINVAL 且不破坏资源”。
+  - 落地：已按方案 B 落地 `edgine-abi::drm`（Linux uapi 命令号/结构体/常量 + 编译期布局断言）、DevFS `/dev/dri/card0`（仅 primary node，无 renderD/control）、每 open 独立 DRM file/per-fd handle/master、simpledrm 固定模式后端与 CPU 拷贝 present。`VERSION`/`GET_CAP` 诚实上报（`DUMB_BUFFER=1`、`DUMB_PREFERRED_DEPTH` 按当前 scanout bpp 动态上报，`PRIME`/`ASYNC_PAGE_FLIP` 等为 0，未知能力 `EINVAL`）；`SET_MASTER` 与 active VT/console owner 双匹配，非 master 冲突 `EACCES`，非 master 可 `CREATE_DUMB`/`MAP_DUMB`/`ADDFB`/`ADDFB2`，但 `SETCRTC`/`PAGE_FLIP` 拒绝；`DROP_MASTER`/close/退出自动释放并恢复控制台，VT 切换撤销 master，panic 无条件抢占并标记 GUI 暂停。`CREATE_DUMB` 分配 `AnonShared` 对象，`MAP_DUMB` + `mmap(MAP_SHARED)` 只能映射内核 dumb 缓冲（拒绝映射物理 scanout，`MAP_PRIVATE` 拒绝）；`ADDFB`/`ADDFB2` 校验尺寸/stride/格式/bpp；`SETCRTC`/`PAGE_FLIP` 走所有权保护的 CPU 拷贝，`PAGE_FLIP` 完成后向 card fd 排队 32 字节 completion event 并经 `poll`/`read` 交付；`WAIT_VBLANK` 返回 `EINVAL`，未知 DRM ioctl 回落 `ENOTTY`。锁序：`DRM_CARD`（lockdep 层级 13）与 `DRM_PRESENT`（symbol 锚层级 13）已登记 `scripts/lock_class_order.json` 与 `docs/explain/ref-lock-order.md`。测试：6 个 host 测试覆盖 master/VT 撤销/close 清理/dumb 与 fb 校验/事件队列/ioctl 用户指针语义；`scripts/qemu_drm_test.sh`（x86_64，QEMU `screendump` 校验 SETCRTC 红块→PAGE_FLIP 绿块）与 `scripts/qemu_drm_a64_test.sh`（aarch64，`scripts/patch_drm_dtb.py` 注入 DTB simple-framebuffer，QEMU `pmemsave` 读显存首像素校验红→绿）均全绿并接入 `ci/audit.sh` full。残留边界：`GET_CAP` 无标准 legacy 字段可暴露 scanout 像素通道顺序，24/32 位非 XRGB 布局由探测者按候选 fourcc 尝试；完整 modeset/VRAM 后端由 GFX-3 承接。
 
 - **GFX-3：最小 KMS（Bochs/DISPI）**
   - 描述：在 GFX-2 的 DRM legacy 控制面下实现第一个可 modeset 的显示后端，支持模式设置、VRAM dumb buffer、硬件 page flip、vblank 等待与 DRM completion event。

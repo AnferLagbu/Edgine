@@ -472,14 +472,33 @@ impl Framebuffer {
     /// 内部把行缓冲按 8/4 字节切块时使用定长转换; 剩余长度由循环条件保证,
     /// 正常路径不会 panic.
     pub fn write_row_raw(&mut self, y: u32, row: &[u8]) {
+        self.write_row_segment(y, 0, row);
+    }
+
+    /// 将一行内的一个字节区间写入帧缓冲 (写-only, 不读显存).
+    ///
+    /// `byte_offset` 是行内起始字节偏移, `data` 是待写字节; 超出该行 `pitch`
+    /// 或帧缓冲末尾的部分被截断. 供设备呈现路径分块搬运大行, 调用方按页/对齐
+    /// 块切分时仍复用 [`Self::write_row_raw`] 的最宽 volatile 存储策略.
+    pub fn write_row_segment(&mut self, y: u32, byte_offset: usize, data: &[u8]) {
         if y >= self.height {
             return;
         }
-        let offset = y as usize * self.pitch as usize;
-        let len = row
+        let pitch = self.pitch as usize;
+        if byte_offset >= pitch {
+            return;
+        }
+        let row_start = y as usize * pitch;
+        let Some(start) = row_start.checked_add(byte_offset) else {
+            return;
+        };
+        if start >= self.iomem.len() {
+            return;
+        }
+        let len = data
             .len()
-            .min(self.pitch as usize)
-            .min(self.iomem.len().saturating_sub(offset));
+            .min(pitch - byte_offset)
+            .min(self.iomem.len().saturating_sub(start));
         if len == 0 {
             return;
         }
@@ -488,36 +507,42 @@ impl Framebuffer {
         // 会退化成每字节一次总线事务. 这里按行偏移的对齐宽度选最宽的 volatile
         // 单次存储 (8/4/1 B), 用宽度摊薄每次 MMIO 事务的固定开销; volatile 同时
         // 阻止编译器把这段合并成 memcpy 或向量化搬运.
-        let start = offset;
-        if self.pitch.is_multiple_of(8) && self.iomem.virt_addr().is_multiple_of(8) {
+        let aligned8 = self.pitch.is_multiple_of(8)
+            && self.iomem.virt_addr().is_multiple_of(8)
+            && byte_offset.is_multiple_of(8);
+        let aligned4 = self.pitch.is_multiple_of(4)
+            && self.iomem.virt_addr().is_multiple_of(4)
+            && byte_offset.is_multiple_of(4);
+        if aligned8 {
             let mut i = 0;
             while i + 8 <= len {
-                // 长度由 `i + 8 <= len` 保证, 下面的 `expect` 不会触发;
-                // 定长转换在优化后是一条 8 字节装载.
-                let word = <[u8; 8]>::try_from(&row[i..i + 8])
-                    .expect("行缓冲剩余长度 >= 8 由 while 条件保证");
+                // 长度由 `i + 8 <= len` 保证; 定长转换在优化后是一条 8 字节装载.
+                let Ok(word) = <[u8; 8]>::try_from(&data[i..i + 8]) else {
+                    break;
+                };
                 self.iomem.write_u64(start + i, u64::from_le_bytes(word));
                 i += 8;
             }
             while i < len {
-                self.iomem.write_u8(start + i, row[i]);
+                self.iomem.write_u8(start + i, data[i]);
                 i += 1;
             }
-        } else if self.pitch.is_multiple_of(4) && self.iomem.virt_addr().is_multiple_of(4) {
+        } else if aligned4 {
             let mut i = 0;
             while i + 4 <= len {
                 // 长度由 `i + 4 <= len` 保证.
-                let word = <[u8; 4]>::try_from(&row[i..i + 4])
-                    .expect("行缓冲剩余长度 >= 4 由 while 条件保证");
+                let Ok(word) = <[u8; 4]>::try_from(&data[i..i + 4]) else {
+                    break;
+                };
                 self.iomem.write_u32(start + i, u32::from_le_bytes(word));
                 i += 4;
             }
             while i < len {
-                self.iomem.write_u8(start + i, row[i]);
+                self.iomem.write_u8(start + i, data[i]);
                 i += 1;
             }
         } else {
-            for (i, &byte) in row[..len].iter().enumerate() {
+            for (i, &byte) in data[..len].iter().enumerate() {
                 self.iomem.write_u8(start + i, byte);
             }
         }

@@ -425,6 +425,9 @@ pub use edgine_abi::dhcpv6::{EG_DHCPV6_GET_POLICY, EG_DHCPV6_SET_POLICY, EgDhcpv
 /// evdev 输入事件 ABI (Linux `input_event` 布局与 ioctl 请求号) — 单一权威源 `edgine-abi`.
 pub use edgine_abi::input as evdev;
 
+/// DRM/KMS legacy ioctl ABI (结构布局与命令号) — 单一权威源 `edgine-abi`.
+pub use edgine_abi::drm;
+
 // D8b: poll 事件位 (与内核 `sm_fi.rs` D8b 同值域; poll 族不属 sockopt, 不在
 // 本轮 abi 统一范围, 见 plan S1 范围界定).
 pub const POLLIN: i16 = 1;

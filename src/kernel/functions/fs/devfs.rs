@@ -66,6 +66,10 @@ pub enum DevKind {
     Input = 8,
     /// 输入设备子目录占位 (`/dev/input` 自身)
     InputDir = 9,
+    /// DRM 字符设备 (`/dev/dri/card0`)
+    Drm = 10,
+    /// DRM 子目录占位 (`/dev/dri` 自身)
+    DrmDir = 11,
 }
 
 impl DevKind {
@@ -83,6 +87,8 @@ impl DevKind {
             7 => Some(Self::Net),
             8 => Some(Self::Input),
             9 => Some(Self::InputDir),
+            10 => Some(Self::Drm),
+            11 => Some(Self::DrmDir),
             _ => None,
         }
     }
@@ -92,7 +98,14 @@ impl DevKind {
     pub fn is_virtual(self) -> bool {
         matches!(
             self,
-            Self::Null | Self::Zero | Self::Console | Self::Tty | Self::Sgeg | Self::InputDir
+            Self::Null
+                | Self::Zero
+                | Self::Console
+                | Self::Tty
+                | Self::Sgeg
+                | Self::InputDir
+                | Self::Drm
+                | Self::DrmDir
         )
     }
 
@@ -376,7 +389,13 @@ impl DevfsData {
             // E6-9a: 物理设备 I/O 路由待 E6-9b (EGDF 桥接) 实现; 未知类型同样拒绝.
             // 保持历史 errno (EIO): 这批只改终端读语义, 不顺带改其它设备的错误码.
             Some(
-                DevKind::Block | DevKind::Char | DevKind::Net | DevKind::Input | DevKind::InputDir,
+                DevKind::Block
+                | DevKind::Char
+                | DevKind::Net
+                | DevKind::Input
+                | DevKind::InputDir
+                | DevKind::Drm
+                | DevKind::DrmDir,
             )
             | None => Err(KernelError::Io),
         }
@@ -427,7 +446,13 @@ impl DevfsData {
             }
             // E6-9a: 物理设备 I/O 路由待 E6-9b (EGDF 桥接) 实现; 未知类型同样拒绝
             Some(
-                DevKind::Block | DevKind::Char | DevKind::Net | DevKind::Input | DevKind::InputDir,
+                DevKind::Block
+                | DevKind::Char
+                | DevKind::Net
+                | DevKind::Input
+                | DevKind::InputDir
+                | DevKind::Drm
+                | DevKind::DrmDir,
             )
             | None => -1,
         }
@@ -555,6 +580,8 @@ impl DevFile {
             DevKind::Sgeg => "sgeg",
             DevKind::Block | DevKind::Char | DevKind::Net | DevKind::Input => "device",
             DevKind::InputDir => "input",
+            DevKind::Drm => "card0",
+            DevKind::DrmDir => "dri",
         }
     }
 }
@@ -745,6 +772,8 @@ enum DevFsDir {
     Root,
     /// 输入设备子目录 `/dev/input`.
     Input,
+    /// DRM 子目录 `/dev/dri`.
+    Dri,
 }
 
 /// 设备文件 Inode — `DevFS` 的 Inode 实现
@@ -788,6 +817,17 @@ impl DevFsInode {
             mount_idx,
             vt_ref: None,
             dir: DevFsDir::Input,
+        }
+    }
+
+    /// 构造 `/dev/dri` 子目录 Inode.
+    #[must_use]
+    pub fn new_dri_dir(mount_idx: u32) -> Self {
+        Self {
+            dev_type: DevKind::DrmDir as u8,
+            mount_idx,
+            vt_ref: None,
+            dir: DevFsDir::Dri,
         }
     }
 
@@ -857,6 +897,7 @@ impl Inode for DevFsInode {
         if let Some((node_id, mode)) = match self.dir {
             DevFsDir::Root => Some((1, 0o040_755)),
             DevFsDir::Input => Some((2, 0o040_755)),
+            DevFsDir::Dri => Some((3, 0o040_755)),
             DevFsDir::None => None,
         } {
             return Ok(VfsStat {
@@ -899,6 +940,7 @@ impl Inode for DevFsInode {
             DevFsDir::None => return Err(KernelError::NotADirectory),
             DevFsDir::Root => DEVFS_DATA.readdir_top_level(idx),
             DevFsDir::Input => DEVFS_DATA.readdir_under("input/", idx),
+            DevFsDir::Dri => DEVFS_DATA.readdir_under("dri/", idx),
         };
         let Some((raw_name, dev_type)) = entry else {
             return Ok((alloc::string::String::new(), VfsFileType::File, 0, 0));
@@ -909,7 +951,7 @@ impl Inode for DevFsInode {
             .unwrap_or(raw_name.len());
         let name = alloc::string::String::from_utf8_lossy(&raw_name[..end]).into_owned();
         let file_type = match DevKind::from_u8(dev_type) {
-            Some(DevKind::InputDir) => VfsFileType::Dir,
+            Some(DevKind::InputDir | DevKind::DrmDir) => VfsFileType::Dir,
             _ => VfsFileType::Dev,
         };
         Ok((
@@ -949,6 +991,7 @@ impl Inode for DevFsInode {
         match self.dir {
             DevFsDir::Root => 1,
             DevFsDir::Input => 2,
+            DevFsDir::Dri => 3,
             DevFsDir::None => u32::from(self.dev_type),
         }
     }
@@ -1004,6 +1047,19 @@ impl FileSystem for DevfsData {
         }
         if rel == "input" {
             return Ok(Arc::new(DevFsInode::new_input_dir(0)));
+        }
+        if rel == "dri" {
+            if crate::functions::driver::drm::card_stat(0).is_none() {
+                return Err(KernelError::FileNotFound);
+            }
+            return Ok(Arc::new(DevFsInode::new_dri_dir(0)));
+        }
+        if rel == "dri/card0" {
+            return crate::functions::driver::drm::open_card_inode(0)
+                .ok_or(KernelError::FileNotFound);
+        }
+        if rel == "dri/" {
+            return Err(KernelError::FileNotFound);
         }
         if let Some(dev_path) = rel.strip_prefix("input/") {
             let Some(dev_id) = parse_event_device(dev_path) else {
@@ -1080,6 +1136,21 @@ impl FileSystem for DevfsData {
                 perm: 0o755,
                 ..VfsStat::default()
             });
+        }
+        if rel == "dri" {
+            if crate::functions::driver::drm::card_stat(0).is_none() {
+                return Err(KernelError::FileNotFound);
+            }
+            return Ok(VfsStat {
+                node_id: 3,
+                mode: 0o040_755,
+                file_type: VfsFileType::Dir.as_u8(),
+                perm: 0o755,
+                ..VfsStat::default()
+            });
+        }
+        if rel == "dri/card0" {
+            return crate::functions::driver::drm::card_stat(0).ok_or(KernelError::FileNotFound);
         }
         if let Some(dev_path) = rel.strip_prefix("input/") {
             let dev_id = parse_event_device(dev_path).ok_or(KernelError::FileNotFound)?;

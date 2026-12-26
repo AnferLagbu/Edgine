@@ -80,7 +80,11 @@
   GFX_CONSOLE（图形控制台访问令牌；持锁期间取 GLOBAL_FRAMEBUFFER，同层固定序为
   控制台令牌先于帧缓冲锁，反向路径不存在；持帧缓冲锁的代码不打 klog）,
   VT_INPUT（每 VT 的键盘输入环，一把 `IrqSpinLock` 托管全部槽位；键盘 IRQ 只取本锁、
-  不嵌套任何其它锁，`reap_free` 在释放 GFX_CONSOLE 之后才清环，两者之间没有嵌套边）
+  不嵌套任何其它锁，`reap_free` 在释放 GFX_CONSOLE 之后才清环，两者之间没有嵌套边）,
+  DRM_CARD（DRM 卡状态机；持锁期间不取其它锁，用户拷贝、后端 prepare/present
+  与唤醒均在锁外完成）,
+  DRM_PRESENT（DRM 呈现串行令牌，串行化主控权切换/CRTC 提交/页翻转与 GUI owner
+  认领释放；同层固定序 DRM_PRESENT → DRM_CARD，不反向取 GFX_CONSOLE 或 GLOBAL_FRAMEBUFFER）
 
 层级 14: Block Device Registry（块设备注册表）
   NVME_CONTROLLERS, AHCI_CONTROLLERS, ATA_CONTROLLERS, HOTPLUG_MANAGER,

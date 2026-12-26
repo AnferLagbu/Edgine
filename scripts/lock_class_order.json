@@ -110,6 +110,8 @@
     { "level": 13, "name": "SCREEN", "anchor": "symbol", "note": "VGA 文本兜底控制台状态 (光标/属性/UTF-8 续字节计数); 与 GLOBAL_FRAMEBUFFER 互斥 (帧缓冲控制台建立即 supersede), 持锁期间只写 0xB8000, 不取任何其它锁" },
     { "level": 13, "name": "GFX_CONSOLE", "anchor": "symbol", "note": "控制台访问令牌 (P1 起锁内托管 VT 槽位表 `VtTable`, active 槽位的 `GfxConsole` 才持有显示权); 持锁期间取 GLOBAL_FRAMEBUFFER (同层固定序: 控制台令牌先于帧缓冲锁), 反向路径不存在; 持 GLOBAL_FRAMEBUFFER 的代码不打 klog" },
     { "level": 13, "name": "VT_INPUT", "anchor": "symbol", "note": "每 VT 固定 64 字节输入环 (`VT_INPUT_CAPACITY`), 键盘 IRQ 只投 active 槽; 本锁不取任何其它锁, `reap_free` 在释放 GFX_CONSOLE 后才清环 (无嵌套边)" },
+    { "level": 13, "name": "DRM_CARD", "anchor": "lockdep", "note": "DRM 卡状态机 (master/CRTC/file/FB/句柄表); 持锁期间不取其它锁, 锁外完成用户拷贝、后端 prepare/present 与唤醒" },
+    { "level": 13, "name": "DRM_PRESENT", "anchor": "symbol", "note": "DRM 呈现串行令牌, 串行化 SET_MASTER/DROP_MASTER/SETCRTC/PAGE_FLIP 与 GUI owner 认领/释放; 固定序 DRM_PRESENT → DRM_CARD (同层), 锁内不反向取 GFX_CONSOLE/GLOBAL_FRAMEBUFFER, present 在令牌内调用控制台拷贝" },
     { "level": 14, "name": "NVME_CONTROLLERS", "anchor": "symbol" },
     { "level": 14, "name": "AHCI_CONTROLLERS", "anchor": "symbol" },
     { "level": 14, "name": "ATA_CONTROLLERS", "anchor": "symbol" },

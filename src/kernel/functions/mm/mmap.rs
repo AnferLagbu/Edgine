@@ -66,6 +66,27 @@ pub fn fd_mmap_backing(fd: i32) -> Result<MmapBacking, Errno> {
         .ok_or(Errno::Enodev)
 }
 
+/// 从 fd 解析设备共享映射对象 (DRM dumb buffer 等).
+///
+/// 返回 `Ok(Some(obj))` 表示对象声明了该偏移/长度的共享页对象, `mmap` 应
+/// 走共享匿名映射分支; `Ok(None)` 交回常规页缓存文件映射路径; `EBADF`
+/// 沿用 [`fd_mmap_backing`] 的 fd 有效性判据.
+fn fd_mmap_shared_object(
+    fd: i32,
+    offset: u64,
+    len: usize,
+) -> Result<Option<alloc::sync::Arc<AnonShared>>, Errno> {
+    if fd < 0 {
+        return Err(Errno::Ebadf);
+    }
+    let handle_id =
+        crate::functions::fs::vfs_get_fd_handle(crate::functions::intcast::usize_from_i32(fd))
+            .ok_or(Errno::Ebadf)?;
+    Ok(crate::functions::fs::OPEN_FILE_TABLE
+        .with_file(handle_id, |of| of.file().mmap_shared_object(offset, len))
+        .flatten())
+}
+
 // ============================================================================
 // mmap 策略实现
 // ============================================================================
@@ -178,12 +199,7 @@ fn mmap_syscall_inner(mm: &MmStruct, req: MmapRequest, cr3: Option<u64>) -> Resu
 
     // ── 匿名映射 ──
     if map_anonymous {
-        let addr = if let Some(fixed) = fixed_addr {
-            fixed
-        } else {
-            let addr = find_or_allocate_addr(mm, req.addr_hint, len_aligned)?;
-            addr & !(crate::functions::intcast::usize_from_u64(PAGE_SIZE) - 1)
-        };
+        let addr = choose_mmap_addr(mm, fixed_addr, req.addr_hint, len_aligned)?;
 
         let final_flags = page_flags;
         prepare_fixed_range(mm, fixed_addr, addr, len_aligned, map_fixed_noreplace, cr3)?;
@@ -216,14 +232,20 @@ fn mmap_syscall_inner(mm: &MmStruct, req: MmapRequest, cr3: Option<u64>) -> Resu
         return Err(Errno::Einval);
     }
 
-    let backing = fd_mmap_backing(req.fd)?;
-
-    let addr = if let Some(fixed) = fixed_addr {
-        fixed
+    // 设备共享对象 (DRM dumb buffer) 优先走共享匿名映射: 只能 MAP_SHARED,
+    // 映射目标必须是对象声明的内核缓冲, 绝不退化为物理 scanout 映射.
+    let shared_object = fd_mmap_shared_object(req.fd, req.offset, len_aligned)?;
+    if shared_object.is_some() && !map_shared {
+        return Err(Errno::Einval);
+    }
+    let backing = if shared_object.is_none() {
+        let backing = fd_mmap_backing(req.fd)?;
+        Some(backing)
     } else {
-        let addr = find_or_allocate_addr(mm, req.addr_hint, len_aligned)?;
-        addr & !(crate::functions::intcast::usize_from_u64(PAGE_SIZE) - 1)
+        None
     };
+
+    let addr = choose_mmap_addr(mm, fixed_addr, req.addr_hint, len_aligned)?;
 
     let final_flags = if map_shared {
         page_flags
@@ -232,16 +254,23 @@ fn mmap_syscall_inner(mm: &MmStruct, req: MmapRequest, cr3: Option<u64>) -> Resu
     };
 
     prepare_fixed_range(mm, fixed_addr, addr, len_aligned, map_fixed_noreplace, cr3)?;
-    let vma = Vma::file_backed(&FileBackedVma {
-        start: addr,
-        end: addr + len_aligned,
-        flags: final_flags,
-        offset: req.offset,
-        inode_id: backing.inode_id,
-        pwm: req.pwm,
-        shared: map_shared,
-        mount_idx: backing.mount_idx,
-    });
+    let vma = if let Some(object) = shared_object {
+        Vma::anon_shared(addr, addr + len_aligned, final_flags, object)
+    } else {
+        let Some(backing) = backing else {
+            return Err(Errno::Enodev);
+        };
+        Vma::file_backed(&FileBackedVma {
+            start: addr,
+            end: addr + len_aligned,
+            flags: final_flags,
+            offset: req.offset,
+            inode_id: backing.inode_id,
+            pwm: req.pwm,
+            shared: map_shared,
+            mount_idx: backing.mount_idx,
+        })
+    };
 
     match mm.insert_vma(vma) {
         Ok(()) => {}
@@ -249,6 +278,20 @@ fn mmap_syscall_inner(mm: &MmStruct, req: MmapRequest, cr3: Option<u64>) -> Resu
     }
 
     Ok(addr)
+}
+
+/// 选定映射落点: 固定落点原样返回, 否则按 hint 搜索并对齐到页边界.
+fn choose_mmap_addr(
+    mm: &MmStruct,
+    fixed_addr: Option<usize>,
+    addr_hint: u64,
+    len: usize,
+) -> Result<usize, Errno> {
+    if let Some(fixed) = fixed_addr {
+        return Ok(fixed);
+    }
+    let addr = find_or_allocate_addr(mm, addr_hint, len)?;
+    Ok(addr & !(crate::functions::intcast::usize_from_u64(PAGE_SIZE) - 1))
 }
 
 /// 校验固定落点: 非零、页对齐、不低于用户 VA 下界、不越过 `TASK_SIZE`.

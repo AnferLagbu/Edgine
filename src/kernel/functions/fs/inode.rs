@@ -274,6 +274,16 @@ pub trait Inode: Send + Sync {
         Err(KernelError::NotSupported)
     }
 
+    /// 设备共享对象映射钩子: 返回 `offset` / 页对齐长度 `len` 对应的匿名
+    /// 共享页对象; 默认 `None`（普通文件/目录/匿名文件均不提供设备共享映射）.
+    fn mmap_shared_object(
+        &self,
+        _offset: u64,
+        _len: usize,
+    ) -> Option<alloc::sync::Arc<crate::privileged::mm::AnonShared>> {
+        None
+    }
+
     /// 若本 inode 是 cgroupfs 目录，返回其对应的 cgroup 编号.
     ///
     /// 非 cgroupfs inode 一律返回 `None`；调用方（如 `clone3(CLONE_INTO_CGROUP)`）

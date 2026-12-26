@@ -78,6 +78,17 @@ impl<T> Mutex<T> {
         }
     }
 
+    /// 常量构造 Mutex — 供 `static` 睡眠锁对象使用.
+    #[must_use]
+    pub const fn new_const(data: T) -> Self {
+        Self {
+            inner: MutexInner::new_const(),
+            data: core::cell::UnsafeCell::new(data),
+            #[cfg(any(debug_assertions, feature = "lockdep"))]
+            lockdep_class: LockClassId::INVALID,
+        }
+    }
+
     /// 创建命名 Mutex (用于调试 + lockdep)
     #[cfg(any(debug_assertions, feature = "lockdep"))]
     pub fn named(name: &'static str, data: T) -> Self {

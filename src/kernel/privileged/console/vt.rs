@@ -558,6 +558,9 @@ fn activate(target: u8) -> bool {
         let Some((old_console, new_console)) = table.pair_mut(old, target) else {
             return false;
         };
+        // VT 切换撤销 GUI 显示权: 旧 GUI 的 DRM master 随 cookie 清空自动失效,
+        // 切回原 VT 后用户态必须重新 SET_MASTER 并重新提交一帧.
+        super::revoke_gui_owner_locked();
         old_console.suspend();
         new_console.resume(fb);
     }
