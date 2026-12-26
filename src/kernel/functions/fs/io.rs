@@ -91,6 +91,54 @@ fn wait_tty_eagain(fd: i32) -> bool {
     true
 }
 
+/// 事件对象 (evdev 等) 因空队列返回 `EAGAIN` 时的阻塞等待.
+///
+/// 对象提供稳定 `wake_token != 0` 且未置 `O_NONBLOCK` 时, 经 poll 等待核心
+/// 登记 token 并睡眠; IRQ 侧 `wake_token` 不触碰调度器, 只在锁外
+/// `scheduler_unblock`, 因此可以真正由输入中断唤醒读端.
+///
+/// 返回 `Ok(true)` = 已等待并应重试; `Ok(false)` = 不适用 (无 token /
+/// 非阻塞 / 上下文无法阻塞); `Err(errno)` = 等待被信号打断等错误.
+fn wait_token_eagain(fd: i32) -> Result<bool, Errno> {
+    if fd < 0 {
+        return Ok(false);
+    }
+    let Some(handle_id) =
+        super::handle::vfs_get_fd_handle(crate::functions::intcast::usize_from_i32(fd))
+    else {
+        return Ok(false);
+    };
+    let token = super::open_file_table::OPEN_FILE_TABLE
+        .with_file(handle_id, |of| {
+            if of.is_nonblock() {
+                0
+            } else {
+                of.file().wake_token()
+            }
+        })
+        .unwrap_or(0);
+    if token == 0 {
+        return Ok(false);
+    }
+    let mut scan = move || -> Result<i32, Errno> {
+        let ready = super::open_file_table::OPEN_FILE_TABLE
+            .with_file(handle_id, |of| {
+                of.file()
+                    .poll(crate::functions::fs::PollEvents::IN)
+                    .contains(crate::functions::fs::PollEvents::IN)
+            })
+            .unwrap_or(false);
+        Ok(i32::from(ready))
+    };
+    let mut register = move |pid: u32| {
+        usize::from(crate::privileged::syscall::poll_wait::register_token(
+            pid, token,
+        ))
+    };
+    super::poll_wait::wait_for_events(-1, true, &mut scan, &mut register)?;
+    Ok(true)
+}
+
 /// SIGTTIN / SIGTTOU 的编号 (Linux x86_64 通用).
 const SIGTTIN: u8 = 21;
 const SIGTTOU: u8 = 22;
@@ -250,12 +298,18 @@ pub fn read_syscall(fd: i32, buf: u64, count: u64) -> Result<usize, Errno> {
             return Ok(crate::functions::intcast::usize_from_i64(ret));
         }
         let errno = Errno::from_ret(ret);
-        if errno == Errno::Eagain
-            && (wait_pipe_eagain(fd, true)
+        if errno == Errno::Eagain {
+            if wait_pipe_eagain(fd, true)
                 || super::timerfd::TimerFdFile::wait_readable(fd)
-                || wait_tty_eagain(fd))
-        {
-            continue;
+                || wait_tty_eagain(fd)
+            {
+                continue;
+            }
+            match wait_token_eagain(fd) {
+                Ok(true) => continue,
+                Ok(false) => {}
+                Err(e) => return Err(e),
+            }
         }
         return Err(errno);
     }

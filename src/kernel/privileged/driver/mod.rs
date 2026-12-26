@@ -164,8 +164,9 @@ pub fn init_all() {
         if let Err(e) = bus::bus_init() {
             crate::klog_warn!(Driver, "bus init failed: {}", e);
         }
-        input::input_init();
     }
+    // 输入设备初始化: x86_64 为 PS/2 键盘/鼠标, aarch64 为 virtio-input.
+    input::input_init();
     // MIG-003: aarch64 字符设备 (pl011) 亦已下沉 functions::driver::char::char_init,
     // 由 crate root lib.rs 统一编排; privileged 侧不再持有 char_init.
 

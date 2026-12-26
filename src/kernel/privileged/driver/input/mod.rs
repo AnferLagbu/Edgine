@@ -1,17 +1,19 @@
 //! 输入设备驱动子系统 (Input Device Driver Subsystem)
 //!
 //! 提供输入设备支持：
-//! - **键盘**: PS/2键盘驱动
-//! - **鼠标**: PS/2鼠标驱动 (未来)
-//! - **游戏手柄**: 游戏控制器 (未来)
+//! - **键盘**: PS/2 键盘驱动 (Set 1 扫描码 → Linux keycode / evdev 事件)
+//! - **鼠标**: PS/2 鼠标驱动 (3 字节标准包 → `EV_REL` / 按钮事件)
+//! - **共享机制**: `ps2` 集中持有 i8042 端口, `evdev` 提供到 functions
+//!   输入核心的回调契约 (注册设备 + 发布事件).
 //!
 //! ## 架构
 //!
 //! ```text
 //! Input Device Subsystem
-//! ├── keyboard.rs  # 键盘驱动
-//! ├── mouse.rs    # 鼠标驱动 (未来)
-//! └── joystick.rs # 游戏手柄 (未来)
+//! ├── ps2.rs       # 共享 PS/2 端口层 (0x60/0x64 唯一 IoPort 持有者)
+//! ├── evdev.rs     # functions 输入核心回调契约
+//! ├── keyboard.rs # PS/2 键盘驱动
+//! └── mouse.rs    # PS/2 鼠标驱动
 //! ```
 
 #![deny(missing_docs)]
@@ -58,23 +60,47 @@ pub(crate) fn take_pending_vt() -> Option<u8> {
     }
 }
 
+mod capabilities;
+mod evdev;
 #[cfg(target_arch = "x86_64")]
 pub mod keyboard;
+#[cfg(target_arch = "x86_64")]
+mod mouse;
+#[cfg(target_arch = "x86_64")]
+mod ps2;
+#[cfg(target_arch = "aarch64")]
+mod virtio_input;
 
+pub use evdev::{InputSink, register_input_sink};
 #[cfg(target_arch = "x86_64")]
 pub use keyboard::KeyboardDriver;
+#[cfg(target_arch = "x86_64")]
+pub use mouse::MouseDriver;
 
-/// 初始化输入设备子系统 (x86_64: 经 `keyboard_init` 注册 PS/2 键盘并绑定 IRQ1)
+/// 初始化输入设备子系统 (x86_64: PS/2 键盘 + 鼠标).
 #[cfg(target_arch = "x86_64")]
 pub fn input_init() {
     // 键盘注册唯一入口: `keyboard_init()` 内经 `egdf_register_with_ops` 注册
-    // `ps2_keyboard` (携带 `InputOps` + IRQ1), 并持有驱动实例供 IRQ 处理使用。
-    // 原此处的二次 `egdf_register_driver("ps2_keyboard", ...)` 为历史遗留:
-    // EGDF 注册表不按名去重, 重复注册会产生同名设备节点, 且对新建实例再跑一次
-    // `init()` 会重复触发 PS/2 自检与扫描码协商 (硬件副作用)。
+    // `ps2_keyboard` (携带 `InputOps`), 并持有驱动实例供 IRQ 处理使用.
+    // 两条 IRQ 都必须等键盘与鼠标的 i8042 握手全部结束后再打开: 提前开 IRQ1
+    // 会让后续鼠标控制命令的应答字节被键盘中断读走.
     keyboard::keyboard_init();
+    // 鼠标共享同一 i8042 控制器: 键盘完成自检与扫描码协商后再打开 aux 端口.
+    mouse::mouse_init();
+    keyboard::keyboard_enable_irq();
+    mouse::mouse_enable_irq();
 }
 
-/// `AArch64` 输入初始化 (暂无 PS/2 设备)。
-#[cfg(not(target_arch = "x86_64"))]
+/// `AArch64` 输入初始化 (virtio-input over virtio-mmio).
+///
+/// 探测 QEMU virt 的 virtio-mmio 槽位 (设备 ID 18); 有 `virtio-keyboard-device`
+/// / `virtio-mouse-device` 时注册 `edgine-virtio-keyboard` / `edgine-virtio-mouse`
+/// 并经 GIC SPI 接收事件; 无设备时 `/dev/input` 为空目录, eventN open 返回 ENOENT.
+#[cfg(target_arch = "aarch64")]
+pub fn input_init() {
+    virtio_input::init();
+}
+
+/// 其他非 x86_64 架构无输入设备接入.
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
 pub fn input_init() {}

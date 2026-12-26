@@ -422,6 +422,9 @@ pub use edgine_abi::net::{EG_AF_INET, EG_AF_INET6, EG_GETADDRINFO, EgAddrInfo};
 /// `DHCPv6` 运行时策略配置私有 syscall 编号与结构 — 单一权威源 `edgine-abi` (#298).
 pub use edgine_abi::dhcpv6::{EG_DHCPV6_GET_POLICY, EG_DHCPV6_SET_POLICY, EgDhcpv6Policy};
 
+/// evdev 输入事件 ABI (Linux `input_event` 布局与 ioctl 请求号) — 单一权威源 `edgine-abi`.
+pub use edgine_abi::input as evdev;
+
 // D8b: poll 事件位 (与内核 `sm_fi.rs` D8b 同值域; poll 族不属 sockopt, 不在
 // 本轮 abi 统一范围, 见 plan S1 范围界定).
 pub const POLLIN: i16 = 1;

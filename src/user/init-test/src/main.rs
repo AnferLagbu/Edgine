@@ -163,6 +163,12 @@ pub extern "C" fn _start() -> ! {
     // P1 真实用户态 tty 探针: 依赖上面 dev_mount() 生产出的 `/dev`, 自身不再挂载.
     #[cfg(target_arch = "x86_64")]
     probe_if_selftest!(selftest, vt_user_probe(vt_probe_enabled););
+    // GFX-1 evdev 探针: /dev/input/event0(键盘) + event1(鼠标) 的 ioctl/read/poll 全链路.
+    #[cfg(target_arch = "x86_64")]
+    probe_if_selftest!(selftest, evdev_probe(file_present(b"/opt/edgine-test/share/input-evdev\0")););
+    // GFX-1 aarch64: virtio-input 键盘全链路探针 (与 x86 共用 input-evdev 标记).
+    #[cfg(target_arch = "aarch64")]
+    probe_if_selftest!(selftest, virtio_evdev_probe(file_present(b"/opt/edgine-test/share/input-evdev\0")););
     // IPC 机制探针: 覆盖 `kernel_init` 的 `ipc_init()` 接线 (未接线时首次
     // `pipe()` 会按 0..IPC_MAX_PIPES 索引空 Vec 而越界 panic). 须在 fork 前
     // 同步完成, 避免与 echo 子进程的 fd 分配交错.
@@ -415,6 +421,477 @@ fn kbd_read_probe(enabled: bool) {
     print_char(b'\n');
 }
 
+/// GFX-1 evdev 共用: 位图指定键码是否置位.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+fn evdev_bit_set(bits: &[u8], code: u16) -> bool {
+    let idx = usize::from(code / 8);
+    idx < bits.len() && (bits[idx] & (1u8 << (code % 8))) != 0
+}
+
+/// GFX-1 x86_64: 字节前缀比较 (NUL 结尾字段).
+#[cfg(target_arch = "x86_64")]
+fn evdev_prefix(name: &[u8], prefix: &[u8]) -> bool {
+    name.len() >= prefix.len() && &name[..prefix.len()] == prefix
+}
+
+/// GFX-1 evdev 共用: 在 `timeout_ms` 内等待并读取一条 24 字节事件.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+fn evdev_read_one(fd: i32, timeout_ms: i32) -> Option<userlib::sys::evdev::InputEvent> {
+    let mut pfd = [PollFd {
+        fd,
+        events: POLLIN,
+        revents: 0,
+    }];
+    let rc = poll(&mut pfd, timeout_ms);
+    if rc <= 0 || (pfd[0].revents & POLLIN) == 0 {
+        return None;
+    }
+    let mut raw = [0u8; 24];
+    let n = fs_read(fd, &mut raw);
+    if n != 24 {
+        return None;
+    }
+    userlib::sys::evdev::InputEvent::decode(&raw)
+}
+
+/// GFX-1 x86_64: 校验通用 ioctl 子集 (版本/身份/名称/事件类型/按键/相对轴/未知请求).
+#[cfg(target_arch = "x86_64")]
+fn evdev_check_common(fd: i32, expect_name: &[u8], has_rel: bool) -> bool {
+    use userlib::sys::evdev::{
+        BTN_LEFT, EV_KEY, EV_REL, EV_SYN, EVDEV_VERSION, EVIOCGID, EVIOCGVERSION, InputId, KEY_A,
+        REL_X, REL_Y, eviocgbits, eviocgname,
+    };
+    let mut version: i32 = 0;
+    let rc_v = ioctl(
+        fd,
+        u64::from(EVIOCGVERSION),
+        (&raw mut version).cast::<u8>() as u64,
+    );
+    let mut id = InputId::default();
+    let rc_id = ioctl(fd, u64::from(EVIOCGID), (&raw mut id).cast::<u8>() as u64);
+    let mut name = [0u8; 64];
+    let rc_name = ioctl(fd, u64::from(eviocgname(64)), name.as_mut_ptr() as u64);
+    let mut types = [0u8; 8];
+    let rc_types = ioctl(fd, u64::from(eviocgbits(0, 8)), types.as_mut_ptr() as u64);
+    let mut keys = [0u8; 64];
+    let rc_keys = ioctl(
+        fd,
+        u64::from(eviocgbits(u32::from(EV_KEY), 64)),
+        keys.as_mut_ptr() as u64,
+    );
+    let mut rels = [0u8; 8];
+    let rc_rels = ioctl(
+        fd,
+        u64::from(eviocgbits(u32::from(EV_REL), 8)),
+        rels.as_mut_ptr() as u64,
+    );
+    let rc_bad = ioctl(fd, 0xDEAD_BEEF, 1);
+    let ok_version = rc_v == 0 && version == EVDEV_VERSION;
+    let ok_id = rc_id == 0 && id.bustype != 0;
+    let ok_name = rc_name > 0 && evdev_prefix(&name, expect_name);
+    let ok_types = rc_types == 8 && evdev_bit_set(&types, EV_SYN) && evdev_bit_set(&types, EV_KEY);
+    // 键盘能力锚点为 KEY_A, 鼠标能力锚点为 BTN_LEFT (位于 0x110, 需 64 字节位图).
+    let anchor_key = if has_rel { BTN_LEFT } else { KEY_A };
+    let ok_keys = rc_keys == 64 && evdev_bit_set(&keys, anchor_key);
+    let ok_rels = if has_rel {
+        rc_rels == 8 && evdev_bit_set(&rels, REL_X) && evdev_bit_set(&rels, REL_Y)
+    } else {
+        rc_rels == 8
+    };
+    let ok_bad = rc_bad == -25; // -ENOTTY
+    let all = ok_version && ok_id && ok_name && ok_types && ok_keys && ok_rels && ok_bad;
+    if !all {
+        line(|w| {
+            w.s("[EVDEV] FAIL ioctl v=")
+                .d(i64::from(rc_v))
+                .s("/")
+                .d(i64::from(version))
+                .s(" id=")
+                .d(i64::from(rc_id))
+                .s("/")
+                .d(i64::from(id.bustype))
+                .s(" name=")
+                .d(i64::from(rc_name))
+                .s("/")
+                .d(i64::from(ok_name))
+                .s(" types=")
+                .d(i64::from(ok_types))
+                .s(" keys=")
+                .d(i64::from(ok_keys))
+                .s(" rels=")
+                .d(i64::from(ok_rels))
+                .s(" bad=")
+                .d(i64::from(rc_bad));
+        });
+    }
+    all
+}
+
+/// GFX-1 x86_64: `/dev/input` 目录枚举与不存在节点负控制.
+#[cfg(target_arch = "x86_64")]
+fn evdev_dir_and_missing() -> (bool, i32) {
+    let mut dir_ok = false;
+    let dir_fd = fs_open(b"/dev/input\0", O_RDONLY, 0);
+    if dir_fd >= 0 {
+        for _ in 0..8 {
+            let mut entry = UserDirEntry {
+                node: 0,
+                file_type: 0,
+                name: [0u8; 256],
+            };
+            let rc = fs_readdir(dir_fd, &mut entry);
+            if rc <= 0 {
+                break;
+            }
+            if evdev_prefix(&entry.name, b"event0") {
+                dir_ok = true;
+                break;
+            }
+        }
+        let _ = fs_close(dir_fd);
+    }
+    let missing = fs_open(b"/dev/input/event9\0", O_RDONLY, 0);
+    (dir_ok, missing)
+}
+
+/// GFX-1 x86_64: 阻塞 read 收齐 `KEY_A` 按下/释放与两次 `SYN_REPORT`.
+#[cfg(target_arch = "x86_64")]
+fn evdev_wait_key_a(fd: i32) -> (bool, bool, i32) {
+    use userlib::sys::evdev::{EV_KEY, EV_SYN, InputEvent, KEY_A, SYN_REPORT};
+    let mut raw = [0u8; 24];
+    let n = fs_read(fd, &mut raw);
+    let mut kbd_press = false;
+    let mut kbd_release = false;
+    let mut kbd_syns = 0i32;
+    if n == 24
+        && let Some(ev) = InputEvent::decode(&raw)
+    {
+        if ev.ev_type == EV_KEY && ev.code == KEY_A && ev.value == 1 {
+            kbd_press = true;
+        }
+        if ev.ev_type == EV_SYN && ev.code == SYN_REPORT {
+            kbd_syns += 1;
+        }
+    }
+    let mut steps = 0;
+    while !(kbd_press && kbd_release && kbd_syns >= 2) && steps < 12 {
+        steps += 1;
+        let Some(ev) = evdev_read_one(fd, 5000) else {
+            break;
+        };
+        if ev.ev_type == EV_KEY && ev.code == KEY_A {
+            if ev.value == 1 {
+                kbd_press = true;
+            } else if ev.value == 0 {
+                kbd_release = true;
+            }
+        }
+        if ev.ev_type == EV_SYN && ev.code == SYN_REPORT {
+            kbd_syns += 1;
+        }
+    }
+    (kbd_press, kbd_release, kbd_syns)
+}
+
+/// GFX-1 x86_64: 验证 `Ctrl+Alt+F2` 热键被驱动消费 (事件流含 Ctrl/Alt, 不含 `KEY_F2`).
+#[cfg(target_arch = "x86_64")]
+fn evdev_wait_hotkey(fd: i32) -> bool {
+    use userlib::sys::evdev::{EV_KEY, KEY_F2, KEY_LEFTALT, KEY_LEFTCTRL};
+    println("[EVDEV] hotkey-ready");
+    let mut saw_ctrl = false;
+    let mut saw_ctrl_up = false;
+    let mut saw_alt_up = false;
+    let mut saw_f2 = false;
+    let mut hot_steps = 0;
+    while !(saw_ctrl_up && saw_alt_up) && hot_steps < 20 {
+        hot_steps += 1;
+        let Some(ev) = evdev_read_one(fd, 2000) else {
+            break;
+        };
+        if ev.ev_type == EV_KEY {
+            match ev.code {
+                KEY_LEFTCTRL => {
+                    if ev.value == 1 {
+                        saw_ctrl = true;
+                    } else if ev.value == 0 {
+                        saw_ctrl_up = true;
+                    }
+                }
+                KEY_LEFTALT if ev.value == 0 => saw_alt_up = true,
+                KEY_F2 => saw_f2 = true,
+                _ => {}
+            }
+        }
+    }
+    saw_ctrl && saw_ctrl_up && saw_alt_up && !saw_f2
+}
+
+/// GFX-1 x86_64: 鼠标移动与左右键按下/释放链路.
+#[cfg(target_arch = "x86_64")]
+fn evdev_mouse_sequence(fd: i32) -> bool {
+    use userlib::sys::evdev::{BTN_LEFT, EV_KEY, EV_REL, EV_SYN, REL_X, REL_Y, SYN_REPORT};
+    println("[EVDEV] mouse-move-ready");
+    let mut moved = false;
+    let mut move_syn = false;
+    let mut move_steps = 0;
+    while !(moved && move_syn) && move_steps < 16 {
+        move_steps += 1;
+        let Some(ev) = evdev_read_one(fd, 6000) else {
+            break;
+        };
+        if ev.ev_type == EV_REL && (ev.code == REL_X || ev.code == REL_Y) && ev.value != 0 {
+            moved = true;
+        }
+        if ev.ev_type == EV_SYN && ev.code == SYN_REPORT {
+            move_syn = true;
+        }
+    }
+    if moved && move_syn {
+        println("[EVDEV] mouse-move-ok");
+    }
+
+    println("[EVDEV] mouse-btn-ready");
+    let mut btn_down = false;
+    let mut btn_down_syn = false;
+    let mut btn_steps = 0;
+    while !(btn_down && btn_down_syn) && btn_steps < 16 {
+        btn_steps += 1;
+        let Some(ev) = evdev_read_one(fd, 6000) else {
+            break;
+        };
+        if ev.ev_type == EV_KEY && ev.code == BTN_LEFT && ev.value == 1 {
+            btn_down = true;
+        }
+        if ev.ev_type == EV_SYN && ev.code == SYN_REPORT {
+            btn_down_syn = true;
+        }
+    }
+    if btn_down && btn_down_syn {
+        println("[EVDEV] mouse-btn-ok");
+    }
+
+    println("[EVDEV] mouse-btnup-ready");
+    let mut btn_up = false;
+    let mut btn_up_syn = false;
+    let mut up_steps = 0;
+    while !(btn_up && btn_up_syn) && up_steps < 16 {
+        up_steps += 1;
+        let Some(ev) = evdev_read_one(fd, 6000) else {
+            break;
+        };
+        if ev.ev_type == EV_KEY && ev.code == BTN_LEFT && ev.value == 0 {
+            btn_up = true;
+        }
+        if ev.ev_type == EV_SYN && ev.code == SYN_REPORT {
+            btn_up_syn = true;
+        }
+    }
+    if btn_up && btn_up_syn {
+        println("[EVDEV] mouse-btnup-ok");
+    }
+    moved && move_syn && btn_down && btn_down_syn && btn_up && btn_up_syn
+}
+
+/// GFX-1 evdev 端到端探针 (仅 x86_64, 仅测试载荷注入 `input-evdev` 标记时运行).
+///
+/// 覆盖:
+/// 1. `/dev/input/event0` (键盘) 与 `event1` (鼠标) 的 `EVIOCGVERSION` /
+///    `EVIOCGID` / `EVIOCGNAME` / `EVIOCGBIT`, 未知 ioctl 返回 `-ENOTTY`,
+///    小缓冲 read 返回 `-EINVAL`, 不存在节点返回 `-ENOENT`;
+/// 2. 键盘阻塞 read 由 IRQ1 → evdev 队列 → `wake_token` 唤醒, 完整收到
+///    `KEY_A` 按下/释放与两次 `SYN_REPORT`;
+/// 3. `Ctrl+Alt+F2` 热键被键盘驱动消费: 事件流含 Ctrl/Alt, 不含 `KEY_F2`;
+/// 4. 鼠标 IRQ12 报文 → `REL_X/REL_Y`、`BTN_LEFT` 按下/释放与同步报告.
+#[cfg(target_arch = "x86_64")]
+fn evdev_probe(enabled: bool) {
+    if !enabled {
+        return;
+    }
+
+    let (dir_ok, missing) = evdev_dir_and_missing();
+
+    // ── 1) 键盘 ioctl 与阻塞读唤醒 ──
+    let kbd = fs_open(b"/dev/input/event0\0", O_RDONLY, 0);
+    if kbd < 0 {
+        println("[EVDEV] FAIL: open event0 failed");
+        return;
+    }
+    let kbd_ioctl_ok = evdev_check_common(kbd, b"edgine-ps2-key", false);
+    let mut short = [0u8; 8];
+    let short_rc = fs_read(kbd, &mut short);
+    let short_ok = short_rc == -22;
+
+    // 打印 ready 后阻塞在 read: 只有 IRQ1 → evdev 队列 → wake_token 全链通才返回.
+    println("[EVDEV] kbd-ready");
+    let (kbd_press, kbd_release, kbd_syns) = evdev_wait_key_a(kbd);
+    let hotkey_ok = evdev_wait_hotkey(kbd);
+    let _ = fs_close(kbd);
+
+    // ── 2) 鼠标 ioctl + 移动/按键链路 ──
+    let mouse = fs_open(b"/dev/input/event1\0", O_RDONLY, 0);
+    if mouse < 0 {
+        println("[EVDEV] FAIL: open event1 failed");
+        return;
+    }
+    let mouse_ioctl_ok = evdev_check_common(mouse, b"edgine-ps2-mouse", true);
+    let mouse_ok = evdev_mouse_sequence(mouse);
+    let _ = fs_close(mouse);
+
+    let ok = dir_ok
+        && missing == -2
+        && kbd_ioctl_ok
+        && short_ok
+        && kbd_press
+        && kbd_release
+        && kbd_syns >= 2
+        && hotkey_ok
+        && mouse_ioctl_ok
+        && mouse_ok;
+    if ok {
+        println("[EVDEV] PASS: ioctl+read+poll+hotkey+mouse");
+    } else {
+        line(|w| {
+            w.s("[EVDEV] FAIL: dir=")
+                .d(i64::from(dir_ok))
+                .s(" missing=")
+                .d(i64::from(missing == -2))
+                .s(" kioctl=")
+                .d(i64::from(kbd_ioctl_ok))
+                .s(" short=")
+                .d(i64::from(short_rc))
+                .s(" press=")
+                .d(i64::from(kbd_press))
+                .s(" release=")
+                .d(i64::from(kbd_release))
+                .s(" syn=")
+                .d(i64::from(kbd_syns))
+                .s(" hot=")
+                .d(i64::from(hotkey_ok))
+                .s(" mioctl=")
+                .d(i64::from(mouse_ioctl_ok))
+                .s(" mouse=")
+                .d(i64::from(mouse_ok));
+        });
+    }
+}
+
+/// GFX-1 aarch64: 校验 virtio-input 键盘 ioctl 子集与负控制.
+#[cfg(target_arch = "aarch64")]
+fn virtio_evdev_ioctl_ok(fd: i32) -> bool {
+    use userlib::sys::evdev::{
+        EV_KEY, EVDEV_VERSION, EVIOCGID, EVIOCGVERSION, InputId, KEY_A, eviocgbits, eviocgname,
+    };
+    use userlib::sys::ioctl;
+    let mut version: i32 = 0;
+    let rc_v = ioctl(
+        fd,
+        u64::from(EVIOCGVERSION),
+        (&raw mut version).cast::<u8>() as u64,
+    );
+    let mut id = InputId::default();
+    let rc_id = ioctl(fd, u64::from(EVIOCGID), (&raw mut id).cast::<u8>() as u64);
+    let mut name = [0u8; 64];
+    let rc_n = ioctl(fd, u64::from(eviocgname(64)), name.as_mut_ptr() as u64);
+    let name_ok = rc_n > 0 && name.len() >= 22 && &name[..22] == b"edgine-virtio-keyboard";
+    let mut types = [0u8; 8];
+    let rc_types = ioctl(fd, u64::from(eviocgbits(0, 8)), types.as_mut_ptr() as u64);
+    let types_ok = rc_types == 8 && (types[0] & 0x03) == 0x03;
+    let mut keys = [0u8; 64];
+    let rc_k = ioctl(
+        fd,
+        u64::from(eviocgbits(u32::from(EV_KEY), 64)),
+        keys.as_mut_ptr() as u64,
+    );
+    let keys_ok = rc_k == 64 && evdev_bit_set(&keys, KEY_A);
+    let bad_ok = ioctl(fd, 0xDEAD_BEEF, 1) == -25;
+    rc_v == 0
+        && version == EVDEV_VERSION
+        && rc_id == 0
+        && id.bustype == 0x06
+        && name_ok
+        && types_ok
+        && keys_ok
+        && bad_ok
+}
+
+/// GFX-1 aarch64 `virtio-input` 键盘探针 (仅测试载荷注入 `input-evdev` 标记时运行).
+///
+/// 覆盖 `/dev/input/event0` 的 ioctl 子集、未知 ioctl `-ENOTTY`、小缓冲 read
+/// `-EINVAL`、不存在节点 `-ENOENT`, 以及阻塞 read 经 GIC SPI → evdev 队列 →
+/// `wake_token` 收到 `KEY_A` 按下/释放与两次 `SYN_REPORT`。
+#[cfg(target_arch = "aarch64")]
+fn virtio_evdev_probe(enabled: bool) {
+    use userlib::sys::evdev::{EV_KEY, EV_SYN, InputEvent, KEY_A, SYN_REPORT};
+
+    if !enabled {
+        return;
+    }
+
+    let fd = fs_open(b"/dev/input/event0\0", O_RDONLY, 0);
+    if fd < 0 {
+        println("[EVDEV] FAIL: aarch64 open event0 failed");
+        return;
+    }
+    let ioctl_ok = virtio_evdev_ioctl_ok(fd);
+    let mut short = [0u8; 8];
+    let short_ok = fs_read(fd, &mut short) == -22;
+    let missing = fs_open(b"/dev/input/event9\0", O_RDONLY, 0);
+    let missing_ok = missing == -2;
+
+    println("[EVDEV] kbd-ready");
+    let mut raw = [0u8; 24];
+    let n = fs_read(fd, &mut raw);
+    let mut press = false;
+    let mut release = false;
+    let mut syns = 0i32;
+    if n == 24
+        && let Some(ev) = InputEvent::decode(&raw)
+    {
+        if ev.ev_type == EV_KEY && ev.code == KEY_A && ev.value == 1 {
+            press = true;
+        }
+        if ev.ev_type == EV_SYN && ev.code == SYN_REPORT {
+            syns += 1;
+        }
+    }
+    let mut steps = 0;
+    while !(press && release && syns >= 2) && steps < 12 {
+        steps += 1;
+        let Some(ev) = evdev_read_one(fd, 5000) else {
+            break;
+        };
+        if ev.ev_type == EV_KEY && ev.code == KEY_A {
+            if ev.value == 1 {
+                press = true;
+            } else if ev.value == 0 {
+                release = true;
+            }
+        }
+        if ev.ev_type == EV_SYN && ev.code == SYN_REPORT {
+            syns += 1;
+        }
+    }
+    let _ = fs_close(fd);
+    let ok = ioctl_ok && short_ok && missing_ok && press && release && syns >= 2;
+    if ok {
+        println("[EVDEV] PASS: virtio-input ioctl+read+poll");
+    } else {
+        line(|w| {
+            w.s("[EVDEV] FAIL virtio: ioctl=")
+                .d(i64::from(ioctl_ok))
+                .s(" short=")
+                .d(i64::from(short_ok))
+                .s(" missing=")
+                .d(i64::from(missing_ok))
+                .s(" press=")
+                .d(i64::from(press))
+                .s(" release=")
+                .d(i64::from(release))
+                .s(" syn=")
+                .d(i64::from(syns));
+        });
+    }
+}
 /// C2a 探针: SIGTTIN 计数 (跨 fork 由子进程递增, 单进程内存不共享也可读).
 #[cfg(target_arch = "x86_64")]
 static JC_TTIN_HITS: AtomicU32 = AtomicU32::new(0);

@@ -210,8 +210,13 @@ impl File for RegularFile {
     }
 
     fn poll(&self, events: PollEvents) -> PollEvents {
-        // VFS 常规对象内容常驻内存: 有效对象恒可读, 请求写即可写.
-        events & (PollEvents::IN | PollEvents::OUT)
+        // 委派给 Inode: 默认实现保持常规对象恒可读可写, 设备/事件流可按队列
+        // 状态只报告实际就绪的方向.
+        self.inode.poll_events(events)
+    }
+
+    fn wake_token(&self) -> u64 {
+        self.inode.wake_token()
     }
 
     fn io_control(&self, cmd: u32, arg: usize) -> KernelResult<usize> {

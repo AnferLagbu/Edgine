@@ -25,6 +25,7 @@
 
 use alloc::sync::Arc;
 
+use super::file::PollEvents;
 use super::vfs_types::{KernelError, KernelResult, VfsFileType, VfsSeekWhence, VfsStat};
 
 /// Inode trait — 已打开文件的句柄级操作抽象 (read/write/stat by handle)。
@@ -123,6 +124,20 @@ pub trait Inode: Send + Sync {
     /// 参数非法、目标类型不符或权限不足时返回对应 `KernelError`.
     fn io_control(&self, _cmd: u32, _arg: usize, _pwm: u64) -> KernelResult<usize> {
         Err(KernelError::NotSupported)
+    }
+
+    /// 就绪查询 (`poll`/`epoll`); 默认按常规对象恒可读可写.
+    ///
+    /// 设备/事件流对象可按自身队列状态覆盖, 只有确有事件时才返回 `IN`.
+    fn poll_events(&self, events: PollEvents) -> PollEvents {
+        events & (PollEvents::IN | PollEvents::OUT)
+    }
+
+    /// 稳定唤醒 token — 非 0 表示对象可作为唤醒登记源.
+    ///
+    /// 默认 0: 普通文件内容常驻内存, 就绪态不随 I/O 改变, 不需要唤醒.
+    fn wake_token(&self) -> u64 {
+        0
     }
 
     /// 是否为终端设备 (`/dev/tty` / `/dev/console`).

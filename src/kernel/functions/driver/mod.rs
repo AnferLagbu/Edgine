@@ -52,6 +52,8 @@ pub mod virtio;
 pub mod display;
 /// 帧缓冲 syscall 安全代理 (fb_open/fb_mmap/fb_release, T2 批 5)
 pub mod fb;
+/// 输入设备核心 (evdev `/dev/input/eventN` 与每 open 队列; GFX-1)
+pub mod input;
 /// D10: kexec 安全封装
 pub mod kexec;
 /// D11: UEFI 安全封装

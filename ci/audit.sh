@@ -1123,6 +1123,38 @@ if [ "$MODE" = "full" ]; then
             err "QEMU VT 键盘/用户态 tty 切换失败 (exit=$VT_RC, 全量输出见 $VT_EVIDENCE)"
         fi
 
+        # GFX-1 evdev 输入腿: 真 QEMU 中验证 /dev/input/event0/1 的 ioctl 子集、
+        # 阻塞 read 唤醒、VT 热键消费 (不进 evdev) 以及 PS/2 键盘/鼠标完整事件链.
+        INPUT_EVIDENCE="$EVIDENCE_DIR/audit_qemu_input.log"
+        set +e
+        INPUT_OUT=$("$PROJECT_ROOT/scripts/qemu_input_test.sh" 2>&1)
+        INPUT_RC=$?
+        set -e
+        printf '%s\n' "$INPUT_OUT" > "$INPUT_EVIDENCE"
+        printf '%s\n' "$INPUT_OUT" | tail -5
+        printf '   全量输出: %s\n' "$INPUT_EVIDENCE"
+        if [ "$INPUT_RC" -eq 0 ]; then
+            ok "QEMU evdev 输入全链路通过 (GFX-1: ioctl/read/poll/热键/键盘/鼠标)"
+        else
+            err "QEMU evdev 输入全链路失败 (exit=$INPUT_RC, 全量输出见 $INPUT_EVIDENCE)"
+        fi
+
+        # GFX-1 aarch64 输入腿: QEMU virt + virtio-keyboard-device, 验证 virtio-input
+        # 探测/特性协商/eventq 预填/GIC SPI 中断与用户态 /dev/input/event0 全链路.
+        INPUT_A64_EVIDENCE="$EVIDENCE_DIR/audit_qemu_input_aarch64.log"
+        set +e
+        INPUT_A64_OUT=$("$PROJECT_ROOT/scripts/qemu_input_a64_test.sh" 2>&1)
+        INPUT_A64_RC=$?
+        set -e
+        printf '%s\n' "$INPUT_A64_OUT" > "$INPUT_A64_EVIDENCE"
+        printf '%s\n' "$INPUT_A64_OUT" | tail -5
+        printf '   全量输出: %s\n' "$INPUT_A64_EVIDENCE"
+        if [ "$INPUT_A64_RC" -eq 0 ]; then
+            ok "QEMU aarch64 virtio-input 键盘全链路通过 (GFX-1)"
+        else
+            err "QEMU aarch64 virtio-input 键盘全链路失败 (exit=$INPUT_A64_RC, 全量输出见 $INPUT_A64_EVIDENCE)"
+        fi
+
         # K-07a: 线程组判据的固定轮次压力 (专项脚本 scripts/thread_stress_test.sh).
         # 多线程缺陷 (丢唤醒 / join 竞态 / 跨核时序) 天然偶发, 单次启动不足以判稳;
         # full 档固定每架构 N 轮 (默认 3, THREAD_STRESS_ROUNDS 可上调). 与上一子腿

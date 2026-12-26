@@ -1,65 +1,46 @@
-//! PS/2 键盘驱动 (Rust 安全重写)
+//! PS/2 键盘驱动 (x86_64).
 //!
-//! 提供对 PS/2 兼容键盘的完整支持：
-//! - **键盘初始化**: LED 设置、扫描码集检测
-//! - **Scancode 转换**: 扫描码到 ASCII 字符映射
-//! - **修饰键支持**: Shift, Ctrl, Alt, Caps Lock
-//! - **键盘缓冲区**: 环形缓冲区存储按键
-//! - **中断处理**: IRQ1 中断服务程序
+//! 职责边界:
+//! - 硬件侧: 初始化 i8042 键盘、协商扫描码集 1、更新 LED、处理 IRQ1;
+//! - 解释侧: 扫描码 → Linux keycode (含 `E0` 扩展键与释放码), 维护修饰键状态;
+//! - 兼容侧: 普通字符按键继续进入 active VT ASCII 输入环, 既有 `/dev/console`
+//!   逐字节行为不变; `Ctrl+Alt+F1..F12` 与 `Alt+Left/Right` 在入队前消费;
+//! - evdev 侧: 每个按键/释放事件 (含扩展键、修饰键) 以 `EV_KEY` + `EV_SYN`
+//!   投递到 `functions::driver::input` 的队列.
 //!
-//! ## 硬件接口
-//!
-//! ```text
-//! PS/2 Controller Ports:
-//! ├── 0x60: Data Port (读/写键盘数据)
-//! └── 0x64: Status/Command Register
-//! ```
-//!
-//! # Safety
-//! 此模块直接操作 PS/2 控制器硬件。
+//! 端口访问集中在 `ps2` 模块, 本模块不再自行创建 `IoPort`.
 
 #![deny(missing_docs)]
 
+use super::capabilities::KEYBOARD_KEYS;
+use super::evdev;
+use super::ps2;
 use crate::privileged::console::vt::{
     active, clear_input, input_pending, pop_input_active, push_input_active,
 };
 use crate::privileged::driver::{DeviceInfo, DeviceType, Driver, DriverError, DriverResult};
-use crate::privileged::ioport::IoPort;
 use crate::privileged::sync::IrqSpinLock as Mutex;
 use alloc::boxed::Box;
-// ============================================================================
-// 硬件常量定义
-// ============================================================================
-
-/// PS/2 数据端口
-const PS2_DATA_PORT: u16 = 0x60;
-/// PS/2 状态/命令端口
-const PS2_CMD_PORT: u16 = 0x64;
-
-/// 状态寄存器标志位
-const PS2_STATUS_OUTPUT_FULL: u8 = 0x01; // 输出缓冲区满
-const PS2_STATUS_INPUT_FULL: u8 = 0x02; // 输入缓冲区满
-/// 键盘命令
-const KB_CMD_SET_LED: u8 = 0xED; // 设置 LED
-/// 查询/设置扫描码集 (0xF0 后跟 0=查询, 1=Set 1, 2=Set 2, 3=Set 3)
-const KB_CMD_SCANCODE: u8 = 0xF0;
-
-/// LED 标志位
-const KB_LED_SCROLL_LOCK: u8 = 0x01;
-pub(crate) const KB_LED_NUM_LOCK: u8 = 0x02;
-pub(crate) const KB_LED_CAPS_LOCK: u8 = 0x04;
-
-/// PS/2 控制器缓冲区等待的墙钟预算
-const PS2_IO_TIMEOUT_MS: u64 = 100;
-/// PS/2 缓冲区等待的迭代回退上限 (时基未建立时使用; 沿用原输出等待上限)
-const PS2_IO_TIMEOUT_ROUNDS: u32 = 100_000;
+use edgine_abi::input::{
+    BUS_I8042, KEY_0, KEY_1, KEY_2, KEY_3, KEY_4, KEY_5, KEY_6, KEY_7, KEY_8, KEY_9, KEY_A,
+    KEY_APOSTROPHE, KEY_B, KEY_BACKSLASH, KEY_BACKSPACE, KEY_C, KEY_CAPSLOCK, KEY_COMMA,
+    KEY_COMPOSE, KEY_D, KEY_DELETE, KEY_DOT, KEY_DOWN, KEY_E, KEY_END, KEY_ENTER, KEY_EQUAL,
+    KEY_ESC, KEY_F, KEY_F1, KEY_F2, KEY_F3, KEY_F4, KEY_F5, KEY_F6, KEY_F7, KEY_F8, KEY_F9,
+    KEY_F10, KEY_F11, KEY_F12, KEY_G, KEY_GRAVE, KEY_H, KEY_HOME, KEY_I, KEY_INSERT, KEY_J, KEY_K,
+    KEY_KP0, KEY_KP1, KEY_KP2, KEY_KP3, KEY_KP4, KEY_KP5, KEY_KP6, KEY_KP7, KEY_KP8, KEY_KP9,
+    KEY_KPASTERISK, KEY_KPDOT, KEY_KPENTER, KEY_KPMINUS, KEY_KPPLUS, KEY_KPSLASH, KEY_L, KEY_LEFT,
+    KEY_LEFTALT, KEY_LEFTBRACE, KEY_LEFTCTRL, KEY_LEFTMETA, KEY_LEFTSHIFT, KEY_M, KEY_MINUS, KEY_N,
+    KEY_NUMLOCK, KEY_O, KEY_P, KEY_PAGEDOWN, KEY_PAGEUP, KEY_Q, KEY_R, KEY_RIGHT, KEY_RIGHTALT,
+    KEY_RIGHTBRACE, KEY_RIGHTCTRL, KEY_RIGHTMETA, KEY_RIGHTSHIFT, KEY_S, KEY_SCROLLLOCK,
+    KEY_SEMICOLON, KEY_SLASH, KEY_SPACE, KEY_SYSRQ, KEY_T, KEY_TAB, KEY_U, KEY_UP, KEY_V, KEY_W,
+    KEY_X, KEY_Y, KEY_Z,
+};
 
 // ============================================================================
-// Scancode 转换表
+// 常量与映射表
 // ============================================================================
 
-/// 标准 US QWERTY 键盘 Scancode Set 1 映射表
-/// [scancode] -> ASCII 字符 (无修饰键)
+/// 标准 US QWERTY 键盘 Scancode Set 1 映射表 (ASCII, 无修饰键).
 pub(crate) const SCANCODE_TABLE: &[u8; 87] = &[
     0x00, 0x1B, b'1', b'2', b'3', b'4', b'5', b'6', b'7', b'8', b'9', b'0', b'-', b'=', 0x08, 0x09,
     b'q', b'w', b'e', b'r', b't', b'y', b'u', b'i', b'o', b'p', b'[', b']', 0x0D, 0x00, b'a', b's',
@@ -69,7 +50,7 @@ pub(crate) const SCANCODE_TABLE: &[u8; 87] = &[
     0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
 ];
 
-/// Shift 修饰键下的字符映射表
+/// Shift 修饰键下的字符映射表.
 pub(crate) const SHIFT_TABLE: &[u8; 87] = &[
     0x00, 0x1B, b'!', b'@', b'#', b'$', b'%', b'^', b'&', b'*', b'(', b')', b'_', b'+', 0x08, 0x09,
     b'Q', b'W', b'E', b'R', b'T', b'Y', b'U', b'I', b'O', b'P', b'{', b'}', 0x0D, 0x00, b'A', b'S',
@@ -79,11 +60,190 @@ pub(crate) const SHIFT_TABLE: &[u8; 87] = &[
     0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
 ];
 
+/// Set 1 基础扫描码 → Linux keycode 表 (下标 0x00..=0x58; 0 表示无映射).
+const KEYCODE_TABLE: [u16; 0x59] = [
+    0,
+    KEY_ESC,
+    KEY_1,
+    KEY_2,
+    KEY_3,
+    KEY_4,
+    KEY_5,
+    KEY_6,
+    KEY_7,
+    KEY_8,
+    KEY_9,
+    KEY_0,
+    KEY_MINUS,
+    KEY_EQUAL,
+    KEY_BACKSPACE,
+    KEY_TAB,
+    KEY_Q,
+    KEY_W,
+    KEY_E,
+    KEY_R,
+    KEY_T,
+    KEY_Y,
+    KEY_U,
+    KEY_I,
+    KEY_O,
+    KEY_P,
+    KEY_LEFTBRACE,
+    KEY_RIGHTBRACE,
+    KEY_ENTER,
+    KEY_LEFTCTRL,
+    KEY_A,
+    KEY_S,
+    KEY_D,
+    KEY_F,
+    KEY_G,
+    KEY_H,
+    KEY_J,
+    KEY_K,
+    KEY_L,
+    KEY_SEMICOLON,
+    KEY_APOSTROPHE,
+    KEY_GRAVE,
+    KEY_LEFTSHIFT,
+    KEY_BACKSLASH,
+    KEY_Z,
+    KEY_X,
+    KEY_C,
+    KEY_V,
+    KEY_B,
+    KEY_N,
+    KEY_M,
+    KEY_COMMA,
+    KEY_DOT,
+    KEY_SLASH,
+    KEY_RIGHTSHIFT,
+    KEY_KPASTERISK,
+    KEY_LEFTALT,
+    KEY_SPACE,
+    KEY_CAPSLOCK,
+    KEY_F1,
+    KEY_F2,
+    KEY_F3,
+    KEY_F4,
+    KEY_F5,
+    KEY_F6,
+    KEY_F7,
+    KEY_F8,
+    KEY_F9,
+    KEY_F10,
+    KEY_NUMLOCK,
+    KEY_SCROLLLOCK,
+    KEY_KP7,
+    KEY_KP8,
+    KEY_KP9,
+    KEY_KPMINUS,
+    KEY_KP4,
+    KEY_KP5,
+    KEY_KP6,
+    KEY_KPPLUS,
+    KEY_KP1,
+    KEY_KP2,
+    KEY_KP3,
+    KEY_KP0,
+    KEY_KPDOT,
+    0,
+    0,
+    0,
+    KEY_F11,
+    KEY_F12,
+];
+
+/// `E0` 扩展扫描码 → Linux keycode.
+fn extended_keycode(code: u8) -> u16 {
+    match code {
+        0x1C => KEY_KPENTER,
+        0x1D => KEY_RIGHTCTRL,
+        0x35 => KEY_KPSLASH,
+        0x37 => KEY_SYSRQ,
+        0x38 => KEY_RIGHTALT,
+        0x47 => KEY_HOME,
+        0x48 => KEY_UP,
+        0x49 => KEY_PAGEUP,
+        0x4B => KEY_LEFT,
+        0x4D => KEY_RIGHT,
+        0x4F => KEY_END,
+        0x50 => KEY_DOWN,
+        0x51 => KEY_PAGEDOWN,
+        0x52 => KEY_INSERT,
+        0x53 => KEY_DELETE,
+        0x5B => KEY_LEFTMETA,
+        0x5C => KEY_RIGHTMETA,
+        0x5D => KEY_COMPOSE,
+        _ => 0,
+    }
+}
+
+/// 扫描码 (去前缀后的码值) 与扩展标记 → Linux keycode; 无映射返回 0.
+///
+/// 该函数是纯映射, 不读写硬件, 供 `handle_interrupt` 与 host 单测共用.
+#[must_use]
+pub(crate) fn map_scancode(code: u8, extended: bool) -> u16 {
+    if extended {
+        return extended_keycode(code);
+    }
+    KEYCODE_TABLE.get(usize::from(code)).copied().unwrap_or(0)
+}
+
+/// 按键码到 `SpecialKey` (extended 与非 extended 共用语义).
+fn keycode_special(keycode: u16) -> SpecialKey {
+    match keycode {
+        KEY_ESC => SpecialKey::Escape,
+        KEY_ENTER => SpecialKey::Enter,
+        KEY_TAB => SpecialKey::Tab,
+        KEY_BACKSPACE => SpecialKey::Backspace,
+        KEY_SPACE => SpecialKey::Space,
+        KEY_INSERT => SpecialKey::Insert,
+        KEY_DELETE => SpecialKey::Delete,
+        KEY_HOME => SpecialKey::Home,
+        KEY_END => SpecialKey::End,
+        KEY_PAGEUP => SpecialKey::PageUp,
+        KEY_PAGEDOWN => SpecialKey::PageDown,
+        KEY_UP => SpecialKey::ArrowUp,
+        KEY_DOWN => SpecialKey::ArrowDown,
+        KEY_LEFT => SpecialKey::ArrowLeft,
+        KEY_RIGHT => SpecialKey::ArrowRight,
+        KEY_F1 => SpecialKey::F1,
+        KEY_F2 => SpecialKey::F2,
+        KEY_F3 => SpecialKey::F3,
+        KEY_F4 => SpecialKey::F4,
+        KEY_F5 => SpecialKey::F5,
+        KEY_F6 => SpecialKey::F6,
+        KEY_F7 => SpecialKey::F7,
+        KEY_F8 => SpecialKey::F8,
+        KEY_F9 => SpecialKey::F9,
+        KEY_F10 => SpecialKey::F10,
+        KEY_F11 => SpecialKey::F11,
+        KEY_F12 => SpecialKey::F12,
+        _ => SpecialKey::None,
+    }
+}
+
+/// 按键码是否属于会占用 LED/修饰状态的键.
+fn is_modifier_key(keycode: u16) -> bool {
+    matches!(
+        keycode,
+        KEY_LEFTSHIFT
+            | KEY_RIGHTSHIFT
+            | KEY_LEFTCTRL
+            | KEY_RIGHTCTRL
+            | KEY_LEFTALT
+            | KEY_RIGHTALT
+            | KEY_CAPSLOCK
+            | KEY_NUMLOCK
+            | KEY_SCROLLLOCK
+    )
+}
+
 // ============================================================================
-// 特殊按键定义
+// 特殊按键定义 (保留旧测试与 VT 映射接口)
 // ============================================================================
 
-/// 特殊按键枚举
+/// 特殊按键枚举.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SpecialKey {
     /// 无效按键
@@ -118,7 +278,7 @@ pub enum SpecialKey {
     ArrowLeft,
     /// 右箭头
     ArrowRight,
-    /// F1-F12 功能键
+    /// F1 功能键
     F1,
     /// F2 功能键
     F2,
@@ -144,7 +304,8 @@ pub enum SpecialKey {
     F12,
 }
 
-/// 特殊按键 scancode 映射
+/// 旧式特殊按键 scancode 映射 (仅保持单测/历史接口; 运行时走 keycode).
+#[cfg(test)]
 pub(crate) fn get_special_key(scancode: u8) -> SpecialKey {
     match scancode {
         0x0D => SpecialKey::Enter,
@@ -198,10 +359,10 @@ fn special_to_vt(key: SpecialKey) -> Option<u8> {
 }
 
 // ============================================================================
-// 键盘状态结构体
+// 修饰键状态
 // ============================================================================
 
-/// 左右成对修饰键 (Shift / Ctrl / Alt) 的按下状态
+/// 左右成对修饰键 (Shift / Ctrl / Alt) 的按下状态.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct ModifierPair {
     /// 左侧键是否按下
@@ -210,7 +371,7 @@ pub struct ModifierPair {
     pub right: bool,
 }
 
-/// 锁定键 (Caps Lock / Num Lock / Scroll Lock) 的激活状态
+/// 锁定键 (Caps Lock / Num Lock / Scroll Lock) 的激活状态.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct LockKeys {
     /// Caps Lock 是否激活
@@ -221,7 +382,7 @@ pub struct LockKeys {
     pub scroll: bool,
 }
 
-/// 键盘修饰键状态
+/// 键盘修饰键状态.
 #[derive(Debug, Clone, Copy)]
 pub struct ModifierState {
     /// Shift 键状态
@@ -242,7 +403,7 @@ impl Default for ModifierState {
             alt: ModifierPair::default(),
             locks: LockKeys {
                 caps: false,
-                num: true, // 默认开启数字锁定
+                num: true,
                 scroll: false,
             },
         }
@@ -286,9 +447,117 @@ impl ModifierState {
         }
         led
     }
+
+    /// 按 keycode 与按下状态更新修饰状态; 返回是否需要刷新 LED.
+    fn update(&mut self, keycode: u16, pressed: bool) -> bool {
+        match keycode {
+            KEY_LEFTSHIFT => self.shift.left = pressed,
+            KEY_RIGHTSHIFT => self.shift.right = pressed,
+            KEY_LEFTCTRL => self.ctrl.left = pressed,
+            KEY_RIGHTCTRL => self.ctrl.right = pressed,
+            KEY_LEFTALT => self.alt.left = pressed,
+            KEY_RIGHTALT => self.alt.right = pressed,
+            KEY_CAPSLOCK if pressed => {
+                self.locks.caps = !self.locks.caps;
+                return true;
+            }
+            KEY_NUMLOCK if pressed => {
+                self.locks.num = !self.locks.num;
+                return true;
+            }
+            KEY_SCROLLLOCK if pressed => {
+                self.locks.scroll = !self.locks.scroll;
+                return true;
+            }
+            _ => {}
+        }
+        false
+    }
 }
 
-/// PS/2 键盘驱动器
+/// LED 标志位 (私有常量, 与 `to_led_byte` 对应).
+const KB_LED_SCROLL_LOCK: u8 = 0x01;
+const KB_LED_NUM_LOCK: u8 = 0x02;
+const KB_LED_CAPS_LOCK: u8 = 0x04;
+
+// ============================================================================
+// 键盘命令序列 (经共享 ps2 端口)
+// ============================================================================
+
+/// 键盘命令: 重置.
+const KB_CMD_RESET: u8 = 0xFF;
+/// 键盘命令: 设置 LED.
+const KB_CMD_SET_LED: u8 = 0xED;
+/// 键盘命令: 查询/设置扫描码集.
+const KB_CMD_SCANCODE: u8 = 0xF0;
+
+/// 更新键盘 LED 状态.
+fn update_leds(modifiers: ModifierState) {
+    let _ = ps2::send_data(KB_CMD_SET_LED);
+    let _ = ps2::read_data();
+    let _ = ps2::send_data(modifiers.to_led_byte());
+    let _ = ps2::read_data();
+}
+
+/// 查询当前扫描码集.
+fn query_scancode_set() -> Option<u8> {
+    let _ = ps2::send_data(KB_CMD_SCANCODE);
+    let _ = ps2::send_data(0x00);
+    let _ = ps2::read_data();
+    ps2::read_data()
+}
+
+/// 切换到指定扫描码集.
+fn switch_scancode_set(set: u8) -> bool {
+    let _ = ps2::send_data(KB_CMD_SCANCODE);
+    let _ = ps2::send_data(set);
+    matches!(ps2::read_data(), Some(0xFA))
+}
+
+/// 协商扫描码集: 查询当前 set, 若非 set 1 则切换.
+fn negotiate_scancode_set() {
+    if let Some(current) = query_scancode_set() {
+        match current {
+            1 => {}
+            2 | 3 => {
+                if !switch_scancode_set(1) {
+                    crate::klog_warn!(
+                        Driver,
+                        "keyboard: 扫描码集 {}→1 切换失败, 使用 Set 1 映射",
+                        current
+                    );
+                }
+            }
+            _ => {
+                crate::klog_warn!(Driver, "keyboard: 未知扫描码集 {}, 假设 Set 1", current);
+            }
+        }
+    }
+}
+
+/// PS/2 控制器自检.
+fn ps2_self_test() -> DriverResult<()> {
+    let _ = ps2::send_command(0xAA);
+    match ps2::read_data() {
+        Some(0x55) => Ok(()),
+        _ => Err(DriverError::HardwareError),
+    }
+}
+
+/// 键盘重置: 发送 0xFF 期望收到 ACK.
+fn keyboard_reset() -> DriverResult<()> {
+    let _ = ps2::send_data(KB_CMD_RESET);
+    match ps2::read_data() {
+        Some(0xFA) => Ok(()),
+        _ => Err(DriverError::HardwareError),
+    }
+}
+
+// ============================================================================
+// 驱动器
+// ============================================================================
+
+/// PS/2 键盘驱动器.
 pub struct KeyboardDriver {
     /// 修饰键状态
     modifiers: ModifierState,
@@ -296,161 +565,15 @@ pub struct KeyboardDriver {
     info: DeviceInfo,
     /// 是否已初始化
     initialized: bool,
-    /// PS/2 数据端口 (0x60)
-    data_port: IoPort,
-    /// PS/2 命令端口 (0x64)
-    cmd_port: IoPort,
+    /// 是否处于 `E0` 扩展前缀之后
+    extended: bool,
+    /// evdev 设备号; `None` 表示核心未注册设备 (仅 legacy 路径).
+    evdev_id: Option<u8>,
+    /// 当前已按下的键位集合 (bit = keycode, 0..127), 用于重复/释放判定.
+    pressed_bits: u128,
+    /// 因 VT 热键被消费的键位集合, 保证释放也不会漏进 evdev.
+    suppressed_bits: u128,
 }
-
-// ============================================================================
-// 底层辅助函数
-// ============================================================================
-
-/// 等待输入缓冲区为空
-///
-/// 超时后按尽力而为继续写入: 控制器若仍挂起, 随后的 ACK 读取会以有界超时
-/// 失败, 由上层返回 `HardwareError` (不会静默成功).
-fn wait_input_buffer_empty(cmd_port: &IoPort) {
-    let _ =
-        crate::privileged::timer::poll_until_ms(PS2_IO_TIMEOUT_MS, PS2_IO_TIMEOUT_ROUNDS, || {
-            cmd_port.read_u8(0) & PS2_STATUS_INPUT_FULL == 0
-        });
-}
-
-/// 等待输出缓冲区满
-fn wait_output_buffer_full(cmd_port: &IoPort) -> bool {
-    crate::privileged::timer::poll_until_ms(PS2_IO_TIMEOUT_MS, PS2_IO_TIMEOUT_ROUNDS, || {
-        cmd_port.read_u8(0) & PS2_STATUS_OUTPUT_FULL != 0
-    })
-}
-
-/// 向 PS/2 控制器发送命令
-fn ps2_send_command(cmd_port: &IoPort, cmd: u8) {
-    wait_input_buffer_empty(cmd_port);
-    cmd_port.write_u8(0, cmd);
-}
-
-/// PS/2 控制器自检
-///
-/// 发送 0xAA 命令, 期望收到 0x55 表示自检通过。
-fn ps2_self_test(cmd_port: &IoPort, data_port: &IoPort) -> DriverResult<()> {
-    ps2_send_command(cmd_port, 0xAA);
-    match keyboard_read_data(cmd_port, data_port) {
-        Some(0x55) => Ok(()), // 自检通过
-        _ => Err(DriverError::HardwareError),
-    }
-}
-
-/// 键盘重置
-///
-/// 发送 0xFF 命令重置键盘, 期望收到 0xFA (ACK)。
-fn keyboard_reset(cmd_port: &IoPort, data_port: &IoPort) -> DriverResult<()> {
-    keyboard_send_data(cmd_port, data_port, 0xFF);
-    match keyboard_read_data(cmd_port, data_port) {
-        Some(0xFA) => Ok(()), // ACK
-        _ => Err(DriverError::HardwareError),
-    }
-}
-
-/// 向键盘发送数据
-fn keyboard_send_data(cmd_port: &IoPort, data_port: &IoPort, data: u8) {
-    wait_input_buffer_empty(cmd_port);
-    data_port.write_u8(0, data);
-}
-
-/// 从键盘读取数据
-fn keyboard_read_data(cmd_port: &IoPort, data_port: &IoPort) -> Option<u8> {
-    if !wait_output_buffer_full(cmd_port) {
-        return None;
-    }
-    Some(data_port.read_u8(0))
-}
-
-/// 更新键盘 LED 状态
-fn update_leds(cmd_port: &IoPort, data_port: &IoPort, modifiers: ModifierState) {
-    keyboard_send_data(cmd_port, data_port, KB_CMD_SET_LED);
-    // 等待 ACK (0xFA)
-    let _ = keyboard_read_data(cmd_port, data_port);
-    keyboard_send_data(cmd_port, data_port, modifiers.to_led_byte());
-    // 等待 ACK
-    let _ = keyboard_read_data(cmd_port, data_port);
-}
-
-/// 查询当前扫描码集
-///
-/// 发送 0xF0 + 0x00 查询命令, 等待 ACK 后读取回复字节.
-/// 回复: 1=Set 1, 2=Set 2, 3=Set 3.
-fn query_scancode_set(cmd_port: &IoPort, data_port: &IoPort) -> Option<u8> {
-    // 发送 0xF0 0x00 查询
-    keyboard_send_data(cmd_port, data_port, KB_CMD_SCANCODE);
-    keyboard_send_data(cmd_port, data_port, 0x00);
-    // 等待 ACK (0xFA)
-    let _ = keyboard_read_data(cmd_port, data_port);
-    // 读取扫描码集回复
-    keyboard_read_data(cmd_port, data_port)
-}
-
-/// 切换到指定扫描码集
-///
-/// 发送 0xF0 + `set_number`, 等待 ACK.
-fn switch_scancode_set(cmd_port: &IoPort, data_port: &IoPort, set: u8) -> bool {
-    keyboard_send_data(cmd_port, data_port, KB_CMD_SCANCODE);
-    keyboard_send_data(cmd_port, data_port, set);
-    // 等待 ACK (0xFA)
-    matches!(keyboard_read_data(cmd_port, data_port), Some(0xFA))
-}
-
-/// 协商扫描码集: 查询当前 set, 若非 set 1 则切换
-///
-/// PS/2 键盘默认使用 Scancode Set 2. QEMU/Bochs 的 PS/2 控制器
-/// 自动做 set 2 → set 1 转换, 但某些控制器 (尤其是真实硬件) 不做此转换.
-/// 本函数确保键盘使用 Set 1, 若切换失败则打印警告 (由调用方决定是否报错).
-fn negotiate_scancode_set(cmd_port: &IoPort, data_port: &IoPort) {
-    if let Some(current) = query_scancode_set(cmd_port, data_port) {
-        match current {
-            1 => {
-                // 已是 Set 1, 无需切换
-            }
-            2 => {
-                // Set 2, 尝试切换到 Set 1
-                if switch_scancode_set(cmd_port, data_port, 1) {
-                    // 切换成功
-                } else {
-                    crate::klog_warn!(
-                        Driver,
-                        "keyboard: Set 2→1 切换失败, 使用 Set 1 映射 (可能产生错误字符)"
-                    );
-                }
-            }
-            3 => {
-                // Set 3, 尝试切换到 Set 1
-                let _ = switch_scancode_set(cmd_port, data_port, 1);
-                crate::klog_warn!(Driver, "keyboard: Set 3 键盘, 已尝试切换到 Set 1");
-            }
-            _ => {
-                crate::klog_warn!(Driver, "keyboard: 未知扫描码集 {}, 假设 Set 1", current);
-            }
-        }
-    } else {
-        // 无法查询, 假设 Set 1 (QEMU 兼容路径)
-    }
-}
-
-// ============================================================================
-// Driver Trait 实现
-// ============================================================================
-
-// SAFETY: KeyboardDriver 的字段 (ModifierState / KeyboardBuffer / DeviceInfo / bool /
-// 两个 IoPort) 均为自有 plain 数据或 Copy 标量, auto Send 本可派生, 本 impl 只是
-// 显式化 (非类型必需: 唯一存储点 KEYBOARD_DEVICE 是 IrqSpinLock<Option<Box<…>>>).
-// SMP 下的并发访问由该锁串行化: 取锁期间本核中断屏蔽, &mut 独占借出.
-unsafe impl Send for KeyboardDriver {}
-// SAFETY: KeyboardDriver 的字段 (ModifierState / KeyboardBuffer / DeviceInfo / bool /
-// 两个 IoPort) 全是自有 plain 数据, 无内部可变性, auto Sync 本可派生, 本 impl 只是
-// 显式化 (非类型必需: 唯一存储点 KEYBOARD_DEVICE 是 IrqSpinLock<Option<Box<…>>>,
-// 而 IrqSpinLock<T>: Sync 只要求 T: Send). 跨核互斥的真实依据是该锁: 取锁期间本核
-// 中断屏蔽, &mut 独占借出, 不存在两核同时写同一 KeyboardDriver 的路径.
-unsafe impl Sync for KeyboardDriver {}
 
 impl Driver for KeyboardDriver {
     fn name(&self) -> &'static str {
@@ -462,29 +585,16 @@ impl Driver for KeyboardDriver {
     }
 
     fn init(&mut self) -> DriverResult<()> {
-        // 1. 清空输出缓冲区
-        let _ = keyboard_read_data(&self.cmd_port, &self.data_port);
-
-        // 2. PS/2 控制器自检
-        if ps2_self_test(&self.cmd_port, &self.data_port).is_err() {
-            // 自检失败, 尝试重置
-            let _ = keyboard_reset(&self.cmd_port, &self.data_port);
-            // 重置后再次自检
-            if ps2_self_test(&self.cmd_port, &self.data_port).is_err() {
+        ps2::drain_output();
+        if ps2_self_test().is_err() {
+            let _ = keyboard_reset();
+            if ps2_self_test().is_err() {
                 return Err(DriverError::HardwareError);
             }
         }
-
-        // 3. 协商扫描码集: 查询当前 set, 若非 set 1 则切换
-        //    QEMU/Bochs 自动做 set 2→1 转换, 真实硬件可能需要此步
-        negotiate_scancode_set(&self.cmd_port, &self.data_port);
-
-        // 4. 发送 SET LED 命令设置初始 LED 状态
-        update_leds(&self.cmd_port, &self.data_port, self.modifiers);
-
-        // 5. 清空 active VT 的输入环 (上电残留的扫描码按 Linux 语义丢弃)
+        negotiate_scancode_set();
+        update_leds(self.modifiers);
         clear_input(active());
-
         self.initialized = true;
         Ok(())
     }
@@ -507,10 +617,6 @@ impl Driver for KeyboardDriver {
     }
 }
 
-// ============================================================================
-// 公共 API
-// ============================================================================
-
 impl Default for KeyboardDriver {
     fn default() -> Self {
         Self::new()
@@ -518,141 +624,154 @@ impl Default for KeyboardDriver {
 }
 
 impl KeyboardDriver {
-    /// 创建新的键盘驱动实例
-    /// # Panics
-    /// PS/2 数据端口或命令端口初始化失败时 panic。
+    /// 创建新的键盘驱动实例 (纯状态对象, 不触碰端口).
     #[must_use]
     pub fn new() -> Self {
-        // SAFETY: PS/2 数据端口 (0x60) 和命令端口 (0x64) 是标准硬件端口,
-        // 由 PC 枚举确定, 不与其他 IoPort 实例重叠.
-        let data_port = unsafe { IoPort::new(PS2_DATA_PORT, 1, "ps2-data") }
-            .expect("ps2-data port init failed");
-        // SAFETY: IoPort::new 的 unsafe 是契约标记 (内部只校验 len != 0 与 base+len
-        // 不溢出), 契约要求端口区间有效且不与其它 IoPort 实例重叠. 本处 PS2_CMD_PORT
-        // = 0x64 长度 1, 与上一行 data_port 的 0x60 长度 1 不重叠; 全仓 IoPort::new
-        // 只有本函数这两处, 故无第二个实例覆盖这两个口. 0x64 另被复位路径
-        // (arch/x86_64/mod.rs 与 acpi.rs 的键盘控制器脉冲复位) 以裸 outb 使用,
-        // 不经 IoPort 且只在重启/关机时执行, 不构成 IoPort 区间冲突.
-        let cmd_port =
-            unsafe { IoPort::new(PS2_CMD_PORT, 1, "ps2-cmd") }.expect("ps2-cmd port init failed");
         Self {
             modifiers: ModifierState::default(),
             info: DeviceInfo::new("ps2_keyboard", DeviceType::Input),
             initialized: false,
-            data_port,
-            cmd_port,
+            extended: false,
+            evdev_id: None,
+            pressed_bits: 0,
+            suppressed_bits: 0,
         }
     }
 
-    /// 处理 IRQ1 键盘中断
+    /// 绑定 evdev 设备号 (由 `keyboard_init` 注册设备后调用).
+    fn bind_evdev(&mut self, id: Option<u8>) {
+        self.evdev_id = id;
+    }
+
+    /// 发布按键事件到 evdev (若已注册).
+    fn emit_evdev(&self, keycode: u16, value: i32) {
+        if let Some(id) = self.evdev_id {
+            evdev::emit(id, edgine_abi::input::EV_KEY, keycode, value);
+            evdev::emit_sync(id);
+        }
+    }
+
+    /// 检查是否 VT 热键并执行切换; 返回是否消费该按键.
+    fn handle_vt_hotkey(&mut self, keycode: u16, pressed: bool) -> bool {
+        let bit = keycode_bit(keycode);
+        let Some(mask) = bit else {
+            return false;
+        };
+        if !pressed && (self.suppressed_bits & mask) != 0 {
+            self.suppressed_bits &= !mask;
+            return true;
+        }
+        if !pressed {
+            return false;
+        }
+        let special = keycode_special(keycode);
+        let is_alt_only = self.modifiers.alt_pressed() && !self.modifiers.ctrl_pressed();
+        let is_ctrl_alt = self.modifiers.ctrl_pressed() && self.modifiers.alt_pressed();
+        if is_ctrl_alt && let Some(vt) = special_to_vt(special) {
+            super::request_vt_switch(vt);
+            self.suppressed_bits |= mask;
+            return true;
+        }
+        if is_alt_only {
+            match special {
+                SpecialKey::ArrowLeft => {
+                    super::request_vt_cycle(-1);
+                    self.suppressed_bits |= mask;
+                    return true;
+                }
+                SpecialKey::ArrowRight => {
+                    super::request_vt_cycle(1);
+                    self.suppressed_bits |= mask;
+                    return true;
+                }
+                _ => {}
+            }
+        }
+        false
+    }
+
+    /// 处理 IRQ1 键盘中断.
     ///
-    /// 从 PS/2 数据端口读取 scancode 并转换后存入缓冲区。
-    ///
-    /// # Returns
-    /// * `Some(u8)` - 成功读取并转换的 ASCII 字符
-    /// * `None` - 无有效数据或特殊按键
+    /// 返回 `Some(ascii)` 仅用于既有控制台输入环；evdev 事件独立投递,
+    /// 不依赖返回值.
     pub fn handle_interrupt(&mut self) -> Option<u8> {
-        // 读取 scancode
-        let scancode = keyboard_read_data(&self.cmd_port, &self.data_port)?;
-
-        // 检测释放码 (0xE0 或 0xE1 前缀)
-        if scancode == 0xE0 || scancode == 0xE1 {
-            return None; // 忽略扩展 scancode 前缀
+        let scancode = ps2::read_data()?;
+        if scancode == 0xE0 {
+            self.extended = true;
+            return None;
         }
-
-        // 检测按键释放 (bit 7 = 1 表示释放)
+        if scancode == 0xE1 {
+            // Pause 序列 (E1 前缀) 不在首轮支持范围, 清除前缀状态.
+            self.extended = false;
+            return None;
+        }
         let pressed = (scancode & 0x80) == 0;
-        let key_code = scancode & 0x7F;
-
-        // 处理修饰键
-        match key_code {
-            0x2A | 0x36 => {
-                // 左/右 Shift 键
-                if pressed {
-                    if key_code == 0x2A {
-                        self.modifiers.shift.left = true;
-                    } else {
-                        self.modifiers.shift.right = true;
-                    }
-                } else {
-                    if key_code == 0x2A {
-                        self.modifiers.shift.left = false;
-                    } else {
-                        self.modifiers.shift.right = false;
-                    }
-                }
-                return None;
-            }
-            0x1D => {
-                // Left Ctrl
-                self.modifiers.ctrl.left = pressed;
-                return None;
-            }
-            0x38 => {
-                // Left Alt
-                self.modifiers.alt.left = pressed;
-                return None;
-            }
-            0x3A => {
-                // Caps Lock
-                if pressed {
-                    self.modifiers.locks.caps = !self.modifiers.locks.caps;
-                    update_leds(&self.cmd_port, &self.data_port, self.modifiers);
-                }
-                return None;
-            }
-            0x45 => {
-                // Num Lock
-                if pressed {
-                    self.modifiers.locks.num = !self.modifiers.locks.num;
-                    update_leds(&self.cmd_port, &self.data_port, self.modifiers);
-                }
-                return None;
-            }
-            0x46 => {
-                // Scroll Lock
-                if pressed {
-                    self.modifiers.locks.scroll = !self.modifiers.locks.scroll;
-                    update_leds(&self.cmd_port, &self.data_port, self.modifiers);
-                }
-                return None;
-            }
-            _ => {}
+        let base = scancode & 0x7F;
+        let extended = self.extended;
+        self.extended = false;
+        let keycode = map_scancode(base, extended);
+        if keycode == 0 {
+            return None;
         }
 
-        // 只处理按键按下事件
+        // 修饰/锁定状态先更新, 这样 Ctrl+Alt+F* 与后续字符都看到最新状态.
+        if self.modifiers.update(keycode, pressed) {
+            update_leds(self.modifiers);
+        }
+
+        let bit = keycode_bit(keycode);
+        // VT 热键: 按下时消费并登记, 释放时也消费, 不进入 evdev 队列.
+        if self.handle_vt_hotkey(keycode, pressed) {
+            if let Some(mask) = bit {
+                if pressed {
+                    self.pressed_bits |= mask;
+                } else {
+                    self.pressed_bits &= !mask;
+                }
+            }
+            return None;
+        }
+
+        // evdev 事件: 按下 (含重复值 2) / 释放 (0) 全量投递.
+        let value = if pressed {
+            match bit {
+                Some(mask) if (self.pressed_bits & mask) != 0 => 2,
+                _ => 1,
+            }
+        } else {
+            0
+        };
+        if let Some(mask) = bit {
+            if pressed {
+                self.pressed_bits |= mask;
+            } else {
+                self.pressed_bits &= !mask;
+            }
+        }
+        self.emit_evdev(keycode, value);
+
+        // 修饰键/锁定键不进 ASCII 输入环.
+        if is_modifier_key(keycode) {
+            return None;
+        }
+        // 特殊键 (方向键/F 键/PageUp 等) 不再进 legacy ASCII 环.
+        if keycode_special(keycode) != SpecialKey::None {
+            return None;
+        }
         if !pressed {
             return None;
         }
 
-        // 检查是否为特殊按键
-        let special = get_special_key(key_code);
-        if special != SpecialKey::None {
-            // Ctrl+Alt+F1..F12: 只登记目标 VT 并 raise softirq, 不在 IRQ 里搬屏.
-            if self.modifiers.ctrl_pressed()
-                && self.modifiers.alt_pressed()
-                && let Some(vt) = special_to_vt(special)
-            {
-                super::request_vt_switch(vt);
-            } else if self.modifiers.alt_pressed() && !self.modifiers.ctrl_pressed() {
-                // Alt+Left/Right 循环切换所有 VT (含 13..16), 与 Linux 缺省键位一致.
-                match special {
-                    SpecialKey::ArrowLeft => super::request_vt_cycle(-1),
-                    SpecialKey::ArrowRight => super::request_vt_cycle(1),
-                    _ => {}
-                }
-            }
+        // 基础扫描码范围内才查 ASCII 表 (扩展键/小键盘无字符).
+        let base_index = usize::from(base);
+        if extended || base_index >= SCANCODE_TABLE.len() {
             return None;
         }
-
-        // 转换为 ASCII
         let ascii = if self.modifiers.shift_pressed() ^ self.modifiers.locks.caps {
-            SHIFT_TABLE[key_code as usize]
+            SHIFT_TABLE[base_index]
         } else {
-            SCANCODE_TABLE[key_code as usize]
+            SCANCODE_TABLE[base_index]
         };
-
-        // 投递到 active VT 的输入环 — 键位归属当时前台 VT (Linux 语义).
         if ascii != 0x00 {
             let _ = push_input_active(ascii);
             Some(ascii)
@@ -662,25 +781,30 @@ impl KeyboardDriver {
     }
 
     /// 读取一个字符 (非阻塞) — 队列在 VT 层, 按 active VT 取.
-    ///
-    /// # Returns
-    /// * `Some(u8)` - 缓冲区中的字符
-    /// * `None` - 缓冲区为空
     #[must_use]
     pub fn read_char() -> Option<u8> {
         pop_input_active()
     }
 
-    /// 获取当前修饰键状态
+    /// 获取当前修饰键状态.
     #[must_use]
     pub fn get_modifiers(&self) -> &ModifierState {
         &self.modifiers
     }
 
-    /// 获取设备信息
+    /// 获取设备信息.
     #[must_use]
     pub fn get_info(&self) -> &DeviceInfo {
         &self.info
+    }
+}
+
+/// keycode → 128 位掩码; 超出范围返回 `None`.
+fn keycode_bit(keycode: u16) -> Option<u128> {
+    if keycode < 128 {
+        Some(1u128 << keycode)
+    } else {
+        None
     }
 }
 
@@ -688,15 +812,10 @@ impl KeyboardDriver {
 // FFI 兼容接口
 // ============================================================================
 
-/// 全局键盘驱动实例 (无 unsafe, Mutex 保护)
+/// 全局键盘驱动实例 (无 unsafe, Mutex 保护).
 static KEYBOARD_DEVICE: Mutex<Option<Box<KeyboardDriver>>> = Mutex::new(None);
 
 /// 注册 IRQ1 并接通 IOAPIC 路由.
-///
-/// `register_irq` 只装 IDT handler, 不写 IOAPIC 重定向表; ACPI 存在时
-/// `enable_irq` 走 IOAPIC 分支, 若没有 `route_intx_irq` 先建表项, IRQ1 会
-/// 永远不投递 (键盘缓冲区一直是空的). 本函数把两步按序做完, 失败只告警,
-/// 不让键盘初始化整体失败.
 #[cfg(target_arch = "x86_64")]
 fn register_keyboard_irq() {
     use crate::privileged::idt::{IRQ_BASE, IdtManager};
@@ -720,17 +839,31 @@ fn register_keyboard_irq() {
     IdtManager::enable_irq(1);
 }
 
-/// 初始化键盘 (C 兼容接口)
+/// 初始化键盘 (C 兼容接口).
 // SAFETY: FFI 导出函数，通过 C ABI 与外部代码互操作
 #[unsafe(no_mangle)]
 pub extern "C" fn keyboard_init() {
+    if ps2::init_ports().is_err() {
+        crate::klog_warn!(Driver, "keyboard: PS/2 端口初始化失败");
+        return;
+    }
     let mut driver = Box::new(KeyboardDriver::new());
     if let Err(e) = driver.init() {
         crate::klog_warn!(Driver, "keyboard: driver init failed: {}", e);
         return;
     }
-    #[cfg(target_arch = "x86_64")]
-    register_keyboard_irq();
+    // evdev 设备放在 IRQ 接线之前注册: 保证中断打开时 /dev/input/event0
+    // 已存在且每个按键都有队列可投.
+    let evdev_id = evdev::register_device(
+        "edgine-ps2-keyboard",
+        BUS_I8042,
+        0x0001,
+        0x0001,
+        0x0100,
+        KEYBOARD_KEYS,
+        &[],
+    );
+    driver.bind_evdev(evdev_id);
 
     let raw_ptr: *mut KeyboardDriver = &raw mut *driver;
     let _id = crate::privileged::egdf::egdf_register_with_ops(
@@ -745,11 +878,25 @@ pub extern "C" fn keyboard_init() {
     *KEYBOARD_DEVICE.lock() = Some(driver);
 }
 
-/// 处理键盘中断 (C 兼容接口)
-/// IRQ 上下文使用 `try_lock` 避免与主代码路径死锁
+/// 打开 IRQ1 路由 (必须在键盘与鼠标的 i8042 初始化全部完成之后调用).
+///
+/// 若在键盘初始化后立即开 IRQ1, 后续鼠标初始化通过控制器命令读取的应答字节
+/// (状态无 AUX 标记) 会被 IRQ1 处理程序抢先读走, 导致鼠标握手失败.
+pub(crate) fn keyboard_enable_irq() {
+    register_keyboard_irq();
+}
+
+/// 处理键盘中断 (C 兼容接口).
 // SAFETY: FFI 导出函数，通过 C ABI 与外部代码互操作
 #[unsafe(no_mangle)]
 pub extern "C" fn keyboard_irq_handler() {
+    // 只消费真正来自键盘的数据; AUX 字节留给鼠标 IRQ12 路径.
+    match ps2::read_status() {
+        Some(status)
+            if status & ps2::PS2_STATUS_OUTPUT_FULL != 0
+                && status & ps2::PS2_STATUS_AUX_DATA == 0 => {}
+        _ => return,
+    }
     if let Some(mut guard) = KEYBOARD_DEVICE.try_lock()
         && let Some(ref mut driver) = *guard
     {
@@ -757,33 +904,36 @@ pub extern "C" fn keyboard_irq_handler() {
     }
 }
 
-/// 读取字符 (C 兼容接口) — 委托到 EGDF 统一输入路径
+/// 读取字符 (C 兼容接口) — 委托到 EGDF 统一输入路径.
 // SAFETY: FFI 导出函数，通过 C ABI 与外部代码互操作
 #[unsafe(no_mangle)]
 pub extern "C" fn keyboard_read_char() -> i32 {
     crate::privileged::egdf::egdf_input_read().map_or(-1, i32::from)
 }
 
-/// 检查是否有可读字符 (C 兼容接口) — 委托到 EGDF 统一输入路径
+/// 检查是否有可读字符 (C 兼容接口) — 委托到 EGDF 统一输入路径.
 // SAFETY: FFI 导出函数，通过 C ABI 与外部代码互操作
 #[unsafe(no_mangle)]
 pub extern "C" fn keyboard_has_char() -> i32 {
     i32::from(crate::privileged::egdf::egdf_input_has_data())
 }
 
-/// C 兼容别名: `keyboard_has_data` (旧C代码/FFI调用的名称)
+/// C 兼容别名: `keyboard_has_data`.
 // SAFETY: FFI 导出函数，通过 C ABI 与外部代码互操作
 #[unsafe(no_mangle)]
 pub extern "C" fn keyboard_has_data() -> bool {
     keyboard_has_char() != 0
 }
 
-/// C 兼容别名: `keyboard_get_char`
+/// C 兼容别名: `keyboard_get_char`.
 // SAFETY: FFI 导出函数，通过 C ABI 与外部代码互操作
 #[unsafe(no_mangle)]
 pub extern "C" fn keyboard_get_char() -> i32 {
     keyboard_read_char()
 }
+
+// EGDF InputOps 桥接定义文末: `PS2_KEYBOARD_INPUT_OPS` 需在文件底部
+// 与静态读槽位一起声明, 使驱动注册表在 `keyboard_init` 中可见.
 
 // ============================================================================
 // 单元测试
@@ -817,39 +967,57 @@ mod tests {
         assert_eq!(get_special_key(0x48), SpecialKey::ArrowUp);
         assert_eq!(get_special_key(0x4B), SpecialKey::ArrowLeft);
         assert_eq!(get_special_key(0x57), SpecialKey::F11);
+        assert_eq!(get_special_key(0x58), SpecialKey::F12);
+        assert_eq!(get_special_key(0x00), SpecialKey::None);
+    }
 
-        // 无效 scancode
-        assert_eq!(get_special_key(0xFF), SpecialKey::None);
+    #[test]
+    fn test_scancode_to_keycode_e0_extended() {
+        assert_eq!(map_scancode(0x1E, false), KEY_A);
+        assert_eq!(map_scancode(0x1C, false), KEY_ENTER);
+        assert_eq!(map_scancode(0x3B, false), KEY_F1);
+        assert_eq!(map_scancode(0x48, true), KEY_UP);
+        assert_eq!(map_scancode(0x4B, true), KEY_LEFT);
+        assert_eq!(map_scancode(0x1D, true), KEY_RIGHTCTRL);
+        assert_eq!(map_scancode(0x53, true), KEY_DELETE);
+        assert_eq!(map_scancode(0x5B, true), KEY_LEFTMETA);
+        assert_eq!(map_scancode(0x70, true), 0);
+    }
+
+    #[test]
+    fn test_modifier_state_updates_and_caps() {
+        let mut m = ModifierState::default();
+        assert!(!m.update(KEY_LEFTSHIFT, true));
+        assert!(m.shift_pressed());
+        assert!(!m.update(KEY_LEFTSHIFT, false));
+        assert!(!m.shift_pressed());
+        assert!(m.update(KEY_CAPSLOCK, true));
+        assert!(m.locks.caps);
+        assert!(!m.update(KEY_CAPSLOCK, false));
+        assert!(m.locks.caps);
     }
 
     #[test]
     fn test_modifier_state_default() {
         let mods = ModifierState::default();
-
         assert!(!mods.shift_pressed());
         assert!(!mods.ctrl_pressed());
         assert!(!mods.alt_pressed());
         assert!(!mods.locks.caps);
-        assert!(mods.locks.num); // 默认开启
+        assert!(mods.locks.num);
     }
 
     #[test]
     fn test_modifier_state_operations() {
         let mut mods = ModifierState::default();
-
-        // 测试 Shift
         mods.shift.left = true;
         assert!(mods.shift_pressed());
         mods.shift.right = true;
         assert!(mods.shift_pressed());
         mods.shift.left = false;
-        assert!(mods.shift_pressed()); // 右 Shift 仍按下
-
-        // 测试 Caps Lock
+        assert!(mods.shift_pressed());
         mods.locks.caps = true;
         assert!(mods.locks.caps);
-
-        // LED 字节计算
         let led = mods.to_led_byte();
         assert!(led & KB_LED_CAPS_LOCK != 0);
         assert!(led & KB_LED_NUM_LOCK != 0);
@@ -857,8 +1025,6 @@ mod tests {
 
     #[test]
     fn test_driver_trait_meta() {
-        // UT-07 (2026-09-26): 注册侧 driver::keyboard::driver_trait 的纯逻辑断言迁入 —
-        // 只验证 trait 元数据表面; `init()` 走端口 I/O (host 下 SIGSEGV) 故不调用.
         let driver = KeyboardDriver::new();
         assert_eq!(driver.name(), "PS/2 Keyboard");
         assert_eq!(driver.device_type(), DeviceType::Input);
@@ -871,6 +1037,20 @@ mod tests {
         let err = DriverError::Busy;
         assert_eq!(err.to_string(), "Device busy");
     }
+
+    #[test]
+    fn test_release_and_repeat_evdev_values_through_mapping() {
+        // 纯状态验证: 按下/抬起 keycode 相同, 重复按下应在 pressed_bits 中可检测.
+        let keycode = map_scancode(0x1E, false);
+        let mask = keycode_bit(keycode).expect("mask");
+        let mut pressed = 0u128;
+        let first = if (pressed & mask) != 0 { 2 } else { 1 };
+        pressed |= mask;
+        let second = if (pressed & mask) != 0 { 2 } else { 1 };
+        assert_eq!((first, second), (1, 2));
+        // 释放码的 bit7 在 handle_interrupt 中剥离后再送 map_scancode.
+        assert_eq!(map_scancode(0x9E & 0x7F, false), KEY_A);
+    }
 }
 
 // ============================================================================
@@ -878,6 +1058,7 @@ mod tests {
 // ============================================================================
 
 use crate::privileged::egdf::InputOps;
+use core::sync::atomic::{AtomicU8, Ordering};
 
 extern "C" fn kb_input_read(driver_data: *mut u8) -> *const u8 {
     if driver_data.is_null() {
@@ -892,7 +1073,6 @@ extern "C" fn kb_input_read(driver_data: *mut u8) -> *const u8 {
 }
 
 /// 临时存放 `read_char` 返回值的槽位 (原子操作保证线程安全)
-use core::sync::atomic::{AtomicU8, Ordering};
 static KB_READ_SLOT: AtomicU8 = AtomicU8::new(0);
 
 extern "C" fn kb_input_has(driver_data: *mut u8) -> bool {

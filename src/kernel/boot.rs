@@ -362,6 +362,9 @@ fn boot_driver_init() {
     // 注册 —— 该链路内 display_init 会执行帧缓冲自检与 GfxConsole 初始化,
     // 两者均经 privileged::driver::current_framebuffer_ops 消费该策略.
     crate::functions::driver::display::init_render_policy();
+    // GFX-1: 输入核心必须在 privileged 驱动 init_all 之前注册 sink, 这样
+    // PS/2 键盘/鼠标初始化时才能分配 /dev/input/eventN 节点并投递 evdev 事件.
+    crate::functions::driver::input::init();
     crate::privileged::driver::init_all();
     // §6.4 直接方案 B: 字符设备 (x86_64 vga/serial + aarch64 pl011) 权威迁 functions,
     // 由 crate root (合法双向编排者) 调用 functions char_init 注册进 EGDF.

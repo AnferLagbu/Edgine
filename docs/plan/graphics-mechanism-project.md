@@ -20,7 +20,7 @@
 - **GFX-1 输入事件通道**
   - 描述：提供 evdev 兼容的用户态输入事件接口：`/dev/input/event*`、Linux `input_event` 布局、按键按下/释放、相对位移与绝对坐标、`EV_SYN` 同步事件、阻塞读与 `poll`/`epoll` 就绪、基本设备元信息 ioctl；覆盖 x86_64 PS/2 键盘与鼠标，aarch64 至少接入一个可用输入源。
   - 方案：内核输入核心统一产出事件，现有控制台保留 ASCII 字节环作为派生消费者，同时为每个 `/dev/input/event*` 打开实例维护独立事件队列；详见 GFX-1。
-  - 状态：[]
+  - 状态：[X]
 - **GFX-2 显示所有权、缓冲对象与呈现接口**
   - 描述：按 DECISION-003 方案 B 提供 `/dev/dri/card0` 的最小 Linux DRM/KMS legacy 控制面：用户态显示服务器按标准 master/dumb buffer/modeset/page flip/vblank ioctl 取得并管理显示，不再使用私有显示 ioctl；持有显示期间控制台与内核日志不写 scanout，VT 切换撤销 master 并挂起 GUI、恢复时重画控制台，panic 强制回收；进程退出或关闭 card fd 自动清理缓冲与所有权。
   - 方案：建立 DRM file/handle/master 语义与后端抽象；boot framebuffer/simpledrm 后端先以固定模式 + CPU 拷贝 present 实现，作为 KMS 前的机制基线；详见 GFX-2。
@@ -101,8 +101,8 @@
     2. evdev ABI：采用 Linux `struct input_event`（双架构 64 位 `timeval` + type/code/value）与 Linux `input-event-codes` 常量，放入 `src/rust/edgine-abi`；实现 `EVIOCGVERSION`、`EVIOCGID`、`EVIOCGNAME`、`EVIOCGBIT` 最小集及非法请求 `ENOTTY`；`read` 按记录对齐返回，短缓冲 `EINVAL`/`EFAULT` 明确。
     3. 设备：x86_64 PS/2 键盘输出完整按下/释放与 Linux keycode，保留 Ctrl+Alt+F1..F12、Alt+Left/Right 作为内核 VT 切换热键（在事件分发前消费，作为不锁死屏幕的逃生通道）；新增 i8042 aux 口 PS/2 鼠标（3 字节包 → `EV_REL` X/Y + `BTN_LEFT/RIGHT/MIDDLE`）；aarch64 在 QEMU virt 上接入 virtio-input 或 USB HID boot 其中一个可用输入源，实施前先核对现有 virtio-mmio 传输或 USB HID 骨架的复用成本。
     4. 兼容面：现有 `/dev/console` / `/dev/tty` 的 ASCII 字节环保留，作为键盘事件的派生消费者，不破坏既有 tty 测试；VT 切换热键是否同时向 evdev 投递按键事件在实施时按“内核保留热键”口径固定并写测试。
-  - 状态：[]
-  - 详情：验收 = host 单测覆盖扫描码→keycode、按下/释放、队列满、多打开实例隔离、poll 就绪与非法 ioctl；QEMU x86_64 通过 `sendkey` 驱动键盘、通过 QEMU monitor 鼠标注入驱动鼠标，测试探针打印 `[INPUT]` 事件行；aarch64 在输入设备接入后跑同类设备事件腿；负控制至少包含“无设备返回 ENODEV/ENOTTY”“短用户缓冲 EFAULT/EINVAL”。
+  - 状态：[X]
+  - 详情：已落地 `edgine-abi::input`（Linux `input_event`/`InputId`/键码/`EVIOCGVERSION`/`EVIOCGID`/`EVIOCGNAME`/`EVIOCGBIT`）、functions 输入核心（每打开实例独立队列、队满丢新并计数、`poll_events`/`wake_token` 与阻塞 read token 等待）及 `/dev/input/eventN`；x86_64 PS/2 键盘/鼠标共用 `ps2` 端口层并在 i8042 双设备握手全部完成后才开 IRQ1/IRQ12（避免键盘中断抢走鼠标控制应答），键盘输出完整按下/释放及 E0 扩展键并继续喂 VT ASCII 环，VT 热键在入队前消费；aarch64 接入 `virtio-input`（virtio-mmio 设备 ID 18、eventq 预填、GIC SPI 48+slot、键盘/鼠标按能力区分，驱动位于 `privileged/driver/input/virtio_input.rs`，能力表双架构共享于 `capabilities.rs`）。验收 = host 单测覆盖扫描码→键码、按下/释放、队列满、多打开实例隔离、poll 就绪与非法 ioctl；QEMU x86_64 `scripts/qemu_input_test.sh` 用 monitor `sendkey a` / `sendkey ctrl-alt-f2` / `mouse_move` / `mouse_button` 驱动 `/dev/input/event0/1`，用户态探针打印 `[EVDEV]` 事件行并断言热键消费后无 `KEY_F2`、VT 切到 2；QEMU aarch64 `scripts/qemu_input_a64_test.sh` 通过 `virtio-keyboard-device` 跑同类键盘事件腿；负控制包含未知 ioctl `-ENOTTY`、短缓冲 read `-EINVAL`、不存在 eventN `-ENOENT`。
 
 - **GFX-2：显示所有权、缓冲对象与呈现接口（DRM legacy 基线）**
   - 描述：按 DECISION-003 方案 B 注册 `/dev/dri/card0`，以 Linux DRM/KMS legacy ioctl 子集替换任意进程直写物理 scanout；先在后端无关的最小 DRM file/master/dumb 对象与 simpledrm 固定模式后端上跑通所有权、缓冲生命周期与 present 拷贝。

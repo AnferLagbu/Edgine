@@ -161,16 +161,21 @@ fn keyboard_ctrl_alt_fkeys_only_raise_softirq() {
     let kb = code_only(&read_src(KEYBOARD));
     let body = body_of(&kb, "pub fn handle_interrupt(");
     assert!(
-        has(body, "self.modifiers.ctrl_pressed()") && has(body, "self.modifiers.alt_pressed()"),
-        "只有 Ctrl+Alt 同时按下才进入 VT 切换"
-    );
-    assert!(
-        has(body, "special_to_vt(special)") && has(body, "super::request_vt_switch(vt)"),
-        "F1..F12 必须映射到 VT 号并交给输入层登记"
+        has(body, "self.handle_vt_hotkey("),
+        "handle_interrupt 必须把热键判定委派给 handle_vt_hotkey"
     );
     assert!(
         !body.contains("vt::switch") && !body.contains("console::"),
         "键盘 IRQ 不得直接搬屏, 只能登记 pending"
+    );
+    let hotkey = body_of(&kb, "fn handle_vt_hotkey(");
+    assert!(
+        has(hotkey, "self.modifiers.ctrl_pressed()") && has(hotkey, "self.modifiers.alt_pressed()"),
+        "只有 Ctrl+Alt 同时按下才进入 VT 切换"
+    );
+    assert!(
+        has(hotkey, "special_to_vt(special)") && has(hotkey, "super::request_vt_switch(vt)"),
+        "F1..F12 必须映射到 VT 号并交给输入层登记"
     );
     let map = body_of(&kb, "fn special_to_vt(");
     assert!(
@@ -182,10 +187,32 @@ fn keyboard_ctrl_alt_fkeys_only_raise_softirq() {
 #[test]
 fn keyboard_irq1_is_registered_and_routed() {
     let kb = code_only(&read_src(KEYBOARD));
-    let init = body_of(&kb, "pub extern \"C\" fn keyboard_init(");
+    let en = body_of(&kb, "pub(crate) fn keyboard_enable_irq(");
     assert!(
-        has(init, "register_keyboard_irq()"),
-        "keyboard_init 必须调用 IRQ1 注册, 否则键盘事件永远不投递"
+        has(en, "register_keyboard_irq()"),
+        "keyboard_enable_irq 必须调用 IRQ1 注册, 否则键盘事件永远不投递"
+    );
+    let input = code_only(&read_src(INPUT));
+    let input_init = body_of(&input, "pub fn input_init()");
+    assert!(
+        before(
+            input_init,
+            "keyboard::keyboard_enable_irq()",
+            "mouse::mouse_enable_irq()"
+        ),
+        "双设备 IRQ 都由 input_init 在初始化收尾阶段打开"
+    );
+    assert!(
+        before(
+            input_init,
+            "keyboard::keyboard_init()",
+            "keyboard::keyboard_enable_irq()"
+        ) && before(
+            input_init,
+            "mouse::mouse_init()",
+            "keyboard::keyboard_enable_irq()"
+        ),
+        "IRQ1 必须等键盘与鼠标 i8042 握手全部结束后再打开, 避免抢走控制应答"
     );
 
     let route = body_of(&kb, "fn register_keyboard_irq(");
@@ -214,7 +241,7 @@ fn keyboard_irq1_is_registered_and_routed() {
 #[test]
 fn keyboard_alt_arrows_cycle_all_vts() {
     let kb = code_only(&read_src(KEYBOARD));
-    let body = body_of(&kb, "pub fn handle_interrupt(");
+    let body = body_of(&kb, "fn handle_vt_hotkey(");
     assert!(
         has(
             body,
@@ -223,8 +250,8 @@ fn keyboard_alt_arrows_cycle_all_vts() {
         "Alt+Left/Right 只在未按 Ctrl 时循环, 避免与 Ctrl+Alt+F* 冲突"
     );
     assert!(
-        has(body, "SpecialKey::ArrowLeft => super::request_vt_cycle(-1)")
-            && has(body, "SpecialKey::ArrowRight => super::request_vt_cycle(1)"),
+        before(body, "SpecialKey::ArrowLeft", "super::request_vt_cycle(-1)")
+            && before(body, "SpecialKey::ArrowRight", "super::request_vt_cycle(1)"),
         "Alt+Left/Right 必须分别登记反向/正向循环"
     );
 

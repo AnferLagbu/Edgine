@@ -62,8 +62,10 @@ pub enum DevKind {
     Char = 6,
     /// 网络设备 (如 /dev/eth0)
     Net = 7,
-    /// 输入设备 (如 /dev/input/kbd)
+    /// 输入设备 (如 /dev/input/event0; devfs 内核输入核心创建)
     Input = 8,
+    /// 输入设备子目录占位 (`/dev/input` 自身)
+    InputDir = 9,
 }
 
 impl DevKind {
@@ -80,6 +82,7 @@ impl DevKind {
             6 => Some(Self::Char),
             7 => Some(Self::Net),
             8 => Some(Self::Input),
+            9 => Some(Self::InputDir),
             _ => None,
         }
     }
@@ -89,7 +92,7 @@ impl DevKind {
     pub fn is_virtual(self) -> bool {
         matches!(
             self,
-            Self::Null | Self::Zero | Self::Console | Self::Tty | Self::Sgeg
+            Self::Null | Self::Zero | Self::Console | Self::Tty | Self::Sgeg | Self::InputDir
         )
     }
 
@@ -372,9 +375,10 @@ impl DevfsData {
             }
             // E6-9a: 物理设备 I/O 路由待 E6-9b (EGDF 桥接) 实现; 未知类型同样拒绝.
             // 保持历史 errno (EIO): 这批只改终端读语义, 不顺带改其它设备的错误码.
-            Some(DevKind::Block | DevKind::Char | DevKind::Net | DevKind::Input) | None => {
-                Err(KernelError::Io)
-            }
+            Some(
+                DevKind::Block | DevKind::Char | DevKind::Net | DevKind::Input | DevKind::InputDir,
+            )
+            | None => Err(KernelError::Io),
         }
     }
 
@@ -422,25 +426,63 @@ impl DevfsData {
                     })
             }
             // E6-9a: 物理设备 I/O 路由待 E6-9b (EGDF 桥接) 实现; 未知类型同样拒绝
-            Some(DevKind::Block | DevKind::Char | DevKind::Net | DevKind::Input) | None => -1,
+            Some(
+                DevKind::Block | DevKind::Char | DevKind::Net | DevKind::Input | DevKind::InputDir,
+            )
+            | None => -1,
         }
     }
 
     /// 按索引读取目录项，返回 `(设备名, 设备类型)`。
     pub fn readdir(&self, index: usize) -> Option<([u8; 32], u8)> {
+        self.readdir_filtered(None, index)
+    }
+
+    /// 读取 `/dev` 顶层目录项: 跳过嵌套在子目录里的设备 (`input/event0`).
+    pub fn readdir_top_level(&self, index: usize) -> Option<([u8; 32], u8)> {
+        self.readdir_filtered(Some(""), index)
+    }
+
+    /// 读取指定子目录下的目录项: 返回去掉 `prefix` 后的短名.
+    pub fn readdir_under(&self, prefix: &str, index: usize) -> Option<([u8; 32], u8)> {
+        self.readdir_filtered(Some(prefix), index)
+    }
+
+    /// 统一的目录项枚举: `None` = 全部, `Some("")` = 顶层, `Some(prefix)` = 子目录短名.
+    fn readdir_filtered(&self, prefix: Option<&str>, index: usize) -> Option<([u8; 32], u8)> {
         let devices = self.devices.lock();
         let mut count = 0;
-
         for device in devices.iter() {
-            if device.used {
-                if count == index {
-                    let mut name = [0u8; 32];
-                    let end = device.name.iter().position(|&b| b == 0).unwrap_or(32);
-                    name[..end].copy_from_slice(&device.name[..end]);
-                    return Some((name, device.dev_type));
-                }
-                count += 1;
+            if !device.used {
+                continue;
             }
+            let end = device.name.iter().position(|&b| b == 0).unwrap_or(32);
+            let name = core::str::from_utf8(&device.name[..end]).unwrap_or("");
+            let short = match prefix {
+                None => name,
+                Some("") => {
+                    if name.contains('/') {
+                        continue;
+                    }
+                    name
+                }
+                Some(prefix) => {
+                    let Some(short) = name.strip_prefix(prefix) else {
+                        continue;
+                    };
+                    if short.is_empty() || short.contains('/') {
+                        continue;
+                    }
+                    short
+                }
+            };
+            if count == index {
+                let mut raw = [0u8; 32];
+                let len = short.len().min(32);
+                raw[..len].copy_from_slice(&short.as_bytes()[..len]);
+                return Some((raw, device.dev_type));
+            }
+            count += 1;
         }
         None
     }
@@ -512,6 +554,7 @@ impl DevFile {
             DevKind::Tty => "tty",
             DevKind::Sgeg => "sgeg",
             DevKind::Block | DevKind::Char | DevKind::Net | DevKind::Input => "device",
+            DevKind::InputDir => "input",
         }
     }
 }
@@ -693,14 +736,25 @@ pub fn register_standard() {
 use crate::functions::fs::inode::Inode;
 use alloc::sync::Arc;
 
+/// devfs 目录种类.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DevFsDir {
+    /// 设备文件 (非目录).
+    None,
+    /// 挂载根 `/dev`.
+    Root,
+    /// 输入设备子目录 `/dev/input`.
+    Input,
+}
+
 /// 设备文件 Inode — `DevFS` 的 Inode 实现
 pub struct DevFsInode {
     dev_type: u8,
     mount_idx: u32,
     /// 打开 `/dev/tty`/`/dev/console` 时锁定的 VT; 最后 close/drop 归还.
     vt_ref: Option<u8>,
-    /// 是否为 devfs 挂载根目录 (`/dev` 自身).
-    is_dir: bool,
+    /// 目录种类: `/dev` 根、`/dev/input` 子目录或普通设备节点.
+    dir: DevFsDir,
 }
 
 impl DevFsInode {
@@ -711,7 +765,7 @@ impl DevFsInode {
             dev_type,
             mount_idx,
             vt_ref: None,
-            is_dir: false,
+            dir: DevFsDir::None,
         }
     }
 
@@ -722,7 +776,18 @@ impl DevFsInode {
             dev_type: 0,
             mount_idx,
             vt_ref: None,
-            is_dir: true,
+            dir: DevFsDir::Root,
+        }
+    }
+
+    /// 构造 `/dev/input` 子目录 Inode.
+    #[must_use]
+    pub fn new_input_dir(mount_idx: u32) -> Self {
+        Self {
+            dev_type: DevKind::InputDir as u8,
+            mount_idx,
+            vt_ref: None,
+            dir: DevFsDir::Input,
         }
     }
 
@@ -761,7 +826,7 @@ impl DevFsInode {
             dev_type,
             mount_idx,
             vt_ref,
-            is_dir: false,
+            dir: DevFsDir::None,
         })
     }
 }
@@ -789,10 +854,14 @@ impl Inode for DevFsInode {
     }
 
     fn stat(&self, _pwm: u64) -> KernelResult<VfsStat> {
-        if self.is_dir {
+        if let Some((node_id, mode)) = match self.dir {
+            DevFsDir::Root => Some((1, 0o040_755)),
+            DevFsDir::Input => Some((2, 0o040_755)),
+            DevFsDir::None => None,
+        } {
             return Ok(VfsStat {
-                node_id: 1,
-                mode: 0o040_755,
+                node_id,
+                mode,
                 file_type: VfsFileType::Dir.as_u8(),
                 perm: 0o755,
                 ..VfsStat::default()
@@ -821,15 +890,17 @@ impl Inode for DevFsInode {
     }
 
     fn is_dir(&self) -> bool {
-        self.is_dir
+        self.dir != DevFsDir::None
     }
 
     fn readdir(&self, offset: u64) -> KernelResult<(alloc::string::String, VfsFileType, u32, u64)> {
-        if !self.is_dir {
-            return Err(KernelError::NotADirectory);
-        }
         let idx = crate::functions::intcast::usize_from_u64(offset);
-        let Some((raw_name, dev_type)) = DEVFS_DATA.readdir(idx) else {
+        let entry = match self.dir {
+            DevFsDir::None => return Err(KernelError::NotADirectory),
+            DevFsDir::Root => DEVFS_DATA.readdir_top_level(idx),
+            DevFsDir::Input => DEVFS_DATA.readdir_under("input/", idx),
+        };
+        let Some((raw_name, dev_type)) = entry else {
             return Ok((alloc::string::String::new(), VfsFileType::File, 0, 0));
         };
         let end = raw_name
@@ -837,9 +908,13 @@ impl Inode for DevFsInode {
             .position(|&b| b == 0)
             .unwrap_or(raw_name.len());
         let name = alloc::string::String::from_utf8_lossy(&raw_name[..end]).into_owned();
+        let file_type = match DevKind::from_u8(dev_type) {
+            Some(DevKind::InputDir) => VfsFileType::Dir,
+            _ => VfsFileType::Dev,
+        };
         Ok((
             name,
-            VfsFileType::Dev,
+            file_type,
             u32::from(dev_type),
             offset.saturating_add(1),
         ))
@@ -871,16 +946,25 @@ impl Inode for DevFsInode {
     }
 
     fn node_id(&self) -> u32 {
-        if self.is_dir {
-            1
-        } else {
-            u32::from(self.dev_type)
+        match self.dir {
+            DevFsDir::Root => 1,
+            DevFsDir::Input => 2,
+            DevFsDir::None => u32::from(self.dev_type),
         }
     }
 
     fn mount_idx(&self) -> u32 {
         self.mount_idx
     }
+}
+
+/// 解析 `eventN` 设备短名 (仅十进制数字, 至多 3 位).
+fn parse_event_device(short: &str) -> Option<u8> {
+    let digits = short.strip_prefix("event")?;
+    if digits.is_empty() || digits.len() > 3 || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse::<u8>().ok()
 }
 
 // ============================================================================
@@ -914,10 +998,21 @@ impl FileSystem for DevfsData {
         _flags: u32,
         _subject: SubjectId,
     ) -> KernelResult<Arc<dyn Inode>> {
-        if rel_path == "/" || rel_path.is_empty() {
+        let rel = rel_path.trim_start_matches('/');
+        if rel == "/" || rel.is_empty() {
             return Ok(Arc::new(DevFsInode::new_dir(0)));
         }
-        match self.open(rel_path) {
+        if rel == "input" {
+            return Ok(Arc::new(DevFsInode::new_input_dir(0)));
+        }
+        if let Some(dev_path) = rel.strip_prefix("input/") {
+            let Some(dev_id) = parse_event_device(dev_path) else {
+                return Err(KernelError::FileNotFound);
+            };
+            return crate::functions::driver::input::open_event_inode(dev_id, 0)
+                .ok_or(KernelError::FileNotFound);
+        }
+        match self.open(rel) {
             // Linux `tty_open`: 没有控制终端 (或控制终端那块屏已被回收) 时,
             // `/dev/tty` 一律 `ENXIO` —— 不换成"当前 active"这块屏.
             Some((_index, dev_type)) => DevFsInode::new_opened(dev_type, 0)
@@ -967,7 +1062,8 @@ impl FileSystem for DevfsData {
     }
 
     fn fs_stat(&self, rel_path: &str, _subject: SubjectId) -> KernelResult<VfsStat> {
-        if rel_path == "/" || rel_path.is_empty() {
+        let rel = rel_path.trim_start_matches('/');
+        if rel == "/" || rel.is_empty() {
             return Ok(VfsStat {
                 node_id: 1,
                 mode: 0o040_755,
@@ -975,6 +1071,20 @@ impl FileSystem for DevfsData {
                 perm: 0o755,
                 ..VfsStat::default()
             });
+        }
+        if rel == "input" {
+            return Ok(VfsStat {
+                node_id: 2,
+                mode: 0o040_755,
+                file_type: VfsFileType::Dir.as_u8(),
+                perm: 0o755,
+                ..VfsStat::default()
+            });
+        }
+        if let Some(dev_path) = rel.strip_prefix("input/") {
+            let dev_id = parse_event_device(dev_path).ok_or(KernelError::FileNotFound)?;
+            return crate::functions::driver::input::event_stat(dev_id, 0)
+                .ok_or(KernelError::FileNotFound);
         }
         match self.open(rel_path) {
             Some((_index, dev_type)) => Ok(VfsStat {

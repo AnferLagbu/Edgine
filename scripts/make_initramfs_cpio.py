@@ -189,6 +189,9 @@ ARCHIVE_LAYOUT: tuple[tuple[str, str, str], ...] = (
     ("opt/edgine-test/share/jc", "file", "jc.flag"),
     ("opt/edgine-test/share/js", "file", "js.flag"),
     ("opt/edgine-test/share/ct", "file", "ct.flag"),
+    # GFX-1: evdev 输入探针标记。只由 scripts/qemu_input_test.sh 在重打 cpio
+    # 前创建；普通启动缺失即跳过，不进入出货镜像.
+    ("opt/edgine-test/share/input-evdev", "file", "input-evdev.flag"),
     ("bin/eash", "file", "eash.bin"),
     ("opt/edgine-test/bin/proctest", "file", "proctest.bin"),
     ("opt/edgine-test/bin/exectest", "file", "exectest.bin"),
