@@ -19,6 +19,8 @@
 
 #![deny(missing_docs)]
 
+/// Bochs/QEMU VBE DISPI 最小 KMS 硬件机制（模式切换、VRAM 翻页、vblank）.
+pub mod bochs;
 pub mod font;
 pub mod framebuffer;
 /// 帧缓冲绘图策略契约与注册表 (functions 实现, privileged 调用)
@@ -816,13 +818,25 @@ pub fn display_init() -> infra::Result<()> {
     FB_PHYS_ADDR.store(fb.addr, core::sync::atomic::Ordering::Release);
     FB_PHYS_SIZE.store(fb_size, core::sync::atomic::Ordering::Release);
 
-    let _virt_addr = crate::privileged::mm::map_framebuffer(fb.addr, fb_size);
+    // Bochs KMS 需要访问完整 BAR0 VRAM；在引导帧缓冲地址匹配 Bochs VGA 时
+    // 登记 KMS 信息并把映射/`IoMem` 边界扩到 BAR0 大小（旧 FB_PHYS_SIZE 语义
+    // 仍保持启动帧大小不变，避免 legacy fb mmap 权限扩大）.
+    let map_size = crate::privileged::driver::display::bochs::init_probe(
+        fb.addr, fb.width, fb.height, fb.bpp, fb.pitch,
+    )
+    .unwrap_or(fb_size);
+    if fb.addr.checked_add(map_size).is_none() {
+        crate::klog_drv_warn!("[DISPLAY] framebuffer KMS map size overflow; display disabled");
+        return Ok(());
+    }
+
+    let _virt_addr = crate::privileged::mm::map_framebuffer(fb.addr, map_size);
 
     // SAFETY: 帧缓冲物理地址来自 bootloader, 已由 map_framebuffer 建高半区直射区别名
     let fb_iomem = unsafe {
         IoMem::new(
             PhysAddr(fb.addr),
-            crate::privileged::glue::usize_from_u64(fb_size),
+            crate::privileged::glue::usize_from_u64(map_size),
             "fb",
         )
         .map_err(|_| DriverError::HardwareError)?

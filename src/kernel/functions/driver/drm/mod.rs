@@ -8,20 +8,26 @@
 //! - `VERSION`/`GET_CAP`/`SET_MASTER`/`DROP_MASTER`、`GETRESOURCES`/
 //!   `GETCRTC`/`SETCRTC`/`GETENCODER`/`GETCONNECTOR`、`CREATE_DUMB`/
 //!   `MAP_DUMB`/`DESTROY_DUMB`、`ADDFB`/`ADDFB2`/`RMFB`、`PAGE_FLIP`、
-//!   `WAIT_VBLANK`（不支持，返回 `EINVAL`，不伪造 vblank）与 card fd 事件 `read`/`poll`；
+//!   `WAIT_VBLANK`（支持相对/绝对等待与 `DRM_VBLANK_EVENT`，simpledrm 后端
+//!   诚实返回 `EINVAL`）与 card fd 事件 `read`/`poll`；
 //! - simpledrm 固定模式后端把 `SETCRTC`/`PAGE_FLIP` 落成受 GUI 显示权保护的
-//!   CPU 拷贝；`PAGE_FLIP | DRM_MODE_PAGE_FLIP_EVENT` 完成后向发起 file 的
-//!   事件队列排入 `DRM_EVENT_FLIP_COMPLETE` 并唤醒 `poll`/阻塞 `read`；
-//! - file 关闭自动销毁其 handle/framebuffer 并在 master 关闭时释放显示权.
+//!   CPU 拷贝；x86_64 Bochs/DISPI 后端提供三种 32bpp 模式、VRAM dumb buffer
+//!   与 `Y_OFFSET` 硬件 page flip，vblank 由 VGA 输入状态寄存器轮询并有界兜底；
+//! - `PAGE_FLIP | DRM_MODE_PAGE_FLIP_EVENT` 完成后向发起 file 的事件队列排入
+//!   `DRM_EVENT_FLIP_COMPLETE` 并唤醒 `poll`/阻塞 `read`；`WAIT_VBLANK` 事件
+//!   排入 `DRM_EVENT_VBLANK`；
+//! - buffer/framebuffer 必须属于同一 DRM file；file 关闭自动销毁其
+//!   handle/framebuffer 并在 master 关闭时释放显示权并恢复 VT 控制台.
 //!
 //! ## 锁序
 //!
 //! - `DRM_PRESENT`（可睡眠 `Mutex`）串行化 master 所有权变更与呈现事务；
 //! - `DRM_CARD`（`IrqSpinLock`）只保护短状态操作：不做堆分配、不取
 //!   `AnonShared.pages`（层级 1）、不调用 `GFX_CONSOLE` / `GLOBAL_FRAMEBUFFER`；
-//! - 页快照 (`backend.prepare`) 与 CPU 拷贝 (`backend.present`) 均在
+//! - 页快照 (`backend.prepare_frame`) 与落屏 (`backend.present`) 均在
 //!   `DRM_CARD` 锁外执行；`present` 内部按 `GFX_CONSOLE` → `GLOBAL_FRAMEBUFFER`
-//!   固定序取同层驱动锁；
+//!   固定序取同层驱动锁；VRAM 区间租约在 `DRM_CARD` 锁外析构，分配池锁
+//!   `BOCHS_VRAM_POOL.state` 为独立叶锁，不与卡状态机嵌套；
 //! - 被移除的 handle/fb/plan 以返回值移出 `DRM_CARD` 锁后再 drop，避免在
 //!   驱动锁内释放 `Arc<AnonShared>`（其 `Drop` 会取层级 1 的页表锁）.
 //!
@@ -29,7 +35,8 @@
 //!
 //! 本模块完全安全 Rust（`functions` 层，无 `unsafe`）：用户指针读写统一走
 //! `privileged::syscall::api` 与 `privileged::mm::copy_user`；裸物理页只在
-//! `privileged::console::display_gui_present` 内部按快照拷贝.
+//! `privileged::console::display_gui_present` / `display_gui_present_kms`
+//! 内部按快照拷贝或经 `IoMem` 写入 VRAM.
 
 #![deny(unsafe_code)]
 #![deny(missing_docs)]
@@ -38,15 +45,16 @@ use alloc::sync::Arc;
 
 use edgine_abi::drm::{
     DRM_CAP_ASYNC_PAGE_FLIP, DRM_CAP_DUMB_BUFFER, DRM_CAP_DUMB_PREFER_SHADOW,
-    DRM_CAP_DUMB_PREFERRED_DEPTH, DRM_CAP_PRIME, DRM_CAP_VBLANK_HIGH_CRTC, DRM_EVENT_VBLANK_SIZE,
-    DRM_IOCTL_DROP_MASTER, DRM_IOCTL_GET_CAP, DRM_IOCTL_MODE_ADDFB, DRM_IOCTL_MODE_ADDFB2,
-    DRM_IOCTL_MODE_CREATE_DUMB, DRM_IOCTL_MODE_DESTROY_DUMB, DRM_IOCTL_MODE_GETCONNECTOR,
-    DRM_IOCTL_MODE_GETCRTC, DRM_IOCTL_MODE_GETENCODER, DRM_IOCTL_MODE_GETRESOURCES,
-    DRM_IOCTL_MODE_MAP_DUMB, DRM_IOCTL_MODE_PAGE_FLIP, DRM_IOCTL_MODE_RMFB, DRM_IOCTL_MODE_SETCRTC,
-    DRM_IOCTL_SET_MASTER, DRM_IOCTL_VERSION, DRM_IOCTL_WAIT_VBLANK, DRM_MODE_PAGE_FLIP_EVENT,
-    DrmGetCap, DrmModeCardRes, DrmModeCreateDumb, DrmModeCrtc, DrmModeCrtcPageFlip,
+    DRM_CAP_DUMB_PREFERRED_DEPTH, DRM_CAP_PRIME, DRM_CAP_VBLANK_HIGH_CRTC, DRM_EVENT_VBLANK,
+    DRM_EVENT_VBLANK_SIZE, DRM_IOCTL_DROP_MASTER, DRM_IOCTL_GET_CAP, DRM_IOCTL_MODE_ADDFB,
+    DRM_IOCTL_MODE_ADDFB2, DRM_IOCTL_MODE_CREATE_DUMB, DRM_IOCTL_MODE_DESTROY_DUMB,
+    DRM_IOCTL_MODE_GETCONNECTOR, DRM_IOCTL_MODE_GETCRTC, DRM_IOCTL_MODE_GETENCODER,
+    DRM_IOCTL_MODE_GETRESOURCES, DRM_IOCTL_MODE_MAP_DUMB, DRM_IOCTL_MODE_PAGE_FLIP,
+    DRM_IOCTL_MODE_RMFB, DRM_IOCTL_MODE_SETCRTC, DRM_IOCTL_SET_MASTER, DRM_IOCTL_VERSION,
+    DRM_IOCTL_WAIT_VBLANK, DRM_MODE_PAGE_FLIP_EVENT, DRM_VBLANK_EVENT, DRM_VBLANK_RELATIVE,
+    DrmEventVblank, DrmGetCap, DrmModeCardRes, DrmModeCreateDumb, DrmModeCrtc, DrmModeCrtcPageFlip,
     DrmModeDestroyDumb, DrmModeFbCmd, DrmModeFbCmd2, DrmModeGetConnector, DrmModeGetEncoder,
-    DrmModeMapDumb, DrmVersion,
+    DrmModeMapDumb, DrmModeModeinfo, DrmVersion, DrmWaitVblank,
 };
 
 use crate::functions::fs::devfs::{DevKind, register as devfs_register};
@@ -59,7 +67,10 @@ use crate::privileged::sync::{IrqSpinLock, Mutex};
 pub(crate) mod backend;
 pub(crate) mod card;
 
-use backend::{DrmBackend, DrmModeSpec, DumbObject, SimpledrmBackend};
+use crate::functions::driver::display::controller::{
+    DisplayController, DumbGeometry, DumbObject, PresentAction,
+};
+use backend::ActiveBackend;
 use card::{DrmCard, EventMeta, MAX_FBS};
 
 /// `/dev/dri/card0` 的 devfs inode 编号（与 `DevFS` 设备类型编号错开）.
@@ -67,39 +78,47 @@ const DRM_CARD_NODE_ID: u32 = 0x1500;
 
 const DRM_DRIVER_NAME: &[u8] = b"edgine\0";
 const DRM_DRIVER_DATE: &[u8] = b"2026\0";
-const DRM_DRIVER_DESC: &[u8] = b"Edgine simpledrm legacy KMS\0";
+const DRM_DRIVER_DESC: &[u8] = b"Edgine legacy KMS\0";
+/// 单次 `WAIT_VBLANK` 请求允许等待的最大帧数（防止用户态恶意大序列阻塞内核）.
+const MAX_VBLANK_WAIT_FRAMES: u32 = 1000;
 
 /// 串行化 master 所有权变更与呈现事务的可睡眠互斥锁.
 static DRM_PRESENT: Mutex<()> = Mutex::new_const(());
 /// 卡片状态机锁（短临界区，禁分配/禁取层级更低的锁）.
-static DRM_CARD: IrqSpinLock<Option<DrmCard<SimpledrmBackend>>> =
+static DRM_CARD: IrqSpinLock<Option<DrmCard<ActiveBackend>>> =
     IrqSpinLock::named_lazy("DRM_CARD", None);
 
 /// 初始化 `/dev/dri/card0` — 在 `privileged::driver::init_all()` 完成显示
 /// 探测之后调用；无帧缓冲时不注册节点（随后 open 返回 `ENOENT`）.
 pub fn init() {
-    let mode = {
-        let Some(mut guard) = crate::privileged::driver::get_framebuffer() else {
+    {
+        let Some(guard) = crate::privileged::driver::get_framebuffer() else {
             crate::privileged::klog_warn!(Driver, "drm: 帧缓冲不可用, 跳过 /dev/dri/card0");
             return;
         };
-        let Some(fb) = guard.as_mut() else {
+        if guard.is_none() {
             crate::privileged::klog_warn!(Driver, "drm: 帧缓冲未初始化, 跳过 /dev/dri/card0");
             return;
-        };
-        DrmModeSpec {
-            width: fb.width(),
-            height: fb.height(),
-            pixel_format: fb.format(),
         }
+    }
+    let Some(backend) = ActiveBackend::detect() else {
+        crate::privileged::klog_warn!(Driver, "drm: 显示后端不可用, 跳过 /dev/dri/card0");
+        return;
     };
+    let backend_name = backend.name();
+    let modes_count = backend.modes().len();
+    let initial = backend
+        .modes()
+        .first()
+        .copied()
+        .map_or((0, 0), |mode| (mode.width, mode.height));
+    let card = DrmCard::new(Arc::new(backend));
     {
         let mut guard = DRM_CARD.lock();
         if guard.is_some() {
             return;
         }
-        let backend = Arc::new(SimpledrmBackend::new(mode));
-        *guard = Some(DrmCard::new(mode, backend));
+        *guard = Some(card);
     }
     if let Err(err) = devfs_register("dri", DevKind::DrmDir)
         && err != KernelError::AlreadyExists
@@ -113,9 +132,11 @@ pub fn init() {
     }
     crate::privileged::klog_info!(
         Driver,
-        "drm: 已注册 /dev/dri/card0 ({}x{})",
-        mode.width,
-        mode.height
+        "drm: 已注册 /dev/dri/card0 backend={} modes={} preferred={}x{}",
+        backend_name,
+        modes_count,
+        initial.0,
+        initial.1
     );
 }
 
@@ -201,7 +222,7 @@ impl DrmCardInode {
             DRM_IOCTL_MODE_CREATE_DUMB => self.ioctl_create_dumb(user_addr),
             DRM_IOCTL_MODE_MAP_DUMB => self.ioctl_map_dumb(user_addr),
             DRM_IOCTL_MODE_DESTROY_DUMB => self.ioctl_destroy_dumb(user_addr),
-            DRM_IOCTL_WAIT_VBLANK => Err(KernelError::InvalidArgument),
+            DRM_IOCTL_WAIT_VBLANK => self.ioctl_wait_vblank(user_addr),
             _ => Err(KernelError::NotSupported),
         }
     }
@@ -280,7 +301,7 @@ impl DrmCardInode {
         copy_out_u32_array(req.connectors_ptr, connectors_cap, &[1])?;
         copy_out_u32_array(req.encoders_ptr, encoders_cap, &[1])?;
         let mut out = req;
-        DrmCard::<SimpledrmBackend>::fill_resources_output(&snapshot, &mut out);
+        DrmCard::<ActiveBackend>::fill_resources_output(&snapshot, &mut out);
         out.count_crtcs = 1;
         out.count_connectors = 1;
         out.count_encoders = 1;
@@ -309,27 +330,29 @@ impl DrmCardInode {
             with_card(|card| card.disable_crtc(self.file_id, owner, req.crtc_id))?;
             return Ok(0);
         }
-        let mode_ok = validate_crtc_mode(&req)?;
+        let requested_mode = parse_crtc_mode(&req)?;
         let _present_guard = DRM_PRESENT.lock();
         let backend = with_card(|card| Ok(card.backend()))?;
         let owner = backend.gui_owner();
         let plan = with_card(|card| {
-            card.plan_set_crtc(self.file_id, owner, req.crtc_id, req.fb_id, mode_ok)
+            card.plan_set_crtc(self.file_id, owner, req.crtc_id, req.fb_id, requested_mode)
         })?;
         let frame = backend
-            .prepare(&plan.object)
+            .prepare_frame(&plan.object, plan.mode)
             .ok_or(KernelError::InvalidArgument)?;
-        if !backend.present(self.file_id, &frame) {
+        if !backend.present(self.file_id, plan.mode, &frame, PresentAction::SetCrtc) {
             return Err(KernelError::AccessDenied);
         }
         let owner_now = backend.gui_owner();
-        let _ = with_card(|card| card.commit_present(self.file_id, owner_now, plan.fb_id, None))?;
+        let _ = with_card(|card| {
+            card.commit_present(self.file_id, owner_now, plan.fb_id, plan.mode, None)
+        })?;
         Ok(0)
     }
 
     fn ioctl_get_encoder(arg: u64) -> KernelResult<usize> {
         let req: DrmModeGetEncoder = read_struct(arg)?;
-        let out = DrmCard::<SimpledrmBackend>::encoder_snapshot(req.encoder_id);
+        let out = DrmCard::<ActiveBackend>::encoder_snapshot(req.encoder_id);
         write_struct(arg, &out)?;
         Ok(0)
     }
@@ -343,14 +366,25 @@ impl DrmCardInode {
             if req.modes_ptr == 0 {
                 return Err(KernelError::Fault);
             }
-            if !crate::privileged::syscall::api::write_struct_to_user(req.modes_ptr, &snapshot.mode)
-            {
-                return Err(KernelError::Fault);
+            let write_n = modes_cap.min(snapshot.mode_count);
+            for (idx, mode) in snapshot.modes.iter().enumerate().take(write_n) {
+                let Some(off) = u64::try_from(idx)
+                    .ok()
+                    .and_then(|i| i.checked_mul(core::mem::size_of::<DrmModeModeinfo>() as u64))
+                else {
+                    return Err(KernelError::Fault);
+                };
+                let Some(ptr) = req.modes_ptr.checked_add(off) else {
+                    return Err(KernelError::Fault);
+                };
+                if !crate::privileged::syscall::api::write_struct_to_user(ptr, mode) {
+                    return Err(KernelError::Fault);
+                }
             }
         }
         copy_out_u32_array(req.encoders_ptr, encoders_cap, &[1])?;
         let mut out = snapshot.connector;
-        out.count_modes = 1;
+        out.count_modes = u32::try_from(snapshot.mode_count).unwrap_or(u32::MAX);
         out.count_props = 0;
         out.count_encoders = 1;
         write_struct(arg, &out)?;
@@ -400,9 +434,9 @@ impl DrmCardInode {
         let plan =
             with_card(|card| card.plan_page_flip(self.file_id, owner, req.crtc_id, req.fb_id))?;
         let frame = backend
-            .prepare(&plan.object)
+            .prepare_frame(&plan.object, plan.mode)
             .ok_or(KernelError::InvalidArgument)?;
-        if !backend.present(self.file_id, &frame) {
+        if !backend.present(self.file_id, plan.mode, &frame, PresentAction::Flip) {
             return Err(KernelError::AccessDenied);
         }
         let owner_now = backend.gui_owner();
@@ -416,8 +450,9 @@ impl DrmCardInode {
         } else {
             None
         };
-        let queued =
-            with_card(|card| card.commit_present(self.file_id, owner_now, plan.fb_id, event))?;
+        let queued = with_card(|card| {
+            card.commit_present(self.file_id, owner_now, plan.fb_id, plan.mode, event)
+        })?;
         if queued {
             crate::privileged::syscall::poll_wait::wake_token(self.token);
         }
@@ -429,7 +464,18 @@ impl DrmCardInode {
         if req.flags != 0 {
             return Err(KernelError::InvalidArgument);
         }
-        let object = DumbObject::create(req.width, req.height, req.bpp)?;
+        let geometry = DumbGeometry::validate(req.width, req.height, req.bpp)?;
+        let backend = with_card(|card| Ok(card.backend()))?;
+        let vram = if backend.vram_size() > 0 {
+            Some(
+                backend
+                    .allocate_vram(geometry.size, u64::from(geometry.pitch))
+                    .ok_or(KernelError::NoMemory)?,
+            )
+        } else {
+            None
+        };
+        let object = DumbObject::create_with_geometry(geometry, vram);
         let (handle, pitch, size) = with_card(|card| card.create_dumb(self.file_id, &object))?;
         drop(object);
         let out = DrmModeCreateDumb {
@@ -444,6 +490,62 @@ impl DrmCardInode {
                 drop(removed);
             }
             return Err(KernelError::Fault);
+        }
+        Ok(0)
+    }
+
+    fn ioctl_wait_vblank(&self, arg: u64) -> KernelResult<usize> {
+        let req: DrmWaitVblank = read_struct(arg)?;
+        let flags = req.type_;
+        if (flags & !(DRM_VBLANK_RELATIVE | DRM_VBLANK_EVENT)) != 0 {
+            return Err(KernelError::InvalidArgument);
+        }
+        let relative = (flags & DRM_VBLANK_RELATIVE) != 0;
+        let wants_event = (flags & DRM_VBLANK_EVENT) != 0;
+        // 等待可能跨越多个 16ms 帧间隔并阻塞睡眠, 不持有 DRM_PRESENT 呈现串行令牌.
+        let backend = with_card(|card| Ok(card.backend()))?;
+        let current = backend
+            .current_vblank()
+            .ok_or(KernelError::InvalidArgument)?;
+        if !relative && req.sequence == 0 {
+            return Err(KernelError::InvalidArgument);
+        }
+        let frames = if relative {
+            req.sequence
+        } else {
+            req.sequence.saturating_sub(current)
+        };
+        if frames > MAX_VBLANK_WAIT_FRAMES {
+            return Err(KernelError::InvalidArgument);
+        }
+        let mut sequence = current;
+        for _ in 0..frames {
+            sequence = backend.wait_vblank().ok_or(KernelError::InvalidArgument)?;
+        }
+        let stamp = backend.timestamp();
+        let out = DrmWaitVblank {
+            type_: if relative { DRM_VBLANK_RELATIVE } else { 0 },
+            sequence,
+            arg0: u64::from(stamp.0),
+            arg1: u64::from(stamp.1),
+        };
+        write_struct(arg, &out)?;
+        if wants_event {
+            // SIMPLIFIED: `DRM_VBLANK_EVENT` 当前先同步等到目标帧再排队事件, 而非 Linux 式非阻塞预约;
+            // 影响面 = 带 EVENT 的调用仍阻塞到目标帧且无法提前取消;
+            // 何时扩展 = vblank 定时器/中断驱动事件队列落地时改为预约投递.
+            let event = DrmEventVblank {
+                type_: DRM_EVENT_VBLANK,
+                length: u32::try_from(DRM_EVENT_VBLANK_SIZE).unwrap_or(u32::MAX),
+                user_data: req.arg0,
+                tv_sec: stamp.0,
+                tv_usec: stamp.1,
+                sequence,
+                crtc_id: 1,
+            };
+            if with_card(|card| Ok(card.queue_event(self.file_id, event)))? {
+                crate::privileged::syscall::poll_wait::wake_token(self.token);
+            }
         }
         Ok(0)
     }
@@ -541,7 +643,7 @@ impl Drop for DrmCardInode {
 }
 
 fn with_card<R>(
-    f: impl FnOnce(&mut DrmCard<SimpledrmBackend>) -> Result<R, KernelError>,
+    f: impl FnOnce(&mut DrmCard<ActiveBackend>) -> Result<R, KernelError>,
 ) -> Result<R, KernelError> {
     let mut guard = DRM_CARD.lock();
     let card = guard.as_mut().ok_or(KernelError::NoDevice)?;
@@ -555,7 +657,7 @@ fn rollback_fb(file_id: u64, fb_id: u32) {
     }
 }
 
-fn validate_crtc_mode(req: &DrmModeCrtc) -> Result<bool, KernelError> {
+fn parse_crtc_mode(req: &DrmModeCrtc) -> Result<Option<(u32, u32)>, KernelError> {
     if req.count_connectors != 0 {
         if req.count_connectors != 1 {
             return Err(KernelError::InvalidArgument);
@@ -566,11 +668,12 @@ fn validate_crtc_mode(req: &DrmModeCrtc) -> Result<bool, KernelError> {
         }
     }
     if req.mode_valid == 0 {
-        return Ok(false);
+        return Ok(None);
     }
-    let mode = with_card(|card| Ok(card.modeinfo()))?;
-    Ok(u32::from(req.mode.hdisplay) == u32::from(mode.hdisplay)
-        && u32::from(req.mode.vdisplay) == u32::from(mode.vdisplay))
+    Ok(Some((
+        u32::from(req.mode.hdisplay),
+        u32::from(req.mode.vdisplay),
+    )))
 }
 
 fn read_struct<T: Copy + Default>(arg: u64) -> KernelResult<T> {
@@ -639,11 +742,14 @@ mod tests {
 
     use crate::privileged::mm::PAGE_SIZE;
 
-    const TEST_MODE: DrmModeSpec = DrmModeSpec {
-        width: 8,
-        height: 4,
-        pixel_format: crate::privileged::driver::PixelFormat::Argb8888,
-    };
+    const TEST_MODE: crate::functions::driver::display::controller::DisplayMode =
+        crate::functions::driver::display::controller::DisplayMode {
+            width: 8,
+            height: 4,
+            refresh_rate: 60,
+            pixel_format: crate::privileged::driver::PixelFormat::Argb8888,
+            preferred: true,
+        };
 
     fn ptr<T>(value: *mut T) -> u64 {
         value as usize as u64
@@ -656,9 +762,11 @@ mod tests {
         }
     }
 
+    use super::backend::SimpledrmBackend;
+
     fn install_test_card() {
-        let backend = Arc::new(SimpledrmBackend::new(TEST_MODE));
-        *DRM_CARD.lock() = Some(DrmCard::new(TEST_MODE, backend));
+        let backend = Arc::new(ActiveBackend::Simple(SimpledrmBackend::new(TEST_MODE)));
+        *DRM_CARD.lock() = Some(DrmCard::new(backend));
     }
 
     #[test]

@@ -1,161 +1,162 @@
-//! DRM 显示后端边界 — dumb buffer 对象、帧准备与显示后端接口.
+//! DRM 显示后端实现 — simpledrm 固定模式与 Bochs/DISPI 最小 KMS 后端.
 //!
-//! 后端只负责两件事:
-//! 1. 以无锁、可睡眠的上下文把 dumb buffer 页快照成 [`PreparedFrame`];
-//! 2. 按当前 GUI 显示权令牌把 [`PreparedFrame`] 落屏, 并把 GUI 认领/释放
-//!    转交 `privileged::console` 的显示权仲裁.
-//!
-//! 状态机 ([`super::card::DrmCard`]) 通过本 trait 调后端, 自身不直接持有
-//! scanout 或控制台锁; 这使 host 侧 mock 后端可以完整覆盖所有权与生命周期,
-//! 而生产 `simpledrm` 后端只在真正落屏时进入 `GFX_CONSOLE` → `GLOBAL_FRAMEBUFFER`.
+//! 后端契约定义在 [`crate::functions::driver::display::controller`] 的
+//! [`DisplayController`]（与 `controller.rs` 的最小 KMS 核心类型同源）:
+//! 本模块只提供具体后端（simpledrm 固定模式 / Bochs VRAM + 硬件 page flip）、
+//! 像素 fourcc 布局辅助与运行时后端选择，不承载所有权状态机.
 
 #![deny(unsafe_code)]
 #![deny(missing_docs)]
 
 use alloc::sync::Arc;
-use alloc::vec::Vec;
 
-use crate::functions::fs::KernelError;
+use super::super::display::controller::{
+    DisplayController, DisplayMode, DumbObject, PreparedFrame, PresentAction, VramFreePool,
+    VramRegion,
+};
 use crate::privileged::driver::PixelFormat;
-use crate::privileged::mm::{AnonShared, PAGE_SIZE, PhysAddr};
+use crate::privileged::driver::display::bochs::{self, BochsKmsInfo};
+use crate::privileged::sync::IrqSpinLock;
 
-/// dumb buffer 单边最大像素数.
-pub(crate) const MAX_DUMB_DIM: u32 = 8192;
-/// dumb buffer 最大字节数（含行距对齐）.
-pub(crate) const MAX_DUMB_BYTES: u64 = 32 * 1024 * 1024;
-/// dumb buffer 行距对齐粒度（字节）.
-const DUMB_PITCH_ALIGN: u64 = 64;
+/// Bochs VRAM 分配池最大同时存活区间数（含所有 file 的 dumb buffer）.
+pub(crate) const MAX_VRAM_ALLOCS: usize = 64;
+/// Bochs KMS 支持的模式（`800x600` / `1024x768` / `1280x720`，32 位 XRGB）.
+const BOCHS_MODES: [DisplayMode; 3] = [
+    DisplayMode {
+        width: 800,
+        height: 600,
+        refresh_rate: 60,
+        pixel_format: PixelFormat::Argb8888,
+        preferred: true,
+    },
+    DisplayMode {
+        width: 1024,
+        height: 768,
+        refresh_rate: 60,
+        pixel_format: PixelFormat::Argb8888,
+        preferred: false,
+    },
+    DisplayMode {
+        width: 1280,
+        height: 720,
+        refresh_rate: 60,
+        pixel_format: PixelFormat::Argb8888,
+        preferred: false,
+    },
+];
 
-/// 固定显示模式与扫描输出格式.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct DrmModeSpec {
-    /// 可见宽度（像素）.
-    pub width: u32,
-    /// 可见高度（像素）.
-    pub height: u32,
-    /// 扫描输出像素格式.
-    pub pixel_format: PixelFormat,
+/// Bochs VRAM 空闲区间状态（受 `BOCHS_VRAM_POOL.state` 锁保护）.
+struct VramPoolState {
+    /// VRAM 总字节数.
+    total: u64,
+    /// 已分配区间 `(offset, size)`.
+    allocs: [(u64, u64); MAX_VRAM_ALLOCS],
+    /// 已分配区间数量.
+    count: usize,
 }
 
-/// 内核拥有的 dumb buffer 对象.
-///
-/// 页由 [`AnonShared`] 持有: 用户 `mmap` 的 VMA、framebuffer 对象和正在
-/// 呈现的 [`PreparedFrame`] 都共享同一个 `Arc`，最后一个引用释放才归还页.
-pub(crate) struct DumbObject {
-    /// 创建时宽度（像素）.
-    pub width: u32,
-    /// 创建时高度（像素）.
-    pub height: u32,
-    /// 每像素位数（16/24/32）.
-    pub bpp: u32,
-    /// 行距（字节，已按 64 字节向上对齐）.
-    pub pitch: u32,
-    /// 逻辑字节数（`pitch * height`）.
-    pub size: u64,
-    /// 页对齐后的匿名共享存储.
-    pub storage: Arc<AnonShared>,
-    /// 页对齐后的字节数.
-    pub aligned_len: usize,
-}
-
-impl DumbObject {
-    /// 按 `CREATE_DUMB` 参数校验并创建对象.
-    ///
-    /// 在调用方持有的 `DRM_CARD` 锁**外**调用: 会分配 `Arc`/行距与对象，
-    /// 仅分配页元数据（页本身在首次访问/呈现快照时按需分配）.
-    ///
-    /// # Errors
-    /// 宽高越界、bpp 非法、字节数超上限或 `size` 转换失败时返回 `EINVAL`.
-    pub fn create(width: u32, height: u32, bpp: u32) -> Result<Arc<Self>, KernelError> {
-        if width == 0 || height == 0 || width > MAX_DUMB_DIM || height > MAX_DUMB_DIM {
-            return Err(KernelError::InvalidArgument);
+impl VramPoolState {
+    const fn new(total: u64) -> Self {
+        Self {
+            total,
+            allocs: [(0, 0); MAX_VRAM_ALLOCS],
+            count: 0,
         }
-        if !matches!(bpp, 16 | 24 | 32) {
-            return Err(KernelError::InvalidArgument);
-        }
-        let row_bytes = u64::from(width)
-            .checked_mul(u64::from(bpp))
-            .ok_or(KernelError::InvalidArgument)?
-            / 8;
-        let pitch_u64 = row_bytes
-            .checked_add(DUMB_PITCH_ALIGN - 1)
-            .ok_or(KernelError::InvalidArgument)?
-            & !(DUMB_PITCH_ALIGN - 1);
-        let pitch = u32::try_from(pitch_u64).map_err(|_| KernelError::InvalidArgument)?;
-        let size = u64::from(pitch)
-            .checked_mul(u64::from(height))
-            .ok_or(KernelError::InvalidArgument)?;
-        if size > MAX_DUMB_BYTES {
-            return Err(KernelError::InvalidArgument);
-        }
-        let page = usize::try_from(PAGE_SIZE).map_err(|_| KernelError::InvalidArgument)?;
-        if page == 0 {
-            return Err(KernelError::InvalidArgument);
-        }
-        let size_usize = usize::try_from(size).map_err(|_| KernelError::InvalidArgument)?;
-        let aligned_len = size_usize
-            .checked_add(page - 1)
-            .ok_or(KernelError::InvalidArgument)?
-            & !(page - 1);
-        Ok(Arc::new(Self {
-            width,
-            height,
-            bpp,
-            pitch,
-            size,
-            storage: Arc::new(AnonShared::new(aligned_len)),
-            aligned_len,
-        }))
     }
 }
 
-/// 一帧待呈现数据的快照.
-///
-/// `pages` 是对象全部页的物理地址快照（按页序），由 `Arc<DumbObject>` 在
-/// 呈现期间保证页不被归还；后端在 `DRM_CARD`/`GFX_CONSOLE` 锁外构造并析构.
-pub(crate) struct PreparedFrame {
-    /// 宽度（像素）.
-    pub width: u32,
-    /// 高度（像素）.
-    pub height: u32,
-    /// 行距（字节）.
-    pub pitch: u32,
-    /// 像素格式.
-    pub format: PixelFormat,
-    /// 全页物理地址快照.
-    pub pages: Vec<PhysAddr>,
+/// Bochs VRAM 分配池（first-fit + 显式回收，供 [`VramRegion`] `Drop` 归还）.
+struct BochsVramPool {
+    state: IrqSpinLock<VramPoolState>,
 }
 
-/// DRM 显示后端接口.
-pub(crate) trait DrmBackend: Send + Sync {
-    /// 当前 GUI 显示权令牌.
-    fn gui_owner(&self) -> Option<u64>;
-    /// 认领 GUI 显示权.
-    fn claim_gui(&self, cookie: u64) -> bool;
-    /// 释放 GUI 显示权并恢复控制台.
-    fn release_gui(&self, cookie: u64) -> bool;
-    /// 在锁外准备一帧（页快照；失败返回 `None`）.
-    fn prepare(&self, object: &DumbObject) -> Option<PreparedFrame>;
-    /// 在锁外按令牌落屏.
-    fn present(&self, cookie: u64, frame: &PreparedFrame) -> bool;
-    /// 当前时间戳 `(tv_sec, tv_usec)`，用于完成事件.
-    fn timestamp(&self) -> (u32, u32);
+impl BochsVramPool {
+    fn new(total: u64) -> Arc<Self> {
+        Arc::new(Self {
+            state: IrqSpinLock::named_lazy("BOCHS_VRAM_POOL.state", VramPoolState::new(total)),
+        })
+    }
+
+    fn allocate(&self, size: u64, align: u64) -> Option<u64> {
+        if size == 0 || align == 0 {
+            return None;
+        }
+        let mut state = self.state.lock();
+        if state.count >= MAX_VRAM_ALLOCS {
+            return None;
+        }
+        let mut cursor = 0u64;
+        loop {
+            let rem = cursor % align;
+            if rem != 0 {
+                cursor = cursor.checked_add(align - rem)?;
+            }
+            let end = cursor.checked_add(size)?;
+            if end > state.total {
+                return None;
+            }
+            let mut conflict_end: Option<u64> = None;
+            for &(base, len) in &state.allocs[..state.count] {
+                let alloc_end = base.checked_add(len)?;
+                if cursor < alloc_end && end > base {
+                    conflict_end = Some(match conflict_end {
+                        Some(current) => current.max(alloc_end),
+                        None => alloc_end,
+                    });
+                }
+            }
+            if let Some(next) = conflict_end {
+                cursor = next;
+                continue;
+            }
+            let slot = state.count;
+            state.allocs[slot] = (cursor, size);
+            state.count = slot + 1;
+            return Some(cursor);
+        }
+    }
 }
 
-/// 生产 simpledrm 后端 — CPU 拷贝呈现.
+impl VramFreePool for BochsVramPool {
+    fn free(&self, offset: u64, size: u64) {
+        let mut state = self.state.lock();
+        for idx in 0..state.count {
+            let (base, len) = state.allocs[idx];
+            if base == offset && len == size {
+                for dst in idx..state.count.saturating_sub(1) {
+                    state.allocs[dst] = state.allocs[dst + 1];
+                }
+                let next_count = state.count.saturating_sub(1);
+                state.count = next_count;
+                state.allocs[next_count] = (0, 0);
+                return;
+            }
+        }
+    }
+}
+
+/// 生产 simpledrm 后端 — 启动固定模式 CPU 拷贝呈现.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct SimpledrmBackend {
-    mode: DrmModeSpec,
+    mode: DisplayMode,
 }
 
 impl SimpledrmBackend {
     /// 由固定模式构造后端.
-    pub const fn new(mode: DrmModeSpec) -> Self {
+    pub const fn new(mode: DisplayMode) -> Self {
         Self { mode }
     }
 }
 
-impl DrmBackend for SimpledrmBackend {
+impl DisplayController for SimpledrmBackend {
+    fn name(&self) -> &'static str {
+        "simpledrm"
+    }
+
+    fn modes(&self) -> &[DisplayMode] {
+        core::slice::from_ref(&self.mode)
+    }
+
     fn gui_owner(&self) -> Option<u64> {
         crate::privileged::console::display_gui_owner()
     }
@@ -168,27 +169,46 @@ impl DrmBackend for SimpledrmBackend {
         crate::privileged::console::display_gui_release(cookie)
     }
 
-    fn prepare(&self, object: &DumbObject) -> Option<PreparedFrame> {
+    fn prepare_frame(&self, object: &DumbObject, mode: DisplayMode) -> Option<PreparedFrame> {
+        if mode.width != self.mode.width
+            || mode.height != self.mode.height
+            || mode.pixel_format != self.mode.pixel_format
+        {
+            return None;
+        }
         let row_bytes = u64::from(object.width)
-            .checked_mul(u64::from(fourcc_bpp_for_format(self.mode.pixel_format)))?
+            .checked_mul(u64::from(fourcc_bpp_for_format(mode.pixel_format)))?
             / 8;
-        if object.width != self.mode.width
-            || object.height != self.mode.height
+        if object.width != mode.width
+            || object.height != mode.height
             || u64::from(object.pitch) < row_bytes
         {
             return None;
         }
         let pages = object.storage.snapshot_pages()?;
         Some(PreparedFrame {
-            width: object.width,
-            height: object.height,
+            width: mode.width,
+            height: mode.height,
             pitch: object.pitch,
-            format: self.mode.pixel_format,
+            format: mode.pixel_format,
             pages,
+            vram_offset: 0,
         })
     }
 
-    fn present(&self, cookie: u64, frame: &PreparedFrame) -> bool {
+    fn present(
+        &self,
+        cookie: u64,
+        mode: DisplayMode,
+        frame: &PreparedFrame,
+        _action: PresentAction,
+    ) -> bool {
+        if mode.width != self.mode.width
+            || mode.height != self.mode.height
+            || mode.pixel_format != self.mode.pixel_format
+        {
+            return false;
+        }
         crate::privileged::console::display_gui_present(
             cookie,
             frame.width,
@@ -200,14 +220,244 @@ impl DrmBackend for SimpledrmBackend {
     }
 
     fn timestamp(&self) -> (u32, u32) {
-        let ms = crate::privileged::timer::get_uptime_ms();
-        let sec = ms / 1000;
-        let usec = (ms % 1000) * 1000;
-        (
-            u32::try_from(sec).unwrap_or(u32::MAX),
-            u32::try_from(usec).unwrap_or(0),
+        current_timestamp()
+    }
+}
+
+/// 生产 Bochs/DISPI 最小 KMS 后端 — VRAM dumb buffer + 硬件 page flip.
+pub(crate) struct BochsBackend {
+    modes: [DisplayMode; 3],
+    pool: Arc<BochsVramPool>,
+    vram_size: u64,
+}
+
+impl BochsBackend {
+    /// 由 privileged 探测结果构造 Bochs 后端.
+    pub fn new(info: BochsKmsInfo) -> Self {
+        Self {
+            modes: BOCHS_MODES,
+            pool: BochsVramPool::new(info.vram_size),
+            vram_size: info.vram_size,
+        }
+    }
+}
+
+impl DisplayController for BochsBackend {
+    fn name(&self) -> &'static str {
+        "bochs-kms"
+    }
+
+    fn modes(&self) -> &[DisplayMode] {
+        &self.modes
+    }
+
+    fn vram_size(&self) -> u64 {
+        self.vram_size
+    }
+
+    fn allocate_vram(&self, size: u64, align: u64) -> Option<VramRegion> {
+        let offset = self.pool.allocate(size, align)?;
+        let pool: Arc<dyn VramFreePool> = self.pool.clone();
+        Some(VramRegion::new(offset, size, pool))
+    }
+
+    fn gui_owner(&self) -> Option<u64> {
+        crate::privileged::console::display_gui_owner()
+    }
+
+    fn claim_gui(&self, cookie: u64) -> bool {
+        crate::privileged::console::display_gui_claim(cookie)
+    }
+
+    fn release_gui(&self, cookie: u64) -> bool {
+        crate::privileged::console::display_gui_release(cookie)
+    }
+
+    fn prepare_frame(&self, object: &DumbObject, mode: DisplayMode) -> Option<PreparedFrame> {
+        if mode.pixel_format != PixelFormat::Argb8888 {
+            return None;
+        }
+        if object.width != mode.width || object.height != mode.height {
+            return None;
+        }
+        let row_bytes = u64::from(mode.width)
+            .checked_mul(u64::from(fourcc_bpp_for_format(mode.pixel_format)))?
+            / 8;
+        if u64::from(object.pitch) != row_bytes {
+            return None;
+        }
+        let offset = object.vram_offset()?;
+        let end = offset.checked_add(object.size)?;
+        if end > self.vram_size || !offset.is_multiple_of(u64::from(object.pitch)) {
+            return None;
+        }
+        let pages = object.storage.snapshot_pages()?;
+        Some(PreparedFrame {
+            width: mode.width,
+            height: mode.height,
+            pitch: object.pitch,
+            format: mode.pixel_format,
+            pages,
+            vram_offset: offset,
+        })
+    }
+
+    fn present(
+        &self,
+        cookie: u64,
+        mode: DisplayMode,
+        frame: &PreparedFrame,
+        action: PresentAction,
+    ) -> bool {
+        crate::privileged::console::display_gui_present_kms(
+            cookie,
+            (mode.width, mode.height, frame.pitch),
+            frame.format,
+            frame.vram_offset,
+            &frame.pages,
+            action == PresentAction::SetCrtc,
         )
     }
+
+    fn current_vblank(&self) -> Option<u32> {
+        bochs::current_vblank()
+    }
+
+    fn wait_vblank(&self) -> Option<u32> {
+        bochs::wait_vblank()
+    }
+
+    fn timestamp(&self) -> (u32, u32) {
+        current_timestamp()
+    }
+}
+
+/// 运行时选中的生产显示后端.
+pub(crate) enum ActiveBackend {
+    /// 固定模式 simpledrm（无 Bochs 设备或 aarch64 首轮）.
+    Simple(SimpledrmBackend),
+    /// Bochs/DISPI 最小 KMS.
+    Bochs(BochsBackend),
+}
+
+impl ActiveBackend {
+    /// 按 privileged 探测结果选择 KMS 或 simpledrm 后端.
+    pub fn detect() -> Option<Self> {
+        if let Some(info) = bochs::kms_info() {
+            return Some(Self::Bochs(BochsBackend::new(info)));
+        }
+        let guard = crate::privileged::driver::get_framebuffer()?;
+        let fb = guard.as_ref()?;
+        let mode = DisplayMode {
+            width: fb.width(),
+            height: fb.height(),
+            refresh_rate: 60,
+            pixel_format: fb.format(),
+            preferred: true,
+        };
+        Some(Self::Simple(SimpledrmBackend::new(mode)))
+    }
+}
+
+impl DisplayController for ActiveBackend {
+    fn name(&self) -> &'static str {
+        match self {
+            Self::Simple(backend) => backend.name(),
+            Self::Bochs(backend) => backend.name(),
+        }
+    }
+
+    fn modes(&self) -> &[DisplayMode] {
+        match self {
+            Self::Simple(backend) => backend.modes(),
+            Self::Bochs(backend) => backend.modes(),
+        }
+    }
+
+    fn vram_size(&self) -> u64 {
+        match self {
+            Self::Simple(backend) => backend.vram_size(),
+            Self::Bochs(backend) => backend.vram_size(),
+        }
+    }
+
+    fn allocate_vram(&self, size: u64, align: u64) -> Option<VramRegion> {
+        match self {
+            Self::Simple(backend) => backend.allocate_vram(size, align),
+            Self::Bochs(backend) => backend.allocate_vram(size, align),
+        }
+    }
+
+    fn gui_owner(&self) -> Option<u64> {
+        match self {
+            Self::Simple(backend) => backend.gui_owner(),
+            Self::Bochs(backend) => backend.gui_owner(),
+        }
+    }
+
+    fn claim_gui(&self, cookie: u64) -> bool {
+        match self {
+            Self::Simple(backend) => backend.claim_gui(cookie),
+            Self::Bochs(backend) => backend.claim_gui(cookie),
+        }
+    }
+
+    fn release_gui(&self, cookie: u64) -> bool {
+        match self {
+            Self::Simple(backend) => backend.release_gui(cookie),
+            Self::Bochs(backend) => backend.release_gui(cookie),
+        }
+    }
+
+    fn prepare_frame(&self, object: &DumbObject, mode: DisplayMode) -> Option<PreparedFrame> {
+        match self {
+            Self::Simple(backend) => backend.prepare_frame(object, mode),
+            Self::Bochs(backend) => backend.prepare_frame(object, mode),
+        }
+    }
+
+    fn present(
+        &self,
+        cookie: u64,
+        mode: DisplayMode,
+        frame: &PreparedFrame,
+        action: PresentAction,
+    ) -> bool {
+        match self {
+            Self::Simple(backend) => backend.present(cookie, mode, frame, action),
+            Self::Bochs(backend) => backend.present(cookie, mode, frame, action),
+        }
+    }
+
+    fn current_vblank(&self) -> Option<u32> {
+        match self {
+            Self::Simple(backend) => backend.current_vblank(),
+            Self::Bochs(backend) => backend.current_vblank(),
+        }
+    }
+
+    fn wait_vblank(&self) -> Option<u32> {
+        match self {
+            Self::Simple(backend) => backend.wait_vblank(),
+            Self::Bochs(backend) => backend.wait_vblank(),
+        }
+    }
+
+    fn timestamp(&self) -> (u32, u32) {
+        match self {
+            Self::Simple(backend) => backend.timestamp(),
+            Self::Bochs(backend) => backend.timestamp(),
+        }
+    }
+}
+
+/// 当前单调时间戳 `(tv_sec, tv_usec)`（源自内核 uptime）.
+fn current_timestamp() -> (u32, u32) {
+    let secs = crate::privileged::timer::get_uptime_s();
+    let ms = crate::privileged::timer::get_uptime_ms() % 1000;
+    let sec_u32 = u32::try_from(secs.min(u64::from(u32::MAX))).unwrap_or(u32::MAX);
+    let usec_u32 = u32::try_from(ms.saturating_mul(1000)).unwrap_or(0);
+    (sec_u32, usec_u32)
 }
 
 /// 像素格式对应每像素位数（内部格式映射用）.
@@ -292,5 +542,35 @@ pub(crate) fn legacy_fourcc_candidates(bpp: u32, depth: u32) -> &'static [u32] {
             DRM_FORMAT_BGRX8888,
         ],
         _ => &[],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{BochsVramPool, VramFreePool};
+
+    #[test]
+    fn vram_pool_first_fit_reuse_and_exhaustion() {
+        let pool = BochsVramPool::new(10_000);
+        let a = pool.allocate(3_000, 64).expect("a");
+        let b = pool.allocate(3_000, 64).expect("b");
+        let c = pool.allocate(3_984, 64).expect("c");
+        assert_eq!((a, b, c), (0, 3_008, 6_016));
+        assert_eq!(pool.allocate(16, 64), None);
+        // 释放中间区块后 first-fit 应复用该空洞.
+        pool.free(b, 3_000);
+        let d = pool.allocate(2_000, 64).expect("d");
+        assert_eq!(d, 3_008);
+        // 空洞剩余 1008 字节; 对齐到 64 后仅能容纳 960 字节.
+        assert_eq!(pool.allocate(961, 64), None);
+        let e = pool.allocate(960, 64).expect("e");
+        assert_eq!(e, 5_056);
+        pool.free(a, 3_000);
+        pool.free(d, 2_000);
+        pool.free(e, 960);
+        pool.free(c, 3_984);
+        assert_eq!(pool.allocate(5_000, 64), Some(0));
+        assert_eq!(pool.allocate(1_000, 64), Some(5_056));
+        assert_eq!(pool.allocate(1, 1), Some(5_000));
     }
 }

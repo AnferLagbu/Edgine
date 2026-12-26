@@ -123,7 +123,7 @@
     2. Bochs 后端：privileged 层提供 DISPI MMIO/PIO 与 VGA 寄存器访问；支持至少 `800x600x32`、`1024x768x32`、`1280x720x32` 的模式设置；dumb buffer 从 VRAM 分配（QEMU `-vga std` 的 16 MiB VRAM 足够双缓冲），`ADDFB2` 校验 pitch/尺寸/格式，通过设置 `VIRT_WIDTH`/`VIRT_HEIGHT`/`X_OFFSET`/`Y_OFFSET` 实现硬件 page flip；`WAIT_VBLANK` 与 `PAGE_FLIP` 向 card fd 投递 DRM vblank/page-flip completion event，vblank 用 VGA 输入状态寄存器轮询或后端可用寄存器实现并返回递增计数。
     3. 后端选择：x86_64 在 QEMU `-vga std`（PCI `0x1234:0x1111`）识别到 Bochs 兼容设备时注册 KMS 后端；否则回落到 simpledrm 固定模式后端；aarch64 首轮继续 simpledrm。真实 AMD 硬件不参与本轮。
     4. 所有权与 VT：KMS 后端沿用 GFX-2 的 DRM master 语义；只有当前 master 能 modeset/page flip，buffer/fb 必须属于同一 DRM file；VT 切换撤销 master 并挂起 GUI，切回后重新 `SET_MASTER`；所有模式/缓冲变更在锁序上位于 console → display 之后，不引入反向边。
-  - 状态：[]
+  - 状态：[X]
   - 详情：验收 = QEMU x86_64 `-vga std` 下探针通过 DRM legacy ioctl 切换两种模式、创建两块 VRAM dumb buffer 与 fb、交替 `PAGE_FLIP`、读取 completion event 并连续 `WAIT_VBLANK` 计数递增、退出后 VT 控制台恢复；QEMU `screendump` 或像素读回验证双缓冲内容；负控制覆盖不支持的模式、超出 VRAM、非 master flip、flip 已销毁 framebuffer、非法 ADDFB2 参数。既有非图形启动腿与 VT 腿保持通过。
 
 - **GFX-4：共享缓冲与 fd 传递**

@@ -84,7 +84,9 @@
   DRM_CARD（DRM 卡状态机；持锁期间不取其它锁，用户拷贝、后端 prepare/present
   与唤醒均在锁外完成）,
   DRM_PRESENT（DRM 呈现串行令牌，串行化主控权切换/CRTC 提交/页翻转与 GUI owner
-  认领释放；同层固定序 DRM_PRESENT → DRM_CARD，不反向取 GFX_CONSOLE 或 GLOBAL_FRAMEBUFFER）
+  认领释放；同层固定序 DRM_PRESENT → DRM_CARD，不反向取 GFX_CONSOLE 或 GLOBAL_FRAMEBUFFER）,
+  BOCHS_VRAM_POOL.state（Bochs KMS 的 VRAM first-fit 分配池，独立叶锁；只在 DRM_CARD
+  锁外分配/归还，不嵌套其它锁）
 
 层级 14: Block Device Registry（块设备注册表）
   NVME_CONTROLLERS, AHCI_CONTROLLERS, ATA_CONTROLLERS, HOTPLUG_MANAGER,

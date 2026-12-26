@@ -25,7 +25,7 @@ pub const DRM_IOCTL_GET_CAP: u32 = 0xc010_640c;
 pub const DRM_IOCTL_SET_MASTER: u32 = 0x0000_641e;
 /// `DRM_IOCTL_DROP_MASTER` — 释放 DRM master.
 pub const DRM_IOCTL_DROP_MASTER: u32 = 0x0000_641f;
-/// `DRM_IOCTL_WAIT_VBLANK` — 等待垂直消隐（本后端不支持）.
+/// `DRM_IOCTL_WAIT_VBLANK` — 等待垂直消隐（Bochs KMS 支持；simpledrm 返回参数错误）.
 pub const DRM_IOCTL_WAIT_VBLANK: u32 = 0xc018_643a;
 /// `DRM_IOCTL_MODE_GETRESOURCES` — 查询 CRTC/连接器/编码器/FB 资源.
 pub const DRM_IOCTL_MODE_GETRESOURCES: u32 = 0xc040_64a0;

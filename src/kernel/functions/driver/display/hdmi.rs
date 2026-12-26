@@ -1017,7 +1017,7 @@ impl HdmiController {
             if let Some(ref edid) = self.edid
                 && let Some((width, height)) = edid.preferred_resolution()
             {
-                for mode in STANDARD_VIDEO_MODES {
+                for mode in Self::get_supported_modes() {
                     if mode.width == width && mode.height == height {
                         self.set_video_mode(*mode)?;
                         break;

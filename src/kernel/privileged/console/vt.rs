@@ -554,6 +554,13 @@ fn activate(target: u8) -> bool {
     let Some(fb) = guard.as_mut() else {
         return false;
     };
+    // Bochs KMS 仍停在上一个 GUI 的 32bpp 模式时, 先恢复启动阶段保存的
+    // DISPI 模式再让文本控制台重绘, 否则控制台几何/像素格式与扫描输出不符.
+    if crate::privileged::driver::display::bochs::is_active()
+        && !crate::privileged::driver::display::bochs::restore_boot_mode()
+    {
+        return false;
+    }
     {
         let Some((old_console, new_console)) = table.pair_mut(old, target) else {
             return false;

@@ -777,18 +777,14 @@ fn evdev_probe(enabled: bool) {
     }
 }
 
-/// GFX-2: 按扫描输出布局生成纯色像素字节 (返回 `(字节, 每像素字节数)`).
-fn drm_solid_pixel(bpp: u32, fourcc: u32, red: bool) -> ([u8; 4], usize) {
+/// GFX-2/3: 按扫描输出布局生成纯色像素字节 (返回 `(字节, 每像素字节数)`).
+fn drm_solid_pixel(bpp: u32, fourcc: u32, rgb: (u8, u8, u8)) -> ([u8; 4], usize) {
     use userlib::sys::drm::{
         DRM_FORMAT_ABGR8888, DRM_FORMAT_ARGB8888, DRM_FORMAT_BGR888, DRM_FORMAT_BGRA8888,
         DRM_FORMAT_BGRX8888, DRM_FORMAT_RGB565, DRM_FORMAT_RGB888, DRM_FORMAT_RGBA8888,
         DRM_FORMAT_RGBX8888, DRM_FORMAT_XBGR8888, DRM_FORMAT_XRGB8888,
     };
-    let (r, g, b) = if red {
-        (0xFFu8, 0u8, 0u8)
-    } else {
-        (0u8, 0xFFu8, 0u8)
-    };
+    let (r, g, b) = rgb;
     match (bpp, fourcc) {
         (16, DRM_FORMAT_RGB565) => {
             let v = (u16::from(r >> 3) << 11) | (u16::from(g >> 2) << 5) | u16::from(b >> 3);
@@ -1158,8 +1154,8 @@ fn drm_check_resources(fd: i32) -> Result<(), ()> {
     Ok(())
 }
 
-/// GFX-2: 唯一编码器与连接器基本字段查询.
-fn drm_check_encoder_connector(fd: i32) -> Result<(), ()> {
+/// GFX-2/3: 唯一编码器与连接器基本字段查询, 返回连接器报告的模式数.
+fn drm_check_encoder_connector(fd: i32) -> Result<u32, ()> {
     use userlib::sys::drm::{
         DRM_IOCTL_MODE_GETCONNECTOR, DRM_IOCTL_MODE_GETENCODER, DrmModeGetConnector,
         DrmModeGetEncoder,
@@ -1196,27 +1192,29 @@ fn drm_check_encoder_connector(fd: i32) -> Result<(), ()> {
         "connector"
     );
     drm_need!(
-        conn.count_modes == 1
+        (conn.count_modes == 1 || conn.count_modes == 3)
             && conn.count_encoders == 1
             && conn.connection == 1
             && conn.encoder_id == 1
             && conn.connector_type == 15,
         "connector_fields"
     );
-    Ok(())
+    Ok(conn.count_modes)
 }
 
-/// GFX-2: 查询连接器唯一模式 (宽高与模式信息).
-fn drm_query_mode(fd: i32) -> Result<userlib::sys::drm::DrmModeModeinfo, ()> {
-    use userlib::sys::drm::{DRM_IOCTL_MODE_GETCONNECTOR, DrmModeGetConnector, DrmModeModeinfo};
+/// GFX-2/3: 查询连接器全部受支持模式 (最多 4 项), 校验首选标记唯一.
+fn drm_query_modes(fd: i32) -> Result<([userlib::sys::drm::DrmModeModeinfo; 4], usize), ()> {
+    use userlib::sys::drm::{
+        DRM_IOCTL_MODE_GETCONNECTOR, DRM_MODE_TYPE_PREFERRED, DrmModeGetConnector, DrmModeModeinfo,
+    };
     use userlib::sys::ioctl;
-    let mut mode = DrmModeModeinfo::default();
+    let mut modes = [DrmModeModeinfo::default(); 4];
     let mut conn_enc = [0u32; 1];
     let mut conn = DrmModeGetConnector {
         connector_id: 1,
-        modes_ptr: (&raw mut mode) as u64,
+        modes_ptr: modes.as_mut_ptr() as u64,
         encoders_ptr: conn_enc.as_mut_ptr() as u64,
-        count_modes: 1,
+        count_modes: 4,
         count_encoders: 1,
         ..DrmModeGetConnector::default()
     };
@@ -1227,13 +1225,421 @@ fn drm_query_mode(fd: i32) -> Result<userlib::sys::drm::DrmModeModeinfo, ()> {
             (&raw mut conn).cast::<u8>() as u64
         ),
         0,
-        "connector_mode"
+        "connector_modes"
+    );
+    let mode_count = usize::try_from(conn.count_modes).unwrap_or(0);
+    drm_need!(
+        (mode_count == 1 || mode_count == 3) && conn_enc[0] == 1,
+        "connector_modes_count"
+    );
+    let mut preferred = 0usize;
+    for mode in &modes[..mode_count] {
+        drm_need!(mode.hdisplay > 0 && mode.vdisplay > 0, "mode_fields");
+        if (mode.mode_type & DRM_MODE_TYPE_PREFERRED) != 0 {
+            preferred += 1;
+        }
+    }
+    drm_need!(
+        preferred == 1 && (modes[0].mode_type & DRM_MODE_TYPE_PREFERRED) != 0,
+        "mode_preferred"
+    );
+    Ok((modes, mode_count))
+}
+
+/// GFX-3: 以指定模式 `SETCRTC` 并回读校验 CRTC 状态.
+fn drm_setcrtc_mode(
+    fd: i32,
+    fb_id: u32,
+    mode: userlib::sys::drm::DrmModeModeinfo,
+    step: &str,
+) -> Result<(), ()> {
+    use userlib::sys::drm::{DRM_IOCTL_MODE_GETCRTC, DRM_IOCTL_MODE_SETCRTC, DrmModeCrtc};
+    use userlib::sys::ioctl;
+    let mut conn_id = [1u32; 1];
+    let mut sc = DrmModeCrtc {
+        set_connectors_ptr: conn_id.as_mut_ptr() as u64,
+        count_connectors: 1,
+        crtc_id: 1,
+        fb_id,
+        mode_valid: 1,
+        mode,
+        ..DrmModeCrtc::default()
+    };
+    let rc = ioctl(
+        fd,
+        u64::from(DRM_IOCTL_MODE_SETCRTC),
+        (&raw mut sc).cast::<u8>() as u64,
+    );
+    if rc != 0 {
+        line(|w| {
+            w.s("[DRM] FAIL step=").s(step).s(" rc=").d(i64::from(rc));
+        });
+        return Err(());
+    }
+    let mut got = DrmModeCrtc {
+        crtc_id: 1,
+        ..DrmModeCrtc::default()
+    };
+    drm_rc_eq!(
+        ioctl(
+            fd,
+            u64::from(DRM_IOCTL_MODE_GETCRTC),
+            (&raw mut got).cast::<u8>() as u64
+        ),
+        0,
+        "getcrtc_after_setcrtc"
     );
     drm_need!(
-        mode.hdisplay > 0 && mode.vdisplay > 0 && conn_enc[0] == 1,
-        "connector_mode_fields"
+        got.fb_id == fb_id
+            && got.mode_valid == 1
+            && got.mode.hdisplay == mode.hdisplay
+            && got.mode.vdisplay == mode.vdisplay,
+        step
     );
-    Ok(mode)
+    Ok(())
+}
+
+/// GFX-3: 以特定 fourcc 或候选列表创建指定模式的 dumb+fb 并填充纯色.
+fn drm_create_kms_frame(
+    fd: i32,
+    mode: userlib::sys::drm::DrmModeModeinfo,
+    fourcc: Option<u32>,
+    rgb: (u8, u8, u8),
+) -> Result<(u32, u32, u32), ()> {
+    use userlib::sys::drm::{DRM_IOCTL_MODE_ADDFB2, DrmModeFbCmd2};
+    use userlib::sys::ioctl;
+    let width = u32::from(mode.hdisplay);
+    let height = u32::from(mode.vdisplay);
+    let Some((handle, pitch, size)) = drm_make_dumb(fd, width, height, 32, "kms_dumb") else {
+        return Err(());
+    };
+    let aligned = size.div_ceil(4096) * 4096;
+    let Some((addr, _)) = drm_map_dumb(fd, handle, aligned, "kms_map") else {
+        return Err(());
+    };
+    let (fb_id, chosen) = if let Some(want) = fourcc {
+        let mut cmd = DrmModeFbCmd2 {
+            width,
+            height,
+            pixel_format: want,
+            handles: [handle, 0, 0, 0],
+            pitches: [pitch, 0, 0, 0],
+            ..DrmModeFbCmd2::default()
+        };
+        drm_rc_eq!(
+            ioctl(
+                fd,
+                u64::from(DRM_IOCTL_MODE_ADDFB2),
+                (&raw mut cmd).cast::<u8>() as u64
+            ),
+            0,
+            "kms_addfb2_exact"
+        );
+        drm_need!(cmd.fb_id != 0, "kms_addfb2_exact_id");
+        (cmd.fb_id, want)
+    } else {
+        let Some(found) = drm_addfb2_any(fd, width, height, 32, handle, pitch) else {
+            line(|w| {
+                w.s("[DRM] FAIL step=kms_addfb2_any");
+            });
+            return Err(());
+        };
+        found
+    };
+    let (pixel, pixlen) = drm_solid_pixel(32, chosen, rgb);
+    drm_need!(pixlen == 4, "kms_pixel_layout");
+    drm_fill(addr, width, height, pitch, pixel, pixlen);
+    Ok((handle, fb_id, chosen))
+}
+
+/// GFX-3: 等待一帧 `PAGE_FLIP` completion 事件 (复用统一事件字段校验).
+fn drm_pageflip_wait(fd: i32, fb_id: u32, user_data: u64, step: &str) -> Result<(), ()> {
+    use userlib::sys::drm::{
+        DRM_IOCTL_MODE_PAGE_FLIP, DRM_MODE_PAGE_FLIP_EVENT, DrmModeCrtcPageFlip,
+    };
+    use userlib::sys::ioctl;
+    let mut pf = DrmModeCrtcPageFlip {
+        crtc_id: 1,
+        fb_id,
+        flags: DRM_MODE_PAGE_FLIP_EVENT,
+        reserved: 0,
+        user_data,
+    };
+    let rc = ioctl(
+        fd,
+        u64::from(DRM_IOCTL_MODE_PAGE_FLIP),
+        (&raw mut pf).cast::<u8>() as u64,
+    );
+    if rc != 0 {
+        line(|w| {
+            w.s("[DRM] FAIL step=").s(step).s(" rc=").d(i64::from(rc));
+        });
+        return Err(());
+    }
+    drm_wait_flip_event(fd, user_data)
+}
+
+/// GFX-3: Bochs KMS 的 `WAIT_VBLANK` — 相对/绝对序列递增与 EVENT 事件投递.
+fn drm_check_vblank(fd: i32) -> Result<(), ()> {
+    use userlib::sys::drm::{DRM_IOCTL_WAIT_VBLANK, DRM_VBLANK_RELATIVE, DrmWaitVblank};
+    use userlib::sys::ioctl;
+    let mut rel1 = DrmWaitVblank {
+        type_: DRM_VBLANK_RELATIVE,
+        sequence: 1,
+        ..DrmWaitVblank::default()
+    };
+    drm_rc_eq!(
+        ioctl(
+            fd,
+            u64::from(DRM_IOCTL_WAIT_VBLANK),
+            (&raw mut rel1).cast::<u8>() as u64
+        ),
+        0,
+        "vblank_rel1"
+    );
+    drm_need!(
+        rel1.type_ == DRM_VBLANK_RELATIVE && rel1.sequence > 0,
+        "vblank_rel1_fields"
+    );
+    let seq1 = rel1.sequence;
+    let mut rel2 = DrmWaitVblank {
+        type_: DRM_VBLANK_RELATIVE,
+        sequence: 1,
+        ..DrmWaitVblank::default()
+    };
+    drm_rc_eq!(
+        ioctl(
+            fd,
+            u64::from(DRM_IOCTL_WAIT_VBLANK),
+            (&raw mut rel2).cast::<u8>() as u64
+        ),
+        0,
+        "vblank_rel2"
+    );
+    drm_need!(rel2.sequence > seq1, "vblank_sequence_increases");
+    let seq2 = rel2.sequence;
+
+    let mut abs = DrmWaitVblank {
+        type_: 0,
+        sequence: seq2.saturating_add(1),
+        ..DrmWaitVblank::default()
+    };
+    drm_rc_eq!(
+        ioctl(
+            fd,
+            u64::from(DRM_IOCTL_WAIT_VBLANK),
+            (&raw mut abs).cast::<u8>() as u64
+        ),
+        0,
+        "vblank_abs"
+    );
+    drm_need!(abs.sequence > seq2, "vblank_abs_sequence");
+    let seq_abs = abs.sequence;
+
+    drm_check_vblank_event(fd, seq_abs)
+}
+
+/// GFX-3: 校验 `WAIT_VBLANK | DRM_VBLANK_EVENT` 排队的事件字段与读取路径.
+fn drm_check_vblank_event(fd: i32, after_sequence: u32) -> Result<(), ()> {
+    use userlib::sys::drm::{
+        DRM_EVENT_VBLANK, DRM_IOCTL_WAIT_VBLANK, DRM_VBLANK_EVENT, DRM_VBLANK_RELATIVE,
+        DrmWaitVblank,
+    };
+    use userlib::sys::ioctl;
+    let user_data: u64 = 0xA1B2_C3D4_E5F6_0718;
+    let mut ev_req = DrmWaitVblank {
+        type_: DRM_VBLANK_RELATIVE | DRM_VBLANK_EVENT,
+        sequence: 1,
+        arg0: user_data,
+        arg1: 0,
+    };
+    drm_rc_eq!(
+        ioctl(
+            fd,
+            u64::from(DRM_IOCTL_WAIT_VBLANK),
+            (&raw mut ev_req).cast::<u8>() as u64
+        ),
+        0,
+        "vblank_event"
+    );
+    drm_need!(ev_req.sequence > after_sequence, "vblank_event_sequence");
+    let mut pollfd = [PollFd {
+        fd,
+        events: POLLIN,
+        revents: 0,
+    }];
+    let pr = poll(&mut pollfd, 0);
+    drm_need!(
+        pr >= 1 && (pollfd[0].revents & POLLIN) != 0,
+        "vblank_event_poll"
+    );
+    let mut evbuf = [0u8; 32];
+    let ev_len = fs_read(fd, &mut evbuf);
+    drm_need!(ev_len == 32, "vblank_event_read");
+    let ev_type = u32::from_le_bytes([evbuf[0], evbuf[1], evbuf[2], evbuf[3]]);
+    let ev_size = u32::from_le_bytes([evbuf[4], evbuf[5], evbuf[6], evbuf[7]]);
+    let ev_ud = u64::from_le_bytes([
+        evbuf[8], evbuf[9], evbuf[10], evbuf[11], evbuf[12], evbuf[13], evbuf[14], evbuf[15],
+    ]);
+    let event_sequence = u32::from_le_bytes([evbuf[24], evbuf[25], evbuf[26], evbuf[27]]);
+    let ev_crtc = u32::from_le_bytes([evbuf[28], evbuf[29], evbuf[30], evbuf[31]]);
+    drm_need!(
+        ev_type == DRM_EVENT_VBLANK
+            && ev_size == 32
+            && ev_ud == user_data
+            && event_sequence == ev_req.sequence
+            && ev_crtc == 1,
+        "vblank_event_fields"
+    );
+    Ok(())
+}
+
+/// GFX-3: VRAM 回收与耗尽负控制 — 1280x720 临时块销毁后可复用, 再申请一块后
+/// 下一次 `CREATE_DUMB` 返回 `-ENOMEM`.
+fn drm_check_vram_reuse(fd: i32, bpp: u32) -> Result<(), ()> {
+    use userlib::sys::drm::{DRM_IOCTL_MODE_CREATE_DUMB, DrmModeCreateDumb};
+    use userlib::sys::ioctl;
+    let Some((h_tmp, _, _)) = drm_make_dumb(fd, 1280, 720, bpp, "kms_vram_tmp") else {
+        return Err(());
+    };
+    drm_rc_eq!(drm_destroy_dumb(fd, h_tmp), 0, "kms_destroy_vram_tmp");
+    let Some((h_fit, _, _)) = drm_make_dumb(fd, 1280, 720, bpp, "kms_vram_fit") else {
+        return Err(());
+    };
+    let mut over = DrmModeCreateDumb {
+        width: 1280,
+        height: 720,
+        bpp,
+        ..DrmModeCreateDumb::default()
+    };
+    drm_rc_eq!(
+        ioctl(
+            fd,
+            u64::from(DRM_IOCTL_MODE_CREATE_DUMB),
+            (&raw mut over).cast::<u8>() as u64
+        ),
+        -12,
+        "kms_vram_exhausted"
+    );
+    drm_rc_eq!(drm_destroy_dumb(fd, h_fit), 0, "kms_destroy_vram_fit");
+    Ok(())
+}
+
+/// GFX-3: Bochs KMS 专属验收 — 三模式枚举、非法模式、vblank、双模式翻页、
+/// VRAM 回收/耗尽与切回首选模式.
+fn drm_kms_extra(
+    fd: i32,
+    modes: &[userlib::sys::drm::DrmModeModeinfo; 4],
+    mode_count: usize,
+    bpp: u32,
+    fb_b: u32,
+) -> Result<(), ()> {
+    use userlib::sys::drm::{DRM_IOCTL_MODE_GETCRTC, DRM_IOCTL_MODE_SETCRTC, DrmModeCrtc};
+    use userlib::sys::ioctl;
+    drm_need!(
+        mode_count == 3
+            && modes[0].hdisplay == 800
+            && modes[0].vdisplay == 600
+            && modes[1].hdisplay == 1024
+            && modes[1].vdisplay == 768
+            && modes[2].hdisplay == 1280
+            && modes[2].vdisplay == 720
+            && modes[0].vrefresh == 60
+            && modes[1].vrefresh == 60
+            && modes[2].vrefresh == 60,
+        "kms_mode_list"
+    );
+    println("[DRM] KMS modes=3 preferred=800x600");
+
+    // 不支持的模式必须在 SETCRTC 被拒, 且不改写当前 CRTC.
+    let mut bad_mode = modes[0];
+    bad_mode.hdisplay = 640;
+    bad_mode.vdisplay = 480;
+    let mut conn_id = [1u32; 1];
+    let mut sc_bad = DrmModeCrtc {
+        set_connectors_ptr: conn_id.as_mut_ptr() as u64,
+        count_connectors: 1,
+        crtc_id: 1,
+        fb_id: fb_b,
+        mode_valid: 1,
+        mode: bad_mode,
+        ..DrmModeCrtc::default()
+    };
+    drm_rc_eq!(
+        ioctl(
+            fd,
+            u64::from(DRM_IOCTL_MODE_SETCRTC),
+            (&raw mut sc_bad).cast::<u8>() as u64
+        ),
+        -22,
+        "kms_unsupported_mode"
+    );
+    let mut got = DrmModeCrtc {
+        crtc_id: 1,
+        ..DrmModeCrtc::default()
+    };
+    drm_rc_eq!(
+        ioctl(
+            fd,
+            u64::from(DRM_IOCTL_MODE_GETCRTC),
+            (&raw mut got).cast::<u8>() as u64
+        ),
+        0,
+        "kms_getcrtc_after_bad_mode"
+    );
+    drm_need!(
+        got.fb_id == fb_b && got.mode.hdisplay == 800,
+        "kms_bad_mode_preserves_crtc"
+    );
+
+    drm_check_vblank(fd)?;
+
+    // 模式二 1024x768: 蓝帧 SETCRTC → 黄帧 PAGE_FLIP+event → 截图.
+    let (_, fb_mode2_blue, fourcc_m2) = drm_create_kms_frame(fd, modes[1], None, (0, 0, 255))?;
+    drm_setcrtc_mode(fd, fb_mode2_blue, modes[1], "kms_setcrtc_mode2")?;
+    println("[DRM] kms-mode2-a-ready");
+    delay_ms(900);
+    delay_ms(900);
+    let (_, fb_mode2_yellow, _) =
+        drm_create_kms_frame(fd, modes[1], Some(fourcc_m2), (255, 255, 0))?;
+    drm_pageflip_wait(
+        fd,
+        fb_mode2_yellow,
+        0x3344_5566_7788_99AA,
+        "kms_pageflip_mode2",
+    )?;
+    println("[DRM] kms-mode2-b-ready");
+    delay_ms(900);
+    delay_ms(900);
+    let mut got_m2 = DrmModeCrtc {
+        crtc_id: 1,
+        ..DrmModeCrtc::default()
+    };
+    drm_rc_eq!(
+        ioctl(
+            fd,
+            u64::from(DRM_IOCTL_MODE_GETCRTC),
+            (&raw mut got_m2).cast::<u8>() as u64
+        ),
+        0,
+        "kms_getcrtc_mode2"
+    );
+    drm_need!(
+        got_m2.fb_id == fb_mode2_yellow
+            && got_m2.mode_valid == 1
+            && got_m2.mode.hdisplay == 1024
+            && got_m2.mode.vdisplay == 768,
+        "kms_crtc_mode2"
+    );
+
+    drm_check_vram_reuse(fd, bpp)?;
+
+    // 切回 800x600 绿帧: 验证再次 modeset 与页缓冲切换回落.
+    drm_setcrtc_mode(fd, fb_b, modes[0], "kms_switch_back")?;
+    println("[DRM] kms-back-ready");
+    delay_ms(900);
+    delay_ms(900);
+    Ok(())
 }
 
 /// GFX-2: `GETCRTC` 初始状态与连接器回写查询.
@@ -1450,7 +1856,7 @@ fn drm_create_frame_a(
         return Err(());
     };
     drm_need!(chosen_fourcc != 0, "addfb2_a_format");
-    let (red_px, pixlen) = drm_solid_pixel(bpp, chosen_fourcc, true);
+    let (red_px, pixlen) = drm_solid_pixel(bpp, chosen_fourcc, (0xFF, 0, 0));
     drm_need!(pixlen != 0, "pixel_layout_a");
     drm_fill(addr_a, width, height, pitch_a, red_px, pixlen);
     Ok((handle_a, pitch_a, fb_a, chosen_fourcc))
@@ -1473,8 +1879,8 @@ fn drm_create_frame_b(
     let Some((addr_b, _)) = drm_map_dumb(fd, handle_b, aligned_b, "map_b") else {
         return Err(());
     };
-    let (green_px, pixlen_b) = drm_solid_pixel(bpp, fourcc, false);
-    let (_, pixlen_a) = drm_solid_pixel(bpp, fourcc, true);
+    let (green_px, pixlen_b) = drm_solid_pixel(bpp, fourcc, (0, 0xFF, 0));
+    let (_, pixlen_a) = drm_solid_pixel(bpp, fourcc, (0xFF, 0, 0));
     drm_need!(pixlen_b == pixlen_a, "pixel_layout_b");
     drm_fill(addr_b, width, height, pitch_b, green_px, pixlen_b);
     let legacy_depth = if bpp == 32 { 24 } else { bpp };
@@ -1562,13 +1968,13 @@ fn drm_wait_flip_event(fd: i32, user_data: u64) -> Result<(), ()> {
     let ev_ud = u64::from_le_bytes([
         evbuf[8], evbuf[9], evbuf[10], evbuf[11], evbuf[12], evbuf[13], evbuf[14], evbuf[15],
     ]);
-    let ev_seq = u32::from_le_bytes([evbuf[24], evbuf[25], evbuf[26], evbuf[27]]);
+    let event_sequence = u32::from_le_bytes([evbuf[24], evbuf[25], evbuf[26], evbuf[27]]);
     let ev_crtc = u32::from_le_bytes([evbuf[28], evbuf[29], evbuf[30], evbuf[31]]);
     drm_need!(
         ev_type == DRM_EVENT_FLIP_COMPLETE
             && ev_size == 32
             && ev_ud == user_data
-            && ev_seq > 0
+            && event_sequence > 0
             && ev_crtc == 1,
         "event_fields"
     );
@@ -1620,25 +2026,67 @@ fn drm_pageflip_b(fd: i32, fb_b: u32) -> Result<(), ()> {
     Ok(())
 }
 
-/// GFX-2: 负控制之一 — 短读、`WAIT_VBLANK`、未知 ioctl 与非法 flip 标志.
-fn drm_check_negative_basic(fd: i32, fb_b: u32) -> Result<(), ()> {
+/// GFX-2/3: 负控制之一 — 短读、`WAIT_VBLANK` 非法请求、未知 ioctl 与非法 flip 标志.
+fn drm_check_negative_basic(fd: i32, fb_b: u32, kms: bool) -> Result<(), ()> {
     use userlib::sys::drm::{
         DRM_IOCTL_MODE_PAGE_FLIP, DRM_IOCTL_WAIT_VBLANK, DRM_MODE_PAGE_FLIP_ASYNC,
-        DRM_MODE_PAGE_FLIP_EVENT, DrmModeCrtcPageFlip, DrmWaitVblank,
+        DRM_MODE_PAGE_FLIP_EVENT, DRM_VBLANK_RELATIVE, DrmModeCrtcPageFlip, DrmWaitVblank,
     };
     use userlib::sys::ioctl;
     let mut short = [0u8; 8];
     drm_rc_eq!(fs_read(fd, &mut short), -22, "read_short");
-    let mut wv = DrmWaitVblank::default();
-    drm_rc_eq!(
-        ioctl(
-            fd,
-            u64::from(DRM_IOCTL_WAIT_VBLANK),
-            (&raw mut wv).cast::<u8>() as u64
-        ),
-        -22,
-        "wait_vblank_unsupported"
-    );
+    if kms {
+        // 非法标志位 / 绝对 sequence==0 / 超过单次等待上限均拒绝.
+        let mut bad_flags = DrmWaitVblank {
+            type_: 0x2,
+            sequence: 1,
+            ..DrmWaitVblank::default()
+        };
+        drm_rc_eq!(
+            ioctl(
+                fd,
+                u64::from(DRM_IOCTL_WAIT_VBLANK),
+                (&raw mut bad_flags).cast::<u8>() as u64
+            ),
+            -22,
+            "vblank_bad_flags"
+        );
+        let mut abs_zero = DrmWaitVblank::default();
+        drm_rc_eq!(
+            ioctl(
+                fd,
+                u64::from(DRM_IOCTL_WAIT_VBLANK),
+                (&raw mut abs_zero).cast::<u8>() as u64
+            ),
+            -22,
+            "vblank_abs_zero"
+        );
+        let mut too_many = DrmWaitVblank {
+            type_: DRM_VBLANK_RELATIVE,
+            sequence: 1001,
+            ..DrmWaitVblank::default()
+        };
+        drm_rc_eq!(
+            ioctl(
+                fd,
+                u64::from(DRM_IOCTL_WAIT_VBLANK),
+                (&raw mut too_many).cast::<u8>() as u64
+            ),
+            -22,
+            "vblank_too_many"
+        );
+    } else {
+        let mut wv = DrmWaitVblank::default();
+        drm_rc_eq!(
+            ioctl(
+                fd,
+                u64::from(DRM_IOCTL_WAIT_VBLANK),
+                (&raw mut wv).cast::<u8>() as u64
+            ),
+            -22,
+            "wait_vblank_unsupported"
+        );
+    }
     // type='d' (bits 8..15 = 0x64) 的未知 DRM ioctl 必须回落 ENOTTY.
     drm_rc_eq!(ioctl(fd, 0x0000_64ff, 0), -25, "unknown_ioctl");
     let mut pf_async = DrmModeCrtcPageFlip {
@@ -1888,16 +2336,25 @@ fn drm_drop_and_auto_release(fd: i32) -> Result<(), ()> {
     Ok(())
 }
 
-/// GFX-2 探针主流程: 依次执行各段校验, 任一步失败即打印 `[DRM] FAIL step=...`.
+/// GFX-2/3 探针主流程: 依次执行各段校验, 任一步失败即打印 `[DRM] FAIL step=...`.
 fn drm_probe_inner() -> Result<(), ()> {
     let fd = drm_open_card()?;
     drm_check_version(fd)?;
     let bpp = drm_check_caps(fd)?;
     drm_check_resources(fd)?;
-    drm_check_encoder_connector(fd)?;
-    let mode = drm_query_mode(fd)?;
+    let reported_modes = drm_check_encoder_connector(fd)?;
+    let (modes, mode_count) = drm_query_modes(fd)?;
+    drm_need!(
+        usize::try_from(reported_modes).unwrap_or(0) == mode_count,
+        "mode_count_match"
+    );
+    let mode = modes[0];
     let width = u32::from(mode.hdisplay);
     let height = u32::from(mode.vdisplay);
+    let kms = mode_count == 3;
+    if !kms {
+        drm_need!(mode_count == 1, "mode_count_single");
+    }
     drm_check_crtc(fd, mode)?;
     drm_acquire_master(fd)?;
     drm_check_nonmaster(fd, width, height, bpp)?;
@@ -1905,14 +2362,17 @@ fn drm_probe_inner() -> Result<(), ()> {
     let (handle_b, fb_b) = drm_create_frame_b(fd, width, height, bpp, chosen_fourcc)?;
     drm_setcrtc_a(fd, fb_a, mode)?;
     drm_pageflip_b(fd, fb_b)?;
-    drm_check_negative_basic(fd, fb_b)?;
+    if kms {
+        drm_kms_extra(fd, &modes, mode_count, bpp, fb_b)?;
+    }
+    drm_check_negative_basic(fd, fb_b, kms)?;
     drm_check_negative_ids(fd, width, height, handle_a, pitch_a)?;
     drm_check_rmfb_lifecycle(fd, fb_a, fb_b, handle_a, handle_b)?;
     drm_drop_and_auto_release(fd)?;
     Ok(())
 }
 
-/// GFX-2: `/dev/dri/card0` legacy DRM/KMS 全链路探针 (双架构 simpledrm).
+/// GFX-2/3: `/dev/dri/card0` legacy DRM/KMS 全链路探针 (x86 Bochs KMS / 双架构 simpledrm).
 fn drm_probe(enabled: bool) {
     if !enabled {
         return;

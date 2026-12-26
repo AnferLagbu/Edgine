@@ -1,6 +1,6 @@
 #!/bin/bash
 # ============================================================================
-# Edgine GFX-2 DRM/KMS legacy 端到端测试 (QEMU aarch64 simpledrm)
+# Edgine GFX-2/3 DRM/KMS legacy 端到端测试 (QEMU aarch64 simpledrm 回归)
 #
 # QEMU virt 无默认显示设备; 测试用 `scripts/patch_drm_dtb.py` 给 virt DTB 注入
 # `/chosen/simple-framebuffer` 并把顶部 8 MiB RAM 从 `/memory` 切给显存

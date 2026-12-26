@@ -94,11 +94,17 @@ pub fn display_gui_release(cookie: u64) -> bool {
     if display_owner() != DisplayOwner::Gui || GUI_OWNER.load(Ordering::Acquire) != cookie {
         return false;
     }
-    let resumed = if let Some(mut guard) = crate::privileged::driver::get_framebuffer() {
-        if let Some(fb) = guard.as_mut() {
-            if let Some(console) = table.active_console() {
-                console.resume(fb);
-                true
+    let hardware_restored = !crate::privileged::driver::display::bochs::is_active()
+        || crate::privileged::driver::display::bochs::restore_boot_mode();
+    let resumed = if hardware_restored {
+        if let Some(mut guard) = crate::privileged::driver::get_framebuffer() {
+            if let Some(fb) = guard.as_mut() {
+                if let Some(console) = table.active_console() {
+                    console.resume(fb);
+                    true
+                } else {
+                    false
+                }
             } else {
                 false
             }
@@ -234,6 +240,51 @@ pub fn display_gui_present(
         }
     }
     true
+}
+
+/// 用户态最小 KMS 后端呈现一帧到 VRAM 并触发模式设置或硬件 page flip.
+///
+/// 与 [`display_gui_present`] 共享 `GFX_CONSOLE` → `GLOBAL_FRAMEBUFFER` 锁序：
+/// `dimensions` 为 `(width, height, pitch)`；仅在 GUI 令牌匹配且 active 控制台
+/// 存在时调用 [`bochs::present_kms`]，由 privileged 层做 DISPI 端口编程与显存块
+/// 搬运；任何失败都不改写硬件状态.
+///
+/// [`bochs::present_kms`]: crate::privileged::driver::display::bochs::present_kms
+#[must_use]
+pub fn display_gui_present_kms(
+    cookie: u64,
+    dimensions: (u32, u32, u32),
+    format: PixelFormat,
+    vram_offset: u64,
+    pages: &[PhysAddr],
+    modeset: bool,
+) -> bool {
+    let (width, height, pitch) = dimensions;
+    if cookie == 0 || format != PixelFormat::Argb8888 {
+        return false;
+    }
+    let mut table = GFX_CONSOLE.lock();
+    if display_owner() != DisplayOwner::Gui || GUI_OWNER.load(Ordering::Acquire) != cookie {
+        return false;
+    }
+    if table.active_console().is_none() {
+        return false;
+    }
+    let Some(mut guard) = crate::privileged::driver::get_framebuffer() else {
+        return false;
+    };
+    let Some(fb) = guard.as_mut() else {
+        return false;
+    };
+    crate::privileged::driver::display::bochs::present_kms(
+        fb,
+        width,
+        height,
+        pitch,
+        vram_offset,
+        pages,
+        modeset,
+    )
 }
 
 // B04-08 / B04-AUDIT-005 #5: 控制台实例放在 `GFX_CONSOLE` 锁里, 锁本身就是访问

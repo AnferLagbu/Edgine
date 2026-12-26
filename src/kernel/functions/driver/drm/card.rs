@@ -17,9 +17,8 @@ use edgine_abi::drm::{
     DrmModeGetEncoder, DrmModeModeinfo,
 };
 
-use super::backend::{
-    DrmBackend, DrmModeSpec, DumbObject, fourcc_bpp, fourcc_compatible, legacy_fourcc_candidates,
-};
+use super::backend::{fourcc_bpp, fourcc_compatible, legacy_fourcc_candidates};
+use crate::functions::driver::display::controller::{DisplayController, DisplayMode, DumbObject};
 use crate::functions::fs::KernelError;
 use crate::privileged::driver::PixelFormat;
 use crate::privileged::mm::{AnonShared, PAGE_SIZE};
@@ -32,6 +31,17 @@ pub(crate) const MAX_HANDLES: usize = 16;
 pub(crate) const MAX_FBS: usize = 16;
 /// 单 file 待读事件队列深度（满则丢弃新事件）.
 pub(crate) const MAX_EVENTS: usize = 8;
+/// 单卡最多暴露的模式数（与 `DrmModeGetConnector.modes_ptr` 回填上限一致）.
+pub(crate) const MAX_MODES: usize = 4;
+
+/// 未初始化模式占位（后端 `modes()` 为空时保持 fail-closed）.
+const EMPTY_MODE: DisplayMode = DisplayMode {
+    width: 0,
+    height: 0,
+    refresh_rate: 0,
+    pixel_format: PixelFormat::Rgb565,
+    preferred: false,
+};
 
 /// 单条 dumb buffer handle 记录.
 pub(crate) struct DrmHandle {
@@ -149,6 +159,7 @@ impl DrmFile {
 struct CrtcState {
     fb_id: u32,
     mode_valid: bool,
+    mode: Option<DisplayMode>,
 }
 
 /// 待提交的呈现计划（`Arc` 克隆在锁外释放）.
@@ -157,6 +168,8 @@ pub(crate) struct PresentPlan {
     pub fb_id: u32,
     /// 引用的 dumb buffer 对象.
     pub object: Arc<DumbObject>,
+    /// 本次呈现对应的受支持显示模式.
+    pub mode: DisplayMode,
 }
 
 /// 期望排入的页翻转完成事件元数据（时间戳在锁外取得）.
@@ -199,26 +212,34 @@ pub(crate) struct ResourcesSnapshot {
     pub fb_ids: [u32; MAX_FBS],
     /// 活跃 FB 数量.
     pub fb_count: usize,
-    /// 模式宽度.
-    pub width: u32,
-    /// 模式高度.
-    pub height: u32,
+    /// 支持模式的最小宽度.
+    pub min_width: u32,
+    /// 支持模式的最大宽度.
+    pub max_width: u32,
+    /// 支持模式的最小高度.
+    pub min_height: u32,
+    /// 支持模式的最大高度.
+    pub max_height: u32,
 }
 
 /// `GETCONNECTOR` 的锁内快照.
 pub(crate) struct ConnectorSnapshot {
     /// 连接器描述（counts 待用户容量回填）.
     pub connector: DrmModeGetConnector,
-    /// 唯一固定模式.
-    pub mode: DrmModeModeinfo,
+    /// 最多 `MAX_MODES` 个受支持模式（首项为首选/初始模式）.
+    pub modes: [DrmModeModeinfo; MAX_MODES],
+    /// 有效模式数量.
+    pub mode_count: usize,
 }
 
 /// DRM 卡片状态机.
-pub(crate) struct DrmCard<B: DrmBackend> {
+pub(crate) struct DrmCard<B: DisplayController> {
     /// 显示后端（Arc 克隆在锁外释放）.
     backend: Arc<B>,
-    /// 固定模式规格.
-    mode: DrmModeSpec,
+    /// 受支持模式列表（首项为首选/初始模式）.
+    modes: [DisplayMode; MAX_MODES],
+    /// 有效模式数量（至少为 1，空列表时退化为零尺寸 fail-closed 模式）.
+    mode_count: usize,
     next_file_id: u64,
     next_fb_id: u32,
     sequence: u32,
@@ -228,12 +249,23 @@ pub(crate) struct DrmCard<B: DrmBackend> {
     fbs: [Option<DrmFb>; MAX_FBS],
 }
 
-impl<B: DrmBackend> DrmCard<B> {
-    /// 构造空卡片状态机.
-    pub fn new(mode: DrmModeSpec, backend: Arc<B>) -> Self {
+impl<B: DisplayController> DrmCard<B> {
+    /// 构造空卡片状态机（模式列表从后端契约读取，最多保留 `MAX_MODES` 项）.
+    pub fn new(backend: Arc<B>) -> Self {
+        let source = backend.modes();
+        let mut modes = [EMPTY_MODE; MAX_MODES];
+        let mut mode_count = 0usize;
+        for (dst, src) in modes.iter_mut().zip(source.iter()) {
+            *dst = *src;
+            mode_count += 1;
+        }
+        if mode_count == 0 {
+            mode_count = 1;
+        }
         Self {
             backend,
-            mode,
+            modes,
+            mode_count,
             next_file_id: 1,
             next_fb_id: 1,
             sequence: 1,
@@ -242,6 +274,22 @@ impl<B: DrmBackend> DrmCard<B> {
             files: [const { None }; MAX_FILES],
             fbs: [const { None }; MAX_FBS],
         }
+    }
+
+    /// 查找与 `(width, height)` 精确匹配的受支持模式.
+    pub fn find_mode(&self, width: u32, height: u32) -> Option<DisplayMode> {
+        self.modes[..self.mode_count]
+            .iter()
+            .copied()
+            .find(|mode| mode.width == width && mode.height == height)
+    }
+
+    fn initial_mode(&self) -> DisplayMode {
+        self.modes[0]
+    }
+
+    fn active_mode(&self) -> DisplayMode {
+        self.crtc.mode.unwrap_or_else(|| self.initial_mode())
     }
 
     /// 显示后端句柄（克隆 `Arc`，调用方在锁外使用并析构）.
@@ -466,9 +514,10 @@ impl<B: DrmBackend> DrmCard<B> {
         cmd: &edgine_abi::drm::DrmModeFbCmd,
     ) -> Result<u32, KernelError> {
         let candidates = legacy_fourcc_candidates(cmd.bpp, cmd.depth);
+        let initial_format = self.initial_mode().pixel_format;
         let Some(&fourcc) = candidates
             .iter()
-            .find(|&&fourcc| fourcc_compatible(self.mode.pixel_format, fourcc))
+            .find(|&&fourcc| fourcc_compatible(initial_format, fourcc))
         else {
             return Err(KernelError::InvalidArgument);
         };
@@ -494,7 +543,8 @@ impl<B: DrmBackend> DrmCard<B> {
             return Err(KernelError::InvalidArgument);
         }
         let bpp = fourcc_bpp(fourcc).ok_or(KernelError::InvalidArgument)?;
-        if !fourcc_compatible(self.mode.pixel_format, fourcc) {
+        let initial_format = self.initial_mode().pixel_format;
+        if !fourcc_compatible(initial_format, fourcc) {
             return Err(KernelError::InvalidArgument);
         }
         let handle = self.find_handle(file_id, handle_id)?;
@@ -529,7 +579,7 @@ impl<B: DrmBackend> DrmCard<B> {
             width,
             height,
             fourcc,
-            pixel_format: self.mode.pixel_format,
+            pixel_format: initial_format,
         });
         Ok(fb_id)
     }
@@ -581,20 +631,25 @@ impl<B: DrmBackend> DrmCard<B> {
 
     /// 构造 `SETCRTC` 的呈现计划；`fb_id == 0` / 关闭 CRTC 走 [`Self::disable_crtc`].
     ///
-    /// `mode_ok` 由系统调用层校验 `mode_valid` 与 `connectors` 用户数组后传入.
+    /// `requested_mode` 仅在 `mode_valid == 1` 时为 `Some((hdisplay, vdisplay))`；
+    /// 必须精确命中后端支持的模式列表，且 `fb` 必须属于当前 `file_id`.
     pub fn plan_set_crtc(
         &self,
         file_id: u64,
         owner_cookie: Option<u64>,
         crtc_id: u32,
         fb_id: u32,
-        mode_ok: bool,
+        requested_mode: Option<(u32, u32)>,
     ) -> Result<PresentPlan, KernelError> {
         self.authorize_master(file_id, owner_cookie)?;
-        if crtc_id != 1 || fb_id == 0 || !mode_ok {
+        if crtc_id != 1 || fb_id == 0 {
             return Err(KernelError::InvalidArgument);
         }
-        self.plan_for_mode(fb_id)
+        let (width, height) = requested_mode.ok_or(KernelError::InvalidArgument)?;
+        let mode = self
+            .find_mode(width, height)
+            .ok_or(KernelError::InvalidArgument)?;
+        self.plan_for_mode(file_id, fb_id, mode)
     }
 
     /// 关闭指定 CRTC 的扫描输出.
@@ -612,7 +667,7 @@ impl<B: DrmBackend> DrmCard<B> {
         Ok(())
     }
 
-    /// `PAGE_FLIP` 的呈现计划: 要求 CRTC 已激活, 目标 FB 为满屏匹配模式.
+    /// `PAGE_FLIP` 的呈现计划: 要求 CRTC 已激活, 目标 FB 属于当前 file 且匹配活动模式.
     pub fn plan_page_flip(
         &self,
         file_id: u64,
@@ -624,10 +679,16 @@ impl<B: DrmBackend> DrmCard<B> {
         if crtc_id != 1 || fb_id == 0 || !self.crtc.mode_valid || self.crtc.fb_id == 0 {
             return Err(KernelError::InvalidArgument);
         }
-        self.plan_for_mode(fb_id)
+        let mode = self.crtc.mode.ok_or(KernelError::InvalidArgument)?;
+        self.plan_for_mode(file_id, fb_id, mode)
     }
 
-    fn plan_for_mode(&self, fb_id: u32) -> Result<PresentPlan, KernelError> {
+    fn plan_for_mode(
+        &self,
+        file_id: u64,
+        fb_id: u32,
+        mode: DisplayMode,
+    ) -> Result<PresentPlan, KernelError> {
         let Some(fb) = self
             .fbs
             .iter()
@@ -635,17 +696,19 @@ impl<B: DrmBackend> DrmCard<B> {
         else {
             return Err(KernelError::InvalidArgument);
         };
-        if fb.width != self.mode.width || fb.height != self.mode.height {
+        if fb.owner != file_id {
+            return Err(KernelError::AccessDenied);
+        }
+        if fb.width != mode.width || fb.height != mode.height {
             return Err(KernelError::InvalidArgument);
         }
-        if fb.pixel_format != self.mode.pixel_format
-            || !fourcc_compatible(fb.pixel_format, fb.fourcc)
-        {
+        if fb.pixel_format != mode.pixel_format || !fourcc_compatible(fb.pixel_format, fb.fourcc) {
             return Err(KernelError::InvalidArgument);
         }
         Ok(PresentPlan {
             fb_id: fb.id,
             object: Arc::clone(&fb.object),
+            mode,
         })
     }
 
@@ -657,24 +720,31 @@ impl<B: DrmBackend> DrmCard<B> {
         file_id: u64,
         owner_cookie: Option<u64>,
         fb_id: u32,
+        mode: DisplayMode,
         event: Option<EventMeta>,
     ) -> Result<bool, KernelError> {
         self.authorize_master(file_id, owner_cookie)?;
-        let Some(fb) = self
-            .fbs
-            .iter()
-            .find_map(|slot| slot.as_ref().filter(|fb| fb.id == fb_id))
-        else {
+        if !self
+            .find_mode(mode.width, mode.height)
+            .is_some_and(|supported| supported.pixel_format == mode.pixel_format)
+        {
+            return Err(KernelError::InvalidArgument);
+        }
+        let Some(fb) = self.fbs.iter().find_map(|slot| {
+            slot.as_ref()
+                .filter(|fb| fb.id == fb_id && fb.owner == file_id)
+        }) else {
             return Err(KernelError::InvalidArgument);
         };
-        if fb.width != self.mode.width
-            || fb.height != self.mode.height
-            || fb.pixel_format != self.mode.pixel_format
+        if fb.width != mode.width
+            || fb.height != mode.height
+            || fb.pixel_format != mode.pixel_format
         {
             return Err(KernelError::InvalidArgument);
         }
         self.crtc.fb_id = fb_id;
         self.crtc.mode_valid = true;
+        self.crtc.mode = Some(mode);
         let sequence = self.sequence;
         self.sequence = self.sequence.wrapping_add(1);
         let Some(meta) = event else {
@@ -700,13 +770,30 @@ impl<B: DrmBackend> DrmCard<B> {
         Ok(true)
     }
 
-    /// 当前 CRTC 状态快照 — 未启用时 `fb_id = 0`、`mode_valid = 0`.
+    /// 向指定 file 排入一条内核构造的事件（`WAIT_VBLANK` 事件用）.
+    ///
+    /// 返回 `true` 表示 file 存在并已处理（队列满时事件被丢弃，仍返回 `true`
+    /// 让调用方一致地唤醒 poll/read）。
+    pub fn queue_event(&mut self, file_id: u64, event: DrmEventVblank) -> bool {
+        let Some(file) = self
+            .files
+            .iter_mut()
+            .find(|f| f.as_ref().is_some_and(|f| f.id == file_id))
+            .and_then(Option::as_mut)
+        else {
+            return false;
+        };
+        file.events.push(event);
+        true
+    }
+
+    /// 当前 CRTC 状态快照 — 未启用时 `fb_id = 0`、`mode_valid = 0`，模式为首选模式.
     pub fn crtc_snapshot(&self) -> DrmModeCrtc {
         DrmModeCrtc {
             crtc_id: 1,
             fb_id: self.crtc.fb_id,
             mode_valid: u32::from(self.crtc.mode_valid),
-            mode: self.modeinfo(),
+            mode: Self::modeinfo_for(self.active_mode()),
             ..DrmModeCrtc::default()
         }
     }
@@ -717,27 +804,31 @@ impl<B: DrmBackend> DrmCard<B> {
     /// `GET_CAP(DRM_CAP_DUMB_PREFERRED_DEPTH)` 诚实上报, 避免用户态按固定
     /// 32 位猜测在 24 位帧缓冲上必然失败.
     pub(crate) fn preferred_dumb_bpp(&self) -> u32 {
-        super::backend::fourcc_bpp_for_format(self.mode.pixel_format)
+        super::backend::fourcc_bpp_for_format(self.initial_mode().pixel_format)
     }
 
-    /// 固定模式的 `drm_mode_modeinfo`.
-    pub fn modeinfo(&self) -> DrmModeModeinfo {
+    fn modeinfo_for(meta: DisplayMode) -> DrmModeModeinfo {
         let mut mode = DrmModeModeinfo {
             clock: 0,
-            hdisplay: u16::try_from(self.mode.width).unwrap_or(u16::MAX),
-            hsync_start: u16::try_from(self.mode.width).unwrap_or(u16::MAX),
-            hsync_end: u16::try_from(self.mode.width).unwrap_or(u16::MAX),
-            htotal: u16::try_from(self.mode.width).unwrap_or(u16::MAX),
-            vdisplay: u16::try_from(self.mode.height).unwrap_or(u16::MAX),
-            vsync_start: u16::try_from(self.mode.height).unwrap_or(u16::MAX),
-            vsync_end: u16::try_from(self.mode.height).unwrap_or(u16::MAX),
-            vtotal: u16::try_from(self.mode.height).unwrap_or(u16::MAX),
-            vrefresh: 60,
+            hdisplay: u16::try_from(meta.width).unwrap_or(u16::MAX),
+            hsync_start: u16::try_from(meta.width).unwrap_or(u16::MAX),
+            hsync_end: u16::try_from(meta.width).unwrap_or(u16::MAX),
+            htotal: u16::try_from(meta.width).unwrap_or(u16::MAX),
+            vdisplay: u16::try_from(meta.height).unwrap_or(u16::MAX),
+            vsync_start: u16::try_from(meta.height).unwrap_or(u16::MAX),
+            vsync_end: u16::try_from(meta.height).unwrap_or(u16::MAX),
+            vtotal: u16::try_from(meta.height).unwrap_or(u16::MAX),
+            vrefresh: meta.refresh_rate,
             flags: DRM_MODE_FLAG_PHSYNC | DRM_MODE_FLAG_PVSYNC,
-            mode_type: DRM_MODE_TYPE_DRIVER | DRM_MODE_TYPE_PREFERRED,
+            mode_type: DRM_MODE_TYPE_DRIVER
+                | if meta.preferred {
+                    DRM_MODE_TYPE_PREFERRED
+                } else {
+                    0
+                },
             ..DrmModeModeinfo::default()
         };
-        write_mode_name(&mut mode.name, self.mode.width, self.mode.height);
+        write_mode_name(&mut mode.name, meta.width, meta.height);
         mode
     }
 
@@ -756,14 +847,18 @@ impl<B: DrmBackend> DrmCard<B> {
         }
     }
 
-    /// `GETCONNECTOR`: 唯一虚拟连接器，连接 1 个编码器、1 个固定模式、无属性.
+    /// `GETCONNECTOR`: 唯一虚拟连接器，连接 1 个编码器、模式列表全部可枚举、无属性.
     pub fn connector_snapshot(&self, connector_id: u32) -> Result<ConnectorSnapshot, KernelError> {
         if connector_id != 0 && connector_id != 1 {
             return Err(KernelError::InvalidArgument);
         }
+        let mut modes = [DrmModeModeinfo::default(); MAX_MODES];
+        for (dst, src) in modes.iter_mut().zip(self.modes[..self.mode_count].iter()) {
+            *dst = Self::modeinfo_for(*src);
+        }
         Ok(ConnectorSnapshot {
             connector: DrmModeGetConnector {
-                count_modes: 1,
+                count_modes: u32::try_from(self.mode_count).unwrap_or(u32::MAX),
                 count_props: 0,
                 count_encoders: 1,
                 encoder_id: 1,
@@ -773,7 +868,8 @@ impl<B: DrmBackend> DrmCard<B> {
                 connection: edgine_abi::drm::DRM_MODE_CONNECTED,
                 ..DrmModeGetConnector::default()
             },
-            mode: self.modeinfo(),
+            modes,
+            mode_count: self.mode_count,
         })
     }
 
@@ -787,21 +883,33 @@ impl<B: DrmBackend> DrmCard<B> {
                 fb_count += 1;
             }
         }
+        let mut min_width = self.initial_mode().width;
+        let mut max_width = min_width;
+        let mut min_height = self.initial_mode().height;
+        let mut max_height = min_height;
+        for mode in &self.modes[..self.mode_count] {
+            min_width = min_width.min(mode.width);
+            max_width = max_width.max(mode.width);
+            min_height = min_height.min(mode.height);
+            max_height = max_height.max(mode.height);
+        }
         ResourcesSnapshot {
             fb_ids,
             fb_count,
-            width: self.mode.width,
-            height: self.mode.height,
+            min_width,
+            max_width,
+            min_height,
+            max_height,
         }
     }
 
-    /// 把活跃 FB ID 数组写入调用方提供的 `DrmModeCardRes` 字段（在锁外调用）.
+    /// 把活跃 FB ID 数组与模式范围写入 `DrmModeCardRes` 字段（在锁外调用）.
     pub fn fill_resources_output(snapshot: &ResourcesSnapshot, out: &mut DrmModeCardRes) {
         out.count_fbs = u32::try_from(snapshot.fb_count).unwrap_or(u32::MAX);
-        out.min_width = snapshot.width;
-        out.max_width = snapshot.width;
-        out.min_height = snapshot.height;
-        out.max_height = snapshot.height;
+        out.min_width = snapshot.min_width;
+        out.max_width = snapshot.max_width;
+        out.min_height = snapshot.min_height;
+        out.max_height = snapshot.max_height;
     }
 
     /// 读取并移除最多 `max_events` 条事件，序列化写入 `buf`.
@@ -926,7 +1034,9 @@ const _: () = assert!(MAX_EVENTS <= u8::MAX as usize);
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::functions::driver::drm::backend::PreparedFrame;
+    use crate::functions::driver::display::controller::{
+        DisplayController, DisplayMode, DumbGeometry, DumbObject, PreparedFrame, PresentAction,
+    };
     use crate::privileged::driver::PixelFormat;
     use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
@@ -943,11 +1053,21 @@ mod tests {
         }
     }
 
-    const TEST_MODE: DrmModeSpec = DrmModeSpec {
+    const TEST_MODE: DisplayMode = DisplayMode {
         width: 8,
         height: 4,
+        refresh_rate: 60,
         pixel_format: PixelFormat::Argb8888,
+        preferred: true,
     };
+    const TEST_MODE_B: DisplayMode = DisplayMode {
+        width: 16,
+        height: 8,
+        refresh_rate: 60,
+        pixel_format: PixelFormat::Argb8888,
+        preferred: false,
+    };
+    const TEST_MODES: [DisplayMode; 2] = [TEST_MODE, TEST_MODE_B];
 
     struct MockBackend {
         owner: AtomicU64,
@@ -967,7 +1087,15 @@ mod tests {
         }
     }
 
-    impl DrmBackend for MockBackend {
+    impl DisplayController for MockBackend {
+        fn name(&self) -> &'static str {
+            "mock"
+        }
+
+        fn modes(&self) -> &[DisplayMode] {
+            &TEST_MODES
+        }
+
         fn gui_owner(&self) -> Option<u64> {
             match self.owner.load(Ordering::Acquire) {
                 0 => None,
@@ -991,20 +1119,27 @@ mod tests {
                     .is_ok()
         }
 
-        fn prepare(&self, object: &DumbObject) -> Option<PreparedFrame> {
-            if object.width != TEST_MODE.width || object.height != TEST_MODE.height {
+        fn prepare_frame(&self, object: &DumbObject, mode: DisplayMode) -> Option<PreparedFrame> {
+            if object.width != mode.width || object.height != mode.height {
                 return None;
             }
             Some(PreparedFrame {
                 width: object.width,
                 height: object.height,
                 pitch: object.pitch,
-                format: TEST_MODE.pixel_format,
+                format: mode.pixel_format,
                 pages: alloc::vec::Vec::new(),
+                vram_offset: 0,
             })
         }
 
-        fn present(&self, cookie: u64, _frame: &PreparedFrame) -> bool {
+        fn present(
+            &self,
+            cookie: u64,
+            _mode: DisplayMode,
+            _frame: &PreparedFrame,
+            _action: PresentAction,
+        ) -> bool {
             let ok = self.gui_owner() == Some(cookie);
             if ok {
                 self.presents.fetch_add(1, Ordering::AcqRel);
@@ -1017,9 +1152,14 @@ mod tests {
         }
     }
 
+    fn make_dumb_raw(width: u32, height: u32) -> Arc<DumbObject> {
+        let geom = DumbGeometry::validate(width, height, 32).expect("geometry");
+        DumbObject::create_with_geometry(geom, None)
+    }
+
     fn new_card() -> (DrmCard<MockBackend>, Arc<MockBackend>) {
         let backend = MockBackend::new();
-        let card = DrmCard::new(TEST_MODE, Arc::clone(&backend));
+        let card = DrmCard::new(Arc::clone(&backend));
         (card, backend)
     }
 
@@ -1035,7 +1175,7 @@ mod tests {
     }
 
     fn make_dumb(card: &mut DrmCard<MockBackend>, file_id: u64) -> (u32, Arc<DumbObject>) {
-        let object = DumbObject::create(8, 4, 32).expect("dumb");
+        let object = make_dumb_raw(8, 4);
         let (handle, pitch, size) = card.create_dumb(file_id, &object).expect("create dumb");
         assert_eq!(pitch, 64);
         assert_eq!(size, 256);
@@ -1082,8 +1222,14 @@ mod tests {
 
         let (_, fb) = make_fb(&mut card, f1);
         assert_eq!(
-            card.plan_set_crtc(f2, Some(f1), 1, fb, true)
-                .expect_err_clean(),
+            card.plan_set_crtc(
+                f2,
+                Some(f1),
+                1,
+                fb,
+                Some((TEST_MODE.width, TEST_MODE.height))
+            )
+            .expect_err_clean(),
             KernelError::AccessDenied
         );
         assert_eq!(
@@ -1093,7 +1239,8 @@ mod tests {
         card.drop_master(f1).unwrap();
         assert!(backend.release_gui(f1));
         assert_eq!(
-            card.plan_set_crtc(f1, None, 1, fb, true).expect_err_clean(),
+            card.plan_set_crtc(f1, None, 1, fb, Some((TEST_MODE.width, TEST_MODE.height)))
+                .expect_err_clean(),
             KernelError::AccessDenied
         );
         let _ = backend.presents.load(Ordering::Acquire);
@@ -1106,15 +1253,28 @@ mod tests {
         let f2 = card.open_file().unwrap();
         acquire_master(&mut card, &backend, f1);
         let (_, fb) = make_fb(&mut card, f1);
-        let plan = card.plan_set_crtc(f1, Some(f1), 1, fb, true).unwrap();
+        let plan = card
+            .plan_set_crtc(
+                f1,
+                Some(f1),
+                1,
+                fb,
+                Some((TEST_MODE.width, TEST_MODE.height)),
+            )
+            .unwrap();
         assert_eq!(plan.fb_id, fb);
-        assert!(!card.commit_present(f1, Some(f1), fb, None).unwrap());
+        assert!(
+            !card
+                .commit_present(f1, Some(f1), fb, TEST_MODE, None)
+                .unwrap()
+        );
         assert_eq!(card.crtc_snapshot().fb_id, fb);
 
         // 模拟 VT 切换: 显示权令牌被撤销, 但卡片状态里的 master 变陈旧.
         backend.revoke();
         assert_eq!(
-            card.plan_set_crtc(f1, None, 1, fb, true).expect_err_clean(),
+            card.plan_set_crtc(f1, None, 1, fb, Some((TEST_MODE.width, TEST_MODE.height)))
+                .expect_err_clean(),
             KernelError::AccessDenied
         );
         assert_eq!(
@@ -1130,14 +1290,40 @@ mod tests {
         card.finish_set_master(f2).unwrap();
         assert_eq!(card.master_state_for_test(), Some(f2));
         assert_eq!(card.crtc_snapshot().fb_id, 0);
+        let (_, fb_f2) = make_fb(&mut card, f2);
         assert_eq!(
-            card.plan_page_flip(f2, Some(f2), 1, fb).expect_err_clean(),
+            card.plan_page_flip(f2, Some(f2), 1, fb_f2)
+                .expect_err_clean(),
             KernelError::InvalidArgument
         );
-        let plan = card.plan_set_crtc(f2, Some(f2), 1, fb, true).unwrap();
-        assert_eq!(plan.fb_id, fb);
-        assert!(!card.commit_present(f2, Some(f2), fb, None).unwrap());
-        assert_eq!(card.crtc_snapshot().fb_id, fb);
+        // 不同 file 的 FB 不允许被当前 master 呈现.
+        assert_eq!(
+            card.plan_set_crtc(
+                f2,
+                Some(f2),
+                1,
+                fb,
+                Some((TEST_MODE.width, TEST_MODE.height))
+            )
+            .expect_err_clean(),
+            KernelError::AccessDenied
+        );
+        let plan = card
+            .plan_set_crtc(
+                f2,
+                Some(f2),
+                1,
+                fb_f2,
+                Some((TEST_MODE.width, TEST_MODE.height)),
+            )
+            .unwrap();
+        assert_eq!(plan.fb_id, fb_f2);
+        assert!(
+            !card
+                .commit_present(f2, Some(f2), fb_f2, TEST_MODE, None)
+                .unwrap()
+        );
+        assert_eq!(card.crtc_snapshot().fb_id, fb_f2);
     }
 
     #[test]
@@ -1149,23 +1335,42 @@ mod tests {
         let (h1, fb1) = make_fb(&mut card, f1);
         let (h2, fb2) = make_fb(&mut card, f2);
 
-        // 非 master 的 FB 可以被 master 扫描输出.
+        // buffer/fb 必须属于同一 DRM file: master 不能扫描其他 file 的 FB.
         assert_eq!(
-            card.plan_set_crtc(f1, Some(f1), 1, fb2, true)
-                .unwrap()
-                .fb_id,
-            fb2
+            card.plan_set_crtc(
+                f1,
+                Some(f1),
+                1,
+                fb2,
+                Some((TEST_MODE.width, TEST_MODE.height))
+            )
+            .expect_err_clean(),
+            KernelError::AccessDenied
         );
-        assert!(!card.commit_present(f1, Some(f1), fb2, None).unwrap());
-        assert_eq!(card.crtc_snapshot().fb_id, fb2);
+        let plan = card
+            .plan_set_crtc(
+                f1,
+                Some(f1),
+                1,
+                fb1,
+                Some((TEST_MODE.width, TEST_MODE.height)),
+            )
+            .unwrap();
+        assert_eq!(plan.fb_id, fb1);
+        assert!(
+            !card
+                .commit_present(f1, Some(f1), fb1, TEST_MODE, None)
+                .unwrap()
+        );
+        assert_eq!(card.crtc_snapshot().fb_id, fb1);
 
-        // 非 master file 关闭: 其 FB 自动销毁并关闭正在扫描它的 CRTC.
+        // 非 master file 关闭: 其 FB 自动销毁, 不影响 master 的活跃 FB/CRTC.
         let retired2 = card.close_file(f2);
         assert!(!retired2.was_master);
         assert_eq!(retired2.fb_count, 1);
         assert!(!card.file_exists(f2));
-        assert_eq!(card.crtc_snapshot().fb_id, 0);
-        assert_eq!(card.crtc_snapshot().mode_valid, 0);
+        assert_eq!(card.crtc_snapshot().fb_id, fb1);
+        assert_eq!(card.crtc_snapshot().mode_valid, 1);
         assert_eq!(
             card.rm_fb(f2, fb2).expect_err_clean(),
             KernelError::InvalidArgument
@@ -1198,23 +1403,23 @@ mod tests {
     #[test]
     fn dumb_and_fb_validation() {
         assert_eq!(
-            DumbObject::create(0, 4, 32).expect_err_clean(),
+            DumbGeometry::validate(0, 4, 32).expect_err_clean(),
             KernelError::InvalidArgument
         );
         assert_eq!(
-            DumbObject::create(8, 0, 32).expect_err_clean(),
+            DumbGeometry::validate(8, 0, 32).expect_err_clean(),
             KernelError::InvalidArgument
         );
         assert_eq!(
-            DumbObject::create(8, 4, 7).expect_err_clean(),
+            DumbGeometry::validate(8, 4, 7).expect_err_clean(),
             KernelError::InvalidArgument
         );
         assert_eq!(
-            DumbObject::create(9000, 4, 32).expect_err_clean(),
+            DumbGeometry::validate(9000, 4, 32).expect_err_clean(),
             KernelError::InvalidArgument
         );
         assert_eq!(
-            DumbObject::create(8192, 8192, 32).expect_err_clean(),
+            DumbGeometry::validate(8192, 8192, 32).expect_err_clean(),
             KernelError::InvalidArgument
         );
 
@@ -1223,7 +1428,7 @@ mod tests {
         let f2 = card.open_file().unwrap();
         acquire_master(&mut card, &backend, f1);
         assert_eq!(
-            card.create_dumb(999, &DumbObject::create(8, 4, 32).unwrap())
+            card.create_dumb(999, &make_dumb_raw(8, 4))
                 .expect_err_clean(),
             KernelError::InvalidArgument
         );
@@ -1334,8 +1539,14 @@ mod tests {
         // 非 master 可创建自己的 FB, 但不能 SETCRTC/PAGE_FLIP/disable.
         let (_, fb_f2) = make_fb(&mut card, f2);
         assert_eq!(
-            card.plan_set_crtc(f2, Some(f1), 1, fb_f2, true)
-                .expect_err_clean(),
+            card.plan_set_crtc(
+                f2,
+                Some(f1),
+                1,
+                fb_f2,
+                Some((TEST_MODE.width, TEST_MODE.height))
+            )
+            .expect_err_clean(),
             KernelError::AccessDenied
         );
         assert_eq!(
@@ -1343,34 +1554,65 @@ mod tests {
             KernelError::AccessDenied
         );
         assert_eq!(
-            card.plan_set_crtc(f1, Some(f1), 2, fb1, true)
+            card.plan_set_crtc(
+                f1,
+                Some(f1),
+                2,
+                fb1,
+                Some((TEST_MODE.width, TEST_MODE.height))
+            )
+            .expect_err_clean(),
+            KernelError::InvalidArgument
+        );
+        assert_eq!(
+            card.plan_set_crtc(
+                f1,
+                Some(f1),
+                1,
+                0,
+                Some((TEST_MODE.width, TEST_MODE.height))
+            )
+            .expect_err_clean(),
+            KernelError::InvalidArgument
+        );
+        assert_eq!(
+            card.plan_set_crtc(f1, Some(f1), 1, fb1, None)
                 .expect_err_clean(),
             KernelError::InvalidArgument
         );
         assert_eq!(
-            card.plan_set_crtc(f1, Some(f1), 1, 0, true)
-                .expect_err_clean(),
-            KernelError::InvalidArgument
-        );
-        assert_eq!(
-            card.plan_set_crtc(f1, Some(f1), 1, fb1, false)
-                .expect_err_clean(),
-            KernelError::InvalidArgument
-        );
-        assert_eq!(
-            card.plan_set_crtc(f1, Some(f1), 1, 777, true)
-                .expect_err_clean(),
+            card.plan_set_crtc(
+                f1,
+                Some(f1),
+                1,
+                777,
+                Some((TEST_MODE.width, TEST_MODE.height))
+            )
+            .expect_err_clean(),
             KernelError::InvalidArgument
         );
         assert_eq!(
             card.plan_page_flip(f1, Some(f1), 1, fb1).expect_err_clean(),
             KernelError::InvalidArgument
         );
-        let plan = card.plan_set_crtc(f1, Some(f1), 1, fb1, true).unwrap();
+        let plan = card
+            .plan_set_crtc(
+                f1,
+                Some(f1),
+                1,
+                fb1,
+                Some((TEST_MODE.width, TEST_MODE.height)),
+            )
+            .unwrap();
         assert_eq!(plan.fb_id, fb1);
-        assert!(!card.commit_present(f1, Some(f1), fb1, None).unwrap());
+        assert!(
+            !card
+                .commit_present(f1, Some(f1), fb1, TEST_MODE, None)
+                .unwrap()
+        );
         assert_eq!(
-            card.commit_present(f1, None, fb1, None).expect_err_clean(),
+            card.commit_present(f1, None, fb1, TEST_MODE, None)
+                .expect_err_clean(),
             KernelError::AccessDenied
         );
         card.disable_crtc(f1, Some(f1), 1).unwrap();
@@ -1384,8 +1626,20 @@ mod tests {
             card.rm_fb(f1, fb_f2).expect_err_clean(),
             KernelError::InvalidArgument
         );
-        let plan = card.plan_set_crtc(f1, Some(f1), 1, fb1, true).unwrap();
-        assert!(!card.commit_present(f1, Some(f1), plan.fb_id, None).unwrap());
+        let plan = card
+            .plan_set_crtc(
+                f1,
+                Some(f1),
+                1,
+                fb1,
+                Some((TEST_MODE.width, TEST_MODE.height)),
+            )
+            .unwrap();
+        assert!(
+            !card
+                .commit_present(f1, Some(f1), plan.fb_id, TEST_MODE, None)
+                .unwrap()
+        );
         card.rm_fb(f1, fb1).unwrap();
         assert_eq!(card.crtc_snapshot().fb_id, 0);
         card.destroy_dumb(f1, h1).unwrap();
@@ -1402,14 +1656,21 @@ mod tests {
         let f1 = card.open_file().unwrap();
         acquire_master(&mut card, &backend, f1);
         let (_, fb) = make_fb(&mut card, f1);
-        assert!(!card.commit_present(f1, Some(f1), fb, None).unwrap());
+        assert!(
+            !card
+                .commit_present(f1, Some(f1), fb, TEST_MODE, None)
+                .unwrap()
+        );
 
         let meta = EventMeta {
             user_data: 0x1122_3344_5566_7788,
             tv_sec: 5,
             tv_usec: 6,
         };
-        assert!(card.commit_present(f1, Some(f1), fb, Some(meta)).unwrap());
+        assert!(
+            card.commit_present(f1, Some(f1), fb, TEST_MODE, Some(meta))
+                .unwrap()
+        );
         assert_eq!(card.pending_event_count(f1), 1);
         let mut small = [0u8; 31];
         assert_eq!(
@@ -1452,7 +1713,10 @@ mod tests {
                 tv_sec: 0,
                 tv_usec: 0,
             };
-            assert!(card.commit_present(f1, Some(f1), fb, Some(event)).unwrap());
+            assert!(
+                card.commit_present(f1, Some(f1), fb, TEST_MODE, Some(event))
+                    .unwrap()
+            );
         }
         assert_eq!(card.pending_event_count(f1), MAX_EVENTS);
         let mut many = [0u8; DRM_EVENT_VBLANK_SIZE * MAX_EVENTS];
@@ -1461,5 +1725,173 @@ mod tests {
             DRM_EVENT_VBLANK_SIZE * MAX_EVENTS
         );
         assert_eq!(card.pending_event_count(f1), 0);
+    }
+
+    #[test]
+    fn multi_mode_setcrtc_flip_and_connector_snapshot() {
+        let (mut card, backend) = new_card();
+        let f1 = card.open_file().unwrap();
+        acquire_master(&mut card, &backend, f1);
+
+        let snapshot = card.connector_snapshot(1).unwrap();
+        assert_eq!(snapshot.connector.count_modes, 2);
+        assert_eq!(snapshot.mode_count, 2);
+        assert_eq!(snapshot.modes[0].hdisplay, 8);
+        assert_eq!(snapshot.modes[0].vdisplay, 4);
+        assert_eq!(snapshot.modes[1].hdisplay, 16);
+        assert_eq!(snapshot.modes[1].vdisplay, 8);
+        assert_eq!(
+            snapshot.modes[0].mode_type & edgine_abi::drm::DRM_MODE_TYPE_PREFERRED,
+            edgine_abi::drm::DRM_MODE_TYPE_PREFERRED
+        );
+        assert_eq!(
+            snapshot.modes[1].mode_type & edgine_abi::drm::DRM_MODE_TYPE_PREFERRED,
+            0
+        );
+        let res = card.resources_snapshot();
+        assert_eq!((res.min_width, res.max_width), (8, 16));
+        assert_eq!((res.min_height, res.max_height), (4, 8));
+
+        let (_, fb_a) = make_fb(&mut card, f1);
+        let geom_b = DumbGeometry::validate(16, 8, 32).expect("geom b");
+        let obj_b = DumbObject::create_with_geometry(geom_b, None);
+        let (handle_b, pitch_b, _) = card.create_dumb(f1, &obj_b).expect("dumb b");
+        assert_eq!(pitch_b, 64);
+        let cmd_b = edgine_abi::drm::DrmModeFbCmd {
+            fb_id: 0,
+            width: 16,
+            height: 8,
+            pitch: pitch_b,
+            bpp: 32,
+            depth: 24,
+            handle: handle_b,
+        };
+        let fb_b = card.add_fb_legacy(f1, &cmd_b).expect("addfb b");
+
+        // 模式必须精确匹配, 且 FB 几何必须匹配所选模式.
+        assert_eq!(
+            card.plan_set_crtc(f1, Some(f1), 1, fb_b, Some((8, 4)))
+                .expect_err_clean(),
+            KernelError::InvalidArgument
+        );
+        assert_eq!(
+            card.plan_set_crtc(f1, Some(f1), 1, fb_b, Some((10, 10)))
+                .expect_err_clean(),
+            KernelError::InvalidArgument
+        );
+        let plan_a = card
+            .plan_set_crtc(f1, Some(f1), 1, fb_a, Some((8, 4)))
+            .unwrap();
+        assert_eq!(plan_a.mode, TEST_MODE);
+        assert!(
+            !card
+                .commit_present(f1, Some(f1), fb_a, TEST_MODE, None)
+                .unwrap()
+        );
+        assert_eq!(card.crtc_snapshot().fb_id, fb_a);
+
+        // 切到第二模式并提交, 活动 CRTC 模式应随 commit 更新.
+        let plan_b = card
+            .plan_set_crtc(f1, Some(f1), 1, fb_b, Some((16, 8)))
+            .unwrap();
+        assert_eq!(plan_b.mode, TEST_MODE_B);
+        assert!(
+            !card
+                .commit_present(f1, Some(f1), fb_b, TEST_MODE_B, None)
+                .unwrap()
+        );
+        let crtc = card.crtc_snapshot();
+        assert_eq!(crtc.fb_id, fb_b);
+        assert_eq!((crtc.mode.hdisplay, crtc.mode.vdisplay), (16, 8));
+
+        // PAGE_FLIP 必须匹配当前活动模式; 返回模式不同的 FB 被拒.
+        assert_eq!(
+            card.plan_page_flip(f1, Some(f1), 1, fb_a)
+                .expect_err_clean(),
+            KernelError::InvalidArgument
+        );
+        let flip = card.plan_page_flip(f1, Some(f1), 1, fb_b).unwrap();
+        assert_eq!(flip.mode, TEST_MODE_B);
+        let meta = EventMeta {
+            user_data: 7,
+            tv_sec: 8,
+            tv_usec: 9,
+        };
+        assert!(
+            card.commit_present(f1, Some(f1), fb_b, TEST_MODE_B, Some(meta))
+                .unwrap()
+        );
+        assert_eq!(card.pending_event_count(f1), 1);
+        let mut buf = [0u8; 32];
+        assert_eq!(card.read_events(f1, &mut buf).unwrap(), 32);
+        assert_eq!(
+            u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]),
+            DRM_EVENT_FLIP_COMPLETE
+        );
+
+        // 切回首选模式, 确认模式回退同样受支持.
+        let plan_back = card
+            .plan_set_crtc(f1, Some(f1), 1, fb_a, Some((8, 4)))
+            .unwrap();
+        assert_eq!(plan_back.mode, TEST_MODE);
+        assert!(
+            !card
+                .commit_present(f1, Some(f1), fb_a, TEST_MODE, None)
+                .unwrap()
+        );
+        assert_eq!(
+            (
+                card.crtc_snapshot().mode.hdisplay,
+                card.crtc_snapshot().mode.vdisplay
+            ),
+            (8, 4)
+        );
+    }
+
+    #[test]
+    fn vblank_event_queue_and_decode() {
+        let (mut card, backend) = new_card();
+        let f1 = card.open_file().unwrap();
+        acquire_master(&mut card, &backend, f1);
+        let event = DrmEventVblank {
+            type_: edgine_abi::drm::DRM_EVENT_VBLANK,
+            length: u32::try_from(DRM_EVENT_VBLANK_SIZE).unwrap(),
+            user_data: 0xAABB_CCDD_EEFF_0011,
+            tv_sec: 10,
+            tv_usec: 20,
+            sequence: 33,
+            crtc_id: 1,
+        };
+        assert!(!card.queue_event(999, event));
+        assert!(card.queue_event(f1, event));
+        assert!(card.has_pending_event(f1));
+        assert_eq!(card.pending_event_count(f1), 1);
+        let mut buf = [0u8; 32];
+        assert_eq!(card.read_events(f1, &mut buf).unwrap(), 32);
+        let word =
+            |off: usize| u32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]]);
+        let qword = |off: usize| {
+            u64::from_le_bytes([
+                buf[off],
+                buf[off + 1],
+                buf[off + 2],
+                buf[off + 3],
+                buf[off + 4],
+                buf[off + 5],
+                buf[off + 6],
+                buf[off + 7],
+            ])
+        };
+        assert_eq!(word(0), edgine_abi::drm::DRM_EVENT_VBLANK);
+        assert_eq!(word(4), 32);
+        assert_eq!(qword(8), event.user_data);
+        assert_eq!(word(16), 10);
+        assert_eq!(word(20), 20);
+        assert_eq!(word(24), 33);
+        assert_eq!(word(28), 1);
+        assert_eq!(
+            card.read_events(f1, &mut buf).expect_err_clean(),
+            KernelError::WouldBlock
+        );
     }
 }

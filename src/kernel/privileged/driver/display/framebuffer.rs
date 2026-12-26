@@ -475,6 +475,46 @@ impl Framebuffer {
         self.write_row_segment(y, 0, row);
     }
 
+    /// 在帧缓冲 backing `IoMem` 的原始字节偏移处写入数据块.
+    ///
+    /// 供 Bochs KMS 往 VRAM 区间搬运完整帧使用: `offset` 相对帧缓冲起始
+    /// 物理地址（可覆盖 BAR0 全量 VRAM，只要 `IoMem` 长度包含该范围），
+    /// 越界或长度为 0 返回 `false` 且不落盘任何字节.
+    pub(crate) fn write_vram_block(&mut self, offset: u64, data: &[u8]) -> bool {
+        if data.is_empty() {
+            return false;
+        }
+        let Ok(off) = usize::try_from(offset) else {
+            return false;
+        };
+        let Some(end) = off.checked_add(data.len()) else {
+            return false;
+        };
+        if end > self.iomem.len() {
+            return false;
+        }
+        let mut i = 0usize;
+        while i + 8 <= data.len() {
+            let Ok(word) = <[u8; 8]>::try_from(&data[i..i + 8]) else {
+                return false;
+            };
+            self.iomem.write_u64(off + i, u64::from_le_bytes(word));
+            i += 8;
+        }
+        if i + 4 <= data.len() {
+            let Ok(word) = <[u8; 4]>::try_from(&data[i..i + 4]) else {
+                return false;
+            };
+            self.iomem.write_u32(off + i, u32::from_le_bytes(word));
+            i += 4;
+        }
+        while i < data.len() {
+            self.iomem.write_u8(off + i, data[i]);
+            i += 1;
+        }
+        true
+    }
+
     /// 将一行内的一个字节区间写入帧缓冲 (写-only, 不读显存).
     ///
     /// `byte_offset` 是行内起始字节偏移, `data` 是待写字节; 超出该行 `pitch`
