@@ -22,19 +22,19 @@
   - 方案：内核输入核心统一产出事件，现有控制台保留 ASCII 字节环作为派生消费者，同时为每个 `/dev/input/event*` 打开实例维护独立事件队列；详见 GFX-1。
   - 状态：[]
 - **GFX-2 显示所有权、缓冲对象与呈现接口**
-  - 描述：显示权可从 Console/VT 移交给用户态显示服务器；GUI 持有显示期间控制台与内核日志不写 scanout，VT 切换挂起 GUI、恢复时重画控制台，panic 强制回收；提供受控的缓冲对象分配/映射/销毁、双缓冲、提交/翻页与 vblank 等待；进程退出或关闭 fd 自动清理并恢复控制台。
-  - 方案：引入最小显示设备接口与后端抽象；boot framebuffer/simpledrm 后端先以固定模式 + present 拷贝实现，作为 KMS 前的机制基线；详见 GFX-2。
+  - 描述：按 DECISION-003 方案 B 提供 `/dev/dri/card0` 的最小 Linux DRM/KMS legacy 控制面：用户态显示服务器按标准 master/dumb buffer/modeset/page flip/vblank ioctl 取得并管理显示，不再使用私有显示 ioctl；持有显示期间控制台与内核日志不写 scanout，VT 切换撤销 master 并挂起 GUI、恢复时重画控制台，panic 强制回收；进程退出或关闭 card fd 自动清理缓冲与所有权。
+  - 方案：建立 DRM file/handle/master 语义与后端抽象；boot framebuffer/simpledrm 后端先以固定模式 + CPU 拷贝 present 实现，作为 KMS 前的机制基线；详见 GFX-2。
   - 状态：[]
 - **GFX-3 最小 KMS**
-  - 描述：至少一个可 modeset 的后端完成模式枚举/设置、VRAM dumb buffer、page flip 与 vblank；首轮选 QEMU Bochs/DISPI，AMD R5-3500U 真机与 virtio-gpu 后置。
-  - 方案：在 functions 层建立最小 KMS 核心（CRTC/connector/mode/plane 的最小模型），privileged 层提供 Bochs DISPI MMIO/PIO 与 VGA 时序读取；详见 GFX-3。
+  - 描述：至少一个可 modeset 的后端通过 `/dev/dri/card0` legacy KMS ioctl 完成模式枚举/设置、VRAM dumb buffer、page flip 与 vblank 事件；首轮选 QEMU Bochs/DISPI，AMD R5-3500U 真机与 virtio-gpu 后置。
+  - 方案：在 functions 层建立最小 KMS 核心（CRTC/connector/encoder/mode 的最小模型）并对接 GFX-2 的 DRM legacy 控制面，privileged 层提供 Bochs DISPI MMIO/PIO 与 VGA 时序读取；详见 GFX-3。
   - 状态：[]
 - **GFX-4 共享缓冲与 fd 传递**
   - 描述：Unix socket `SCM_RIGHTS` 可跨进程传递 fd；`memfd_create` + `ftruncate` + `mmap(MAP_SHARED)` 的文件后端共享内存可被两个进程同时映射并互相可见，供用户态合成器接收客户端 surface。
   - 方案：只做 CPU 可见共享缓冲与 fd 传递，不做 DMA-BUF、fence 或 GPU 加速；详见 GFX-4。
   - 状态：[]
 - **GFX-5 最小 UAPI、e2e 探针与旧接口退役**
-  - 描述：把显示/输入接口的常量与结构体收进 `edgine-abi` 和 `userlib`；用用户态测试探针验证“取显示权 → 分配双缓冲 → 画图 → 翻页/等 vblank → 读输入 → VT 切换/退出/panic 恢复”全链路；迁移 `fbterm` 并退役物理 scanout 直通 syscall。
+  - 描述：把 Linux DRM/KMS legacy ioctl 与 evdev 的常量/结构体收进 `edgine-abi` 和 `userlib`；用用户态测试探针验证“打开 `/dev/dri/card0` → 取 master → 分配 dumb buffer → 画图 → modeset/page flip/等事件 → 读 evdev 输入 → VT 切换/退出/panic 恢复”全链路；迁移 `fbterm` 并退役物理 scanout 直通 syscall。
   - 方案：测试探针只做机制验证，不实现合成器或窗口系统；详见 GFX-5。
   - 状态：[]
 
@@ -48,9 +48,9 @@
   - 描述：GPU 2D/3D、命令提交、DMA-BUF 导入导出、fence、AMD R5-3500U 的 `amdgpu` 等价驱动、硬件光标、多显示器与热插拔均不在首轮范围。
   - 方案：等最小显示服务与 CPU 合成路径稳定后，按真实消费者和硬件到位情况单独立项。
   - 状态：[~]
-- **virtio-gpu 与 DRM/KMS 兼容层**
-  - 描述：virtio-gpu 后端、aarch64 的 modeset 后端、Linux DRM ioctl 全兼容及 OpenHarmony HDF 显示服务适配均后置；首轮只用 Bochs/DISPI + simpledrm 双后端验证机制。
-  - 方案：GFX-2 的后端抽象预留接入点，但不在首轮实现未被消费者验证的 DRM property/atomic 面。
+- **virtio-gpu、DRM 高级面与 OpenHarmony 适配**
+  - 描述：virtio-gpu 后端、aarch64 的 modeset 后端、DRM 高级面（atomic/universal plane/property blob/GEM 高级对象/render node/PRIME/DMA-BUF）及 OpenHarmony HDF 显示服务实跑适配均后置；首轮按 DECISION-003 方案 B 实现 `/dev/dri/card0` 的 Linux DRM/KMS legacy ioctl 子集，只用 Bochs/DISPI + simpledrm 双后端验证机制。
+  - 方案：GFX-2/GFX-3 先落 legacy 控制面（version/caps、master、资源/模式枚举、dumb buffer、modeset、page flip、vblank、事件读取），未实现的 DRM 能力在 `GET_CAP`/查询面如实不报；atomic、property blob 等留给后续工程。
   - 状态：[~]
 - **输入热插拔与多客户端 grab**
   - 描述：触摸屏、游戏手柄、输入热插拔、`EVIOCGRAB` 独占与多显示器级输入路由后置；GFX-1 先覆盖键盘与鼠标事件核心及基本查询。
@@ -65,11 +65,11 @@
   - 状态：[X]
 - **用户态显示访问**
   - 描述：[privileged/syscall/dispatch.rs](../../src/kernel/privileged/syscall/dispatch.rs) 的 `sys_fb_open` / `sys_fb_mmap` / `sys_fb_release` 暴露 `FbInfo` 并把物理 scanout 页以 `WRITE_THROUGH` 直接映射给用户态；不检查调用者权限或显示所有权，映射记录是单槽 `SIMPLIFIED`。`src/user/fbterm` 通过该接口直接画屏。
-  - 方案：GFX-2 引入受控显示设备与缓冲对象，GFX-5 迁移 `fbterm` 并删除 `SYS_FB_*` 与 `FB_MAP_RECORD`。
+  - 方案：GFX-2 引入 `/dev/dri/card0` 的 DRM/KMS legacy 控制面与 dumb buffer，GFX-5 迁移 `fbterm` 并删除 `SYS_FB_*` 与 `FB_MAP_RECORD`。
   - 状态：[X]
 - **控制台与 VT**
   - 描述：[console/mod.rs](../../src/kernel/privileged/console/mod.rs) 的 `DISPLAY_OWNER` 只有 `Unclaimed` / `Gfx`，没有用户 GUI owner；`GfxConsole` 支持 suspend/resume 与 panic 接管，16 个文本 VT 已落地；`klog` 仍固定镜像到 active 的 `GfxConsole`。
-  - 方案：GFX-2 扩展显示所有权状态机，GUI owner 绑定 active VT；VT 切换挂起 GUI 并恢复文本控制台，panic 始终抢占。
+  - 方案：GFX-2 扩展显示所有权状态机，DRM master 绑定 active VT；VT 切换撤销 master、挂起 GUI 并恢复文本控制台，panic 始终抢占。
   - 状态：[X]
 - **输入**
   - 描述：[driver/input/mod.rs](../../src/kernel/privileged/driver/input/mod.rs) 仅 x86_64 有 PS/2 键盘；[keyboard.rs](../../src/kernel/privileged/driver/input/keyboard.rs) 把可打印 ASCII 投进每 VT 64 字节环，Enter/Backspace/方向键等 `SpecialKey` 在入队前直接返回，无键码按下/释放事件；没有鼠标/触摸驱动，aarch64 的 `input_init` 为空；devfs 对 `DevKind::Input` 的 read 返回 `EIO`，尚无 `/dev/input/event*`。
@@ -80,17 +80,17 @@
   - 方案：GFX-4 完成 `SCM_RIGHTS` 与 memfd/文件共享映射的跨进程闭环及负测试。
   - 状态：[X]
 - **设备节点与 ABI**
-  - 描述：没有 `/dev/fb0`、`/dev/dri/*`、`/dev/input/event*`；显示只有私有 syscall 720–722，没有可用的显示设备接口；`ioctl` 已有按 fd 对象分派入口（[file_ops.rs](../../src/kernel/functions/fs/file_ops.rs) 的 `io_control`），`poll`/`ppoll` 等待框架存在。
-  - 方案：GFX-1/GFX-2 以 DevFS 设备节点 + `ioctl`/`read`/`mmap`/`poll` 承载新接口；UAPI 常量集中到 `src/rust/edgine-abi`。
+  - 描述：没有 `/dev/fb0`、`/dev/dri/*`、`/dev/input/event*`；显示只有私有 syscall 720–722，没有可用的显示设备接口；`ioctl` 已有按 fd 对象分派入口（[file_ops.rs](../../src/kernel/functions/fs/file_ops.rs) 的 `io_control`），`poll`/`ppoll` 等待框架存在。DECISION-003 已选定方案 B：显示控制面走 `/dev/dri/card0` 的 Linux DRM/KMS legacy ioctl 子集。
+  - 方案：GFX-1/GFX-2 以 DevFS 设备节点 + `ioctl`/`read`/`mmap`/`poll` 承载新接口；DRM/KMS 与 evdev 常量/结构体集中到 `src/rust/edgine-abi`。
   - 状态：[X]
 
 ### 待办
 
-推进关系：GFX-0 完成后，GFX-1（输入）、GFX-2（显示权/缓冲）、GFX-4（共享缓冲）可并行；GFX-3 依赖 GFX-2 的所有权/缓冲/后端抽象；GFX-5 依赖 GFX-1..GFX-4 全部收口。建议第一波先开 GFX-1 与 GFX-2，GFX-4 并行；GFX-2 的 UAPI 名称与命令号在 DECISION-003 裁定后冻结，所有权状态机与缓冲核心可先做。
+推进关系：GFX-0 完成后，GFX-1（输入）、GFX-2（显示权/缓冲）、GFX-4（共享缓冲）可并行；GFX-3 依赖 GFX-2 的所有权/缓冲/后端抽象；GFX-5 依赖 GFX-1..GFX-4 全部收口。建议第一波先开 GFX-1 与 GFX-2，GFX-4 并行；GFX-2 按 DECISION-003 方案 B 固定走 `/dev/dri/card0` 的 DRM/KMS legacy ioctl 子集，无需再等 ABI 选型。
 
 - **GFX-0：立项、边界冻结与基线**
   - 描述：完成用户态图形服务器所需内核机制的立项，冻结“内核只做机制、合成器归用户态”的边界，并固定当前代码基线。
-  - 方案：新增本计划册；同步 [display-stack-design.md](../design/display-stack-design.md) 的内核/用户态分工与非目标；把 [basic-display-handoff.md](./basic-display-handoff.md) 的“图形栈路线”条目转为引用本册；在 [progress-active-tasks.md](./progress-active-tasks.md) 登记关联；记录显示控制面 ABI 开放决策。
+  - 方案：新增本计划册；同步 [display-stack-design.md](../design/display-stack-design.md) 的内核/用户态分工与非目标；把 [basic-display-handoff.md](./basic-display-handoff.md) 的“图形栈路线”条目转为引用本册；在 [progress-active-tasks.md](./progress-active-tasks.md) 登记关联；记录显示控制面 ABI 决策（用户已裁定方案 B：Linux DRM/KMS legacy ioctl 子集）。
   - 状态：[X]
   - 详情：本阶段不改内核代码；基线包括 boot framebuffer 路径、`SYS_FB_*` 与 `fbterm`、`GfxConsole`/VT、PS/2 键盘 ASCII 环、`map_shared`/`memfd`/`SCM_RIGHTS` 现状，以及 `DisplayController`/HDMI/DP 的未接线状态。GFX-1..GFX-5 均为 `[]`。
 
@@ -104,25 +104,26 @@
   - 状态：[]
   - 详情：验收 = host 单测覆盖扫描码→keycode、按下/释放、队列满、多打开实例隔离、poll 就绪与非法 ioctl；QEMU x86_64 通过 `sendkey` 驱动键盘、通过 QEMU monitor 鼠标注入驱动鼠标，测试探针打印 `[INPUT]` 事件行；aarch64 在输入设备接入后跑同类设备事件腿；负控制至少包含“无设备返回 ENODEV/ENOTTY”“短用户缓冲 EFAULT/EINVAL”。
 
-- **GFX-2：显示所有权、缓冲对象与呈现接口（simpledrm 基线）**
-  - 描述：把“任意进程直写物理 scanout”收口为受控的用户态显示服务接口，并在无 KMS 的 simpledrm 后端上先跑通所有权、缓冲生命周期与 present 拷贝。
+- **GFX-2：显示所有权、缓冲对象与呈现接口（DRM legacy 基线）**
+  - 描述：按 DECISION-003 方案 B 注册 `/dev/dri/card0`，以 Linux DRM/KMS legacy ioctl 子集替换任意进程直写物理 scanout；先在后端无关的最小 DRM file/master/dumb 对象与 simpledrm 固定模式后端上跑通所有权、缓冲生命周期与 present 拷贝。
   - 方案：
-    1. 显示设备：注册 `/dev/display0`（或按最终 ABI 决策命名），实现 `DISPLAY_INFO`/`GET_MODE`、`ACQUIRE`、`RELEASE`、`BUFFER_CREATE`/`BUFFER_INFO`/`BUFFER_DESTROY`、`PRESENT`、`WAIT_VBLANK` 最小 ioctl；所有结构体与命令号进 `edgine-abi`，用户指针复制与权限校验沿用 privileged 安全代理。
-    2. 所有权模型：把 `DISPLAY_OWNER` 扩展为 `Console` 与 `User { pid, vt }`；`ACQUIRE` 只允许当前 active VT 上的单一下属显示服务器取得，其他进程返回 `EBUSY`；取得时挂起 `GfxConsole`、停止 `klog` 对 scanout 的镜像，释放时恢复当前 VT 并触发整屏重画；VT 切换离开时挂起 GUI 并恢复文本控制台，切回该 VT 时恢复 GUI（由用户态重新提交一帧）；panic 路径无条件抢占并标记 GUI 已暂停。
-    3. 缓冲与呈现：缓冲对象由内核分配并持有，用户态只能通过 `mmap`（缓冲 fd 或设备 fd + offset，具体形态按 DECISION-003 定）获得可写映射，不能映射物理 scanout；每个进程有独立 buffer handle 表，`close`/`exit` 自动销毁并释放所有权。simpledrm 后端把 `PRESENT(handle)` 作为受所有权锁保护的 CPU 拷贝到固定 scanout，支持双缓冲语义但不承诺硬件 page flip；`WAIT_VBLANK` 在该后端明确返回不支持或按后端能力降级，不伪造 vblank。
-    4. 旧路定位：`SYS_FB_*` 与 `fbterm` 暂保留到 GFX-5 退役，但内核内部不再新增裸 scanout 映射面；GFX-2 的测试探针使用新显示设备接口。
+    1. 设备节点与核心对象：DevFS 注册 `/dev/dri/card0`（primary node，暂不建 renderD/control node）；每个 open 建立独立 DRM file，实现 per-fd handle 表与 master 标记。`DRM_IOCTL_VERSION`/`DRM_IOCTL_GET_CAP` 诚实上报支持的 legacy 能力，未实现能力不置位。
+    2. legacy KMS ioctl 子集：实现 `DRM_IOCTL_SET_MASTER`/`DRM_IOCTL_DROP_MASTER`、`DRM_IOCTL_MODE_GETRESOURCES`、`DRM_IOCTL_MODE_GETCRTC`、`DRM_IOCTL_MODE_GETCONNECTOR`、`DRM_IOCTL_MODE_GETENCODER`、`DRM_IOCTL_MODE_CREATE_DUMB`、`DRM_IOCTL_MODE_MAP_DUMB`、`DRM_IOCTL_MODE_DESTROY_DUMB`、`DRM_IOCTL_MODE_ADDFB`/`DRM_IOCTL_MODE_ADDFB2`、`DRM_IOCTL_MODE_RMFB`、`DRM_IOCTL_MODE_SETCRTC`、`DRM_IOCTL_MODE_PAGE_FLIP`、`DRM_IOCTL_WAIT_VBLANK` 及 card fd 上的 DRM event `read`/`poll`；ioctl 命令号与结构体布局按 Linux uapi 定义进 `edgine-abi`。
+    3. 所有权与 VT：master 绑定当前 active VT；只有 master 能 `SETCRTC`/`PAGE_FLIP` 接管 scanout，另一进程重复 `SET_MASTER` 返回 `EACCES`；`CREATE_DUMB`/`ADDFB`/`ADDFB2` 等缓冲构造操作允许非 master card fd 执行，但只有 master 能把 framebuffer 送上 CRTC 或翻页；取得 master 时挂起 `GfxConsole`、停止 `klog` 对 scanout 的镜像；VT 切换时撤销 master 并挂起 GUI、恢复文本控制台，切回该 VT 后由用户态重新 `SET_MASTER` 并提交一帧；`DROP_MASTER`、关闭 card fd 或进程退出自动释放；panic 路径无条件抢占并标记 GUI 已暂停。
+    4. 缓冲与呈现：`CREATE_DUMB` 由内核分配缓冲对象并返回 handle/pitch/size，`MAP_DUMB` 返回仅供 `mmap` 的 offset，映射只能覆盖内核分配的 dumb buffer，不能映射物理 scanout；framebuffer 对象引用 dumb buffer 并校验尺寸/格式/stride；DRM file 关闭时自动销毁其全部 buffer/framebuffer。simpledrm 后端把 `SETCRTC`/`PAGE_FLIP` 落为受所有权锁保护的 CPU 拷贝到固定 scanout，`PAGE_FLIP` 完成后向 card fd 排入 DRM completion event；`WAIT_VBLANK` 在该后端返回不支持，不伪造硬件 vblank。
+    5. 旧路定位：`SYS_FB_*` 与 `fbterm` 暂保留到 GFX-5 退役，但内核内部不再新增裸 scanout 映射面；GFX-2 的测试探针直接按 DRM legacy ioctl 驱动 `/dev/dri/card0`。
   - 状态：[]
-  - 详情：验收 = host 状态机测试覆盖 `Console → User → Console`、重复 `ACQUIRE` 返回 `EBUSY`、关闭/退出自动释放、panic 抢占、无效 buffer handle、零尺寸/超大尺寸/非法 pitch、用户指针错误；QEMU x86_64 与 aarch64 各跑一次 simpledrm 显示探针：取得显示权、双缓冲交替绘制并 present、退出后控制台恢复；QEMU `screendump` 或像素断言验证前景色块切换；负控制至少覆盖“无显示权直接 present 被拒”“释放后旧 buffer handle 失效”。
+  - 详情：验收 = host 状态机测试覆盖 master 取得/冲突/撤销、`Console → master → drop → Console`、VT 切换挂起/恢复、关闭 fd 与进程退出自动清理、无效 ioctl/handle/fb_id、非法 dumb 尺寸/pitch/格式、用户指针错误；QEMU x86_64 与 aarch64 各跑一次 simpledrm DRM 探针：打开 `/dev/dri/card0` → `VERSION/GET_CAP` → `GETRESOURCES` → `SET_MASTER` → `CREATE_DUMB/MAP_DUMB/ADDFB` → 双缓冲交替 `SETCRTC`/`PAGE_FLIP` 并读 completion event → `DROP_MASTER`/close；退出后控制台恢复，QEMU `screendump` 或像素断言验证色块切换；负控制至少覆盖“非 master 执行 SETCRTC/PAGE_FLIP 被拒（EACCES）”“释放后旧 handle/fb_id 失效”“未实现 DRM ioctl 返回 ENOTTY/EINVAL 且不破坏资源”。
 
 - **GFX-3：最小 KMS（Bochs/DISPI）**
-  - 描述：在 GFX-2 的显示/缓冲接口下实现第一个可 modeset 的显示后端，支持模式设置、VRAM 缓冲、硬件 page flip 与 vblank 等待。
+  - 描述：在 GFX-2 的 DRM legacy 控制面下实现第一个可 modeset 的显示后端，支持模式设置、VRAM dumb buffer、硬件 page flip、vblank 等待与 DRM completion event。
   - 方案：
-    1. 最小 KMS 核心：functions 层建立 CRTC/connector/mode 的最小模型与 mode 枚举/校验；把 `functions/driver/display/controller.rs` 的未实现 `DisplayController` 骨架接入或收编为该核心的后端契约，清除“有 trait 无实现/有控制器文件但不参与 scanout”的悬空面，避免新增并行假抽象（F9）。
-    2. Bochs 后端：privileged 层提供 DISPI MMIO/PIO 与 VGA 寄存器访问；支持至少 `800x600x32`、`1024x768x32`、`1280x720x32` 的模式设置；缓冲对象从 VRAM 分配（QEMU `-vga std` 的 16 MiB VRAM 足够双缓冲），通过设置 `VIRT_WIDTH`/`VIRT_HEIGHT`/`X_OFFSET`/`Y_OFFSET` 实现硬件 page flip；vblank 用 VGA 输入状态寄存器轮询或后端可用寄存器实现，`WAIT_VBLANK` 返回递增计数。
+    1. 最小 KMS 核心：functions 层建立 CRTC/connector/encoder/mode 的最小模型，向 DRM legacy 查询面暴露 1 个 CRTC、1 个 encoder、1 个 connector 与可用 mode 列表；把 `functions/driver/display/controller.rs` 的未实现 `DisplayController` 骨架接入或收编为该核心的后端契约，清除“有 trait 无实现/有控制器文件但不参与 scanout”的悬空面，避免新增并行假抽象（F9）。
+    2. Bochs 后端：privileged 层提供 DISPI MMIO/PIO 与 VGA 寄存器访问；支持至少 `800x600x32`、`1024x768x32`、`1280x720x32` 的模式设置；dumb buffer 从 VRAM 分配（QEMU `-vga std` 的 16 MiB VRAM 足够双缓冲），`ADDFB2` 校验 pitch/尺寸/格式，通过设置 `VIRT_WIDTH`/`VIRT_HEIGHT`/`X_OFFSET`/`Y_OFFSET` 实现硬件 page flip；`WAIT_VBLANK` 与 `PAGE_FLIP` 向 card fd 投递 DRM vblank/page-flip completion event，vblank 用 VGA 输入状态寄存器轮询或后端可用寄存器实现并返回递增计数。
     3. 后端选择：x86_64 在 QEMU `-vga std`（PCI `0x1234:0x1111`）识别到 Bochs 兼容设备时注册 KMS 后端；否则回落到 simpledrm 固定模式后端；aarch64 首轮继续 simpledrm。真实 AMD 硬件不参与本轮。
-    4. 所有权与 VT：KMS 后端沿用 GFX-2 的 `Console/User` 所有权与 VT 挂起/恢复语义；page flip 只能在当前 owner 持有显示且 buffer 合法时提交，所有模式/缓冲变更在锁序上位于 console → display 之后，不引入反向边。
+    4. 所有权与 VT：KMS 后端沿用 GFX-2 的 DRM master 语义；只有当前 master 能 modeset/page flip，buffer/fb 必须属于同一 DRM file；VT 切换撤销 master 并挂起 GUI，切回后重新 `SET_MASTER`；所有模式/缓冲变更在锁序上位于 console → display 之后，不引入反向边。
   - 状态：[]
-  - 详情：验收 = QEMU x86_64 `-vga std` 下探针切换两种模式、创建两块 VRAM 缓冲、交替 page flip、连续若干次 `WAIT_VBLANK` 计数递增、退出后 VT 控制台恢复；QEMU `screendump` 或像素读回验证双缓冲内容；负控制覆盖不支持的模式、超出 VRAM、无所有权 flip、flip 已销毁缓冲。既有非图形启动腿与 VT 腿保持通过。
+  - 详情：验收 = QEMU x86_64 `-vga std` 下探针通过 DRM legacy ioctl 切换两种模式、创建两块 VRAM dumb buffer 与 fb、交替 `PAGE_FLIP`、读取 completion event 并连续 `WAIT_VBLANK` 计数递增、退出后 VT 控制台恢复；QEMU `screendump` 或像素读回验证双缓冲内容；负控制覆盖不支持的模式、超出 VRAM、非 master flip、flip 已销毁 framebuffer、非法 ADDFB2 参数。既有非图形启动腿与 VT 腿保持通过。
 
 - **GFX-4：共享缓冲与 fd 传递**
   - 描述：补齐用户态图形服务器接收客户端 surface 所需的 CPU 可见共享内存与跨进程 fd 传递原语。
@@ -134,14 +135,14 @@
   - 详情：验收 = 双进程 e2e：服务端创建 memfd 并 `ftruncate`，经 Unix socketpair 用 `SCM_RIGHTS` 把 fd 传给客户端，客户端 `mmap(MAP_SHARED)` 写入图案，服务端读回相同字节；一方关闭 fd 后另一方仍可访问；负控制覆盖无 `SCM_RIGHTS` 支持时的错误路径、非法 fd、控制消息截断、接收方退出后的资源回收；host 测试补源码/生命周期契约锁。
 
 - **GFX-5：最小 UAPI 收口、用户态探针与旧 fb 直通退役**
-  - 描述：冻结 GFX-1..GFX-4 的用户态接口，用最小探针跑通端到端，并退役物理 scanout 直通与旧 `fbterm` 访问方式。
+  - 描述：冻结 GFX-1..GFX-4 的 Linux DRM/KMS legacy ioctl 与 evdev 接口，用最小探针跑通端到端，并退役物理 scanout 直通与旧 `fbterm` 访问方式。
   - 方案：
-    1. 在 `src/rust/edgine-abi` 固化输入/显示 ioctl 常量与结构体，在 `src/user/lib` 提供薄封装；文档同步 `docs/explain/ref-naming.md` 与 `guide-hardware-boot.md` 中的接口说明。
-    2. 新增测试专用用户态探针（不是合成器产品或生产 init 组件）：取得显示权 → 查询模式 → 分配两块缓冲 → 调用 `mmap` 绘制测试图案/简单光标 → `PRESENT`/`WAIT_VBLANK` 交替 → 从 `/dev/input/event0` 读取按键/鼠标事件并更新光标 → 正常退出释放；另跑 Ctrl+Alt+F1 切回控制台再切回、owner 被 kill 后控制台恢复、panic 抢占三条场景。
-    3. 迁移 `src/user/fbterm` 到显示设备 + 单缓冲/双缓冲 present 接口；确认无调用方后删除 `SYS_FB_OPEN` / `SYS_FB_MMAP` / `SYS_FB_RELEASE`、dispatch 分支、`FB_MAP_RECORD`、userlib 包装与 ABI 边界测试中的保留项，`rg "SYS_FB_(OPEN|MMAP|RELEASE)" src host-tests` 归零（历史文档除外）。
+    1. 在 `src/rust/edgine-abi` 固化 Linux DRM ioctl 命令号、`drm_mode` 结构体、DRM event 与 evdev 常量/结构体（按 Linux uapi 布局），在 `src/user/lib` 提供薄封装：打开 `/dev/dri/card0`、`drm_version`/`get_cap`、`set_master`/`drop_master`、`get_resources`、`create_dumb`/`map_dumb`/`destroy_dumb`、`addfb2`/`rmfb`、`set_crtc`、`page_flip`、`wait_vblank`、读取 DRM event；文档同步 `docs/explain/ref-naming.md` 与 `guide-hardware-boot.md` 中的接口说明。
+    2. 新增测试专用用户态探针（不是合成器产品或生产 init 组件）：打开 `/dev/dri/card0` → `VERSION/GET_CAP/GETRESOURCES` → `SET_MASTER` → 查询模式 → `CREATE_DUMB/MAP_DUMB/ADDFB2` 两块缓冲 → `mmap` 绘制测试图案/简单光标 → `SETCRTC`/`PAGE_FLIP` 并读取 completion event → 从 `/dev/input/event0` 读取按键/鼠标事件并更新光标 → `DROP_MASTER`/关闭退出；另跑 Ctrl+Alt+F1 切回控制台再切回并重新 `SET_MASTER`、owner 被 kill 后控制台恢复、panic 抢占三条场景。
+    3. 迁移 `src/user/fbterm` 到 `/dev/dri/card0` dumb buffer + `SETCRTC` 呈现；确认无调用方后删除 `SYS_FB_OPEN` / `SYS_FB_MMAP` / `SYS_FB_RELEASE`、dispatch 分支、`FB_MAP_RECORD`、userlib 包装与 ABI 边界测试中的保留项，`rg "SYS_FB_(OPEN|MMAP|RELEASE)" src host-tests` 归零（历史文档除外）。
     4. 文档收口：更新 [display-stack-design.md](../design/display-stack-design.md)、[guide-hardware-boot.md](../explain/guide-hardware-boot.md) 和本册状态；`basic-display-handoff.md` 只保留历史条目引用。
   - 状态：[]
-  - 详情：验收 = 双架构七门槛全绿；QEMU x86_64 同时跑 simpledrm 与 Bochs KMS 两条显示腿，aarch64 跑 simpledrm 腿；探针输出 `[GFX] ACQUIRE/MODE/BUFFER/PRESENT/VBLANK/INPUT/RELEASE/EXIT` 里程碑；QEMU monitor 发键鼠注入与 VT 切换键，检查串口日志和 screendump；旧 `SYS_FB_*` 检索零命中、旧裸映射测试删除或改写为显示设备契约锁。
+  - 详情：验收 = 双架构七门槛全绿；QEMU x86_64 同时跑 simpledrm 与 Bochs KMS 两条显示腿，aarch64 跑 simpledrm 腿；探针输出 `[GFX] VERSION/CAP/MASTER/RESOURCES/MODE/DUMB/ADDFB/SETCRTC/FLIP/VBLANK/INPUT/DROP/EXIT` 里程碑；QEMU monitor 发键鼠注入与 VT 切换键，检查串口日志和 screendump；旧 `SYS_FB_*` 检索零命中、旧裸映射测试删除或改写为 DRM 设备契约锁。
 
 ### 决策记录
 
@@ -157,13 +158,11 @@
   - 状态：[X]
   - 详情：与 `docs/explain/vision-hope.md` 的 OpenHarmony 图形起步（evdev 输入）一致；事件结构布局与常量集中到 `edgine-abi` 以便 ABI 边界测试钉住。
 
-- **DECISION-003：显示控制面首轮 UAPI 选型（待用户裁定）**
-  - 描述：显示控制面需要提供 acquire/release、buffer 创建与映射、present、wait_vblank、mode 查询；可选先做最小私有 ioctl，或直接做 Linux DRM/KMS ioctl 兼容子集。
-  - 方案：
-    - **方案 A（推荐）**：`/dev/display0` 最小私有 ioctl + `edgine-abi` 结构体，先完成机制与双后端验证；稳定后按真实消费者增加 DRM-compat 适配层。优点是范围可控、能先在 QEMU 双架构闭环；代价是 OpenHarmony 显示服务若直接使用 libdrm/DRM ioctl 还需后续适配。
-    - **方案 B**：首轮直接实现 Linux DRM/KMS ioctl 子集（dumb buffer、mmap、modeset、page flip、vblank），内核内部仍走同一最小机制。优点是与 OH 用户态显示栈更近；缺点是 GEM handle、property/blob、master/auth 等兼容面大，首轮测试成本高。
-  - 状态：[]
-  - 详情：本册 GFX-2/GFX-3/GFX-5 的工作量与测试按方案 A 书写；选定后同步更新本条与相关阶段描述。内核内部机制（显示所有权、缓冲对象、后端抽象）在两种方案下不变。
+- **DECISION-003：显示控制面采用 Linux DRM/KMS legacy ioctl 子集（方案 B）**
+  - 描述：用户已裁定采用方案 B。显示控制面不自创私有 ioctl，直接以 `/dev/dri/card0` 提供 Linux DRM/KMS legacy ioctl 子集，与 Linux/OpenHarmony 用户态图形栈及 VT/panic 所有权模型对齐。
+  - 方案：首轮范围冻结为 `/dev/dri/card0` primary node 上的 legacy 子集：`VERSION`/`GET_CAP`、`SET_MASTER`/`DROP_MASTER`、`GETRESOURCES`/`GETCRTC`/`GETCONNECTOR`/`GETENCODER`、`CREATE_DUMB`/`MAP_DUMB`/`DESTROY_DUMB`、`ADDFB`/`ADDFB2`/`RMFB`、`SETCRTC`、`PAGE_FLIP`、`WAIT_VBLANK`、DRM event `read`/`poll`；不包含 atomic、universal plane、property blob、GEM 高级对象、renderD、PRIME/DMA-BUF，未实现能力在 `GET_CAP` 如实不报。原方案 A（私有 `/dev/display0` ioctl + 后续 DRM-compat 适配层）放弃。
+  - 状态：[X]
+  - 详情：内核内部显示所有权、缓冲对象与后端抽象仍与 ABI 解耦，但不再暴露私有显示控制面；GFX-2/GFX-3/GFX-5 全部按本条方案 B 执行。
 
 - **DECISION-004：首个 modeset 后端选 Bochs/DISPI，simpledrm 保留为固定模式后端**
   - 描述：首轮 KMS 只做 QEMU `-vga std` 的 Bochs/DISPI 后端，验证 modeset + VRAM 缓冲 + page flip + vblank；boot framebuffer/simpledrm 后端承担 GFX-2 的所有权/缓冲/present 基线；aarch64 在 GFX-3 继续 simpledrm。
@@ -171,15 +170,15 @@
   - 状态：[X]
   - 详情：与 [display-stack-design.md](../design/display-stack-design.md) 的 P3 口径一致，范围缩到可自动化的 QEMU 后端优先。
 
-- **DECISION-005：显示所有权绑定 active VT，退出与 panic 自动回收**
-  - 描述：用户 GUI 取得显示权时绑定当前 active VT；切换到其他 VT 时挂起 GUI 并恢复文本控制台，切回该 VT 时恢复 GUI 所有权（用户态需重新提交一帧）；owner 进程退出或关闭显示 fd 自动释放，panic 无条件抢占。
-  - 方案：扩展 `DISPLAY_OWNER` 为 `Console` / `User { pid, vt }`，所有 present/flip 检查 owner 与 buffer handle；内核日志的图形控制台镜像在 GUI owner 持有期间暂停，避免后台覆盖；panic 路径始终可夺回 scanout。
+- **DECISION-005：显示所有权采用 DRM master + active VT 绑定，退出与 panic 自动回收**
+  - 描述：用户态显示服务器通过 `DRM_IOCTL_SET_MASTER` 取得显示所有权，master 绑定当前 active VT；切换到其他 VT 时撤销 master、挂起 GUI 并恢复文本控制台，切回该 VT 后由用户态重新 `SET_MASTER` 并提交一帧；`DROP_MASTER`、关闭 card fd 或进程退出自动释放，panic 无条件抢占。
+  - 方案：内核显示核心维护 Console 与 DRM master 的互斥；所有 modeset/page flip 检查当前 master 与 fb 归属，缓冲/framebuffer 操作检查 per-fd handle；内核日志的图形控制台镜像在 master 持有期间暂停，避免后台覆盖；panic 路径始终可夺回 scanout。
   - 状态：[X]
   - 详情：VT 热键由内核保留，保证图形服务器崩溃或锁住输入时仍可回到文本控制台；被 kill 后控制台 resume 触发整屏重画。
 
 - **DECISION-006：物理 scanout 直通在 GFX-5 退役**
   - 描述：`SYS_FB_OPEN`/`SYS_FB_MMAP`/`SYS_FB_RELEASE` 与直接映射物理 scanout 只保留为 P0/P1 过渡验证，不进入目标接口；GFX-5 迁移 `fbterm` 后删除。
-  - 方案：GFX-2 起新增功能只走显示设备 + 缓冲对象；GFX-5 删除旧 syscall、dispatch 分支、`FB_MAP_RECORD` 与 userlib 包装，并更新 `ref-naming.md` 与 ABI 边界测试。
+  - 方案：GFX-2 起新增功能只走 `/dev/dri/card0` + dumb buffer 对象；GFX-5 删除旧 syscall、dispatch 分支、`FB_MAP_RECORD` 与 userlib 包装，并更新 `ref-naming.md` 与 ABI 边界测试。
   - 状态：[X]
   - 详情：最终用户态只能映射内核分配的缓冲对象，不能映射 scanout 物理页；这同时消除“任意进程可破坏内核控制台/panic 画面”的隔离缺口。
 
@@ -190,7 +189,7 @@
   - 方案：GFX-1..GFX-5 每阶段独立提交并跑七门槛；新增公共内核 API 按 F8 写中文文档；privileged 新增 unsafe 位点逐条 `// SAFETY:`。
   - 状态：[]
 - **功能闭环**
-  - 描述：工程完成时，x86_64 与 aarch64 的 simpledrm 后端、x86_64 QEMU Bochs KMS 后端均通过 GFX-5 探针；输入、显示所有权、双缓冲、present/page flip、vblank、VT 切换、进程退出/被 kill、panic 接管、共享缓冲 fd 传递全部有可重复 QEMU 腿或宿主契约锁。
+  - 描述：工程完成时，x86_64 与 aarch64 的 simpledrm 后端、x86_64 QEMU Bochs KMS 后端均通过 GFX-5 的 DRM legacy ioctl 探针；输入、显示所有权、DRM master 切换、双缓冲、modeset/page flip、vblank、VT 切换、进程退出/被 kill、panic 接管、共享缓冲 fd 传递全部有可重复 QEMU 腿或宿主契约锁。
   - 方案：以 `[GFX]` 里程碑行和 QEMU 非零退出码/像素断言作为硬判据，负控制至少覆盖无权限/无所有者、非法尺寸与句柄、无效 ioctl、buffer 生命周期、fd 传递失败路径。
   - 状态：[]
 - **边界不外溢**
