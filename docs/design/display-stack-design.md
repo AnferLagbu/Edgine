@@ -1,6 +1,6 @@
 # 图形栈设计立场：VT + KMS
 
-> 目标形态取 Linux / FreeBSD 路线：内核保留 **VT** 与 **KMS** 机制，控制台是 VT 的一个客户端；GUI 通过 KMS 拥有显示，VT 切换时控制台重画。不取 macOS 式 GUI 独占、无 VT 的路线。
+> 目标形态取 Linux / FreeBSD 路线：内核只提供 **VT**、**KMS**、显示所有权、缓冲与输入事件等机制，控制台是 VT 的一个客户端；用户态图形服务器通过受控显示接口拥有显示并负责合成、窗口管理与客户端协议，VT 切换时控制台重画。不取 macOS 式 GUI 独占、无 VT 的路线。
 
 ## 一、为什么选这条
 
@@ -17,7 +17,7 @@
 2. **帧缓冲控制台后端（fbcon 等价）**：把字符网格画进当前 scanout framebuffer；负责滚动、字体、光标。
 3. **VT 层**：多个虚拟终端，每个有独立的文本网格、滚动缓冲和前台状态；active VT 绑定到 console 后端；VT switch 负责保存/恢复。
 4. **控制台核心**：`klog` 输出路由到 active VT；panic 路径绕过 VT 锁，直接写当前 scanout。
-5. **用户态显示服务 / 合成器**：通过 KMS ioctl 或内核安全代理拿显示权；GUI 运行时 console VT 被挂起，切回时重画。
+5. **用户态显示服务 / 合成器**：通过 KMS ioctl 或内核安全代理拿显示权，负责图形合成、窗口管理、客户端协议、光标合成与渲染策略；GUI 运行时 console VT 被挂起，切回时重画。这些都属于用户态软件，内核不实现合成器。
 
 ## 三、阶段
 
@@ -27,6 +27,8 @@
 - **P3 最小 KMS**：先 virtio-gpu / Bochs 这类可测试设备，做 modeset + dumb framebuffer + page flip + vblank；AMD R5-3500U 的 `amdgpu` 属后置大工程，不在首轮。
 - **P4 用户态 GUI**：合成器通过 KMS 拿显示；VT 与 GUI 切换；console 作为 VT 保留。
 - **P5 加速与多显示器**：GPU 2D/3D、多 connector、hotplug。
+
+可执行的批次切分、依赖与验收见 [graphics-mechanism-project.md](../plan/graphics-mechanism-project.md)。
 
 ### P1 VT 容量与分配（暂定）
 
@@ -51,7 +53,10 @@
 
 ## 四、边界与非目标
 
-- 不在 KMS 之前引入合成器；不把 GUI 直接画到 boot framebuffer 上绕过所有权。
+- **内核只做机制，合成器归用户态**：内核负责显示控制器与模式设置、缓冲对象生命周期与 page flip/vblank、显示所有权与 VT/panic 仲裁、输入事件设备（evdev 兼容）、共享缓冲与 fd 传递；不实现图形合成、窗口管理、客户端协议、光标合成或渲染策略。图形服务器本体属于用户态工程。
+- **VT 与文本控制台的定位**：`GfxConsole` / VT 只承担启动、panic、救援和文本控制台职责，不是图形合成器；GUI 运行时文本控制台挂起，切回时重画。
+- **过渡接口定位**：`fbterm` 与 `SYS_FB_*` 的物理 scanout 直通是 P0/P1 的临时验证路径，不是目标模型；机制落地后迁移到显示设备与缓冲对象接口并退役。
+- 不在 KMS 之前引入正式合成器；单进程测试探针只用于验证机制，不是图形服务器产品。不把 GUI 直接画到 boot framebuffer 上绕过所有权。
 - 不保留 VGA 文本模式作为 GUI 运行时的一部分；`vga_text` 只作无帧缓冲 / 文本介质的兜底，等价 `vgacon`。
 - 不做 macOS 式「GUI 独占、无 VT」，也不做 Plan 9 式「内核完全不管显示」。
 - 不在第一阶段追 AMD GPU 全功能；R5-3500U 先验证 boot framebuffer + WC，KMS 从虚拟/简单设备起步。
@@ -63,6 +68,9 @@
 - `src/kernel/privileged/console/mod.rs::GFX_CONSOLE`：未来的 console core / active VT 绑定；锁序保持 console → framebuffer。
 - `src/kernel/privileged/console/vga_text.rs`：文本介质兜底，保留但不参与 GUI 运行时。
 - `klog` 的 `mirror_line`：未来路由到 active VT，而不是固定 `GfxConsole`。
+- `src/kernel/privileged/driver/input/` 与输入核心：提供 evdev 兼容的 `/dev/input/event*` 事件通道；VT 切换热键仍由内核消费。
+- `src/kernel/privileged/syscall/dispatch.rs` 的 `sys_fb_*` 与 `src/user/fbterm`：过渡路径，目标由显示设备 + 缓冲对象接口取代并退役。
+- `src/kernel/functions/net/syscall.rs` 的 UDS `SCM_RIGHTS` 与 `memfd_create` / `mmap`：用户态合成器接收客户端共享缓冲的传递原语。
 
 ## 六、验证策略
 
@@ -70,7 +78,9 @@
 
 - 引导链与介质：GRUB / U-Boot 交付、固件帧缓冲交接；
 - 显示时序与缓存属性：MTRR WC 是否 `applied=1`、写探针周期比、翻页是否连续；
-- VT 切换与输入：真实键盘、`Ctrl+Alt+F1..Fn`、console 重画；
+- VT 切换与输入：真实键盘、`Ctrl+Alt+F1..Fn`、console 重画、`/dev/input/event*` 事件语义；
+- 显示所有权与恢复：用户态 acquire/release、owner 被 kill 后控制台恢复、panic 抢占、双缓冲 present；
+- 共享缓冲：`SCM_RIGHTS` fd 传递与 `memfd` / `mmap(MAP_SHARED)` 跨进程可见；
 - KMS modeset / page flip：真实 GPU 或 virtio-gpu 的 scanout、vblank、DPMS；
 - 发布候选：整机冷启动、长时间运行、panic 路径。
 
