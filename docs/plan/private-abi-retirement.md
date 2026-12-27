@@ -117,7 +117,7 @@ SGEG 的能力不靠 syscall 命名空间表达，而是靠内核内部机制：
 | 身份补齐 | `SYS_SETEUID`、`SYS_SETEGID`（597–598） | Linux `setresuid` / `setresgid`；libc 的 `seteuid` 本身是用户态封装 |
 | 系统管理 | `SYS_SGEG_REBOOT`、`GETHOSTNAME`、`SETHOSTNAME`、`PROC_LIST`、`PROC_SETPRI`、`PROC_CPUTIME`、`PROC_SLEEP`、`HOTPLUG_STATUS` | `reboot(169)`、`uname` / `sethostname(170)`、`/proc`、`setpriority(141)`、`/proc/[pid]/stat`、信号 / cgroup freezer、sysfs uevent |
 | 存储 | `SYS_SGEG_DISK_LIST`、`DISK_INFO`、`DISK_FORMAT`、`DISK_PARTITION`、`DISK_INSTALL`、`FAT_FORMAT` | 块设备 `ioctl(BLK*)` + 用户态 `mkfs` / 分区 / 安装器；安装器不是内核 ABI |
-| 显示 | `SYS_FB_OPEN`、`FB_MMAP`、`FB_RELEASE` | `/dev/fb0` + `FBIOGET_*` `ioctl` + `mmap`（fbdev） |
+| 显示 | 旧帧缓冲直通（私有号 720–722，已退役不复用） | **已迁移并删除（GFX-5）**：目标落点为 `/dev/dri/card0` 的 Linux DRM/KMS legacy ioctl + dumb buffer（`edgine-abi::drm` + `userlib::sys::drm`） |
 | 固件 | `EG_FW_LOAD`、`GET`、`GET_INFO`、`DETACH` | sysfs firmware class / `request_firmware` 用户态加载路径 |
 | 网络 | `EG_ROUTE_ADD`、`ROUTE_DEL`、`ROUTE_QUERY`、`EG_NF_ADD_RULE`、`NF_DEL_RULE`、`EG_GETADDRINFO`、`EG_DHCPV6_SET_POLICY`、`GET_POLICY` | netlink `RTM_*` / nftables；`getaddrinfo` 是 libc 用户态；DHCPv6 是用户态客户端 |
 | 资源与调试 | `EG_CGROUP_CREATE`、`DESTROY`、`ATTACH`、`SET_LIMIT`、`GET_STAT`、`EG_PM`、`EG_FTRACE_*`、`EG_KGDB_ENTER`、`EG_TICKLESS`、`EG_TIMESYNC`、`EG_CET`、`EG_UEFI`、`EG_SECURE_BOOT`、`EG_TPM`、`EG_IO_URING_SUBMIT`、`SYS_SGEG_SCHED_SNAPSHOT` | cgroupfs、`/sys/power/state`、debugfs/tracefs、kgdb、启动参数 / sysfs、`clock_adjtime` / `adjtimex`、`arch_prctl`、efivarfs、TPM 字符设备、原生 io_uring、tracefs |

@@ -112,14 +112,8 @@ pub const SYS_SETEUID: u64 = PRIVATE_BASE + 597;
 /// `SYS_SETEGID` — EG/SGEG 私有系统调用号（offset 598，双架构同号）.
 pub const SYS_SETEGID: u64 = PRIVATE_BASE + 598;
 
-/// `SYS_FB_OPEN` — EG/SGEG 私有系统调用号（offset 720，双架构同号）.
-pub const SYS_FB_OPEN: u64 = PRIVATE_BASE + 720;
-
-/// `SYS_FB_MMAP` — EG/SGEG 私有系统调用号（offset 721，双架构同号）.
-pub const SYS_FB_MMAP: u64 = PRIVATE_BASE + 721;
-
-/// `SYS_FB_RELEASE` — EG/SGEG 私有系统调用号（offset 722，双架构同号）.
-pub const SYS_FB_RELEASE: u64 = PRIVATE_BASE + 722;
+// slot 720-722 曾分配給已退役的帧缓冲直通 syscall; GFX-5 起不再复用为私有 ABI
+// 入口, 图形控制面统一走 /dev/dri/card0 的 DRM/KMS legacy ioctl.
 
 /// `EG_FW_LOAD` — EG/SGEG 私有系统调用号（offset 730，双架构同号）.
 pub const EG_FW_LOAD: u64 = PRIVATE_BASE + 730;

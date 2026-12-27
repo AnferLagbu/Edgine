@@ -129,12 +129,19 @@ pub fn sys_ftrace_stat(a0: u64) -> i64 {
 /// - 串口已注册时: 阻塞与外部 gdb 通信, 收到 c/s/k 后返回 0
 #[must_use]
 pub fn sys_kgdb_enter() -> i64 {
-    if !kgdb_serial_ready() {
-        return ENODEV;
+    #[cfg(feature = "gfx-panic-probe")]
+    {
+        panic!("GFX-5 test-triggered kernel panic");
     }
-    let mut regs = KgdbRegs::default();
-    kgdb_breakpoint(&mut regs);
-    0
+    #[cfg(not(feature = "gfx-panic-probe"))]
+    {
+        if !kgdb_serial_ready() {
+            return ENODEV;
+        }
+        let mut regs = KgdbRegs::default();
+        kgdb_breakpoint(&mut regs);
+        0
+    }
 }
 
 // ============================================================================

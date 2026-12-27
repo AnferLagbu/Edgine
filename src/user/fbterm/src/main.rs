@@ -1,10 +1,9 @@
 #![no_std]
 #![no_main]
 
-use userlib::sys::{FbInfo, fb_mmap, fb_open, fb_release, proc_exit};
+use userlib::sys::{drm, munmap, proc_exit};
 use userlib::{print_dec, println, str, sys};
 
-const FB_USER_VADDR: u64 = 0x1_0000_0000;
 const FONT_DATA: &[u8] = include_bytes!("font8x16.raw");
 const GLYPH_W: u32 = 8;
 const GLYPH_H: u32 = 16;
@@ -310,47 +309,182 @@ fn dispatch_command(term: &mut Terminal, cmd: &[u8]) -> bool {
     false
 }
 
-/// fbterm 入口: 打开帧缓冲设备 → 映射到用户地址 → 跑行编辑 REPL.
+/// 在 `/dev/dri/card0` 上查询资源、连接器与首选模式.
+fn query_mode(fd: i32) -> Option<(u32, u32, drm::DrmModeModeinfo, u32)> {
+    let mut res = drm::DrmModeCardRes::default();
+    let mut fbs = [0u32; 8];
+    let mut crtcs = [0u32; 4];
+    let mut connectors = [0u32; 4];
+    let mut encoders = [0u32; 4];
+    if drm::get_resources(
+        fd,
+        &mut res,
+        &mut fbs,
+        &mut crtcs,
+        &mut connectors,
+        &mut encoders,
+    ) < 0
+        || res.count_crtcs == 0
+        || res.count_connectors == 0
+    {
+        return None;
+    }
+    let crtc_id = crtcs[0];
+    let connector_id = connectors[0];
+    let mut conn = drm::DrmModeGetConnector {
+        connector_id,
+        ..drm::DrmModeGetConnector::default()
+    };
+    let mut modes = [drm::DrmModeModeinfo::default(); 8];
+    let mut props: [u32; 1] = [0];
+    let mut prop_values: [u64; 1] = [0];
+    let mut mode_encoders = [0u32; 2];
+    if drm::get_connector(
+        fd,
+        &mut conn,
+        &mut modes,
+        &mut props,
+        &mut prop_values,
+        &mut mode_encoders,
+    ) < 0
+        || conn.count_modes == 0
+    {
+        return None;
+    }
+    let count = usize::try_from(conn.count_modes)
+        .unwrap_or(modes.len())
+        .min(modes.len());
+    let mut chosen = modes[0];
+    for mode in &modes[..count] {
+        if mode.hdisplay == 0 || mode.vdisplay == 0 {
+            continue;
+        }
+        if mode.mode_type & drm::DRM_MODE_TYPE_PREFERRED != 0 {
+            chosen = *mode;
+            break;
+        }
+    }
+    if chosen.hdisplay == 0 || chosen.vdisplay == 0 {
+        return None;
+    }
+    let mut depth: u64 = 0;
+    if drm::get_cap(fd, drm::DRM_CAP_DUMB_PREFERRED_DEPTH, &mut depth) < 0 {
+        return None;
+    }
+    let bpp = u32::try_from(depth).ok()?;
+    Some((crtc_id, connector_id, chosen, bpp))
+}
+
+/// fbterm 入口: 打开 DRM/KMS 设备 → 创建 dumb buffer 并映射 → REPL 行编辑.
 ///
 /// # Panics
 ///
-/// 帧缓冲用户映射地址或内核回报的尺寸超出 `usize` 时 panic —— 二者分别是链接期
-/// 常量与内核实测值, 正常路径不可达.
+/// 内核回报的缓冲尺寸超出 `usize` 时 panic —— 该值来自内核实测几何校验,
+/// 正常路径不可达.
 #[unsafe(no_mangle)]
 pub extern "C" fn _start() -> ! {
-    println("[fbterm] Starting user-space terminal...");
+    println("[fbterm] Starting DRM/KMS user-space terminal...");
 
-    let mut info = FbInfo {
-        phys_addr: 0,
-        size: 0,
-        width: 0,
-        height: 0,
-        pitch: 0,
-        bpp: 0,
-        reserved: [0; 3],
+    let fd = drm::open_card();
+    if fd < 0 {
+        println("[fbterm] ERROR: no DRM card device");
+        proc_exit(1);
+    }
+    let Some((crtc_id, connector_id, mode, bpp)) = query_mode(fd) else {
+        println("[fbterm] ERROR: no usable DRM display mode");
+        let _ = drm::close_card(fd);
+        proc_exit(1);
     };
-    if fb_open(&mut info) < 0 {
-        println("[fbterm] ERROR: no framebuffer device");
+    let fourcc = match bpp {
+        16 => drm::DRM_FORMAT_RGB565,
+        24 => drm::DRM_FORMAT_RGB888,
+        _ => drm::DRM_FORMAT_XRGB8888,
+    };
+    if drm::set_master(fd) < 0 {
+        println("[fbterm] ERROR: SET_MASTER failed");
+        let _ = drm::close_card(fd);
+        proc_exit(1);
+    }
+    let width = u32::from(mode.hdisplay);
+    let height = u32::from(mode.vdisplay);
+    let mut dumb = drm::DrmModeCreateDumb::default();
+    if drm::create_dumb(fd, width, height, bpp, &mut dumb) < 0 {
+        println("[fbterm] ERROR: CREATE_DUMB failed");
+        let _ = drm::drop_master(fd);
+        let _ = drm::close_card(fd);
+        proc_exit(1);
+    }
+    let map_addr = drm::map_dumb(fd, dumb.handle, dumb.size);
+    if map_addr <= 0 {
+        println("[fbterm] ERROR: MAP_DUMB failed");
+        let _ = drm::destroy_dumb(fd, dumb.handle);
+        let _ = drm::drop_master(fd);
+        let _ = drm::close_card(fd);
+        proc_exit(1);
+    }
+    let mut fb_id = 0u32;
+    if drm::addfb2(
+        fd,
+        drm::Addfb2 {
+            width,
+            height,
+            pixel_format: fourcc,
+            handle: dumb.handle,
+            pitch: dumb.pitch,
+            offset: 0,
+        },
+        &mut fb_id,
+    ) < 0
+    {
+        println("[fbterm] ERROR: ADDFB2 failed");
+        let _ = munmap(map_addr.cast_unsigned(), drm::aligned_map_size(dumb.size));
+        let _ = drm::destroy_dumb(fd, dumb.handle);
+        let _ = drm::drop_master(fd);
+        let _ = drm::close_card(fd);
         proc_exit(1);
     }
 
-    if fb_mmap(FB_USER_VADDR, info.size, 3) < 0 {
-        println("[fbterm] ERROR: fb_mmap failed");
-        proc_exit(1);
-    }
-
-    let fb_addr = usize::try_from(FB_USER_VADDR).expect("帧缓冲用户映射地址超出 usize");
-    let fb_len = usize::try_from(info.size).expect("帧缓冲尺寸超出 usize");
-    // SAFETY: fb_mmap 已在上方把该地址映射为可写帧缓冲, 长度取自内核回报的尺寸
+    let fb_addr = usize::try_from(map_addr).expect("帧缓冲用户映射地址超出 usize");
+    let fb_len = usize::try_from(dumb.size).expect("帧缓冲尺寸超出 usize");
+    // SAFETY: map_dumb 已把该地址映射为可写 dumb buffer，长度取自内核实测尺寸，
+    // 调用期间映射保持有效，退出前在下方统一 munmap.
     let fb_slice = unsafe {
         core::slice::from_raw_parts_mut(core::ptr::with_exposed_provenance_mut(fb_addr), fb_len)
     };
 
-    let mut term = Terminal::new(fb_slice, info.width, info.height, info.pitch, info.bpp);
+    let mut term = Terminal::new(
+        fb_slice,
+        width,
+        height,
+        dumb.pitch,
+        u8::try_from(bpp).unwrap_or(32),
+    );
     term.draw_screen();
-
     show_banner(&mut term);
 
+    let connectors = [connector_id];
+    if drm::set_crtc(fd, crtc_id, fb_id, &connectors, Some(&mode)) < 0 {
+        println("[fbterm] ERROR: SETCRTC failed");
+        let _ = drm::rmfb(fd, fb_id);
+        let _ = munmap(map_addr.cast_unsigned(), drm::aligned_map_size(dumb.size));
+        let _ = drm::destroy_dumb(fd, dumb.handle);
+        let _ = drm::drop_master(fd);
+        let _ = drm::close_card(fd);
+        proc_exit(1);
+    }
+
+    run_repl(fd, crtc_id, fb_id, &mut term);
+
+    let _ = drm::rmfb(fd, fb_id);
+    let _ = munmap(map_addr.cast_unsigned(), drm::aligned_map_size(dumb.size));
+    let _ = drm::destroy_dumb(fd, dumb.handle);
+    let _ = drm::drop_master(fd);
+    let _ = drm::close_card(fd);
+    proc_exit(0);
+}
+
+/// fbterm 行编辑与命令 REPL；每次按键后提交同一 dumb buffer 到扫描输出.
+fn run_repl(fd: i32, crtc_id: u32, fb_id: u32, term: &mut Terminal) {
     loop {
         let mut c = 0u8;
         let n = sys::read(0, core::slice::from_mut(&mut c));
@@ -359,6 +493,7 @@ pub extern "C" fn _start() -> ! {
             continue;
         }
 
+        let mut exiting = false;
         match c {
             b'\n' | b'\r' => {
                 term.newline();
@@ -372,12 +507,14 @@ pub extern "C" fn _start() -> ! {
                     }
                     term.newline();
 
-                    if dispatch_command(&mut term, &cmd_buf[..cmd_len]) {
-                        break;
+                    if dispatch_command(term, &cmd_buf[..cmd_len]) {
+                        exiting = true;
                     }
                     term.line_len = 0;
                 }
-                term.show_prompt();
+                if !exiting {
+                    term.show_prompt();
+                }
             }
             b'\x7f' | b'\x08' => {
                 if term.line_len > 0 {
@@ -403,13 +540,12 @@ pub extern "C" fn _start() -> ! {
             }
             _ => {}
         }
-    }
-
-    for y in 0..term.height {
-        for x in 0..term.width {
-            term.put_pixel(x, y, 0, 0, 0);
+        if exiting {
+            break;
+        }
+        // 内核 KMS 在 PAGE_FLIP 时把 dumb buffer 共享页重新提交到扫描输出.
+        if drm::page_flip(fd, crtc_id, fb_id, 0, 0) < 0 {
+            println("[fbterm] WARN: PAGE_FLIP failed");
         }
     }
-    let _ = fb_release(FB_USER_VADDR);
-    proc_exit(0);
 }

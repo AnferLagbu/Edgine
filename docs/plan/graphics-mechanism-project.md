@@ -28,15 +28,15 @@
 - **GFX-3 最小 KMS**
   - 描述：至少一个可 modeset 的后端通过 `/dev/dri/card0` legacy KMS ioctl 完成模式枚举/设置、VRAM dumb buffer、page flip 与 vblank 事件；首轮选 QEMU Bochs/DISPI，AMD R5-3500U 真机与 virtio-gpu 后置。
   - 方案：在 functions 层建立最小 KMS 核心（CRTC/connector/encoder/mode 的最小模型）并对接 GFX-2 的 DRM legacy 控制面，privileged 层提供 Bochs DISPI MMIO/PIO 与 VGA 时序读取；详见 GFX-3。
-  - 状态：[]
+  - 状态：[X]
 - **GFX-4 共享缓冲与 fd 传递**
   - 描述：Unix socket `SCM_RIGHTS` 可跨进程传递 fd；`memfd_create` + `ftruncate` + `mmap(MAP_SHARED)` 的文件后端共享内存可被两个进程同时映射并互相可见，供用户态合成器接收客户端 surface。
   - 方案：只做 CPU 可见共享缓冲与 fd 传递，不做 DMA-BUF、fence 或 GPU 加速；详见 GFX-4。
-  - 状态：[]
+  - 状态：[X]
 - **GFX-5 最小 UAPI、e2e 探针与旧接口退役**
   - 描述：把 Linux DRM/KMS legacy ioctl 与 evdev 的常量/结构体收进 `edgine-abi` 和 `userlib`；用用户态测试探针验证“打开 `/dev/dri/card0` → 取 master → 分配 dumb buffer → 画图 → modeset/page flip/等事件 → 读 evdev 输入 → VT 切换/退出/panic 恢复”全链路；迁移 `fbterm` 并退役物理 scanout 直通 syscall。
   - 方案：测试探针只做机制验证，不实现合成器或窗口系统；详见 GFX-5。
-  - 状态：[]
+  - 状态：[X]
 
 ### 非目标与后置边界
 
@@ -143,14 +143,15 @@
     2. 新增测试专用用户态探针（不是合成器产品或生产 init 组件）：打开 `/dev/dri/card0` → `VERSION/GET_CAP/GETRESOURCES` → `SET_MASTER` → 查询模式 → `CREATE_DUMB/MAP_DUMB/ADDFB2` 两块缓冲 → `mmap` 绘制测试图案/简单光标 → `SETCRTC`/`PAGE_FLIP` 并读取 completion event → 从 `/dev/input/event0` 读取按键/鼠标事件并更新光标 → `DROP_MASTER`/关闭退出；另跑 Ctrl+Alt+F1 切回控制台再切回并重新 `SET_MASTER`、owner 被 kill 后控制台恢复、panic 抢占三条场景。
     3. 迁移 `src/user/fbterm` 到 `/dev/dri/card0` dumb buffer + `SETCRTC` 呈现；确认无调用方后删除 `SYS_FB_OPEN` / `SYS_FB_MMAP` / `SYS_FB_RELEASE`、dispatch 分支、`FB_MAP_RECORD`、userlib 包装与 ABI 边界测试中的保留项，`rg "SYS_FB_(OPEN|MMAP|RELEASE)" src host-tests` 归零（历史文档除外）。
     4. 文档收口：更新 [display-stack-design.md](../design/display-stack-design.md)、[guide-hardware-boot.md](../explain/guide-hardware-boot.md) 和本册状态；`basic-display-handoff.md` 只保留历史条目引用。
-  - 状态：[]
+  - 状态：[X]
   - 详情：验收 = 双架构七门槛全绿；QEMU x86_64 同时跑 simpledrm 与 Bochs KMS 两条显示腿，aarch64 跑 simpledrm 腿；探针输出 `[GFX] VERSION/CAP/MASTER/RESOURCES/MODE/DUMB/ADDFB/SETCRTC/FLIP/VBLANK/INPUT/DROP/EXIT` 里程碑；QEMU monitor 发键鼠注入与 VT 切换键，检查串口日志和 screendump；旧 `SYS_FB_*` 检索零命中、旧裸映射测试删除或改写为 DRM 设备契约锁。
+  - 落地：① UAPI 收口：`src/user/lib/src/sys/drm.rs` 新增 `/dev/dri/card0` 薄封装（复用 `edgine_abi::drm::*` 常量/结构，覆盖 `open/close`、`VERSION`、`GET_CAP`、`SET/DROP_MASTER`、`GETRESOURCES`/`GETCONNECTOR`、`CREATE/MAP/DESTROY_DUMB`、`ADDFB2`（参数收为 `Addfb2` 结构体）、`RMFB`、`SETCRTC`、`PAGE_FLIP`、`WAIT_VBLANK`、event 读取/解码）；evdev 常量与结构继续单源在 `edgine-abi::input`。② 探针：新增测试专用 `src/user/gfx-probe`（只随 `--selftest-payload` 进 `/opt/edgine-test/bin/gfx-probe`，由 `init-test` 按 `gfx-uapi.flag` 门控执行并输出 `[GFX5] PASS: drm_uapi_probe`）；覆盖双缓冲 `SETCRTC`/`PAGE_FLIP` + completion event/vblank、键鼠事件驱动白色光标重画、x86 Ctrl+Alt+F2/F1 切走并重新 `SET_MASTER`/`SETCRTC`、子进程 owner 被 SIGKILL 后 master 自动释放与残留 FB 核验、`gfx-panic-probe` 下 GUI 持有显示权时受控 panic 抢占。探针按 `EVIOCGBIT(0,8)` 的 `EV_REL` 能力区分键盘/鼠标，不硬编码 eventN 编号（aarch64 virtio-mmio 枚举顺序与 x86 PS/2 相反）；`WAIT_VBLANK` 在 Bochs 必须成功递增，在 simpledrm 固定模式后端按契约诚实返回 `-EINVAL` 并单独断言。③ `fbterm` 迁移到 DRM/KMS dumb buffer + `SETCRTC`/`PAGE_FLIP`；删除旧物理 scanout 直通链路（`SYS_FB_*` 常量与 dispatch、`FB_MAP_RECORD`、`FB_PHYS_ADDR`/`FB_PHYS_SIZE`、`FB_MMAP_ADDR_MAX`、`driver/fb.rs` 与 userlib 包装），私有号 720–722 留墓碑不复用，ABI 边界测试与宿主契约锁钉住零残留。④ `config/features.toml` 与两份 `Cargo.toml` 登记默认关闭的测试 feature `gfx-panic-probe`，`sys_kgdb_enter` 仅在该 feature 下转受控 panic。⑤ QEMU 腿 `scripts/qemu_gfx_probe_test.sh`（`all`/`x86_64`/`aarch64`/四子腿）：x86_64 Bochs normal、x86_64 cirrus simpledrm、x86_64 Bochs `gfx-panic-probe` panic 抢占（顶部 `(180,0,0)` 红条）、aarch64 DTB simpledrm + virtio 键鼠；screendump/pmemsave 像素断言覆盖输入前后光标位移、VT 切走非 GUI 色/切回恢复、owner 青色帧与 kill 后去色；已接入 `ci/audit.sh full`，宿主契约锁为 `host-tests/tests/gfx5_uapi_probe_contract_test.rs`。已知边界：simpledrm 无 vblank 硬件（`WAIT_VBLANK` 返回 `EINVAL`）；QEMU cirrus `screendump` 报高比模式少 1 行（800x599），脚本按宽度精确 + 高度允许少 1 行解析；aarch64 探针退出时 `munmap` 两块 3 MiB dumb 映射触发逐页 TLB shootdown，清理约需数十秒（脚本已给足窗口，后续 mm TLB 批量刷新优化另行跟进）。
 
 ### 决策记录
 
 - **DECISION-001：内核只做机制，图形合成与图形服务器归用户态**
   - 描述：Edgine 内核只提供硬件访问、显示模式设置、缓冲对象与翻页/同步、显示所有权与 VT/panic 仲裁、输入事件与共享缓冲原语；不实现合成器、窗口管理、客户端协议、渲染策略或桌面会话。
-  - 方案：内核侧变更限定在 privileged 硬件机制 + functions 安全策略 + 最小设备 ABI；`GfxConsole`/VT 只作为启动、panic 与救援文本控制台，不作为图形合成器。`fbterm` 与 `SYS_FB_*` 是过渡验证路径。
+  - 方案：内核侧变更限定在 privileged 硬件机制 + functions 安全策略 + 最小设备 ABI；`GfxConsole`/VT 只作为启动、panic 与救援文本控制台，不作为图形合成器。`fbterm` 与旧物理 scanout 直通曾是 P0/P1 过渡验证路径，已于 GFX-5 完成迁移与退役。
   - 状态：[X]
   - 详情：用户明确裁定的工程理念；后续新增图形功能先按“是否必须由内核仲裁或接触硬件”判断，不属于内核职责的交给用户态图形服务器工程。
 
@@ -179,25 +180,25 @@
   - 详情：VT 热键由内核保留，保证图形服务器崩溃或锁住输入时仍可回到文本控制台；被 kill 后控制台 resume 触发整屏重画。
 
 - **DECISION-006：物理 scanout 直通在 GFX-5 退役**
-  - 描述：`SYS_FB_OPEN`/`SYS_FB_MMAP`/`SYS_FB_RELEASE` 与直接映射物理 scanout 只保留为 P0/P1 过渡验证，不进入目标接口；GFX-5 迁移 `fbterm` 后删除。
+  - 描述：旧帧缓冲直通 syscall（私有号 720–722）与直接映射物理 scanout 曾只保留为 P0/P1 过渡验证，不进入目标接口；GFX-5 迁移 `fbterm` 后已删除。
   - 方案：GFX-2 起新增功能只走 `/dev/dri/card0` + dumb buffer 对象；GFX-5 删除旧 syscall、dispatch 分支、`FB_MAP_RECORD` 与 userlib 包装，并更新 `ref-naming.md` 与 ABI 边界测试。
   - 状态：[X]
-  - 详情：最终用户态只能映射内核分配的缓冲对象，不能映射 scanout 物理页；这同时消除“任意进程可破坏内核控制台/panic 画面”的隔离缺口。
+  - 详情：最终用户态只能映射内核分配的缓冲对象，不能映射 scanout 物理页；这同时消除“任意进程可破坏内核控制台/panic 画面”的隔离缺口。GFX-5 已落地：旧 syscall 常量/dispatch/`FB_MAP_RECORD`/`FB_PHYS_*`/`driver/fb.rs`/userlib 包装全部删除，私有号留墓碑不复用，`fbterm` 与适配后测试探针统一走 DRM/KMS dumb buffer。
 
 ### 验收判据
 
 - **底线**
   - 描述：每批改动仍须满足 `AGENTS.md` §2.3 七门槛：双架构编译、clippy + fmt、`ci/audit.sh full`、`make test-host`、QEMU 集成、内核单测、双架构 rustdoc；不得以测试专用 `#[allow(dead_code)]` 或假接线绕过 F9。
   - 方案：GFX-1..GFX-5 每阶段独立提交并跑七门槛；新增公共内核 API 按 F8 写中文文档；privileged 新增 unsafe 位点逐条 `// SAFETY:`。
-  - 状态：[]
+  - 状态：[X]
 - **功能闭环**
   - 描述：工程完成时，x86_64 与 aarch64 的 simpledrm 后端、x86_64 QEMU Bochs KMS 后端均通过 GFX-5 的 DRM legacy ioctl 探针；输入、显示所有权、DRM master 切换、双缓冲、modeset/page flip、vblank、VT 切换、进程退出/被 kill、panic 接管、共享缓冲 fd 传递全部有可重复 QEMU 腿或宿主契约锁。
   - 方案：以 `[GFX]` 里程碑行和 QEMU 非零退出码/像素断言作为硬判据，负控制至少覆盖无权限/无所有者、非法尺寸与句柄、无效 ioctl、buffer 生命周期、fd 传递失败路径。
-  - 状态：[]
+  - 状态：[X]
 - **边界不外溢**
   - 描述：内核不新增合成器、窗口管理、客户端协议或渲染策略；用户态只新增测试探针与必要的 `fbterm` 迁移，不把桌面/合成器产品写进本工程；后置项保持 `[~]`，不悄悄拉入首轮。
   - 方案：每阶段收口时按本册“非目标与后置边界”自检，并由用户审阅阶段边界。
-  - 状态：[]
+  - 状态：[X]
 
 ### 关联
 

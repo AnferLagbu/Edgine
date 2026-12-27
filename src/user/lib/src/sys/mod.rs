@@ -365,27 +365,6 @@ pub struct Itimerspec {
 // ============================================================
 
 // ============================================================
-// 帧缓冲设备 (FB syscalls — Edgine 私有, 与内核 720-722 对齐)
-// ============================================================
-
-pub const SYS_FB_OPEN: u64 = edgine_abi::linux_syscall::PRIVATE_BASE + 720;
-
-pub const SYS_FB_MMAP: u64 = edgine_abi::linux_syscall::PRIVATE_BASE + 721;
-
-pub const SYS_FB_RELEASE: u64 = edgine_abi::linux_syscall::PRIVATE_BASE + 722;
-
-#[repr(C)]
-pub struct FbInfo {
-    pub phys_addr: u64,
-    pub size: u64,
-    pub width: u32,
-    pub height: u32,
-    pub pitch: u32,
-    pub bpp: u8,
-    pub reserved: [u8; 3],
-}
-
-// ============================================================
 // 网络 socket syscall 常量 — 与内核 syscall/types.rs 对应
 // ============================================================
 
@@ -424,9 +403,6 @@ pub use edgine_abi::dhcpv6::{EG_DHCPV6_GET_POLICY, EG_DHCPV6_SET_POLICY, EgDhcpv
 
 /// evdev 输入事件 ABI (Linux `input_event` 布局与 ioctl 请求号) — 单一权威源 `edgine-abi`.
 pub use edgine_abi::input as evdev;
-
-/// DRM/KMS legacy ioctl ABI (结构布局与命令号) — 单一权威源 `edgine-abi`.
-pub use edgine_abi::drm;
 
 // D8b: poll 事件位 (与内核 `sm_fi.rs` D8b 同值域; poll 族不属 sockopt, 不在
 // 本轮 abi 统一范围, 见 plan S1 范围界定).
@@ -621,6 +597,8 @@ pub const MAP_FIXED_NOREPLACE: i32 = 0x0010_0000;
 
 pub const MAP_ANONYMOUS: i32 = 0x20;
 
+/// DRM/KMS legacy ioctl ABI 薄封装 — 常量/结构单一权威源 `edgine-abi::drm`.
+pub mod drm;
 mod fs;
 mod io;
 mod mem;
@@ -654,8 +632,8 @@ pub use process::{
 pub use system::{
     ahci_qd_fault, ahci_qd_race, ahci_qd_wake, boot_install, disk_format, disk_info, disk_list,
     disk_partition, egdf_driver, env_chdir, env_chroot, env_getcwd, env_pivot_root, fat_format,
-    fb_mmap, fb_open, fb_release, gethostname, hotplug_status, proc_list, reboot, sched_snapshot,
-    sethostname, sysinfo,
+    gethostname, hotplug_status, kgdb_enter, proc_list, reboot, sched_snapshot, sethostname,
+    sysinfo,
 };
 pub use thread::{
     Rseq, clone_thread, exit_group, futex, futex_wait, futex_wait_bitset, futex_wake, gettid, rseq,

@@ -541,6 +541,13 @@ pub fn mirror_line(line: &[u8]) {
 pub fn gfx_console_panic_reclaim(msg: &str) {
     // panic 无条件抢占: 先标记 GUI 暂停, 再尝试接管显示.
     mark_gui_paused();
+    // Bochs KMS 下 GUI 可能已把 Y_OFFSET 指向非零 VRAM 缓冲; 控制台 panic
+    // 画面写回 boot 帧缓冲前必须先恢复 boot 模式的扫描起点, 否则新内容落在
+    // 不可见偏移上, panic 接管名存实亡.
+    #[cfg(target_arch = "x86_64")]
+    if crate::privileged::driver::display::bochs::is_active() {
+        let _ = crate::privileged::driver::display::bochs::restore_boot_mode();
+    }
     if with_console_try(|c, fb| c.panic_reclaim(fb, msg)).is_none() {
         #[cfg(target_arch = "x86_64")]
         vga_text::panic_reclaim();

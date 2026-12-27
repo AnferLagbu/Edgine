@@ -173,6 +173,8 @@ pub extern "C" fn _start() -> ! {
     probe_if_selftest!(selftest, drm_probe(file_present(b"/opt/edgine-test/share/gfx-drm\0")););
     // GFX-4 共享缓冲: UDS SCM_RIGHTS 跨进程传 memfd + ftruncate + mmap(MAP_SHARED).
     probe_if_selftest!(selftest, gfx4_shm_probe(file_present(b"/opt/edgine-test/share/gfx-shm\0")););
+    // GFX-5 最小 UAPI 探针: 独立测试二进制 gfx-probe (DRM 薄封装 + 输入/VT/owner/panic).
+    probe_if_selftest!(selftest, gfx_uapi_probe(file_present(b"/opt/edgine-test/share/gfx-uapi\0")););
     // IPC 机制探针: 覆盖 `kernel_init` 的 `ipc_init()` 接线 (未接线时首次
     // `pipe()` 会按 0..IPC_MAX_PIPES 索引空 Vec 而越界 panic). 须在 fork 前
     // 同步完成, 避免与 echo 子进程的 fd 分配交错.
@@ -8705,5 +8707,39 @@ fn gfx4_shm_probe(enabled: bool) {
             print(step);
             print_char(b'\n');
         }
+    }
+}
+
+/// GFX-5: fork → exec `/opt/edgine-test/bin/gfx-probe` → 父进程收割.
+///
+/// 探针只在 `gfx-uapi` 标记存在时运行，本身不含合成器/生产 init 逻辑；
+/// 父进程等待子进程退出状态 0 并打印汇总标记，供 QEMU 脚本消费.
+fn gfx_uapi_probe(enabled: bool) {
+    if !enabled {
+        return;
+    }
+    let path: &[u8] = b"/opt/edgine-test/bin/gfx-probe\0";
+    if !file_present(path) {
+        println("[GFX5] SKIP: no gfx-probe carrier");
+        return;
+    }
+    let child = fork();
+    if child == 0 {
+        let argv: [*const u8; 2] = [path.as_ptr().cast::<u8>(), core::ptr::null()];
+        let _ = proc_exec(path, &argv, &[]);
+        proc_exit(127);
+    }
+    let Ok(pid) = i32::try_from(child) else {
+        println("[GFX5] FAIL: fork");
+        return;
+    };
+    let mut status = 0i32;
+    let reaped = wait_pid_status(pid, &mut status);
+    if reaped == i64::from(pid) && status == 0 {
+        println("[GFX5] PASS: drm_uapi_probe");
+    } else {
+        print("[GFX5] FAIL: status=");
+        print_dec(i64::from(status));
+        print_char(b'\n');
     }
 }

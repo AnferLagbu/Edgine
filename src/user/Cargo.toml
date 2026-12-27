@@ -6,7 +6,7 @@ edition = "2024"
 resolver = "2"
 members = [
     "lib", "init", "init-common", "init-test", "eash", "install", "fbterm",
-    "httpsrv", "proctest", "exectest", "wasmrun", "reboottest",
+    "httpsrv", "proctest", "exectest", "wasmrun", "reboottest", "gfx-probe",
 ]
 
 [profile.release]

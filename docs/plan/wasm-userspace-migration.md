@@ -32,12 +32,12 @@ WASM 被误述为对齐例外、实则偏离。
 | 前提面 | 现状（源码证据） | 对迁移的影响 |
 |---|---|---|
 | 用户态 alloc | [lib.rs](../../src/user/lib/src/lib.rs) `#![no_std]`，仅 fs/io/str/sys 四模块；`src/user` 全树 `global_allocator` / `alloc::` / `extern crate alloc` **零命中** | wasmi 需 `no_std + alloc`，**用户态堆分配是首前提缺口** |
-| mmap 用户面 | [sys.rs](../../src/user/lib/src/sys.rs) 无 `SYS_MMAP` wrapper（仅 `SYS_FB_MMAP`=721 帧缓冲专用）；内核 `SYS_MMAP`=9 已实装 | alloc 须先补 mmap wrapper；interpreter 只需 `PROT_READ\|WRITE`，不需 exec 内存 |
+| mmap 用户面 | [sys/mod.rs](../../src/user/lib/src/sys/mod.rs) 无 `SYS_MMAP` wrapper（旧帧缓冲专用 721 已随 GFX-5 退役）；内核 `SYS_MMAP`=9 已实装 | alloc 须先补 mmap wrapper；interpreter 只需 `PROT_READ\|WRITE`，不需 exec 内存 |
 | mmap PROT_EXEC | [mprotect.rs:24-28](../../src/kernel/functions/mm/mprotect.rs#L24-L28) `PROT_EXEC` 清 NX | wasmi 纯解释**不用** exec 内存，绕开 JIT 的取指 #PF 问题 |
 | mmap SGEG 能力门 | [mmap.rs:345-348](../../src/kernel/functions/mm/mmap.rs#L345-L348) `pwm_has_capability(pwm, 7, 0x01)` 否则 EACCES | wasm 运行时进程须获授 mmap 能力位 |
 | 用户 #PF 投递 | [handlers.rs](../../src/kernel/privileged/idt/handlers.rs) 用户 #PF → `TerminateProcess`（**非** SIGSEGV 投递） | wasmi 解释器不触发（无 exec/越界取指）；**Wasmtime JIT trap 处理是延后缺口** |
-| WASI 翻译目标 | [sys.rs](../../src/user/lib/src/sys.rs) 已有 read/write/open/close/lseek/stat/mkdir/socket 族/clock_gettime/nanosleep/clone_thread/futex 等 wrapper | 38 函数多数有落点；缺口 = random_get / fd_prestat / path_* 映射 |
-| 退役面（用户侧） | `src/user/lib/src/sys.rs` 的 `wasm_load/run/get_info/unload` + `edgine_abi::wasm` re-export | **已随 P4 删除（2026-11-27）** |
+| WASI 翻译目标 | [sys/mod.rs](../../src/user/lib/src/sys/mod.rs) 已有 read/write/open/close/lseek/stat/mkdir/socket 族/clock_gettime/nanosleep/clone_thread/futex 等 wrapper | 38 函数多数有落点；缺口 = random_get / fd_prestat / path_* 映射 |
+| 退役面（用户侧） | `src/user/lib` 的 `wasm_load/run/get_info/unload` + `edgine_abi::wasm` re-export | **已随 P4 删除（2026-11-27）** |
 | 退役面（内核侧） | `edgine-abi/src/wasm.rs` `EG_WASM_*`=766-769；`functions/syscall/dispatch.rs` `dispatch_wasm`；`functions/wasm/` 九子模块；`src/user/wasmstub` | **已于 2026-11-27 随 P4 真删**（F9 零抑制） |
 | exec 魔数派发 | [exec.rs](../../src/kernel/functions/proc/exec.rs) 的 `\0asm` 分支：P4 后为本地 `is_wasm_image` + 常量 `/bin/wasmrun`，唯一派发目标 | 已收口（P4） |
 

@@ -72,6 +72,8 @@ menuentry "Edgine" {
 
 **接管时回放**：`GfxConsole` 建立时屏上是空的——接管之前已经写进串口和日志环形缓冲的行不会自己出现。`display_init` 在 `gfx_console_init` 返回「接管成功」后调 [klog::replay_to_console](../../src/kernel/privileged/klog/mod.rs)，把环里现存历史按行补画到屏上（等价于 Linux `fbcon` 接管时按 `CON_PRINTBUFFER` 回放 log buffer，见 [console/mod.rs](../../src/kernel/privileged/console/mod.rs)）；接管失败时**不**回放，否则 `mirror_line` 会退回文本控制台，把已实时显示过的行再打一遍。回放只在日志锁内取快照、锁外写控制台，与 `klog_output` 同口径。**并发边界**：图形控制台实例托管在 `GFX_CONSOLE` 锁里（[console/mod.rs](../../src/kernel/privileged/console/mod.rs)），持锁才拿得到 `&mut GfxConsole`，因此 AP 上线后任意 CPU 的日志都能继续落屏；原先「AP 启动前关闭帧缓冲镜像」的总闸已退役。锁序固定为 `GFX_CONSOLE` → `GLOBAL_FRAMEBUFFER`（同层 13，先取控制台令牌再取帧缓冲锁）。**仍不在射程**的是「锁内再 log」的中断重入（NMI 一类）：那需要 per-console ownership（Linux `nbcon` 的方向），当前表现为该次输出被吞、不崩。日志侧：TLB shootdown 逐条全打、不做采样——开发期代序与目标核集合是排障主证据。曾在慢速控制台上临时采样压启动时间；控制台改为整页上翻后已撤销采样：QEMU 端到端在全量 759 条 shootdown 日志下 21.3 s（采样版 20.1 s，就绪窗口 40 s）。控制台自身也不再逐行整屏搬移：满屏后一次上翻约 1/4 屏，显存搬移从「每行一次整屏」降到「每 1/4 屏一次」——真机显存属不可缓存区间，逐行「读 + 写」整屏会把启动日志拖成分钟级扫描条（见 [basic-display-handoff.md](../plan/basic-display-handoff.md)）。
 
+**运行期图形显示接口（GFX-5）**：引导期帧缓冲只作为内核控制台与 simpledrm 后端的来源；用户态显示控制面统一为 `/dev/dri/card0` 上的 Linux DRM/KMS legacy ioctl（布局与常量单源在 `src/rust/edgine-abi/src/drm.rs`，`src/user/lib/src/sys/drm.rs` 提供薄封装）。`fbterm` 与测试专用探针 `gfx-probe` 都经 master + dumb buffer + `SETCRTC`/`PAGE_FLIP` 呈现，不再直接映射物理 scanout；旧帧缓冲直通 syscall 已退役，私有号 720–722 留墓碑不复用。QEMU 双架构验收腿为 `scripts/qemu_gfx_probe_test.sh`：x86_64 Bochs normal、x86_64 cirrus simpledrm、x86_64 Bochs 受控 `gfx-panic-probe` panic 抢占（GUI 持权时回到 boot 模式并绘制顶部红条）以及 aarch64 DTB simpledrm + virtio 键鼠，覆盖输入/光标、VT 切走重获 master、owner 被 kill 恢复与像素断言。
+
 诊断介质用 `make ARCH=x86_64 iso-text` 产出 `other/build/x86_64/edgine-text.iso`：GRUB 全程 `terminal_output console`、不加载 `gfxterm`，内核侧的类型 5 已被改写，装载器因此不设图形模式，机器保持固件遗留的 VGA 文本模式。该介质在 UEFI 上不会出字（UEFI 没有 VGA 文本模式），此时它退化为"无帧缓冲分支"，行为可预期但屏幕无输出。
 
 写入 USB 后，在目标机 BIOS/UEFI 启动菜单选择该 USB 设备即可。若要直接写入块设备：
@@ -466,6 +468,7 @@ booti ${AARCH64_LOAD_ADDR} ${AARCH64_INITRD_ADDR} ${fdtcontroladdr}
 - [explain-framekernel.md](./explain-framekernel.md)：框内核架构与 6 条安全不变式（I1-I6）——真机路径同样受其约束。
 - [make_boot_medium.sh](../../scripts/make_boot_medium.sh)：双架构引导介质制作脚本。
 - [qemu_boot_test.sh](../../scripts/qemu_boot_test.sh)：QEMU 启动回归（真机验证的自动化对照）。
+- [qemu_gfx_probe_test.sh](../../scripts/qemu_gfx_probe_test.sh)：GFX-5 双架构 DRM UAPI / 输入 / VT / owner-kill / panic 抢占 QEMU 验收腿。
 - `src/kernel/privileged/link/aarch64.ld`：arm64 Image 头与低半区引导区 / 高半区内核区的链接契约。
 - `src/kernel/privileged/boot/aarch64/start.S`：Image 头、DTB 捕获、异常级降级、引导页表。
 - `src/kernel/privileged/boot/aarch64/entry.rs`：DTB 应用与硬件基址覆盖、启动里程碑输出。

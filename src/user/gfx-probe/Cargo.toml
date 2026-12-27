@@ -1,0 +1,7 @@
+[package]
+name = "gfx-probe"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+userlib = { path = "../lib" }

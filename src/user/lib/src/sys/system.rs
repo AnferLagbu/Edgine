@@ -1,12 +1,12 @@
 //! 模块 `system`。
 
 use super::{
-    EG_EGDF_DRIVER, FbInfo, SYS_AHCI_QD_FAULT, SYS_AHCI_QD_RACE, SYS_AHCI_QD_WAKE, SYS_CHDIR,
-    SYS_CHROOT, SYS_FB_MMAP, SYS_FB_OPEN, SYS_FB_RELEASE, SYS_GETCWD, SYS_PIVOT_ROOT,
-    SYS_SGEG_DISK_FORMAT, SYS_SGEG_DISK_INFO, SYS_SGEG_DISK_INSTALL, SYS_SGEG_DISK_LIST,
-    SYS_SGEG_DISK_PARTITION, SYS_SGEG_FAT_FORMAT, SYS_SGEG_GETHOSTNAME, SYS_SGEG_HOTPLUG_STATUS,
-    SYS_SGEG_PROC_LIST, SYS_SGEG_REBOOT, SYS_SGEG_SCHED_SNAPSHOT, SYS_SGEG_SETHOSTNAME,
-    SYS_SYSINFO, SysInfo, UserDiskInfo, arg_bits, ret_i32, sys0, sys1, sys2, sys3, sys4,
+    EG_EGDF_DRIVER, SYS_AHCI_QD_FAULT, SYS_AHCI_QD_RACE, SYS_AHCI_QD_WAKE, SYS_CHDIR, SYS_CHROOT,
+    SYS_GETCWD, SYS_PIVOT_ROOT, SYS_SGEG_DISK_FORMAT, SYS_SGEG_DISK_INFO, SYS_SGEG_DISK_INSTALL,
+    SYS_SGEG_DISK_LIST, SYS_SGEG_DISK_PARTITION, SYS_SGEG_FAT_FORMAT, SYS_SGEG_GETHOSTNAME,
+    SYS_SGEG_HOTPLUG_STATUS, SYS_SGEG_PROC_LIST, SYS_SGEG_REBOOT, SYS_SGEG_SCHED_SNAPSHOT,
+    SYS_SGEG_SETHOSTNAME, SYS_SYSINFO, SysInfo, UserDiskInfo, arg_bits, ret_i32, sys0, sys1, sys2,
+    sys4,
 };
 
 #[must_use]
@@ -96,6 +96,16 @@ pub fn reboot(cmd: i32) -> i64 {
     // 门只搬运值, 内核按数值分派重启命令, 无用户内存访问.
     // cmd 取 [`REBOOT_CMD_RESTART`] / [`REBOOT_CMD_HALT`] (单一权威源 `edgine-abi`).
     unsafe { sys1(SYS_SGEG_REBOOT, arg_bits(i64::from(cmd))) }
+}
+
+/// `EG_KGDB_ENTER` — 调试陷入入口；普通内核无串口调试器时返回 `-ENODEV`.
+///
+/// GFX-5 测试专用内核 feature `gfx-panic-probe` 会把它改写成受控 panic 触发点，
+/// 用于在 GUI 持有显示权时验证 panic 抢占；生产内核保持原语义.
+#[must_use]
+pub fn kgdb_enter() -> i64 {
+    // SAFETY: S 类 — 无指针参数，内核只根据当前任务与调试配置决定返回或陷入.
+    unsafe { sys0(edgine_abi::linux_syscall::private::EG_KGDB_ENTER) }
 }
 
 pub fn proc_list(buf: &mut [u8], max_entries: u32) -> i32 {
@@ -221,26 +231,4 @@ pub fn ahci_qd_fault() -> i32 {
 pub fn ahci_qd_race() -> i32 {
     // SAFETY: S 类 — 无参数, 内核不做用户指针解引用.
     unsafe { ret_i32(sys1(SYS_AHCI_QD_RACE, 0)) }
-}
-
-pub fn fb_open(info: &mut FbInfo) -> i64 {
-    // SAFETY: T 类 — FbInfo 是 repr(C) 定长结构, 指针由 from_mut 从活借用取得且
-    // 借用存活至返回; 内核 sys_fb_open 校验用户起始地址后经 write_struct 写入
-    // 整个结构 (两侧布局同为 repr(C) 定长); 其 flags 形参在内核名为 _flags 且
-    // 未被使用, 故 sys1 不显式传 a1 不影响语义.
-    unsafe { sys1(SYS_FB_OPEN, core::ptr::from_mut::<FbInfo>(info) as u64) }
-}
-
-#[must_use]
-pub fn fb_mmap(addr: u64, size: u64, prot: i32) -> i64 {
-    // SAFETY: S 类 — 三参全是数值: addr 是请求映射的目标虚拟地址值, size 是
-    // 长度, prot 是保护标志; 本层不解引用 addr, 映射由内核页表机制建立.
-    unsafe { sys3(SYS_FB_MMAP, addr, size, arg_bits(i64::from(prot))) }
-}
-
-#[must_use]
-pub fn fb_release(addr: u64) -> i64 {
-    // SAFETY: S 类 — addr 是先前 fb_mmap 用过的虚拟地址数值, 本层不解引用;
-    // 内核 sys_fb_release 按映射记录解除页表映射.
-    unsafe { sys1(SYS_FB_RELEASE, addr) }
 }

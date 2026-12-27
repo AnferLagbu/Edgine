@@ -128,7 +128,7 @@ fn private_numbers_are_shared_across_arches() {
         private::SYS_SGEG_LOGIN,
         private::SYS_SGEG_SCHED_SNAPSHOT,
         private::SYS_AHCI_QD_WAKE,
-        private::SYS_FB_OPEN,
+        private::EG_KGDB_ENTER,
         private::EG_GETADDRINFO,
         private::EG_DHCPV6_SET_POLICY,
         private::EG_EGDF_DRIVER,
@@ -299,4 +299,24 @@ fn ns4_private_number_single_source_stable() {
         private::SYS_SGEG_SET_DOMAIN_FLAGS,
         p::SYS_SGEG_SET_DOMAIN_FLAGS
     );
+}
+
+#[test]
+fn gfx_uapi_retires_legacy_fb_syscalls_in_favor_of_drm_device() {
+    // GFX-5: 旧物理 scanout 直通 syscall 必须保持退役, 图形控制面统一经
+    // /dev/dri/card0 的 DRM/KMS legacy ioctl (UAPI 冻结于 edgine-abi::drm).
+    let private_abi = include_str!("../../src/rust/edgine-abi/src/linux_syscall/private.rs");
+    for suffix in ["OPEN", "MMAP", "RELEASE"] {
+        let retired = format!("SYS_FB_{suffix}");
+        assert!(
+            !private_abi.contains(&retired),
+            "遗留帧缓冲 syscall {retired} 不得重新进入私有 ABI"
+        );
+    }
+    let other_dispatch = include_str!("../../src/kernel/functions/syscall/dispatch/other.rs");
+    assert!(!other_dispatch.contains("SYS_FB_"));
+    let userlib_drm = include_str!("../../src/user/lib/src/sys/drm.rs");
+    assert!(userlib_drm.contains("DRM_CARD_PATH"));
+    assert!(userlib_drm.contains("/dev/dri/card0"));
+    assert!(userlib_drm.contains("pub use edgine_abi::drm::*;"));
 }

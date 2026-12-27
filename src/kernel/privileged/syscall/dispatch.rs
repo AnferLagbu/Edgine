@@ -15,10 +15,6 @@ use super::types::{
 // SYS_SGEG_DISK_INSTALL 分支已迁至 functions (T2 批 5), 编号常量仅在 types.rs 保留
 // (aarch64 生产构建不引用, 与迁移前 cfg 门控语义一致)
 
-/// `fb_mmap` 目标虚拟地址上界 — 集中定义于 `privileged::constants::limits`
-/// (与用户指针校验边界语义不同, 见该常量注释).
-use crate::privileged::constants::limits::FB_MMAP_ADDR_MAX;
-
 /// `make test-smp` 门槛埋点: 是否已收到首个来自用户态 (CPL3) 的 syscall.
 ///
 /// 该埋点是一次性的 (避免刷屏), 用于证明"用户态确实执行过指令" ——
@@ -327,11 +323,6 @@ fn syscall_dispatch_impl(num: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, 
         // T2 批 5 (syscall-followup): SYS_SGEG_DISK_INSTALL / SYS_SGEG_HOTPLUG_STATUS
         // 分支已迁至 functions (functions::sgeg::storage::disk::boot_install_syscall /
         // hotplug_status_syscall), 委托本层机制 (sys_boot_install / sys_hotplug_status).
-
-        // ==================== 帧缓冲设备 ====================
-        // T2 批 5 (syscall-followup): SYS_FB_OPEN / SYS_FB_MMAP / SYS_FB_RELEASE 分支
-        // 已迁至 functions (functions::driver::fb::fb_*_syscall), 委托本层机制
-        // (机制函数: sys_fb_open / sys_fb_mmap / sys_fb_release).
 
         // 未匹配的 syscall 编号
         _ => Errno::Enosys.as_ret(),
@@ -703,167 +694,6 @@ pub fn sys_hotplug_status(buf: *mut u8, buf_size: u32) -> i64 {
         return Errno::Efault.as_ret();
     }
     i64::from(offset)
-}
-
-// ============================================================================
-// 帧缓冲设备
-// ============================================================================
-
-/// `fb_mmap` 建立的映射记录 (cr3, 起始 vaddr, 页数) — 供 `fb_release` 解除映射
-///
-/// SIMPLIFIED: 仅单槽记录 (当前唯一用户 fbterm 单次 mmap); 影响面: 多进程/
-/// 多映射场景 release 仅清最后一条映射; 何时需扩展: 引入 per-process 映射表
-/// (per-fd fb 句柄状态) 后替换.
-static FB_MAP_RECORD: crate::privileged::sync::IrqSpinLock<Option<(u64, u64, u64)>> =
-    crate::privileged::sync::IrqSpinLock::new(None);
-
-#[repr(C)]
-#[derive(Copy, Clone)]
-struct FbInfo {
-    phys_addr: u64,
-    size: u64,
-    width: u32,
-    height: u32,
-    pitch: u32,
-    bpp: u8,
-    _pad: [u8; 3],
-}
-
-/// `sys_fb_open` — 查询帧缓冲信息 (机制: FB 驱动读取 + 用户结构写入)
-///
-/// T2 批 5 (syscall-followup): syscall 策略入口迁至 functions
-/// (`functions::driver::fb::fb_open_syscall`), 本函数保留为机制库.
-///
-/// # Panics
-/// 当帧缓冲已注册 (`get_framebuffer()` 返回 `Some`) 但守卫内部状态为空时
-/// (`as_ref().unwrap()`) panic — 属驱动注册阶段的内部不变量破坏.
-pub fn sys_fb_open(info_ptr: u64, _flags: u64) -> i64 {
-    if info_ptr == 0 || !raw::check_user_ptr(info_ptr) {
-        return Errno::Efault.as_ret();
-    }
-
-    let fb_addr =
-        crate::privileged::driver::FB_PHYS_ADDR.load(core::sync::atomic::Ordering::Acquire);
-    if fb_addr == 0 {
-        return Errno::Enodev.as_ret();
-    }
-
-    let fb_size =
-        crate::privileged::driver::FB_PHYS_SIZE.load(core::sync::atomic::Ordering::Acquire);
-
-    let (width, height, pitch, bpp) = match crate::privileged::driver::get_framebuffer() {
-        Some(guard) => {
-            let fb = guard.as_ref().unwrap();
-            (
-                fb.width(),
-                fb.height(),
-                fb.pitch(),
-                crate::privileged::glue::low_u8_from_usize(fb.format().bits_per_pixel()),
-            )
-        }
-        None => return Errno::Enodev.as_ret(),
-    };
-
-    let info = FbInfo {
-        phys_addr: fb_addr,
-        size: fb_size,
-        width,
-        height,
-        pitch,
-        bpp,
-        _pad: [0; 3],
-    };
-
-    // 完整判据 (区间/回绕/已映射/对齐) 与 SMAP 代理由 raw::write_struct 自带.
-    if !raw::write_struct(info_ptr, &info) {
-        return Errno::Efault.as_ret();
-    }
-    0
-}
-
-/// `sys_fb_mmap` — 建立帧缓冲页映射 (机制: 页表操作)
-///
-/// T2 批 5 (syscall-followup): syscall 策略入口迁至 functions
-/// (`functions::driver::fb::fb_mmap_syscall`), 本函数保留为机制库
-/// (页表映射, unsafe). 成功建立映射后记录到 `FB_MAP_RECORD` 供 release 解除.
-pub fn sys_fb_mmap(target_vaddr: u64, size: u64, _prot: u64) -> i64 {
-    if target_vaddr == 0 || target_vaddr & 0xFFF != 0 {
-        return Errno::Einval.as_ret();
-    }
-    if target_vaddr > FB_MMAP_ADDR_MAX - size {
-        return Errno::Einval.as_ret();
-    }
-
-    let fb_phys =
-        crate::privileged::driver::FB_PHYS_ADDR.load(core::sync::atomic::Ordering::Acquire);
-    if fb_phys == 0 {
-        return Errno::Enodev.as_ret();
-    }
-
-    let fb_total =
-        crate::privileged::driver::FB_PHYS_SIZE.load(core::sync::atomic::Ordering::Acquire);
-    if size > fb_total {
-        return Errno::Einval.as_ret();
-    }
-
-    let cr3 = crate::privileged::proc::user_proc::user_entry_cr3
-        .load(core::sync::atomic::Ordering::SeqCst);
-    if cr3 == 0 {
-        return Errno::Enodev.as_ret();
-    }
-
-    let flags = crate::privileged::mm::PageFlags::PRESENT
-        | crate::privileged::mm::PageFlags::WRITABLE
-        | crate::privileged::mm::PageFlags::USER
-        | crate::privileged::mm::PageFlags::WRITE_THROUGH;
-
-    let phys_page_aligned = fb_phys & !(crate::privileged::mm::PAGE_SIZE - 1);
-    let offset = fb_phys - phys_page_aligned;
-    let pages = (size + offset).div_ceil(crate::privileged::mm::PAGE_SIZE);
-
-    for i in 0..pages {
-        let pa = crate::privileged::mm::PhysAddr(
-            phys_page_aligned + i * crate::privileged::mm::PAGE_SIZE,
-        );
-        let va =
-            crate::privileged::mm::VirtAddr(target_vaddr + i * crate::privileged::mm::PAGE_SIZE);
-        crate::privileged::mm::Vmm::map_page_in_table(cr3, va, pa, flags);
-    }
-
-    // 记录映射区间供 release 解除 (单槽, 见 FB_MAP_RECORD SIMPLIFIED 注释)
-    *FB_MAP_RECORD.lock() = Some((cr3, target_vaddr, pages));
-
-    target_vaddr.cast_signed()
-}
-
-/// `sys_fb_release` — 解除帧缓冲页映射 (机制: 页表操作)
-///
-/// T2 批 5 (syscall-followup): 自空 stub 实装 — 依 `FB_MAP_RECORD` 解除
-/// `sys_fb_mmap` 建立的映射并清记录. syscall 策略入口迁至 functions
-/// (`functions::driver::fb::fb_release_syscall`).
-pub fn sys_fb_release(vaddr: u64) -> i64 {
-    let mut record = FB_MAP_RECORD.lock();
-    if let Some((cr3, va, pages)) = *record {
-        if vaddr != va {
-            return Errno::Einval.as_ret();
-        }
-        for i in 0..pages {
-            #[cfg(target_arch = "x86_64")]
-            crate::privileged::mm::get_vmm().unmap_page_in_table(
-                cr3,
-                crate::privileged::mm::VirtAddr(va + i * crate::privileged::mm::PAGE_SIZE),
-            );
-            #[cfg(target_arch = "aarch64")]
-            crate::privileged::mm::vmm::Aarch64Vmm::unmap_page_in_table(
-                cr3,
-                crate::privileged::mm::VirtAddr(va + i * crate::privileged::mm::PAGE_SIZE),
-            );
-        }
-        *record = None;
-        0
-    } else {
-        Errno::Einval.as_ret()
-    }
 }
 
 // ============================================================================

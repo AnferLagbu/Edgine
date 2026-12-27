@@ -229,9 +229,9 @@ pub fn kpti_kernel_pml4() -> u64 {
 //   整棵子树 (PDPT/PD/PT), 等于把内核高半区的一整段映射面重新注入用户页表 ——
 //   正是本工程要消除的 Meltdown 隔离缺口;
 // - 用户页表已不再需要内核高半区 MMIO: 内核访问 MMIO 全部发生在内核 CR3 下
-//   (syscall/中断入口在第一条指令即切 `KERNEL_PML4`), 而用户态访问帧缓冲走
-//   低半区**用户**映射 (`fb_mmap_syscall` → `map_page_in_table`, 受"安全门 1"
-//   约束, 不复用内核高半区条目)。
+//   (syscall/中断入口在第一条指令即切 `KERNEL_PML4`), 而用户态图形走
+//   `/dev/dri/card0` 的 DRM dumb buffer 共享页 (GFX-2..GFX-5), 不映射物理
+//   scanout, 也不复用内核高半区条目。
 //
 // 原两处调用点 (`map_2mb_page` / `map_1gb_page`) 已同步删除其同步分支。
 

@@ -1203,6 +1203,25 @@ if [ "$MODE" = "full" ]; then
             err "QEMU 双架构 GFX-4 共享缓冲链路失败 (exit=$GFX4_RC, 全量输出见 $GFX4_EVIDENCE)"
         fi
 
+        # GFX-5 UAPI 探针腿: 双架构 QEMU 跑 /opt/edgine-test/bin/gfx-probe,
+        # 覆盖 x86 Bochs normal / x86 cirrus simpledrm / x86 Bochs+gfx-panic-probe
+        # 受控 panic 抢占 / aarch64 DTB simpledrm+virtio 键鼠四条子腿; 探针通过
+        # userlib::sys::drm 薄封装走 VERSION/CAP/RESOURCES/MODE/MASTER/DUMB/ADDFB/
+        # SETCRTC/PAGE_FLIP/VBLANK/INPUT/VT/owner-kill 全链路.
+        GFX5_EVIDENCE="$EVIDENCE_DIR/audit_qemu_gfx_probe.log"
+        set +e
+        GFX5_OUT=$("$PROJECT_ROOT/scripts/qemu_gfx_probe_test.sh" all 2>&1)
+        GFX5_RC=$?
+        set -e
+        printf '%s\n' "$GFX5_OUT" > "$GFX5_EVIDENCE"
+        printf '%s\n' "$GFX5_OUT" | tail -8
+        printf '   全量输出: %s\n' "$GFX5_EVIDENCE"
+        if [ "$GFX5_RC" -eq 0 ]; then
+            ok "QEMU 双架构 GFX-5 DRM UAPI 探针、输入/VT/owner-kill/panic 抢占全链路通过"
+        else
+            err "QEMU 双架构 GFX-5 UAPI 探针链路失败 (exit=$GFX5_RC, 全量输出见 $GFX5_EVIDENCE)"
+        fi
+
         # K-07a: 线程组判据的固定轮次压力 (专项脚本 scripts/thread_stress_test.sh).
         # 多线程缺陷 (丢唤醒 / join 竞态 / 跨核时序) 天然偶发, 单次启动不足以判稳;
         # full 档固定每架构 N 轮 (默认 3, THREAD_STRESS_ROUNDS 可上调). 与上一子腿

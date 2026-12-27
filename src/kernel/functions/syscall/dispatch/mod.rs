@@ -21,7 +21,7 @@
 //!   定时器, 事件轮询,
 //!   eventfd/signalfd/timerfd, `io_uring` (setup/enter) 与 eBPF (bpf),
 //!   kexec (`kexec_load`) 等, SGEG 私有 syscall (含 `disk_install/hotplug`),
-//!   帧缓冲 (`fb_open/fb_mmap/fb_release`), 存储设备, inotify,
+//!   存储设备, inotify,
 //!   内存建议与锁定, 进程创建/等待, 系统信息, CPU 亲和性, 进程优先级,
 //!   设备固件 (`fw_load/fw_get/fw_get_info/fw_detach`),
 //!   内核调试跟踪 (`ftrace_enable/disable/read/stat`, `kgdb_enter`),

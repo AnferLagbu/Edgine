@@ -58,13 +58,13 @@ pub const SYS_OPENAT: u64 = edgine_abi::linux_syscall::SYS_OPENAT;
 
 // Edgine 私有扩展：双架构同号，段表以 types.rs / private.rs 为准，本册不复抄
 pub const SYS_SGEG_LOGIN: u64 = edgine_abi::linux_syscall::PRIVATE_BASE + 400;
-pub const SYS_FB_OPEN: u64 = edgine_abi::linux_syscall::PRIVATE_BASE + 720;
+// 720–722: 帧缓冲直通旧槽位（GFX-5 退役, 不复用）
 pub const EG_FW_LOAD: u64 = edgine_abi::linux_syscall::PRIVATE_BASE + 730;
 ```
 
 ### 编号空间分配
 
-两段归属，而非两段号区：**Linux 原生公开编号**（`nr < PRIVATE_BASE`，两架构各自按本架构 Linux UAPI 取值，含 Linux 后续新增的号）与 **Edgine 私有编号**（`PRIVATE_BASE <= nr < PRIVATE_END`，即 `0x4000_0000–0x4000_1FFF`，按功能分区并预留扩展）。段名一律标注在 `privileged/syscall/types.rs` 与 `linux_syscall/private.rs` 的分区注释里，本册只记归属判据、不复抄段表。私有段内的常量名有两族——沿用 Linux 名的 `SYS_*`（如 `SYS_SGEG_LOGIN = PRIVATE_BASE + 400`、`SYS_seteuid`）与 EG 自有的 `EG_*`（如 `EG_FW_LOAD = PRIVATE_BASE + 730`）。故旧表述"400+ 用户态 / 700+ 内核态"不成立：`SYS_FB_*`（offset 720-722）与 `EG_FW_*`（offset 730-733）同处 700 区却分属用户态与内核态语义。
+两段归属，而非两段号区：**Linux 原生公开编号**（`nr < PRIVATE_BASE`，两架构各自按本架构 Linux UAPI 取值，含 Linux 后续新增的号）与 **Edgine 私有编号**（`PRIVATE_BASE <= nr < PRIVATE_END`，即 `0x4000_0000–0x4000_1FFF`，按功能分区并预留扩展）。段名一律标注在 `privileged/syscall/types.rs` 与 `linux_syscall/private.rs` 的分区注释里，本册只记归属判据、不复抄段表。私有段内的常量名有两族——沿用 Linux 名的 `SYS_*`（如 `SYS_SGEG_LOGIN = PRIVATE_BASE + 400`、`SYS_seteuid`）与 EG 自有的 `EG_*`（如 `EG_FW_LOAD = PRIVATE_BASE + 730`）。故旧表述"400+ 用户态 / 700+ 内核态"不成立：已退役且不复用的帧缓冲直通旧槽位（offset 720–722）与 `EG_FW_*`（offset 730–733）同处 700 区。
 
 ### 关键认知
 

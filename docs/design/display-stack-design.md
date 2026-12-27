@@ -55,7 +55,7 @@
 
 - **内核只做机制，合成器归用户态**：内核负责显示控制器与模式设置、缓冲对象生命周期与 page flip/vblank、显示所有权与 VT/panic 仲裁、输入事件设备（evdev 兼容）、共享缓冲与 fd 传递；不实现图形合成、窗口管理、客户端协议、光标合成或渲染策略。图形服务器本体属于用户态工程。
 - **VT 与文本控制台的定位**：`GfxConsole` / VT 只承担启动、panic、救援和文本控制台职责，不是图形合成器；GUI 运行时文本控制台挂起，切回时重画。
-- **过渡接口定位**：`fbterm` 与 `SYS_FB_*` 的物理 scanout 直通是 P0/P1 的临时验证路径，不是目标模型；机制落地后迁移到 `/dev/dri/card0` + dumb buffer 接口并退役。
+- **过渡接口已退役（GFX-5）**：`fbterm` 已迁移到 `/dev/dri/card0` 的 dumb buffer + `SETCRTC`/`PAGE_FLIP` 呈现；旧的物理 scanout 直通 syscall、`FB_MAP_RECORD` 与 `FB_PHYS_*` 全局已删除，私有号 720–722 留墓碑不复用。最终用户态只能映射内核分配的缓冲对象，不能映射物理 scanout。
 - 不在 KMS 之前引入正式合成器；单进程测试探针只用于验证机制，不是图形服务器产品。不把 GUI 直接画到 boot framebuffer 上绕过所有权。
 - 不保留 VGA 文本模式作为 GUI 运行时的一部分；`vga_text` 只作无帧缓冲 / 文本介质的兜底，等价 `vgacon`。
 - 不做 macOS 式「GUI 独占、无 VT」，也不做 Plan 9 式「内核完全不管显示」。
@@ -69,7 +69,7 @@
 - `src/kernel/privileged/console/vga_text.rs`：文本介质兜底，保留但不参与 GUI 运行时。
 - `klog` 的 `mirror_line`：未来路由到 active VT，而不是固定 `GfxConsole`。
 - `src/kernel/privileged/driver/input/` 与输入核心：提供 evdev 兼容的 `/dev/input/event*` 事件通道；VT 切换热键仍由内核消费。
-- `src/kernel/privileged/syscall/dispatch.rs` 的 `sys_fb_*` 与 `src/user/fbterm`：过渡路径，目标由 `/dev/dri/card0` + dumb buffer 取代并退役。
+- 用户态显示访问：统一经 `/dev/dri/card0` 的 Linux DRM/KMS legacy ioctl；布局与常量在 `src/rust/edgine-abi/src/drm.rs`，薄封装在 `src/user/lib/src/sys/drm.rs`，`src/user/fbterm` 与测试探针 `src/user/gfx-probe` 均只经该路径呈现（`fbterm` 原物理 scanout 直通已退役）。
 - `src/kernel/functions/net/syscall.rs` 的 UDS `SCM_RIGHTS` 与 `memfd_create` / `mmap`：用户态合成器接收客户端共享缓冲的传递原语。
 
 ## 六、验证策略

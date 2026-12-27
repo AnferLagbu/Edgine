@@ -204,6 +204,8 @@ USER_FBTERM_ELF = $(RUST_USER_TARGET)/fbterm
 USER_HTTPSRV_ELF = $(RUST_USER_TARGET)/httpsrv
 USER_TEST_ELF = $(RUST_USER_TARGET)/proctest
 USER_EXECTEST_ELF = $(RUST_USER_TARGET)/exectest
+# GFX-5: 测试专用 DRM/KMS UAPI 探针 (仅 selftest 载荷打包, 不进入生产 initramfs).
+USER_GFX_PROBE_ELF = $(RUST_USER_TARGET)/gfx-probe
 # R3: 真重启腿载荷 (scripts/qemu_reboot_test.sh 以它为 /init 打包专用 cpio);
 # 不参与出货 initramfs 归档布局, 只在 cpio 规则里作构建依赖.
 USER_REBOOTTEST_ELF = $(RUST_USER_TARGET)/reboottest
@@ -491,13 +493,14 @@ user: $(USER_BUILD_DIR)/init.bin $(USER_BUILD_DIR)/init-test.bin \
       $(USER_BUILD_DIR)/eash.bin $(USER_BUILD_DIR)/install.bin \
       $(USER_BUILD_DIR)/fbterm.bin $(USER_BUILD_DIR)/httpsrv.bin \
       $(USER_BUILD_DIR)/proctest.bin $(USER_BUILD_DIR)/exectest.bin \
+      $(USER_BUILD_DIR)/gfx-probe.bin \
       $(USER_BUILD_DIR)/wasmrun.bin \
       $(USER_BUILD_DIR)/reboottest.bin $(USER_PROBE_WASM) $(USER_CPIO)
 	@echo "User programs built successfully (Rust)"
 
 $(USER_INIT_ELF) $(USER_INIT_TEST_ELF) $(USER_SHELL_ELF) $(USER_INSTALL_ELF) \
 $(USER_FBTERM_ELF) $(USER_HTTPSRV_ELF) $(USER_TEST_ELF) $(USER_EXECTEST_ELF) \
-$(USER_WASMRUN_ELF) $(USER_REBOOTTEST_ELF): $(USER_SRCS)
+$(USER_GFX_PROBE_ELF) $(USER_WASMRUN_ELF) $(USER_REBOOTTEST_ELF): $(USER_SRCS)
 	@echo "Building Rust user programs..."
 	cd $(RUST_USER_DIR) && RUSTFLAGS="-C link-arg=-T$$(pwd)/link.x -C link-arg=-nostdlib -C link-arg=-no-pie" cargo build --release --target $(RUST_TARGET)
 
@@ -530,6 +533,10 @@ $(USER_BUILD_DIR)/proctest.bin: $(USER_TEST_ELF)
 	@$(OBJCOPY) --strip-all $< $@
 
 $(USER_BUILD_DIR)/exectest.bin: $(USER_EXECTEST_ELF)
+	@mkdir -p $(USER_BUILD_DIR)
+	@$(OBJCOPY) --strip-all $< $@
+
+$(USER_BUILD_DIR)/gfx-probe.bin: $(USER_GFX_PROBE_ELF)
 	@mkdir -p $(USER_BUILD_DIR)
 	@$(OBJCOPY) --strip-all $< $@
 
@@ -570,13 +577,14 @@ user: $(USER_BUILD_DIR)/init.bin $(USER_BUILD_DIR)/init-test.bin \
       $(USER_BUILD_DIR)/eash.bin $(USER_BUILD_DIR)/install.bin \
       $(USER_BUILD_DIR)/fbterm.bin $(USER_BUILD_DIR)/httpsrv.bin \
       $(USER_BUILD_DIR)/proctest.bin $(USER_BUILD_DIR)/exectest.bin \
+      $(USER_BUILD_DIR)/gfx-probe.bin \
       $(USER_BUILD_DIR)/wasmrun.bin \
       $(USER_BUILD_DIR)/reboottest.bin $(USER_PROBE_WASM) $(USER_CPIO)
 	@echo "User programs built (Rust aarch64)"
 
 $(USER_INIT_ELF) $(USER_INIT_TEST_ELF) $(USER_SHELL_ELF) $(USER_INSTALL_ELF) \
 $(USER_FBTERM_ELF) $(USER_HTTPSRV_ELF) $(USER_TEST_ELF) $(USER_EXECTEST_ELF) \
-$(USER_WASMRUN_ELF) $(USER_REBOOTTEST_ELF): $(USER_SRCS)
+$(USER_GFX_PROBE_ELF) $(USER_WASMRUN_ELF) $(USER_REBOOTTEST_ELF): $(USER_SRCS)
 	@echo "Building Rust user programs (aarch64)..."
 	cd $(RUST_USER_DIR) && RUSTFLAGS="-C link-arg=-T$$(pwd)/link_aarch64.x -C link-arg=-nostdlib" cargo build --release --target $(RUST_TARGET)
 
@@ -609,6 +617,10 @@ $(USER_BUILD_DIR)/proctest.bin: $(USER_TEST_ELF)
 	@$(OBJCOPY) --strip-all $< $@
 
 $(USER_BUILD_DIR)/exectest.bin: $(USER_EXECTEST_ELF)
+	@mkdir -p $(USER_BUILD_DIR)
+	@$(OBJCOPY) --strip-all $< $@
+
+$(USER_BUILD_DIR)/gfx-probe.bin: $(USER_GFX_PROBE_ELF)
 	@mkdir -p $(USER_BUILD_DIR)
 	@$(OBJCOPY) --strip-all $< $@
 
@@ -867,6 +879,7 @@ $(USER_CPIO): $(USER_BUILD_DIR)/init.bin $(USER_BUILD_DIR)/init-test.bin \
               $(USER_BUILD_DIR)/eash.bin $(USER_BUILD_DIR)/install.bin \
               $(USER_BUILD_DIR)/fbterm.bin $(USER_BUILD_DIR)/httpsrv.bin \
               $(USER_BUILD_DIR)/proctest.bin $(USER_BUILD_DIR)/exectest.bin \
+              $(USER_BUILD_DIR)/gfx-probe.bin \
               $(USER_BUILD_DIR)/wasmrun.bin \
               $(USER_BUILD_DIR)/reboottest.bin \
               $(USER_PROBE_WASM) $(USER_WASI_DEMO) $(USER_WASI_P3) $(DYN_CPIO_DEPS) $(GLIBC_CPIO_DEPS) $(LC2C_CPIO_DEPS) $(MK_CPIO_PY) \

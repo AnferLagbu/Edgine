@@ -108,6 +108,9 @@ egdf-testdev = ["kernel-privileged/egdf-testdev"]
 # 默认关，与 kernel_test（整机单测镜像）正交；仅专项 QEMU 腿经
 # KERNEL_FEATURES=kernel_selftest 点亮，日常构建与出货镜像不含探针代码.
 kernel_selftest = ["kernel-privileged/kernel_selftest", "kernel-functions/kernel_selftest"]
+# GFX-5 测试专用 panic 抢占触发开关：把 EG_KGDB_ENTER 改成受控 panic 点.
+# 仅专项 QEMU 腿通过 KERNEL_FEATURES=gfx-panic-probe 点亮，日常/出货构建不含.
+gfx-panic-probe = ["kernel-functions/gfx-panic-probe"]
 
 [workspace]
 # P-71: src/kernel 由「单 crate」变为「glue + privileged + functions」工作区.

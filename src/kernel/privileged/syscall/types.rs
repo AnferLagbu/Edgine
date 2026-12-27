@@ -740,14 +740,6 @@ pub const SYS_SGEG_HOTPLUG_STATUS: u64 = edgine_abi::linux_syscall::PRIVATE_BASE
 /// `SYS_SGEG_SCHED_SNAPSHOT` — SGEG 私有: 导出 EEVDF 运行期观测快照 (K-07b 批3)
 pub const SYS_SGEG_SCHED_SNAPSHOT: u64 = edgine_abi::sched::SYS_SGEG_SCHED_SNAPSHOT;
 
-// ==================== 帧缓冲设备 (Edgine 私有, 与 EG_FB_* 同值) ====================
-/// `SYS_FB_OPEN` — 打开帧缓冲设备
-pub const SYS_FB_OPEN: u64 = edgine_abi::linux_syscall::PRIVATE_BASE + 720;
-/// `SYS_FB_MMAP` — 将帧缓冲映射到用户态
-pub const SYS_FB_MMAP: u64 = edgine_abi::linux_syscall::PRIVATE_BASE + 721;
-/// `SYS_FB_RELEASE` — 释放帧缓冲设备
-pub const SYS_FB_RELEASE: u64 = edgine_abi::linux_syscall::PRIVATE_BASE + 722;
-
 /// `SYS_AHCI_QD_WAKE` — B-04.2 诊断: 用户进程发起一次原始块读批量探针.
 ///
 /// 仅 `ahci-wake` feature 分发; 用于验证用户态块 I/O 等待者由完成中断唤醒.

@@ -37,6 +37,7 @@ freg = { kind = "prod", owner = "arch", default = false, in_p62 = true, summary 
 debug_syscall = { kind = "debug", owner = "syscall", default = false, in_p62 = false, summary = "syscall 入口串口诊断输出" }
 egdf-testdev = { kind = "test", owner = "egdf", default = false, in_p62 = false, summary = "把 QEMU edu PCI 设备注册为 EGDF 可接管节点（用户驱动 E2E）" }
 kernel_selftest = { kind = "test", owner = "display", default = false, in_p62 = false, summary = "启动期自测总开关：显示整屏自检、帧缓冲写探针、跨核 TLB 探针、NVMe MSIX-03" }
+gfx-panic-probe = { kind = "test", owner = "display", default = false, in_p62 = false, summary = "GFX-5 测试专用：把 EG_KGDB_ENTER 变成受控 panic 触发点，验证 GUI 持有显示权时 panic 抢占" }
 
 [crates.kernel-privileged]
 ahci-qd-probe = { kind = "test", owner = "storage", default = false, in_p62 = false, summary = "privileged 侧：AHCI QD32 启动探针开关" }
@@ -69,3 +70,4 @@ host-test = { kind = "test", owner = "build", default = false, in_p62 = false, s
 kernel_test = { kind = "test", owner = "build", default = false, in_p62 = false, summary = "functions 侧：整机单测镜像" }
 wasm_userspace = { kind = "debug", owner = "userspace", default = false, in_p62 = false, summary = "functions 侧：wasmi 专项腿诊断输出" }
 kernel_selftest = { kind = "test", owner = "storage", default = false, in_p62 = false, summary = "functions 侧：NVMe MSIX-03 自测开关" }
+gfx-panic-probe = { kind = "test", owner = "display", default = false, in_p62 = false, summary = "functions 侧：GFX-5 受控 panic 触发点（由 glue 转发）" }

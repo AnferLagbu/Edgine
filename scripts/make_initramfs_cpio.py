@@ -198,6 +198,11 @@ ARCHIVE_LAYOUT: tuple[tuple[str, str, str], ...] = (
     # GFX-4: UDS SCM_RIGHTS + memfd 共享缓冲双进程探针标记。只由
     # scripts/qemu_gfx_shm_test.sh 在重打 cpio 前创建；普通启动缺失即跳过.
     ("opt/edgine-test/share/gfx-shm", "file", "gfx-shm.flag"),
+    # GFX-5: 最小 DRM/KMS UAPI 探针与 panic 抢占场景标记。只由
+    # scripts/qemu_gfx_probe_test.sh 在重打 cpio 前创建；普通启动缺失即跳过.
+    ("opt/edgine-test/share/gfx-uapi", "file", "gfx-uapi.flag"),
+    ("opt/edgine-test/share/gfx-panic", "file", "gfx-panic.flag"),
+    ("opt/edgine-test/bin/gfx-probe", "file", "gfx-probe.bin"),
     ("bin/eash", "file", "eash.bin"),
     ("opt/edgine-test/bin/proctest", "file", "proctest.bin"),
     ("opt/edgine-test/bin/exectest", "file", "exectest.bin"),

@@ -74,12 +74,6 @@ impl Driver for DisplayDriver {
 /// 全局帧缓冲 — 在 `display_init()` 中初始化，之后只读访问
 static GLOBAL_FRAMEBUFFER: IrqSpinLock<Option<Framebuffer>> = IrqSpinLock::new(None);
 
-/// 帧缓冲物理地址 — 供 `sys_fb_mmap` 映射到用户空间
-pub static FB_PHYS_ADDR: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
-
-/// 帧缓冲物理大小 — 供 `sys_fb_mmap` 校验
-pub static FB_PHYS_SIZE: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
-
 /// 获取全局帧缓冲的锁守卫
 ///
 /// 返回 `IrqSpinLockGuard` 持有锁期间访问帧缓冲。
@@ -815,12 +809,9 @@ pub fn display_init() -> infra::Result<()> {
         return Ok(());
     }
 
-    FB_PHYS_ADDR.store(fb.addr, core::sync::atomic::Ordering::Release);
-    FB_PHYS_SIZE.store(fb_size, core::sync::atomic::Ordering::Release);
-
     // Bochs KMS 需要访问完整 BAR0 VRAM；在引导帧缓冲地址匹配 Bochs VGA 时
-    // 登记 KMS 信息并把映射/`IoMem` 边界扩到 BAR0 大小（旧 FB_PHYS_SIZE 语义
-    // 仍保持启动帧大小不变，避免 legacy fb mmap 权限扩大）.
+    // 登记 KMS 信息并把映射/`IoMem` 边界扩到 BAR0 大小（引导帧大小仅作
+    // 无 Bochs KMS 时的回退，不向用户态暴露物理 scanout）.
     let map_size = crate::privileged::driver::display::bochs::init_probe(
         fb.addr, fb.width, fb.height, fb.bpp, fb.pitch,
     )
