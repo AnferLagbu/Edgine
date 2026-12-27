@@ -240,6 +240,9 @@ fn clone_user_page_table_cow_inner(
         free_child_page_table_tree(child_pml4_phys.as_u64());
         return None;
     }
+    // 子根登记到活跃 CPU 表: 首次调度切到子根时置位; 若登记表满则后续修改回退全在线核.
+    // 忽略理由：注册表满时根保持未登记, 后续修改按全在线核 shootdown fail-closed 回退.
+    let _ = crate::privileged::smp::tlb_active::register_root(child_pml4_phys.as_u64());
 
     // 阶段 2: 无分配的"登记持有者 + 清 WRITABLE". 阶段 1 已保证所有页表帧分配成功,
     // 故阶段 2 不可能失败, 无需回滚路径.
@@ -323,7 +326,7 @@ fn clone_user_page_table_cow_inner(
         && crate::privileged::smp::is_enabled()
         && crate::privileged::smp::get_cpu_count() > 1
     {
-        super::deferred_free::mark_remote_shootdown();
+        super::deferred_free::mark_remote_shootdown_for_root(parent_pml4);
     }
 
     Some(child_pml4_phys.as_u64())
@@ -655,13 +658,13 @@ fn release_child_table_frame(frame: u64) {
 pub fn cow_handle_fault(pml4: u64, fault_addr: u64) -> Option<u64> {
     let lock_flags = super::Vmm::acquire_lock();
     let result = cow_handle_fault_locked(pml4, fault_addr);
-    super::Vmm::release_lock(lock_flags);
-    // 就地复用支路: 释放锁的动作已发布破页代并发出 shootdown, 此时才能把帧
+    let epoch = super::Vmm::release_lock_with_epoch(lock_flags);
+    // 就地复用支路: 释放锁的动作已发布破页代/目标核集合并发出 shootdown, 此时才能把帧
     // 从 2 (待发布) 转 3 (armed). 排空只认 3, 故这一步之前他核无法提前清标.
     if let Some((phys, token)) = result
         && token != 0
     {
-        super::pmm::get_pmm().frame_cow_arm_clear(PhysAddr(phys), token);
+        super::pmm::get_pmm().frame_cow_arm_clear(PhysAddr(phys), token, &epoch);
     }
     result.map(|(phys, _)| phys)
 }

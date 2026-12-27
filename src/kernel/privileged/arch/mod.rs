@@ -426,6 +426,8 @@ pub trait Arch: CoreArch + InterruptArch + MmuArch + SystemArch {
         kstack: u64,
         user_tls_base: u64,
     ) -> ! {
+        // TM-3: 直接进入用户态路径同样要在装载用户页表前把本核加入该根活跃集合.
+        crate::privileged::smp::tlb_active::mark_current_cpu_active(user_cr3);
         <Self as MmuArch>::enter_user(entry, stack, arg, user_cr3, kstack, user_tls_base)
     }
     /// 从内核态返回用户态 (委托 `MmuArch::return_to_user`)。

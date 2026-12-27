@@ -2181,6 +2181,32 @@ impl Scheduler {
         let _ = (user_cr3, next_kernel_stack);
     }
 
+    /// TM-3: 在切换装载目标用户页表前, 把本核加入目标根 `/proc` 活跃 CPU 集合.
+    ///
+    /// 必须在 `CR3`/`TTBR0` 实际写入**之前**完成 (`SeqCst` 置位), 使页表修改侧读活跃
+    /// 位图时与本核装载形成配对屏障; 内核线程/idle (`cr3==0` 或 `is_kernel()`) 不登记.
+    ///
+    /// # Safety
+    ///
+    /// `next_ptr` 必须指向 `PROCESS_TABLE` 中活动 `Process` 的上下文, 且调用方处于
+    /// 中断关闭的调度临界区 (本函数只读条目字段并置位全局原子位图).
+    #[inline]
+    unsafe fn mark_switch_active_root(next_ptr: Option<*mut Process>) {
+        let Some(np) = next_ptr else {
+            return;
+        };
+        // SAFETY: np 来自 `PROCESS_TABLE.get(next)` 的活动条目, 当前处于关中断
+        // 调度临界区, 条目在切换完成前不会被并发回收; 只读 is_kernel 与原子 cr3.
+        let p = unsafe { &*np };
+        if p.is_kernel() {
+            return;
+        }
+        let root = p.cr3.load(Ordering::Acquire);
+        if root != 0 {
+            crate::privileged::smp::tlb_active::mark_current_cpu_active(root);
+        }
+    }
+
     /// TM-2: aarch64 切换前刷新目标上下文的 TTBR0 视图根与 ASID 活跃标记.
     ///
     /// 内核线程 / idle（`cr3==0` 或 `is_kernel()`）清除本核活跃根；用户进程
@@ -2288,6 +2314,8 @@ impl Scheduler {
             unsafe {
                 let prev_ctx = core::ptr::addr_of_mut!(*((&mut *prev_ctx_ptr).get_mut_unchecked()));
                 let next_ctx = core::ptr::addr_of_mut!(*((&mut *next_ctx_ptr).get_mut_unchecked()));
+                // TM-3: 装载目标页表前置位活跃根, 再按架构准备 ASID/视图或取证.
+                Self::mark_switch_active_root(next_ptr);
                 // TM-2: aarch64 在切换前激活目标 ASID 并刷新目标上下文 TTBR0 视图.
                 #[cfg(target_arch = "aarch64")]
                 Self::prepare_aarch64_switch(next_ptr, next_ctx);
@@ -2357,6 +2385,8 @@ impl Scheduler {
         // 引用。`context_switch` 保存旧上下文后切入 next, 不返回本块之后。
         unsafe {
             let next_ctx = core::ptr::addr_of_mut!(*((&mut *next_ctx_ptr).get_mut_unchecked()));
+            // TM-3: 单向切换同样在装载页表前置位活跃根.
+            Self::mark_switch_active_root(next_ptr);
             // TM-2: 单向切换同样可能切到用户进程，需刷新 ASID/视图上下文.
             #[cfg(target_arch = "aarch64")]
             Self::prepare_aarch64_switch(next_ptr, next_ctx);

@@ -7,6 +7,14 @@
 use crate::privileged::klog::{LogCategory, LogLevel};
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering, fence};
 
+pub(crate) mod tlb_active;
+
+/// 每 mm 活跃核位图的 64-bit 字数 (与 `MAX_CPUS` 对齐).
+pub(crate) const CPU_MASK_WORDS: usize = crate::privileged::config::MAX_CPUS.div_ceil(64);
+
+/// 跨核 TLB 失效目标核集合位图 (按逻辑 CPU 索引置位).
+pub(crate) type CpuMask = [u64; CPU_MASK_WORDS];
+
 static SMP_ENABLED: AtomicBool = AtomicBool::new(false);
 static CPU_COUNT: AtomicU32 = AtomicU32::new(1);
 
@@ -129,6 +137,36 @@ pub fn register_cpu(hw_id: u32) -> bool {
     true
 }
 
+/// 内核测试钩子: 推进指定逻辑 CPU 的已追平 TLB 代 (模拟对端处理完定向 IPI).
+#[cfg(feature = "kernel_test")]
+pub(crate) fn tlb_gen_set_cpu_for_test(cpu: u32, g: u64) -> bool {
+    if cpu as usize >= crate::privileged::config::MAX_CPUS {
+        return false;
+    }
+    CPU_TLB_GEN[cpu as usize].fetch_max(g, Ordering::AcqRel);
+    true
+}
+
+/// 内核测试钩子: 注销测试期登记的最后一个逻辑 CPU, 恢复 `CPU_COUNT` 与 `SMP` 启用位.
+#[cfg(feature = "kernel_test")]
+pub(crate) fn unregister_cpu_for_test(cpu: u32) -> bool {
+    let count = get_cpu_count();
+    if cpu == 0 || cpu >= count || cpu as usize >= crate::privileged::config::MAX_CPUS {
+        return false;
+    }
+    if !CPU_ONLINE[cpu as usize].load(Ordering::Acquire) {
+        return false;
+    }
+    CPU_ONLINE[cpu as usize].store(false, Ordering::Release);
+    CPU_HW_IDS[cpu as usize].store(0, Ordering::Release);
+    CPU_TLB_GEN[cpu as usize].store(0, Ordering::Release);
+    CPU_COUNT.store(count - 1, Ordering::Release);
+    if count - 1 <= 1 {
+        SMP_ENABLED.store(false, Ordering::Release);
+    }
+    true
+}
+
 /// 查询逻辑索引 `cpu_index` 的核是否在线; 越界返回 `false`
 pub fn is_cpu_online(cpu_index: u32) -> bool {
     if cpu_index as usize >= crate::privileged::config::MAX_CPUS {
@@ -234,6 +272,82 @@ pub fn tlb_gen_min_online() -> u64 {
         }
     }
     min_gen
+}
+
+/// 返回当前全部在线核的位图.
+pub(crate) fn online_cpu_mask() -> CpuMask {
+    let mut mask: CpuMask = [0; CPU_MASK_WORDS];
+    let count = get_cpu_count().min(crate::privileged::glue::low_u32_from_usize(
+        crate::privileged::config::MAX_CPUS,
+    ));
+    for i in 0..count {
+        if CPU_ONLINE[i as usize].load(Ordering::Acquire) {
+            mask[(i as usize) / 64] |= 1u64 << ((i as usize) % 64);
+        }
+    }
+    mask
+}
+
+/// 返回 `mask` 内在线目标核已追平代的最小值.
+///
+/// 空集合返回 `u64::MAX` (没有需要等待的核, 可立即释放); 任一位指向离线或越界
+/// CPU 时返回 0 (fail-closed: 绝不把未知状态误判为已追平).
+pub(crate) fn tlb_gen_min_for_mask(mask: &CpuMask) -> u64 {
+    let mut any = false;
+    let mut min_gen = u64::MAX;
+    for (wi, &word) in mask.iter().enumerate() {
+        let mut bits = word;
+        while bits != 0 {
+            let bit = bits.trailing_zeros() as usize;
+            bits &= bits - 1;
+            let cpu = wi * 64 + bit;
+            if cpu >= crate::privileged::config::MAX_CPUS {
+                return 0;
+            }
+            any = true;
+            if !CPU_ONLINE[cpu].load(Ordering::Acquire) {
+                return 0;
+            }
+            let g = CPU_TLB_GEN[cpu].load(Ordering::Acquire);
+            if g < min_gen {
+                min_gen = g;
+            }
+        }
+    }
+    if any { min_gen } else { u64::MAX }
+}
+
+/// 发布新代并仅向 `targets` 位图内的在线核发送 `0xFD`/SGI13 定向 IPI.
+///
+/// 调用方须保证目标集合不含本核 (本核页表修改后已在临界区内完成本地失效),
+/// 或接受对本核发一次冗余 IPI. 发布先于 IPI; 不等待 ack.
+pub(crate) fn tlb_gen_publish_and_shoot_targets(targets: &CpuMask) -> u64 {
+    let g = tlb_gen_publish();
+    let mut sent = 0u64;
+    for (wi, &word) in targets.iter().enumerate() {
+        let mut bits = word;
+        while bits != 0 {
+            let bit = bits.trailing_zeros() as usize;
+            bits &= bits - 1;
+            let cpu = wi * 64 + bit;
+            if cpu >= crate::privileged::config::MAX_CPUS {
+                continue;
+            }
+            if CPU_ONLINE[cpu].load(Ordering::Acquire) {
+                send_tlb_invalidate_ipi(crate::privileged::glue::low_u32_from_usize(cpu));
+                sent += 1;
+            }
+        }
+    }
+    let count = TLB_SHOOTDOWN_COUNT.fetch_add(1, Ordering::Relaxed) + 1;
+    log_shootdown(count, g, sent, None);
+    g
+}
+
+/// 供内核测试读取累计 shootdown 次数.
+#[cfg(feature = "kernel_test")]
+pub(crate) fn tlb_shootdown_count_test() -> u64 {
+    TLB_SHOOTDOWN_COUNT.load(Ordering::Relaxed)
 }
 
 /// 判断当前代是否可安全套用单槽范围载荷.

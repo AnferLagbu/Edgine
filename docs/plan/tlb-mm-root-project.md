@@ -33,7 +33,7 @@
        需要独立 `dup_mm` 语义（见 [unimplemented-unwired-register.md](./unimplemented-unwired-register.md) MM-02）。
   - 方案：本册作为统一台账，按 TM-0..TM-5 分阶段推进；每个阶段独立验收，不改写
     `docs/explain/` 中的内核机制边界。
-  - 状态：[X]（已登记；TM-1、TM-2 已闭，其余阶段待开工）
+  - 状态：[X]（已登记；TM-1、TM-2、TM-3 已闭，TM-4/TM-5 待开工）
 - **非缺陷边界：simpledrm 无 vblank**
   - 描述：simpledrm 固定模式后端没有扫描时序中断，`WAIT_VBLANK` 返回 `-EINVAL`
     是诚实能力上报，不是待修缺陷。
@@ -65,10 +65,11 @@
 - **TM-3 按 mm 活跃核集合的定向 shootdown 与延迟释放代际**
   - 描述：将当前「向全部在线核发 IPI / 等待全部在线核追平」改为按 mm 的活跃 CPU
     集合定向通知与追平；未运行过目标 mm 的核不接收 IPI、不阻塞 `deferred_free` 归还。
-  - 方案：在页表切换处维护每 mm 活跃核 bitmask（CPU 上线/下线与进程迁移同步），
-    shootdown 目标与延迟释放最小代际判据都改为该集合；保留代发布与 fail-closed
-    链遍历上界，不引入 ACK 等待；补 SMP=2 迁移与空闲核负控制。
-  - 状态：[ ]
+  - 方案：在页表切换处维护每 mm 活跃核 bitmask（CPU 上线与进程迁移同步；当前内核无
+    CPU 下线路径，未来下线需注销活跃位），shootdown 目标与延迟释放最小代际判据都改为
+    该集合；保留代发布与 fail-closed 链遍历上界，不引入 ACK 等待；补 SMP=2 迁移与
+    空闲核负控制。
+  - 状态：[X]
 - **TM-4 文件映射拆除与整表销毁批量化**
   - 描述：`release_file_pages` 逐页 pcache 注销改为按 VMA/区间批量；评估并优化
     `destroy_page_table` 的整树扫描/延迟结算，降低进程退出与共享缓冲销毁的锁持有时长。
@@ -160,7 +161,37 @@
   - 描述：消除对无关在线核的 IPI 与延迟释放等待。
   - 方案：per-mm `active_cpus` 位图、切换/迁移/CPU 上下线同步、定向 IPI 与按集合
     追平的最小代际；保留 fail-closed 链遍历上界，补 SMP 负控制测试。
-  - 状态：[ ]
+  - 状态：[X]
+  - 详情：新增 `privileged/smp/tlb_active.rs` 以页表根物理地址为身份维护 256 槽活跃根
+    注册表（`0 → CLAIM_SENTINEL → root` 槽位协议，注销先清活跃位再写 0）与每根
+    `CpuMask`（`[u64; 16]`，覆盖 1024 逻辑 CPU）；采用 Linux `mm_cpumask` 式保守集合：
+    `scheduler.rs` 普通/单向切换与 `Arch::enter_user` 前调用 `mark_current_cpu_active`
+    置位，切离不清，根销毁注销时清位；根注册在双架构 VMM 创建、legacy clone、COW 子根
+    路径落地（aarch64 建 EL1 视图失败回滚同步注销），x86/COW/legacy 销毁在 mark 后注销。
+    `mark_remote_shootdown_for_root(root)` 以 `fence(SeqCst)` 配对切换侧置位并快照该根
+    位图，根未注册时 fail-closed 回退 `online_cpu_mask()`。`smp/mod.rs` 新增 `CpuMask`、
+    `online_cpu_mask()`、`tlb_gen_min_for_mask()`（空集合返回 `u64::MAX`，离线/越界返回 0
+    fail-closed）与 `tlb_gen_publish_and_shoot_targets()`（仅向位图内在线核发 IPI）；
+    `deferred_free::release_tail` 累积本 VMM 临界区目标集合、剔除本核，空集合不发布新代
+    也不发 IPI，非空才发布代并定向 shootdown。`ReleaseEpoch { generation, targets }` 随
+    VMM 解锁返回；延迟释放节点头部布局为 `[0,8)=next`、`[8,16)=gen<<1`、
+    `[16,...)=每槽 63 位编码目标位图`（`LINK_MASK_LANES = ceil(MAX_CPUS/63)`，bit0=0
+    区分空槽），结算时逐节点按自身目标集合与代际判定最小追平值，保留 `CHAIN_WALK_LIMIT =
+    1<<20` 上界与代发布顺序，不引入 ACK 等待。COW pending ring 条目扩为
+    `{pfn, generation, targets}`，同 pfn 合并取最大代际并并集目标集合；
+    `frame_cow_arm_clear(addr, token, &epoch)` 按 epoch 入环，排空只清目标核已追平的
+    条目；环溢出维持 COW=3 fail-closed 并告警，不做全量清标。CPU 上线 `register_cpu`
+    初始化 `CPU_TLB_GEN=当前代` 且活跃位为 0；当前仓库无 CPU 下线路径，未来若实装下线
+    需同步清活跃位并重算目标（已登记边界）。测试：新增内核用例
+    `mm::tlb_active::{root_registry,targeted_smp}`；由于 kernel_test 启动不拉起 AP，后者
+    经 `kernel_test` 门控钩子在无第二核时登记逻辑 CPU（真实第二核在线则使用真实 AP）走通
+    真实在线位与目标 IPI 计数路径，覆盖「仅本核活跃 ⇒ unmap 不增 shootdown 计数、不发布
+    新代、admitted 立即可归还」「标记另一在线核 ⇒ 恰发 1 次 IPI、代 +1、对端未追平时
+    `pending=true` 且不释放」「对端追平后释放锁排空 pending」「销毁根后注册表注销与清理代
+    消费」；宿主契约测试更新 TM-3 API 形状并补旧全量 API 已退役断言，COW 延迟清标测试
+    改用 `retarget_cow_pending_for_test` 做目标集合负控制；`cow_pending_ring` 单测覆盖同 pfn
+    合并取最大代际与目标并集。验证读数见 [progress-active-tasks.md](./progress-active-tasks.md)
+    顶部。
 - **TM-4：文件映射拆除与整表销毁批量化**
   - 描述：收口 `release_file_pages` 逐页 pcache 注销与 `destroy_page_table` 粗粒度扫描。
   - 方案：按 VMA/区间批量注销 pcache 引用；销毁路径分段扫描与结算；先测基线再验收
@@ -190,6 +221,15 @@
     位判 aarch64 原始 PTE）与 `Proc::fork_cow_failure_rolls_back` OOM 属基线问题，单独
     登记不作为 TM-2 放行依据。
   - 状态：[X]（读数见 [progress-active-tasks.md](./progress-active-tasks.md) 顶部）
+- **TM-3 验收**
+  - 描述：双架构构建、宿主与内核宿主测试全绿；新增 `mm::tlb_active::{root_registry,
+    targeted_smp}` 在 x86_64 与 aarch64 的 kernel_test QEMU 运行期实际 PASS；宿主契约
+    测试锁住定向 API 与旧全量 API 退休；`audit full` 通过且无新增 `✗`；rustdoc 双架构
+    exit 0；保留链遍历上界且无 ACK 等待。
+  - 方案：以实际门禁读数与日志回填；`Proc::fork_cow_failure_rolls_back` 在 512 MiB
+    QEMU 中 OOM 及 aarch64 `private_file_mapping_keeps_pcache_on_cow` 的既有 PTE 位判定
+    失败属基线问题，单独保留不作为 TM-3 放行依据。
+  - 状态：[X]（读数见 [progress-active-tasks.md](./progress-active-tasks.md) 顶部）
 
 ### 变更记录
 
@@ -198,3 +238,6 @@
 - TM-2：落地 aarch64 8-bit ASID 分配/回收/代际 rollover、TTBR0 ASID 携带与
   `TCR_EL1.A1`、KPTI/上下文切换去无条件全刷、作用域 ASID TLBI 与 COW 子根独立 ASID；
   新增 ASID 三内核用例并通过门禁与 QEMU 回归。
+- TM-3：落地按页表根活跃 CPU 集合的定向 shootdown、定向延迟释放代际与 COW pending
+  目标集合；补充 `targeted_smp`/`root_registry` 内核用例及宿主契约锁，保留 fail-closed
+  链遍历上界且不引入 ACK 等待。

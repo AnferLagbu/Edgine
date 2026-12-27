@@ -51,10 +51,38 @@ const SENTINEL: u64 = u64::MAX;
 
 /// 延迟清 COW 标记的待处理环容量.
 ///
-/// 环只存 pfn, 不存代际: 清标判据统一取"环项入环前发布的最新 TLB 代 <= 全部在线核
-/// 已追平代". 入环发生在 `cow_handle_fault` 释放 `VMM_LOCK` 之后, 故任一已入环项
-/// 的破页代都必然早于排空时读到的 `tlb_gen_now()`.
+/// 每项携带 pfn、破页发布代与目标 CPU 位图: 清标判据为"该项目标集合已追平代 >=
+/// 该项代际", 不再要求无关在线核追平; 空目标集合立即满足.
 const COW_PENDING_CAP: usize = 1024;
+
+/// 延迟清 COW 标记的环条目.
+#[derive(Clone, Copy)]
+struct CowPendingEntry {
+    pfn: usize,
+    generation: u64,
+    targets: crate::privileged::smp::CpuMask,
+}
+
+impl CowPendingEntry {
+    const fn empty() -> Self {
+        Self {
+            pfn: 0,
+            generation: 0,
+            targets: [0; crate::privileged::smp::CPU_MASK_WORDS],
+        }
+    }
+}
+
+/// `CowPendingRing::push` 的结果.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CowPushOutcome {
+    /// 新入环 (计数加一).
+    Added,
+    /// 同 pfn 已存在, 已合并代际与目标集合 (计数不变).
+    Merged,
+    /// 环满; 本次未入环, 溢出标置位.
+    Overflow,
+}
 
 /// 每帧 COW 元数据槽的字节数: `state: u8` @0 + 对齐填充 + `token: u64` @8.
 /// 16 字节对齐使 token 可直接按 u64 访问; 原来 1 字节的 `FRAME_COW` 区随之扩大 16 倍.
@@ -62,7 +90,7 @@ const COW_META_STRIDE: usize = 16;
 
 /// 延迟清 COW 标记的待处理环 (仅持 PMM 锁时访问).
 struct CowPendingRing {
-    entries: [u64; COW_PENDING_CAP],
+    entries: [CowPendingEntry; COW_PENDING_CAP],
     head: usize,
     tail: usize,
     len: usize,
@@ -70,61 +98,60 @@ struct CowPendingRing {
 }
 
 impl CowPendingRing {
-    const fn new() -> Self {
-        Self {
-            entries: [0; COW_PENDING_CAP],
-            head: 0,
-            tail: 0,
-            len: 0,
-            overflow: false,
-        }
-    }
-
-    /// 入环; 新条目返回 true, 已有同 pfn 或环满返回 false (环满另置 overflow).
-    fn push(&mut self, pfn: usize) -> bool {
+    /// 入环. 同 pfn 条目合并为更大代际与目标集合的并集 (等待更严格, 不提前清标);
+    /// 环满置 overflow 并返回 Overflow.
+    fn push(&mut self, entry: CowPendingEntry) -> CowPushOutcome {
         for i in 0..self.len {
-            if crate::privileged::glue::usize_from_u64(
-                self.entries[(self.head + i) % COW_PENDING_CAP],
-            ) == pfn
-            {
-                return false;
+            let idx = (self.head + i) % COW_PENDING_CAP;
+            if self.entries[idx].pfn == entry.pfn {
+                let old = self.entries[idx];
+                let mut targets = [0; crate::privileged::smp::CPU_MASK_WORDS];
+                for (w, slot) in targets.iter_mut().enumerate() {
+                    *slot = old.targets[w] | entry.targets[w];
+                }
+                self.entries[idx] = CowPendingEntry {
+                    pfn: entry.pfn,
+                    generation: old.generation.max(entry.generation),
+                    targets,
+                };
+                return CowPushOutcome::Merged;
             }
         }
         if self.len == COW_PENDING_CAP {
             self.overflow = true;
-            return false;
+            return CowPushOutcome::Overflow;
         }
-        self.entries[self.tail] = pfn as u64;
+        self.entries[self.tail] = entry;
         self.tail = (self.tail + 1) % COW_PENDING_CAP;
         self.len += 1;
-        true
+        CowPushOutcome::Added
     }
 
     /// 出环 (FIFO).
-    fn pop(&mut self) -> Option<usize> {
+    fn pop(&mut self) -> Option<CowPendingEntry> {
         if self.len == 0 {
             return None;
         }
-        let pfn = crate::privileged::glue::usize_from_u64(self.entries[self.head]);
+        let entry = self.entries[self.head];
         self.head = (self.head + 1) % COW_PENDING_CAP;
         self.len -= 1;
-        Some(pfn)
+        Some(entry)
     }
 
-    /// 清空环并复位溢出标.
-    fn reset(&mut self) {
-        self.head = 0;
-        self.tail = 0;
-        self.len = 0;
-        self.overflow = false;
+    /// 把刚弹出的条目放回队尾 (调用方须先 `pop`, 当前必有空位).
+    fn push_back(&mut self, entry: CowPendingEntry) {
+        debug_assert!(self.len < COW_PENDING_CAP, "push_back requires a free slot");
+        self.entries[self.tail] = entry;
+        self.tail = (self.tail + 1) % COW_PENDING_CAP;
+        self.len += 1;
     }
 }
 
 /// 进行中的"已破 COW、待发布代" (COW 字节值 2) 个数上限.
 ///
 /// 2 状态只存在于 `cow_handle_fault` 释放 `VMM_LOCK` 到 `frame_cow_arm_clear` 之间,
-/// 窗口极短; 256 足以覆盖任何在线核并发破页数. 表满时 fail-closed 放弃延迟清标
-/// (保留 2, 不清 0), 由后续 fork/free 覆盖, 不引入提前清标.
+/// 窗口极短; 256 足以覆盖任何在线核并发破页数. 待处理环满时 fail-closed 放弃
+/// 延迟清标 (保留 3, 不猜测目标集合、不做全量清标), 由后续帧归还/再 fork 覆盖.
 /// 延迟清标 token 发生器; 0 保留为"无 token".
 static COW_DEFER_TOKEN: AtomicU64 = AtomicU64::new(0);
 
@@ -146,12 +173,18 @@ unsafe impl Sync for CowPendingCell {}
 static COW_PENDING_COUNT: AtomicUsize = AtomicUsize::new(0);
 
 /// 延迟清标待处理环; 仅持 PMM 锁时访问.
-static COW_PENDING_RING: CowPendingCell = CowPendingCell(UnsafeCell::new(CowPendingRing::new()));
+static COW_PENDING_RING: CowPendingCell = CowPendingCell(UnsafeCell::new(CowPendingRing {
+    entries: [const { CowPendingEntry::empty() }; COW_PENDING_CAP],
+    head: 0,
+    tail: 0,
+    len: 0,
+    overflow: false,
+}));
 
-/// 待处理环进入溢出态的次数 (每次 `reset` 后可再次计数).
+/// 待处理环进入溢出态的次数.
 ///
-/// 溢出本身不丢正确性: 环满时帧保留 COW=3, 排空走全量扫描兜底. 本计数只用于
-/// 让"全量扫描被触发"从不可见变为可观测; 日志在每次进入溢出态时打一条.
+/// 溢出时未入环的帧保留 COW=3 (fail-closed 不猜测其目标集合, 不提前清标; 由后续
+/// 帧归还/再 fork 覆盖). 本计数让溢出从不可见变为可观测.
 static COW_PENDING_OVERFLOW_EVENTS: AtomicU64 = AtomicU64::new(0);
 
 /// 分配失败注入的"未武装"标记 (见 `PhysicalMemoryManager::alloc_fail_countdown`).
@@ -2204,7 +2237,7 @@ impl PhysicalMemoryManager {
     /// 立即清除单页帧的 COW 待破标记 (帧归还 / 分配侧不继承前手标记).
     ///
     /// 这是**必须立即清**的路径; 破 COW 的就地复用支路不走本函数, 而走
-    /// [`Self::frame_cow_defer_clear`] → [`Self::frame_cow_arm_clear`] 的延迟清标.
+    /// [`Self::frame_cow_defer_clear`] → `Self::frame_cow_arm_clear` 的延迟清标.
     pub fn frame_cow_clear(&self, addr: PhysAddr) {
         if addr.0 == 0 {
             return;
@@ -2244,12 +2277,17 @@ impl PhysicalMemoryManager {
         token
     }
 
-    /// 清标第二步: 2 → 3 并挂入待处理环.
+    /// 清标第二步: 2 → 3 并挂入待处理环 (带本次释放的代际与目标核集合).
     ///
-    /// 必须在 `cow_handle_fault` **释放 `VMM_LOCK` 之后**调用: 释放动作已发布破页代
-    /// 并向在线核发出 shootdown, 此后入环的项才可用"`min >= tlb_gen_now()`"判定安全。
+    /// 必须在 `cow_handle_fault` **释放 `VMM_LOCK` 之后**调用: `epoch` 就是释放动作
+    /// 生成的代/目标集合, 此后入环的项只等待这些目标核追平.
     /// 若帧在释放与 arming 之间已被重新 fork 标记 (1) 或归还 (0), 此处不动它。
-    pub fn frame_cow_arm_clear(&self, addr: PhysAddr, token: u64) {
+    pub(crate) fn frame_cow_arm_clear(
+        &self,
+        addr: PhysAddr,
+        token: u64,
+        epoch: &super::deferred_free::ReleaseEpoch,
+    ) {
         if addr.0 == 0 || token == 0 {
             return;
         }
@@ -2261,13 +2299,22 @@ impl PhysicalMemoryManager {
         {
             self.frame_cow_write(pfn, 3);
             let ring = Self::cow_pending_ring();
-            // 环内已有同 pfn 时不再计数: 旧条目会在排空时覆盖本次状态;
-            // 环满时 push 置 overflow, 保留 3, 由全量扫描兜底.
             let was_overflow = ring.overflow;
-            if ring.push(pfn) {
-                COW_PENDING_COUNT.fetch_add(1, Ordering::Relaxed);
-            } else if !was_overflow && ring.overflow {
-                overflowed = true;
+            let entry = CowPendingEntry {
+                pfn,
+                generation: epoch.generation,
+                targets: epoch.targets,
+            };
+            match ring.push(entry) {
+                CowPushOutcome::Added => {
+                    COW_PENDING_COUNT.fetch_add(1, Ordering::Relaxed);
+                }
+                CowPushOutcome::Merged => {}
+                CowPushOutcome::Overflow => {
+                    if !was_overflow {
+                        overflowed = true;
+                    }
+                }
             }
         }
         self.release_lock(flags);
@@ -2277,7 +2324,7 @@ impl PhysicalMemoryManager {
                 .saturating_add(1);
             crate::klog_warn!(
                 Memory,
-                "[MM] COW pending ring overflow (cap={}), event {}: drain falls back to full scan",
+                "[MM] COW pending ring overflow (cap={}), event {}: frame keeps COW=3 (fail-closed, no full-scan clear)",
                 COW_PENDING_CAP,
                 events
             );
@@ -2301,13 +2348,12 @@ impl PhysicalMemoryManager {
 
     /// 机会式排空已 armed (值 3) 的延迟清标项.
     ///
-    /// **判据**: 在持 PMM 锁后读取 `tlb_gen_now()`, 只有 `min >= now` 才清。任一已
-    /// armed 项的破页代都在其 arm 之前发布, 而 arm 发生在本次取 `now` 之前 (PMM 锁
-    /// 串行化), 故 `min >= now` 必然覆盖该破页代; 所有在线核都已彻底失效过 TLB。
+    /// **判据**: 每个环项独立检查 `tlb_gen_min_for_mask(entry.targets) >= entry.generation`;
+    /// 满足即清标, 否则留在环中等待后续释放锁时再判. 只清除值仍为 3 的帧 (值 1/2
+    /// 承载新一代语义, 绝不被旧排空路径清掉).
     ///
-    /// 环满/计数不一致时退回全量扫描 COW 字节区, 只清值为 3 的项 (fail-safe:
-    /// 值 1/2 承载新一代语义, 绝不能被旧排空路径清掉).
-    pub(crate) fn frame_cow_drain_pending(&self, min: u64) {
+    /// 环溢出时未入环项保留 COW=3 (fail-closed 不猜测目标集合, 不做全量清标).
+    pub(crate) fn frame_cow_drain_pending(&self) {
         if COW_PENDING_COUNT.load(Ordering::Relaxed) == 0 {
             return;
         }
@@ -2316,43 +2362,62 @@ impl PhysicalMemoryManager {
             self.release_lock(flags);
             return;
         }
-        let now = crate::privileged::smp::tlb_gen_now();
-        if min < now {
-            self.release_lock(flags);
-            return;
-        }
-
         let ring = Self::cow_pending_ring();
-        if ring.overflow || ring.len == 0 {
-            let total = crate::privileged::glue::usize_from_u64(self.get_total_pages());
-            for pfn in 0..total {
-                if self.frame_cow_read(pfn) == 3 {
-                    self.frame_cow_write(pfn, 0);
-                    self.frame_cow_token_write(pfn, 0);
-                }
-            }
-            ring.reset();
+        let entries = ring.len;
+        if entries == 0 {
             COW_PENDING_COUNT.store(0, Ordering::Relaxed);
         } else {
-            while let Some(pfn) = ring.pop() {
-                if self.frame_cow_read(pfn) == 3 {
-                    self.frame_cow_write(pfn, 0);
-                    self.frame_cow_token_write(pfn, 0);
+            for _ in 0..entries {
+                let Some(entry) = ring.pop() else {
+                    break;
+                };
+                if self.frame_cow_read(entry.pfn) != 3 {
+                    Self::cow_pending_count_dec();
+                } else if crate::privileged::smp::tlb_gen_min_for_mask(&entry.targets)
+                    >= entry.generation
+                {
+                    self.frame_cow_write(entry.pfn, 0);
+                    self.frame_cow_token_write(entry.pfn, 0);
+                    Self::cow_pending_count_dec();
+                } else {
+                    ring.push_back(entry);
                 }
-                Self::cow_pending_count_dec();
-            }
-            // 计数仍非零说明有 armed 项没成功入环 (或环被异常截断): 全量兜底.
-            if COW_PENDING_COUNT.load(Ordering::Relaxed) != 0 {
-                let total = crate::privileged::glue::usize_from_u64(self.get_total_pages());
-                for pfn in 0..total {
-                    if self.frame_cow_read(pfn) == 3 {
-                        self.frame_cow_write(pfn, 0);
-                    }
-                }
-                COW_PENDING_COUNT.store(0, Ordering::Relaxed);
             }
         }
         self.release_lock(flags);
+    }
+
+    /// 内核测试钩子: 改写环内指定 pfn 项的代际与目标集合 (`cpu == u32::MAX` 表空集合).
+    #[cfg(feature = "kernel_test")]
+    pub(crate) fn retarget_cow_pending_for_test(
+        &self,
+        addr: PhysAddr,
+        generation: u64,
+        cpu: u32,
+    ) -> bool {
+        if addr.0 == 0 {
+            return false;
+        }
+        let flags = self.acquire_lock();
+        let mut found = false;
+        if let Some(pfn) = self.frame_counts_pfn(addr) {
+            let ring = Self::cow_pending_ring();
+            for i in 0..ring.len {
+                let idx = (ring.head + i) % COW_PENDING_CAP;
+                if ring.entries[idx].pfn == pfn {
+                    let mut targets = [0; crate::privileged::smp::CPU_MASK_WORDS];
+                    if cpu != u32::MAX && (cpu as usize) < crate::privileged::config::MAX_CPUS {
+                        targets[cpu as usize / 64] |= 1u64 << (cpu as usize % 64);
+                    }
+                    ring.entries[idx].generation = generation;
+                    ring.entries[idx].targets = targets;
+                    found = true;
+                    break;
+                }
+            }
+        }
+        self.release_lock(flags);
+        found
     }
 
     /// 立即清标并维护 armed 计数 (调用方须持 PMM 锁).
@@ -3621,10 +3686,10 @@ pub fn get_pmm() -> &'static PhysicalMemoryManager {
 /// 机会式排空延迟 COW 清标项; PMM 尚未初始化时静默跳过.
 ///
 /// 由 [`super::deferred_free::release_tail`] 在释放 `VMM_LOCK` 且发布/追平判据
-/// 计算完成后调用. `min` 是全部在线核已追平代的最小值.
-pub(crate) fn drain_cow_pending(min: u64) {
+/// 计算完成后调用; 每个环项按自己的目标集合与代际判定.
+pub(crate) fn drain_cow_pending() {
     if let Some(pmm) = GLOBAL_PMM.get() {
-        pmm.frame_cow_drain_pending(min);
+        pmm.frame_cow_drain_pending();
     }
 }
 
@@ -3728,29 +3793,73 @@ pub fn pmm_register_freg_domain() {
 
 #[cfg(test)]
 mod cow_pending_ring_tests {
-    use super::{COW_PENDING_CAP, CowPendingRing};
+    use super::{COW_PENDING_CAP, CowPendingEntry, CowPendingRing, CowPushOutcome};
 
-    /// 环满后溢出标必须置位并保持到 `reset`; 重复 pfn 不能掩盖溢出.
+    /// 单测独立空环构造 (生产静态环走文件末尾 `COW_PENDING_RING` 初值).
+    impl CowPendingRing {
+        fn new() -> Self {
+            Self {
+                entries: [const { CowPendingEntry::empty() }; COW_PENDING_CAP],
+                head: 0,
+                tail: 0,
+                len: 0,
+                overflow: false,
+            }
+        }
+    }
+
+    fn entry(pfn: usize, generation: u64, cpu: usize) -> CowPendingEntry {
+        let mut targets = [0; crate::privileged::smp::CPU_MASK_WORDS];
+        if cpu < crate::privileged::config::MAX_CPUS {
+            targets[cpu / 64] |= 1u64 << (cpu % 64);
+        }
+        CowPendingEntry {
+            pfn,
+            generation,
+            targets,
+        }
+    }
+
+    /// 环满后溢出标必须置位; 重复 pfn 合并不得掩盖溢出.
     ///
-    /// 判别力: 若把 `self.overflow = true` 删掉, 第 1025 个唯一 pfn 的断言变红,
-    /// `drain` 会误走"逐项 pop"路径, 遗留未入环的 COW=3 帧.
+    /// 判别力: 若把 `self.overflow = true` 删掉, 超容后的断言变红,
+    /// 溢出状态将不可观测.
     #[test]
-    fn overflow_is_sticky_until_reset() {
+    fn overflow_is_reported() {
         let mut ring = CowPendingRing::new();
         for pfn in 1..=COW_PENDING_CAP {
-            assert!(ring.push(pfn), "容量内唯一 pfn 应入环: {pfn}");
+            assert_eq!(
+                ring.push(entry(pfn, 1, 0)),
+                CowPushOutcome::Added,
+                "容量内唯一 pfn 应入环: {pfn}"
+            );
         }
         assert!(!ring.overflow, "恰好装满不应置溢出");
 
-        assert!(!ring.push(COW_PENDING_CAP + 1), "超容 pfn 不得入环");
+        assert_eq!(
+            ring.push(entry(COW_PENDING_CAP + 1, 1, 0)),
+            CowPushOutcome::Overflow,
+            "超容 pfn 不得入环"
+        );
         assert!(ring.overflow, "首个超容唯一 pfn 必须置溢出");
-        assert!(!ring.push(1), "重复 pfn 仍不得入环");
+        assert_eq!(
+            ring.push(entry(1, 2, 1)),
+            CowPushOutcome::Merged,
+            "重复 pfn 应合并"
+        );
         assert!(ring.overflow, "重复 pfn 不得清除溢出标");
+    }
 
-        ring.reset();
-        assert!(!ring.overflow, "reset 必须清溢出标");
-        assert_eq!(ring.len, 0, "reset 必须清空环");
-        assert!(ring.push(1), "reset 后应可重新入环");
+    /// 重复 pfn 合并必须取更大代际与目标集合并集 (不能缩小等待条件).
+    #[test]
+    fn duplicate_merges_with_union_and_max_generation() {
+        let mut ring = CowPendingRing::new();
+        assert_eq!(ring.push(entry(7, 3, 0)), CowPushOutcome::Added);
+        assert_eq!(ring.push(entry(7, 5, 1)), CowPushOutcome::Merged);
+        let merged = ring.pop().expect("应有一项");
+        assert_eq!(merged.pfn, 7);
+        assert_eq!(merged.generation, 5);
+        assert_eq!(merged.targets[0] & 0b11, 0b11, "两个目标核都必须保留");
     }
 }
 

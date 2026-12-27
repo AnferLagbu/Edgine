@@ -410,7 +410,7 @@ impl VirtualMemoryManager {
                 // 1GB 页: 直接清空 PDPT 项
                 (*pdpt.add(virt.pdpt_idx())).set_value(0);
                 // 拆除既有翻译 ⇒ 远程核可能缓存旧条目, 必须远程失效
-                Self::flush_tlb_remote(virt.0);
+                Self::flush_tlb_remote(pml4_base, virt.0);
             } else {
                 // SAFETY: pdpte.frame() valid; present && !huge → points to PD
                 let pd = pdpte.frame().to_virt().0 as *mut PageTableEntry;
@@ -424,13 +424,13 @@ impl VirtualMemoryManager {
                 if pde.is_huge() {
                     (*pd.add(virt.pd_idx())).set_value(0);
                     // 拆除既有翻译 ⇒ 远程核可能缓存旧条目, 必须远程失效
-                    Self::flush_tlb_remote(virt.0);
+                    Self::flush_tlb_remote(pml4_base, virt.0);
                 } else {
                     // SAFETY: pde.frame() valid; present && !huge → points to PT
                     let pt = pde.frame().to_virt().0 as *mut PageTableEntry;
                     (*pt.add(virt.pt_idx())).set_value(0);
                     // 拆除既有翻译 ⇒ 远程核可能缓存旧条目, 必须远程失效
-                    Self::flush_tlb_remote(virt.0);
+                    Self::flush_tlb_remote(pml4_base, virt.0);
                 }
             }
         }
@@ -496,7 +496,7 @@ impl VirtualMemoryManager {
                 val |= new_flags.bits() & (PAGE_PRESENT | PAGE_WRITABLE | PAGE_USER | PAGE_NX);
                 (*entry).set_value(val);
                 // 权限变更 (mprotect): 远程核可能缓存旧 R/W/U/NX 位, 必须远程失效 (S-9)
-                Self::flush_tlb_remote(virt.0);
+                Self::flush_tlb_remote(pml4_base, virt.0);
                 Self::release_lock(guard);
                 return;
             }
@@ -517,7 +517,7 @@ impl VirtualMemoryManager {
                 val |= new_flags.bits() & (PAGE_PRESENT | PAGE_WRITABLE | PAGE_USER | PAGE_NX);
                 (*entry).set_value(val);
                 // 权限变更 (mprotect): 远程核可能缓存旧 R/W/U/NX 位, 必须远程失效 (S-9)
-                Self::flush_tlb_remote(virt.0);
+                Self::flush_tlb_remote(pml4_base, virt.0);
                 Self::release_lock(guard);
                 return;
             }
@@ -538,7 +538,7 @@ impl VirtualMemoryManager {
             val |= new_flags.bits() & (PAGE_PRESENT | PAGE_WRITABLE | PAGE_USER | PAGE_NX);
             (*entry).set_value(val);
             // 权限变更 (mprotect): 远程核可能缓存旧 R/W/U/NX 位, 必须远程失效 (S-9)
-            Self::flush_tlb_remote(virt.0);
+            Self::flush_tlb_remote(pml4_base, virt.0);
         }
 
         Self::release_lock(guard);
@@ -567,7 +567,7 @@ impl VirtualMemoryManager {
         }
         let guard = Self::acquire_lock();
         if Self::protect_page_in_table_locked(pml4, virt, new_flags) {
-            Self::flush_tlb_remote(virt.0);
+            Self::flush_tlb_remote(pml4, virt.0);
         }
         Self::release_lock(guard);
     }
@@ -619,7 +619,7 @@ impl VirtualMemoryManager {
             && crate::privileged::smp::is_enabled()
             && crate::privileged::smp::get_cpu_count() > 1
         {
-            super::deferred_free::mark_remote_shootdown();
+            super::deferred_free::mark_remote_shootdown_for_root(pml4);
         }
         Self::release_lock(guard);
     }
@@ -866,7 +866,7 @@ impl VirtualMemoryManager {
             pt_page_ptr.write_volatile(raw_pte);
 
             // 替换既有翻译 (swap-in/out 改写 PTE): 远程核可能缓存旧条目, 必须远程失效 (S-9)
-            Self::flush_tlb_remote(virt.0);
+            Self::flush_tlb_remote(pml4, virt.0);
         }
 
         Self::release_lock(guard);
@@ -942,6 +942,8 @@ impl VirtualMemoryManager {
             }
             self.user_table_count.fetch_add(1, Ordering::Relaxed);
         }
+        // 忽略理由：注册表满时根保持未登记, 后续修改按全在线核 shootdown fail-closed 回退.
+        let _ = crate::privileged::smp::tlb_active::register_root(pml4_phys.as_u64());
 
         Self::release_lock(guard);
 
@@ -1045,7 +1047,7 @@ impl VirtualMemoryManager {
             // 判定"本次写入是否为替换" (叶项原本存在 / 本次拆分了巨页) ⇒ 远程失效;
             // 纯新建 (用户地址空间该 VA 首次映射, 或进程页表首次建立中间级) ⇒ 仅本核 (S-9).
             if split_pdpt || split_pd || split_leaf || leaf_was_present {
-                Self::flush_tlb_remote(virt.0);
+                Self::flush_tlb_remote(pml4, virt.0);
             } else {
                 Self::flush_tlb_local(virt.0);
             }
@@ -1076,7 +1078,7 @@ impl VirtualMemoryManager {
             batch.release_after_flush();
             self.total_unmaps.fetch_add(1, Ordering::Relaxed);
             if crate::privileged::smp::is_enabled() && crate::privileged::smp::get_cpu_count() > 1 {
-                super::deferred_free::mark_remote_shootdown();
+                super::deferred_free::mark_remote_shootdown_for_root(pml4);
             }
         }
         Self::release_lock(guard);
@@ -1133,7 +1135,7 @@ impl VirtualMemoryManager {
             self.total_unmaps
                 .fetch_add(processed_total, Ordering::Relaxed);
             if crate::privileged::smp::is_enabled() && crate::privileged::smp::get_cpu_count() > 1 {
-                super::deferred_free::mark_remote_shootdown();
+                super::deferred_free::mark_remote_shootdown_for_root(pml4);
             }
         }
         Self::release_lock(guard);
@@ -1370,8 +1372,9 @@ impl VirtualMemoryManager {
         // 待全部在线核追平该代 (即均已彻底失效 TLB) 后再真正释放这些帧.
         // (本函数唯一早退在 acquire_lock 之前, 到此必已拆除映射.)
         if crate::privileged::smp::is_enabled() && crate::privileged::smp::get_cpu_count() > 1 {
-            super::deferred_free::mark_remote_shootdown();
+            super::deferred_free::mark_remote_shootdown_for_root(pml4);
         }
+        crate::privileged::smp::tlb_active::unregister_root(pml4);
 
         Self::release_lock(guard);
 
@@ -1502,7 +1505,7 @@ impl VirtualMemoryManager {
             // (旧巨页条目被换成下一级表指针). 二者皆否 = 纯新建 (该 VA 此前无翻译),
             // 远程核不可能缓存陈旧条目 ⇒ 只失效本核, 不登记远程需求 (S-9).
             if split_pdpt || split_pd || split_leaf || leaf_was_present {
-                Self::flush_tlb_remote(virt.0);
+                Self::flush_tlb_remote(pml4_base, virt.0);
             } else {
                 Self::flush_tlb_local(virt.0);
             }
@@ -1911,7 +1914,7 @@ impl VirtualMemoryManager {
                 pd_entry.set_flags(new_flags);
 
                 // 巨页拆分: 2MB PDE 被替换为 4KB 页表, 拆分前已缓存的 2MB 条目必须远程失效 (S-9)
-                Self::flush_tlb_remote(virt);
+                Self::flush_tlb_remote(pml4_base, virt);
             }
 
             Ok(())
@@ -1953,7 +1956,7 @@ impl VirtualMemoryManager {
             if entry.is_present() && !entry.is_user() {
                 entry.set_user(true);
                 // 权限变更 (设 USER 位): 远程核可能缓存无 U 位的旧条目, 必须远程失效 (S-9)
-                Self::flush_tlb_remote(virt);
+                Self::flush_tlb_remote(pml4_base, virt);
             }
         }
         Self::release_lock(guard);
@@ -2003,7 +2006,7 @@ impl VirtualMemoryManager {
 
                 if pdpte.is_huge() {
                     // 权限变更 (设 USER 位): 远程核可能缓存无 U 位的旧条目, 必须远程失效 (S-9)
-                    Self::flush_tlb_remote(virt);
+                    Self::flush_tlb_remote(pml4_base, virt);
                     return;
                 }
 
@@ -2016,7 +2019,7 @@ impl VirtualMemoryManager {
             }
 
             // 权限变更 (设 USER 位): 远程核可能缓存无 U 位的旧条目, 必须远程失效 (S-9)
-            Self::flush_tlb_remote(virt);
+            Self::flush_tlb_remote(pml4_base, virt);
         };
         apply();
         Self::release_lock(guard);
@@ -2302,9 +2305,17 @@ impl VirtualMemoryManager {
     #[inline]
     /// 释放 `VMM_LOCK`: 摘走本临界区延迟释放批次, 执行待决远程 TLB 失效并恢复中断状态.
     pub fn release_lock(flags: IrqSaveFlags) {
-        // 仍持锁时读取并清除"本临界区需远程失效"标志: VMM_LOCK 是全局锁, 此刻本核
-        // 是唯一写者, 故读-清不会漏掉本临界区自身的置位.
-        let shootdown_needed = super::deferred_free::clear_shootdown_flag();
+        let _ = Self::release_lock_with_epoch(flags);
+    }
+
+    #[inline]
+    /// 释放 `VMM_LOCK` 并返回本次释放产生的 TLB 代/目标核集合凭证 (供 COW 延迟清标复用).
+    pub(crate) fn release_lock_with_epoch(
+        flags: IrqSaveFlags,
+    ) -> super::deferred_free::ReleaseEpoch {
+        // 仍持锁时读取并清除"本临界区需远程失效"标志与累积目标位图: VMM_LOCK 是
+        // 全局锁, 此刻本核是唯一写者, 故读-清不会漏掉本临界区自身的置位.
+        let (shootdown_needed, targets) = super::deferred_free::clear_shootdown_state();
 
         // 仍持锁时整条摘走本临界区批次链 (链头置 0). 摘走必须在同一临界区内完成:
         // 先释放锁再摘会漏摘他核进入临界区后新增的帧.
@@ -2318,8 +2329,8 @@ impl VirtualMemoryManager {
         restore_interrupts(flags);
 
         // 释放锁且恢复中断之后再做收尾 (发布新代 + 定向 IPI + 机会式归还已追平帧):
-        // `tlb_gen_publish_and_shoot` 会向对端发 IPI, 持锁等待会与被本锁挡住的对端互等死锁.
-        super::deferred_free::release_tail(shootdown_needed, batch);
+        // `tlb_gen_publish_and_shoot_targets` 会向对端发 IPI, 持锁等待会与被本锁挡住的对端互等死锁.
+        super::deferred_free::release_tail(shootdown_needed, targets, batch)
     }
 
     #[inline]
@@ -2353,7 +2364,7 @@ impl VirtualMemoryManager {
     ///
     /// 用于**替换/覆盖既有翻译** (拆除、重映射、巨页拆分、swap 替换) 与**权限变更**
     /// (mprotect / 设 USER 位): 远程核可能已缓存旧条目, 不失效即读到陈旧翻译.
-    fn flush_tlb_remote(addr: u64) {
+    fn flush_tlb_remote(pml4: u64, addr: u64) {
         crate::arch!(tlb_flush_page(crate::privileged::glue::usize_from_u64(
             addr
         )));
@@ -2365,8 +2376,9 @@ impl VirtualMemoryManager {
         if crate::privileged::smp::is_enabled() && crate::privileged::smp::get_cpu_count() > 1 {
             // 本函数在 VMM_LOCK 临界区内被调用: 此处只登记"本临界区需远程失效",
             // 真正的"发布代 + 定向 IPI"由 release_lock 出临界区后执行
-            // (临界区内等对端响应会与被本锁挡住的对端互等死锁).
-            super::deferred_free::mark_remote_shootdown();
+            // (临界区内等对端响应会与被本锁挡住的对端互等死锁). 目标核取自
+            // pml4 根的活跃集合, 未注册根由 mark 接口 fail-closed 回退全在线核.
+            super::deferred_free::mark_remote_shootdown_for_root(pml4);
         }
     }
 

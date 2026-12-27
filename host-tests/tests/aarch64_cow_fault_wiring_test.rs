@@ -495,20 +495,17 @@ fn test_frame_cow_mark_region_and_lifecycle_locked() {
         "归还必须清位并撤销延迟清标 (与 do_alloc 同口径, 双向都清才不会残留)"
     );
     assert!(
-        norm(&cow).contains("frame_cow_arm_clear(PhysAddr(phys), token)"),
-        "释放 VMM_LOCK 后必须 arm; 在锁内直接挂 3 会被旧代提前清掉"
+        norm(&cow).contains("frame_cow_arm_clear(PhysAddr(phys), token, &epoch)"),
+        "释放 VMM_LOCK 后必须携带本次释放代/目标集合 arm; 在锁内直接挂 3 会被旧代提前清掉"
     );
     assert!(
-        norm(&cow).contains("mark_remote_shootdown()"),
-        "fork 的只读化必须登记远程失效, 否则父线程他核仍可写共享帧"
+        norm(&cow).contains("mark_remote_shootdown_for_root(parent_pml4)"),
+        "fork 的只读化必须按父根登记远程失效, 否则父线程他核仍可写共享帧"
     );
-    let release_tail = norm(&fn_body(
-        &read(DEFERRED_FREE),
-        "fn release_tail(shootdown_needed: bool, batch: u64)",
-    ));
+    let release_tail = norm(&fn_body(&read(DEFERRED_FREE), "fn release_tail("));
     assert!(
-        release_tail.contains("pmm::drain_cow_pending(min)"),
-        "release_tail 必须在代追平入口调用 drain_cow_pending(min)"
+        release_tail.contains("super::pmm::drain_cow_pending()"),
+        "release_tail 必须在代追平入口调用无参 drain_cow_pending()"
     );
 
     // 越界 fail-closed: MMIO 一类非 PMM 地址不得被标记 (标记区与计数区同值域).

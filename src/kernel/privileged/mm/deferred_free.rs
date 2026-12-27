@@ -1,8 +1,11 @@
-//! 延迟释放 (deferred free) — 跨架构共用的 TLB shootdown 收尾机制
+//! 延迟释放 (deferred free) — 跨架构共用的定向 TLB shootdown 收尾机制
 //!
-//! 页表修改批次把"已逻辑死亡"的帧挂入**批次链** (`BATCH_HEAD`), 待全部在线核的
-//! 已追平 TLB 代 (`smp::tlb_gen_min_online`) 覆盖该批次的释放代后, 才真正归还 PMM;
-//! 未追平的批次整条挂入 **pending 链** (`PENDING_HEAD`), 由后续调用机会式排空.
+//! 页表修改批次把"已逻辑死亡"的帧挂入**批次链** (`BATCH_HEAD`), 待本批目标核
+//! 集合的已追平 TLB 代 (`smp::tlb_gen_min_for_mask`) 覆盖该批次的释放代后, 才真正
+//! 归还 PMM; 未追平的批次整条挂入 **pending 链** (`PENDING_HEAD`), 由后续调用
+//! 机会式排空. 目标核集合来自 per-mm (以页表根为身份) 活跃 CPU 位图, 见
+//! [`crate::privileged::smp::tlb_active`]: 从未运行过该根的核不接收 IPI, 也不阻塞
+//! 该批次释放.
 //!
 //! x86_64 与 aarch64 **共用本实现** (对齐项目「内核内部并行实现必须统一为单一规范
 //! 实现」约束): 两架构只是"远程失效"的手段不同 —— x86_64 需靠定向 IPI 让对端重载
@@ -11,23 +14,31 @@
 //!
 //! ## 锁序与调用约束
 //!
-//! - [`defer_free`] / [`take_batch`] / [`clear_shootdown_flag`] /
-//!   [`mark_remote_shootdown`] 必须在**持有 `VMM_LOCK`** 期间调用
+//! - [`defer_free`] / [`take_batch`] / [`clear_shootdown_state`] /
+//!   [`mark_remote_shootdown_for_root`] 必须在**持有 `VMM_LOCK`** 期间调用
 //!   (`BATCH_HEAD` 的单写者前提).
 //! - [`release_tail`] 必须在**释放 `VMM_LOCK` 且恢复中断之后**调用: 其内的
-//!   `tlb_gen_publish_and_shoot` 会向对端发 IPI, 持锁等待会与被本锁挡住的对端互等死锁.
-//! - `frame_link_*` 以帧前 16 字节为链节点 ⇒ **同一帧只能入链一次**.
+//!   `tlb_gen_publish_and_shoot_targets` 会向对端发 IPI, 持锁等待会与被本锁挡住的对端互等死锁.
+//! - `frame_link_*` 复用帧首部 `LINK_NODE_BYTES` 字节为链节点 ⇒ **同一帧只能入链一次**.
 
 use super::{PhysAddr, get_pmm};
+use crate::privileged::smp::{self, CPU_MASK_WORDS, CpuMask};
 use crate::privileged::sync::IrqSpinLock;
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering, fence};
 
 /// 本 `VMM_LOCK` 临界区是否产生过需要远程 TLB 失效的页表修改.
 ///
-/// 持锁期间由本核在 [`mark_remote_shootdown`] 中置位 (锁内单写者), 释放锁前由
-/// [`clear_shootdown_flag`] 读取并清除, 出临界区后据其"发布新代 + 定向 IPI"——
+/// 持锁期间由本核在 [`mark_remote_shootdown_for_root`] 中置位 (锁内单写者), 释放锁前由
+/// [`clear_shootdown_state`] 读取并清除, 出临界区后据其"发布新代 + 定向 IPI"——
 /// 远程失效一律移出临界区, 且代计数下**不再有 ack 等待**.
 static SHOOTDOWN_NEEDED: AtomicBool = AtomicBool::new(false);
+
+/// 本 `VMM_LOCK` 临界区累积的远程 shootdown 目标核位图 (锁内单写者累积).
+///
+/// 同一临界区可能修改多个页表根 (例如 COW 迁移/多根扫描), 位图按位取并集; 根未注册
+/// 时调用方按全在线核位图纳入, fail-closed 不遗漏可能缓存旧翻译的核.
+static SHOOTDOWN_TARGET_MASK: [AtomicU64; CPU_MASK_WORDS] =
+    [const { AtomicU64::new(0) }; CPU_MASK_WORDS];
 
 /// 本临界区批次链头 (帧物理地址; 0 表尾).
 ///
@@ -63,26 +74,68 @@ static DEFERRED_FREE_ADMITTED: AtomicU64 = AtomicU64::new(0);
 /// 触顶即判定链损坏成环, 告警后停止遍历, 避免整核挂死 (防御性上界, 非正常路径)。
 const CHAIN_WALK_LIMIT: u64 = 1 << 20;
 
-// 帧内链节点布局: `[0, 8)` = next (u64 物理地址, 0 表尾); `[8, 16)` = gen.
+/// 帧内目标核位图编码槽数: 每 8 字节槽只存 63 个 CPU 位 (左移 1 位),
+/// 使页表残余遍历读到任一被覆盖的 8 字节槽时 bit0 恒为 0 (页表项"不存在").
+const LINK_MASK_LANES: usize = crate::privileged::config::MAX_CPUS.div_ceil(63);
+
+/// 帧内编码位图类型 (每个 8 字节槽 bit0 恒为 0).
+type EncodedMask = [u64; LINK_MASK_LANES];
+
+/// 把逻辑 CPU 位图压缩为 bit0 恒 0 的帧内编码.
+fn encode_cpu_mask(mask: &CpuMask) -> EncodedMask {
+    let mut out: EncodedMask = [0; LINK_MASK_LANES];
+    for (wi, &word) in mask.iter().enumerate() {
+        let mut bits = word;
+        while bits != 0 {
+            let bit = bits.trailing_zeros() as usize;
+            bits &= bits - 1;
+            let cpu = wi * 64 + bit;
+            if cpu < crate::privileged::config::MAX_CPUS {
+                out[cpu / 63] |= 1u64 << (cpu % 63 + 1);
+            }
+        }
+    }
+    out
+}
+
+/// 把帧内编码位图还原为逻辑 CPU 位图.
+fn decode_cpu_mask(encoded: &EncodedMask) -> CpuMask {
+    let mut out: CpuMask = [0; CPU_MASK_WORDS];
+    for (lane, &word) in encoded.iter().enumerate() {
+        let mut bits = word >> 1;
+        while bits != 0 {
+            let bit = bits.trailing_zeros() as usize;
+            bits &= bits - 1;
+            let cpu = lane * 63 + bit;
+            if cpu < crate::privileged::config::MAX_CPUS {
+                out[cpu / 64] |= 1u64 << (cpu % 64);
+            }
+        }
+    }
+    out
+}
+
+// 帧内链节点布局: `[0, 8)` = next (u64 物理地址, 0 表尾); `[8, 16)` = gen;
+// `[16, LINK_NODE_BYTES)` = 目标核位图编码 (每个 8 字节槽 bit0=0).
 //
-// 取帧前 16 字节当节点: 进入延迟释放的帧已不再服务于任何用途 —— unmap 路径在
+// 取帧首部当节点: 进入延迟释放的帧已不再服务于任何用途 —— unmap 路径在
 // `defer_free` 之前已把父表项清零; destroy 路径整表正在销毁, 其残留父表项由 mm
 // 生命周期契约负责. 帧是 PMM 分配的页对齐 4KB 帧, 经 `to_virt()` 常量偏移直映射
 // 可直接写.
 //
 // 残留窗口 (已登记): 被覆盖槽位对"已读过父表项"的并发硬件页表遍历可见. `gen`
-// 左移 1 位写入使 bit0 恒为 0 (页表项"不存在"位), `next` 是页对齐物理地址
-// (bit0..11 恒为 0) —— 故遍历读到被覆盖槽位只会得到"不存在" → 正常缺页.
+// 左移 1 位、`next` 页对齐地址、编码位图左移 1 位写入, 使每个被覆盖 8 字节槽的
+// bit0 恒为 0 (页表项"不存在"位) —— 故遍历读到被覆盖槽位只会得到"不存在" → 正常缺页.
 
 /// 读取帧内链节点的 next 字段 (u64 物理地址, 0 表尾).
 ///
 /// # Safety
 ///
-/// 调用方必须保证: `frame` 是页对齐的有效物理帧地址, 且其前 16 字节当前不被任何
-/// 映射引用 (即该帧已逻辑死亡、尚未归还 PMM).
+/// `frame` 必须是页对齐、已逻辑死亡且尚未归还 PMM 的有效物理帧; 该帧首部
+/// `LINK_NODE_BYTES` 字节此刻不被任何活动映射引用.
 unsafe fn frame_link_next(frame: u64) -> u64 {
     let p = PhysAddr(frame).to_virt().0 as *mut u64;
-    // SAFETY: `frame` 是页对齐的有效物理帧, 且前 16 字节不被任何映射引用 (契约见本 fn `# Safety`); `to_virt` 的 HHDM 恒等映射给出可读写内核别名, 访问不跨界.
+    // SAFETY: `frame` 为页对齐有效帧且已逻辑死亡, `to_virt` 的 HHDM 别名映射其整页, 偏移 0 的 8 字节可读.
     unsafe { p.read() }
 }
 
@@ -90,10 +143,10 @@ unsafe fn frame_link_next(frame: u64) -> u64 {
 ///
 /// # Safety
 ///
-/// 同 [`frame_link_next`].
+/// 同 [`frame_link_next`] 的帧生命周期与首部未被引用不变式.
 unsafe fn frame_link_set_next(frame: u64, next: u64) {
     let p = PhysAddr(frame).to_virt().0 as *mut u64;
-    // SAFETY: `frame` 是页对齐的有效物理帧, 且前 16 字节不被任何映射引用 (契约见本 fn `# Safety`); `to_virt` 的 HHDM 恒等映射给出可读写内核别名, 访问不跨界.
+    // SAFETY: `frame` 为页对齐有效帧且已逻辑死亡, HHDM 别名可写其偏移 0 的 8 字节.
     unsafe { p.write(next) };
 }
 
@@ -101,10 +154,10 @@ unsafe fn frame_link_set_next(frame: u64, next: u64) {
 ///
 /// # Safety
 ///
-/// 同 [`frame_link_next`].
+/// 同 [`frame_link_next`] 的帧生命周期与首部未被引用不变式.
 unsafe fn frame_link_gen(frame: u64) -> u64 {
     let p = PhysAddr(frame).to_virt().0 as *mut u64;
-    // SAFETY: `frame` 是页对齐的有效物理帧, 且前 16 字节不被任何映射引用 (契约见本 fn `# Safety`); `to_virt` 的 HHDM 恒等映射给出可读写内核别名, 访问不跨界.
+    // SAFETY: `frame` 为页对齐有效帧且已逻辑死亡, HHDM 别名可读其偏移 8 的 8 字节.
     unsafe { p.add(1).read() >> 1 }
 }
 
@@ -112,11 +165,39 @@ unsafe fn frame_link_gen(frame: u64) -> u64 {
 ///
 /// # Safety
 ///
-/// 同 [`frame_link_next`].
+/// 同 [`frame_link_next`] 的帧生命周期与首部未被引用不变式.
 unsafe fn frame_link_set_gen(frame: u64, generation: u64) {
     let p = PhysAddr(frame).to_virt().0 as *mut u64;
-    // SAFETY: `frame` 是页对齐的有效物理帧, 且前 16 字节不被任何映射引用 (契约见本 fn `# Safety`); `to_virt` 的 HHDM 恒等映射给出可读写内核别名, 访问不跨界.
+    // SAFETY: `frame` 为页对齐有效帧且已逻辑死亡, HHDM 别名可写其偏移 8 的 8 字节.
     unsafe { p.add(1).write(generation << 1) };
+}
+
+/// 写入帧内链节点的目标核位图编码.
+///
+/// # Safety
+///
+/// 同 [`frame_link_next`] 的帧生命周期与首部未被引用不变式.
+unsafe fn frame_link_write_mask(frame: u64, encoded: &EncodedMask) {
+    let p = PhysAddr(frame).to_virt().0 as *mut u64;
+    for (i, &word) in encoded.iter().enumerate() {
+        // SAFETY: `frame` 4KB 页首部前 LINK_NODE_BYTES (< 4KB) 可写; i 在编码槽范围内, `add(2+i)` 不越界.
+        unsafe { p.add(2 + i).write(word) };
+    }
+}
+
+/// 读取帧内链节点的目标核位图 (还原为逻辑 CPU 位图).
+///
+/// # Safety
+///
+/// 同 [`frame_link_next`] 的帧生命周期与首部未被引用不变式.
+unsafe fn frame_link_read_mask(frame: u64) -> CpuMask {
+    let p = PhysAddr(frame).to_virt().0 as *const u64;
+    let mut encoded: EncodedMask = [0; LINK_MASK_LANES];
+    for (i, slot) in encoded.iter_mut().enumerate() {
+        // SAFETY: `frame` 4KB 页首部前 LINK_NODE_BYTES (< 4KB) 可读; i 在编码槽范围内, `add(2+i)` 不越界.
+        *slot = unsafe { p.add(2 + i).read() };
+    }
+    decode_cpu_mask(&encoded)
 }
 
 /// 归还一整条帧链给 PMM.
@@ -143,7 +224,7 @@ fn free_chain(chain: u64) {
             );
             break;
         }
-        // SAFETY: 链上节点均为已逻辑死亡的帧 (见 frame_link_next 契约).
+        // SAFETY: 链上节点均为已逻辑死亡的帧, 首部节点区未被活动映射引用.
         let next = unsafe { frame_link_next(node) };
         pmm.free_page(PhysAddr(node));
         DEFERRED_FREE_RELEASED.fetch_add(1, Ordering::Relaxed);
@@ -151,16 +232,17 @@ fn free_chain(chain: u64) {
     }
 }
 
-/// 结算本临界区批次链 (`batch`, 非 0): 该批全部帧共享同一释放代 `g`.
+/// 结算本临界区批次链 (`batch`, 非 0): 该批全部帧共享同一释放代 `g` 与目标核位图.
 ///
-/// `min >= g` ⇒ 全部在线核都已在该批修改发布之后彻底失效过 TLB ⇒ 立即归还;
-/// 否则把 `g` 写入每帧节点后**整条**挂入 `PENDING_HEAD` (不丢帧, 下次排空再判).
-fn settle_batch(batch: u64, g: u64, min: u64) {
-    if min >= g {
+/// 目标核集合都追平 (`tlb_gen_min_for_mask >= g`) ⇒ 立即归还; 否则把 `g`、编码位图
+/// 写入每帧节点后**整条**挂入 `PENDING_HEAD` (不丢帧, 下次排空再按各自位图判定).
+fn settle_batch(batch: u64, g: u64, targets: &CpuMask) {
+    if smp::tlb_gen_min_for_mask(targets) >= g {
         free_chain(batch);
         return;
     }
-    // 锁外先写 gen 并记录链尾: 取 PENDING_HEAD 锁期间只做 O(1) 指针搬运.
+    let encoded = encode_cpu_mask(targets);
+    // 锁外先写 gen/位图并记录链尾: 取 PENDING_HEAD 锁期间只做 O(1) 指针搬运.
     //
     // fail-closed 遍历上界 —— 链损坏成环时避免整核挂死于此;
     // 正常链长远小于上界, 触顶即视为异常并告警停止。
@@ -176,27 +258,29 @@ fn settle_batch(batch: u64, g: u64, min: u64) {
             );
             break;
         }
-        // SAFETY: 同 free_chain; 帧未归还 PMM, 内容仍可写.
+        // SAFETY: 链上节点为已逻辑死亡、尚未归还 PMM 的帧, 首部节点区可读写.
         let next = unsafe { frame_link_next(tail) };
-        // SAFETY: 同 free_chain.
+        // SAFETY: 节点帧已逻辑死亡且未归还 PMM, 首部 gen 槽可写.
         unsafe { frame_link_set_gen(tail, g) };
+        // SAFETY: 节点帧已逻辑死亡且未归还 PMM, 首部编码位图区可写.
+        unsafe { frame_link_write_mask(tail, &encoded) };
         if next == 0 {
             break;
         }
         tail = next;
     }
     let mut head = PENDING_HEAD.lock();
-    // SAFETY: 同 free_chain.
+    // SAFETY: tail 是本链末节点且 next 已在循环中写成 0; tail 帧未归还 PMM, 首部 next 槽可写.
     unsafe { frame_link_set_next(tail, *head) };
     *head = batch;
     PENDING_NONEMPTY.store(true, Ordering::Relaxed);
 }
 
-/// 机会式排空: 把已追平代 (`gen <= min`) 的帧归还 PMM.
+/// 机会式排空: 按每个节点自己的目标核位图判定是否已追平, 归还已满足的帧.
 ///
 /// 持 `PENDING_HEAD` 的时间仅为两次 O(1) 指针搬运 —— 遍历与 `free_page` 一律在锁外.
 /// 摘链后本核独占该链, 他核此后插入的是另一条新链, 二者不交叉.
-fn drain_pending(min: u64) {
+fn drain_pending() {
     let chain = {
         let mut head = PENDING_HEAD.lock();
         let chain = core::mem::replace(&mut *head, 0u64);
@@ -207,7 +291,7 @@ fn drain_pending(min: u64) {
         return;
     }
 
-    // 锁外遍历: min 追上的进 free 链, 其余进 hold 链 (记录 hold 链尾供回挂).
+    // 锁外遍历: 各自目标集合已追上的进 free 链, 其余进 hold 链 (记录 hold 链尾供回挂).
     let mut free_head = 0u64;
     let mut hold_head = 0u64;
     let mut hold_tail = 0u64;
@@ -225,16 +309,18 @@ fn drain_pending(min: u64) {
             );
             break;
         }
-        // SAFETY: 链上节点均为已逻辑死亡的帧 (见 frame_link_next 契约).
+        // SAFETY: 链上节点均为已逻辑死亡且未归还 PMM 的帧, 首部节点区可读.
         let next = unsafe { frame_link_next(node) };
-        // SAFETY: 同 free_chain; 帧未归还 PMM, 内容仍可读.
+        // SAFETY: 节点帧已逻辑死亡且未归还 PMM, 首部 gen 槽可读.
         let frame_gen = unsafe { frame_link_gen(node) };
-        if min >= frame_gen {
-            // SAFETY: 同 free_chain.
+        // SAFETY: 节点帧已逻辑死亡且未归还 PMM, 首部编码位图区可读.
+        let targets = unsafe { frame_link_read_mask(node) };
+        if smp::tlb_gen_min_for_mask(&targets) >= frame_gen {
+            // SAFETY: 节点帧未归还 PMM, 首部 next 槽可写以重链入 free 链.
             unsafe { frame_link_set_next(node, free_head) };
             free_head = node;
         } else {
-            // SAFETY: 同 free_chain.
+            // SAFETY: 节点帧未归还 PMM, 首部 next 槽可写以重链入 hold 链.
             unsafe { frame_link_set_next(node, hold_head) };
             if hold_head == 0 {
                 hold_tail = node;
@@ -246,7 +332,7 @@ fn drain_pending(min: u64) {
 
     if hold_head != 0 {
         let mut head = PENDING_HEAD.lock();
-        // SAFETY: hold_tail 是本链末节点 (其 next 已在上一步写成 0), hold_head 非 0.
+        // SAFETY: hold_tail 是本链末节点 (其 next 已在上一步写成 0), 且该帧未归还 PMM.
         unsafe { frame_link_set_next(hold_tail, *head) };
         *head = hold_head;
         PENDING_NONEMPTY.store(true, Ordering::Relaxed);
@@ -256,18 +342,18 @@ fn drain_pending(min: u64) {
 
 /// 把一个"已逻辑死亡"的帧挂入本临界区批次链 (头插).
 ///
-/// **调用方须持有 `VMM_LOCK`** (见模块级锁序约束). 帧前 16 字节被复用为链节点,
-/// 故同一帧只能入链一次.
+/// **调用方须持有 `VMM_LOCK`** (见模块级锁序约束). 帧首部 `LINK_NODE_BYTES` 字节
+/// 被复用为链节点, 故同一帧只能入链一次.
 ///
 /// SIMPLIFIED: 排空点唯一 (各架构 `release_lock` 出口的 [`release_tail`]), 不引入
 /// tick / 返回用户态前的额外排空点; 影响面为未追平帧可能滞留到下一次任一核的
-/// `release_lock` (不丢帧, 只推迟归还, 单核下代恒 0 立即释放); 何时需扩展: 出现
+/// `release_lock` (不丢帧, 只推迟归还, 无目标核时立即释放); 何时需扩展: 出现
 /// 长时间无 VMM 操作却需及时回收的负载时, 再补排空点.
 #[track_caller]
 pub(crate) fn defer_free(frame: u64) {
     // 头插: 新帧的 next 指向当前批次链头, 再更新链头.
     // SAFETY: 持 VMM_LOCK (本核是批次链唯一写者); frame 刚被解除映射/已从页表
-    // 拆链, 前 16 字节不再被任何映射引用, 可复用为链节点.
+    // 拆链, 首部 LINK_NODE_BYTES 字节不再被任何活动映射引用, 可复用为链节点.
     //
     // 不变式自检 (fail-closed): 模块契约要求「同一帧只能入链一次」(见文件头)。若本帧
     // 已是批次链头, 再次入链会令 frame->next 指向自身形成自环, 使 release_tail 的链
@@ -298,19 +384,37 @@ pub(crate) fn defer_free(frame: u64) {
     DEFERRED_FREE_ADMITTED.fetch_add(1, Ordering::Relaxed);
 }
 
-/// 登记"本临界区需远程失效". **调用方须持有 `VMM_LOCK`**.
+/// 登记"本临界区需对 `root` 对应页表的活跃核远程失效". **调用方须持有 `VMM_LOCK`**.
 ///
 /// 仅在**替换/覆盖既有翻译**与**权限变更**时调用: 纯新建映射的 VA 此前无翻译,
 /// 远程核不可能缓存条目 (若一律登记, 每次新建映射都会广播一轮 IPI —— 过度失效).
-pub(crate) fn mark_remote_shootdown() {
+/// `root` 未在活跃表登记 (内核根/临时根等) 时 fail-closed 取全部在线核.
+pub(crate) fn mark_remote_shootdown_for_root(root: u64) {
+    // 与切换侧 `mark_current_cpu_active` 的 SeqCst fetch_or 配成配对屏障:
+    // 要么本次快照看到该核, 要么该核装载页表前已发生本次 PTE 写入.
+    fence(Ordering::SeqCst);
+    let mut mask: CpuMask = [0; CPU_MASK_WORDS];
+    if !smp::tlb_active::lookup_root_mask(root, &mut mask) {
+        mask = smp::online_cpu_mask();
+    }
+    for (i, &word) in mask.iter().enumerate() {
+        if word != 0 {
+            SHOOTDOWN_TARGET_MASK[i].fetch_or(word, Ordering::Release);
+        }
+    }
     SHOOTDOWN_NEEDED.store(true, Ordering::Relaxed);
 }
 
-/// 读取并清除"本临界区需远程失效"标志. **调用方须持有 `VMM_LOCK`**.
+/// 读取并清除"本临界区需远程失效"标志与累积目标位图. **调用方须持有 `VMM_LOCK`**.
 ///
 /// 锁内单写者, 故读-清不会漏掉本临界区自身的置位.
-pub(crate) fn clear_shootdown_flag() -> bool {
-    SHOOTDOWN_NEEDED.swap(false, Ordering::Relaxed)
+pub(crate) fn clear_shootdown_state() -> (bool, CpuMask) {
+    let needed = SHOOTDOWN_NEEDED.swap(false, Ordering::Relaxed);
+    let mut mask: CpuMask = [0; CPU_MASK_WORDS];
+    for (i, slot) in mask.iter_mut().enumerate() {
+        *slot = SHOOTDOWN_TARGET_MASK[i].swap(0, Ordering::AcqRel);
+    }
+    (needed, mask)
 }
 
 /// 整条摘走本临界区批次链 (链头置 0) 并返回. **调用方须持有 `VMM_LOCK`**.
@@ -320,23 +424,46 @@ pub(crate) fn take_batch() -> u64 {
     BATCH_HEAD.swap(0, Ordering::AcqRel)
 }
 
-/// 释放锁后的收尾: 发布代并通知在线核失效, 再机会式归还已追平的帧.
-///
-/// **必须在释放 `VMM_LOCK` 且恢复中断之后调用** (见模块级锁序约束). `shootdown_needed`
-/// 与 `batch` 由 [`clear_shootdown_flag`] / [`take_batch`] 在**持锁期间**取得.
-pub(crate) fn release_tail(shootdown_needed: bool, batch: u64) {
-    // 远程失效 = 发布新代 + 定向 IPI (含本核), **不等待** —— 代计数下无需 ack.
-    // 单核 / SMP 未启用时不发布, 取当前代 (恒 0) 即可立即释放.
-    let smp_active =
-        crate::privileged::smp::is_enabled() && crate::privileged::smp::get_cpu_count() > 1;
-    let g = if shootdown_needed && smp_active {
-        crate::privileged::smp::tlb_gen_publish_and_shoot()
-    } else {
-        crate::privileged::smp::tlb_gen_now()
-    };
+/// 本临界区释放产生的"释放代 + 目标核集合"凭证, 供 COW 延迟清标沿用同一判据.
+#[derive(Clone, Copy)]
+pub(crate) struct ReleaseEpoch {
+    /// 本批帧/COW 标记需要等待的 TLB 代 (未发布远程失效时为当前代).
+    pub(crate) generation: u64,
+    /// 需要追平该代的目标 CPU 位图 (已剔除本核; 空表示无远程核).
+    pub(crate) targets: CpuMask,
+}
 
-    // 无在线核时 `tlb_gen_min_online` 返回 u64::MAX ⇒ 恒 `>= g` ⇒ 立即释放.
-    let min = crate::privileged::smp::tlb_gen_min_online();
+/// 释放锁后的收尾: 发布代并定向通知目标核失效, 再机会式归还已追平的帧.
+///
+/// **必须在释放 `VMM_LOCK` 且恢复中断之后调用** (见模块级锁序约束). `shootdown_needed`,
+/// `targets` 与 `batch` 由 [`clear_shootdown_state`] / [`take_batch`] 在**持锁期间**取得.
+pub(crate) fn release_tail(
+    shootdown_needed: bool,
+    mut targets: CpuMask,
+    batch: u64,
+) -> ReleaseEpoch {
+    // 本核页表修改路径已做本地失效; 从目标集合剔除本核, 避免自投 IPI.
+    let me = smp::get_current_cpu() as usize;
+    if me < crate::privileged::config::MAX_CPUS {
+        targets[me / 64] &= !(1u64 << (me % 64));
+    }
+    let mask_empty = targets.iter().all(|&w| w == 0);
+    let smp_active = smp::is_enabled() && smp::get_cpu_count() > 1;
+
+    // 远程失效 = 发布新代 + 定向 IPI (仅目标核), **不等待** —— 代计数下无需 ack.
+    // 单核 / SMP 未启用 / 目标集合为空时不发布、不发 IPI, 批次可立即释放.
+    let applied = shootdown_needed && smp_active && !mask_empty;
+    let g = if applied {
+        smp::tlb_gen_publish_and_shoot_targets(&targets)
+    } else {
+        smp::tlb_gen_now()
+    };
+    let effective_targets: CpuMask = if applied {
+        targets
+    } else {
+        [0; CPU_MASK_WORDS]
+    };
+    let min = smp::tlb_gen_min_for_mask(&effective_targets);
 
     // 计数基线: 仅用于判断"本次是否发生了归还".
     let before = DEFERRED_FREE_RELEASED.load(Ordering::Relaxed);
@@ -344,16 +471,14 @@ pub(crate) fn release_tail(shootdown_needed: bool, batch: u64) {
     // 先排空历史 pending (其代更老, 更可能已追平), 再结算本批 —— 反序会让刚挂入的
     // 整条批次链被立即摘下又挂回 (两次 O(n) 无效往返).
     if PENDING_NONEMPTY.load(Ordering::Relaxed) {
-        drain_pending(min);
+        drain_pending();
     }
     if batch != 0 {
-        settle_batch(batch, g, min);
+        settle_batch(batch, g, &effective_targets);
     }
 
-    // COW 延迟清标: 与延迟释放同一"代追平"判据. 排空函数在 PMM 锁内重读
-    // `tlb_gen_now()` 并要求 `min >= now`, 只清已 armed (值 3) 的帧; 值 1/2 属
-    // 新一代, 不会被旧排空路径误清.
-    super::pmm::drain_cow_pending(min);
+    // COW 延迟清标: 每个环项按自己的目标集合/代际判定; 空集合立即满足.
+    super::pmm::drain_cow_pending();
 
     // SIMPLIFIED: 只统计"释放帧总数"这一聚合量, 不区分批次/来源; 影响面为排查时无法
     // 从日志区分是哪条路径释放的; 何时需扩展: 需要定位滞留来源时, 改为分路径计数.
@@ -374,6 +499,20 @@ pub(crate) fn release_tail(shootdown_needed: bool, batch: u64) {
             min
         );
     }
+    ReleaseEpoch {
+        generation: g,
+        targets: effective_targets,
+    }
+}
+
+/// 内核测试钩子: 返回 `(admitted, released, pending_nonempty)`.
+#[cfg(feature = "kernel_test")]
+pub(crate) fn test_stats() -> (u64, u64, bool) {
+    (
+        DEFERRED_FREE_ADMITTED.load(Ordering::Relaxed),
+        DEFERRED_FREE_RELEASED.load(Ordering::Relaxed),
+        PENDING_NONEMPTY.load(Ordering::Relaxed),
+    )
 }
 
 /// 累计已送入延迟释放链的帧数 (仅观测).

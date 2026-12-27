@@ -1232,16 +1232,27 @@ fn test_cow_unique_mapping_fault_reuses_frame() -> TestResult {
         pmm.frame_cow_test(phys),
         "就地复用后标记必须保留到远程 TLB 代追平, 不得立即清"
     );
-    // 代未追平 (min < now) 时必须保持 armed, 不能提前清标.
+    // 目标核未追平该代时必须保持 armed, 不能提前清标.
+    // 用逻辑 CPU1 + 远超当前代的代际构造"目标明确未追平" (若 CPU1 离线,
+    // min_for_mask fail-closed 返回 0 同样不满足; 若在线, 代际远未达到).
     let now = crate::privileged::smp::tlb_gen_now();
-    if now > 0 {
-        pmm.frame_cow_drain_pending(now - 1);
-        check!(pmm.frame_cow_test(phys), "TLB 代未追平时不得清除延迟标记");
-    }
-    pmm.frame_cow_drain_pending(u64::MAX);
+    check!(
+        pmm.retarget_cow_pending_for_test(phys, now.saturating_add(1_000_000), 1),
+        "COW 延迟清标环内应存在该帧条目"
+    );
+    pmm.frame_cow_drain_pending();
+    check!(
+        pmm.frame_cow_test(phys),
+        "目标核未追平该代时不得清除延迟标记"
+    );
+    check!(
+        pmm.retarget_cow_pending_for_test(phys, 0, u32::MAX),
+        "应能把目标集合改为空集合以模拟已追平"
+    );
+    pmm.frame_cow_drain_pending();
     check!(
         !pmm.frame_cow_test(phys),
-        "全部在线核追平后必须清除延迟标记"
+        "空目标集合/已追平后必须清除延迟标记"
     );
     // 立即清标接口 (帧归还/再分配侧) 必须是幂等且可观测的.
     pmm.frame_cow_clear(phys);
@@ -2251,6 +2262,268 @@ fn test_pcache_close_fd_keeps_mapped_entry() -> TestResult {
     check!(pmm.frame_ref_count(PhysAddr(phys)) == 0, "缓存帧应归还");
 
     vmm_destroy_page_table(pml4);
+    TestResult::Pass
+}
+
+// ============================================================
+// TM-3: 按活跃 CPU 集合定向 shootdown 与延迟释放代际
+// ============================================================
+
+/// host-test 无裸机页表与 SMP 运行态, 跳过.
+#[cfg(feature = "host-test")]
+fn test_tlb_active_root_registry() -> TestResult {
+    TestResult::Skip("TM-3: host 无 VMM/SMP 运行态, 跳过")
+}
+
+/// 验证根注册初始空活跃集合、当前核切换置位、空集合/离线核 fail-closed 最小代与销毁注销.
+#[cfg(not(feature = "host-test"))]
+fn test_tlb_active_root_registry() -> TestResult {
+    use crate::privileged::mm::mechanism::{vmm_create_user_page_table, vmm_destroy_page_table};
+    use crate::privileged::smp::tlb_active::{lookup_root_mask, mark_current_cpu_active};
+    use crate::privileged::smp::{CPU_MASK_WORDS, CpuMask, is_cpu_online, tlb_gen_min_for_mask};
+
+    let root = vmm_create_user_page_table();
+    check!(root != 0, "create_user_page_table 应成功");
+    let mut mask: CpuMask = [0; CPU_MASK_WORDS];
+    check!(
+        lookup_root_mask(root, &mut mask),
+        "新建用户根必须登记活跃表"
+    );
+    check!(
+        mask.iter().all(|&word| word == 0),
+        "新根初始活跃集合必须为空"
+    );
+
+    mark_current_cpu_active(root);
+    let me = usize::try_from(crate::privileged::smp::get_current_cpu()).unwrap_or(usize::MAX);
+    check!(me < CPU_MASK_WORDS * 64, "当前 CPU 编号应在位图范围内");
+    check!(lookup_root_mask(root, &mut mask), "当前根查找应成功");
+    check!(
+        (mask[me / 64] & (1u64 << (me % 64))) != 0,
+        "enter_user/切换置位后活跃集合必须包含当前 CPU"
+    );
+    let active_bits: u32 = mask.iter().map(|word| word.count_ones()).sum();
+    check!(active_bits == 1, "仅标记当前 CPU 时集合应恰有 1 位");
+
+    let empty: CpuMask = [0; CPU_MASK_WORDS];
+    check!(
+        tlb_gen_min_for_mask(&empty) == u64::MAX,
+        "空目标集合的最小代必须为 MAX (立即满足释放)"
+    );
+    if !is_cpu_online(63) {
+        let mut offline: CpuMask = [0; CPU_MASK_WORDS];
+        offline[0] |= 1u64 << 63;
+        check!(
+            tlb_gen_min_for_mask(&offline) == 0,
+            "目标含离线/越界 CPU 时最小代必须 fail-closed 为 0"
+        );
+    }
+
+    vmm_destroy_page_table(root);
+    check!(
+        !lookup_root_mask(root, &mut mask),
+        "销毁根后必须注销活跃表条目"
+    );
+    TestResult::Pass
+}
+
+/// host-test 无裸机页表与 SMP 运行态, 跳过.
+#[cfg(feature = "host-test")]
+fn test_tlb_targeted_shootdown_smp() -> TestResult {
+    TestResult::Skip("TM-3: host 无 VMM/SMP 运行态, 跳过")
+}
+
+/// 等待目标核集合的最小追平代达到 `target` (有限自旋窗口, 失败返回 false).
+#[cfg(not(feature = "host-test"))]
+fn wait_tlb_mask_reaches(mask: &crate::privileged::smp::CpuMask, target: u64) -> bool {
+    for _ in 0..50_000_000u32 {
+        if crate::privileged::smp::tlb_gen_min_for_mask(mask) >= target {
+            return true;
+        }
+        core::hint::spin_loop();
+    }
+    false
+}
+
+/// 触发一次空的 VMM 临界区释放, 机会式排空已追平的延迟释放链/COW 环.
+#[cfg(not(feature = "host-test"))]
+fn release_vmm_once() {
+    let guard = crate::privileged::mm::Vmm::acquire_lock();
+    crate::privileged::mm::Vmm::release_lock(guard);
+}
+
+/// 负控制阶段: 仅本核活跃时 unmap 不得发 IPI/发布新代/滞留 pending.
+#[cfg(not(feature = "host-test"))]
+fn tlb_local_only_unmap_negative(root: u64, va: u64) -> Result<(), &'static str> {
+    use crate::privileged::mm::VirtAddr;
+    use crate::privileged::mm::deferred_free;
+    use crate::privileged::smp::{tlb_gen_now, tlb_shootdown_count_test};
+    let count0 = tlb_shootdown_count_test();
+    let gen0 = tlb_gen_now();
+    let (adm0, rel0, _) = deferred_free::test_stats();
+    crate::privileged::mm::get_vmm().unmap_page_in_table(root, VirtAddr(va));
+    let (adm1, rel1, pending1) = deferred_free::test_stats();
+    if tlb_shootdown_count_test() != count0 {
+        return Err("仅本核活跃时 unmap 不得向空闲核发 IPI");
+    }
+    if tlb_gen_now() != gen0 {
+        return Err("空目标集合不得发布新 TLB 代");
+    }
+    if adm1 <= adm0 {
+        return Err("unmap 释放的页表帧应进入延迟释放记账");
+    }
+    if rel1 <= rel0 {
+        return Err("空目标集合的批次应立即归还");
+    }
+    if pending1 {
+        return Err("空目标集合的批次不得滞留 pending");
+    }
+    Ok(())
+}
+
+/// 清理阶段: 销毁根、等待对端吸收销毁代并注销模拟 CPU.
+#[cfg(not(feature = "host-test"))]
+fn tlb_targeted_cleanup(
+    root: u64,
+    other: u32,
+    simulated: bool,
+    mask: &mut crate::privileged::smp::CpuMask,
+    other_mask: &crate::privileged::smp::CpuMask,
+) -> Result<(), &'static str> {
+    use crate::privileged::mm::mechanism::vmm_destroy_page_table;
+    use crate::privileged::smp::tlb_active::lookup_root_mask;
+    use crate::privileged::smp::{tlb_gen_now, tlb_gen_set_cpu_for_test, unregister_cpu_for_test};
+    let destroy_gen_before = tlb_gen_now();
+    vmm_destroy_page_table(root);
+    if lookup_root_mask(root, mask) {
+        return Err("销毁后必须注销活跃表");
+    }
+    let destroy_gen = tlb_gen_now();
+    if destroy_gen > destroy_gen_before {
+        if simulated && !tlb_gen_set_cpu_for_test(other, destroy_gen) {
+            return Err("模拟对端追平销毁代应成功写入");
+        }
+        if !wait_tlb_mask_reaches(other_mask, destroy_gen) {
+            return Err("清理阶段对端未追上销毁发布的代");
+        }
+        release_vmm_once();
+    }
+    if simulated && !unregister_cpu_for_test(other) {
+        return Err("测试结束必须注销模拟 CPU 并恢复 SMP 状态");
+    }
+    Ok(())
+}
+
+/// SMP=2 定向 shootdown 与延迟释放负控制.
+///
+/// 1. 根仅当前 CPU 活跃: unmap 不发布代、不发 IPI、不产生待决释放;
+/// 2. 另一在线 CPU 曾运行该根 (模拟迁移/曾进入): unmap 发布新代且只向该核发 1 次 IPI,
+///    其追平前被释放页驻留 pending, 追平后下次释放机会式排空归还.
+#[cfg(not(feature = "host-test"))]
+fn test_tlb_targeted_shootdown_smp() -> TestResult {
+    use crate::privileged::mm::PAGE_SIZE;
+    use crate::privileged::mm::deferred_free;
+    use crate::privileged::mm::mechanism::{
+        vmm_create_user_page_table, vmm_destroy_page_table, vmm_map_page_in_table,
+    };
+    use crate::privileged::mm::pmm::get_pmm;
+    use crate::privileged::smp::tlb_active::{lookup_root_mask, mark_cpu_active_for_test};
+    use crate::privileged::smp::{
+        CPU_MASK_WORDS, CpuMask, get_cpu_count, get_current_cpu, is_cpu_online, register_cpu,
+        tlb_gen_now, tlb_gen_set_cpu_for_test, tlb_shootdown_count_test,
+    };
+
+    let me = get_current_cpu();
+    // kernel_test 启动路径不拉起 AP: 登记一个无硬件票据 (hw_id=0xFFFF, IPI 发送
+    // 静默退化) 的模拟在线 CPU 来覆盖 SMP=2 的定向目标/迁移判定; 若运行环境已有
+    // 真实第二核, 则使用真实 AP 并等待其 IPI 追平.
+    let (other, simulated) = if get_cpu_count() < 2 {
+        check!(register_cpu(0xFFFF), "测试期模拟 CPU 登记应成功");
+        (1u32, true)
+    } else {
+        let candidate = u32::from(me != 0);
+        if !is_cpu_online(candidate) {
+            return TestResult::Skip("TM-3: 对端 CPU 未在线");
+        }
+        (candidate, false)
+    };
+    let mut other_mask: CpuMask = [0; CPU_MASK_WORDS];
+    let other_idx = usize::try_from(other).unwrap_or(usize::MAX);
+    check!(other_idx < CPU_MASK_WORDS * 64, "对端 CPU 编号应在位图内");
+    other_mask[other_idx / 64] |= 1u64 << (other_idx % 64);
+
+    // 先等待对端追上当前代并排空历史 pending, 获得干净计数基线.
+    if !wait_tlb_mask_reaches(&other_mask, tlb_gen_now()) {
+        return TestResult::Skip("TM-3: 对端未在预期窗口追上当前代");
+    }
+    release_vmm_once();
+
+    let root = vmm_create_user_page_table();
+    check!(root != 0, "create_user_page_table 应成功");
+    let va1 = 0x40_0000u64;
+    let va2 = va1 + PAGE_SIZE;
+    let flags = PageFlags::PRESENT | PageFlags::WRITABLE | PageFlags::USER;
+    let pmm = get_pmm();
+    let Some(phys1) = pmm.alloc_page() else {
+        vmm_destroy_page_table(root);
+        return TestResult::Fail("pmm alloc_page 失败");
+    };
+    vmm_map_page_in_table(root, va1, phys1.as_u64(), flags.bits());
+    crate::privileged::smp::tlb_active::mark_current_cpu_active(root);
+
+    // 负控制: 活跃集合仅当前 CPU, unmap 的目标集合剔除本核后为空.
+    if let Err(msg) = tlb_local_only_unmap_negative(root, va1) {
+        vmm_destroy_page_table(root);
+        return TestResult::Fail(msg);
+    }
+
+    // 第二个映射: 对端曾运行过该根 (迁移/保守活跃集合), 修改需定向通知对端.
+    let Some(phys2) = pmm.alloc_page() else {
+        vmm_destroy_page_table(root);
+        return TestResult::Fail("pmm alloc_page(2) 失败");
+    };
+    vmm_map_page_in_table(root, va2, phys2.as_u64(), flags.bits());
+    check!(
+        mark_cpu_active_for_test(root, other),
+        "对端 CPU 必须能加入已登记根的活跃集合"
+    );
+    let mut mask: CpuMask = [0; CPU_MASK_WORDS];
+    check!(lookup_root_mask(root, &mut mask), "活跃集合查找应成功");
+    check!(
+        (mask[me as usize / 64] & (1u64 << (me % 64))) != 0
+            && (mask[other_idx / 64] & (1u64 << (other_idx % 64))) != 0,
+        "活跃集合应同时包含本核与对端核"
+    );
+    let count1 = tlb_shootdown_count_test();
+    let gen1 = tlb_gen_now();
+    let (_, rel2, _) = deferred_free::test_stats();
+    crate::privileged::mm::get_vmm().unmap_page_in_table(root, VirtAddr(va2));
+    let g = tlb_gen_now();
+    let (_, rel3, pending3) = deferred_free::test_stats();
+    check!(
+        tlb_shootdown_count_test() == count1 + 1,
+        "定向 shootdown 应恰发 1 次 IPI (仅对端活跃核)"
+    );
+    check!(g == gen1 + 1, "非空目标集合应恰好发布一代");
+    check!(rel3 == rel2, "对端未追平前被释放帧必须滞留, 不得提前归还");
+    check!(pending3, "对端未追平前 pending 状态必须为真");
+
+    if simulated && !tlb_gen_set_cpu_for_test(other, g) {
+        vmm_destroy_page_table(root);
+        return TestResult::Fail("模拟对端追平代应成功写入");
+    }
+    if !wait_tlb_mask_reaches(&other_mask, g) {
+        vmm_destroy_page_table(root);
+        return TestResult::Fail("对端未在预期窗口处理定向 IPI 并追平新代");
+    }
+    release_vmm_once();
+    let (_, rel4, _) = deferred_free::test_stats();
+    check!(rel4 > rel3, "对端追平后下次释放应排空 pending 归还帧");
+
+    // 清理并等待销毁产生的定向失效被对端吸收, 避免影响后续用例.
+    if let Err(msg) = tlb_targeted_cleanup(root, other, simulated, &mut mask, &other_mask) {
+        return TestResult::Fail(msg);
+    }
     TestResult::Pass
 }
 
@@ -3463,8 +3736,28 @@ fn test_reject_user_1g_huge() -> TestResult {
     TestResult::Skip("1GiB 拒绝为 x86_64 全局根语义 (D-1), aarch64 跳过")
 }
 
+/// 注册 TM-3 TLB 活跃核集合测试 (独立函数避免 `register_mm_tests` 超过行数门禁).
+fn register_tlb_active_mm_tests(r: &crate::privileged::tests::TestRunner) {
+    r.register(
+        "mm::tlb_active",
+        "root_registry",
+        test_tlb_active_root_registry,
+    );
+    r.register(
+        "mm::tlb_active",
+        "targeted_smp",
+        test_tlb_targeted_shootdown_smp,
+    );
+    r.register(
+        "mm::vma_current",
+        "follows_task",
+        test_current_mm_follows_current_task,
+    );
+}
+
 pub fn register_mm_tests() {
     let r = runner();
+    register_tlb_active_mm_tests(r);
     register_tests_inner! { r:
         "mm::phys_addr": {
             "basic": test_phys_addr,
@@ -3559,9 +3852,6 @@ pub fn register_mm_tests() {
             "lifecycle": test_uffd_instance_lifecycle,
             "arg_validation": test_uffd_register_arg_validation,
             "fault_flow": test_uffd_register_and_fault_flow,
-        },
-        "mm::vma_current": {
-            "follows_task": test_current_mm_follows_current_task,
         },
     }
 }

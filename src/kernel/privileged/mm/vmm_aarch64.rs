@@ -288,9 +288,17 @@ impl Aarch64Vmm {
     #[inline]
     /// 释放 VMM 锁并恢复中断标志; 释放后执行延迟释放收尾 (发布新代 + 定向 IPI + 机会式归还已追平帧).
     pub fn release_lock(flags: IrqSaveFlags) {
-        // 仍持锁时读取并清除"本临界区需远程失效"标志: VMM_LOCK 是全局锁, 此刻本核
-        // 是唯一写者, 故读-清不会漏掉本临界区自身的置位.
-        let shootdown_needed = super::deferred_free::clear_shootdown_flag();
+        let _ = Self::release_lock_with_epoch(flags);
+    }
+
+    #[inline]
+    /// 释放 VMM 锁并返回本次释放产生的 TLB 代/目标核集合凭证 (供 COW 延迟清标复用).
+    pub(crate) fn release_lock_with_epoch(
+        flags: IrqSaveFlags,
+    ) -> super::deferred_free::ReleaseEpoch {
+        // 仍持锁时读取并清除"本临界区需远程失效"标志与累积目标位图: VMM_LOCK 是
+        // 全局锁, 此刻本核是唯一写者, 故读-清不会漏掉本临界区自身的置位.
+        let (shootdown_needed, targets) = super::deferred_free::clear_shootdown_state();
 
         // 仍持锁时整条摘走本临界区批次链 (链头置 0). 摘走必须在同一临界区内完成:
         // 先释放锁再摘会漏摘他核进入临界区后新增的帧.
@@ -306,7 +314,7 @@ impl Aarch64Vmm {
         // 释放锁且恢复中断之后再做收尾 (发布新代 + 定向 IPI + 机会式归还已追平帧):
         // 与 x86_64 共用同一收尾 (见 [`super::deferred_free`] 模块级锁序约束);
         // aarch64 的定向 IPI 编码为 SGI 13, 接收侧 `tlb_catch_up_local` 补上下文同步.
-        super::deferred_free::release_tail(shootdown_needed, batch);
+        super::deferred_free::release_tail(shootdown_needed, targets, batch)
     }
 
     // ─── 初始化 ──────────────────────────────────────────────
@@ -799,7 +807,7 @@ impl Aarch64Vmm {
             && crate::privileged::smp::is_enabled()
             && crate::privileged::smp::get_cpu_count() > 1
         {
-            super::deferred_free::mark_remote_shootdown();
+            super::deferred_free::mark_remote_shootdown_for_root(root_paddr);
         }
     }
 
@@ -881,7 +889,7 @@ impl Aarch64Vmm {
             && crate::privileged::smp::is_enabled()
             && crate::privileged::smp::get_cpu_count() > 1
         {
-            super::deferred_free::mark_remote_shootdown();
+            super::deferred_free::mark_remote_shootdown_for_root(root_paddr);
         }
         Self::release_lock(guard);
     }
@@ -1154,6 +1162,8 @@ impl Aarch64Vmm {
             Self::free_table(user_l0);
             return None;
         }
+        // 忽略理由：注册表满时根保持未登记, 后续修改按全在线核 shootdown fail-closed 回退.
+        let _ = crate::privileged::smp::tlb_active::register_root(user_l0);
 
         // KPTI 方案 S3: 建立本进程的 EL1 视图 (用户半区 ∪ 内核恒等) 并登记进保留槽.
         // 失败即 fail-closed: 无 EL1 视图的用户进程无法从内核态返回 EL0 (入口/栈面).
@@ -1162,6 +1172,7 @@ impl Aarch64Vmm {
         // 全切换模型的运行基础.
         if self.build_el1_view(user_l0).is_none() {
             asid_aarch64::unregister_root(user_l0);
+            crate::privileged::smp::tlb_active::unregister_root(user_l0);
             Self::free_table(user_l2);
             Self::free_table(user_l1);
             Self::free_table(user_l0);
@@ -1559,6 +1570,8 @@ impl Aarch64Vmm {
             Self::free_table(child_paddr);
             return None;
         }
+        // 忽略理由：注册表满时根保持未登记, 后续修改按全在线核 shootdown fail-closed 回退.
+        let _ = crate::privileged::smp::tlb_active::register_root(child_paddr);
         Some(child_paddr)
     }
 
@@ -1620,8 +1633,9 @@ impl Aarch64Vmm {
         // 故必须登记"需远程失效", 由 release_lock 出临界区后先发布新代 + 定向 IPI,
         // 待全部在线核追平该代 (即均已彻底失效 TLB) 后再真正释放这些帧.
         if crate::privileged::smp::is_enabled() && crate::privileged::smp::get_cpu_count() > 1 {
-            super::deferred_free::mark_remote_shootdown();
+            super::deferred_free::mark_remote_shootdown_for_root(root_paddr);
         }
+        crate::privileged::smp::tlb_active::unregister_root(root_paddr);
 
         Self::release_lock(guard);
 

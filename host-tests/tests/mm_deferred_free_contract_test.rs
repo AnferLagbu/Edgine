@@ -63,13 +63,15 @@ const VMM_AARCH64_RS: &str = "src/kernel/privileged/mm/vmm_aarch64.rs";
 const MM_MOD_RS: &str = "src/kernel/privileged/mm/mod.rs";
 const COW_RS: &str = "src/kernel/privileged/mm/cow.rs";
 
-/// 公共层对外暴露的 6 个接口 (签名逐字固化).
-const PUBLIC_API: [&str; 6] = [
+/// 公共层对外暴露的 TM-3 接口 (签名逐字固化).
+const PUBLIC_API: [&str; 8] = [
     "pub(crate) fn defer_free(frame: u64)",
-    "pub(crate) fn mark_remote_shootdown()",
-    "pub(crate) fn clear_shootdown_flag() -> bool",
+    "pub(crate) fn mark_remote_shootdown_for_root(root: u64)",
+    "pub(crate) fn clear_shootdown_state() -> (bool, CpuMask)",
     "pub(crate) fn take_batch() -> u64",
-    "pub(crate) fn release_tail(shootdown_needed: bool, batch: u64)",
+    "pub(crate) fn release_tail(",
+    "shootdown_needed: bool,",
+    "pub(crate) struct ReleaseEpoch",
     "pub(crate) fn admitted() -> u64",
 ];
 
@@ -94,6 +96,20 @@ fn deferred_free_public_api_frozen() {
             "公共层缺少接口 `{sig}` (x86_64/aarch64 共用契约)"
         );
     }
+    for retired in [
+        "pub(crate) fn mark_remote_shootdown()",
+        "pub(crate) fn clear_shootdown_flag() -> bool",
+        "pub(crate) fn release_tail(shootdown_needed: bool, batch: u64)",
+    ] {
+        assert!(
+            !src.contains(retired),
+            "公共层仍保留旧全局目标接口 `{retired}` —— 已退役, 必须按活跃核位图定向"
+        );
+    }
+    assert!(
+        src.contains("pub(crate) generation: u64") && src.contains("pub(crate) targets: CpuMask"),
+        "ReleaseEpoch 必须携带批代与目标核位图"
+    );
 }
 
 #[test]
@@ -111,18 +127,24 @@ fn x86_64_has_no_local_mechanism_copy() {
 fn both_backends_release_lock_wire_to_common_tail() {
     for (name, path) in [("x86_64", VMM_X86_64_RS), ("aarch64", VMM_AARCH64_RS)] {
         let src = read(path);
-        let release = slice_between(&src, "pub fn release_lock", "\n    }");
+        let wrapper = slice_between(&src, "pub fn release_lock", "\n    }");
         assert!(
-            release.contains("super::deferred_free::clear_shootdown_flag()"),
-            "{name} release_lock 必须在持锁期间读-清需远程失效标志"
+            wrapper.contains("Self::release_lock_with_epoch(flags)"),
+            "{name} release_lock 必须委托 release_lock_with_epoch 返回释放代凭证"
+        );
+        let release = slice_between(&src, "fn release_lock_with_epoch", "\n    }");
+        assert!(
+            release.contains("super::deferred_free::clear_shootdown_state()"),
+            "{name} release_lock_with_epoch 必须在持锁期间读-清需远程失效标志与目标位图"
         );
         assert!(
             release.contains("super::deferred_free::take_batch()"),
-            "{name} release_lock 必须在持锁期间整条摘走批次链"
+            "{name} release_lock_with_epoch 必须在持锁期间整条摘走批次链"
         );
         assert!(
-            release.contains("super::deferred_free::release_tail(shootdown_needed, batch)"),
-            "{name} release_lock 必须在释放锁后走公共层收尾"
+            release
+                .contains("super::deferred_free::release_tail(shootdown_needed, targets, batch)"),
+            "{name} release_lock_with_epoch 必须在释放锁后走公共层定向收尾"
         );
     }
 }
@@ -156,10 +178,10 @@ fn aarch64_wires_deferred_free_and_shootdown() {
     );
     // 页表修改点必须登记远程失效 (映射变更 / 拆除).
     assert!(
-        src.matches("super::deferred_free::mark_remote_shootdown()")
+        src.matches("super::deferred_free::mark_remote_shootdown_for_root(")
             .count()
             >= 3,
-        "aarch64 至少 unmap / destroy / map-替换 三处须登记远程失效"
+        "aarch64 至少 unmap / destroy / map-替换 三处须按根登记远程失效"
     );
 }
 
