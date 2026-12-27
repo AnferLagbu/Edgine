@@ -2,7 +2,7 @@
 //! 文件系统 — functions 层策略主体
 //!
 //! VFS Manager + Inode trait 抽象, functions 侧原生 FS 模块: ramfs/tmpfs/overlayfs
-//! /procfs/devfs/sysfs/systree/cgroupfs/configfs/devpts/anonymous 等, 以及
+//! /procfs/devfs/sysfs/systree/cgroupfs/configfs/devpts 等, 以及
 //! virtiofs/ext2/exfat/egfs 共 15 个. Plan B 契约实现在 functions::fs::inode.
 //! 0 unsafe, 全部块设备/页缓存底层走 privileged.
 //!
@@ -10,8 +10,6 @@
 //! 进度见 docs/plan/progress-active-tasks.md.
 
 pub mod access;
-/// 匿名文件系统 (memfd 基础)
-pub mod anonymous;
 /// VFS 对外 API (syscall 边界, 汇聚 handle/vfs_mount/vfs_path)
 pub mod api;
 /// 访问判定算法单点 (T-2)
@@ -350,12 +348,12 @@ pub use vfs_types::*;
 pub use api::{
     vfs_chmod, vfs_chown, vfs_chown_ext, vfs_close, vfs_close_all_fds, vfs_close_cloexec_fds,
     vfs_close_safe, vfs_dup, vfs_dup2, vfs_fchmod, vfs_fchown, vfs_fstat, vfs_get_cwd,
-    vfs_get_fd_handle, vfs_link, vfs_mkdir, vfs_mount, vfs_mount_safe, vfs_open, vfs_open_safe,
-    vfs_pread, vfs_pread_inode, vfs_pwrite, vfs_read, vfs_read_internal, vfs_read_kernel,
-    vfs_read_safe, vfs_readdir, vfs_readdir_linux, vfs_readlink, vfs_rename, vfs_rmdir, vfs_seek,
-    vfs_set_cwd, vfs_stat, vfs_stat_internal, vfs_symlink, vfs_sync, vfs_truncate_internal,
-    vfs_umount, vfs_unlink, vfs_unlink_safe, vfs_utimensat_safe, vfs_write, vfs_write_internal,
-    vfs_write_kernel, vfs_write_pod, vfs_write_safe, vfs_writeback_inode,
+    vfs_get_fd_handle, vfs_get_fd_handle_ref, vfs_link, vfs_mkdir, vfs_mount, vfs_mount_safe,
+    vfs_open, vfs_open_safe, vfs_pread, vfs_pread_inode, vfs_pwrite, vfs_read, vfs_read_internal,
+    vfs_read_kernel, vfs_read_safe, vfs_readdir, vfs_readdir_linux, vfs_readlink, vfs_rename,
+    vfs_rmdir, vfs_seek, vfs_set_cwd, vfs_stat, vfs_stat_internal, vfs_symlink, vfs_sync,
+    vfs_truncate_internal, vfs_umount, vfs_unlink, vfs_unlink_safe, vfs_utimensat_safe, vfs_write,
+    vfs_write_internal, vfs_write_kernel, vfs_write_pod, vfs_write_safe, vfs_writeback_inode,
 };
 pub use flock::{
     F_GETLK, F_SETLK, F_SETLKW, FlockResult, PosixLockConflict, PosixLockResult, flock_release_fd,

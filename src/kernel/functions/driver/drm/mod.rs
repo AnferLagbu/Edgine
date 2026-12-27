@@ -59,9 +59,8 @@ use edgine_abi::drm::{
 
 use crate::functions::fs::devfs::{DevKind, register as devfs_register};
 use crate::functions::fs::file::PollEvents;
-use crate::functions::fs::inode::Inode;
+use crate::functions::fs::inode::{Inode, MmapSharedObject};
 use crate::functions::fs::{KernelError, KernelResult, VfsFileType, VfsSeekWhence, VfsStat};
-use crate::privileged::mm::AnonShared;
 use crate::privileged::sync::{IrqSpinLock, Mutex};
 
 pub(crate) mod backend;
@@ -629,10 +628,14 @@ impl Inode for DrmCardInode {
         self.token
     }
 
-    fn mmap_shared_object(&self, offset: u64, len: usize) -> Option<Arc<AnonShared>> {
+    fn mmap_shared_object(&self, offset: u64, len: usize) -> Option<MmapSharedObject> {
         with_card(|card| Ok(card.mmap_shared(self.file_id, offset, len)))
             .ok()
             .flatten()
+            .map(|object| MmapSharedObject {
+                object,
+                base_offset: 0,
+            })
     }
 }
 

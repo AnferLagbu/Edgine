@@ -18,6 +18,7 @@
 
 use alloc::vec::Vec;
 
+use crate::functions::fs::OPEN_FILE_TABLE;
 use crate::functions::fs::file::PollEvents;
 use crate::privileged::sync::IrqSpinLock;
 use crate::privileged::syscall::Errno;
@@ -46,6 +47,13 @@ pub const UNIX_DGRAM_MAX: usize = 8192;
 
 /// `listen()` 固定 backlog
 pub const UNIX_LISTEN_BACKLOG: usize = 5;
+
+/// 单条 `SCM_RIGHTS` 控制消息最多携带的 fd 数量.
+pub const SCM_MAX_FDS: usize = 16;
+/// 单个 Stream 套接字上所有在途 `SCM_RIGHTS` 的 fd 总预算.
+pub const SCM_MAX_QUEUED_FDS: usize = 32;
+/// Stream 套接字上在途 `SCM_RIGHTS` 记录队列容量.
+pub const SCM_STREAM_QUEUE: usize = 8;
 
 // ============================================================================
 // 错误码
@@ -125,6 +133,108 @@ pub enum UnixSockState {
     Closed = 4,
 }
 
+/// 一组已取得 `OpenFile` 引用的 `SCM_RIGHTS` 句柄.
+///
+/// 队列中与接收返回值各持一份引用：发送成功时所有权转交队列；接收时
+/// 安装进目标进程 fd 表；丢弃时由 [`release_scm_handles`] 逐个 `close`.
+#[derive(Debug, Clone, Copy)]
+pub struct ScmRights {
+    handles: [u32; SCM_MAX_QUEUED_FDS],
+    count: u8,
+}
+
+impl ScmRights {
+    /// 空集合（不持有任何句柄引用）.
+    #[must_use]
+    pub const fn empty() -> Self {
+        Self {
+            handles: [0u32; SCM_MAX_QUEUED_FDS],
+            count: 0,
+        }
+    }
+
+    /// 由已解析的 handle 列表构造；超过单条消息或队列总预算返回 `None`.
+    #[must_use]
+    pub fn from_handles(handles: &[u32]) -> Option<Self> {
+        if handles.len() > SCM_MAX_FDS || handles.len() > SCM_MAX_QUEUED_FDS {
+            return None;
+        }
+        let mut out = Self::empty();
+        for &handle in handles {
+            if !out.push(handle) {
+                return None;
+            }
+        }
+        Some(out)
+    }
+
+    /// 追加一个句柄引用；容量用尽返回 `false`.
+    pub fn push(&mut self, handle: u32) -> bool {
+        if self.count as usize >= SCM_MAX_QUEUED_FDS {
+            return false;
+        }
+        self.handles[self.count as usize] = handle;
+        self.count += 1;
+        true
+    }
+
+    /// 句柄数量.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.count as usize
+    }
+
+    /// 是否为空.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.count == 0
+    }
+
+    /// 有效句柄切片.
+    #[must_use]
+    pub fn handles(&self) -> &[u32] {
+        &self.handles[..self.count as usize]
+    }
+
+    /// 合并另一组句柄（接收端跨越多个记录时使用）.
+    fn append(&mut self, other: &Self) -> bool {
+        if self.len() + other.len() > SCM_MAX_QUEUED_FDS {
+            return false;
+        }
+        for &handle in other.handles() {
+            if !self.push(handle) {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+/// 归还一组 `SCM_RIGHTS` 句柄引用（必须在 UDS 状态锁外调用）.
+pub fn release_scm_handles(rights: &ScmRights) {
+    for &handle in rights.handles() {
+        OPEN_FILE_TABLE.close(handle);
+    }
+}
+
+/// Stream 套接字上的一条在途控制消息记录.
+#[derive(Debug, Clone, Copy)]
+pub struct ScmStreamRecord {
+    /// 关联首字节在流序号空间中的位置.
+    pub seq: u64,
+    /// 随该首字节传递的 fd 句柄.
+    pub rights: ScmRights,
+}
+
+impl ScmStreamRecord {
+    const fn empty() -> Self {
+        Self {
+            seq: 0,
+            rights: ScmRights::empty(),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 /// 单个 UDS 套接字: 绑定路径、监听队列、连接对端与收发缓冲.
 pub struct UnixSocket {
@@ -155,6 +265,12 @@ pub struct UnixSocket {
     pub stream_buf: [u8; UNIX_STREAM_BUF],
     /// 流式缓冲中的有效字节数.
     pub stream_len: u32,
+    /// 流序号空间中的下一字节序号（已追加总量）.
+    pub stream_seq: u64,
+    /// 流上在途的 `SCM_RIGHTS` 记录队列.
+    pub stream_scm: [ScmStreamRecord; SCM_STREAM_QUEUE],
+    /// `stream_scm` 有效长度.
+    pub stream_scm_len: u8,
     /// 对端是否已关闭写方向.
     pub peer_closed: bool,
 
@@ -164,6 +280,8 @@ pub struct UnixSocket {
     pub dgram_len: u32,
     /// 数据报缓冲中是否有待读取消息.
     pub dgram_pending: bool,
+    /// 当前在途数据报附带的 `SCM_RIGHTS` 句柄.
+    pub dgram_scm: ScmRights,
 
     /// v2: `SO_PASSCRED` 选项 — 对端 socket 设置后, 发送消息自动附加
     /// `SCM_CREDENTIALS` 凭据 (uid/gid/pid).
@@ -187,10 +305,14 @@ impl UnixSocket {
             peer: None,
             stream_buf: [0u8; UNIX_STREAM_BUF],
             stream_len: 0,
+            stream_seq: 0,
+            stream_scm: [ScmStreamRecord::empty(); SCM_STREAM_QUEUE],
+            stream_scm_len: 0,
             peer_closed: false,
             dgram_buf: [0u8; UNIX_DGRAM_MAX],
             dgram_len: 0,
             dgram_pending: false,
+            dgram_scm: ScmRights::empty(),
             passcred: false,
         }
     }
@@ -346,6 +468,10 @@ fn alloc_socket_locked(state: &mut UdsState, sock_type: UnixSockType) -> Result<
 /// 初始化 UDS 子系统: 惰性堆置两张表并重置编号.
 pub fn uds_init() {
     // 惰性堆置: 在堆就绪后填充 sockets/paths 两表 (与旧静态数组语义等价).
+    let old = UDS_STATE.with_mut(|state| core::mem::replace(state, UdsState::empty()));
+    for sock in &old.sockets {
+        release_queued_rights(sock);
+    }
     UDS_STATE.with_mut(UdsState::allocate);
     NEXT_SOCK_ID.with_mut(|id| *id = 1);
 }
@@ -559,13 +685,47 @@ pub fn uds_connect(idx: u8, path: &[u8]) -> Result<(), UdsError> {
     })
 }
 
-/// 通过流式 UDS 连接发送数据
+/// Stream 队列中已占用的 fd 句柄总数.
+fn stream_queued_fds(s: &UnixSocket) -> usize {
+    let mut total = 0usize;
+    for rec in &s.stream_scm[..s.stream_scm_len as usize] {
+        total += rec.rights.len();
+    }
+    total
+}
+
+/// 把一条 `SCM_RIGHTS` 记录挂到 peer 的 Stream 队列；队列/预算满返回 `false`.
+fn queue_stream_rights(peer: &mut UnixSocket, seq: u64, rights: &ScmRights) -> bool {
+    if rights.is_empty() {
+        return true;
+    }
+    if peer.stream_scm_len as usize >= SCM_STREAM_QUEUE
+        || stream_queued_fds(peer) + rights.len() > SCM_MAX_QUEUED_FDS
+    {
+        return false;
+    }
+    peer.stream_scm[peer.stream_scm_len as usize] = ScmStreamRecord {
+        seq,
+        rights: *rights,
+    };
+    peer.stream_scm_len += 1;
+    true
+}
+
+/// 向已连接的 UDS 流式套接字发送数据并可选附带 `SCM_RIGHTS`.
+///
+/// 成功返回时 `rights` 中的句柄引用所有权转交对端接收队列；失败时调用方
+/// 仍持有引用并负责 [`release_scm_handles`].
 ///
 /// # Errors
 ///
-/// 当 `idx` 无效时返回 `Err(UdsError::BadFd)`; 非流式套接字时返回 `Err(UdsError::Invalid)`; 未连接或对端已关闭时返回 `Err(UdsError::NotFound)`;
-/// 对端缓冲区无剩余空间时返回 `Err(UdsError::Again)`。
-pub fn uds_send(idx: u8, data: &[u8]) -> Result<usize, UdsError> {
+/// `idx` 无效/非流式/未连接/对端关闭返回对应 [`UdsError`]；缓冲、控制记录
+/// 队列或 fd 预算无空间时返回 `Err(UdsError::Again)`.
+pub fn uds_send_stream_with_rights(
+    idx: u8,
+    data: &[u8],
+    rights: ScmRights,
+) -> Result<usize, UdsError> {
     UDS_STATE.with_mut(|state| {
         let i = check_slot(state, idx)?;
         let s = &state.sockets[i];
@@ -586,14 +746,19 @@ pub fn uds_send(idx: u8, data: &[u8]) -> Result<usize, UdsError> {
         if n == 0 {
             return Err(UdsError::Again);
         }
+        // 记录与首字节绑定；controls 队列/预算不足时必须在写数据前拒绝.
+        let seq = peer.stream_seq;
+        if !queue_stream_rights(peer, seq, &rights) {
+            return Err(UdsError::Again);
+        }
         peer.stream_buf[peer.stream_len as usize..peer.stream_len as usize + n]
             .copy_from_slice(&data[..n]);
         peer.stream_len += crate::functions::intcast::low_u32_from_usize(n);
+        peer.stream_seq = peer.stream_seq.saturating_add(n as u64);
         // v2 SO_PASSCRED: 对端 passcred=true 时附加 SCM_CREDENTIALS.
         // 简化方案: 凭据追加到 stream_buf 末尾 (POSIX 兼容凭据含 pid/uid/gid).
         // B07-01: 使用当前进程真实凭据, 消除硬编码伪造的 root 凭据.
         if peer.passcred && peer.stream_len as usize + 12 <= UNIX_STREAM_BUF {
-            // 序列化 ScmCredentials 到 12 字节 (safe: 字段都是 Copy u32)
             let cred = current_scm_credentials();
             let off = peer.stream_len as usize;
             let pid_bytes = cred.pid.to_ne_bytes();
@@ -605,75 +770,49 @@ pub fn uds_send(idx: u8, data: &[u8]) -> Result<usize, UdsError> {
             bytes[8..12].copy_from_slice(&gid_bytes);
             peer.stream_buf[off..off + 12].copy_from_slice(&bytes);
             peer.stream_len += 12;
+            peer.stream_seq = peer.stream_seq.saturating_add(12);
         }
         Ok(n)
     })
 }
 
-/// v2: 接收 stream 消息并提取凭据 (若对端发送时附加了 `SCM_CREDENTIALS`).
-/// 返回 (字节数, 凭据或 None). 调用方分别处理数据和凭据.
+/// 通过流式 UDS 连接发送数据.
 ///
 /// # Errors
 ///
-/// 当 `idx` 无效时返回 `Err(UdsError::BadFd)`; 非流式套接字时返回 `Err(UdsError::Invalid)`; 对端已关闭时返回 `Err(UdsError::NotFound)`;
-/// 缓冲为空且对端未关闭时返回 `Err(UdsError::Again)`。
+/// 语义同 [`uds_send_stream_with_rights`]（不带控制消息）.
+pub fn uds_send(idx: u8, data: &[u8]) -> Result<usize, UdsError> {
+    uds_send_stream_with_rights(idx, data, ScmRights::empty())
+}
+
+/// v2: 接收 stream 消息并提取凭据（不携带 fd）.
+///
+/// 若该消息携带 `SCM_RIGHTS`，本入口按无控制缓冲的 `recv(2)` 语义丢弃并
+/// 关闭句柄.
+///
+/// # Errors
+///
+/// 同 [`uds_recv_stream_with_fds`].
 pub fn uds_recv_with_creds(
     idx: u8,
     out: &mut [u8],
 ) -> Result<(usize, Option<ScmCredentials>), UdsError> {
-    UDS_STATE.with_mut(|state| {
-        let i = check_slot(state, idx)?;
-        let s = &mut state.sockets[i];
-        if s.sock_type != UnixSockType::Stream {
-            return Err(UdsError::Invalid);
-        }
-        if s.stream_len == 0 {
-            if s.peer_closed {
-                return Err(UdsError::NotFound);
-            }
-            return Err(UdsError::Again);
-        }
-        // v2 简化: 凭据固定 12 字节追加在数据末尾 (本端发送逻辑约定).
-        // 检测方式: 如果 stream_len >= 数据 + 12 且末 12 字节以 SCM magic 开头, 提取凭据.
-        // 简化: 客户端实现约定凭据在最后 12 字节. 我们不实现 magic 校验, 简单尝试读取.
-        let total = s.stream_len as usize;
-        let cred_size = 12usize;
-        let (data_len, cred) = if total >= cred_size && s.passcred {
-            // B07-01: 反序列化末尾 12 字节为发送方真实凭据 (发送侧按
-            // `[pid 4B][uid 4B][gid 4B]` 小端写入), 不再返回占位全零.
-            let off = total - cred_size;
-            let mut pid = [0u8; 4];
-            let mut uid = [0u8; 4];
-            let mut gid = [0u8; 4];
-            pid.copy_from_slice(&s.stream_buf[off..off + 4]);
-            uid.copy_from_slice(&s.stream_buf[off + 4..off + 8]);
-            gid.copy_from_slice(&s.stream_buf[off + 8..off + 12]);
-            (
-                total - cred_size,
-                Some(ScmCredentials {
-                    pid: u32::from_ne_bytes(pid),
-                    uid: u32::from_ne_bytes(uid),
-                    gid: u32::from_ne_bytes(gid),
-                }),
-            )
-        } else {
-            (total, None)
-        };
-        let n = data_len.min(out.len());
-        out[..n].copy_from_slice(&s.stream_buf[..n]);
-        // 重置 stream_len (简化: 全清空, 不支持粘包)
-        s.stream_len = 0;
-        Ok((n, cred))
-    })
+    let cred = uds_peer_creds(idx);
+    let (n, rights) = uds_recv_stream_with_fds(idx, out)?;
+    release_scm_handles(&rights);
+    Ok((n, cred))
 }
 
-/// 通过流式 UDS 连接接收数据
+/// Stream 接收并返回关联的 `SCM_RIGHTS`；调用方负责安装或释放返回的句柄.
+///
+/// 消费的字节范围覆盖到哪条记录的首字节，就把该记录从队列取出；数据未
+/// 被本次读走的控制记录继续留在队首，等待后续接收.
 ///
 /// # Errors
 ///
-/// 当 `idx` 无效时返回 `Err(UdsError::BadFd)`; 非流式套接字时返回 `Err(UdsError::Invalid)`; 套接字未连接时返回 `Err(UdsError::Invalid)`;
-/// 缓冲为空且对端未关闭时返回 `Err(UdsError::Again)` (对端已关闭时返回 `Ok(0)`)。
-pub fn uds_recv(idx: u8, out: &mut [u8]) -> Result<usize, UdsError> {
+/// `idx` 无效时 `BadFd`; 非流式/未连接时 `Invalid`; 缓冲为空且对端未关闭
+/// 时 `Again`；对端关闭且无数据时返回 `Ok((0, 空))`（EOF）.
+pub fn uds_recv_stream_with_fds(idx: u8, out: &mut [u8]) -> Result<(usize, ScmRights), UdsError> {
     UDS_STATE.with_mut(|state| {
         let i = check_slot(state, idx)?;
         let s = &mut state.sockets[i];
@@ -685,7 +824,7 @@ pub fn uds_recv(idx: u8, out: &mut [u8]) -> Result<usize, UdsError> {
         }
         if s.stream_len == 0 {
             if s.peer_closed {
-                return Ok(0);
+                return Ok((0, ScmRights::empty()));
             }
             return Err(UdsError::Again);
         }
@@ -695,18 +834,53 @@ pub fn uds_recv(idx: u8, out: &mut [u8]) -> Result<usize, UdsError> {
         if remaining > 0 {
             s.stream_buf.copy_within(n..n + remaining, 0);
         }
+        let head_seq = s.stream_seq - u64::from(s.stream_len);
         s.stream_len = crate::functions::intcast::low_u32_from_usize(remaining);
-        Ok(n)
+
+        let mut rights = ScmRights::empty();
+        let end_seq = head_seq.saturating_add(n as u64);
+        let old_len = s.stream_scm_len as usize;
+        let mut kept = 0usize;
+        for k in 0..old_len {
+            let rec = s.stream_scm[k];
+            if rec.seq < end_seq {
+                let _ = rights.append(&rec.rights);
+            } else {
+                s.stream_scm[kept] = rec;
+                kept += 1;
+            }
+        }
+        s.stream_scm_len = crate::functions::intcast::low_u8_from_usize(kept);
+        Ok((n, rights))
     })
 }
 
-/// 向指定路径的 UDS 数据报套接字发送数据
+/// 通过流式 UDS 连接接收数据（丢弃随行 fd，等价无控制缓冲 `recv(2)`）.
 ///
 /// # Errors
 ///
-/// 当目标路径不存在时返回 `Err(UdsError::ConnRefused)`; 目标套接字非数据报类型时返回 `Err(UdsError::Invalid)`;
-/// 数据超过 `UNIX_DGRAM_MAX` 时返回 `Err(UdsError::Invalid)` (越界写防护)。
-pub fn uds_sendto(data: &[u8], dest_path: &[u8]) -> Result<usize, UdsError> {
+/// 当 `idx` 无效时返回 `Err(UdsError::BadFd)`; 非流式套接字时返回 `Err(UdsError::Invalid)`; 套接字未连接时返回 `Err(UdsError::Invalid)`;
+/// 缓冲为空且对端未关闭时返回 `Err(UdsError::Again)` (对端已关闭时返回 `Ok(0)`)。
+pub fn uds_recv(idx: u8, out: &mut [u8]) -> Result<usize, UdsError> {
+    let (n, rights) = uds_recv_stream_with_fds(idx, out)?;
+    release_scm_handles(&rights);
+    Ok(n)
+}
+
+/// 向指定路径的 UDS 数据报套接字发送数据并可选附带 `SCM_RIGHTS`.
+///
+/// 成功返回时 `rights` 所有权转交目标套接字的在途数据报；失败时调用方仍
+/// 持有引用并负责 [`release_scm_handles`].
+///
+/// # Errors
+///
+/// 目标路径不存在 `ConnRefused`; 目标套接字非 Dgram `Invalid`; 数据超限
+/// 或目标已有在途数据报 `Invalid`/`Again`; fd 预算不足 `Again`.
+pub fn uds_sendto_with_rights(
+    data: &[u8],
+    dest_path: &[u8],
+    rights: ScmRights,
+) -> Result<usize, UdsError> {
     if data.len() > UNIX_DGRAM_MAX {
         return Err(UdsError::Invalid);
     }
@@ -717,13 +891,16 @@ pub fn uds_sendto(data: &[u8], dest_path: &[u8]) -> Result<usize, UdsError> {
         if target.sock_type != UnixSockType::Dgram {
             return Err(UdsError::Invalid);
         }
+        if target.dgram_pending {
+            return Err(UdsError::Again);
+        }
         target.dgram_buf[..data.len()].copy_from_slice(data);
         target.dgram_len = crate::functions::intcast::low_u32_from_usize(data.len());
         target.dgram_pending = true;
+        target.dgram_scm = rights;
         // v2 SO_PASSCRED: 目标 socket 启用时附加 SCM_CREDENTIALS 12 字节
         // B07-01: 使用当前进程真实凭据, 消除硬编码伪造的 root 凭据.
         if target.passcred && target.dgram_len as usize + 12 <= UNIX_DGRAM_MAX {
-            // 序列化 ScmCredentials (safe u32 字段拼装)
             let cred = current_scm_credentials();
             let off = target.dgram_len as usize;
             let pid_bytes = cred.pid.to_ne_bytes();
@@ -740,23 +917,37 @@ pub fn uds_sendto(data: &[u8], dest_path: &[u8]) -> Result<usize, UdsError> {
     })
 }
 
+/// 向指定路径的 UDS 数据报套接字发送数据（不带控制消息）.
+///
+/// # Errors
+///
+/// 当目标路径不存在时返回 `Err(UdsError::ConnRefused)`; 目标套接字非数据报类型时返回 `Err(UdsError::Invalid)`;
+/// 数据超过 `UNIX_DGRAM_MAX` 时返回 `Err(UdsError::Invalid)` (越界写防护)。
+pub fn uds_sendto(data: &[u8], dest_path: &[u8]) -> Result<usize, UdsError> {
+    uds_sendto_with_rights(data, dest_path, ScmRights::empty())
+}
+
 // SIMPLIFIED: Dgram 已连接发送为单条在途非排队 (Linux 为可靠排队缓冲);
 // 影响: 对端未收走时再次发送返回 EAGAIN 而非入队, 高吞吐场景可能放大 EAGAIN;
 // 扩展时机: dgram 缓冲队列化 (环形队列 + 容量配置) 时改写本函数为追加队尾.
-/// 向已连接的 UDS 套接字发送数据 (`sendmsg`/`sendmmsg` 无目标地址路径)
+/// 向已连接的 UDS 套接字发送数据并可选附带 `SCM_RIGHTS`.
 ///
-/// Stream: 委托 [`uds_send`] (要求 Connected, 语义一致)。Dgram: 需互设 peer
-/// (socketpair 或 `uds_connect`), 写入对端 dgram 缓冲并附加凭据 (同 [`uds_sendto`])。
+/// Stream 委托 [`uds_send_stream_with_rights`]；Dgram 写入对端在途缓冲与
+/// 控制句柄，成功时 `rights` 所有权转交接收队列.
 ///
 /// # Errors
 ///
 /// `idx` 无效时返回 `Err(UdsError::BadFd)`; 未连接或对端已关闭时返回 `Err(UdsError::NotFound)`;
 /// 数据超过 `UNIX_DGRAM_MAX` 时返回 `Err(UdsError::Invalid)`; 对端已有在途数据报时返回
 /// `Err(UdsError::Again)`。
-pub fn uds_send_connected(idx: u8, data: &[u8]) -> Result<usize, UdsError> {
+pub fn uds_send_connected_with_rights(
+    idx: u8,
+    data: &[u8],
+    rights: ScmRights,
+) -> Result<usize, UdsError> {
     let sock_type = uds_sock_type(idx)?;
     match sock_type {
-        UnixSockType::Stream => uds_send(idx, data),
+        UnixSockType::Stream => uds_send_stream_with_rights(idx, data, rights),
         UnixSockType::Dgram => UDS_STATE.with_mut(|state| {
             let i = check_slot(state, idx)?;
             if state.sockets[i].state != UnixSockState::Connected {
@@ -777,6 +968,7 @@ pub fn uds_send_connected(idx: u8, data: &[u8]) -> Result<usize, UdsError> {
             peer.dgram_buf[..data.len()].copy_from_slice(data);
             peer.dgram_len = crate::functions::intcast::low_u32_from_usize(data.len());
             peer.dgram_pending = true;
+            peer.dgram_scm = rights;
             // v2 SO_PASSCRED: 同 uds_sendto, 对端启用时附加 SCM_CREDENTIALS 12 字节
             if peer.passcred && peer.dgram_len as usize + 12 <= UNIX_DGRAM_MAX {
                 let cred = current_scm_credentials();
@@ -796,26 +988,37 @@ pub fn uds_send_connected(idx: u8, data: &[u8]) -> Result<usize, UdsError> {
     }
 }
 
-/// 从 UDS 数据报套接字接收数据
+/// 向已连接的 UDS 套接字发送数据（不带控制消息）.
 ///
 /// # Errors
 ///
-/// 传播自 [`uds_recvfrom_with_creds`]: `idx` 无效或非数据报类型时返回 `Err(UdsError::Invalid)`;
-/// 无待收数据时返回 `Err(UdsError::Again)`。
+/// 同 [`uds_send_connected_with_rights`]（不带控制消息）.
+pub fn uds_send_connected(idx: u8, data: &[u8]) -> Result<usize, UdsError> {
+    uds_send_connected_with_rights(idx, data, ScmRights::empty())
+}
+
+/// 从 UDS 数据报套接字接收数据.
+///
+/// 携带的 `SCM_RIGHTS` 在本入口按无控制缓冲语义丢弃并关闭.
+///
+/// # Errors
+///
+/// 传播自 [`uds_recvfrom_with_fds`].
 pub fn uds_recvfrom(idx: u8, out: &mut [u8]) -> Result<usize, UdsError> {
-    let (n, _cred) = uds_recvfrom_with_creds(idx, out)?;
+    let (n, _cred, rights) = uds_recvfrom_with_fds(idx, out)?;
+    release_scm_handles(&rights);
     Ok(n)
 }
 
-/// v2: DGRAM 接收并提取凭据
+/// DGRAM 接收并返回随行凭据与 `SCM_RIGHTS`；调用方负责安装或释放句柄.
 ///
 /// # Errors
 ///
 /// 当 `idx` 无效或非数据报类型时返回 `Err(UdsError::Invalid)`; 无待收数据时返回 `Err(UdsError::Again)`。
-pub fn uds_recvfrom_with_creds(
+pub fn uds_recvfrom_with_fds(
     idx: u8,
     out: &mut [u8],
-) -> Result<(usize, Option<ScmCredentials>), UdsError> {
+) -> Result<(usize, Option<ScmCredentials>, ScmRights), UdsError> {
     UDS_STATE.with_mut(|state| {
         let i = check_slot(state, idx)?;
         let s = &mut state.sockets[i];
@@ -851,7 +1054,8 @@ pub fn uds_recvfrom_with_creds(
         out[..n].copy_from_slice(&s.dgram_buf[..n]);
         s.dgram_pending = false;
         s.dgram_len = 0;
-        Ok((n, cred))
+        let rights = core::mem::replace(&mut s.dgram_scm, ScmRights::empty());
+        Ok((n, cred, rights))
     })
 }
 
@@ -866,7 +1070,7 @@ pub fn uds_recvfrom_with_creds(
 ///
 /// 当 `idx` 越界或槽位已释放时返回 `Err(UdsError::BadFd)`。
 pub fn uds_free(idx: u8) -> Result<(), UdsError> {
-    UDS_STATE.with_mut(|state| {
+    let old = UDS_STATE.with_mut(|state| {
         let i = check_slot(state, idx)?;
         let sock_type = state.sockets[i].sock_type;
         let state_val = state.sockets[i].state;
@@ -912,9 +1116,21 @@ pub fn uds_free(idx: u8) -> Result<(), UdsError> {
             }
         }
 
-        state.sockets[i] = UnixSocket::empty();
-        Ok(())
-    })
+        Ok(core::mem::replace(
+            &mut state.sockets[i],
+            UnixSocket::empty(),
+        ))
+    })?;
+    release_queued_rights(&old);
+    Ok(())
+}
+
+/// 释放一个套接字槽位内尚未被接收的 Stream/Dgram 控制句柄.
+fn release_queued_rights(sock: &UnixSocket) {
+    for rec in &sock.stream_scm[..sock.stream_scm_len as usize] {
+        release_scm_handles(&rec.rights);
+    }
+    release_scm_handles(&sock.dgram_scm);
 }
 
 // ============================================================================
@@ -1086,6 +1302,10 @@ pub fn uds_reset_for_test() {
     // 惰性堆置等价语义: 直接重建两表 (保证已堆置且全部归零).
     // fd 由 per-process `FdTable` 持有, 测试侧经 `uds_free` 归还槽位, 无需
     // 再同步任何全局位图 (编号区间与 `fd_alloc` 位图已随对象模型退役).
+    let old = UDS_STATE.with_mut(|state| core::mem::replace(state, UdsState::empty()));
+    for sock in &old.sockets {
+        release_queued_rights(sock);
+    }
     UDS_STATE.with_mut(UdsState::allocate);
     NEXT_SOCK_ID.with_mut(|id| *id = 1);
 }

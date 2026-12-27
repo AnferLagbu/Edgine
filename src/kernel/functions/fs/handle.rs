@@ -1150,6 +1150,18 @@ pub fn vfs_get_fd_handle(fd_idx: usize) -> Option<u32> {
     current_fd_handle(fd_idx)
 }
 
+/// 为 `SCM_RIGHTS` 取得 fd 对应 `OpenFile` handle 并增加一份引用.
+///
+/// 返回的 handle 引用所有权由调用方持有：转移进 UDS 队列或接收进程 fd 表
+/// 时保留；丢弃时必须 `OPEN_FILE_TABLE.close(handle)` 归还.
+#[must_use]
+pub fn vfs_get_fd_handle_ref(fd_idx: usize) -> Option<u32> {
+    let (handle_id, _) =
+        crate::privileged::proc::with_current_fd_table(|t| t.get_entry(fd_idx)).flatten()?;
+    OPEN_FILE_TABLE.inc_ref(handle_id);
+    Some(handle_id)
+}
+
 // ============================================================================
 // dup / dup2 — 文件描述符复制
 // ============================================================================

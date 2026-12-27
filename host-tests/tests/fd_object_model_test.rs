@@ -176,20 +176,17 @@ fn open_file_from_file_derives_type_and_non_inode_sentinels() {
 
 #[test]
 fn open_file_new_wraps_regular_file_over_inode() {
-    let of = OpenFile::new(Arc::new(AnonymousInode::new(7)), 0, 0);
+    let of = OpenFile::new(Arc::new(AnonymousInode::new()), 0, 0);
     assert_eq!(
         of.file_type,
         VfsFileType::File.as_u8(),
         "RegularFile 类型由 Inode::stat 派生"
     );
-    assert_eq!(of.inode_id(), Some(7), "as_inode 桥接回 Inode::node_id");
-    assert_eq!(
-        of.file().mmap_backing(),
-        Some(MmapBacking {
-            inode_id: 7,
-            mount_idx: None,
-        }),
-        "映射后端由 Inode 派生; 匿名 inode 的 u32::MAX 挂载哨兵必须收口为 None"
+    let inode_id = of.inode_id().expect("as_inode 桥接回 Inode::node_id");
+    assert_ne!(inode_id, 0, "匿名 inode node_id 不得回落到 0 哨兵");
+    assert!(
+        of.file().mmap_backing().is_none(),
+        "匿名 inode 走共享页对象映射, 不得进 pcache 文件映射后端"
     );
     assert!(of.as_inode().is_some(), "RegularFile 必须桥接回 Inode");
 }
@@ -479,7 +476,7 @@ fn vma_inode_id_is_option_not_zero_sentinel() {
 
 #[test]
 fn regular_file_poll_reports_requested_io_bits() {
-    let rf = RegularFile::new(Arc::new(AnonymousInode::new(9)), 0);
+    let rf = RegularFile::new(Arc::new(AnonymousInode::new()), 0);
     let ready = rf.poll(PollEvents::IN | PollEvents::OUT | PollEvents::ERR);
     assert_eq!(
         ready,

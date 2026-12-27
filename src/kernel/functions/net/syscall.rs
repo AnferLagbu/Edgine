@@ -346,7 +346,7 @@ pub fn connect_syscall(fd: i32, addr_ptr: u64, addrlen: u32) -> Result<usize, Er
 ///
 /// # Errors
 ///
-/// 当 `fd` 为负数时返回 `Err(Errno::Ebadf)`; UDS 路径未提供目标地址时返回 `Err(Errno::Edestaddrreq)`;
+/// 当 `fd` 为负数时返回 `Err(Errno::Ebadf)`; UDS 目标地址为空时按已连接套接字发送;
 /// 用户缓冲区不可读时返回 `Err(Errno::Efault)`; fd 非 socket 时返回 `Err(Errno::Enotsock)`;
 /// 底层 sendto 失败时返回对应的 `Errno`。
 pub fn sendto_syscall(
@@ -361,12 +361,14 @@ pub fn sendto_syscall(
         return Err(Errno::Ebadf);
     }
     let obj = SocketObject::resolve(fd)?;
-    if obj.unix_idx().is_some() {
-        if dest_ptr == 0 {
-            return Err(Errno::Edestaddrreq);
-        }
+    if let Some(idx) = obj.unix_idx() {
         // copy-in 用户数据
         let data = fw::raw_copy_in(buf_ptr, len)?;
+        if dest_ptr == 0 {
+            // `send(fd, ...)` 走 SYS_SENDTO 且目标地址为 NULL；已连接 UDS 按
+            // send-on-connected 语义发送，而非要求对端路径.
+            return uds::uds_send_connected(idx, &data).map_err(uds_errno);
+        }
         // 解析 sockaddr_un
         let addr = fw::raw_read_sockaddr_un(dest_ptr, dest_len)?;
         return uds::uds_sendto(&data, addr.path_slice()).map_err(uds_errno);
@@ -734,6 +736,288 @@ fn validate_iov_list(iov_ptr: u64, iovlen: u64) -> Result<(), Errno> {
     Ok(())
 }
 
+/// `cmsghdr` 固定头长度（64 位：`size_t` + 两个 `int`）.
+const CMSG_HDR_LEN: usize = 16;
+/// `SOL_SOCKET` 协议层级.
+const SOL_SOCKET_LEVEL: i32 = 1;
+/// `SCM_RIGHTS` 控制消息类型.
+const SCM_RIGHTS_TYPE: i32 = 1;
+/// `MSG_CTRUNC`: 控制消息被截断.
+const MSG_CTRUNC_FLAG: u32 = 0x8;
+/// `MSG_CMSG_CLOEXEC`: 接收到的 fd 设置 CLOEXEC（Linux `0x4000_0000`）.
+const MSG_CMSG_CLOEXEC_FLAG: i32 = 0x4000_0000;
+/// 接收控制消息本地拼装缓冲上限（28 字节凭据 + 16 + 32*4 字节 `SCM_RIGHTS`）.
+const RECV_CMSG_BUF_LEN: usize = 176;
+
+/// 取 `u64` 低 32 位并按补码解释为 `i32`（`cmsg_level`/`cmsg_type` 读取）.
+fn low_i32_from_u64(v: u64) -> i32 {
+    i32::from_ne_bytes(crate::functions::intcast::low_u32_from_u64(v).to_ne_bytes())
+}
+
+/// 解析用户 `msg_control` 中的 `SCM_RIGHTS` cmsg 序列，返回原始 fd 列表.
+///
+/// 只做格式校验（线性遍历、长度对齐、单条消息 fd 数上限），不取得 `OpenFile`
+/// 引用；非法序列返回 `EINVAL`，用户缓冲不可读返回 `EFAULT`.
+fn parse_scm_rights_fds(
+    control_ptr: u64,
+    control_len: usize,
+) -> Result<([i32; uds::SCM_MAX_FDS], usize), Errno> {
+    let mut fds = [0i32; uds::SCM_MAX_FDS];
+    let mut count = 0usize;
+    if control_ptr == 0 || control_len < CMSG_HDR_LEN {
+        return Ok((fds, count));
+    }
+    let mut coff = 0usize;
+    while coff + CMSG_HDR_LEN <= control_len {
+        let cmsg_len = crate::functions::intcast::usize_from_u64(
+            api::read_u64_from_user(control_ptr + coff as u64).ok_or(Errno::Efault)?,
+        );
+        let level = low_i32_from_u64(
+            api::read_u64_from_user(control_ptr + coff as u64 + 8).ok_or(Errno::Efault)?,
+        );
+        let typ = low_i32_from_u64(
+            api::read_u64_from_user(control_ptr + coff as u64 + 12).ok_or(Errno::Efault)?,
+        );
+        if cmsg_len < CMSG_HDR_LEN || cmsg_len > control_len - coff {
+            return Err(Errno::Einval);
+        }
+        if level == SOL_SOCKET_LEVEL && typ == SCM_RIGHTS_TYPE {
+            let payload = cmsg_len - CMSG_HDR_LEN;
+            if !payload.is_multiple_of(4) {
+                return Err(Errno::Einval);
+            }
+            let n = payload / 4;
+            if n > uds::SCM_MAX_FDS || count + n > uds::SCM_MAX_FDS {
+                return Err(Errno::Einval);
+            }
+            for i in 0..n {
+                let off = coff + CMSG_HDR_LEN + i * 4;
+                let raw = fw::raw_copy_in(control_ptr + off as u64, 4)?;
+                let bytes: [u8; 4] = raw.as_slice().try_into().map_err(|_| Errno::Efault)?;
+                fds[count] = i32::from_ne_bytes(bytes);
+                count += 1;
+            }
+        }
+        coff = coff
+            .checked_add(cmsg_len)
+            .and_then(|v| v.checked_add(3))
+            .map(|v| v & !3)
+            .ok_or(Errno::Einval)?;
+    }
+    Ok((fds, count))
+}
+
+/// 把原始 fd 列表解析成当前进程 `OpenFile` handle 引用集合.
+///
+/// 任一 fd 非法时归还此前已取得的全部引用并返回 `EBADF`；全部成功时所有权
+/// 随返回值交给调用方.
+fn resolve_scm_rights(fds: &[i32]) -> Result<uds::ScmRights, Errno> {
+    let mut handles = [0u32; uds::SCM_MAX_FDS];
+    let mut count = 0usize;
+    for &fd in fds {
+        if fd < 0 {
+            for &handle in &handles[..count] {
+                OPEN_FILE_TABLE.close(handle);
+            }
+            return Err(Errno::Ebadf);
+        }
+        let Some(handle) = crate::functions::fs::vfs_get_fd_handle_ref(
+            crate::functions::intcast::usize_from_i32(fd),
+        ) else {
+            for &handle in &handles[..count] {
+                OPEN_FILE_TABLE.close(handle);
+            }
+            return Err(Errno::Ebadf);
+        };
+        handles[count] = handle;
+        count += 1;
+    }
+    uds::ScmRights::from_handles(&handles[..count]).ok_or(Errno::Einval)
+}
+
+/// 解析单条 `sendmsg` 控制消息并取得 `SCM_RIGHTS` 引用（失败路径不泄漏引用）.
+fn take_sendmsg_scm_rights(control_ptr: u64, control_len: usize) -> Result<uds::ScmRights, Errno> {
+    let (fds, count) = parse_scm_rights_fds(control_ptr, control_len)?;
+    resolve_scm_rights(&fds[..count])
+}
+
+/// 发送一条带可选 `SCM_RIGHTS` 的 UDS `sendmsg` 消息.
+///
+/// 成功返回时 `rights` 所有权转交对端队列；失败时所有权仍归调用方.
+fn sendmsg_uds_entry_with_rights(
+    idx: u8,
+    entry: u64,
+    rights: uds::ScmRights,
+) -> Result<usize, Errno> {
+    let data = gather_entry_iov(entry)?;
+    let st = uds::uds_sock_type(idx).map_err(uds_errno)?;
+    let name_ptr = api::read_u64_from_user(entry + MSGHDR_NAME_OFF).ok_or(Errno::Efault)?;
+    if name_ptr != 0 {
+        if data.len() > uds::UNIX_DGRAM_MAX {
+            return Err(Errno::Emsgsize);
+        }
+        let namelen = api::read_u64_from_user(entry + MSGHDR_NAMELEN_OFF).ok_or(Errno::Efault)?;
+        let addr = fw::raw_read_sockaddr_un(
+            name_ptr,
+            crate::functions::intcast::low_u32_from_u64(namelen),
+        )?;
+        uds::uds_sendto_with_rights(&data, addr.path_slice(), rights).map_err(uds_errno)
+    } else {
+        if st == uds::UnixSockType::Dgram && data.len() > uds::UNIX_DGRAM_MAX {
+            return Err(Errno::Emsgsize);
+        }
+        uds::uds_send_connected_with_rights(idx, &data, rights).map_err(uds_errno)
+    }
+}
+
+/// 关闭一组刚安装进当前进程 fd 表的临时 fd（控制消息写回失败时回滚）.
+fn close_installed_fds(installed: &[i32]) {
+    for &fd in installed {
+        let _ = crate::functions::fs::api::vfs_close_safe(fd.cast_unsigned());
+    }
+}
+
+/// 将接收到的 `SCM_RIGHTS` 句柄安装进当前进程 fd 表.
+///
+/// 成功返回已安装数量并写入 `installed`；失败路径负责释放尚未安装的句柄引用
+/// 与已安装的临时 fd（避免泄漏）.
+fn install_recv_rights(
+    rights: uds::ScmRights,
+    cloexec: bool,
+    installed: &mut [i32; uds::SCM_MAX_QUEUED_FDS],
+) -> Result<usize, Errno> {
+    let free_slots = crate::privileged::proc::with_current_fd_table(
+        crate::privileged::proc::FdTable::free_count,
+    )
+    .unwrap_or(0);
+    if free_slots < rights.len() {
+        uds::release_scm_handles(&rights);
+        return Err(Errno::Emfile);
+    }
+    let mut installed_count = 0usize;
+    for &handle in rights.handles() {
+        let fd = crate::privileged::proc::with_current_fd_table(|t| t.alloc_fd(handle, cloexec))
+            .flatten();
+        let Some(fd) = fd else {
+            // 极端并发下槽位被抢走：卸载已安装 fd 与尚未安装的引用.
+            close_installed_fds(&installed[..installed_count]);
+            for &rest in &rights.handles()[installed_count..] {
+                OPEN_FILE_TABLE.close(rest);
+            }
+            return Err(Errno::Emfile);
+        };
+        installed[installed_count] = crate::functions::intcast::low_i32_from_usize(fd);
+        installed_count += 1;
+    }
+    Ok(installed_count)
+}
+
+/// UDS `recvmsg` 完整路径：数据、凭据、`SCM_RIGHTS` 安装与 `msg_flags` 写回.
+///
+/// `control_ptr`/`control_len` 已由调用方校验落在用户可写区间.
+fn recvmsg_uds_entry_with_control(
+    idx: u8,
+    entry: u64,
+    st: uds::UnixSockType,
+    control_ptr: u64,
+    control_len: usize,
+    control_present: bool,
+    flags: i32,
+) -> Result<usize, Errno> {
+    let (iov_ptr, total_cap) = read_entry_iov_cap(entry)?;
+    let cap_limit = match st {
+        uds::UnixSockType::Stream => uds::UNIX_STREAM_BUF,
+        uds::UnixSockType::Dgram => uds::UNIX_DGRAM_MAX,
+    };
+    let cap = crate::functions::intcast::usize_from_u64(total_cap).min(cap_limit);
+    let mut buf = alloc::vec![0u8; cap];
+    let cred = uds::uds_peer_creds(idx);
+    let (n, rights) = match st {
+        uds::UnixSockType::Stream => {
+            uds::uds_recv_stream_with_fds(idx, &mut buf).map_err(uds_errno)?
+        }
+        uds::UnixSockType::Dgram => {
+            let (n, _cred, rights) =
+                uds::uds_recvfrom_with_fds(idx, &mut buf).map_err(uds_errno)?;
+            (n, rights)
+        }
+    };
+    if let Err(err) = copy_out_to_entry_iov(iov_ptr, &buf[..n]) {
+        uds::release_scm_handles(&rights);
+        return Err(err);
+    }
+
+    // SIMPLIFIED: MSG_TRUNC 以"收满接收缓冲"近似判定, Stream 恰满与真截断不可区分;
+    // 影响: 满缓冲消息可能被多报 MSG_TRUNC; 扩展时机: UDS 携带真实报文长度时精确判定.
+    let mut out_flags: u32 = if cap > 0 && n >= cap {
+        MSG_TRUNC_FLAG
+    } else {
+        0
+    };
+
+    let mut cmsg_buf = [0u8; RECV_CMSG_BUF_LEN];
+    let mut used = 0usize;
+    if let Some(cred) = cred {
+        if control_present && control_len >= 28 {
+            cmsg_buf[0..8].copy_from_slice(&28u64.to_ne_bytes());
+            cmsg_buf[8..12].copy_from_slice(&SOL_SOCKET_LEVEL.to_ne_bytes());
+            cmsg_buf[12..16].copy_from_slice(&2i32.to_ne_bytes());
+            cmsg_buf[16..20].copy_from_slice(&cred.pid.to_ne_bytes());
+            cmsg_buf[20..24].copy_from_slice(&cred.uid.to_ne_bytes());
+            cmsg_buf[24..28].copy_from_slice(&cred.gid.to_ne_bytes());
+            used = 28;
+        } else {
+            out_flags |= MSG_CTRUNC_FLAG;
+        }
+    }
+
+    let mut installed = [0i32; uds::SCM_MAX_QUEUED_FDS];
+    let mut installed_count = 0usize;
+    if !rights.is_empty() {
+        let need = CMSG_HDR_LEN + rights.len() * 4;
+        let avail = if control_present && used <= control_len {
+            control_len - used
+        } else {
+            0
+        };
+        if avail < need {
+            uds::release_scm_handles(&rights);
+            out_flags |= MSG_CTRUNC_FLAG;
+        } else {
+            let cloexec = (flags & MSG_CMSG_CLOEXEC_FLAG) != 0;
+            installed_count = install_recv_rights(rights, cloexec, &mut installed)?;
+            cmsg_buf[used..used + 8].copy_from_slice(&(need as u64).to_ne_bytes());
+            cmsg_buf[used + 8..used + 12].copy_from_slice(&SOL_SOCKET_LEVEL.to_ne_bytes());
+            cmsg_buf[used + 12..used + 16].copy_from_slice(&SCM_RIGHTS_TYPE.to_ne_bytes());
+            for (i, &fd) in installed[..installed_count].iter().enumerate() {
+                let off = used + CMSG_HDR_LEN + i * 4;
+                cmsg_buf[off..off + 4].copy_from_slice(&fd.cast_unsigned().to_ne_bytes());
+            }
+            used += need;
+        }
+    }
+
+    if used > 0
+        && let Err(err) = fw::raw_copy_out(
+            control_ptr,
+            crate::functions::intcast::low_u32_from_usize(used),
+            &cmsg_buf[..used],
+        )
+    {
+        close_installed_fds(&installed[..installed_count]);
+        return Err(err);
+    }
+    if !api::write_u64_to_user(entry + 40, used as u64) {
+        close_installed_fds(&installed[..installed_count]);
+        return Err(Errno::Efault);
+    }
+    if fw::raw_copy_out(entry + MSGHDR_FLAGS_OFF, 4, &out_flags.to_ne_bytes()).is_err() {
+        close_installed_fds(&installed[..installed_count]);
+        return Err(Errno::Efault);
+    }
+    Ok(n)
+}
+
 /// sendmsg(fd, msg, flags) — 真实实现
 ///
 /// v2: UDS 协议 sendmsg 路径 — 在 fw 之前处理 `msg_control` 注入 `SCM_CREDENTIALS`
@@ -769,70 +1053,51 @@ pub fn sendmsg_syscall(fd: i32, msg_ptr: u64, flags: i32) -> Result<usize, Errno
     // 逐条 iov 的 base/len 同样必须落在用户地址空间内 (㉛): privileged 侧直接以
     // `copy_nonoverlapping` 读写这些地址, 不校验即可触内核内存.
     validate_iov_list(iov_ptr, iovlen)?;
-    // v2: UDS cmsg 处理 — 在发送前注入凭据 (如果对端 passcred)
-    // cmsg 头格式: cmsghdr { cmsg_len: usize (8B), cmsg_level: i32 (4B), cmsg_type: i32 (4B) }
-    // 总 16 字节头, 然后是 data (cmsg_len - 16 字节)
+    // UDS cmsg 处理：先解析 SCM_RIGHTS（取得 fd 引用），再保留既有
+    // SO_PASSCRED 写回行为；解析失败或发送失败时在返回前归还引用.
     let msg_control_ptr = api::read_u64_from_user(msg_ptr + 32).ok_or(Errno::Efault)?;
     let msg_controllen_raw = crate::functions::intcast::usize_from_u64(
         api::read_u64_from_user(msg_ptr + 40).ok_or(Errno::Efault)?,
     );
-    let control_present = msg_control_ptr != 0 && msg_controllen_raw >= 28;
+    let control_present = msg_control_ptr != 0 && msg_controllen_raw > 0;
     if control_present && !api::validate_user_buf(msg_control_ptr, msg_controllen_raw as u64) {
         return Err(Errno::Efault);
     }
     let obj = SocketObject::resolve(fd)?;
     let unix_idx = obj.unix_idx();
-    if control_present {
-        // SO_PASSCRED 仅 UDS 对象持有; 非 UDS 对象恒不注入
-        let local_passcred = unix_idx.is_some_and(|idx| uds::uds_getsockopt_passcred(idx) > 0);
-        if local_passcred {
-            // 写 SCM_CREDENTIALS cmsghdr (28 字节) 到 msg_control:
-            // [0-7]   cmsg_len = 28
-            // [8-11]  cmsg_level = 1 (SOL_SOCKET)
-            // [12-15] cmsg_type = 2 (SCM 凭据)
-            // [16-19] pid (高 32 位) | uid (低 32 位)
-            // [24-27] gid
-            // B07-02: 使用当前进程真实凭据, 消除硬编码伪造的 root 凭据.
-            let pid: u64 = u64::from(crate::privileged::proc::process_get_current_pid());
-            let uid: u64 = u64::from(crate::privileged::sgeg::get_current_uid());
-            let gid: u64 = u64::from(crate::privileged::sgeg::get_current_gid());
-            if !api::write_u64_to_user(msg_control_ptr, 28u64)
-                || !api::write_u64_to_user(msg_control_ptr + 8, (2u64 << 32) | 1u64)
-                || !api::write_u64_to_user(msg_control_ptr + 16, (pid << 32) | uid)
-                || !api::write_u64_to_user(msg_control_ptr + 24, gid)
-                || !api::write_u64_to_user(msg_ptr + 40, 28u64)
-            {
-                return Err(Errno::Efault);
-            }
-        }
-        // 解析 cmsg 头序列处理 SCM_RIGHTS
-        let mut coff = 0;
-        while coff + 16 <= msg_controllen_raw {
-            let cmsg_len = crate::functions::intcast::usize_from_u64(
-                api::read_u64_from_user(msg_control_ptr + coff as u64).ok_or(Errno::Efault)?,
-            );
-            let cmsg_level = crate::functions::intcast::low_i32_from_u64(
-                api::read_u64_from_user(msg_control_ptr + coff as u64 + 8).ok_or(Errno::Efault)?,
-            );
-            let cmsg_type = crate::functions::intcast::low_i32_from_u64(
-                api::read_u64_from_user(msg_control_ptr + coff as u64 + 12).ok_or(Errno::Efault)?,
-            );
-            if cmsg_len < 16 || cmsg_len > msg_controllen_raw - coff {
-                break;
-            }
-            if cmsg_level == 1 /* SOL_SOCKET */ && cmsg_type == 1
-            /* SCM_RIGHTS */
-            {
-                // v2: SCM_RIGHTS (fd 跨进程传递) — deferred 到后续 PR.
-                // 需对接 fd_alloc::dup_to_process 实现完整跨进程 fd 传递.
-                // 当前简化: 仅标记已处理, 不做实际操作.
-            }
-            coff = (coff + cmsg_len + 3) & !3; // 4 字节对齐
+    let scm_rights = if unix_idx.is_some() {
+        take_sendmsg_scm_rights(msg_control_ptr, msg_controllen_raw)?
+    } else {
+        uds::ScmRights::empty()
+    };
+    if control_present
+        && msg_controllen_raw >= 28
+        && let Some(idx) = unix_idx
+        && uds::uds_getsockopt_passcred(idx) > 0
+    {
+        // B07-02: 保留既有 SO_PASSCRED 控制区回写（真实当前进程凭据）.
+        let pid: u64 = u64::from(crate::privileged::proc::process_get_current_pid());
+        let uid: u64 = u64::from(crate::privileged::sgeg::get_current_uid());
+        let gid: u64 = u64::from(crate::privileged::sgeg::get_current_gid());
+        if !api::write_u64_to_user(msg_control_ptr, 28u64)
+            || !api::write_u64_to_user(msg_control_ptr + 8, (2u64 << 32) | 1u64)
+            || !api::write_u64_to_user(msg_control_ptr + 16, (pid << 32) | uid)
+            || !api::write_u64_to_user(msg_control_ptr + 24, gid)
+            || !api::write_u64_to_user(msg_ptr + 40, 28u64)
+        {
+            uds::release_scm_handles(&scm_rights);
+            return Err(Errno::Efault);
         }
     }
 
     if let Some(idx) = unix_idx {
-        return sendmmsg_uds_entry(idx, msg_ptr);
+        return match sendmsg_uds_entry_with_rights(idx, msg_ptr, scm_rights) {
+            Ok(n) => Ok(n),
+            Err(err) => {
+                uds::release_scm_handles(&scm_rights);
+                Err(err)
+            }
+        };
     }
     ret_to_result(fw::sendmsg_syscall(
         obj.inet_slot()?,
@@ -877,39 +1142,27 @@ pub fn recvmsg_syscall(fd: i32, msg_ptr: u64, flags: i32) -> Result<usize, Errno
     // 逐条 iov 的 base/len 同样必须落在用户地址空间内 (㉛): privileged 侧会把
     // 接收数据 `copy_nonoverlapping` 写回这些地址, 不校验即可写内核内存.
     validate_iov_list(iov_ptr, iovlen)?;
-    // v2: UDS cmsg 回传 — 写回对端注入的 SCM_CREDENTIALS (对端 passcred 启用时)
-    // 框架 fw_recvmsg 把数据搬入 iov, 凭据在 stream/dgram 缓冲里已添加 12 字节.
-    // 这里仅在 msg_control 区域写回标准 SCM_CREDENTIALS cmsghdr, 让用户能解析凭据.
     let msg_control_ptr = api::read_u64_from_user(msg_ptr + 32).ok_or(Errno::Efault)?;
     let msg_controllen = crate::functions::intcast::usize_from_u64(
         api::read_u64_from_user(msg_ptr + 40).ok_or(Errno::Efault)?,
     );
-    let control_present = msg_control_ptr != 0 && msg_controllen >= 28;
+    let control_present = msg_control_ptr != 0 && msg_controllen > 0;
     if control_present && !api::validate_user_buf(msg_control_ptr, msg_controllen as u64) {
         return Err(Errno::Efault);
     }
     let obj = SocketObject::resolve(fd)?;
     let unix_idx = obj.unix_idx();
-    if control_present
-        && let Some(idx) = unix_idx
-        && let Some(cred) = uds::uds_peer_creds(idx)
-    {
-        // 写回 SCM_CREDENTIALS cmsghdr + 12 字节凭据 (与 send 路径相同编码)
-        if !api::write_u64_to_user(msg_control_ptr, 28u64)
-            || !api::write_u64_to_user(msg_control_ptr + 8, (2u64 << 32) | 1u64)
-            || !api::write_u64_to_user(
-                msg_control_ptr + 16,
-                (u64::from(cred.pid) << 32) | u64::from(cred.uid),
-            )
-            || !api::write_u64_to_user(msg_control_ptr + 24, u64::from(cred.gid))
-            || !api::write_u64_to_user(msg_ptr + 40, 28u64)
-        {
-            return Err(Errno::Efault);
-        }
-    }
     if let Some(idx) = unix_idx {
         let st = uds::uds_sock_type(idx).map_err(uds_errno)?;
-        return recvmmsg_uds_entry(idx, msg_ptr, st);
+        return recvmsg_uds_entry_with_control(
+            idx,
+            msg_ptr,
+            st,
+            msg_control_ptr,
+            msg_controllen,
+            control_present,
+            flags,
+        );
     }
     ret_to_result(fw::recvmsg_syscall(
         obj.inet_slot()?,

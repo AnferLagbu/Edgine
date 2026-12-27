@@ -132,8 +132,9 @@
     1. 实现 Unix socket `SCM_RIGHTS`：`sendmsg` 解析 `cmsg` 并把源进程 fd 复制到目标进程 fd 表，`recvmsg` 返回接收 fd；处理截断控制消息、非法 fd、fd 表满、接收进程退出与发送进程关闭等生命周期；`SCM_CREDENTIALS` 仍按既有路径保留。
     2. 验证并补齐 `memfd_create` → `ftruncate` → `mmap(MAP_SHARED)` 文件后端共享：确认匿名 inode 的 `mmap_backing` 与页缓存跨进程共享成立，补齐 `memfd_create` 参数/名字校验与失败回收；不实现 sealing、DMA-BUF、fence。
     3. 共享缓冲只依赖 CPU 可见内存；用户态合成器自行决定像素格式、窗口布局与重绘策略，内核不解析 surface 内容。
-  - 状态：[]
+  - 状态：[X]
   - 详情：验收 = 双进程 e2e：服务端创建 memfd 并 `ftruncate`，经 Unix socketpair 用 `SCM_RIGHTS` 把 fd 传给客户端，客户端 `mmap(MAP_SHARED)` 写入图案，服务端读回相同字节；一方关闭 fd 后另一方仍可访问；负控制覆盖无 `SCM_RIGHTS` 支持时的错误路径、非法 fd、控制消息截断、接收方退出后的资源回收；host 测试补源码/生命周期契约锁。
+  - 落地：`AnonShared` 成为匿名 inode 的单一共享页对象载体，补精确字节长度、`read_into`/`write_from`、`truncate_file`（增长/缩容、EOF 后整页归还帧引用、尾页清零）与 `contains_offset`；`AnonymousInode` 不再依赖 `ANONYMOUS_FS`/`RamFsData`，也不进 pcache，`memfd_create` 校验名字指针、NUL 与 249 字节上限后直接创建共享对象匿名 inode。`mmap(MAP_SHARED)` 经 `MmapSharedObject { object, base_offset }` 保留文件内偏移，缺页越过 EOF 返回 `SIGBUS`，VMA 不合并带不同基偏移的共享映射。Unix socket 新增 `SCM_RIGHTS` 控制消息解析、fd 句柄引用获取、安装与失败回滚；Stream 控制记录按流序号绑定到首字节，队列容量/在途 fd 预算在写数据前检查，`recvmsg` 处理控制缓冲截断（`MSG_CTRUNC` 且关闭传入 fd）、`MSG_CMSG_CLOEXEC` 与 fd 表满（`EMFILE`），`uds_free`/重置/对端关闭路径在锁外归还全部句柄；同时补齐已连接 UDS `send(2)` 空目标地址走连接发送路径。`SCM_CREDENTIALS` 维持既有路径。双架构 QEMU 腿 `scripts/qemu_gfx_shm_test.sh` 验证父/子进程跨 fd 共享映射双向可见、关闭接收 fd 后映射仍有效及非法 fd/畸形 cmsg/截断/EMFILE 负控制，已接入 `ci/audit.sh` full；host 契约锁 `gfx4_scm_memfd_contract_test.rs` 覆盖源码与生命周期不变量。已知边界：memfd 暂不支持 `mmap(MAP_PRIVATE)`；Stream `SCM_RIGHTS` 单消息最多 16 个 fd、在途共 32 个 fd、最多 8 条控制记录，Dgram 维持单条在途模型；`sendmmsg`/`recvmmsg` 暂未携带 cmsg；`SO_PASSCRED` 与 `SCM_RIGHTS` 混用未单独覆盖。
 
 - **GFX-5：最小 UAPI 收口、用户态探针与旧 fb 直通退役**
   - 描述：冻结 GFX-1..GFX-4 的 Linux DRM/KMS legacy ioctl 与 evdev 接口，用最小探针跑通端到端，并退役物理 scanout 直通与旧 `fbterm` 访问方式。

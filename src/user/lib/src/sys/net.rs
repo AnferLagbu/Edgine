@@ -4,7 +4,8 @@ use super::{
     EG_DHCPV6_GET_POLICY, EG_DHCPV6_SET_POLICY, EG_GETADDRINFO, EgAddrInfo, EgDhcpv6Policy, Msghdr,
     SYS_ACCEPT, SYS_BIND, SYS_CLOSE, SYS_CONNECT, SYS_GETPEERNAME, SYS_GETSOCKNAME, SYS_GETSOCKOPT,
     SYS_IOCTL, SYS_LISTEN, SYS_RECVFROM, SYS_RECVMSG, SYS_SENDMSG, SYS_SENDTO, SYS_SETSOCKOPT,
-    SYS_SHUTDOWN, SYS_SOCKET, arg_bits, ret_i32, ret_isize, sys1, sys2, sys3, sys5, sys6,
+    SYS_SHUTDOWN, SYS_SOCKET, SYS_SOCKETPAIR, arg_bits, ret_i32, ret_isize, sys1, sys2, sys3, sys4,
+    sys5, sys6,
 };
 
 // ============================================================
@@ -21,6 +22,23 @@ pub fn socket(domain: i32, sock_type: i32, protocol: i32) -> i32 {
             arg_bits(i64::from(domain)),
             arg_bits(i64::from(sock_type)),
             arg_bits(i64::from(protocol)),
+        ))
+    }
+}
+
+/// `socketpair(domain, type, protocol, sv)` — 创建一对互连套接字并写回两个 fd.
+///
+/// 当前内核仅支持 `AF_UNIX` (domain=1); 成功返回 0, 失败返 `-Errno`.
+#[must_use]
+pub fn socketpair(domain: i32, sock_type: i32, protocol: i32, sv: &mut [i32; 2]) -> i32 {
+    // SAFETY: T 类 — sv 取自定长数组活借用, 内核恰写 2 个 i32 (8 字节), 容量一致.
+    unsafe {
+        ret_i32(sys4(
+            SYS_SOCKETPAIR,
+            arg_bits(i64::from(domain)),
+            arg_bits(i64::from(sock_type)),
+            arg_bits(i64::from(protocol)),
+            sv.as_mut_ptr() as u64,
         ))
     }
 }

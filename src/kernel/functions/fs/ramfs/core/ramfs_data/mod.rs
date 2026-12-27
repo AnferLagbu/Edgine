@@ -90,7 +90,7 @@ impl Default for RamFsData {
 impl RamFsData {
     /// 构造空实例 (各表均为空 `Vec`, 不分配堆内存).
     ///
-    /// 供 BSS 静态 (`RAMFS_DATA` / `TMPFS_DATA` / `OVERLAY_FS` / `ANONYMOUS_FS`)
+    /// 供 BSS 静态 (`RAMFS_DATA` / `TMPFS_DATA` / `OVERLAY_FS`)
     /// 与 `#[cfg(test)]` 静态常量初始化使用. 真正的表内存由
     /// [`RamFsData::allocate`] 在堆就绪后惰性分配.
     #[must_use]
@@ -115,8 +115,8 @@ impl RamFsData {
     /// 惰性堆置: 将各表填满到各自容量 (与旧静态数组语义等价).
     ///
     /// 逐元素 `map + collect` 构造, 避免栈上大临时对象与 rodata 模板.
-    /// 由 [`RamFsData::mount`] 在挂载时调用, 或由无挂载路径的实例
-    /// (如 `ANONYMOUS_FS`) 通过 [`RamFsData::ensure_allocated`] 触发.
+    /// 由 [`RamFsData::mount`] 在挂载时调用, 或由测试夹具经
+    /// [`RamFsData::ensure_allocated`] 触发.
     pub fn allocate(&mut self) {
         self.nodes = (0..RAMFS_INITIAL_NODES).map(|_| RamFsNode::new()).collect();
         self.node_bitmap = (0..RAMFS_INITIAL_NODES.div_ceil(8)).map(|_| 0u8).collect();
@@ -135,7 +135,7 @@ impl RamFsData {
 
     /// 幂等惰性堆置: 若各表尚未分配则调用 [`RamFsData::allocate`].
     ///
-    /// 供从不经 `mount` 的实例 (如 `ANONYMOUS_FS`) 在访问前确保表已就绪.
+    /// 供测试夹具等从不经 `mount` 的实例在访问前确保表已就绪.
     pub fn ensure_allocated(&mut self) {
         if self.nodes.is_empty() {
             self.allocate();

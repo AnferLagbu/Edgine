@@ -257,12 +257,24 @@ impl Vma {
         flags: PageFlags,
         object: alloc::sync::Arc<super::AnonShared>,
     ) -> Self {
+        Self::anon_shared_with_offset(start, end, flags, object, 0)
+    }
+
+    /// 创建带对象内起始偏移的共享 VMA（memfd 非零 `mmap` offset 使用）.
+    #[must_use]
+    pub fn anon_shared_with_offset(
+        start: usize,
+        end: usize,
+        flags: PageFlags,
+        object: alloc::sync::Arc<super::AnonShared>,
+        offset: u64,
+    ) -> Self {
         Self {
             start,
             end,
             flags,
             kind: VmaType::Anonymous,
-            offset: 0,
+            offset,
             inode_id: None,
             shared: true,
             anon_shared: Some(object),
@@ -837,6 +849,7 @@ impl MmStruct {
                 || existing.flags != merged.flags
                 || existing.shared != merged.shared
                 || !same_anon_backing(existing, &merged)
+                || existing.anon_shared.is_some()
                 || existing.file_pwm != merged.file_pwm
             {
                 i += 1;

@@ -171,6 +171,8 @@ pub extern "C" fn _start() -> ! {
     probe_if_selftest!(selftest, virtio_evdev_probe(file_present(b"/opt/edgine-test/share/input-evdev\0")););
     // GFX-2 DRM/KMS legacy 探针: /dev/dri/card0 全链路 (双架构 simpledrm).
     probe_if_selftest!(selftest, drm_probe(file_present(b"/opt/edgine-test/share/gfx-drm\0")););
+    // GFX-4 共享缓冲: UDS SCM_RIGHTS 跨进程传 memfd + ftruncate + mmap(MAP_SHARED).
+    probe_if_selftest!(selftest, gfx4_shm_probe(file_present(b"/opt/edgine-test/share/gfx-shm\0")););
     // IPC 机制探针: 覆盖 `kernel_init` 的 `ipc_init()` 接线 (未接线时首次
     // `pipe()` 会按 0..IPC_MAX_PIPES 索引空 Vec 而越界 panic). 须在 fork 前
     // 同步完成, 避免与 echo 子进程的 fd 分配交错.
@@ -8319,6 +8321,389 @@ fn busy_wait(mark: u8) -> ! {
         if printed < 8 && i.is_multiple_of(4_000_000) {
             print_char(mark);
             printed += 1;
+        }
+    }
+}
+
+// ============================================================================
+// GFX-4: UDS SCM_RIGHTS + memfd 共享缓冲双进程探针
+// ============================================================================
+
+/// GFX-4 探针页大小与共享缓冲长度 (2 页).
+const GFX4_PAGE: usize = 4096;
+/// GFX-4 共享缓冲总字节数.
+const GFX4_LEN: usize = 2 * GFX4_PAGE;
+/// Linux `AF_UNIX`.
+const GFX4_AF_UNIX: i32 = 1;
+
+/// 构造只含一条 `SCM_RIGHTS` cmsg 的控制缓冲.
+fn gfx4_fill_fd_cmsg(ctrl: &mut [u8; 20], fd: i32) {
+    ctrl[0..8].copy_from_slice(&20u64.to_ne_bytes());
+    ctrl[8..12].copy_from_slice(&1i32.to_ne_bytes());
+    ctrl[12..16].copy_from_slice(&1i32.to_ne_bytes());
+    ctrl[16..20].copy_from_slice(&fd.cast_unsigned().to_ne_bytes());
+}
+
+/// 解析一条 `SCM_RIGHTS` cmsg; 无/畸形/截断返回 `None`.
+fn gfx4_parse_fd_cmsg(ctrl: &[u8], controllen: usize) -> Option<i32> {
+    if controllen < 20 || ctrl.len() < 20 {
+        return None;
+    }
+    let cmsg_len = u64::from_ne_bytes(ctrl[0..8].try_into().ok()?);
+    let level = i32::from_ne_bytes(ctrl[8..12].try_into().ok()?);
+    let typ = i32::from_ne_bytes(ctrl[12..16].try_into().ok()?);
+    if cmsg_len != 20 || level != 1 || typ != 1 {
+        return None;
+    }
+    let raw = u32::from_ne_bytes(ctrl[16..20].try_into().ok()?);
+    Some(i32::from_ne_bytes(raw.to_ne_bytes()))
+}
+
+/// 发一条带单个 `SCM_RIGHTS` fd 的数据 (1 字节).
+fn gfx4_send_fd(sock: i32, byte: u8, fd: i32) -> isize {
+    let mut data = [byte];
+    let mut iov = userlib::sys::Iovec {
+        iov_base: data.as_mut_ptr(),
+        iov_len: 1,
+    };
+    let mut ctrl = [0u8; 20];
+    gfx4_fill_fd_cmsg(&mut ctrl, fd);
+    let msg = userlib::sys::Msghdr {
+        msg_name: core::ptr::null_mut(),
+        msg_namelen: 0,
+        msg_iov: core::ptr::from_mut(&mut iov),
+        msg_iovlen: 1,
+        msg_control: ctrl.as_mut_ptr(),
+        msg_controllen: ctrl.len(),
+        msg_flags: 0,
+    };
+    userlib::sys::sendmsg(sock, &raw const msg, 0)
+}
+
+/// 接收 1 字节与可选 fd/截断标志的聚合结果.
+struct Gfx4Recv {
+    rc: isize,
+    byte: u8,
+    fd: Option<i32>,
+    control_len: usize,
+    ctrunc: bool,
+}
+
+/// 接收 1 字节到 `out`, 控制缓冲写入 `ctrl` (最多 `ctrl_cap` 字节).
+fn gfx4_recv_fd(sock: i32, ctrl: &mut [u8], ctrl_cap: usize, flags: i32) -> Gfx4Recv {
+    let mut out = [0u8; 1];
+    let mut iov = userlib::sys::Iovec {
+        iov_base: out.as_mut_ptr(),
+        iov_len: 1,
+    };
+    let mut msg = userlib::sys::Msghdr {
+        msg_name: core::ptr::null_mut(),
+        msg_namelen: 0,
+        msg_iov: core::ptr::from_mut(&mut iov),
+        msg_iovlen: 1,
+        msg_control: ctrl.as_mut_ptr(),
+        msg_controllen: ctrl_cap,
+        msg_flags: 0,
+    };
+    let rc = userlib::sys::recvmsg(sock, &raw mut msg, flags);
+    Gfx4Recv {
+        rc,
+        byte: out[0],
+        fd: gfx4_parse_fd_cmsg(ctrl, msg.msg_controllen),
+        control_len: msg.msg_controllen,
+        ctrunc: (msg.msg_flags.cast_unsigned() & 0x8) != 0,
+    }
+}
+
+/// 向整块映射填充字节.
+fn gfx4_fill(addr: u64, len: usize, value: u8) {
+    let mut i = 0usize;
+    while i < len {
+        // SAFETY: `addr` 是长度 `len` 的有效共享映射; 逐字节写入不越界.
+        unsafe {
+            core::ptr::write_volatile((addr + i as u64) as *mut u8, value);
+        }
+        i += 1;
+    }
+}
+
+/// 构造 `cmsg_len` 未按 4 字节对齐的非法控制消息并发送.
+fn gfx4_send_bad_control(sock: i32) -> isize {
+    let mut data = *b"X";
+    let mut iov = userlib::sys::Iovec {
+        iov_base: data.as_mut_ptr(),
+        iov_len: 1,
+    };
+    let mut ctrl = [0u8; 20];
+    gfx4_fill_fd_cmsg(&mut ctrl, 0);
+    ctrl[0..8].copy_from_slice(&18u64.to_ne_bytes());
+    let msg = userlib::sys::Msghdr {
+        msg_name: core::ptr::null_mut(),
+        msg_namelen: 0,
+        msg_iov: core::ptr::from_mut(&mut iov),
+        msg_iovlen: 1,
+        msg_control: ctrl.as_mut_ptr(),
+        msg_controllen: ctrl.len(),
+        msg_flags: 0,
+    };
+    userlib::sys::sendmsg(sock, &raw const msg, 0)
+}
+
+/// 子进程侧: 关闭继承的父端 fd, 接收 memfd 并映射写入图案, 返回 0 成功.
+fn gfx4_child(parent_sock: i32, sock: i32, inherited_map: u64) -> i32 {
+    use userlib::sys::{
+        MAP_SHARED, PROT_READ, PROT_WRITE, fs_close, fs_read, lseek, mmap, munmap, sched_yield,
+        send,
+    };
+    let _ = fs_close(parent_sock);
+    let mut ctrl = [0u8; 20];
+    // 父端可能在子进程启动前已排队, 非阻塞轮询有限次.
+    let mut spins = 0u32;
+    let got = loop {
+        let current = gfx4_recv_fd(sock, &mut ctrl, 20, 0);
+        if current.rc != -11 || spins > 100_000 {
+            break current;
+        }
+        spins += 1;
+        sched_yield();
+    };
+    if got.rc != 1 || got.byte != b'S' || got.ctrunc || got.control_len < 20 {
+        return 11;
+    }
+    let Some(rfd) = got.fd else {
+        return 12;
+    };
+    if rfd < 0 {
+        return 13;
+    }
+    if munmap(inherited_map, GFX4_LEN as u64) != 0 {
+        return 14;
+    }
+    let map = mmap(
+        0,
+        GFX4_LEN as u64,
+        PROT_READ | PROT_WRITE,
+        MAP_SHARED,
+        rfd,
+        0,
+    );
+    if map <= 0 {
+        return 15;
+    }
+    let map_addr = map.cast_unsigned();
+    // SAFETY: map_addr 为刚建立的两页共享映射.
+    let init_ok = unsafe {
+        core::ptr::read_volatile(map_addr as *const u8) == 0x11
+            && core::ptr::read_volatile((map_addr + GFX4_PAGE as u64) as *const u8) == 0x22
+    };
+    if !init_ok {
+        return 16;
+    }
+    gfx4_fill(map_addr, 1, 0x3C);
+    gfx4_fill(map_addr + GFX4_PAGE as u64, 1, 0xC3);
+    gfx4_fill(map_addr + (GFX4_LEN - 1) as u64, 1, 0x7E);
+    // 文件 fd 读回必须看到映射写入 (同一共享页对象).
+    if lseek(rfd, 0, 0) != 0 {
+        return 17;
+    }
+    let mut tmp = [0u8; 2];
+    if fs_read(rfd, &mut tmp) != 2 || tmp[0] != 0x3C || tmp[1] != 0x11 {
+        return 18;
+    }
+    if fs_close(rfd) != 0 {
+        return 19;
+    }
+    // fd 关闭后仍可经既有共享映射访问并改写.
+    gfx4_fill(map_addr + 1, 1, 0x5A);
+    if munmap(map_addr, GFX4_LEN as u64) != 0 {
+        return 20;
+    }
+    let ack = *b"A";
+    if send(sock, ack.as_ptr(), 1, 0) != 1 {
+        return 21;
+    }
+    let _ = fs_close(sock);
+    0
+}
+
+/// GFX-4 负控制: 非法 fd/畸形 cmsg/控制截断/fd 表满, 以及缺失路径不污染套接字.
+fn gfx4_probe_negative(sv0: i32, sv1: i32, mfd: i32) -> Result<(), &'static str> {
+    use userlib::sys::{dup_fd, fs_close};
+    // 负控制 1: 非法源 fd 必须 EBADF 且不发送数据.
+    if gfx4_send_fd(sv0, b'X', -1) != -9 {
+        return Err("send_badfd");
+    }
+    // 负控制 2: cmsg_len 未对齐的畸形控制消息必须 EINVAL 且不发送数据.
+    if gfx4_send_bad_control(sv0) != -22 {
+        return Err("send_bad_cmsg");
+    }
+    let probe_byte = *b"X";
+    if userlib::sys::send(sv0, probe_byte.as_ptr(), 1, 0) != 1 {
+        return Err("send_after_bad_cmsg");
+    }
+    let mut flush = [0u8; 1];
+    if recv_plain(sv1, &mut flush) != 1 || flush[0] != b'X' {
+        return Err("send_bad_cmsg_dirty");
+    }
+    // 负控制 3: 接收控制缓冲过小 → 返回数据 + MSG_CTRUNC, fd 不泄漏给用户.
+    if gfx4_send_fd(sv0, b'T', mfd) != 1 {
+        return Err("send_trunc");
+    }
+    let mut small_ctrl = [0u8; 8];
+    let got = gfx4_recv_fd(sv1, &mut small_ctrl, 8, 0);
+    if got.rc != 1 || got.byte != b'T' || !got.ctrunc || got.control_len != 0 || got.fd.is_some() {
+        return Err("recv_ctrunc");
+    }
+    // 负控制 4: 接收进程 fd 表满 → EMFILE, 消息消费且传入句柄被关闭.
+    if gfx4_send_fd(sv0, b'F', mfd) != 1 {
+        return Err("send_emfile");
+    }
+    let mut fill = [0i32; 64];
+    let mut fill_n = 0usize;
+    let mut emfile_seen = false;
+    while fill_n < fill.len() {
+        let dup = dup_fd(if sv0 >= 0 { sv0 } else { 0 });
+        if dup < 0 {
+            emfile_seen = dup == -24;
+            break;
+        }
+        fill[fill_n] = dup;
+        fill_n += 1;
+    }
+    if !emfile_seen {
+        for &fd in &fill[..fill_n] {
+            let _ = fs_close(fd);
+        }
+        return Err("fill_fd_table");
+    }
+    let mut full_ctrl = [0u8; 20];
+    let full_got = gfx4_recv_fd(sv1, &mut full_ctrl, 20, 0);
+    for &fd in &fill[..fill_n] {
+        let _ = fs_close(fd);
+    }
+    if full_got.rc != -24 {
+        return Err("recv_emfile");
+    }
+    Ok(())
+}
+
+/// GFX-4 探针主流程: 名字/共享映射/负控制 + 双进程共享读写.
+fn gfx4_probe_inner() -> Result<(), &'static str> {
+    use userlib::sys::{
+        MAP_SHARED, PROT_READ, PROT_WRITE, fs_close, ftruncate, memfd_create, mmap, munmap,
+        proc_exit, sched_yield, socketpair,
+    };
+    let mut sv = [0i32; 2];
+    if socketpair(GFX4_AF_UNIX, SOCK_STREAM, 0, &mut sv) != 0 {
+        return Err("socketpair");
+    }
+    let mfd = memfd_create(c"gfx4-server".as_ptr().cast::<u8>(), 0);
+    if mfd < 0 {
+        return Err("memfd_create");
+    }
+    if memfd_create(core::ptr::null(), 0) != -14 {
+        return Err("memfd_null");
+    }
+    let mut longname = [b'A'; 301];
+    longname[300] = 0;
+    if memfd_create(longname.as_ptr(), 0) != -22 {
+        return Err("memfd_long");
+    }
+    if memfd_create(c"gfx4-flags".as_ptr().cast::<u8>(), 8) != -22 {
+        return Err("memfd_badflags");
+    }
+    let len_i64 = i64::try_from(GFX4_LEN).map_err(|_| "ftruncate_conv")?;
+    if ftruncate(mfd, len_i64) != 0 {
+        return Err("ftruncate");
+    }
+    let map = mmap(
+        0,
+        GFX4_LEN as u64,
+        PROT_READ | PROT_WRITE,
+        MAP_SHARED,
+        mfd,
+        0,
+    );
+    if map <= 0 {
+        return Err("mmap_parent");
+    }
+    let map_addr = map.cast_unsigned();
+    gfx4_fill(map_addr, GFX4_PAGE, 0x11);
+    gfx4_fill(map_addr + GFX4_PAGE as u64, GFX4_PAGE, 0x22);
+
+    gfx4_probe_negative(sv[0], sv[1], mfd)?;
+
+    // 主路径: 父端排队 memfd 后关闭自身 mfd, 子进程只有接收 fd 才能访问共享内存.
+    if gfx4_send_fd(sv[0], b'S', mfd) != 1 {
+        return Err("send_main");
+    }
+    if fs_close(mfd) != 0 {
+        return Err("close_parent_mfd");
+    }
+    let child = fork();
+    if child == 0 {
+        let rc = gfx4_child(sv[0], sv[1], map_addr);
+        print("[GFX4] child rc=");
+        print_dec(i64::from(rc));
+        print_char(b'\n');
+        proc_exit(i32::from(rc != 0));
+    }
+    let child_pid = i32::try_from(child).map_err(|_| "fork_conv")?;
+    let _ = fs_close(sv[1]);
+    // 子进程可能在排队消息到达前瞬时 EAGAIN, 这里让其自旋; 父进程阻塞 wait.
+    let mut status = -1i32;
+    let mut waited = 0u64;
+    loop {
+        let w = userlib::sys::wait_pid_status_nohang(child_pid, &mut status);
+        if w == i64::from(child_pid) {
+            break;
+        }
+        if w < 0 {
+            return Err("wait_child");
+        }
+        waited += 1;
+        if waited > 2_000_000 {
+            return Err("wait_timeout");
+        }
+        sched_yield();
+    }
+    if status != 0 {
+        return Err("child_status");
+    }
+    // 父进程 mfd 已关闭, 仅凭既有映射读取子进程写入的共享页.
+    // SAFETY: map_addr 是仍有效的两页共享映射, 子进程已退出.
+    let shared_ok = unsafe {
+        core::ptr::read_volatile(map_addr as *const u8) == 0x3C
+            && core::ptr::read_volatile((map_addr + 1) as *const u8) == 0x5A
+            && core::ptr::read_volatile((map_addr + GFX4_PAGE as u64) as *const u8) == 0xC3
+            && core::ptr::read_volatile((map_addr + (GFX4_LEN - 1) as u64) as *const u8) == 0x7E
+    };
+    if !shared_ok {
+        return Err("parent_shared_read");
+    }
+    if munmap(map_addr, GFX4_LEN as u64) != 0 {
+        return Err("munmap_parent");
+    }
+    let _ = fs_close(sv[0]);
+    Ok(())
+}
+
+/// 无控制缓冲读取 1 字节 (用于清掉负控制中不期望的数据).
+fn recv_plain(sock: i32, out: &mut [u8; 1]) -> isize {
+    userlib::sys::recv(sock, out.as_mut_ptr(), 1, 0)
+}
+
+/// GFX-4 探针入口: 失败打印 `[GFX4] FAIL step=...`, 成功打印 PASS 标记.
+fn gfx4_shm_probe(enabled: bool) {
+    if !enabled {
+        return;
+    }
+    match gfx4_probe_inner() {
+        Ok(()) => println("[GFX4] PASS: scm_rights+memfd_shared+negative_lifecycle"),
+        Err(step) => {
+            print("[GFX4] FAIL step=");
+            print(step);
+            print_char(b'\n');
         }
     }
 }

@@ -28,6 +28,17 @@ use alloc::sync::Arc;
 use super::file::PollEvents;
 use super::vfs_types::{KernelError, KernelResult, VfsFileType, VfsSeekWhence, VfsStat};
 
+/// 共享映射对象及其在对象内的起始字节偏移.
+///
+/// DRM 的 `offset` 是驱动私有 handle 编号，映射从对象 0 偏移开始；
+/// memfd 的 `offset` 就是文件内页对齐偏移，VMA 缺页按该基址换算页索引.
+pub struct MmapSharedObject {
+    /// 共享页对象；页表、文件读写与 `ftruncate` 共用同一实例.
+    pub object: Arc<crate::privileged::mm::AnonShared>,
+    /// 映射起点在对象内的字节偏移（页对齐）.
+    pub base_offset: u64,
+}
+
 /// Inode trait — 已打开文件的句柄级操作抽象 (read/write/stat by handle)。
 pub trait Inode: Send + Sync {
     /// 读取文件数据
@@ -274,13 +285,9 @@ pub trait Inode: Send + Sync {
         Err(KernelError::NotSupported)
     }
 
-    /// 设备共享对象映射钩子: 返回 `offset` / 页对齐长度 `len` 对应的匿名
-    /// 共享页对象; 默认 `None`（普通文件/目录/匿名文件均不提供设备共享映射）.
-    fn mmap_shared_object(
-        &self,
-        _offset: u64,
-        _len: usize,
-    ) -> Option<alloc::sync::Arc<crate::privileged::mm::AnonShared>> {
+    /// 共享对象映射钩子: 返回 `offset` / 页对齐长度 `len` 对应的共享页对象
+    /// 与对象内基址; 默认 `None`（普通文件/目录走页缓存映射）.
+    fn mmap_shared_object(&self, _offset: u64, _len: usize) -> Option<MmapSharedObject> {
         None
     }
 
@@ -293,55 +300,81 @@ pub trait Inode: Send + Sync {
     }
 }
 
-// AnonymousInode 依赖 AnonymousFs (functions 侧策略)
-use super::anonymous::ANONYMOUS_FS;
+// 匿名文件 node_id 分配（不挂真实文件系统，避免与真实挂载 inode 编号碰撞）
+use core::sync::atomic::{AtomicU32, Ordering};
+
+/// 匿名文件 inode 的合成节点号起点（不作为 pcache/inotify 命名空间键）.
+const ANON_INODE_ID_BASE: u32 = 0x8000_0000;
+/// 下一个匿名文件节点号.
+static NEXT_ANONYMOUS_INODE_ID: AtomicU32 = AtomicU32::new(ANON_INODE_ID_BASE);
+
+fn next_anonymous_inode_id() -> u32 {
+    loop {
+        let id = NEXT_ANONYMOUS_INODE_ID.fetch_add(1, Ordering::Relaxed);
+        if id != 0 {
+            return id;
+        }
+    }
+}
 
 // ============================================================================
 // 通用实现: 匿名 Inode (memfd / 无路径文件)
 // ============================================================================
 
-/// 匿名文件 Inode — memfd / 无路径文件的 Inode 实现
+/// 匿名文件 Inode — memfd / 无路径文件的 Inode 实现.
+///
+/// 数据、文件大小与共享映射统一由 `Arc<AnonShared>` 承载：`read`/`write`/
+/// `ftruncate` 与所有进程的 `mmap(MAP_SHARED)` 页表访问同一批物理页，
+/// 关闭任意一个 fd 不会销毁仍被其它 fd 或 VMA 持有的共享对象.
 pub struct AnonymousInode {
     inode_id: u32,
-    /// B06-06: `u32::MAX` 为"匿名文件无挂载点"哨兵; 风险路径 (mmap) 经
-    /// `RegularFile::mmap_backing` 收口为 `Option<usize>`.
-    mount_idx: u32,
+    /// 共享页对象；fd 的 `OpenFile` 与每个共享映射 VMA 各持一份 `Arc`.
+    shared: Arc<crate::privileged::mm::AnonShared>,
+}
+
+impl Default for AnonymousInode {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl AnonymousInode {
-    /// 创建新的匿名 Inode
+    /// 创建新的匿名 Inode（文件大小初始为 0）.
     #[must_use]
-    pub fn new(inode_id: u32) -> Self {
+    pub fn new() -> Self {
         Self {
-            inode_id,
-            mount_idx: u32::MAX, // 匿名文件无挂载点
+            inode_id: next_anonymous_inode_id(),
+            shared: Arc::new(crate::privileged::mm::AnonShared::new(0)),
         }
     }
 }
 
 impl Inode for AnonymousInode {
     fn read(&self, offset: u64, buf: &mut [u8], _pwm: u64) -> KernelResult<usize> {
-        // B06-13: 直接透传 AnonymousFs 底层错误, 不再吞为 Io
-        ANONYMOUS_FS.read_at(self.inode_id, offset, buf)
+        let Ok(offset) = usize::try_from(offset) else {
+            return Ok(0);
+        };
+        Ok(self.shared.read_into(offset, buf))
     }
 
     fn write(&self, offset: u64, buf: &[u8], _pwm: u64) -> KernelResult<usize> {
-        // B06-13: 直接透传 AnonymousFs 底层错误, 不再吞为 Io
-        ANONYMOUS_FS.write_at(self.inode_id, offset, buf)
+        let Ok(offset) = usize::try_from(offset) else {
+            return Err(KernelError::Io);
+        };
+        self.shared.write_from(offset, buf).ok_or(KernelError::Io)
     }
 
     fn stat(&self, _pwm: u64) -> KernelResult<VfsStat> {
-        let size = ANONYMOUS_FS.get_size(self.inode_id).unwrap_or(0);
         Ok(VfsStat {
             node_id: self.inode_id,
-            size,
+            size: u32::try_from(self.shared.len()).unwrap_or(u32::MAX),
             file_type: VfsFileType::File.as_u8(),
             ..VfsStat::default()
         })
     }
 
     fn truncate(&self, size: u64, _pwm: u64) -> KernelResult<()> {
-        if ANONYMOUS_FS.truncate(self.inode_id, size) {
+        if self.shared.truncate_file(size) {
             Ok(())
         } else {
             Err(KernelError::Io)
@@ -349,7 +382,7 @@ impl Inode for AnonymousInode {
     }
 
     fn seek(&self, offset: i64, whence: VfsSeekWhence, current_offset: u64) -> KernelResult<u64> {
-        let file_size = u64::from(ANONYMOUS_FS.get_size(self.inode_id).unwrap_or(0));
+        let file_size = self.shared.len() as u64;
         let new_offset = match whence {
             VfsSeekWhence::Set => offset.cast_unsigned(),
             VfsSeekWhence::Cur => current_offset.saturating_add(offset.cast_unsigned()),
@@ -359,8 +392,6 @@ impl Inode for AnonymousInode {
     }
 
     fn is_dir(&self) -> bool {
-        // B06-14: 匿名文件恒为普通文件 — AnonymousFs::alloc_inode 仅分配 File 类型 inode (见 anonymous.rs),
-        // 故硬编码 false 是设计保证而非缺陷, 无需按类型动态判断。
         false
     }
 
@@ -374,7 +405,17 @@ impl Inode for AnonymousInode {
     }
 
     fn mount_idx(&self) -> u32 {
-        self.mount_idx
+        u32::MAX
+    }
+
+    fn mmap_shared_object(&self, offset: u64, len: usize) -> Option<MmapSharedObject> {
+        if len == 0 || !offset.is_multiple_of(u64::from(0x1000u32)) {
+            return None;
+        }
+        Some(MmapSharedObject {
+            object: Arc::clone(&self.shared),
+            base_offset: offset,
+        })
     }
 }
 
@@ -568,8 +609,8 @@ impl Inode for RamFsInode {
 
 /// 创建匿名 Inode 的 Arc 包装
 #[must_use]
-pub fn new_anonymous_inode(inode_id: u32) -> Arc<dyn Inode> {
-    Arc::new(AnonymousInode::new(inode_id))
+pub fn new_anonymous_inode() -> Arc<dyn Inode> {
+    Arc::new(AnonymousInode::new())
 }
 
 /// 创建 `RamFS` Inode 的 Arc 包装

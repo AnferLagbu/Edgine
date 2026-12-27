@@ -116,17 +116,17 @@ pub trait File: Send + Sync + 'static {
         None
     }
 
-    /// 设备共享对象映射钩子: 返回 `offset` / 页对齐长度 `len` 对应的匿名
-    /// 共享页对象; 默认 `None`, 走页缓存文件映射路径.
+    /// 共享对象映射钩子: 返回 `offset` / 页对齐长度 `len` 对应的共享页对象
+    /// 与对象内基址; 默认 `None`, 走页缓存文件映射路径.
     ///
-    /// 供 DRM dumb buffer 一类"只能映射内核拥有的缓冲对象、不能映射物理
-    /// scanout"的设备 fd 使用; `mmap` 在解析到 `Some` 时要求 `MAP_SHARED`
-    /// 并直接建立共享匿名映射, 不再进入页缓存路径.
+    /// 供 DRM dumb buffer 与 memfd 一类自带共享页后备的对象使用; `mmap` 在
+    /// 解析到 `Some` 时要求 `MAP_SHARED` 并直接建立共享匿名映射, 不再进入
+    /// 页缓存路径.
     fn mmap_shared_object(
         &self,
         _offset: u64,
         _len: usize,
-    ) -> Option<alloc::sync::Arc<crate::privileged::mm::AnonShared>> {
+    ) -> Option<super::inode::MmapSharedObject> {
         None
     }
 
@@ -252,7 +252,11 @@ impl File for RegularFile {
     }
 
     fn inode_namespace_id(&self) -> Option<u32> {
-        Some(self.inode.node_id())
+        if self.inode.mount_idx() == u32::MAX {
+            None
+        } else {
+            Some(self.inode.node_id())
+        }
     }
 
     fn as_any(&self) -> &dyn core::any::Any {
@@ -269,15 +273,14 @@ impl File for RegularFile {
             return None;
         }
         let mount = self.inode.mount_idx();
+        // 无挂载点哨兵表示伪/匿名 inode：没有可解析的 FileSystem 后端，
+        // 不能作为 pcache 文件映射后端（memfd 由 `mmap_shared_object` 承载）.
+        if mount == u32::MAX {
+            return None;
+        }
         Some(MmapBacking {
             inode_id: self.inode.node_id(),
-            // `Inode::mount_idx` 的 u32::MAX 是「无挂载」哨兵, 在此收口为 None;
-            // 直接转 usize 会得到 4294967295 这种越界挂载索引.
-            mount_idx: if mount == u32::MAX {
-                None
-            } else {
-                usize::try_from(mount).ok()
-            },
+            mount_idx: usize::try_from(mount).ok(),
         })
     }
 
@@ -285,7 +288,7 @@ impl File for RegularFile {
         &self,
         offset: u64,
         len: usize,
-    ) -> Option<alloc::sync::Arc<crate::privileged::mm::AnonShared>> {
+    ) -> Option<super::inode::MmapSharedObject> {
         self.inode.mmap_shared_object(offset, len)
     }
 }

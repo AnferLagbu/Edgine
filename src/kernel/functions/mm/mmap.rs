@@ -16,6 +16,7 @@
 //! - 文件映射 Page Cache 引用释放
 
 use crate::functions::fs::MmapBacking;
+use crate::functions::fs::inode::MmapSharedObject;
 use crate::privileged::mm::{AnonShared, FileBackedVma, MmStruct, Vma, VmaType};
 use crate::privileged::mm::{PAGE_SIZE, PageFlags as VmaFlags};
 use crate::privileged::syscall::Errno;
@@ -75,7 +76,7 @@ fn fd_mmap_shared_object(
     fd: i32,
     offset: u64,
     len: usize,
-) -> Result<Option<alloc::sync::Arc<AnonShared>>, Errno> {
+) -> Result<Option<MmapSharedObject>, Errno> {
     if fd < 0 {
         return Err(Errno::Ebadf);
     }
@@ -232,7 +233,7 @@ fn mmap_syscall_inner(mm: &MmStruct, req: MmapRequest, cr3: Option<u64>) -> Resu
         return Err(Errno::Einval);
     }
 
-    // 设备共享对象 (DRM dumb buffer) 优先走共享匿名映射: 只能 MAP_SHARED,
+    // 共享对象 (DRM dumb buffer / memfd) 优先走共享匿名映射: 只能 MAP_SHARED,
     // 映射目标必须是对象声明的内核缓冲, 绝不退化为物理 scanout 映射.
     let shared_object = fd_mmap_shared_object(req.fd, req.offset, len_aligned)?;
     if shared_object.is_some() && !map_shared {
@@ -254,8 +255,14 @@ fn mmap_syscall_inner(mm: &MmStruct, req: MmapRequest, cr3: Option<u64>) -> Resu
     };
 
     prepare_fixed_range(mm, fixed_addr, addr, len_aligned, map_fixed_noreplace, cr3)?;
-    let vma = if let Some(object) = shared_object {
-        Vma::anon_shared(addr, addr + len_aligned, final_flags, object)
+    let vma = if let Some(shared) = shared_object {
+        Vma::anon_shared_with_offset(
+            addr,
+            addr + len_aligned,
+            final_flags,
+            shared.object,
+            shared.base_offset,
+        )
     } else {
         let Some(backing) = backing else {
             return Err(Errno::Enodev);

@@ -117,6 +117,16 @@ impl FdTable {
         entries.iter().filter(|handle| **handle != u32::MAX).count()
     }
 
+    /// 当前进程还能分配的本地 fd 槽位数（受 `RLIMIT_NOFILE` 与表容量限制）.
+    #[must_use]
+    pub fn free_count(&self) -> usize {
+        let limit = current_nofile_limit().min(MAX_FDS_PER_PROCESS);
+        let entries = self.entries.lock();
+        (FIRST_USER_FD..limit)
+            .filter(|&i| entries[i] == u32::MAX)
+            .count()
+    }
+
     /// 带显式上限的 first-fit 分配；上限同时受 [`MAX_FDS_PER_PROCESS`] 约束.
     fn alloc_fd_bounded(&self, handle_id: u32, cloexec: bool, limit: usize) -> Option<usize> {
         let limit = limit.min(MAX_FDS_PER_PROCESS);

@@ -1187,6 +1187,22 @@ if [ "$MODE" = "full" ]; then
             err "QEMU aarch64 simpledrm DRM 全链路失败 (exit=$DRM_A64_RC, 全量输出见 $DRM_A64_EVIDENCE)"
         fi
 
+        # GFX-4 共享缓冲腿: 双架构 QEMU 中验证 Unix socket SCM_RIGHTS 跨进程
+        # 传 memfd、ftruncate 精确长度、mmap(MAP_SHARED) 双向可见与 fd 生命周期.
+        GFX4_EVIDENCE="$EVIDENCE_DIR/audit_qemu_gfx_shm.log"
+        set +e
+        GFX4_OUT=$("$PROJECT_ROOT/scripts/qemu_gfx_shm_test.sh" all 2>&1)
+        GFX4_RC=$?
+        set -e
+        printf '%s\n' "$GFX4_OUT" > "$GFX4_EVIDENCE"
+        printf '%s\n' "$GFX4_OUT" | tail -6
+        printf '   全量输出: %s\n' "$GFX4_EVIDENCE"
+        if [ "$GFX4_RC" -eq 0 ]; then
+            ok "QEMU 双架构 GFX-4 SCM_RIGHTS + memfd 共享缓冲全链路通过"
+        else
+            err "QEMU 双架构 GFX-4 共享缓冲链路失败 (exit=$GFX4_RC, 全量输出见 $GFX4_EVIDENCE)"
+        fi
+
         # K-07a: 线程组判据的固定轮次压力 (专项脚本 scripts/thread_stress_test.sh).
         # 多线程缺陷 (丢唤醒 / join 竞态 / 跨核时序) 天然偶发, 单次启动不足以判稳;
         # full 档固定每架构 N 轮 (默认 3, THREAD_STRESS_ROUNDS 可上调). 与上一子腿

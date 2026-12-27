@@ -2,11 +2,10 @@
 //! memfd_create 系统调用实现
 //!
 //! 创建匿名内存文件，可用于 mmap 共享内存。
-//! 使用 AnonymousFs 实现真正的匿名文件 (不依赖 tmpfs)。
+//! 文件内容、大小与 `mmap(MAP_SHARED)` 由共享页对象统一承载（不依赖路径文件系统）。
 
 // privileged::errno 中性 re-export: ('proc','syscall') 不在 ALLOWED_INTER_DEPS,
 // 直接走 functions::syscall 会触发跨模块依赖违规 (见 errno.rs 头注释).
-use crate::functions::fs::anonymous::ANONYMOUS_FS;
 use crate::functions::fs::open_file_table::OPEN_FILE_TABLE;
 use crate::functions::fs::vfs_types::OpenFile;
 use crate::privileged::errno::Errno;
@@ -18,13 +17,26 @@ const MFD_ALLOW_SEALING: u32 = 0x0002;
 /// `MFD_HUGE_16GB` 标志位 (简化: 不支持大页)
 const MFD_HUGE_MASK: u32 = 0x3F << 26;
 
+/// memfd 名字的最大字节数（不含 NUL，Linux `MFD_NAME_MAX` 一致）.
+const MFD_NAME_MAX: usize = 249;
+
 /// `memfd_create` — 创建匿名内存文件
 ///
 /// # Errors
 ///
+/// - 名字指针不可读 → `EFAULT`；名字超过 249 字节 → `EINVAL`
 /// - flags 含非法位或请求大页 → `EINVAL`
-/// - inode 分配或文件表分配失败 → `ENOMEM`
-pub fn memfd_create_syscall(_name_ptr: u64, flags: u32) -> Result<usize, Errno> {
+/// - inode / 文件表 / 进程 fd 表分配失败 → `ENOMEM`（fd 表满按本内核既有约定）
+pub fn memfd_create_syscall(name_ptr: u64, flags: u32) -> Result<usize, Errno> {
+    if name_ptr == 0 {
+        return Err(Errno::Efault);
+    }
+    let name = crate::privileged::mm::copy_user::copy_string_from_user(name_ptr, 4096)
+        .map_err(|_| Errno::Efault)?;
+    if name.len() > MFD_NAME_MAX {
+        return Err(Errno::Einval);
+    }
+
     // 检查 flags 有效性
     let supported_flags = MFD_CLOEXEC | MFD_ALLOW_SEALING | MFD_HUGE_MASK;
     if flags & !supported_flags != 0 {
@@ -36,11 +48,8 @@ pub fn memfd_create_syscall(_name_ptr: u64, flags: u32) -> Result<usize, Errno> 
         return Err(Errno::Einval);
     }
 
-    // 在 AnonymousFs 中分配 inode
-    let inode_id = ANONYMOUS_FS.alloc_inode().ok_or(Errno::Enomem)?;
-
-    // 创建匿名 Inode
-    let inode = crate::functions::fs::inode::new_anonymous_inode(inode_id);
+    // 创建匿名 Inode（内部持有共享页对象，初始大小 0）
+    let inode = crate::functions::fs::inode::new_anonymous_inode();
 
     // 创建 OpenFile (匿名文件)
     let open_file = OpenFile::new_anonymous(
