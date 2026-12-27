@@ -407,7 +407,8 @@ impl MmuArch for Aarch64 {
     /// 进入 EL0 (KPTI 全切换模型).
     ///
     /// 除装载用户态入口寄存器外, 还必须完成三件事:
-    /// 1. 记录用户 `TTBR0` 到**本核** KPTI 槽 (异常出口据此切回);
+    /// 1. 激活用户页表根的 ASID 并记录完整 `TTBR0`（根 PA | ASID）到**本核**
+    ///    KPTI 槽（异常出口据此切回；root ASID 同时登记为本核活跃根）;
     /// 2. 设置 `SP_EL1 = kstack` —— EL0→EL1 异常入口在切换 `TTBR0` **之前**
     ///    就把 280 字节异常帧压入内核栈, 故内核栈顶页必须提前就位;
     /// 3. 跳转到 `.vectors` 内的高半区 trampoline 完成 `TTBR0/TTBR1` 切换后 eret
@@ -436,8 +437,12 @@ impl MmuArch for Aarch64 {
         // EL1 入口汇编已把 TTBR1 切回完整内核表, 其 L1_IDMAP[0] → L2_DEVICE 覆盖 0-1 GiB.
         uart::switch_to_high_half();
 
-        // 记录用户页表到本核 KPTI 槽: 异常出口 (el0_return) 与 trampoline 均从该槽读取
-        crate::privileged::mm::kpti::kpti_set_user_ttbr0(user_cr3);
+        // TM-2: 激活本核用户根（分配/复用 ASID，并在代际 rollover 后必要时
+        // 重新分配），把完整 TTBR0（页表 PA | ASID）记录到本核 KPTI 槽:
+        // 异常出口 (el0_return) 与 trampoline 均从该槽读取.
+        let user_ttbr0 = crate::privileged::mm::asid_aarch64::activate_current_cpu(user_cr3)
+            .expect("[ASID] enter_user 激活用户根失败");
+        crate::privileged::mm::kpti::kpti_set_user_ttbr0(user_ttbr0);
         // 本路径无 `ProcessContext` 快照可装载用户 x9-x11 (trampoline 的切表
         // scratch); 置 0 避免残留上一个进程写进本核槽的用户寄存器值.
         crate::privileged::mm::kpti::kpti_stage_enter_regs(0, 0, 0);

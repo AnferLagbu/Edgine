@@ -232,6 +232,15 @@ fn clone_user_page_table_cow_inner(
         return None;
     }
 
+    // TM-2: 子进程在首次调度前必须拥有独立 ASID（不能继承父进程 ASID，否则
+    // 父子 mm 共用同一 ASID 会互相误命中 TLB）；阶段 1 尚无任何帧引用/父表
+    // 改写，登记失败时可直接回收已建子树.
+    #[cfg(target_arch = "aarch64")]
+    if super::asid_aarch64::register_root(child_pml4_phys.as_u64()).is_none() {
+        free_child_page_table_tree(child_pml4_phys.as_u64());
+        return None;
+    }
+
     // 阶段 2: 无分配的"登记持有者 + 清 WRITABLE". 阶段 1 已保证所有页表帧分配成功,
     // 故阶段 2 不可能失败, 无需回滚路径.
     //
@@ -299,6 +308,16 @@ fn clone_user_page_table_cow_inner(
     // SMP: 刷新 TLB 使所有被清除 WRITABLE 位的 PTE 失效. 父进程可能在其他 CPU 上
     // 运行并仍缓存可写条目, 只刷本地不够; 持锁期间登记远程失效, 由
     // `Vmm::release_lock` 出临界区后统一发布新代 + 定向 IPI.
+    //
+    // TM-2: aarch64 上只刷新父进程 ASID（COW 只改父表叶子；子表尚未运行且其
+    // 新 ASID 在分配前已失效），不再每次 fork 都 `tlbi vmalle1is` 全刷.
+    #[cfg(target_arch = "aarch64")]
+    if let Some(asid) = super::asid_aarch64::asid_for_root(parent_pml4) {
+        super::asid_aarch64::flush_asid(asid);
+    } else {
+        crate::arch!(tlb_flush_all());
+    }
+    #[cfg(not(target_arch = "aarch64"))]
     crate::arch!(tlb_flush_all());
     if cow_protected
         && crate::privileged::smp::is_enabled()

@@ -223,15 +223,17 @@ handle_el0_sync:
     str  x4, [x3, #16]                  // tramp_save1 ← 用户 x3
     msr  tpidrro_el0, xzr               // 清中转 (防 EL0 经 TPIDRRO_EL0 读内核残留)
 
-    // 第一步: 切空内核根 (TTBR0) + 完整内核 TTBR1. 这是**读取保留槽的前提** ——
-    // A-2b 后 kernel_ttbr0 是空根，不再承载低恒等；内核映像/栈/页表只经 TTBR1
-    // 高别名可达，TTBR0 仅用于随后精化为本进程 EL1 视图.
-    mrs  x4, ttbr0_el1                  // 旧 TTBR0 = 用户页表
-    str  x4, [x3, #0]                   // 本核 user_ttbr0
+    // 第一步: 切空内核根 (TTBR0, ASID 0) + 完整内核 TTBR1 (ASID 0). 这是**读取
+    // 保留槽的前提** —— A-2b 后 kernel_ttbr0 是空根，不再承载低恒等；内核映像/
+    // 栈/页表只经 TTBR1 高别名可达，TTBR0 仅用于随后精化为本进程 EL1 视图.
+    // TM-2: 用户页表携带非零 ASID，与内核 ASID 0 / tramp ASID 255 隔离，切表
+    // 无需 `tlbi vmalle1is`（不同 ASID 的 TLB 项互不命中）.
+    mrs  x4, ttbr0_el1                  // 旧 TTBR0 = 用户页表（含 ASID）
+    str  x4, [x3, #0]                   // 本核 user_ttbr0（完整 TTBR0 值）
     // kernel_ttbr0 / kernel_ttbr1 属 boot 期只读单实例全局量 (x4 兼作基址与取值).
     adrp x4, {kpti_globals}
     add  x4, x4, #:lo12:{kpti_globals}
-    ldr  x4, [x4, #16]                  // kernel_ttbr0
+    ldr  x4, [x4, #16]                  // kernel_ttbr0 (裸根, ASID 0)
     cbz  x4, 1f
     dsb  ish
     msr  ttbr0_el1, x4
@@ -239,15 +241,12 @@ handle_el0_sync:
 1:
     adrp x4, {kpti_globals}
     add  x4, x4, #:lo12:{kpti_globals}
-    ldr  x4, [x4, #8]                   // kernel_ttbr1
+    ldr  x4, [x4, #8]                   // kernel_ttbr1 (裸根, ASID 0)
     cbz  x4, 2f
     dsb  ish
     msr  ttbr1_el1, x4
     isb
 2:
-    tlbi vmalle1is
-    dsb  ish
-    isb
     ldr  x4, [x3, #8]                   // 取回用户 x4
     ldr  x3, [x3, #16]                  // 取回用户 x3
 
@@ -281,20 +280,27 @@ handle_el0_sync:
     // 保持未映射), 软件却可直接读出. 视图 = 用户半区 (进程页可达), 供 copy_from_user
     // 等直接解引用用户裸指针; 内核镜像/栈经 TTBR1 高半区可达, 不在本视图内 (L1-05).
     // 保留槽为 0 (视图未建) 时保持完整内核表 —— 退化为旧行为.
-    // 注: TTBR0 仅承载 BADDR (本内核恒以 ASID=0 切表), 故 x2 可直接作地址基.
+    // TM-2: user_ttbr0 保存完整 TTBR0 值（PA | ASID）；读保留槽前必须剥离高
+    // 16 位 tag（否则别名地址错误），读出视图根后再与同一用户 ASID 打包写回,
+    // 避免切换视图时丢掉 ASID 或误刷全量 TLB.
     mrs  x3, tpidr_el1                  // x3 ← 本核 KPTI 槽基址
-    ldr  x2, [x3, #0]                   // 本核 user_ttbr0 (物理地址)
+    ldr  x2, [x3, #0]                   // 本核 user_ttbr0（PA | ASID）
+    lsr  x6, x2, #48
+    lsl  x6, x6, #48                    // x6 = 用户 ASID tag (bits 63:48)
+    movz x7, #0xF000
+    movk x7, #0xFFFF, lsl #16
+    movk x7, #0xFFFF, lsl #32           // x7 = 0x0000_FFFF_FFFF_F000
+    and  x2, x2, x7                     // x2 = 用户根 PA（剥离 ASID）
     // 用户表所在物理页经**高半区别名**读取 (此刻 TTBR1 已是完整内核表):
     // 表链接于高半区后, TTBR0 恒等面不再保证覆盖该 PA, 别名面则恒可达.
     movz x5, #0xFFFF, lsl #48
     add  x2, x2, x5                     // x2 = 别名地址 (仅用于读, 值仍为 PA)
-    ldr  x4, [x2, #8]
+    ldr  x4, [x2, #8]                   // 保留槽 = 视图根 PA
     cbz  x4, 3f
+    and  x4, x4, x7
+    orr  x4, x4, x6                     // 视图根 | 同一用户 ASID
     dsb  ish
     msr  ttbr0_el1, x4
-    isb
-    tlbi vmalle1is
-    dsb  ish
     isb
 3:
 
@@ -375,10 +381,7 @@ el0_return:
     msr  ttbr0_el1, x4
     isb
 4:
-    tlbi vmalle1is
-    dsb  ish
-    isb
-
+    // TM-2: 用户 ASID 与 tramp ASID 255 / 内核 ASID 0 隔离，切表无需全量失效.
     // 取回用户 x3/x4: 本核槽页经 tramp 表仍可达 (x3 尚为本核槽基址).
     ldr  x4, [x3, #8]
     ldr  x3, [x3, #16]
@@ -395,8 +398,8 @@ handle_el0_irq:
     str  x4, [x3, #16]                  // tramp_save1 ← 用户 x3
     msr  tpidrro_el0, xzr               // 清中转
 
-    mrs  x4, ttbr0_el1                  // 旧 TTBR0 = 用户页表
-    str  x4, [x3, #0]                   // 本核 user_ttbr0
+    mrs  x4, ttbr0_el1                  // 旧 TTBR0 = 用户页表（含 ASID）
+    str  x4, [x3, #0]                   // 本核 user_ttbr0（完整 TTBR0 值）
     adrp x4, {kpti_globals}
     add  x4, x4, #:lo12:{kpti_globals}
     ldr  x4, [x4, #16]                  // kernel_ttbr0 (空内核根)
@@ -413,9 +416,6 @@ handle_el0_irq:
     msr  ttbr1_el1, x4
     isb
 6:
-    tlbi vmalle1is
-    dsb  ish
-    isb
     ldr  x4, [x3, #8]                   // 取回用户 x4
     ldr  x3, [x3, #16]                  // 取回用户 x3
 
@@ -444,18 +444,25 @@ handle_el0_irq:
     str  x1, [sp, #(8 * 33)]
 
     // 第二步: TTBR0 精化为本进程 EL1 视图 (保留槽 index 1)
+    // TM-2: 同 handle_el0_sync，先剥离 user_ttbr0 的 ASID 再取别名读保留槽,
+    // 随后把同一 ASID 打包回视图根写 TTBR0，无需全量失效.
     mrs  x3, tpidr_el1
-    ldr  x2, [x3, #0]                   // 本核 user_ttbr0 (物理地址)
+    ldr  x2, [x3, #0]                   // 本核 user_ttbr0（PA | ASID）
+    lsr  x6, x2, #48
+    lsl  x6, x6, #48                    // x6 = 用户 ASID tag
+    movz x7, #0xF000
+    movk x7, #0xFFFF, lsl #16
+    movk x7, #0xFFFF, lsl #32           // x7 = 0x0000_FFFF_FFFF_F000
+    and  x2, x2, x7                     // x2 = 用户根 PA
     // 同 handle_el0_sync: 用户表页经高半区别名读取 (TTBR0 恒等面不再保证覆盖)
     movz x5, #0xFFFF, lsl #48
     add  x2, x2, x5
-    ldr  x4, [x2, #8]                   // 保留槽 = 本进程 EL1 视图根
+    ldr  x4, [x2, #8]                   // 保留槽 = 本进程 EL1 视图根 PA
     cbz  x4, 7f
+    and  x4, x4, x7
+    orr  x4, x4, x6                     // 视图根 | 同一用户 ASID
     dsb  ish
     msr  ttbr0_el1, x4
-    isb
-    tlbi vmalle1is
-    dsb  ish
     isb
 7:
 
@@ -490,9 +497,8 @@ kpti_enter_user_trampoline:
     msr  ttbr1_el1, x10
     isb
 8:
-    tlbi vmalle1is
-    dsb  ish
-    isb
+    // TM-2: 目标用户 ASID 与 tramp TTBR1 ASID 255 均已在进入/退出路径隔离,
+    // trampoline 切表无需全量 `tlbi vmalle1is`.
     // 恢复用户 x9/x10/x11 (切表前已暂存; 本核槽页经 tramp 表仍可达).
     // 顺序: x10/x11 先取, x9 最后覆盖基址.
     mrs  x9, tpidr_el1

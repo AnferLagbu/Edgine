@@ -1415,6 +1415,15 @@ impl UserProcManager {
         // 首次进入不继承任何寄存器值 (与 enter_user_asm 清零 rax 后 iretq 对齐).
         ctx.rax = 0;
         ctx.extra_regs = [0; 8];
+        // TM-2: aarch64 的 @136(fpu_pad) / @104(es) 需保存完整 TTBR0
+        // （页表 PA | ASID），与 enter_user/scheduler 激活后的值一致.
+        #[cfg(target_arch = "aarch64")]
+        {
+            ctx.fpu_pad = crate::privileged::mm::user_ttbr0_for_root(cr3);
+            if let Some(view) = crate::privileged::mm::view_ttbr0_for_root(cr3) {
+                ctx.es = view;
+            }
+        }
     }
 
     /// 切换到该进程的地址空间并进入 Ring 3 执行 (不返回)

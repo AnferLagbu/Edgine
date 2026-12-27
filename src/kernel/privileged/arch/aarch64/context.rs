@@ -90,9 +90,9 @@ context_switch_asm:
     // @128: SP_EL0 (用户栈指针), 供 EL0 进入路径恢复
     mrs  x2, sp_el0
     str  x2, [x0, #128]
-    // @136: 用户页表 (EL0 的 TTBR0). 异常入口汇编已把当前用户页表记录到
-    // **本核** KPTI 槽 (TPIDR_EL1 寻址, 偏移 0), 此处快照进 ctx, 供 EL0 进入
-    // 路径与 fork 子进程继承使用.
+    // @136: 用户页表 (EL0 的 TTBR0 完整值：根物理地址 | 每进程 ASID).
+    // 异常入口汇编已把当前用户页表记录到 **本核** KPTI 槽 (TPIDR_EL1 寻址,
+    // 偏移 0), 此处快照进 ctx, 供 EL0 进入路径与 fork 子进程继承使用.
     mrs  x2, tpidr_el1
     ldr  x2, [x2, #0]
     str  x2, [x0, #136]
@@ -179,8 +179,8 @@ context_switch_asm:
     //
     // - M != 0 (EL1): **内核续跑**. 本任务是"在内核里被换出"的 (schedule 调用点),
     //   恢复 x19-x30/sp 后直接 eret 回调用点之后继续执行. 必须先把 TTBR0 换回
-    //   本任务自己的 EL1 页表 (@104 = 保存时的 live TTBR0 = 本进程 EL1 视图根),
-    //   否则会用上一个任务的用户半区视图访问本任务的内核栈/镜像.
+    //   本任务自己的 EL1 页表 (@104 = 保存时的 live TTBR0 = 本进程 EL1 视图根
+    //   | ASID), 否则会用上一个任务的用户半区视图访问本任务的内核栈/镜像.
     // - M == 0 (EL0): **首次进入 EL0** (fork 子进程首次被调度). 目标地址是用户
     //   代码, 必须切到 (用户表 + tramp 表) 后才能 eret, 且切表代码只能在
     //   `.vectors` 高别名上执行 —— 故跳到 trampoline 而非就地 eret.
@@ -189,18 +189,19 @@ context_switch_asm:
     cbz  x3, .Lctx_enter_el0
 
     // ---- 内核续跑路径 ----
-    // 恢复 TTBR0 = 本任务 EL1 页表.
-    // SIMPLIFIED: 不比较新值与 live 值, 一律 tlbi vmalle1is 冲刷; 影响面 = 每次
-    // 同进程线程间切换多一次全表失效 (少量性能损失); 何时需扩展 = 若切换开销成为
-    // 瓶颈, 可按 (@104 != 当前 TTBR0) 条件跳过.
+    // 恢复 TTBR0 = 本任务 EL1 页表（视图根物理地址 | 每进程 ASID）.
+    // TM-2: 不同任务的 ASID 不同，切 TTBR0 无需全量失效（已登记根的 ASID 在
+    // 复用前由注册表做目标 ASID 失效）；仅当目标值与当前值不同才写寄存器，
+    // 同进程线程共享同一视图根时直接跳过写 TTBR0.
     ldr  x2, [x1, #104]
+    mrs  x3, ttbr0_el1
+    cmp  x2, x3
+    beq  .Lctx_ttbr0_ready
     dsb  ish
     msr  ttbr0_el1, x2
     isb
-    tlbi vmalle1is
-    dsb  ish
-    isb
-    // 刷新**本核** KPTI 槽 user_ttbr0 = 本任务的用户页表 (@136).
+.Lctx_ttbr0_ready:
+    // 刷新**本核** KPTI 槽 user_ttbr0 = 本任务的用户页表完整值 (@136, 含 ASID).
     // 必需: 被换出期间别的任务会把本核该槽改写成它们自己的用户表, 而本任务
     // 续跑后必经 `el0_return` (它读该槽切 TTBR0 回 EL0) ⇒ 不刷新会 eret 到
     // EL0 时用错页表.

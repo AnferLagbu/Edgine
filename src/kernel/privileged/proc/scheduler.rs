@@ -2181,6 +2181,52 @@ impl Scheduler {
         let _ = (user_cr3, next_kernel_stack);
     }
 
+    /// TM-2: aarch64 切换前刷新目标上下文的 TTBR0 视图根与 ASID 活跃标记.
+    ///
+    /// 内核线程 / idle（`cr3==0` 或 `is_kernel()`）清除本核活跃根；用户进程
+    /// 注册/复用 ASID 并把 `@136=root|ASID`、`@104=EL1 视图根|ASID` 写入目标
+    /// 上下文，随后 `context_switch_asm` 只按需写 TTBR0，不再全量刷 TLB.
+    ///
+    /// # Safety
+    ///
+    /// `next_ptr`/`next_ctx` 必须指向 `PROCESS_TABLE` 中活动 `Process` 的上下文，
+    /// 且调用方处于中断关闭的调度临界区（本函数仅写目标上下文，不构造别名）.
+    #[cfg(target_arch = "aarch64")]
+    unsafe fn prepare_aarch64_switch(
+        next_ptr: Option<*mut Process>,
+        next_ctx: *mut ProcessContext,
+    ) {
+        let Some(np) = next_ptr else {
+            return;
+        };
+        // SAFETY: np 来自 `Option::Some` 解包，其来源为 `schedule` 从
+        // `PROCESS_TABLE.get(next)` 取出的活动条目；此刻处于关中断的调度临界区，
+        // 该条目在切换完成前不会被并发回收，读其 `cr3` 不会悬垂.
+        let p = unsafe { &*np };
+        let root = p.cr3.load(Ordering::Acquire);
+        if p.is_kernel() || root == 0 {
+            crate::privileged::mm::asid_aarch64::clear_current_cpu_active();
+            return;
+        }
+        if let Some(ttbr0) = crate::privileged::mm::asid_aarch64::activate_current_cpu(root) {
+            // SAFETY: next_ctx 指向同一个 `Process` 条目内的 `ProcessContext`
+            // 字段（与上面的 `next_ptr` 同源），调度临界区关中断，当前核独占
+            // 写该上下文槽位，不存在并发读写或释放.
+            unsafe {
+                (*next_ctx).fpu_pad = ttbr0;
+            }
+            if let Some(view) = crate::privileged::mm::view_ttbr0_for_root(root) {
+                // SAFETY: 同一个 `next_ctx` 指向的活动 `ProcessContext`，关中断
+                // 临界区内当前核独占写入 `es` 槽，无并发访问.
+                unsafe {
+                    (*next_ctx).es = view;
+                }
+            }
+        } else {
+            crate::klog_error!("[ASID] scheduler 激活用户根失败 root=0x{:x}", root);
+        }
+    }
+
     /// 上下文切换收尾: 切到 `next`, 或在本核无可保存 prev 时单向切换保活.
     fn context_switch_tail(
         per_cpu: &'static PerCpuSched,
@@ -2241,7 +2287,10 @@ impl Scheduler {
             // 单核 + cli 排他, 详见 get_mut_unchecked 文档.
             unsafe {
                 let prev_ctx = core::ptr::addr_of_mut!(*((&mut *prev_ctx_ptr).get_mut_unchecked()));
-                let next_ctx = core::ptr::addr_of!(*((&mut *next_ctx_ptr).get_mut_unchecked()));
+                let next_ctx = core::ptr::addr_of_mut!(*((&mut *next_ctx_ptr).get_mut_unchecked()));
+                // TM-2: aarch64 在切换前激活目标 ASID 并刷新目标上下文 TTBR0 视图.
+                #[cfg(target_arch = "aarch64")]
+                Self::prepare_aarch64_switch(next_ptr, next_ctx);
                 // Phase 2 取证: 用户上下文若 cs=0x23 但 rip/rsp 不在用户区
                 // (典型 RIP=0x3), 在切过去之前 fail-closed, 避免 iretq 后在
                 // ring0 触发 #UD 并把进程表锁留成死锁.
@@ -2307,7 +2356,10 @@ impl Scheduler {
         // prev 寄存器, 内容不会被读回; `addr_of!` / `addr_of_mut!` 只取地址不构造
         // 引用。`context_switch` 保存旧上下文后切入 next, 不返回本块之后。
         unsafe {
-            let next_ctx = core::ptr::addr_of!(*((&mut *next_ctx_ptr).get_mut_unchecked()));
+            let next_ctx = core::ptr::addr_of_mut!(*((&mut *next_ctx_ptr).get_mut_unchecked()));
+            // TM-2: 单向切换同样可能切到用户进程，需刷新 ASID/视图上下文.
+            #[cfg(target_arch = "aarch64")]
+            Self::prepare_aarch64_switch(next_ptr, next_ctx);
             #[cfg(target_arch = "x86_64")]
             {
                 crate::privileged::idt::forensic::record_switch_target(u64::from(next));

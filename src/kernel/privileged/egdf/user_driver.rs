@@ -477,7 +477,7 @@ pub fn devtree_unbind_user_device(
             #[cfg(target_arch = "x86_64")]
             get_vmm().unmap_page_in_table(cr3, page_virt);
             #[cfg(target_arch = "aarch64")]
-            crate::privileged::mm::vmm::Aarch64Vmm::unmap_page_in_table(cr3, page_virt);
+            crate::privileged::mm::get_vmm().unmap_page_in_table(cr3, page_virt);
         }
 
         mm.remove_range(
@@ -570,7 +570,7 @@ pub fn devtree_map_user_device(
             #[cfg(target_arch = "x86_64")]
             get_vmm().unmap_page_in_table(cr3, unmap_virt);
             #[cfg(target_arch = "aarch64")]
-            crate::privileged::mm::vmm::Aarch64Vmm::unmap_page_in_table(cr3, unmap_virt);
+            crate::privileged::mm::get_vmm().unmap_page_in_table(cr3, unmap_virt);
         }
         process_dec_ref(pid);
         return Err(UserDriverError::new(ERR_OOM));
@@ -659,7 +659,7 @@ pub fn devtree_unmap_user_device(
         #[cfg(target_arch = "x86_64")]
         get_vmm().unmap_page_in_table(cr3, page_virt);
         #[cfg(target_arch = "aarch64")]
-        crate::privileged::mm::vmm::Aarch64Vmm::unmap_page_in_table(cr3, page_virt);
+        crate::privileged::mm::get_vmm().unmap_page_in_table(cr3, page_virt);
     }
 
     mm.remove_range(

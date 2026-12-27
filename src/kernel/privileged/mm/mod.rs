@@ -157,7 +157,11 @@ pub fn read_kernel_root_asm() -> u64 {
     }
 }
 
-/// 读取中断入口保存的用户态页表根 (x86_64 CR3 / aarch64 TTBR0).
+/// 读取中断入口保存的用户态页表根物理地址 (x86_64 CR3 / aarch64 真用户根).
+///
+/// aarch64 的 KPTI 槽保存完整 `TTBR0_EL1`（含 ASID tag），本函数返回前剥离
+/// tag，保持调用方"返回值是 L0 页表物理地址"的既有契约（[`Vmm`] 遍历与
+/// `destroy_page_table` 均按裸物理地址消费）。
 #[must_use]
 pub fn read_user_cr3_asm() -> u64 {
     // 符号桩化 (host-test): host 无 isr.asm 产物且不执行中断上下文读取,
@@ -178,7 +182,7 @@ pub fn read_user_cr3_asm() -> u64 {
         // 与改造前的取值一致, 不新增失效模式。
         let user_ttbr0 = kpti::kpti_get_user_ttbr0();
         if user_ttbr0 != 0 {
-            user_ttbr0
+            asid_aarch64::strip_ttbr_address(user_ttbr0)
         } else {
             vmm::get_current_pml4()
         }
@@ -209,6 +213,11 @@ pub mod vmm;
 #[cfg(target_arch = "aarch64")]
 #[path = "vmm_aarch64.rs"]
 pub mod vmm;
+
+/// aarch64 用户地址空间 ASID 注册表与作用域 TLB 失效（TM-2）.
+#[cfg(target_arch = "aarch64")]
+#[path = "asid_aarch64.rs"]
+pub(crate) mod asid_aarch64;
 
 /// 架构无关的 VMM 类型别名 (x86_64 为 `VirtualMemoryManager`, aarch64 为 `Aarch64Vmm`).
 ///

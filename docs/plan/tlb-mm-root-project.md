@@ -33,7 +33,7 @@
        需要独立 `dup_mm` 语义（见 [unimplemented-unwired-register.md](./unimplemented-unwired-register.md) MM-02）。
   - 方案：本册作为统一台账，按 TM-0..TM-5 分阶段推进；每个阶段独立验收，不改写
     `docs/explain/` 中的内核机制边界。
-  - 状态：[X]（已登记；TM-1 已闭，其余阶段待开工）
+  - 状态：[X]（已登记；TM-1、TM-2 已闭，其余阶段待开工）
 - **非缺陷边界：simpledrm 无 vblank**
   - 描述：simpledrm 固定模式后端没有扫描时序中断，`WAIT_VBLANK` 返回 `-EINVAL`
     是诚实能力上报，不是待修缺陷。
@@ -61,7 +61,7 @@
   - 方案：根页表与 ASID 表由 VMM 统一管理，`fork` COW 新根分配独立 ASID，`destroy`
     回收；先采用 8-bit ASID 降低复杂度，硬件能力检测保留 16-bit 升级路径；所有失效
     必须覆盖目标 ASID 而非当前 ASID，跨进程 `munmap` 不能误刷无关 mm.
-  - 状态：[ ]
+  - 状态：[X]
 - **TM-3 按 mm 活跃核集合的定向 shootdown 与延迟释放代际**
   - 描述：将当前「向全部在线核发 IPI / 等待全部在线核追平」改为按 mm 的活跃 CPU
     集合定向通知与追平；未运行过目标 mm 的核不接收 IPI、不阻塞 `deferred_free` 归还。
@@ -135,7 +135,27 @@
   - 方案：ASID 分配表/回收/代际 rollover、TTBR0 携带 ASID、切换免全刷、范围与整 mm
     失效按目标 ASID 选择指令、ASID 复用前全局失效；测试覆盖多进程切换隔离、ASID
     回绕与跨进程拆除。
-  - 状态：[ ]
+  - 状态：[X]
+  - 详情：已落地 `privileged/mm/asid_aarch64.rs` ASID 注册表与 rollover（`ASID_OWNERS[256]`、
+    `ACTIVE_ROOTS/ACTIVE_ASIDS[MAX_CPUS]`、`GENERATION`、独立 `ASID_LOCK`，锁序
+    `VMM_LOCK`→`ASID_LOCK`；用户池 `1..=254`，`255` 保留给 KPTI trampoline TTBR1，内核/
+    空根 `ASID=0`；常量含 `ASID_SHIFT=48`、`ASID_TAG_MASK`、`TTBR_BADDR_MASK`、
+    `TRAMP_ASID`，16-bit 升级保留为改本模块并置 `TCR.AS=1`）。`TCR_EL1.A1=1` 使 TTBR1 用
+    自身 ASID、TTBR0 用 `TTBR0_EL1[55:48]`；`register_root` 同根幂等，空闲槽分配前
+    `flush_asid(asid)`，表满 `rollover_locked`（全局失效→清表→保留活跃根→递增代际），
+    `unregister_root` 对仍活跃根 fail-closed 保留槽位。作用域失效 `flush_asid` 用
+    `tlbi aside1is`、`flush_page_asid` 用 `tlbi vae1is`，未登记根退回 `vaae1is`/`vmalle1is`。
+    KPTI 每核槽保存完整 TTBR0（`PA|ASID`），`tramp_ttbr1` 保存 trampoline 根|ASID255，
+    `kernel_ttbr0` 为裸地址；异常入口/退出与 `context_switch_asm` 内核续跑路径删除无条件
+    `tlbi vmalle1is`，仅在 TTBR0 值变化时写 TTBR0；入口精化 EL1 视图先剥离 ASID 再按高别名
+    读视图根并回填同一 ASID。`prepare_aarch64_switch` 接线调度正常/单向两条切换路径，内核
+    线程/idle 清本核活跃根，用户进程激活本核 ASID 并写 `@136`/`@104`；syscall 保存与 fork
+    子上下文保存完整 TTBR0/视图根；`create_user_page_table`/`clone_user_page_table`/COW 子根
+    发布前登记 ASID（失败回滚页表树），COW 父表刷新按父 ASID 定向失效，`destroy_page_table`
+    先按根 ASID 失效再注销。新增 aarch64 内核测试 `mm::asid_aarch64::{allocation_isolation,
+    cow_child_independent,rollover_preserves_active}`，覆盖两根不同非零 ASID、TTBR0/EL1 视图
+    同 ASID、销毁一根不影响另一根并释放槽位、fork COW 子根独立及父销毁后子根保持、强制
+    rollover 保留活跃根并丢弃非活跃根后惰性重分配。
 - **TM-3：按 mm 活跃核集合的定向 shootdown**
   - 描述：消除对无关在线核的 IPI 与延迟释放等待。
   - 方案：per-mm `active_cpus` 位图、切换/迁移/CPU 上下线同步、定向 IPI 与按集合
@@ -161,8 +181,20 @@
   - 方案：记录门禁读数并在 [progress-active-tasks.md](./progress-active-tasks.md)
     回填；脚本注释同步说明范围失效后保留的收尾窗口仅为 QEMU 波动余量。
   - 状态：[X]（本轮收口读数回填于进度表顶部）
+- **TM-2 验收**
+  - 描述：双架构构建、宿主/内核宿主测试、双架构 rustdoc 全绿；aarch64 内核测试新增
+    ASID 三用例通过；双架构 QEMU 启动与 aarch64 GFX-5 子腿通过且无耗时回归；`audit full`
+    通过且无新增 `✗`。
+  - 方案：以实际门禁读数和 QEMU 日志回填；aarch64 kernel_test 中既有的
+    `mm::cow::private_file_mapping_keeps_pcache_on_cow`（按 x86 `PageFlags::WRITABLE`
+    位判 aarch64 原始 PTE）与 `Proc::fork_cow_failure_rolls_back` OOM 属基线问题，单独
+    登记不作为 TM-2 放行依据。
+  - 状态：[X]（读数见 [progress-active-tasks.md](./progress-active-tasks.md) 顶部）
 
 ### 变更记录
 
 - TM-0/TM-1：立项并落地双架构范围 unmap/mprotect、范围 TLB 失效与延迟释放批次，
   修复 aarch64 3 MiB×2 dumb 映射慢清理；TM-2..TM-5 已登记待后续批次。
+- TM-2：落地 aarch64 8-bit ASID 分配/回收/代际 rollover、TTBR0 ASID 携带与
+  `TCR_EL1.A1`、KPTI/上下文切换去无条件全刷、作用域 ASID TLBI 与 COW 子根独立 ASID；
+  新增 ASID 三内核用例并通过门禁与 QEMU 回归。

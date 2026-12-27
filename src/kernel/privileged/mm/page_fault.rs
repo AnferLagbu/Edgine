@@ -731,7 +731,7 @@ fn handle_stack_expansion(mm: &MmStruct, addr: usize, user_cr3: u64) -> PfResult
         #[cfg(target_arch = "x86_64")]
         vmm::get_vmm().unmap_page_in_table(user_cr3, VirtAddr(page_aligned as u64));
         #[cfg(target_arch = "aarch64")]
-        vmm::Aarch64Vmm::unmap_page_in_table(user_cr3, VirtAddr(page_aligned as u64));
+        vmm::get_vmm().unmap_page_in_table(user_cr3, VirtAddr(page_aligned as u64));
         return PfResult::Oom;
     }
 

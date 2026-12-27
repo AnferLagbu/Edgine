@@ -134,7 +134,7 @@ impl VmSpace {
         #[cfg(target_arch = "x86_64")]
         get_vmm().unmap_page_in_table(self.pt_root.as_u64(), vaddr);
         #[cfg(target_arch = "aarch64")]
-        crate::privileged::mm::vmm::Aarch64Vmm::unmap_page_in_table(self.pt_root.as_u64(), vaddr);
+        get_vmm().unmap_page_in_table(self.pt_root.as_u64(), vaddr);
 
         Ok(())
     }

@@ -1026,7 +1026,7 @@ pub fn proc_save_user_regs(pid: Pid, f: &crate::privileged::idt::InterruptFrame)
 /// # 字段语义 (aarch64, 见 `arch/aarch64/context.rs` 头注释)
 /// - `@0..72`   ← x19..x28      - `@80` ← x29 (FP)      - `@88` ← x30 (LR)
 /// - `@112` ← `SPSR_EL1` (EL0 状态)  - `@120` ← `ELR_EL1` (用户返回 PC)
-/// - `@128` ← `SP_EL0` (用户栈指针)  - `@136` ← 用户页表 (EL0 的 TTBR0)
+/// - `@128` ← `SP_EL0` (用户栈指针)  - `@136` ← 用户页表完整 TTBR0 (PA | ASID)
 /// - `extra_regs[@672..728]` ← x0..x7  - `extra_regs_x8[@736..824]` ← x8..x18
 ///
 /// **不写** `@96` (`SP_EL1`) 与 `@104` (EL1 侧 TTBR0): 二者由调度切换保存侧维护,
@@ -1056,8 +1056,9 @@ pub fn proc_save_user_regs_aarch64(
         ctx.fs = f.spsr;
         ctx.gs = f.elr;
         ctx.ss = f.sp;
-        // 用户页表 (本进程页表的权威来源); @136 复用 fpu_pad 槽位.
-        ctx.fpu_pad = p.cr3.load(Ordering::SeqCst);
+        // 用户页表完整值（根 PA | ASID；本进程页表的权威来源）; @136 复用
+        // fpu_pad 槽位. TM-2 起 TTBR0 必须携带 ASID，不能只存裸根地址.
+        ctx.fpu_pad = crate::privileged::mm::user_ttbr0_for_root(p.cr3.load(Ordering::SeqCst));
         ctx.extra_regs[0] = f.x0;
         ctx.extra_regs[1] = f.x1;
         ctx.extra_regs[2] = f.x2;
@@ -1305,13 +1306,14 @@ fn init_fork_child_context(parent_pid: Pid, child: &Process, child_cr3: u64, chi
         {
             // KPTI-17: 子进程首次被调度时必须能正确进入 EL0 (恢复侧按 SPSR.M == 0
             // 走 EL0 路径), 故预置:
-            //   `fpu_pad`(@136) = 子进程用户页表 (EL0 的 TTBR0)
-            //   `es`(@104)       = 子进程 EL1 视图根 (EL1 侧 TTBR0)
+            //   `fpu_pad`(@136) = 子进程用户页表完整 TTBR0 (PA | 子进程独立 ASID)
+            //   `es`(@104)       = 子进程 EL1 视图根 | 同一子进程 ASID
             //   `ds`(@96)        = 子内核栈顶 (SP_EL1: 首次陷入 EL1 时压帧的落点;
             //                      沿用父进程的值会写进父进程的栈页)
             //   `extra_regs[0]`  = x0 = 0 (fork 返回值; 恢复侧 EL0 路径恢复 x0-x7)
-            child_ctx.fpu_pad = child_cr3;
-            child_ctx.es = child_el1_view;
+            child_ctx.fpu_pad = crate::privileged::mm::user_ttbr0_for_root(child_cr3);
+            child_ctx.es =
+                crate::privileged::mm::view_ttbr0_for_root(child_cr3).unwrap_or(child_el1_view);
             child_ctx.ds = child.kernel_stack.load(Ordering::SeqCst) & !0xF;
             child_ctx.extra_regs[0] = 0;
             // `fs`(@112) = 父进程 SVC 入口快照的 EL0 状态 (0x340, 由

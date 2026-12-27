@@ -1624,6 +1624,214 @@ fn test_range_protect_spans_2mb_boundary() -> TestResult {
     TestResult::Pass
 }
 
+/// 非 aarch64 / host-test: ASID 注册表只存在于 aarch64 裸机页表路径.
+#[cfg(any(not(target_arch = "aarch64"), feature = "host-test"))]
+fn test_asid_allocation_isolation() -> TestResult {
+    TestResult::Skip("TM-2 ASID 用例仅 aarch64 裸机内核测试运行")
+}
+
+/// 两用户根各自获得不同非零 ASID；TTBR0/视图根共享同一 ASID；销毁释放槽位.
+///
+/// **判别力**: 若 create/clone 漏登记 ASID 或 destroy 漏注销，则两根本身
+/// 出现 ASID 0/重复，或销毁一根误伤另一根的 ASID/视图，或释放槽位失败.
+#[cfg(all(target_arch = "aarch64", not(feature = "host-test")))]
+fn test_asid_allocation_isolation() -> TestResult {
+    use crate::privileged::mm::asid_aarch64::{asid_for_root, strip_ttbr_address};
+    use crate::privileged::mm::mechanism::{vmm_create_user_page_table, vmm_destroy_page_table};
+    use crate::privileged::mm::{user_ttbr0_for_root, view_ttbr0_for_root};
+
+    let r1 = vmm_create_user_page_table();
+    if r1 == 0 {
+        return TestResult::Fail("create r1 failed");
+    }
+    let r2 = vmm_create_user_page_table();
+    if r2 == 0 {
+        vmm_destroy_page_table(r1);
+        return TestResult::Fail("create r2 failed");
+    }
+    let Some(a1) = asid_for_root(r1) else {
+        vmm_destroy_page_table(r2);
+        vmm_destroy_page_table(r1);
+        return TestResult::Fail("r1 未登记 ASID");
+    };
+    let Some(a2) = asid_for_root(r2) else {
+        vmm_destroy_page_table(r2);
+        vmm_destroy_page_table(r1);
+        return TestResult::Fail("r2 未登记 ASID");
+    };
+    let ttbr1 = user_ttbr0_for_root(r1);
+    let view1 = view_ttbr0_for_root(r1);
+
+    vmm_destroy_page_table(r2);
+    let r2_gone = asid_for_root(r2).is_none();
+    let r1_kept = asid_for_root(r1) == Some(a1);
+    let ttbr1_kept = user_ttbr0_for_root(r1) == ttbr1;
+    let view1_kept = view_ttbr0_for_root(r1) == view1;
+    vmm_destroy_page_table(r1);
+    let r1_gone = asid_for_root(r1).is_none();
+
+    check!(a1 != 0 && a1 != 255, "r1 ASID 必须在 1..=254 池内");
+    check!(a2 != 0 && a2 != 255, "r2 ASID 必须在 1..=254 池内");
+    check!(a1 != a2, "两个独立用户根必须获得不同 ASID");
+    check!(
+        strip_ttbr_address(ttbr1) == r1 && (ttbr1 >> 48) == u64::from(a1),
+        "用户 TTBR0 必须为 根 PA | r1 ASID"
+    );
+    match view1 {
+        Some(v) => {
+            check!(
+                strip_ttbr_address(v) != 0 && (v >> 48) == u64::from(a1),
+                "EL1 视图根必须携带与用户根同一 ASID"
+            );
+        }
+        None => return TestResult::Fail("r1 缺少 EL1 视图根保留槽"),
+    }
+    check!(r2_gone, "销毁 r2 必须注销其 ASID 槽");
+    check!(
+        r1_kept && ttbr1_kept && view1_kept,
+        "销毁 r2 不得影响 r1 的 ASID/视图"
+    );
+    check!(r1_gone, "销毁 r1 必须注销其 ASID 槽");
+    TestResult::Pass
+}
+
+/// 非 aarch64 / host-test: ASID 注册表只存在于 aarch64 裸机页表路径.
+#[cfg(any(not(target_arch = "aarch64"), feature = "host-test"))]
+fn test_asid_cow_child_independent() -> TestResult {
+    TestResult::Skip("TM-2 ASID fork 用例仅 aarch64 裸机内核测试运行")
+}
+
+/// fork COW 子根必须独立登记 ASID（不与父根共享），销毁父根不误伤子根.
+///
+/// **判别力**: 若 COW 克隆漏登记子根，子进程无 ASID 会与父/内核共享 tag；
+/// 若注销/销毁按父根错删，子根在父退出后 ASID/视图会丢失.
+#[cfg(all(target_arch = "aarch64", not(feature = "host-test")))]
+fn test_asid_cow_child_independent() -> TestResult {
+    use crate::privileged::mm::asid_aarch64::{asid_for_root, strip_ttbr_address};
+    use crate::privileged::mm::cow::clone_user_page_table_cow_with_shared;
+    use crate::privileged::mm::mechanism::{vmm_create_user_page_table, vmm_destroy_page_table};
+    use crate::privileged::mm::{user_ttbr0_for_root, view_ttbr0_for_root};
+
+    let parent = vmm_create_user_page_table();
+    if parent == 0 {
+        return TestResult::Fail("create parent failed");
+    }
+    let Some(child) = clone_user_page_table_cow_with_shared(parent, &[]) else {
+        vmm_destroy_page_table(parent);
+        return TestResult::Fail("COW clone child failed");
+    };
+    // 生产 fork 在 COW 克隆后单独建立子进程 EL1 视图（proc_ops 的 fork 路径）;
+    // 测试按同一顺序接线，验证视图根保留槽与子根 ASID 一致性.
+    let Some(child_el1_root) = crate::privileged::mm::vmm_build_el1_view(child) else {
+        vmm_destroy_page_table(child);
+        vmm_destroy_page_table(parent);
+        return TestResult::Fail("子根 EL1 视图建立失败");
+    };
+    let pa = asid_for_root(parent);
+    let ca = asid_for_root(child);
+    let child_ttbr = user_ttbr0_for_root(child);
+    let child_view = view_ttbr0_for_root(child);
+
+    vmm_destroy_page_table(parent);
+    let parent_gone = asid_for_root(parent).is_none();
+    let child_kept = asid_for_root(child) == ca;
+    let child_ttbr_kept = user_ttbr0_for_root(child) == child_ttbr;
+    let child_view_kept = view_ttbr0_for_root(child) == child_view;
+    vmm_destroy_page_table(child);
+    let child_gone = asid_for_root(child).is_none();
+
+    let (Some(pa), Some(ca)) = (pa, ca) else {
+        return TestResult::Fail("父/子根必须均登记 ASID");
+    };
+    check!(pa != ca, "COW 子根必须拥有独立 ASID");
+    check!(
+        strip_ttbr_address(child_ttbr) == child && (child_ttbr >> 48) == u64::from(ca),
+        "子根用户 TTBR0 必须为 子根 PA | 子根 ASID"
+    );
+    match child_view {
+        Some(v) => check!(
+            strip_ttbr_address(v) == child_el1_root && (v >> 48) == u64::from(ca),
+            "子根 EL1 视图根必须携带子根 PA 与同一 ASID"
+        ),
+        None => return TestResult::Fail("子根缺少 EL1 视图根保留槽"),
+    }
+    check!(parent_gone, "销毁父根必须注销父 ASID");
+    check!(
+        child_kept && child_ttbr_kept && child_view_kept,
+        "父销毁后子根 ASID/视图必须保持不变"
+    );
+    check!(child_gone, "销毁子根必须注销子 ASID");
+    TestResult::Pass
+}
+
+/// 非 aarch64 / host-test: ASID 注册表只存在于 aarch64 裸机页表路径.
+#[cfg(any(not(target_arch = "aarch64"), feature = "host-test"))]
+fn test_asid_rollover_preserves_active() -> TestResult {
+    TestResult::Skip("TM-2 ASID rollover 用例仅 aarch64 裸机内核测试运行")
+}
+
+/// 代际 rollover: 活跃根保留原 ASID，非活跃根被丢弃后可经激活惰性重分配.
+///
+/// **判别力**: 若 rollover 未保留 ACTIVE_ROOTS，正在运行的根会在下一次 TLB
+/// 命中时落到已分配给他人的 ASID; 若未清空旧根，非活跃根会残留映射.
+#[cfg(all(target_arch = "aarch64", not(feature = "host-test")))]
+fn test_asid_rollover_preserves_active() -> TestResult {
+    use crate::privileged::mm::asid_aarch64::{
+        activate_root_for_cpu, asid_for_root, clear_cpu_active, strip_ttbr_address,
+        test_force_rollover, test_generation, test_last_cpu_slot,
+    };
+    use crate::privileged::mm::mechanism::{vmm_create_user_page_table, vmm_destroy_page_table};
+
+    let slot = test_last_cpu_slot();
+    let r1 = vmm_create_user_page_table();
+    if r1 == 0 {
+        return TestResult::Fail("create r1 failed");
+    }
+    let r2 = vmm_create_user_page_table();
+    if r2 == 0 {
+        vmm_destroy_page_table(r1);
+        return TestResult::Fail("create r2 failed");
+    }
+    let Some(a1) = asid_for_root(r1) else {
+        vmm_destroy_page_table(r2);
+        vmm_destroy_page_table(r1);
+        return TestResult::Fail("r1 未登记 ASID");
+    };
+    let Some(act1) = activate_root_for_cpu(slot, r1) else {
+        vmm_destroy_page_table(r2);
+        vmm_destroy_page_table(r1);
+        return TestResult::Fail("激活 r1 失败");
+    };
+    let active_pack_ok = strip_ttbr_address(act1) == r1 && (act1 >> 48) == u64::from(a1);
+
+    let gen0 = test_generation();
+    let gen1 = test_force_rollover();
+    let kept_active = asid_for_root(r1) == Some(a1);
+    let dropped_inactive = asid_for_root(r2).is_none();
+
+    let reactivated = activate_root_for_cpu(slot, r2);
+    let react_ok = match reactivated {
+        Some(ttbr) => match asid_for_root(r2) {
+            Some(actual) => strip_ttbr_address(ttbr) == r2 && (ttbr >> 48) == u64::from(actual),
+            None => false,
+        },
+        None => false,
+    };
+
+    clear_cpu_active(slot);
+    vmm_destroy_page_table(r2);
+    vmm_destroy_page_table(r1);
+    let cleaned = asid_for_root(r1).is_none() && asid_for_root(r2).is_none();
+
+    check!(active_pack_ok, "激活返回值必须为 r1 PA | ASID");
+    check!(gen1 > gen0, "rollover 必须递增代际号");
+    check!(kept_active, "rollover 必须保留活跃根的 ASID");
+    check!(dropped_inactive, "rollover 必须丢弃非活跃根的 ASID 映射");
+    check!(react_ok, "非活跃根激活时必须惰性重分配 ASID 并打包 TTBR0");
+    check!(cleaned, "测试清理必须释放两根 ASID 槽");
+    TestResult::Pass
+}
+
 // ============================================================
 // 帧句柄语义: Clone/Drop 与 PMM 持有计数配对 (docs/plan/archive/cr3-lifetime-ownership.md §8.3)
 // ============================================================
@@ -3330,6 +3538,11 @@ pub fn register_mm_tests() {
             "mprotect_targets_user_table": test_mprotect_targets_user_table,
             "range_unmap_spans_2mb_boundary": test_range_unmap_spans_2mb_boundary,
             "range_protect_spans_2mb_boundary": test_range_protect_spans_2mb_boundary,
+        },
+        "mm::asid_aarch64": {
+            "allocation_isolation": test_asid_allocation_isolation,
+            "cow_child_independent": test_asid_cow_child_independent,
+            "rollover_preserves_active": test_asid_rollover_preserves_active,
         },
         "mm::pcache": {
             "ref_count_matches_mapping_matrix": test_pcache_ref_count_matches_mapping_matrix,

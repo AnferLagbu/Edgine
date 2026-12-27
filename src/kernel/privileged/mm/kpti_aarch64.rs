@@ -61,13 +61,16 @@ use crate::privileged::mm::virt_to_phys;
 /// 1. trampoline 表以**页级最小化**映射本页, 使入口/出口汇编的
 ///    `adrp KPTI_GLOBALS` 在 tramp 表下可取数;
 /// 2. 汇编按固定字节偏移访问各字段, 布局由下方 `offset_of!` 静态断言锁定.
+///
+/// TM-2 起 `tramp_ttbr1` 保存**完整 `TTBR1_EL1` 值**（物理基址 | trampoline ASID
+/// 255），不是裸物理地址；`kernel_ttbr1` / `kernel_ttbr0` 使用内核 ASID 0.
 #[repr(C, align(4096))]
 pub struct KptiGlobals {
-    /// Trampoline `TTBR1_EL1` 物理地址 (EL0 运行期 TTBR1).
+    /// Trampoline `TTBR1_EL1` 完整值（物理地址 | ASID 255；EL0 运行期 TTBR1）.
     pub tramp_ttbr1: AtomicU64,
-    /// 完整内核 `TTBR1_EL1` 物理地址 (异常入口切回).
+    /// 完整内核 `TTBR1_EL1` 值（物理地址 | ASID 0；异常入口切回）.
     pub kernel_ttbr1: AtomicU64,
-    /// 内核恒等 `TTBR0_EL1` 物理地址 (异常入口切回).
+    /// 内核 `TTBR0_EL1` 值（空根 | ASID 0；异常入口切回）.
     pub kernel_ttbr0: AtomicU64,
     /// KPTI 是否已初始化 (0 = 未就绪, 1 = 就绪).
     pub ready: AtomicU64,
@@ -102,7 +105,7 @@ const _: () = assert!(core::mem::offset_of!(KptiGlobals, ready) == 24);
 ///   切表后内核上下文页不可达, 故须经 tramp 表映射的本槽中转.
 #[repr(C)]
 pub struct KptiCpuState {
-    /// 本核当前用户进程 `TTBR0_EL1` 物理地址.
+    /// 本核当前用户进程完整 `TTBR0_EL1` 值（用户根物理地址 | 每进程 ASID）.
     pub user_ttbr0: AtomicU64,
     /// 入口/出口暂存槽 0: 保住切换序列 clobber 掉的用户 `x4`.
     pub tramp_save0: AtomicU64,
@@ -174,19 +177,20 @@ pub fn kpti_is_active() -> bool {
     KPTI_GLOBALS.ready.load(Ordering::Acquire) != 0
 }
 
-/// 记录当前 CPU 的用户进程 TTBR0 物理地址 (由 `enter_user` 在进入 EL0 前调用).
+/// 记录当前 CPU 的用户进程完整 `TTBR0_EL1` 值（物理基址 | ASID；由 `enter_user`
+/// 与 `context_switch_asm` 在进入 EL0 前调用）.
 #[inline]
 pub fn kpti_set_user_ttbr0(ttbr0: u64) {
     kpti_cpu_state().user_ttbr0.store(ttbr0, Ordering::Release);
 }
 
-/// 读取本核当前用户进程的 TTBR0 物理地址 (未进入过用户态时为 0).
+/// 读取本核当前用户进程的完整 `TTBR0_EL1` 值（含 ASID；未进入过用户态时为 0）.
 ///
-/// 这是**真用户根表**, 与硬件 TTBR0 在异常上下文里不是一回事: `handle_el0_sync`
-/// 第三步把 TTBR0 精化为本进程 EL1 视图根 (其 L0 是用户 L0 槽位 1..255 的副本,
-/// 下级表共享), 视图槽位 0 与保留槽不镜像. 因此按视图根做的**新映射**只落在视图
-/// 侧、不回写用户表 ⇒ 双视图分叉; 缺页路径必须按本函数取到的用户根操作, 由
-/// `map_page_in_table` 的 `mirror_l0_slot_to_el1_view` 单向同步到视图.
+/// 这是**真用户根表 + ASID tag**，与硬件 TTBR0 在异常上下文里不是一回事:
+/// `handle_el0_sync` 第三步把 TTBR0 精化为本进程 EL1 视图根 (其 L0 是用户 L0
+/// 槽位 1..255 的副本, 下级表共享), 视图槽位 0 与保留槽不镜像. 因此按视图根做的
+/// **新映射**只落在视图侧、不回写用户表 ⇒ 双视图分叉; 缺页路径必须按本函数取到的
+/// 真用户根操作，并由 [`super::read_user_cr3_asm`] 剥离 ASID tag 后按裸物理地址消费.
 #[inline]
 #[must_use]
 pub fn kpti_get_user_ttbr0() -> u64 {
@@ -273,12 +277,14 @@ pub unsafe fn kpti_init(kernel_ttbr1: u64) {
         return;
     }
 
-    // 1. 读取当前 TTBR0_EL1 (mmu::init 建立的内核恒等表)
-    let kernel_ttbr0: u64;
+    // 1. 读取当前 TTBR0_EL1 (mmu::init 建立的内核空根；剥离可能的 ASID tag,
+    //    内核表统一以 ASID 0 使用)
+    let kernel_ttbr0_raw: u64;
     // SAFETY: mrs 只读系统寄存器, 无副作用.
     unsafe {
-        core::arch::asm!("mrs {}, ttbr0_el1", out(reg) kernel_ttbr0);
+        core::arch::asm!("mrs {}, ttbr0_el1", out(reg) kernel_ttbr0_raw);
     }
+    let kernel_ttbr0 = super::asid_aarch64::strip_ttbr_address(kernel_ttbr0_raw);
 
     // 2. 分配并清零 trampoline 4 级根表
     let tramp_l0_phys = pmm_alloc_page() as u64;
@@ -343,16 +349,21 @@ pub unsafe fn kpti_init(kernel_ttbr1: u64) {
     KPTI_GLOBALS
         .kernel_ttbr1
         .store(kernel_ttbr1, Ordering::Release);
+    // trampoline TTBR1 使用独立 ASID 255：与用户 ASID（1..=254）和内核 ASID 0
+    // 互不冲突，进入/退出 EL0 切 TTBR1 时无需全量刷新 TLB.
+    let tramp_ttbr1 =
+        super::asid_aarch64::pack_ttbr(tramp_l0_phys, super::asid_aarch64::TRAMP_ASID);
     KPTI_GLOBALS
         .tramp_ttbr1
-        .store(tramp_l0_phys, Ordering::Release);
+        .store(tramp_ttbr1, Ordering::Release);
     KPTI_GLOBALS.ready.store(1, Ordering::Release);
 
     // 5. 绑定**本核** (BSP) 的状态槽地址到 TPIDR_EL1 (AP 由 `ap_main` 各自绑定).
     kpti_bind_cpu(crate::privileged::smp::current_cpu_index());
 }
 
-/// KPTI 关闭时的占位: 返回 trampoline TTBR1, 未就绪时退回完整内核 TTBR1.
+/// KPTI 关闭时的占位: 返回 trampoline TTBR1 完整值（含 ASID 255），未就绪时
+/// 退回传入的完整内核 TTBR1 值（ASID 0）.
 #[inline]
 pub fn kpti_trampoline_ttbr1_or_kernel(kernel_ttbr1: u64) -> u64 {
     let t = KPTI_GLOBALS.tramp_ttbr1.load(Ordering::Acquire);

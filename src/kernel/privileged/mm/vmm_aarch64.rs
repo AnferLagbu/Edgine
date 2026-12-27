@@ -26,6 +26,8 @@ use crate::privileged::sync::{IrqSaveFlags, disable_interrupts, restore_interrup
 
 use crate::privileged::sync::OnceLock;
 
+use super::asid_aarch64;
+
 // ─── ARM 描述符常量 ────────────────────────────────────────
 
 /// 描述符类型
@@ -61,9 +63,10 @@ const PXN: u64 = 1 << 53; // EL1 不可执行
 /// 每级页表项数
 const TABLE_ENTRIES: usize = 512;
 
-/// 单次范围 TLB 失效的页数阈值: 超过该页数用一次 `tlbi vmalle1is` 全量广播,
-/// 避免大范围 unmap/mprotect 退化成逐页广播 TLBI (aarch64 上每条广播 + 屏障
-/// 在跨核场景代价显著). 小范围仍逐页 `tlbi vaae1is`, 不误伤其它地址的 TLB 项.
+/// 单次范围 TLB 失效的页数阈值: 超过该页数用一次按目标根的 ASID 广播
+/// `tlbi aside1is`（整 ASID），避免大范围 unmap/mprotect 退化成逐页 `tlbi vae1is`
+/// （aarch64 上每条广播 + 屏障在跨核场景代价显著）；小范围逐页 `vae1is` 不误伤
+/// 其它地址的 TLB 项；未登记 ASID 的根才退回 `vmalle1is`/`vaae1is`.
 const TLB_RANGE_FULL_FLUSH_THRESHOLD_PAGES: u64 = 32;
 
 /// 用户 L0 表的**保留槽**下标 (VA `0x0000_0080_0000_0000` = 512 GiB).
@@ -333,12 +336,14 @@ impl Aarch64Vmm {
         // 读取当前 TTBR1_EL1 (mmu.rs 建立的独立内核高半区根 `L0_TABLE`).
         // TTBR0 现在是空根 `L0_IDMAP`，不能再把它当 `kernel_l0` —— 内核
         // map_page/protect_page/build_el1_view 都必须以高半区根为锚.
-        let current_ttbr1: u64;
+        // TM-2 起剥离 ASID tag，`kernel_l0` 始终保存裸页表物理地址.
+        let current_ttbr1_raw: u64;
         // SAFETY: mrs ttbr1_el1 是系统寄存器读取指令，无副作用；
         // 声明 options(nomem, preserves_flags) 防止编译器重排。
         unsafe {
-            core::arch::asm!("mrs {}, ttbr1_el1", out(reg) current_ttbr1);
+            core::arch::asm!("mrs {}, ttbr1_el1", out(reg) current_ttbr1_raw);
         }
+        let current_ttbr1 = asid_aarch64::strip_ttbr_address(current_ttbr1_raw);
 
         // 存储内核高半区 L0 地址 (TTBR1 root, 用于高半区映射与 EL1 视图)
         let kernel_l0_ptr = (&raw const self.kernel_l0).cast_mut();
@@ -537,7 +542,7 @@ impl Aarch64Vmm {
                 let new_desc =
                     block_flags_to_descriptor(raw_flags, paddr, 1, 0x0000_FFFF_FFFF_F000);
                 ptr::write_volatile(l1.add(l1_idx), new_desc);
-                core::arch::asm!("dsb ishst", "tlbi vaae1is, {}", "dsb ish", "isb", in(reg) vaddr >> 12);
+                Self::flush_tlb_page_locked(self.kernel_l0, vaddr);
                 Self::release_lock(guard);
                 return;
             }
@@ -560,7 +565,7 @@ impl Aarch64Vmm {
                 let new_desc =
                     block_flags_to_descriptor(raw_flags, paddr, 2, 0x0000_FFFF_FFFF_F000);
                 ptr::write_volatile(l2.add(l2_idx), new_desc);
-                core::arch::asm!("dsb ishst", "tlbi vaae1is, {}", "dsb ish", "isb", in(reg) vaddr >> 12);
+                Self::flush_tlb_page_locked(self.kernel_l0, vaddr);
                 Self::release_lock(guard);
                 return;
             }
@@ -585,8 +590,8 @@ impl Aarch64Vmm {
             let paddr = l3_entry & 0x0000_FFFF_FFFF_F000;
             let new_desc = page_flags_to_descriptor(raw_flags, paddr);
             ptr::write_volatile(l3.add(l3_idx), new_desc);
-            core::arch::asm!("dsb ishst", "tlbi vaae1is, {}", "dsb ish", "isb", in(reg) vaddr >> 12);
         }
+        Self::flush_tlb_page_locked(self.kernel_l0, vaddr);
 
         Self::release_lock(guard);
     }
@@ -607,16 +612,17 @@ impl Aarch64Vmm {
         let guard = Self::acquire_lock();
         let page = virt.as_u64() & !(PAGE_SIZE - 1);
         if Self::protect_page_in_table_locked(root_paddr, page, new_flags.bits()) {
-            Self::flush_tlb_range_locked(page, page.saturating_add(PAGE_SIZE));
+            Self::flush_tlb_range_locked(root_paddr, page, page.saturating_add(PAGE_SIZE));
         }
         Self::release_lock(guard);
     }
 
     /// 批量修改指定页表中 `[start, end)` 范围的页面保护属性.
     ///
-    /// 整个区间只取一次 `VMM_LOCK` 并按 2 MiB 分片做范围 TLB 失效: 小范围逐页
-    /// `tlbi vaae1is` 且只做首尾一组屏障, 大范围单条 `tlbi vmalle1is`; 避免
-    /// 大 VMA `mprotect` 退化成逐页加锁 + 逐页广播失效.
+    /// 整个区间只取一次 `VMM_LOCK` 并按 2 MiB 分片做范围 TLB 失效: 小范围按目标
+    /// 根的 ASID 逐页 `tlbi vae1is`（未登记根退回 `tlbi vaae1is`）且只做首尾一组
+    /// 屏障；大范围按目标 ASID 单条 `tlbi aside1is`（未登记根退回 `vmalle1is`）,
+    /// 避免大 VMA `mprotect` 退化成逐页加锁 + 逐页广播失效且不误刷无关 mm.
     pub fn protect_range_in_table(
         root_paddr: u64,
         start: VirtAddr,
@@ -645,7 +651,7 @@ impl Aarch64Vmm {
                 va = va.saturating_add(PAGE_SIZE);
             }
             if touched {
-                Self::flush_tlb_range_locked(range_va, chunk_end);
+                Self::flush_tlb_range_locked(root_paddr, range_va, chunk_end);
             }
             range_va = chunk_end;
         }
@@ -782,11 +788,8 @@ impl Aarch64Vmm {
             old & 0b11 != 0
         };
 
-        // SAFETY: dsb ishst / tlbi vaae1is / dsb ish / isb 是 aarch64 标准
-        // TLB 失效序列；ARM 架构要求 tlbi vaae1is 的操作数是虚拟地址右移12位（页帧号）。
-        unsafe {
-            core::arch::asm!("dsb ishst", "tlbi vaae1is, {}", "dsb ish", "isb", in(reg) vaddr >> 12);
-        }
+        // 按 root_paddr 的 ASID 定向失效（未登记的内核/trampoline 根退回全 ASID）.
+        Self::flush_tlb_page_locked(root_paddr, vaddr);
 
         // 仅"替换/覆盖既有翻译"登记远程失效: 纯新建映射的 VA 此前无翻译, 远程核不可能
         // 缓存条目 (若一律登记, 每次新建映射都会广播一轮 IPI —— 过度失效). aarch64 的
@@ -823,7 +826,10 @@ impl Aarch64Vmm {
     }
 
     /// 在指定根页表中卸载单个虚拟页映射 (根地址为 0 时直接返回).
-    pub fn unmap_page_in_table(root_paddr: u64, virt: VirtAddr) {
+    ///
+    /// 与 x86_64 同名接口保持 `&self` 方法形态，调用方统一经 `get_vmm()` 使用.
+    pub fn unmap_page_in_table(&self, root_paddr: u64, virt: VirtAddr) {
+        debug_assert_ne!(self.kernel_l0, 0, "unmap_page_in_table: VMM 未初始化");
         let page = virt.as_u64() & !(PAGE_SIZE - 1);
         Self::unmap_range_in_table(
             root_paddr,
@@ -837,8 +843,8 @@ impl Aarch64Vmm {
     /// 整个区间只取一次 `VMM_LOCK`, 按 2 MiB 页表分片处理: 每片先在锁内清页表项
     /// 并暂存待释放帧, 完成该片的范围 TLB 失效后才把帧送入延迟释放链, 最后整段
     /// 只登记一次远程 shootdown. 这样 3 MiB 映射的 768 页拆除不再产生 768 次
-    /// 锁/广播 TLBI/远程 IPI, 而是每片一次范围失效 (大范围退化为单条
-    /// `tlbi vmalle1is`).
+    /// 锁/广播 TLBI/远程 IPI, 而是每片一次范围失效 (小范围按目标 ASID `vae1is`,
+    /// 大范围按目标 ASID `aside1is`; 未登记根退回 `vaae1is`/`vmalle1is`).
     pub fn unmap_range_in_table(root_paddr: u64, start: VirtAddr, end: VirtAddr) {
         if root_paddr == 0 || end.as_u64() <= start.as_u64() {
             return;
@@ -864,7 +870,7 @@ impl Aarch64Vmm {
                 va = va.saturating_add(PAGE_SIZE);
             }
             if chunk_touched {
-                Self::flush_tlb_range_locked(range_va, chunk_end);
+                Self::flush_tlb_range_locked(root_paddr, range_va, chunk_end);
                 batch.release_after_flush();
                 touched_any = true;
             }
@@ -880,28 +886,68 @@ impl Aarch64Vmm {
         Self::release_lock(guard);
     }
 
-    /// 对 `[start, end)` 执行范围 TLB 失效 (调用方已持 `VMM_LOCK`).
+    /// 对 `root_paddr` 的单页执行 TLB 失效 (调用方已持 `VMM_LOCK` 或处于单页路径).
     ///
-    /// 页数不超过阈值时逐页 `tlbi vaae1is` (All-ASID/Inner-Shareable, 覆盖当前
-    /// 固定 ASID=0 下的全部用户页表), 但只做一次 `dsb ishst` 前置与一次
-    /// `dsb ish; isb` 收尾; 超过阈值时改用单条 `tlbi vmalle1is` 全量广播.
-    /// 后者的代价是内核高半区 TLB 也会被顺带刷新, 但远优于上千次逐页广播.
-    fn flush_tlb_range_locked(start: u64, end: u64) {
+    /// 已登记的用户根使用目标 ASID 的 `tlbi vae1is`（不误刷其它进程 mm）；
+    /// 未登记的内核/trampoline/临时根退回 All-ASID `tlbi vaae1is`.
+    fn flush_tlb_page_locked(root_paddr: u64, vaddr: u64) {
+        if let Some(asid) = asid_aarch64::asid_for_root(root_paddr) {
+            asid_aarch64::flush_page_asid(asid, vaddr);
+            return;
+        }
+        // SAFETY: 标准 TLB 页失效序列；ARM 要求 tlbi vaae1is 操作数为 VA 右移 12 位.
+        unsafe {
+            core::arch::asm!(
+                "dsb ishst",
+                "tlbi vaae1is, {}",
+                "dsb ish",
+                "isb",
+                in(reg) vaddr >> 12,
+            );
+        }
+    }
+
+    /// 对 `root_paddr` 的 `[start, end)` 执行范围 TLB 失效 (调用方已持 `VMM_LOCK`).
+    ///
+    /// 页数不超过阈值时：已登记用户根逐页 `tlbi vae1is`（目标 ASID），未登记根
+    /// 逐页 `tlbi vaae1is`（All-ASID）；两者都只做一次 `dsb ishst` 前置与一次
+    /// `dsb ish; isb` 收尾. 超过阈值时：已登记用户根单条 `tlbi aside1is`
+    /// （只刷目标 ASID 的全地址），未登记根退回 `tlbi vmalle1is`.
+    fn flush_tlb_range_locked(root_paddr: u64, start: u64, end: u64) {
         let start = start & !(PAGE_SIZE - 1);
         let end = end.saturating_add(PAGE_SIZE - 1) & !(PAGE_SIZE - 1);
         if end <= start {
             return;
         }
+        let asid = asid_aarch64::asid_for_root(root_paddr);
         let pages = (end - start) / PAGE_SIZE;
         if pages > TLB_RANGE_FULL_FLUSH_THRESHOLD_PAGES {
-            // SAFETY: 标准全量 TLB 失效序列；`vmalle1is` 广播到 inner-shareable 域.
-            unsafe {
-                core::arch::asm!("dsb ishst", "tlbi vmalle1is", "dsb ish", "isb");
+            if let Some(asid) = asid {
+                asid_aarch64::flush_asid(asid);
+            } else {
+                // SAFETY: 未登记根（内核/临时表）沿用全量广播，覆盖其全部翻译.
+                unsafe {
+                    core::arch::asm!("dsb ishst", "tlbi vmalle1is", "dsb ish", "isb");
+                }
             }
             return;
         }
-        // SAFETY: 标准 TLB 范围失效序列；ARM 要求 tlbi 操作数为 VA 右移 12 位.
-        // 前置 dsb ishst 与循环外的 dsb ish/isb 只各做一次 (不逐页重复屏障).
+        if let Some(asid) = asid {
+            let asid_bits = (u64::from(asid) & 0xFF) << asid_aarch64::ASID_SHIFT;
+            // SAFETY: 标准 ASID 范围 TLB 失效序列；操作数 = ASID[63:48] | VA[43:0].
+            // 前置 dsb ishst 与循环外的 dsb ish/isb 只各做一次.
+            unsafe {
+                core::arch::asm!("dsb ishst");
+                let mut va = start;
+                while va < end {
+                    core::arch::asm!("tlbi vae1is, {}", in(reg) asid_bits | (va >> 12));
+                    va += PAGE_SIZE;
+                }
+                core::arch::asm!("dsb ish", "isb");
+            }
+            return;
+        }
+        // SAFETY: 未登记根（内核/临时表）沿用原 All-ASID 逐页范围失效序列.
         unsafe {
             core::arch::asm!("dsb ishst");
             let mut va = start;
@@ -1100,12 +1146,22 @@ impl Aarch64Vmm {
             core::arch::asm!("dsb ishst");
         }
 
+        // TM-2: 在根表发布前登记 ASID（可能触发代际 rollover 的全量失效）.
+        // 失败则整棵树尚未对外可见, 可立即按分配失败路径回滚.
+        if asid_aarch64::register_root(user_l0).is_none() {
+            Self::free_table(user_l2);
+            Self::free_table(user_l1);
+            Self::free_table(user_l0);
+            return None;
+        }
+
         // KPTI 方案 S3: 建立本进程的 EL1 视图 (用户半区 ∪ 内核恒等) 并登记进保留槽.
         // 失败即 fail-closed: 无 EL1 视图的用户进程无法从内核态返回 EL0 (入口/栈面).
         // D-2②/③ 与批次 8 后 `copy_*_user` / 窗口 API / 残余结构体助手均已走页表
         // 遍历 + 直射区别名, 不再依赖本视图做数据访问 — 但视图本身仍是 KPTI
         // 全切换模型的运行基础.
         if self.build_el1_view(user_l0).is_none() {
+            asid_aarch64::unregister_root(user_l0);
             Self::free_table(user_l2);
             Self::free_table(user_l1);
             Self::free_table(user_l0);
@@ -1269,9 +1325,30 @@ impl Aarch64Vmm {
         // 用户表中的用户空间地址, 已在 map_page_in_table 中保证项合法
     }
 
-    /// 切换用户页表: 写入 `TTBR0_EL1` 并执行全局 TLB 失效 (dsb/isb 屏障包裹).
+    /// 切换用户页表: 写入 `TTBR0_EL1`.
+    ///
+    /// 已登记用户根写入 `物理地址 | ASID` 且**不做全局全刷**（不同 ASID 的翻译
+    /// 互不冲突，ASID 复用前已由注册表做目标 ASID 全量失效）；未登记根（内核
+    /// 根/临时表）保持旧行为写裸地址并全量失效，避免破坏既有调用点语义.
     pub fn switch_page_table(ttbr0: u64) {
-        // SAFETY: `msr ttbr0_el1` 是系统寄存器写入, 仅把入参 L0 物理地址写入本核 TTBR0; 前后 `dsb ish`/`isb` 保证页表写与切换生效, `tlbi vmalle1is` 广播失效; 无内存解引用.
+        if ttbr0 == 0 {
+            return;
+        }
+        if let Some(asid) = asid_aarch64::asid_for_root(ttbr0) {
+            let value = asid_aarch64::pack_ttbr(ttbr0, asid);
+            // SAFETY: `msr ttbr0_el1` 仅写本核 TTBR0; 目标 ASID 已由注册表在
+            // 复用前失效，切换无需全量 tlbi；dsb/isb 保证页表写入与切换生效.
+            unsafe {
+                core::arch::asm!(
+                    "dsb ish",
+                    "msr ttbr0_el1, {}",
+                    "isb",
+                    in(reg) value,
+                );
+            }
+            return;
+        }
+        // SAFETY: 未登记根保持原全量失效路径（仅内核根/临时表调用）.
         unsafe {
             core::arch::asm!(
                 "dsb ish",
@@ -1448,11 +1525,8 @@ impl Aarch64Vmm {
             let l3_idx = l3_index(vaddr);
             let l3_ptr = l3.add(l3_idx);
             ptr::write_volatile(l3_ptr, raw_pte);
-
-            // TLB invalidate (与 unmap_page_in_table 一致)
-            // ARM 架构要求 tlbi vaae1is 的操作数是虚拟地址右移12位（页帧号）
-            core::arch::asm!("dsb ishst", "tlbi vaae1is, {}", "dsb ish", "isb", in(reg) vaddr >> 12);
         }
+        Self::flush_tlb_page_locked(root_paddr, vaddr);
 
         Self::release_lock(guard);
     }
@@ -1481,6 +1555,10 @@ impl Aarch64Vmm {
             }
         }
 
+        if asid_aarch64::register_root(child_paddr).is_none() {
+            Self::free_table(child_paddr);
+            return None;
+        }
         Some(child_paddr)
     }
 
@@ -1498,11 +1576,15 @@ impl Aarch64Vmm {
         // `VMM_LOCK` 串行化页表改动, 并保证帧入批次链的"锁内单写者"前提.
         let guard = Self::acquire_lock();
 
-        // 释放前先做一次系统级失效: 本函数会归还用户数据帧与各级页表帧,
-        // 必须确保所有核已停止用该页表 (复用 switch_page_table 的广播形态).
-        // SAFETY: 标准系统级 TLB 失效序列, 不触及任何 Rust 内存.
-        unsafe {
-            core::arch::asm!("dsb ishst", "tlbi vmalle1is", "dsb ish", "isb");
+        // 释放前先失效本地址空间的全部 TLB 项：已登记用户根只刷目标 ASID
+        // (`aside1is`)，不误伤其它进程；未登记根保持原全局失效兜底.
+        if let Some(asid) = asid_aarch64::asid_for_root(root_paddr) {
+            asid_aarch64::flush_asid(asid);
+        } else {
+            // SAFETY: 未登记根（内核/临时表）的标准系统级 TLB 失效序列.
+            unsafe {
+                core::arch::asm!("dsb ishst", "tlbi vmalle1is", "dsb ish", "isb");
+            }
         }
 
         // SAFETY: phys_to_virt converts root_paddr to kernel VA
@@ -1529,8 +1611,11 @@ impl Aarch64Vmm {
         Self::destroy_el1_view(root_paddr);
 
         Self::free_table_locked(root_paddr);
+        // TM-2: 页表已从 TLB 失效且即将延迟归还，注销 ASID 槽；若仍被某核标记
+        // 为活跃，注册表 fail-closed 保留槽位并告警（不得立即复给新根）.
+        asid_aarch64::unregister_root(root_paddr);
 
-        // 拆除地址空间页表即移除映射, 且上述帧/页表页已进入延迟释放队列: 若在线他核
+        // 拆除地址空间页表即移除映射, 且上述帧/页表帧已进入延迟释放队列: 若在线他核
         // 仍持有经陈旧映射缓存的 TLB 项, 页被重分配后他核可能访问到他人占用的物理页.
         // 故必须登记"需远程失效", 由 release_lock 出临界区后先发布新代 + 定向 IPI,
         // 待全部在线核追平该代 (即均已彻底失效 TLB) 后再真正释放这些帧.
@@ -1644,10 +1729,40 @@ pub fn get_current_pml4() -> u64 {
     unsafe {
         core::arch::asm!("mrs {}, TTBR0_EL1", out(reg) ttbr0);
     }
-    if ttbr0 != 0 {
-        ttbr0
+    // TM-2: TTBR0 高位携带 ASID tag，调用方要求裸页表物理地址，必须剥离.
+    let root = asid_aarch64::strip_ttbr_address(ttbr0);
+    if root != 0 { root } else { get_vmm().kernel_l0 }
+}
+
+/// 返回用户页表根对应的完整 `TTBR0_EL1` 值（物理地址 | ASID）.
+///
+/// 已登记根返回带 ASID 的值；未登记根（内核根/临时表/root=0）原样返回裸地址，
+/// 供进程上下文保存与首次进入路径使用.
+#[must_use]
+pub fn user_ttbr0_for_root(root: u64) -> u64 {
+    if root == 0 {
+        return 0;
+    }
+    asid_aarch64::asid_for_root(root).map_or(root, |asid| asid_aarch64::pack_ttbr(root, asid))
+}
+
+/// 返回用户页表根配套的 **EL1 视图**完整 `TTBR0_EL1` 值（视图根物理地址 | 用户根 ASID）.
+///
+/// 用户根未登记 ASID 或尚未建立 EL1 视图（保留槽为 0）时返回 `None`.
+#[must_use]
+pub fn view_ttbr0_for_root(root: u64) -> Option<u64> {
+    let asid = asid_aarch64::asid_for_root(root)?;
+    if root == 0 {
+        return None;
+    }
+    let user = phys_to_virt(root) as *const u64;
+    // SAFETY: root 是已登记用户页表 L0 物理地址，保留槽 EL1_VIEW_SLOT < 512；
+    // 只读该槽，值仅收集视图根物理地址位.
+    let view_root = unsafe { ptr::read_volatile(user.add(EL1_VIEW_SLOT)) } & DESC_ADDR_MASK;
+    if view_root == 0 {
+        None
     } else {
-        get_vmm().kernel_l0
+        Some(asid_aarch64::pack_ttbr(view_root, asid))
     }
 }
 

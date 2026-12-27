@@ -161,6 +161,9 @@ pub unsafe fn init() {
     // @0x4008_0000). 全部条目 `PT_AP_EL1_RW` ⇒ EL0 经本表不可访问. TCR: T0SZ=T1SZ=16 ⇒
     // 两半区都是 48-bit VA, 硬件**从 level 0 起**遍历 (故 TTBR1 也必须是 4 级根, 见
     // `init_kernel_ttbr1`); TG1=0b10 为 4KB 粒度, TG0=00 是复位值故不出现在或运算中.
+    // TCR.A1=1: TTBR1 翻译使用 TTBR1_EL1 自身的 ASID（内核 ASID 0 / trampoline
+    // ASID 255），TTBR0 翻译使用 TTBR0_EL1 的每进程 ASID（TM-2），从而 KPTI
+    // 切 TTBR1 与进程切 TTBR0 均无需全量 `tlbi vmalle1is`.
     // MAIR: Attr0=0x44 (Device-nGnRnE) 对应 `PT_ATTR_DEVICE` 的 AttrIndx=0; Attr4=0xFF
     // (Normal WBWA) 对应 `PT_ATTR_NORMAL` = (0b0100<<2)|(0b0100<<8) 的 AttrIndx=4;
     // Attr1=0xFF 由 KPTI trampoline 表用于 `.vectors` 与全局量页. 次序: 表写完 →
@@ -216,6 +219,7 @@ pub unsafe fn init() {
         // 设置 TCR_EL1 (Translation Control Register)
         // T0SZ=16 (TTBR0 用 48-bit IPA), T1SZ=16 (TTBR1 用 48-bit IPA)
         // 4KB 颗粒 (TG0=00, TG1=10, TG0 为零值故不出现在或运算中), 内部共享, Normal 可缓存
+        // A1=1: TTBR1 使用自身 ASID（bit22）；AS=0 选择 8-bit ASID 编码（TM-2 当前口径）.
         //
         // IPS 必须按 ID_AA64MMFR0_EL1.PARange 显式抬高: 复位值为 0b000 (32-bit PA),
         // 不写则所有 ≥4 GiB 的物理地址在页表遍历时直接 translation fault (直射区
@@ -229,6 +233,7 @@ pub unsafe fn init() {
         let tcr: u64 = (ips << 32) // IPS: 物理地址位宽
                   | 16u64 // T0SZ: 64 - 48 = 16
                   | (16u64 << 16)   // T1SZ: 64 - 48 = 16
+                  | (1u64 << 22)    // A1: TTBR1 使用自身 ASID（与 TTBR0 用户 ASID 隔离）
                   | (0b10 << 30)    // TG1: 4KB
                   | (0b11 << 12)    // SH0: Inner Shareable
                   | (0b11 << 28)    // SH1: Inner Shareable
@@ -422,9 +427,10 @@ pub fn alloc_user_page_table() -> u64 {
 unsafe fn set_ttbr0(val: u64) {
     // SAFETY: 类别 R. 写低半区根表基址; 唯一调用方 `init()` 传入
     // `virt_to_phys(&raw const L0_TABLE.0)` —— 4KB 对齐的 4 级表物理地址, 且该表在本块
-    // 之前已填好并经过 dsb/tlbi. 写入值高 16 位为 0 (TCR_EL1.A1 未置位 ⇒ ASID 取自
-    // TTBR0_EL1[63:48], 此处即 ASID 0). 运行期每进程根表切换不经本 setter: KPTI
-    // trampoline 与 `MmuArch::write_page_table_base` 各有自己的 asm.
+    // 之前已填好并经过 dsb/tlbi. 写入值高 16 位为 0（ASID 0）；TCR_EL1.A1=1 仅让
+    // TTBR1 翻译取 TTBR1_EL1 自身 ASID, TTBR0 仍取 TTBR0_EL1[55:48], 故本处即
+    // 内核/空根 ASID 0. 运行期每进程根表切换不经本 setter: KPTI trampoline 与
+    // `MmuArch::write_page_table_base` 各有自己的 asm.
     unsafe {
         core::arch::asm!("msr ttbr0_el1, {}", in(reg) val);
         core::arch::asm!("isb");
