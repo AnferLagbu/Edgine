@@ -197,5 +197,5 @@
 - **MM-02 fork 后独立 `munmap` / VMA 描述符未分离**
   - 描述：**后置（M2 架构限制）**。fork 子进程按指针继承父进程的 `MmStruct`，VMA 列表不复制；因此任一进程 `munmap` 会移除双方共享的 VMA 描述符，另一侧随后访问会缺 VMA。Linux 语义要求 fork 后地址空间描述符独立，需 `dup_mm` 级改造。
   - 方案：另立 `dup_mm` 工程：fork 时复制 VMA 列表与 brk/mmap 元数据，页表仍 COW；匿名共享对象按 `Arc` 加引用。触发条件：出现依赖“fork 后一侧独立 `munmap`、另一侧继续使用”的真实用户态程序，或 0.1 对外宣称完整 `munmap` 语义前。
-  - 状态：[~]（后置；触发条件见上）
+  - 状态：[~]（已纳入 [tlb-mm-root-project.md](./tlb-mm-root-project.md) TM-5 根治工程；待 TM-2..TM-4 后开工）
   - 详情：M2 语义见 [docs/explain/explain-address-space.md](../explain/explain-address-space.md)；fork 继承点见 [src/kernel/privileged/proc/process.rs](../../src/kernel/privileged/proc/process.rs) 的 `inherit_mm_from`；`mm_release` 见 [src/kernel/privileged/mm/vma.rs](../../src/kernel/privileged/mm/vma.rs)。

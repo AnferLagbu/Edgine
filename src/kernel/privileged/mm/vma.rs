@@ -961,23 +961,22 @@ impl MmStruct {
     fn unmap_vma_pages(vma: &Vma, cr3: u64) {
         // cr3 == 0 表示没有可操作的用户页表根 (无当前进程/地址空间未建立).
         // 只拆 VMA 描述符, fail-closed 不触碰任何页表, 也不初始化 VMM.
-        if cr3 == 0 {
+        if cr3 == 0 || vma.end <= vma.start {
             return;
         }
 
         // 锁序: 调用者持有 VMA_LOCK, 此处获取 VMM_LOCK
         // 这是唯一合法的嵌套方向 (VMA → VMM).
         // 禁止在持有 VMM_LOCK 时获取 VMA_LOCK 以避免 ABBA 死锁.
-        let mut addr = vma.start;
-        while addr < vma.end {
-            // 显式变体: 拆除作用在进程用户页表上 (与建立侧同表),
-            // 并承担 §8.1 规则 3 的帧持有注销 (frame_dec + 归零才延迟释放).
-            #[cfg(target_arch = "x86_64")]
-            super::vmm::get_vmm().unmap_page_in_table(cr3, VirtAddr(addr as u64));
-            #[cfg(target_arch = "aarch64")]
-            super::vmm::Aarch64Vmm::unmap_page_in_table(cr3, VirtAddr(addr as u64));
-            addr += crate::privileged::glue::usize_from_u64(PAGE_SIZE);
-        }
+        //
+        // 范围拆除: 整个 VMA 区间只取一次 VMM_LOCK、按页表分片失效并只发布
+        // 一轮远程 shootdown; 禁止改回逐页调用单页接口 (会把锁/TLBI/IPI 放大 N 倍).
+        let start = VirtAddr(vma.start as u64);
+        let end = VirtAddr(vma.end as u64);
+        #[cfg(target_arch = "x86_64")]
+        super::vmm::get_vmm().unmap_range_in_table(cr3, start, end);
+        #[cfg(target_arch = "aarch64")]
+        super::vmm::Aarch64Vmm::unmap_range_in_table(cr3, start, end);
     }
 
     /// 查找空闲地址范围 (用于 mmap 的 hint-less 分配)
@@ -1114,16 +1113,16 @@ impl MmStruct {
         // 替换 VMA 列表
         *vmas = fragments;
 
-        // 修改页表权限
+        // 修改页表权限: 整段 mprotect 只走一次范围接口 (单次锁/单轮远程失效),
+        // 禁止改回逐页调用单页接口.
         let page_start = start & !(crate::privileged::glue::usize_from_u64(PAGE_SIZE) - 1);
-        let mut addr = page_start;
-        while addr < end {
-            crate::privileged::mm::Vmm::protect_page_in_table(
+        if cr3 != 0 && page_start < end {
+            crate::privileged::mm::Vmm::protect_range_in_table(
                 cr3,
-                VirtAddr(addr as u64),
+                VirtAddr(page_start as u64),
+                VirtAddr(end as u64),
                 new_flags,
             );
-            addr += crate::privileged::glue::usize_from_u64(PAGE_SIZE);
         }
 
         Ok(())

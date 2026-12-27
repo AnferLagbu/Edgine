@@ -180,15 +180,27 @@ fn table_frame_release_is_gated_by_frame_dec() {
 
 #[test]
 fn x86_64_table_frames_release_through_gate() {
-    // 表帧释放站点: unmap 递归 (pt/pd/pdpt) 3 处 + destroy (pt/pd/pdpt/pml4) 4 处.
-    // K-1c 起 per-process kview 拆除的 3 处已删除.
+    // 表帧释放站点: unmap 批量路径 3 处经 RangeReleaseBatch 暂存, 统一由
+    // 公共层 `release_after_flush` 走 release_table_frame_locked 门控;
+    // VMM 文件内直接门控只剩 destroy 4 处 (K-1c 起 kview 3 处已删除).
     let src = read(VMM_X86_64_RS);
     assert_eq!(
         src.matches("super::release_table_frame_locked(PhysAddr(")
             .count(),
-        7,
-        "x86_64 应有 7 处表帧释放走 release_table_frame_locked 门控 \
-         (unmap 3 + destroy 4)"
+        4,
+        "x86_64 文件内直接表帧释放入口应只剩 destroy 4 处"
+    );
+    let locked = slice_between(&src, "fn unmap_page_in_table_locked", "\n    }\n");
+    assert_eq!(
+        locked.matches("batch.push_table(").count(),
+        3,
+        "x86_64 unmap 递归 (pt/pd/pdpt) 3 处必须暂存 RangeReleaseBatch"
+    );
+    let mod_src = read(MM_MOD_RS);
+    let batch = slice_between(&mod_src, "pub(crate) fn release_after_flush", "\n    }");
+    assert!(
+        batch.contains("release_table_frame_locked(PhysAddr(*frame))"),
+        "RangeReleaseBatch 结算必须经 release_table_frame_locked 单一归零门"
     );
 }
 

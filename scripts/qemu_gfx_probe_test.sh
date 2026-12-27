@@ -556,8 +556,8 @@ run_aarch64_simpledrm() {
     send_hmp "pmemsave 0x5f800000 16 \"${pix_kill}\""
     check_raw_pixel "$pix_kill" "0,0,0,255"
     grep -aq "\[GFX\] VBLANK-UNSUPPORTED" "$LOG" || fail "aarch64 simpledrm 腿应报告 WAIT_VBLANK -EINVAL"
-    # aarch64 上进程退出前 munmap 两个 3MB dumb 映射会触发逐页 TLB shootdown，
-    # 清理阶段约需数十秒；这里给足收尾窗口.
+    # TM-1 范围批量拆表/范围 TLB 失效后，aarch64 清理两个 3MB dumb 映射不再逐页
+    # shootdown；保留 150s 收尾窗口仅作为 QEMU 负载抖动余量，不再掩盖逐页失效慢路径.
     wait_marker "\[GFX5\] PASS: drm_uapi_probe" 150
     echo "✓ [aarch64-simpledrm] GFX-5 normal 腿通过 (simpledrm + virtio 键鼠 + owner kill)"
     restore_env

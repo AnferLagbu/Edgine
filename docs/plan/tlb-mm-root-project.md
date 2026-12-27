@@ -1,0 +1,168 @@
+# TLB 失效与内存管理 (MM) 根治修复工程
+
+> 一句话说清为什么有这个计划：GFX-5 收尾暴露的 aarch64 两块 3 MiB dumb 映射 `munmap`
+> 慢清理不是单点调参问题，而是「逐页 VMM 锁 + 逐页广播 TLBI + 逐页远程 shootdown」
+> 与固定 ASID=0 / 全局在线核广播等 MM/TLB 结构性债务的集中体现；本工程按根因逐层
+> 收敛，不用延长超时或缩小映射掩盖问题。
+
+## 工程计划 TM: TLB 与 MM 根治修复
+
+### 背景
+
+- **暴露症状**
+  - 描述：GFX-5 的 aarch64 QEMU 腿在探针退出前 `munmap` 两块 3 MiB dumb 映射时，清理阶段
+    约数十秒（脚本曾给 150 s 收尾窗口）。一块 3 MiB = 768 个 4 KiB 页，两块共 1536 页；
+    旧 `Vma::unmap_vma_pages` 逐页调用 `Aarch64Vmm::unmap_page_in_table`，每页重复取
+    `VMM_LOCK`、执行 `dsb ishst; tlbi vaae1is; dsb ish; isb`、登记远程 shootdown、解锁后
+    发布 TLB 代并发一轮 IPI。在 `-smp 2` QEMU TCG 下这是 1536 次逐页同步/广播/IPI。
+  - 方案：TM-1 将 VMA 拆除与 `mprotect` 改为范围接口：整段一次 `VMM_LOCK`，按 2 MiB
+    页表分片，先清页表项并把待释放帧暂存在栈内定长批次，完成该片范围 TLB 失效后再
+    `frame_dec` 并入延迟链；整段只登记一次远程 shootdown。aarch64 小范围逐页
+    `tlbi vaae1is` 但只做首尾一组屏障，超过阈值单条 `tlbi vmalle1is`；x86_64 本核
+    `invlpg` 后单轮远程 IPI。
+  - 状态：[X]（TM-1 已落地）
+- **已知 TLB 与 MM 债务盘点**
+  - 描述：除逐页拆除/改权限外，已登记的结构性债务包括：
+    1. aarch64 固定 `ASID=0`，进程切换每次都 `tlbi vmalle1is` 全刷，且无法按目标
+       地址空间做精确失效；
+    2. `tlb_gen_publish_and_shoot` 向全部在线核广播，`deferred_free` 等待全部在线核
+       `tlb_gen_min_online` 追平，未执行过目标 mm 的核也接收 IPI 并阻塞帧归还；
+    3. 文件映射 `munmap` 的 `release_file_pages` 仍逐页注销 pcache 引用；
+    4. `destroy_page_table` 整树扫描/回收仍为进程退出临界路径上的粗粒度操作；
+    5. MM-02：`fork` 后 VMA 描述符共享，父/子任一侧 `munmap`/`mprotect` 影响双方，
+       需要独立 `dup_mm` 语义（见 [unimplemented-unwired-register.md](./unimplemented-unwired-register.md) MM-02）。
+  - 方案：本册作为统一台账，按 TM-0..TM-5 分阶段推进；每个阶段独立验收，不改写
+    `docs/explain/` 中的内核机制边界。
+  - 状态：[X]（已登记；TM-1 已闭，其余阶段待开工）
+- **非缺陷边界：simpledrm 无 vblank**
+  - 描述：simpledrm 固定模式后端没有扫描时序中断，`WAIT_VBLANK` 返回 `-EINVAL`
+    是诚实能力上报，不是待修缺陷。
+  - 方案：保持契约；用户态图形服务器用重绘定时器/帧时钟调度，后续接入带 vblank
+    硬件中断的后端再提供真实事件，不伪造硬件 vblank。
+  - 状态：[X]（边界冻结，不纳入修复）
+
+### 目标
+
+- **TM-0 立项与已知问题台账**
+  - 描述：建立本计划册，冻结「内核只提供机制、诚实报告能力」和「不以超时/缩小映射
+    绕过」的边界，登记全部 TLB/MM 已知债务与分阶段验收。
+  - 方案：新增本册；同步 [progress-active-tasks.md](./progress-active-tasks.md) 与
+    [unimplemented-unwired-register.md](./unimplemented-unwired-register.md) 的引用。
+  - 状态：[X]
+- **TM-1 范围拆除/范围改权限与范围 TLB 失效**
+  - 描述：消除 aarch64 3 MiB×2 映射慢清理的根因，同时覆盖 VMA `munmap` 与 `mprotect`
+    的逐页锁/逐页失效路径，双架构统一走范围接口。
+  - 方案：见下方「待办」TM-1 详情；私有机制不新增 syscall/ABI。
+  - 状态：[X]
+- **TM-2 aarch64 ASID 分配与上下文切换 TLB 策略**
+  - 描述：为每份用户页表根分配 ASID 并在 TTBR0 中携带；同 mm 切回/内核 KPTI 切换
+    不做无条件全局 `tlbi vmalle1is`；ASID 占满时按代际全刷回收；范围/整 mm 失效优先
+    使用 ASID 作用域指令（支持 TLB range 扩展时再启用范围指令）。
+  - 方案：根页表与 ASID 表由 VMM 统一管理，`fork` COW 新根分配独立 ASID，`destroy`
+    回收；先采用 8-bit ASID 降低复杂度，硬件能力检测保留 16-bit 升级路径；所有失效
+    必须覆盖目标 ASID 而非当前 ASID，跨进程 `munmap` 不能误刷无关 mm.
+  - 状态：[ ]
+- **TM-3 按 mm 活跃核集合的定向 shootdown 与延迟释放代际**
+  - 描述：将当前「向全部在线核发 IPI / 等待全部在线核追平」改为按 mm 的活跃 CPU
+    集合定向通知与追平；未运行过目标 mm 的核不接收 IPI、不阻塞 `deferred_free` 归还。
+  - 方案：在页表切换处维护每 mm 活跃核 bitmask（CPU 上线/下线与进程迁移同步），
+    shootdown 目标与延迟释放最小代际判据都改为该集合；保留代发布与 fail-closed
+    链遍历上界，不引入 ACK 等待；补 SMP=2 迁移与空闲核负控制。
+  - 状态：[ ]
+- **TM-4 文件映射拆除与整表销毁批量化**
+  - 描述：`release_file_pages` 逐页 pcache 注销改为按 VMA/区间批量；评估并优化
+    `destroy_page_table` 的整树扫描/延迟结算，降低进程退出与共享缓冲销毁的锁持有时长。
+  - 方案：先以真实大文件映射与进程退出压力测出耗时基线，再做批量接口；保持 pcache
+    引用计数判据与延迟释放契约不变，不牺牲正确性换吞吐。
+  - 状态：[ ]
+- **TM-5 MM-02：fork 后 VMA/地址空间描述符独立化**
+  - 描述：落实 `dup_mm` 语义，使父/子进程的 VMA 列表与生命周期解耦，任一侧
+    `munmap`/`mprotect`/退出不影响另一侧；与 COW 页表克隆和共享映射（`AnonShared`/
+    文件映射）语义对齐。
+  - 方案：承接 [unimplemented-unwired-register.md](./unimplemented-unwired-register.md)
+    MM-02，单独拆 `MmStruct` 与 VMA 描述符，`fork` 增加引用/复制规则；验收覆盖父子
+    独立 `munmap`、独立 `mprotect`、共享映射仍可见、COW 仍隔离、进程退出帧计数。
+  - 状态：[ ]
+
+### 非目标与后置边界
+
+- **simpledrm 软件伪 vblank**
+  - 描述：不在内核用定时器伪造硬件 vblank；内核只做机制与能力诚实上报。
+  - 方案：若未来确有需要，由用户态图形服务器调度或由具备 vblank 中断的后端提供。
+  - 状态：[~]
+- **页表锁粒度拆分与无锁页表遍历**
+  - 描述：本工程先把全局 `VMM_LOCK` 临界区从「每页一次」收敛为「每范围一次」；
+    per-mm 页表锁/无锁遍历属于高并发扩展，不在本轮 correctness 修复内。
+  - 方案：待 TM-3 定向失效落地、并发压测显示锁竞争后再立项。
+  - 状态：[~]
+- **GPU/驱动相关 TLB 与 IOMMU**
+  - 描述：IOMMU/SMMU 与设备侧 TLB 失效不属于 CPU MM/TLB 工程范围。
+  - 方案：图形/设备工程按需另立。
+  - 状态：[~]
+
+### 待办
+
+- **TM-0：立项与基线**
+  - 描述：完成工程立项、已知问题台账与边界冻结。
+  - 方案：新增本册；关联进度表与 MM-02 登记；记录基线：`unmap_vma_pages` 逐页、
+    `mprotect` 逐页、aarch64 清理窗口、ASID=0、全局在线核 shootdown。
+  - 状态：[X]
+- **TM-1：范围拆除/范围改权限与范围 TLB 失效**
+  - 描述：修复 aarch64 3 MiB×2 映射 `munmap` 慢清理，并一并收口 `mprotect` 同类逐页路径。
+  - 方案：
+    1. 公共层 `RangeReleaseBatch`（`privileged/mm/mod.rs`）：单批至多 512 页的待释放
+       数据帧 + 至多 3 张页表帧暂存区，先清页表项，本批范围 TLB 失效完成后统一
+       `frame_dec` / `release_table_frame_locked` 入延迟链；禁止在 TLB 失效前写帧前 16
+       字节延迟链节点。
+    2. aarch64：`unmap_range_in_table` / `protect_range_in_table` 单次 `VMM_LOCK`，按
+       2 MiB 分片；每片先清/改页表项并暂存帧，再执行范围失效。小范围（≤32 页）
+       逐页 `tlbi vaae1is` 且仅一次 `dsb ishst` + 一次 `dsb ish; isb`；大范围单条
+       `tlbi vmalle1is`。范围拆除清零后同步 KPTI EL1 视图镜像，延迟释放保持原契约。
+    3. x86_64：`unmap_range_in_table` / `protect_range_in_table` 单次 `VMM_LOCK`，按
+       2 MiB 分片；本核逐页 `invlpg` 后统一入延迟链，整段只登记一次远程 shootdown
+       （旧路径每页发布代 + IPI）。
+    4. VMA `unmap_vma_pages` 与 `mprotect` 改走范围接口；单页 `unmap_page_in_table` /
+       `protect_page_in_table` 保留为兼容入口并委托范围实现，防止双路径漂移。
+  - 状态：[X]
+  - 详情：已落地公共范围批次与双架构范围接口；同步更新宿主契约测试（x86_64 直接表帧
+    释放入口剩 destroy 4 处，unmap 3 处经 `RangeReleaseBatch`）；新增内核运行期测试
+    `mm::vma_teardown::range_unmap_spans_2mb_boundary` 与
+    `range_protect_spans_2mb_boundary`，覆盖跨 2 MiB 边界的 8 页拆除/改权限往返、
+    PTE 清零、帧计数与物理帧不变。验证读数见收口轮记录；aarch64 GFX-5 QEMU 腿从
+    约 40 s 清理窗口降到整脚本约 8.2 s，日志中进程退出只出现每范围一次 shootdown。
+- **TM-2：aarch64 ASID 与上下文切换**
+  - 描述：消除固定 ASID=0 导致的全量 TLB 刷新与粗粒度失效。
+  - 方案：ASID 分配表/回收/代际 rollover、TTBR0 携带 ASID、切换免全刷、范围与整 mm
+    失效按目标 ASID 选择指令、ASID 复用前全局失效；测试覆盖多进程切换隔离、ASID
+    回绕与跨进程拆除。
+  - 状态：[ ]
+- **TM-3：按 mm 活跃核集合的定向 shootdown**
+  - 描述：消除对无关在线核的 IPI 与延迟释放等待。
+  - 方案：per-mm `active_cpus` 位图、切换/迁移/CPU 上下线同步、定向 IPI 与按集合
+    追平的最小代际；保留 fail-closed 链遍历上界，补 SMP 负控制测试。
+  - 状态：[ ]
+- **TM-4：文件映射拆除与整表销毁批量化**
+  - 描述：收口 `release_file_pages` 逐页 pcache 注销与 `destroy_page_table` 粗粒度扫描。
+  - 方案：按 VMA/区间批量注销 pcache 引用；销毁路径分段扫描与结算；先测基线再验收
+    耗时与帧计数正确性。
+  - 状态：[ ]
+- **TM-5：MM-02 fork 后独立 VMA/MM 描述符**
+  - 描述：解决父/子 VMA 共享导致独立 `munmap`/`mprotect` 互相影响。
+  - 方案：承接 MM-02 登记，`dup_mm` 拆 VMA 列表与生命周期，与 COW 页表、共享映射
+    对齐；验收父子独立拆除/改权限/退出。
+  - 状态：[ ]
+
+### 验证与收口判据
+
+- **TM-1 验收**
+  - 描述：`./ci/build.sh all` 双架构构建 + 宿主测试全绿；`make test-kernel-host`
+    新老 MM 用例全绿；QEMU aarch64 GFX-5 子腿通过且清理不再依赖 150 s 窗口；
+    `bash ci/audit.sh full` 通过，无新增 `✗`；rustdoc 双架构 exit 0。
+  - 方案：记录门禁读数并在 [progress-active-tasks.md](./progress-active-tasks.md)
+    回填；脚本注释同步说明范围失效后保留的收尾窗口仅为 QEMU 波动余量。
+  - 状态：[X]（本轮收口读数回填于进度表顶部）
+
+### 变更记录
+
+- TM-0/TM-1：立项并落地双架构范围 unmap/mprotect、范围 TLB 失效与延迟释放批次，
+  修复 aarch64 3 MiB×2 dumb 映射慢清理；TM-2..TM-5 已登记待后续批次。

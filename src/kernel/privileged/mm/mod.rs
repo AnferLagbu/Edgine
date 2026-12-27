@@ -641,6 +641,74 @@ pub(crate) fn release_table_frame_locked(phys: PhysAddr) {
     }
 }
 
+/// 范围拆表单个分批最多覆盖的页数 (与一级页表的 512 项对齐).
+pub(crate) const RANGE_UNMAP_PAGE_CAP: usize = 512;
+
+/// 范围拆表的待释放帧批次: 先清页表项, 待本批 TLB 失效完成后再注销帧引用并入延迟链.
+///
+/// 为什么不能边清边调 `release_frame_locked` / `release_table_frame_locked`:
+/// 延迟链节点复用帧的前 16 字节 (`deferred_free` 契约), 而批量拆表在 TLB 失效
+/// 之前仍可能有其它核经陈旧翻译访问该帧. 故先把待释放帧暂存本批次的栈内定长
+/// 容器, 范围 TLB 失效完成后再统一 `frame_dec` 并送入延迟链.
+///
+/// 容量上界: 每个分批至多跨越一张 2 MiB 页表 (512 个 4 KiB 叶子), 页表帧至多
+/// 连带释放 3 张 (PT/L3 + PD/L2 + PDPT/L1), 故 512 + 4 的容量对单批恒不溢出.
+pub(crate) struct RangeReleaseBatch {
+    data_frames: [u64; RANGE_UNMAP_PAGE_CAP],
+    data_len: usize,
+    table_frames: [u64; 4],
+    table_len: usize,
+}
+
+impl RangeReleaseBatch {
+    /// 创建空批次.
+    pub(crate) const fn new() -> Self {
+        Self {
+            data_frames: [0; RANGE_UNMAP_PAGE_CAP],
+            data_len: 0,
+            table_frames: [0; 4],
+            table_len: 0,
+        }
+    }
+
+    /// 暂存一个待 `frame_dec` 的用户数据帧.
+    pub(crate) fn push_data(&mut self, frame: u64) {
+        assert!(
+            self.data_len < RANGE_UNMAP_PAGE_CAP,
+            "RangeReleaseBatch: data_frames 溢出 (单批不得超过 512 页)"
+        );
+        self.data_frames[self.data_len] = frame;
+        self.data_len += 1;
+    }
+
+    /// 暂存一个待释放的页表结构帧.
+    pub(crate) fn push_table(&mut self, frame: u64) {
+        assert!(
+            self.table_len < self.table_frames.len(),
+            "RangeReleaseBatch: table_frames 溢出 (单批至多连带释放 3 张页表)"
+        );
+        self.table_frames[self.table_len] = frame;
+        self.table_len += 1;
+    }
+
+    /// 本批 TLB 失效完成后结算: 注销数据帧引用并归还页表结构帧.
+    ///
+    /// 调用方必须已持 `VMM_LOCK`, 且已完成覆盖本批虚拟地址的范围 TLB 失效.
+    pub(crate) fn release_after_flush(&mut self) {
+        for frame in self.data_frames.iter().take(self.data_len) {
+            let phys = PhysAddr(*frame);
+            if get_pmm().frame_dec(phys) {
+                release_frame_locked(phys);
+            }
+        }
+        for frame in self.table_frames.iter().take(self.table_len) {
+            release_table_frame_locked(PhysAddr(*frame));
+        }
+        self.data_len = 0;
+        self.table_len = 0;
+    }
+}
+
 /// 归还一个物理帧 —— **自持 `VMM_LOCK` 变体**
 ///
 /// 语义与锁序约束见 [`release_frame_locked`]; 本入口只负责加/解锁, 供不持

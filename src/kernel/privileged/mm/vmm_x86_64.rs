@@ -557,11 +557,6 @@ impl VirtualMemoryManager {
         if pml4 == 0 {
             return;
         }
-
-        // 安全门: 内核高半区防护
-        // 禁止修改 PML4[256..511] (kernel high half).
-        // 内核高半区翻译只由内核自身/KPTI 入口依赖面装配, 进程用户页表的权限
-        // 修改路径无正当理由触碰该区间 ⇒ fail-closed 跳过.
         if virt.pml4_idx() >= 256 {
             crate::klog_boot_info!(
                 "[VMM] protect_page_in_table: skip kernel-half virt={:#X} pml4_idx={}",
@@ -570,8 +565,72 @@ impl VirtualMemoryManager {
             );
             return;
         }
-
         let guard = Self::acquire_lock();
+        if Self::protect_page_in_table_locked(pml4, virt, new_flags) {
+            Self::flush_tlb_remote(virt.0);
+        }
+        Self::release_lock(guard);
+    }
+
+    /// 批量修改指定页表中 `[start, end)` 范围的保护属性.
+    ///
+    /// 整个区间只取一次 `VMM_LOCK`, 按 2 MiB 分片清/改页表项并做本核范围
+    /// `invlpg` 失效, 整段只登记一次远程 shootdown (旧逐页路径会为每页发一轮
+    /// IPI). 页面未建立时跳过, 避免把零 PTE 改成假映射.
+    pub fn protect_range_in_table(pml4: u64, start: VirtAddr, end: VirtAddr, new_flags: PageFlags) {
+        if pml4 == 0 || end.0 <= start.0 {
+            return;
+        }
+        let range_start = start.0 & !(PAGE_SIZE - 1);
+        let range_end = end.0.saturating_add(PAGE_SIZE - 1) & !(PAGE_SIZE - 1);
+        if range_end <= range_start {
+            return;
+        }
+        let guard = Self::acquire_lock();
+        let chunk_bytes = 512u64 * PAGE_SIZE;
+        let mut range_va = range_start;
+        let mut touched_any = false;
+        while range_va < range_end {
+            let boundary = (range_va & !(chunk_bytes - 1)).saturating_add(chunk_bytes);
+            let chunk_end = range_end.min(boundary);
+            let mut chunk_touched = false;
+            let mut va = range_va;
+            while va < chunk_end {
+                let virt = VirtAddr(va);
+                if virt.pml4_idx() >= 256 {
+                    break;
+                }
+                if Self::protect_page_in_table_locked(pml4, virt, new_flags) {
+                    chunk_touched = true;
+                }
+                va = va.saturating_add(PAGE_SIZE);
+            }
+            if chunk_touched {
+                let mut flush_va = range_va;
+                while flush_va < chunk_end {
+                    Self::flush_tlb_local(flush_va);
+                    flush_va = flush_va.saturating_add(PAGE_SIZE);
+                }
+                touched_any = true;
+            }
+            range_va = chunk_end;
+        }
+        if touched_any
+            && crate::privileged::smp::is_enabled()
+            && crate::privileged::smp::get_cpu_count() > 1
+        {
+            super::deferred_free::mark_remote_shootdown();
+        }
+        Self::release_lock(guard);
+    }
+
+    /// 在已持 `VMM_LOCK` 的临界区内修改单页权限, 不执行 TLB 失效.
+    ///
+    /// 返回是否实际修改了有效描述符 (未映射路径返回 false).
+    fn protect_page_in_table_locked(pml4: u64, virt: VirtAddr, new_flags: PageFlags) -> bool {
+        if pml4 == 0 || virt.pml4_idx() >= 256 {
+            return false;
+        }
 
         // SAFETY: pml4 是进程用户页表根物理地址; phys_to_virt 给出内核 VA.
         let pml4_virt = PhysAddr(pml4).to_virt();
@@ -582,16 +641,14 @@ impl VirtualMemoryManager {
             let pml4e = &*pml4.add(virt.pml4_idx());
 
             if !pml4e.is_present() {
-                Self::release_lock(guard);
-                return;
+                return false;
             }
 
             let pdpt = pml4e.frame().to_virt().0 as *mut PageTableEntry;
             let pdpte = &*pdpt.add(virt.pdpt_idx());
 
             if !pdpte.is_present() {
-                Self::release_lock(guard);
-                return;
+                return false;
             }
 
             if pdpte.is_huge() {
@@ -602,18 +659,14 @@ impl VirtualMemoryManager {
                 val &= !(PAGE_PRESENT | PAGE_WRITABLE | PAGE_USER | PAGE_NX);
                 val |= new_flags.bits() & (PAGE_PRESENT | PAGE_WRITABLE | PAGE_USER | PAGE_NX);
                 (*entry).set_value(val);
-                // 权限变更 (mprotect): 远程核可能缓存旧 R/W/U/NX 位, 必须远程失效 (S-9)
-                Self::flush_tlb_remote(virt.0);
-                Self::release_lock(guard);
-                return;
+                return true;
             }
 
             let pd = pdpte.frame().to_virt().0 as *mut PageTableEntry;
             let pde = &*pd.add(virt.pd_idx());
 
             if !pde.is_present() {
-                Self::release_lock(guard);
-                return;
+                return false;
             }
 
             if pde.is_huge() {
@@ -623,10 +676,7 @@ impl VirtualMemoryManager {
                 val &= !(PAGE_PRESENT | PAGE_WRITABLE | PAGE_USER | PAGE_NX);
                 val |= new_flags.bits() & (PAGE_PRESENT | PAGE_WRITABLE | PAGE_USER | PAGE_NX);
                 (*entry).set_value(val);
-                // 权限变更 (mprotect): 远程核可能缓存旧 R/W/U/NX 位, 必须远程失效 (S-9)
-                Self::flush_tlb_remote(virt.0);
-                Self::release_lock(guard);
-                return;
+                return true;
             }
 
             // 4KB page: 修改 PT entry 的权限位
@@ -637,18 +687,14 @@ impl VirtualMemoryManager {
             // 的 mprotect 正好覆盖尚未触碰的 TLS 页, 曾因此让 clone 的 TID
             // 回写 pin 到 pfn 0 并 EFAULT).
             if !(*entry).is_present() {
-                Self::release_lock(guard);
-                return;
+                return false;
             }
             let mut val = (*entry).value();
             val &= !(PAGE_PRESENT | PAGE_WRITABLE | PAGE_USER | PAGE_NX);
             val |= new_flags.bits() & (PAGE_PRESENT | PAGE_WRITABLE | PAGE_USER | PAGE_NX);
             (*entry).set_value(val);
-            // 权限变更 (mprotect): 远程核可能缓存旧 R/W/U/NX 位, 必须远程失效 (S-9)
-            Self::flush_tlb_remote(virt.0);
         }
-
-        Self::release_lock(guard);
+        true
     }
 
     /// 在内核页表中翻译虚拟地址, 返回对应物理地址 (`None` 表示未映射).
@@ -1015,12 +1061,6 @@ impl VirtualMemoryManager {
         if pml4 == 0 {
             return;
         }
-
-        // 安全门 1: 内核高半区防护
-        // 禁止修改 PML4[256..511] (kernel high half).
-        // 内核高半区在进程用户页表中的条目只由 KPTI 入口依赖面装配 (KPTI-08 后
-        // 为逐页映射, 不再共享下层表页), 此处 unmap 的"递归释放空中间页表"会
-        // 拆除该装配面 ⇒ fail-closed 跳过.
         if virt.pml4_idx() >= 256 {
             crate::klog_boot_info!(
                 "[VMM] unmap_page_in_table: skip kernel-half virt={:#X} pml4_idx={}",
@@ -1029,105 +1069,169 @@ impl VirtualMemoryManager {
             );
             return;
         }
+        let guard = Self::acquire_lock();
+        let mut batch = super::RangeReleaseBatch::new();
+        if Self::unmap_page_in_table_locked(pml4, virt, &mut batch) {
+            Self::flush_tlb_local(virt.0);
+            batch.release_after_flush();
+            self.total_unmaps.fetch_add(1, Ordering::Relaxed);
+            if crate::privileged::smp::is_enabled() && crate::privileged::smp::get_cpu_count() > 1 {
+                super::deferred_free::mark_remote_shootdown();
+            }
+        }
+        Self::release_lock(guard);
+    }
+
+    /// 在指定页表中批量拆除 `[start, end)` 范围内的翻译.
+    ///
+    /// 整个区间只取一次 `VMM_LOCK`, 按 2 MiB 页表分片处理: 每片清页表项并暂存
+    /// 待释放帧, 本核范围 TLB 失效后再结算延迟释放; 整段只登记一次远程
+    /// shootdown, 避免旧逐页路径对 3 MiB 映射产生 768 次锁/远程 IPI.
+    pub fn unmap_range_in_table(&self, pml4: u64, start: VirtAddr, end: VirtAddr) {
+        if pml4 == 0 || end.0 <= start.0 {
+            return;
+        }
+        let range_start = start.0 & !(PAGE_SIZE - 1);
+        let range_end = end.0.saturating_add(PAGE_SIZE - 1) & !(PAGE_SIZE - 1);
+        if range_end <= range_start {
+            return;
+        }
 
         let guard = Self::acquire_lock();
+        let chunk_bytes = 512u64 * PAGE_SIZE;
+        let mut range_va = range_start;
+        let mut processed_total = 0u64;
+        while range_va < range_end {
+            let boundary = (range_va & !(chunk_bytes - 1)).saturating_add(chunk_bytes);
+            let chunk_end = range_end.min(boundary);
+            let mut batch = super::RangeReleaseBatch::new();
+            let mut chunk_touched = false;
+            let mut va = range_va;
+            while va < chunk_end {
+                let virt = VirtAddr(va);
+                if virt.pml4_idx() >= 256 {
+                    break;
+                }
+                if Self::unmap_page_in_table_locked(pml4, virt, &mut batch) {
+                    chunk_touched = true;
+                    processed_total = processed_total.saturating_add(1);
+                }
+                va = va.saturating_add(PAGE_SIZE);
+            }
+            if chunk_touched {
+                let mut flush_va = range_va;
+                while flush_va < chunk_end {
+                    Self::flush_tlb_local(flush_va);
+                    flush_va = flush_va.saturating_add(PAGE_SIZE);
+                }
+                batch.release_after_flush();
+            }
+            range_va = chunk_end;
+        }
+
+        if processed_total > 0 {
+            self.total_unmaps
+                .fetch_add(processed_total, Ordering::Relaxed);
+            if crate::privileged::smp::is_enabled() && crate::privileged::smp::get_cpu_count() > 1 {
+                super::deferred_free::mark_remote_shootdown();
+            }
+        }
+        Self::release_lock(guard);
+    }
+
+    /// 在已持 `VMM_LOCK` 的临界区内拆单页, 不执行 TLB 失效也不立即归还帧.
+    ///
+    /// 返回是否到达有效叶子/表项并完成拆除 (与旧单页路径的 flush/计数判据一致).
+    /// 用户数据帧与变空的页表帧先暂存 `batch`, 由调用方在本批本核 TLB 失效后
+    /// 统一结算 (`release_after_flush`), 避免在陈旧翻译仍可达时写延迟链节点.
+    fn unmap_page_in_table_locked(
+        pml4: u64,
+        virt: VirtAddr,
+        batch: &mut super::RangeReleaseBatch,
+    ) -> bool {
+        if pml4 == 0 || virt.pml4_idx() >= 256 {
+            return false;
+        }
 
         // SAFETY: pml4 = process CR3 value. phys_to_virt gives valid kernel VA.
         let pml4_virt = PhysAddr(pml4).to_virt();
 
         // SAFETY: 各级带存在位保护的只读页表遍历.
         // VMM_LOCK 串行化所有页表修改.
-        unsafe {
+        let processed = unsafe {
             let pml4_tbl = pml4_virt.0 as *mut PageTableEntry;
 
             // SAFETY: pml4_tbl.add(idx) stays within the 4KB PML4 page
             let pml4e = &*pml4_tbl.add(virt.pml4_idx());
 
-            if !pml4e.is_present() {
-                Self::release_lock(guard);
-                return;
-            }
+            if pml4e.is_present() {
+                // SAFETY: pml4e.frame() is present & valid frame; phys_to_virt gives kernel VA
+                let pdpt = pml4e.frame().to_virt().0 as *mut PageTableEntry;
+                let pdpte = &*pdpt.add(virt.pdpt_idx());
 
-            // SAFETY: pml4e.frame() is present & valid frame; phys_to_virt gives kernel VA
-            let pdpt = pml4e.frame().to_virt().0 as *mut PageTableEntry;
-            let pdpte = &*pdpt.add(virt.pdpt_idx());
-
-            if !pdpte.is_present() {
-                Self::release_lock(guard);
-                return;
-            }
-
-            if pdpte.is_huge() {
-                // 1GB 页: 直接清空 PDPT 项
-                (*pdpt.add(virt.pdpt_idx())).set_value(0);
-                // 拆除既有翻译 ⇒ 远程核可能缓存旧条目, 必须远程失效
-                Self::flush_tlb_remote(virt.0);
-            } else {
-                // SAFETY: pdpte.frame() valid; present && !huge → points to PD
-                let pd = pdpte.frame().to_virt().0 as *mut PageTableEntry;
-                let pde = &*pd.add(virt.pd_idx());
-
-                if !pde.is_present() {
-                    Self::release_lock(guard);
-                    return;
-                }
-
-                if pde.is_huge() {
-                    // 2MB 页: 直接清空 PDE 项
-                    (*pd.add(virt.pd_idx())).set_value(0);
-                    // 拆除既有翻译 ⇒ 远程核可能缓存旧条目, 必须远程失效 (S-9)
-                    Self::flush_tlb_remote(virt.0);
+                if !pdpte.is_present() {
+                    false
+                } else if pdpte.is_huge() {
+                    // 1GB 页: 直接清空 PDPT 项
+                    (*pdpt.add(virt.pdpt_idx())).set_value(0);
+                    true
                 } else {
-                    // SAFETY: pde.frame() valid; present && !huge → points to PT
-                    let pt = pde.frame().to_virt().0 as *mut PageTableEntry;
-                    let pt_idx = virt.pt_idx();
-                    // SAFETY: pt_idx 在 4KB PT 页范围内
-                    let old_pte = (*pt.add(pt_idx)).value();
-                    (*pt.add(pt_idx)).set_value(0);
-                    // 拆除既有翻译 ⇒ 远程核可能缓存旧条目, 必须远程失效 (S-9)
-                    Self::flush_tlb_remote(virt.0);
+                    // SAFETY: pdpte.frame() valid; present && !huge → points to PD
+                    let pd = pdpte.frame().to_virt().0 as *mut PageTableEntry;
+                    let pde = &*pd.add(virt.pd_idx());
 
-                    // §8.1 规则 3: 拆除 USER leaf 即注销该映射持有的一份帧引用,
-                    // 归零才延迟释放. **必须过滤 USER 位**: KPTI 入口依赖面的
-                    // supervisor 页 (GDT/IDT/TSS/IST/trampoline/内核栈顶) 以
-                    // PRESENT|WRITABLE (无 USER) 逐页映射进每个用户页表, 这些页的
-                    // 物理帧归内核所有, 参与计数会被计入零 → 误释放内核页;
-                    // 设备/MMIO 映射的 pfn 越界, frame_dec 侧 fail-closed 拒绝.
-                    if old_pte & PAGE_PRESENT != 0 && old_pte & PAGE_USER != 0 {
-                        let user_phys = old_pte & 0x000F_FFFF_FFFF_F000;
-                        if get_pmm().frame_dec(PhysAddr(user_phys)) {
-                            super::release_frame_locked(PhysAddr(user_phys));
-                        }
-                    }
-
-                    // 递归释放空的中间页表 (延迟到全部在线核 TLB 代追平后再真正释放).
-                    // 表帧与数据帧同属需计数帧, 走 release_table_frame_locked 的
-                    // frame_dec 单一归零门, 保证「同一表帧只入链一次」.
-                    if Self::is_table_empty(pt) {
-                        let pt_phys = pde.frame().as_u64();
+                    if !pde.is_present() {
+                        false
+                    } else if pde.is_huge() {
+                        // 2MB 页: 直接清空 PDE 项
                         (*pd.add(virt.pd_idx())).set_value(0);
-                        super::release_table_frame_locked(PhysAddr(pt_phys));
+                        true
+                    } else {
+                        // SAFETY: pde.frame() valid; present && !huge → points to PT
+                        let pt = pde.frame().to_virt().0 as *mut PageTableEntry;
+                        let pt_idx = virt.pt_idx();
+                        // SAFETY: pt_idx 在 4KB PT 页范围内
+                        let old_pte = (*pt.add(pt_idx)).value();
+                        (*pt.add(pt_idx)).set_value(0);
 
-                        if Self::is_table_empty(pd) {
-                            let pd_frame_phys = pdpte.frame().as_u64();
-                            (*pdpt.add(virt.pdpt_idx())).set_value(0);
-                            super::release_table_frame_locked(PhysAddr(pd_frame_phys));
+                        // §8.1 规则 3: 拆除 USER leaf 即注销该映射持有的一份帧引用,
+                        // 归零才延迟释放. **必须过滤 USER 位**: KPTI 入口依赖面的
+                        // supervisor 页 (GDT/IDT/TSS/IST/trampoline/内核栈顶) 以
+                        // PRESENT|WRITABLE (无 USER) 逐页映射进每个用户页表, 这些页的
+                        // 物理帧归内核所有, 参与计数会被计入零 → 误释放内核页;
+                        // 设备/MMIO 映射的 pfn 越界, frame_dec 侧 fail-closed 拒绝.
+                        if old_pte & PAGE_PRESENT != 0 && old_pte & PAGE_USER != 0 {
+                            batch.push_data(old_pte & 0x000F_FFFF_FFFF_F000);
+                        }
 
-                            if Self::is_table_empty(pdpt) {
-                                let pdpt_phys = pml4e.frame().as_u64();
-                                (*pml4_tbl.add(virt.pml4_idx())).set_value(0);
-                                super::release_table_frame_locked(PhysAddr(pdpt_phys));
+                        // 摘除空的中间页表 (帧延迟到 TLB 失效后再归还).
+                        if Self::is_table_empty(pt) {
+                            let pt_phys = pde.frame().as_u64();
+                            (*pd.add(virt.pd_idx())).set_value(0);
+                            batch.push_table(pt_phys);
+
+                            if Self::is_table_empty(pd) {
+                                let pd_frame_phys = pdpte.frame().as_u64();
+                                (*pdpt.add(virt.pdpt_idx())).set_value(0);
+                                batch.push_table(pd_frame_phys);
+
+                                if Self::is_table_empty(pdpt) {
+                                    let pdpt_phys = pml4e.frame().as_u64();
+                                    (*pml4_tbl.add(virt.pml4_idx())).set_value(0);
+                                    batch.push_table(pdpt_phys);
+                                }
                             }
                         }
+                        true
                     }
                 }
+            } else {
+                false
             }
-        }
+        };
 
         // K-1c 起 per-process kview 已退役; 全局根不含用户条目, 没有第二份镜像需要同步.
-
-        self.total_unmaps.fetch_add(1, Ordering::Relaxed);
-        Self::release_lock(guard);
+        processed
     }
 
     /// 把指定 CPU 的 entry area 入口页补映射进所有现存用户根（AP 热插拔）。

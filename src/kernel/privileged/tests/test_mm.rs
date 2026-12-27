@@ -1435,6 +1435,196 @@ fn test_mprotect_targets_user_table() -> TestResult {
 }
 
 // ============================================================
+// 范围拆除 / 范围改权限: 跨 2 MiB 页表边界单批处理
+// ============================================================
+
+/// 跨 2 MiB 边界的 8 页范围测试基址 (`0x5f_f000..0x60_7000`).
+#[cfg(not(feature = "host-test"))]
+const RANGE_TEST_BASE: u64 = 0x5f_f000;
+/// 范围测试页数: 前 1 页在 `0x60_0000` 前, 后 7 页跨入下一张 L3/PT 表.
+#[cfg(not(feature = "host-test"))]
+const RANGE_TEST_PAGES: usize = 8;
+
+/// 建立跨 2 MiB 边界的用户映射与对应 VMA; 失败时清理已建映射.
+#[cfg(not(feature = "host-test"))]
+fn setup_range_test_mapping() -> Result<
+    (
+        u64,
+        [u64; RANGE_TEST_PAGES],
+        crate::privileged::mm::vma::MmStruct,
+    ),
+    &'static str,
+> {
+    use crate::privileged::mm::mechanism::{
+        vmm_create_user_page_table, vmm_destroy_page_table, vmm_map_page_in_table,
+    };
+    use crate::privileged::mm::pmm::get_pmm;
+    use crate::privileged::mm::vma::{MmStruct, Vma, VmaType};
+
+    let pml4 = vmm_create_user_page_table();
+    if pml4 == 0 {
+        return Err("create_user_page_table failed");
+    }
+    let flags = PageFlags::PRESENT | PageFlags::WRITABLE | PageFlags::USER;
+    let start = crate::privileged::glue::usize_from_u64(RANGE_TEST_BASE);
+    let end = crate::privileged::glue::usize_from_u64(
+        RANGE_TEST_BASE + (RANGE_TEST_PAGES as u64) * PAGE_SIZE,
+    );
+    let mm = MmStruct::new();
+    if let Err(e) = mm.insert_vma(Vma::new(start, end, flags, VmaType::Anonymous)) {
+        vmm_destroy_page_table(pml4);
+        return Err(e);
+    }
+
+    let mut frames = [0u64; RANGE_TEST_PAGES];
+    let pmm = get_pmm();
+    for (i, slot) in frames.iter_mut().enumerate() {
+        let Some(frame) = pmm.alloc_page() else {
+            // VMA 覆盖尚未映射的尾页也可安全整段拆除 (范围接口对空洞幂等).
+            mm.remove_range(start, end, pml4);
+            vmm_destroy_page_table(pml4);
+            return Err("pmm alloc_page failed");
+        };
+        *slot = frame.as_u64();
+        vmm_map_page_in_table(
+            pml4,
+            RANGE_TEST_BASE + (i as u64) * PAGE_SIZE,
+            frame.as_u64(),
+            flags.bits(),
+        );
+    }
+    Ok((pml4, frames, mm))
+}
+
+/// host-test 无 PMM/VMM 初始化 → 跳过 (依赖裸机页表与物理页)
+#[cfg(feature = "host-test")]
+fn test_range_unmap_spans_2mb_boundary() -> TestResult {
+    TestResult::Skip("E-04: host 无 VMM/PMM 初始化, 跳过 (依赖裸机页表分配)")
+}
+
+/// 整段 `remove_range` 跨 2 MiB 边界时全部页表项被拆、帧引用归零.
+///
+/// **判别力**: 范围批量拆表按 2 MiB 分片; 若分片边界漏页/重复拆或延迟释放
+/// 在 TLB 失效前写帧链节点, 8 页中跨界的页会出现 PTE 残留或帧计数错误.
+#[cfg(not(feature = "host-test"))]
+fn test_range_unmap_spans_2mb_boundary() -> TestResult {
+    use crate::privileged::mm::mechanism::{vmm_destroy_page_table, vmm_get_physical_in_table};
+    use crate::privileged::mm::pmm::get_pmm;
+
+    let (pml4, frames, mm) = match setup_range_test_mapping() {
+        Ok(v) => v,
+        Err(msg) => return TestResult::Fail(msg),
+    };
+    let start = crate::privileged::glue::usize_from_u64(RANGE_TEST_BASE);
+    let end = crate::privileged::glue::usize_from_u64(
+        RANGE_TEST_BASE + (RANGE_TEST_PAGES as u64) * PAGE_SIZE,
+    );
+    mm.remove_range(start, end, pml4);
+
+    let mut all_unmapped = true;
+    let mut all_released = true;
+    let pmm = get_pmm();
+    for (i, frame) in frames.iter().enumerate() {
+        let va = RANGE_TEST_BASE + (i as u64) * PAGE_SIZE;
+        if vmm_get_physical_in_table(pml4, va) != 0 {
+            all_unmapped = false;
+        }
+        if pmm.frame_ref_count(PhysAddr(*frame)) != 0 {
+            all_released = false;
+        }
+    }
+    vmm_destroy_page_table(pml4);
+    check!(all_unmapped, "跨 2 MiB 边界的 8 页 PTE 必须全部拆除");
+    check!(all_released, "范围拆除必须注销全部 8 页帧引用");
+    TestResult::Pass
+}
+
+/// host-test 无 PMM/VMM 初始化 → 跳过 (依赖裸机页表与物理页)
+#[cfg(feature = "host-test")]
+fn test_range_protect_spans_2mb_boundary() -> TestResult {
+    TestResult::Skip("E-04: host 无 VMM/PMM 初始化, 跳过 (依赖裸机页表分配)")
+}
+
+/// 整段 `mprotect` 跨 2 MiB 边界时全部页权限被改写且物理帧/计数不变.
+#[cfg(not(feature = "host-test"))]
+fn test_range_protect_spans_2mb_boundary() -> TestResult {
+    use crate::privileged::mm::mechanism::{vmm_destroy_page_table, vmm_get_physical_in_table};
+    use crate::privileged::mm::pmm::get_pmm;
+
+    let (pml4, frames, mm) = match setup_range_test_mapping() {
+        Ok(v) => v,
+        Err(msg) => return TestResult::Fail(msg),
+    };
+    let start = crate::privileged::glue::usize_from_u64(RANGE_TEST_BASE);
+    let len = crate::privileged::glue::usize_from_u64((RANGE_TEST_PAGES as u64) * PAGE_SIZE);
+    let end = start + len;
+    let rw = PageFlags::PRESENT | PageFlags::WRITABLE | PageFlags::USER;
+    let ro = PageFlags::PRESENT | PageFlags::USER;
+
+    let mut before = [0u64; RANGE_TEST_PAGES];
+    let mut has_pte = true;
+    for (i, slot) in before.iter_mut().enumerate() {
+        if let Some(pte) = crate::privileged::mm::Vmm::get_pte_value(
+            pml4,
+            VirtAddr(RANGE_TEST_BASE + (i as u64) * PAGE_SIZE),
+        ) {
+            *slot = pte;
+        } else {
+            has_pte = false;
+        }
+    }
+    if !has_pte {
+        mm.remove_range(start, end, pml4);
+        vmm_destroy_page_table(pml4);
+        return TestResult::Fail("初始映射应全部存在 PTE");
+    }
+
+    if mm.mprotect(start, len, ro, pml4).is_err() {
+        mm.remove_range(start, end, pml4);
+        vmm_destroy_page_table(pml4);
+        return TestResult::Fail("范围 mprotect 至只读失败");
+    }
+    let pmm = get_pmm();
+    let mut all_ro = true;
+    let mut phys_same = true;
+    let mut refs_ok = true;
+    for (i, old_pte) in before.iter().enumerate() {
+        let va = RANGE_TEST_BASE + (i as u64) * PAGE_SIZE;
+        let Some(pte) = crate::privileged::mm::Vmm::get_pte_value(pml4, VirtAddr(va)) else {
+            all_ro = false;
+            continue;
+        };
+        if pte == *old_pte || pte & 0b1 == 0 {
+            all_ro = false;
+        }
+        if vmm_get_physical_in_table(pml4, va) != frames[i] {
+            phys_same = false;
+        }
+        if pmm.frame_ref_count(PhysAddr(frames[i])) != 1 {
+            refs_ok = false;
+        }
+    }
+
+    let restored = mm.mprotect(start, len, rw, pml4).is_ok();
+    let mut roundtrip_ok = restored;
+    if restored {
+        for (i, old_pte) in before.iter().enumerate() {
+            let va = RANGE_TEST_BASE + (i as u64) * PAGE_SIZE;
+            if crate::privileged::mm::Vmm::get_pte_value(pml4, VirtAddr(va)) != Some(*old_pte) {
+                roundtrip_ok = false;
+            }
+        }
+    }
+    mm.remove_range(start, end, pml4);
+    vmm_destroy_page_table(pml4);
+    check!(all_ro, "跨 2 MiB 边界 8 页权限必须全部改为只读");
+    check!(phys_same, "改权限不得更换任何一页物理帧");
+    check!(refs_ok, "改权限不得触碰帧持有计数");
+    check!(roundtrip_ok, "范围 mprotect 往返应精确还原全部 PTE");
+    TestResult::Pass
+}
+
+// ============================================================
 // 帧句柄语义: Clone/Drop 与 PMM 持有计数配对 (docs/plan/archive/cr3-lifetime-ownership.md §8.3)
 // ============================================================
 
@@ -3138,6 +3328,8 @@ pub fn register_mm_tests() {
         "mm::vma_teardown": {
             "remove_range_targets_user_table": test_remove_range_targets_user_table,
             "mprotect_targets_user_table": test_mprotect_targets_user_table,
+            "range_unmap_spans_2mb_boundary": test_range_unmap_spans_2mb_boundary,
+            "range_protect_spans_2mb_boundary": test_range_protect_spans_2mb_boundary,
         },
         "mm::pcache": {
             "ref_count_matches_mapping_matrix": test_pcache_ref_count_matches_mapping_matrix,

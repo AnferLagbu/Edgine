@@ -61,6 +61,11 @@ const PXN: u64 = 1 << 53; // EL1 不可执行
 /// 每级页表项数
 const TABLE_ENTRIES: usize = 512;
 
+/// 单次范围 TLB 失效的页数阈值: 超过该页数用一次 `tlbi vmalle1is` 全量广播,
+/// 避免大范围 unmap/mprotect 退化成逐页广播 TLBI (aarch64 上每条广播 + 屏障
+/// 在跨核场景代价显著). 小范围仍逐页 `tlbi vaae1is`, 不误伤其它地址的 TLB 项.
+const TLB_RANGE_FULL_FLUSH_THRESHOLD_PAGES: u64 = 32;
+
 /// 用户 L0 表的**保留槽**下标 (VA `0x0000_0080_0000_0000` = 512 GiB).
 ///
 /// 该 VA 段用户态从不使用 (实测用户面仅占 L0 索引 0/170/255), 故借它关联本进程的
@@ -599,20 +604,65 @@ impl Aarch64Vmm {
         if root_paddr == 0 {
             return;
         }
-
         let guard = Self::acquire_lock();
+        let page = virt.as_u64() & !(PAGE_SIZE - 1);
+        if Self::protect_page_in_table_locked(root_paddr, page, new_flags.bits()) {
+            Self::flush_tlb_range_locked(page, page.saturating_add(PAGE_SIZE));
+        }
+        Self::release_lock(guard);
+    }
 
-        let vaddr = virt.as_u64();
+    /// 批量修改指定页表中 `[start, end)` 范围的页面保护属性.
+    ///
+    /// 整个区间只取一次 `VMM_LOCK` 并按 2 MiB 分片做范围 TLB 失效: 小范围逐页
+    /// `tlbi vaae1is` 且只做首尾一组屏障, 大范围单条 `tlbi vmalle1is`; 避免
+    /// 大 VMA `mprotect` 退化成逐页加锁 + 逐页广播失效.
+    pub fn protect_range_in_table(
+        root_paddr: u64,
+        start: VirtAddr,
+        end: VirtAddr,
+        new_flags: PageFlags,
+    ) {
+        if root_paddr == 0 || end.as_u64() <= start.as_u64() {
+            return;
+        }
+        let range_start = start.as_u64() & !(PAGE_SIZE - 1);
+        let range_end = end.as_u64().saturating_add(PAGE_SIZE - 1) & !(PAGE_SIZE - 1);
+        if range_end <= range_start {
+            return;
+        }
+        let guard = Self::acquire_lock();
         let raw_flags = new_flags.bits();
+        let chunk_bytes = (TABLE_ENTRIES as u64) * PAGE_SIZE;
+        let mut range_va = range_start;
+        while range_va < range_end {
+            let boundary = (range_va & !(chunk_bytes - 1)).saturating_add(chunk_bytes);
+            let chunk_end = range_end.min(boundary);
+            let mut touched = false;
+            let mut va = range_va;
+            while va < chunk_end {
+                touched |= Self::protect_page_in_table_locked(root_paddr, va, raw_flags);
+                va = va.saturating_add(PAGE_SIZE);
+            }
+            if touched {
+                Self::flush_tlb_range_locked(range_va, chunk_end);
+            }
+            range_va = chunk_end;
+        }
+        Self::release_lock(guard);
+    }
 
+    /// 在已持 `VMM_LOCK` 的临界区内改单页权限, 不执行 TLB 失效.
+    ///
+    /// 返回是否实际修改了某个有效描述符 (未映射路径返回 false).
+    fn protect_page_in_table_locked(root_paddr: u64, vaddr: u64, raw_flags: u64) -> bool {
         // SAFETY: root_paddr 是调用方指定的 L0 页表物理地址, phys_to_virt 转换为内核 VA.
         let l0 = phys_to_virt(root_paddr) as *mut u64;
         let l0_idx = l0_index(vaddr);
 
         let l1 = Self::get_next_level(l0, l0_idx);
         if l1.is_null() {
-            Self::release_lock(guard);
-            return;
+            return false;
         }
         let l1_idx = l1_index(vaddr);
 
@@ -621,21 +671,17 @@ impl Aarch64Vmm {
         unsafe {
             let l1_entry = ptr::read_volatile(l1.add(l1_idx));
             if (l1_entry & 0b11) == DESC_TYPE_BLOCK {
-                // L1 块映射 (1GB): 修改权限位
                 let paddr = l1_entry & 0x0000_FFFF_FFFF_F000;
                 let new_desc =
                     block_flags_to_descriptor(raw_flags, paddr, 1, 0x0000_FFFF_FFFF_F000);
                 ptr::write_volatile(l1.add(l1_idx), new_desc);
-                core::arch::asm!("dsb ishst", "tlbi vaae1is, {}", "dsb ish", "isb", in(reg) vaddr >> 12);
-                Self::release_lock(guard);
-                return;
+                return true;
             }
         }
 
         let l2 = Self::get_next_level(l1, l1_idx);
         if l2.is_null() {
-            Self::release_lock(guard);
-            return;
+            return false;
         }
         let l2_idx = l2_index(vaddr);
 
@@ -644,21 +690,17 @@ impl Aarch64Vmm {
         unsafe {
             let l2_entry = ptr::read_volatile(l2.add(l2_idx));
             if (l2_entry & 0b11) == DESC_TYPE_BLOCK {
-                // L2 块映射 (2MB): 修改权限位
                 let paddr = l2_entry & 0x0000_FFFF_FFFF_F000;
                 let new_desc =
                     block_flags_to_descriptor(raw_flags, paddr, 2, 0x0000_FFFF_FFFF_F000);
                 ptr::write_volatile(l2.add(l2_idx), new_desc);
-                core::arch::asm!("dsb ishst", "tlbi vaae1is, {}", "dsb ish", "isb", in(reg) vaddr >> 12);
-                Self::release_lock(guard);
-                return;
+                return true;
             }
         }
 
         let l3 = Self::get_next_level(l2, l2_idx);
         if l3.is_null() {
-            Self::release_lock(guard);
-            return;
+            return false;
         }
         let l3_idx = l3_index(vaddr);
 
@@ -668,16 +710,13 @@ impl Aarch64Vmm {
             let l3_entry = ptr::read_volatile(l3.add(l3_idx));
             if l3_entry == 0 {
                 // 页未映射, 无需修改
-                Self::release_lock(guard);
-                return;
+                return false;
             }
             let paddr = l3_entry & 0x0000_FFFF_FFFF_F000;
             let new_desc = page_flags_to_descriptor(raw_flags, paddr);
             ptr::write_volatile(l3.add(l3_idx), new_desc);
-            core::arch::asm!("dsb ishst", "tlbi vaae1is, {}", "dsb ish", "isb", in(reg) vaddr >> 12);
         }
-
-        Self::release_lock(guard);
+        true
     }
 
     /// 拆分 2MB 块映射 (aarch64 上为空操作: 可并存 4KB 页, 仅为与 x86_64 接口对齐).
@@ -785,36 +824,124 @@ impl Aarch64Vmm {
 
     /// 在指定根页表中卸载单个虚拟页映射 (根地址为 0 时直接返回).
     pub fn unmap_page_in_table(root_paddr: u64, virt: VirtAddr) {
-        if root_paddr == 0 {
+        let page = virt.as_u64() & !(PAGE_SIZE - 1);
+        Self::unmap_range_in_table(
+            root_paddr,
+            VirtAddr(page),
+            VirtAddr(page.saturating_add(PAGE_SIZE)),
+        );
+    }
+
+    /// 在指定根页表中批量卸载 `[start, end)` 范围内的映射.
+    ///
+    /// 整个区间只取一次 `VMM_LOCK`, 按 2 MiB 页表分片处理: 每片先在锁内清页表项
+    /// 并暂存待释放帧, 完成该片的范围 TLB 失效后才把帧送入延迟释放链, 最后整段
+    /// 只登记一次远程 shootdown. 这样 3 MiB 映射的 768 页拆除不再产生 768 次
+    /// 锁/广播 TLBI/远程 IPI, 而是每片一次范围失效 (大范围退化为单条
+    /// `tlbi vmalle1is`).
+    pub fn unmap_range_in_table(root_paddr: u64, start: VirtAddr, end: VirtAddr) {
+        if root_paddr == 0 || end.as_u64() <= start.as_u64() {
+            return;
+        }
+        let range_start = start.as_u64() & !(PAGE_SIZE - 1);
+        let range_end = end.as_u64().saturating_add(PAGE_SIZE - 1) & !(PAGE_SIZE - 1);
+        if range_end <= range_start {
             return;
         }
 
         let guard = Self::acquire_lock();
+        let chunk_bytes = (TABLE_ENTRIES as u64) * PAGE_SIZE;
+        let mut range_va = range_start;
+        let mut touched_any = false;
+        while range_va < range_end {
+            let boundary = (range_va & !(chunk_bytes - 1)).saturating_add(chunk_bytes);
+            let chunk_end = range_end.min(boundary);
+            let mut batch = super::RangeReleaseBatch::new();
+            let mut chunk_touched = false;
+            let mut va = range_va;
+            while va < chunk_end {
+                chunk_touched |= Self::unmap_page_in_table_locked(root_paddr, va, &mut batch);
+                va = va.saturating_add(PAGE_SIZE);
+            }
+            if chunk_touched {
+                Self::flush_tlb_range_locked(range_va, chunk_end);
+                batch.release_after_flush();
+                touched_any = true;
+            }
+            range_va = chunk_end;
+        }
 
-        let vaddr = virt.as_u64();
+        if touched_any
+            && crate::privileged::smp::is_enabled()
+            && crate::privileged::smp::get_cpu_count() > 1
+        {
+            super::deferred_free::mark_remote_shootdown();
+        }
+        Self::release_lock(guard);
+    }
 
+    /// 对 `[start, end)` 执行范围 TLB 失效 (调用方已持 `VMM_LOCK`).
+    ///
+    /// 页数不超过阈值时逐页 `tlbi vaae1is` (All-ASID/Inner-Shareable, 覆盖当前
+    /// 固定 ASID=0 下的全部用户页表), 但只做一次 `dsb ishst` 前置与一次
+    /// `dsb ish; isb` 收尾; 超过阈值时改用单条 `tlbi vmalle1is` 全量广播.
+    /// 后者的代价是内核高半区 TLB 也会被顺带刷新, 但远优于上千次逐页广播.
+    fn flush_tlb_range_locked(start: u64, end: u64) {
+        let start = start & !(PAGE_SIZE - 1);
+        let end = end.saturating_add(PAGE_SIZE - 1) & !(PAGE_SIZE - 1);
+        if end <= start {
+            return;
+        }
+        let pages = (end - start) / PAGE_SIZE;
+        if pages > TLB_RANGE_FULL_FLUSH_THRESHOLD_PAGES {
+            // SAFETY: 标准全量 TLB 失效序列；`vmalle1is` 广播到 inner-shareable 域.
+            unsafe {
+                core::arch::asm!("dsb ishst", "tlbi vmalle1is", "dsb ish", "isb");
+            }
+            return;
+        }
+        // SAFETY: 标准 TLB 范围失效序列；ARM 要求 tlbi 操作数为 VA 右移 12 位.
+        // 前置 dsb ishst 与循环外的 dsb ish/isb 只各做一次 (不逐页重复屏障).
+        unsafe {
+            core::arch::asm!("dsb ishst");
+            let mut va = start;
+            while va < end {
+                core::arch::asm!("tlbi vaae1is, {}", in(reg) va >> 12);
+                va += PAGE_SIZE;
+            }
+            core::arch::asm!("dsb ish", "isb");
+        }
+    }
+
+    /// 在已持 `VMM_LOCK` 的临界区内卸载单页, 不执行 TLB 失效也不立即归还帧.
+    ///
+    /// 返回是否走到了 L3 页表并完成叶子处理 (与旧单页函数的失效登记判据一致).
+    /// 用户 leaf 帧与变空后摘下的页表帧只暂存到 `batch`, 由调用方在本批范围
+    /// TLB 失效之后统一结算 —— 不能在失效前写帧前 16 字节的延迟链节点.
+    fn unmap_page_in_table_locked(
+        root_paddr: u64,
+        vaddr: u64,
+        batch: &mut super::RangeReleaseBatch,
+    ) -> bool {
         // SAFETY: phys_to_virt(root_paddr) gives kernel VA for page table walk.
         let l0 = phys_to_virt(root_paddr) as *mut u64;
         let l0_idx = l0_index(vaddr);
 
         let l1 = Self::get_next_level(l0, l0_idx);
         if l1.is_null() {
-            Self::release_lock(guard);
-            return;
+            return false;
         }
         let l1_idx = l1_index(vaddr);
 
         let l2 = Self::get_next_level(l1, l1_idx);
         if l2.is_null() {
-            Self::release_lock(guard);
-            return;
+            return false;
         }
         let l2_idx = l2_index(vaddr);
 
         let l3 = Self::get_next_level(l2, l2_idx);
         if l3.is_null() {
-            Self::release_lock(guard);
-            return;
+            return false;
         }
         let l3_idx = l3_index(vaddr);
 
@@ -826,26 +953,16 @@ impl Aarch64Vmm {
             entry
         };
 
-        // TLB 失效 — 必须在释放页表页前执行, 以避免投机性遍历落入已释放物理页.
-        // SAFETY: 标准 TLB 失效序列；ARM 架构要求 tlbi vaae1is 的操作数是虚拟地址右移12位（页帧号）。
-        unsafe {
-            core::arch::asm!("dsb ishst", "tlbi vaae1is, {}", "dsb ish", "isb", in(reg) vaddr >> 12);
-        }
-
         // §8.1 规则 3: 拆除用户 leaf 即注销该映射持有的一份帧引用, 归零才释放.
         // **必须过滤用户 leaf**: KPTI supervisor 页与内核页表共享同一物理帧, 参与计数
         // 会误释放; 设备/MMIO 映射的 pfn 越界, frame_dec 侧 fail-closed 拒绝.
-        // 释放时机**严格晚于**上面的 tlbi + dsb ish —— 先让所有核停止使用该映射,
-        // 再归还物理帧 (aarch64 广播失效即追平, 归还时机见 `mm::release_frame_locked`).
+        // 真正注销与入延迟链推迟到本批范围 TLB 失效之后 (`release_after_flush`).
         if is_user_leaf(old_entry) {
-            let user_phys = old_entry & 0x0000_FFFF_FFFF_F000;
-            if get_pmm().frame_dec(PhysAddr(user_phys)) {
-                super::release_frame_locked(PhysAddr(user_phys));
-            }
+            batch.push_data(old_entry & 0x0000_FFFF_FFFF_F000);
         }
 
-        // 递归释放空的中间页表页, 避免 unmap 间内存泄漏
-        // (destroy_page_table 仅在进程销毁时执行).
+        // 摘除空的中间页表页, 避免 unmap 间内存泄漏 (destroy_page_table 仅在
+        // 进程销毁时执行). 页表帧同样先暂存, 待本批 TLB 失效后再归还.
         if Self::is_table_empty(l3) {
             // SAFETY: 读取/清除 L2 中指向 L3 的表项；l2_idx < 512。
             let l3_paddr = unsafe {
@@ -857,7 +974,7 @@ impl Aarch64Vmm {
             unsafe {
                 core::arch::asm!("dsb ishst");
             }
-            Self::free_table_locked(l3_paddr);
+            batch.push_table(l3_paddr);
 
             // Check L2 recursively
             if Self::is_table_empty(l2) {
@@ -868,12 +985,11 @@ impl Aarch64Vmm {
                     l1_entry & 0x0000_FFFF_FFFF_F000
                 };
                 // SAFETY: dsb ishst 使上方对 L1 槽位的清零在 inner-shareable 域内先于
-                // 后续观测完成, 其它核的 walker 不会再取到指向 L2 的旧表项; 屏障之后
-                // 才 free_table_locked 归还 L2 帧. 本路径在 acquire_lock 的 VMM_LOCK 内.
+                // 后续观测完成, 其它核的 walker 不会再取到指向 L2 的旧表项.
                 unsafe {
                     core::arch::asm!("dsb ishst");
                 }
-                Self::free_table_locked(l2_paddr);
+                batch.push_table(l2_paddr);
 
                 // Check L1 recursively
                 if Self::is_table_empty(l1) {
@@ -883,31 +999,19 @@ impl Aarch64Vmm {
                         ptr::write_volatile(l0.add(l0_idx), 0);
                         l0_entry & 0x0000_FFFF_FFFF_F000
                     };
-                    // SAFETY: 同一屏障判据, 作用对象是 L0 槽位: dsb ishst 保证该清零
-                    // 先于「归还 L1 帧」被 inner-shareable 域内其它核观测到; 随后
-                    // mirror_l0_slot_to_el1_view 把清零同步到 EL1 视图 (KPTI S3),
-                    // 再 free_table_locked. 全程在 VMM_LOCK 内.
+                    // SAFETY: dsb ishst 保证 L0 槽位清零先于后续归还可见.
                     unsafe {
                         core::arch::asm!("dsb ishst");
                     }
                     // KPTI 方案 S3: 清空必须同步到 EL1 视图 —— 否则视图残留指向即将
                     // 归还的 L1 页的陈旧表项 (UAF).
                     Self::mirror_l0_slot_to_el1_view(l0, l0_idx);
-                    Self::free_table_locked(l1_paddr);
+                    batch.push_table(l1_paddr);
                 }
             }
         }
 
-        // 拆除映射即移除既有翻译, 且本临界区可能已把数据帧 / 变空的页表页送入延迟释放链:
-        // 若在线他核仍持有经陈旧映射缓存的 TLB 项, 页被重分配后他核可能访问到他人占用
-        // 的物理页. 故登记"需远程失效", 由 release_lock 出临界区后发布新代 + 定向 IPI,
-        // 待全部在线核追平后再真正释放 (aarch64 的 `tlbi vaae1is` 只保证映射变更本身
-        // 对被遍历可见, 不保证已开始的 in-flight 遍历已完成 —— 需对端 `dsb` 追平).
-        if crate::privileged::smp::is_enabled() && crate::privileged::smp::get_cpu_count() > 1 {
-            super::deferred_free::mark_remote_shootdown();
-        }
-
-        Self::release_lock(guard);
+        true
     }
 
     /// 当一个页表页的全部 512 项均为 0 时返回 true.
