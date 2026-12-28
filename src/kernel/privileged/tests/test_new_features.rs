@@ -98,6 +98,7 @@ fn test_elf_magic_rejected() -> TestResult {
 
 fn test_elf_valid_minimal() -> TestResult {
     use crate::privileged::proc::Elf64Header;
+    use crate::privileged::proc::elf::verify::{EM_X86_64, EXPECTED_E_MACHINE};
     // SAFETY: `Elf64Header` 全字段都是整数与定长字节数组, 全零位模式合法.
     let mut hdr = unsafe { core::mem::zeroed::<Elf64Header>() };
     hdr.ident[0] = 0x7F;
@@ -105,7 +106,8 @@ fn test_elf_valid_minimal() -> TestResult {
     hdr.ident[2] = b'L';
     hdr.ident[3] = b'F';
     hdr.ident[4] = 2; // ELFCLASS64
-    hdr.machine = 0x3E; // x86_64
+    // 裸机只接受本目标架构机器码; host 不绑定架构, 用 x86_64 代表合法 ELF.
+    hdr.machine = EXPECTED_E_MACHINE.unwrap_or(EM_X86_64);
     hdr.phentsize = 56; // sizeof(Elf64Phdr)
     // SAFETY: `hdr` 是本地有效 `Elf64Header`; 按同起点、长度恰为结构体大小构造 u8 只读切片.
     let bytes = unsafe {

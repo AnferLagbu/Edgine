@@ -216,19 +216,22 @@
   - 描述：双架构构建、宿主/内核宿主测试、双架构 rustdoc 全绿；aarch64 内核测试新增
     ASID 三用例通过；双架构 QEMU 启动与 aarch64 GFX-5 子腿通过且无耗时回归；`audit full`
     通过且无新增 `✗`。
-  - 方案：以实际门禁读数和 QEMU 日志回填；aarch64 kernel_test 中既有的
+  - 方案：以实际门禁读数和 QEMU 日志回填；aarch64 kernel_test 中当时既有的
     `mm::cow::private_file_mapping_keeps_pcache_on_cow`（按 x86 `PageFlags::WRITABLE`
-    位判 aarch64 原始 PTE）与 `Proc::fork_cow_failure_rolls_back` OOM 属基线问题，单独
-    登记不作为 TM-2 放行依据。
+    位判 aarch64 原始 PTE）与 `Proc::fork_cow_failure_rolls_back` 分配失败属基线问题，
+    已由 [baseline-kernel-test-repair.md](./baseline-kernel-test-repair.md) 单独收口，
+    不作为 TM-2 放行依据。
   - 状态：[X]（读数见 [progress-active-tasks.md](./progress-active-tasks.md) 顶部）
 - **TM-3 验收**
   - 描述：双架构构建、宿主与内核宿主测试全绿；新增 `mm::tlb_active::{root_registry,
     targeted_smp}` 在 x86_64 与 aarch64 的 kernel_test QEMU 运行期实际 PASS；宿主契约
     测试锁住定向 API 与旧全量 API 退休；`audit full` 通过且无新增 `✗`；rustdoc 双架构
     exit 0；保留链遍历上界且无 ACK 等待。
-  - 方案：以实际门禁读数与日志回填；`Proc::fork_cow_failure_rolls_back` 在 512 MiB
-    QEMU 中 OOM 及 aarch64 `private_file_mapping_keeps_pcache_on_cow` 的既有 PTE 位判定
-    失败属基线问题，单独保留不作为 TM-3 放行依据。
+  - 方案：以实际门禁读数与日志回填；`Proc::fork_cow_failure_rolls_back` 的分配失败
+    及 aarch64 `private_file_mapping_keeps_pcache_on_cow` 的既有 PTE 位判定失败属基线
+    测试问题（均非生产缺陷），已由
+    [baseline-kernel-test-repair.md](./baseline-kernel-test-repair.md) 单独收口，不作为
+    TM-3 放行依据。
   - 状态：[X]（读数见 [progress-active-tasks.md](./progress-active-tasks.md) 顶部）
 
 ### 变更记录
@@ -240,4 +243,5 @@
   新增 ASID 三内核用例并通过门禁与 QEMU 回归。
 - TM-3：落地按页表根活跃 CPU 集合的定向 shootdown、定向延迟释放代际与 COW pending
   目标集合；补充 `targeted_smp`/`root_registry` 内核用例及宿主契约锁，保留 fail-closed
-  链遍历上界且不引入 ACK 等待。
+  链遍历上界且不引入 ACK 等待。收尾时原登记的基线测试问题转入
+  [baseline-kernel-test-repair.md](./baseline-kernel-test-repair.md) 单独立项收口。

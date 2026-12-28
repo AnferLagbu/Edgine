@@ -698,6 +698,24 @@ pub(super) fn cow_setup_mapped_page() -> Result<(u64, PhysAddr), &'static str> {
     Ok((pml4, phys))
 }
 
+/// 权限位极性判据 (#128): 返回 `(掩码, 置只读值, 恢复可写值)`.
+///
+/// x86_64 是**清** WRITABLE(bit1) 得只读; aarch64 是**置** AP[2](bit7) 得只读
+/// (`AP_BOTH_RW`=0b01 → `AP_BOTH_RO`=0b11, 见 `vmm_aarch64::page_flags_to_descriptor`).
+/// 掩码含 bits[1:0] (描述符类型) 以同时钉住"仍是 4KB 页 leaf";
+/// aarch64 的 bit6 (AP[1]) 保持置位亦是 `is_user_leaf` 判据位.
+#[cfg(not(feature = "host-test"))]
+fn cow_pte_permission_bits() -> (u64, u64, u64) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        (0b111u64, 0b101u64, 0b111u64)
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        (0b1100_0011u64, 0b1100_0011u64, 0b0100_0011u64)
+    }
+}
+
 /// COW 测试用虚拟地址 (低半区, 页对齐; 与 `count_present_user_pages` 用例同区)
 #[cfg(not(feature = "host-test"))]
 const COW_TEST_VA: u64 = 0x40_0000;
@@ -725,18 +743,7 @@ fn test_cow_child_write_isolated_from_parent() -> TestResult {
     use crate::privileged::mm::mechanism::{vmm_destroy_page_table, vmm_get_physical_in_table};
     use crate::privileged::mm::pmm::get_pmm;
 
-    // 权限位极性判据 (#128): `(掩码, 置只读值, 恢复可写值)`, 两架构各自成文 ——
-    // x86_64 是**清** WRITABLE(bit1) 得只读, aarch64 是**置** AP[2](bit7) 得只读
-    // (`AP_BOTH_RW`=0b01 → `AP_BOTH_RO`=0b11, 见 `vmm_aarch64::page_flags_to_descriptor`).
-    // 旧 aarch64 分支按 x86 直觉写成"清 bit7", 极性反了 ⇒ fork 后父子 leaf 都可写,
-    // 缺页永不触发. 掩码含 bits[1:0] (描述符类型) 以同时钉住"仍是 4KB 页 leaf";
-    // aarch64 的 bit6 (AP[1]) 保持置位亦是 `is_user_leaf` 判据位 —— 清掉它会让拆除侧
-    // 的 `frame_dec` 集合与 fork 侧的 `frame_inc` 失配.
-    #[cfg(target_arch = "x86_64")]
-    let (perm_mask, perm_readonly, perm_writable) = (0b111u64, 0b101u64, 0b111u64);
-    #[cfg(target_arch = "aarch64")]
-    let (perm_mask, perm_readonly, perm_writable) =
-        (0b1100_0011u64, 0b1100_0011u64, 0b0100_0011u64);
+    let (perm_mask, perm_readonly, perm_writable) = cow_pte_permission_bits();
 
     let pmm = get_pmm();
     let (parent, phys) = match cow_setup_mapped_page() {
@@ -870,10 +877,7 @@ fn test_cow_shared_mapping_skips_cow() -> TestResult {
         pmm.frame_ref_count(phys) == 2,
         "共享映射 fork 后持有者数应为 2"
     );
-    #[cfg(target_arch = "x86_64")]
-    let (perm_mask, perm_writable) = (0b111u64, 0b111u64);
-    #[cfg(target_arch = "aarch64")]
-    let (perm_mask, perm_writable) = (0b1100_0011u64, 0b0100_0011u64);
+    let (perm_mask, _, perm_writable) = cow_pte_permission_bits();
     let child_pte = Vmm::get_pte_value(child, VirtAddr(COW_TEST_VA));
     let parent_pte = Vmm::get_pte_value(parent, VirtAddr(COW_TEST_VA));
     check!(
@@ -977,9 +981,10 @@ fn test_cow_shared_file_mapping_retains_pcache() -> TestResult {
         pmm.frame_ref_count(PhysAddr(cache_phys)) == 3,
         "fork 后帧计数应为 ref_count + 1"
     );
+    let (perm_mask, _, perm_writable) = cow_pte_permission_bits();
     check!(
         Vmm::get_pte_value(child, VirtAddr(COW_TEST_VA))
-            .is_some_and(|pte| pte & PageFlags::WRITABLE.bits() != 0),
+            .is_some_and(|pte| pte & perm_mask == perm_writable),
         "共享文件页子 leaf 必须保持可写"
     );
 
@@ -1074,9 +1079,10 @@ fn test_cow_private_file_mapping_keeps_pcache_on_cow() -> TestResult {
         pmm.frame_ref_count(PhysAddr(cache_phys)) == 3,
         "fork 后帧计数应为 ref_count + 1"
     );
+    let (perm_mask, perm_readonly, perm_writable) = cow_pte_permission_bits();
     check!(
         Vmm::get_pte_value(child, VirtAddr(COW_TEST_VA))
-            .is_some_and(|pte| pte & PageFlags::WRITABLE.bits() == 0),
+            .is_some_and(|pte| pte & perm_mask == perm_readonly),
         "私有文件页 fork 后子 leaf 必须只读"
     );
 
@@ -1098,7 +1104,7 @@ fn test_cow_private_file_mapping_keeps_pcache_on_cow() -> TestResult {
     );
     check!(
         Vmm::get_pte_value(child, VirtAddr(COW_TEST_VA))
-            .is_some_and(|pte| pte & PageFlags::WRITABLE.bits() != 0),
+            .is_some_and(|pte| pte & perm_mask == perm_writable),
         "COW 后子 leaf 必须恢复可写"
     );
 

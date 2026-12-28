@@ -187,10 +187,6 @@ static COW_PENDING_RING: CowPendingCell = CowPendingCell(UnsafeCell::new(CowPend
 /// 帧归还/再 fork 覆盖). 本计数让溢出从不可见变为可观测.
 static COW_PENDING_OVERFLOW_EVENTS: AtomicU64 = AtomicU64::new(0);
 
-/// 分配失败注入的"未武装"标记 (见 `PhysicalMemoryManager::alloc_fail_countdown`).
-#[cfg(any(test, feature = "kernel_test"))]
-const ALLOC_FAIL_DISARMED: u32 = u32::MAX;
-
 /// 物理 RAM 基地址
 /// `x86_64`: 0 (multiboot 给出的物理内存从 0 开始)
 /// aarch64: 0x40000000 (QEMU virt 机器 RAM 基址)
@@ -1103,14 +1099,6 @@ pub struct PhysicalMemoryManager {
     total_allocs: AtomicU64,
     total_frees: AtomicU64,
     failed_allocs: AtomicU64,
-    /// 分配失败注入剩余次数: `ALLOC_FAIL_DISARMED` 表示未武装, 否则为"还需成功分配
-    /// 的次数", 归零后下一次 `alloc_page` 及之后一律返回 `None`.
-    ///
-    /// 仅 `test` / `kernel_test` 配置编译, 生产二进制不含 (避免死代码, F9).
-    /// 用途: 构造"COW 克隆中途分配失败"的确定性状态, 供回滚用例判别
-    /// (见 docs/plan/archive/cr3-lifetime-ownership.md §5.2 注入 2).
-    #[cfg(any(test, feature = "kernel_test"))]
-    alloc_fail_countdown: AtomicU32,
     // ---- Buddy 分配器 ----
     /// H-04 (2026-09-09): 内存元数据载体 — 生产为 `RawMetaStore` (裸指针),
     /// host 测试经 `inject_meta_store` 注入 `VecMetaStore` (`Vec<u8>` 堆载体).
@@ -1268,8 +1256,6 @@ impl PhysicalMemoryManager {
             total_allocs: AtomicU64::new(0),
             total_frees: AtomicU64::new(0),
             failed_allocs: AtomicU64::new(0),
-            #[cfg(any(test, feature = "kernel_test"))]
-            alloc_fail_countdown: AtomicU32::new(ALLOC_FAIL_DISARMED),
             store: UnsafeCell::new(None),
             buddy_heads: UnsafeCell::new([SENTINEL; MAX_BUDDY_ORDER as usize + 1]),
             buddy_reserve_deferred: UnsafeCell::new(alloc::vec::Vec::new()),
@@ -1954,52 +1940,12 @@ impl PhysicalMemoryManager {
         marked
     }
 
-    /// 武装"分配失败注入": 接下来的 `skip` 次 `alloc_page` 照常成功, 其后一律返回 `None`.
-    ///
-    /// 仅 `test` / `kernel_test` 配置编译 (调用方为回滚用例). 生产二进制不含本入口,
-    /// 故不可作为运行期降级开关使用.
-    #[cfg(any(test, feature = "kernel_test"))]
-    pub fn arm_alloc_failure(&self, skip: u32) {
-        self.alloc_fail_countdown.store(skip, Ordering::SeqCst);
-    }
-
-    /// 解除"分配失败注入", 恢复常态分配.
-    ///
-    /// 用例必须在断言前调用 (含失败分支), 否则注入会泄漏到后续用例.
-    #[cfg(any(test, feature = "kernel_test"))]
-    pub fn disarm_alloc_failure(&self) {
-        self.alloc_fail_countdown
-            .store(ALLOC_FAIL_DISARMED, Ordering::SeqCst);
-    }
-
-    /// 消费一次注入计数: 返回 `true` 表示本次分配应失败 (计数已归零).
-    ///
-    /// 未武装时恒 `false` 且不触碰计数; 武装后每次调用递减一次, 归零即失败.
-    #[cfg(any(test, feature = "kernel_test"))]
-    fn alloc_fail_should_fail(&self) -> bool {
-        let remaining = self.alloc_fail_countdown.load(Ordering::SeqCst);
-        if remaining == ALLOC_FAIL_DISARMED {
-            return false;
-        }
-        if remaining == 0 {
-            return true;
-        }
-        self.alloc_fail_countdown
-            .store(remaining - 1, Ordering::SeqCst);
-        false
-    }
-
     /// 分配单页.
     ///
     /// 标 `#[track_caller]` 以使帧所有权元数据记到真正的分配者 (见
     /// `Self::note_frame_alloc`).
     #[track_caller]
     pub fn alloc_page(&self) -> Option<PhysAddr> {
-        #[cfg(any(test, feature = "kernel_test"))]
-        if self.alloc_fail_should_fail() {
-            self.failed_allocs.fetch_add(1, Ordering::Relaxed);
-            return None;
-        }
         let flags = self.acquire_lock();
         let result = self.do_alloc(0);
         match result {

@@ -178,6 +178,38 @@ pub fn clone_user_page_table_cow_with_ranges(
     result
 }
 
+/// 克隆子树页表帧分配失败注入剩余次数; `u32::MAX` 表示未武装.
+///
+/// 只作用于 `alloc_clone_frame` 的四个结构帧分配点 (child PML4 / PDPT / PD / PT),
+/// 不会拦截 `Process` 描述符、Vec/Box 等全局分配器的页请求.
+#[cfg(all(feature = "kernel_test", not(feature = "host-test")))]
+static CLONE_ALLOC_FAIL_COUNTDOWN: core::sync::atomic::AtomicU32 =
+    core::sync::atomic::AtomicU32::new(u32::MAX);
+
+/// 武装/解除克隆子树页表帧分配失败注入 (仅供 `fork_cow_failure_rolls_back` 测试使用).
+#[cfg(all(feature = "kernel_test", not(feature = "host-test")))]
+pub(crate) fn set_clone_alloc_failure_for_test(skip: Option<u32>) {
+    CLONE_ALLOC_FAIL_COUNTDOWN.store(
+        skip.unwrap_or(u32::MAX),
+        core::sync::atomic::Ordering::SeqCst,
+    );
+}
+
+/// 分配一个克隆子树结构帧；测试配置下按次数注入失败，其余分配器不受影响.
+fn alloc_clone_frame(pmm: &super::pmm::PhysicalMemoryManager) -> Option<PhysAddr> {
+    #[cfg(all(feature = "kernel_test", not(feature = "host-test")))]
+    {
+        let remaining = CLONE_ALLOC_FAIL_COUNTDOWN.load(core::sync::atomic::Ordering::SeqCst);
+        if remaining != u32::MAX {
+            if remaining == 0 {
+                return None;
+            }
+            CLONE_ALLOC_FAIL_COUNTDOWN.store(remaining - 1, core::sync::atomic::Ordering::SeqCst);
+        }
+    }
+    pmm.alloc_page()
+}
+
 fn clone_user_page_table_cow_inner(
     parent_pml4: u64,
     shared_ranges: &[SharedFileRange],
@@ -189,7 +221,7 @@ fn clone_user_page_table_cow_inner(
 
     let pmm = super::pmm::get_pmm();
     // 阶段 1 的首个分页帧: 此刻尚无任何已建子树, 失败无需回滚
-    let child_pml4_phys = pmm.alloc_page()?;
+    let child_pml4_phys = alloc_clone_frame(pmm)?;
     let kernel_pml4 = vmm::get_kernel_pml4();
 
     let child_pml4_virt = child_pml4_phys.to_virt().0 as *mut u64;
@@ -355,7 +387,7 @@ fn clone_child_user_half(parent_pml4: u64, child_pml4_virt: *mut u64) -> Option<
 fn clone_child_pdpt(parent_pml4e: u64, child_pml4_virt: *mut u64, i: usize) -> Option<()> {
     let pmm = super::pmm::get_pmm();
     // 分配失败即回滚: 释放已建的子树页表帧 (此刻父页表未被改动、未登记任何持有者)
-    let child_pdpt_phys = pmm.alloc_page()?;
+    let child_pdpt_phys = alloc_clone_frame(pmm)?;
     if child_pdpt_phys.as_u64() == (parent_pml4e & 0x000F_FFFF_FFFF_F000) {
         crate::klog_error!(
             "[K4PT] child PDPT == parent PDPT frame={:#X}",
@@ -397,7 +429,7 @@ fn clone_child_pdpt(parent_pml4e: u64, child_pml4_virt: *mut u64, i: usize) -> O
 /// 2MB 大页原样复制 (不参与 COW), 其余项建立子 PT.
 fn clone_child_pd(parent_pdpte: u64, child_pdpt_virt: *mut u64, j: usize) -> Option<()> {
     let pmm = super::pmm::get_pmm();
-    let child_pd_phys = pmm.alloc_page()?;
+    let child_pd_phys = alloc_clone_frame(pmm)?;
     if child_pd_phys.as_u64() == (parent_pdpte & 0x000F_FFFF_FFFF_F000) {
         crate::klog_error!(
             "[K4PT] child PD == parent PD frame={:#X}",
@@ -448,7 +480,7 @@ fn clone_child_pd(parent_pdpte: u64, child_pdpt_virt: *mut u64, j: usize) -> Opt
 /// 阶段 1 的 PT 层: 分配子 PT 并挂到子 PD 的第 `k` 项, leaf PTE 逐项原值复制.
 fn clone_child_pt(parent_pde: u64, child_pd_virt: *mut u64, k: usize) -> Option<()> {
     let pmm = super::pmm::get_pmm();
-    let child_table_phys = pmm.alloc_page()?;
+    let child_table_phys = alloc_clone_frame(pmm)?;
     if child_table_phys.as_u64() == (parent_pde & 0x000F_FFFF_FFFF_F000) {
         crate::klog_error!(
             "[K4PT] child PT == parent PT frame={:#X}",

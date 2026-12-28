@@ -387,12 +387,13 @@ fn test_cr3_transfer_source_cleared() -> TestResult {
 /// - 克隆中途失败不回滚已建子树页表帧 (修复前形态: 4 处 `alloc_page()?` 直接返回)
 ///   ⇒ 空闲页数不复原 ⇒ 第三项断言 FAIL.
 ///
-/// 注入面 (`PhysicalMemoryManager::arm_alloc_failure`) 只拦 `alloc_page`; 子进程描述符
-/// 走 `alloc_pages`/slab, 不消耗注入计数, 故 4 轮迭代逐一命中克隆内部的
-/// PML4 → PDPT → PD → PT 四个页表帧分配点.
+/// 注入面是 COW 克隆内部的按次结构帧失败点 (`set_clone_alloc_failure_for_test`)，
+/// 只拦 child PML4 → PDPT → PD → PT 四个页表帧分配，不碰子进程描述符或全局分配器；
+/// 4 轮 `skip=0..3` 逐一命中，避免宽口径 PMM 计数被 `Process` 描述符页消耗后误伤后续分配.
 #[cfg(all(feature = "kernel_test", not(feature = "host-test")))]
 fn test_fork_cow_failure_rolls_back() -> TestResult {
     use crate::privileged::mm::PhysAddr;
+    use crate::privileged::mm::cow::set_clone_alloc_failure_for_test;
     use crate::privileged::mm::mechanism::vmm_destroy_page_table;
     use crate::privileged::mm::pmm::get_pmm;
     use crate::privileged::proc::raw;
@@ -424,15 +425,14 @@ fn test_fork_cow_failure_rolls_back() -> TestResult {
     Scheduler::set_current(pid);
 
     let result = (|| -> TestResult {
-        // `sys_fork` 先分配子进程描述符 (Process > 2KiB, 走 PMM 一页), 再进入
-        // COW 克隆的四级页表帧分配. 故 skip=1..4 才逐一命中 PML4 → PDPT → PD → PT,
-        // skip=0 会先让描述符分配失败而测不到克隆回滚.
+        // 子进程描述符分配发生在 clone 之前，不在注入范围内；skip=0..3 精确对应
+        // child PML4 → PDPT → PD → PT 四个结构帧分配点.
         // 首轮迭代可能触发分配器缓存增长, 故以首轮后的空闲页数为稳定基线.
         let mut free_baseline = 0u64;
-        for (round, skip) in (1..5u32).enumerate() {
-            pmm.arm_alloc_failure(skip);
+        for (round, skip) in (0..4u32).enumerate() {
+            set_clone_alloc_failure_for_test(Some(skip));
             let child = sys_fork();
-            pmm.disarm_alloc_failure();
+            set_clone_alloc_failure_for_test(None);
 
             check!(
                 child == 0,
