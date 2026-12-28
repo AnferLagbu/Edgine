@@ -782,6 +782,89 @@ impl VirtualMemoryManager {
         }
     }
 
+    /// 批量翻译连续虚拟地址范围, 输出每页物理地址 (`0` = 未映射).
+    ///
+    /// 以 2 MiB 页表区为粒度缓存 PT 指针, 避免逐页重走四级页表; 兼容 1 GiB /
+    /// 2 MiB 大页。返回实际写入 `out` 的项数（地址回绕时提前停止）.
+    #[must_use]
+    pub fn get_physical_range_in_pml4(pml4: u64, va_start: u64, out: &mut [u64]) -> usize {
+        if pml4 == 0 || out.is_empty() {
+            return 0;
+        }
+        let pml4_virt = PhysAddr(pml4).to_virt();
+        let mut written = 0usize;
+        let mut cached_region = u64::MAX;
+        let mut pt_ptr: *const u64 = core::ptr::null();
+        let mut huge_size = 0u64;
+        let mut huge_base = 0u64;
+        let mut huge_phys = 0u64;
+        // SAFETY: pml4 为非 0 有效根表物理地址; 各级表项解引用前均检查 present,
+        // 索引均 & 0x1FF; 只读遍历使用 read_volatile 防并发硬件 A/D 位缓存.
+        unsafe {
+            let pml4_raw = pml4_virt.0 as *const u64;
+            while written < out.len() {
+                let Some(va) = va_start.checked_add((written as u64).saturating_mul(PAGE_SIZE))
+                else {
+                    break;
+                };
+                let virt = VirtAddr(va);
+                let region = va & !(HUGE_PAGE_2M_SIZE - 1);
+                let need_walk = if huge_size != 0 {
+                    va < huge_base || va >= huge_base.saturating_add(huge_size)
+                } else {
+                    region != cached_region
+                };
+                if need_walk {
+                    cached_region = region;
+                    pt_ptr = core::ptr::null();
+                    huge_size = 0;
+                    let pml4e = pml4_raw.add(virt.pml4_idx()).read_volatile();
+                    if (pml4e & 1) != 0 {
+                        let pdpt_raw =
+                            super::phys_to_virt(pml4e & 0x000F_FFFF_FFFF_F000) as *const u64;
+                        let pdpte = pdpt_raw.add(virt.pdpt_idx()).read_volatile();
+                        if (pdpte & 1) != 0 {
+                            if (pdpte & 0x80) != 0 {
+                                huge_size = HUGE_PAGE_1G_SIZE;
+                                huge_base = va & !(HUGE_PAGE_1G_SIZE - 1);
+                                huge_phys = pdpte & 0x000F_FFFF_FFFF_F000;
+                            } else {
+                                let pd_raw = super::phys_to_virt(pdpte & 0x000F_FFFF_FFFF_F000)
+                                    as *const u64;
+                                let pde = pd_raw.add(virt.pd_idx()).read_volatile();
+                                if (pde & 1) != 0 {
+                                    if (pde & 0x80) != 0 {
+                                        huge_size = HUGE_PAGE_2M_SIZE;
+                                        huge_base = region;
+                                        huge_phys = pde & 0x000F_FFFF_FFFF_F000;
+                                    } else {
+                                        pt_ptr = super::phys_to_virt(pde & 0x000F_FFFF_FFFF_F000)
+                                            as *const u64;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                let phys = if !pt_ptr.is_null() {
+                    let pte = pt_ptr.add(virt.pt_idx()).read_volatile();
+                    if (pte & 1) != 0 {
+                        (pte & 0x000F_FFFF_FFFF_F000) + (va & (PAGE_SIZE - 1))
+                    } else {
+                        0
+                    }
+                } else if huge_size != 0 {
+                    huge_phys + ((va - huge_base) & (huge_size - 1))
+                } else {
+                    0
+                };
+                out[written] = phys;
+                written += 1;
+            }
+        }
+        written
+    }
+
     /// 读取 PTE 原始值 (用于 swap entry 检测)
     ///
     /// 返回 4KB 页的 PTE 原始值, 若页表层级不存在则返回 None.
@@ -1287,7 +1370,13 @@ impl VirtualMemoryManager {
         // 每个 USER leaf 持有其帧一份引用。拆除整表即逐 leaf frame_dec, 归零才
         // defer_free。若子进程立即 exit 且未触发 COW fault, 该帧就此归还而不泄漏。
         // 锁序: VMM_LOCK 已持有, frame_dec 内部取 PMM 锁 (VMM → PMM 单向);
-        // 禁止倒置 — 即禁止先取 PMM 锁再取 VMM_LOCK。
+        // 禁止倒置 — 即禁止先取 PMM 锁再取 VMM_LOCK.
+        //
+        // 每张 PT 的 512 个 leaf 先收集到定长批次, 再以单次 PMM 锁批量注销;
+        // 单批容量与页表项数严格相等, 不会溢出.
+        let mut data_frames = [PhysAddr(0); super::RANGE_UNMAP_PAGE_CAP];
+        // SAFETY: VMM_LOCK 已持有, pml4/pdpt/pd/pt 指针均由已校验的 present
+        // 页表描述符物理帧经 to_virt 得到, 遍历边界限定在 4 KiB 页表内 512 项.
         unsafe {
             let pml4_ptr = pml4_virt.0 as *mut PageTableEntry;
 
@@ -1326,19 +1415,18 @@ impl VirtualMemoryManager {
                                     // trampoline/内核栈顶) 以 PRESENT|WRITABLE (无 USER)
                                     // 逐页映射进每个用户页表, 这些页的物理帧归内核所有,
                                     // 若参与计数会被计入零 → 误释放内核页.
+                                    let mut data_count = 0usize;
                                     for l in 0..512usize {
                                         // SAFETY: pt.add(l) within the 4KB PT page
                                         let pte = &*pt.add(l);
                                         if pte.is_present() && pte.is_user() {
-                                            let user_phys = pte.frame().as_u64();
-                                            // 锁序: VMM_LOCK 已持有, frame_dec 内部取 PMM 锁
-                                            // (VMM → PMM 单向, 与 alloc_page 路径同向).
-                                            if get_pmm().frame_dec(PhysAddr(user_phys)) {
-                                                // 持有计数归零: 延迟到全部在线核 TLB 代追平后再释放
-                                                super::release_frame_locked(PhysAddr(user_phys));
-                                            }
+                                            data_frames[data_count] = pte.frame();
+                                            data_count += 1;
                                         }
                                     }
+                                    super::release_data_frames_locked(
+                                        &mut data_frames[..data_count],
+                                    );
 
                                     super::release_table_frame_locked(PhysAddr(pt_table_phys));
                                 }

@@ -1411,11 +1411,11 @@ fn inherit_parent_state(child: &mut Process, parent_pid: Pid) {
     {
         child.tls_base.store(tls, Ordering::Release);
     }
-    // 地址空间描述符: fork 子进程按指针继承父进程的 `MmStruct` (VMA 描述符
-    // 在 fork 中不复制, 与页表 COW 克隆分层; 见 `MmStruct::locked_vm` 注).
-    // M5: 继承入口统一在 `Process::inherit_mm_from` 内登记子侧持有引用,
-    // 与 clone 路径共用同一份计数逻辑.
-    let _ = child.inherit_mm_from(parent_pid);
+    // 地址空间描述符: fork 子进程复制父进程的 VMA 列表与地址空间元数据为独立
+    // `MmStruct` (MM-02/TM-5), 与页表 COW 克隆对应; 子进程新描述符自带
+    // `ref_count = 1` 与自己的 `mm_cid`, 此后父子 `munmap`/`mprotect` 互不影响.
+    // CLONE_VM 线程仍走 `Process::inherit_mm_from` 共享同一描述符.
+    let _ = child.fork_mm_from(parent_pid);
     // K-03: 信号动作表与 FS 上下文按 fork 语义深拷贝 —— fork 出的子进程此后
     // 与父进程各自独立 (CLONE_SIGHAND / CLONE_FS 的共享只在 clone 线程路径).
     let _ = PROCESS_TABLE.with_process(parent_pid, |p| {

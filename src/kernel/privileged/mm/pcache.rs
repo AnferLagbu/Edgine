@@ -377,15 +377,33 @@ pub fn pcache_mark_dirty(inode_id: u32, page_index: u64) {
 
 /// 释放缓存页引用 (munmap 时调用)
 pub fn pcache_put(inode_id: u32, page_index: u64) {
-    let idx = pcache_hash(inode_id, page_index);
-    // 桶锁内只改计数/条目: 归还需 VMM_LOCK, 必须在出桶锁后执行 (锁序见 mm::release_frame)
-    let last_frame = {
-        let mut guard = PAGE_CACHE[idx].lock();
-        guard.deref(inode_id, page_index)
-    };
-    if let Some(phys) = last_frame {
+    if let Some(phys) = deref_entry(inode_id, page_index) {
         super::release_frame(phys);
     }
+}
+
+/// 桶锁内注销一个条目持有计数; 最后一个持有者时返回待延迟释放的缓存帧.
+fn deref_entry(inode_id: u32, page_index: u64) -> Option<PhysAddr> {
+    let idx = pcache_hash(inode_id, page_index);
+    let mut guard = PAGE_CACHE[idx].lock();
+    guard.deref(inode_id, page_index)
+}
+
+/// 单批释放缓存帧的容量 (与范围拆表批次解耦; 只用于合并 VMM 锁).
+const PCACHE_RELEASE_BATCH_CAP: usize = 64;
+
+/// 把本批归零的缓存帧合并为一次 `VMM_LOCK` 送入延迟释放链.
+#[track_caller]
+fn flush_released_frames(frames: &mut [PhysAddr; PCACHE_RELEASE_BATCH_CAP], len: &mut usize) {
+    if *len == 0 {
+        return;
+    }
+    let flags = super::Vmm::acquire_lock();
+    for phys in &frames[..*len] {
+        super::release_frame_locked(*phys);
+    }
+    super::Vmm::release_lock(flags);
+    *len = 0;
 }
 
 /// 释放 inode 的缓存页 (文件关闭时调用)
@@ -454,14 +472,16 @@ pub fn pcache_acquire_for_va(
     Some((phys, newly_inserted))
 }
 
-/// 注销一个 VMA 页对文件缓存页的映射持有 (拆除侧唯一入口)
+/// 注销一个 VMA 页对文件缓存页的映射持有 (拆除侧单一判据实现)
 ///
-/// 仅当该 VA 的 PTE 帧**恰为**本页缓存帧时注销 (`pcache_put`, `-1`) 并返回该帧;
-/// 否则返回 `None` (该 VA 未持有 ⇒ 不得注销他处条目).
-///
-/// 帧计数不在此处改: 用户 leaf 的拆除由 `unmap_page_in_table` 承担,
-/// 条目自身那份由 `deref` 在 `ref_count` 归零时释放.
-pub fn pcache_release_for_va(pml4: u64, va: u64, inode_id: u32, page_index: u64) -> Option<u64> {
+/// 仅当该 VA 的 PTE 帧**恰为**本页缓存帧时注销 (`deref_entry`, `-1`), 返回
+/// `(缓存帧, 归零待释放的帧)`. 未命中返回 `None`.
+fn release_entry_for_va(
+    pml4: u64,
+    va: u64,
+    inode_id: u32,
+    page_index: u64,
+) -> Option<(u64, Option<PhysAddr>)> {
     // 用户页表根缺失 ⇒ fail-closed
     if pml4 == 0 {
         return None;
@@ -471,8 +491,106 @@ pub fn pcache_release_for_va(pml4: u64, va: u64, inode_id: u32, page_index: u64)
     if mapped != cur {
         return None;
     }
-    pcache_put(inode_id, page_index);
+    Some((cur, deref_entry(inode_id, page_index)))
+}
+
+/// 注销一个 VMA 页对文件缓存页的映射持有 (拆除侧单页入口)
+///
+/// 仅当该 VA 的 PTE 帧**恰为**本页缓存帧时注销 (`pcache_put`, `-1`) 并返回该帧;
+/// 否则返回 `None` (该 VA 未持有 ⇒ 不得注销他处条目).
+///
+/// 帧计数不在此处改: 用户 leaf 的拆除由 `unmap_page_in_table` 承担,
+/// 条目自身那份由 `deref` 在 `ref_count` 归零时释放.
+#[must_use]
+pub fn pcache_release_for_va(pml4: u64, va: u64, inode_id: u32, page_index: u64) -> Option<u64> {
+    let (cur, last_frame) = release_entry_for_va(pml4, va, inode_id, page_index)?;
+    if let Some(phys) = last_frame {
+        super::release_frame(phys);
+    }
     Some(cur)
+}
+
+/// 一次页表批量翻译覆盖的最大页数 (与单张 PT 的 512 项对齐).
+const PCACHE_RANGE_TRANSLATE_CAP: usize = 512;
+
+/// 在已预翻译出 PTE 物理帧的前提下, 单次桶锁完成「匹配 + 注销」.
+fn release_mapped_entry(
+    inode_id: u32,
+    page_index: u64,
+    mapped_phys: u64,
+) -> Option<(u64, Option<PhysAddr>)> {
+    if mapped_phys == 0 {
+        return None;
+    }
+    let idx = pcache_hash(inode_id, page_index);
+    let mut guard = PAGE_CACHE[idx].lock();
+    let cur = guard.lookup(inode_id, page_index)?;
+    if cur != mapped_phys {
+        return None;
+    }
+    Some((cur, guard.deref(inode_id, page_index)))
+}
+
+/// 批量注销连续 VA 区间对同一 inode 连续页索引的映射持有.
+///
+/// 每批先经 `Vmm::get_physical_range_in_pml4` 一次遍历页表取出 512 页内的物理帧,
+/// 再逐页用单次桶锁完成「PTE 帧恰为缓存帧」判据与注销; 条目归零产生的缓存帧
+/// 每 64 页合并为单次 `VMM_LOCK` 延迟释放. 锁序仍为
+/// `VMA_LOCK → VMM_LOCK → 桶锁`.
+///
+/// 返回实际注销的 VA 页数 (未命中页不计数).
+#[must_use]
+pub fn pcache_release_range_for_va(
+    pml4: u64,
+    va_start: u64,
+    page_count: usize,
+    inode_id: u32,
+    first_page_index: u64,
+) -> usize {
+    if pml4 == 0 || page_count == 0 {
+        return 0;
+    }
+    let mut released = 0usize;
+    let mut frames = [PhysAddr(0); PCACHE_RELEASE_BATCH_CAP];
+    let mut frame_len = 0usize;
+    let mut mapped = [0u64; PCACHE_RANGE_TRANSLATE_CAP];
+    let mut offset = 0usize;
+    while offset < page_count {
+        let offset_u64 = offset as u64;
+        let Some(chunk_va) = va_start.checked_add(offset_u64.saturating_mul(PAGE_SIZE)) else {
+            break;
+        };
+        let chunk = core::cmp::min(page_count - offset, PCACHE_RANGE_TRANSLATE_CAP);
+        let filled = super::Vmm::get_physical_range_in_pml4(pml4, chunk_va, &mut mapped[..chunk]);
+        if filled == 0 {
+            break;
+        }
+        for (local, mapped_phys) in mapped[..filled].iter().enumerate() {
+            let Some(page_index) =
+                first_page_index.checked_add(offset_u64.saturating_add(local as u64))
+            else {
+                break;
+            };
+            if let Some((_cur, last_frame)) =
+                release_mapped_entry(inode_id, page_index, *mapped_phys)
+            {
+                released += 1;
+                if let Some(phys) = last_frame {
+                    frames[frame_len] = phys;
+                    frame_len += 1;
+                    if frame_len == PCACHE_RELEASE_BATCH_CAP {
+                        flush_released_frames(&mut frames, &mut frame_len);
+                    }
+                }
+            }
+        }
+        offset += filled;
+        if filled < chunk {
+            break;
+        }
+    }
+    flush_released_frames(&mut frames, &mut frame_len);
+    released
 }
 
 /// 将缓存页数据写入目标虚拟地址 (用于 #PF 时填充用户页)

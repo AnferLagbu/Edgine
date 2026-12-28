@@ -441,19 +441,17 @@ fn release_file_pages(mm: &MmStruct, start: usize, end: usize, cr3: u64) {
 
         let overlap_start = vma.start.max(start);
         let overlap_end = vma.end.min(end);
-
-        let mut addr = overlap_start;
-        while addr < overlap_end {
-            let page_index = ((addr - vma.start) as u64 + vma.offset) / PAGE_SIZE;
-            // 返回 None = 该 VA 未持有此缓存帧 (无需注销, 非错误)
-            let _ = crate::privileged::mm::pcache::pcache_release_for_va(
-                cr3,
-                addr as u64,
-                inode_id,
-                page_index,
-            );
-            addr += crate::functions::intcast::usize_from_u64(PAGE_SIZE);
-        }
+        let first_page_index = ((overlap_start - vma.start) as u64 + vma.offset) / PAGE_SIZE;
+        let page_count =
+            (overlap_end - overlap_start) / crate::functions::intcast::usize_from_u64(PAGE_SIZE);
+        // 忽略理由：munmap 侧批量注销为尽力释放, 返回值仅用于统计.
+        let _ = crate::privileged::mm::pcache::pcache_release_range_for_va(
+            cr3,
+            overlap_start as u64,
+            page_count,
+            inode_id,
+            first_page_index,
+        );
     }
 }
 

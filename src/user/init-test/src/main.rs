@@ -3826,6 +3826,37 @@ extern "C" fn uaccess_ro_child(_arg: u64) {
 // LC-0-d: `[COMPAT]` 事件等待端到端探针
 // ============================================================
 
+/// 已注册 `rseq` 用户区的清理守卫.
+///
+/// 注册成功后任何离开作用域的路径都必须注销: 内核在每次返回用户态时按登记
+/// 指针刷新 CPU ID, 若栈上区域已被后续栈帧复用, 刷新写会改写仍在使用的局部变量.
+struct RseqGuard {
+    /// 指向栈上注册区域的裸指针 (生命周期由调用帧保证长于守卫).
+    area: *mut Rseq,
+    /// 是否仍处于已注册状态.
+    active: bool,
+}
+
+impl RseqGuard {
+    /// 显式注销并返回 syscall 结果; 已注销时返回 0.
+    fn unregister(&mut self) -> i64 {
+        if !self.active {
+            return 0;
+        }
+        self.active = false;
+        rseq(self.area, 33, 1, 0)
+    }
+}
+
+impl Drop for RseqGuard {
+    fn drop(&mut self) {
+        if self.active {
+            // 忽略理由：Drop 兜底路径无法上报注销结果，且正常路径已显式注销。
+            let _ = rseq(self.area, 33, 1, 0);
+        }
+    }
+}
+
 /// `[COMPAT]` 事件等待探针 — 四个入口 × 四类语义.
 ///
 /// - 正超时: 空管道读端上 `poll/select/pselect6/epoll_wait` 必须落在窗口内返 0;
@@ -3838,7 +3869,8 @@ extern "C" fn uaccess_ro_child(_arg: u64) {
 /// LC-3-c: 注册 33 字节扩展 `rseq` 用户区并核对 `node_id`/`mm_cid` 刷新后注销.
 fn lc3_rseq_probe() {
     let mut area = Rseq::zeroed();
-    let rc = rseq(&raw mut area, 33, 0, 0);
+    let area_ptr = &raw mut area;
+    let rc = rseq(area_ptr, 33, 0, 0);
     let parent_cid = area.mm_cid;
     if rc != 0
         || area.cpu_id == u32::MAX
@@ -3858,9 +3890,13 @@ fn lc3_rseq_probe() {
         });
         return;
     }
+    let mut guard = RseqGuard {
+        area: area_ptr,
+        active: true,
+    };
 
-    // per-mm 编号：子进程继承同一 MmStruct 后应拿到不同的小整数编号，
-    // 而不是与父进程相同的线程 PID 口径.
+    // TM-5 后 fork 子进程拥有独立 MmStruct，per-mm 的 mm_cid 编号各自从 1
+    // 起算，因此子进程与父进程同号属于合法结果；这里只校验两侧编号均有效.
     let mut fds = [0i32; 2];
     if pipe_create(&mut fds) != 0 {
         line(|w| {
@@ -3892,7 +3928,8 @@ fn lc3_rseq_probe() {
     let _ = fs_close(fds[0]);
     let _ = wait_pid(i32::try_from(child).expect("fork 返回的 pid 超出 i32"));
     let child_cid = u32::from_ne_bytes(buf);
-    let ok = read == 4 && child_cid != 0 && child_cid != u32::MAX && child_cid != parent_cid;
+    let ok = read == 4 && child_cid != 0 && child_cid != u32::MAX;
+    let unreg = guard.unregister();
     if !ok {
         line(|w| {
             w.s("[COMPAT] LC3 RSEQ FAIL read=")
@@ -3900,11 +3937,12 @@ fn lc3_rseq_probe() {
                 .s(" parent_cid=")
                 .d(i64::from(parent_cid))
                 .s(" child_cid=")
-                .d(i64::from(child_cid));
+                .d(i64::from(child_cid))
+                .s(" unreg=")
+                .d(unreg);
         });
         return;
     }
-    let unreg = rseq(&raw mut area, 33, 1, 0);
     if unreg == 0 {
         println("[COMPAT] LC3 RSEQ PASS");
     } else {

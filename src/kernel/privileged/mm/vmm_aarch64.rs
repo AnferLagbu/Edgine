@@ -87,6 +87,10 @@ const EL1_VIEW_SLOT: usize = 1;
 /// 描述符输出地址掩码 (bits `[47:12]`).
 const DESC_ADDR_MASK: u64 = 0x0000_FFFF_FFFF_F000;
 
+/// 块映射粒度: L1 1 GiB / L2 2 MiB.
+const HUGE_PAGE_1G_SIZE: u64 = 1 << 30;
+const HUGE_PAGE_2M_SIZE: u64 = 1 << 21;
+
 // ─── 地址提取宏 ───────────────────────────────────────
 
 #[inline]
@@ -1459,6 +1463,82 @@ impl Aarch64Vmm {
         })
     }
 
+    /// 批量翻译连续虚拟地址范围, 输出每页物理地址 (`0` = 未映射).
+    ///
+    /// 以 2 MiB 页表区为粒度缓存 L3 指针, 避免逐页重走四级页表; 兼容 1 GiB /
+    /// 2 MiB block。返回实际写入 `out` 的项数（地址回绕时提前停止）.
+    #[must_use]
+    pub fn get_physical_range_in_pml4(root_paddr: u64, va_start: u64, out: &mut [u64]) -> usize {
+        if root_paddr == 0 || out.is_empty() {
+            return 0;
+        }
+        let mut written = 0usize;
+        let mut cached_region = u64::MAX;
+        let mut l3_ptr: *const u64 = core::ptr::null();
+        let mut block_size = 0u64;
+        let mut block_base = 0u64;
+        let mut block_phys = 0u64;
+        // SAFETY: root_paddr 为非 0 有效根表物理地址; `phys_to_virt` 拿到 HHDM
+        // 直射地址; 每级描述符读取前按 `& 0b11` 判类型, 索引由 l*_index 限定
+        // < 512; 只读使用 read_volatile 匹配硬件页表遍历.
+        unsafe {
+            let l0 = phys_to_virt(root_paddr) as *const u64;
+            while written < out.len() {
+                let Some(va) = va_start.checked_add((written as u64).saturating_mul(PAGE_SIZE))
+                else {
+                    break;
+                };
+                let region = va & !(HUGE_PAGE_2M_SIZE - 1);
+                let need_walk = if block_size != 0 {
+                    va < block_base || va >= block_base.saturating_add(block_size)
+                } else {
+                    region != cached_region
+                };
+                if need_walk {
+                    cached_region = region;
+                    l3_ptr = core::ptr::null();
+                    block_size = 0;
+                    let l0_entry = ptr::read_volatile(l0.add(l0_index(va)));
+                    if l0_entry & 0b11 == 0b11 {
+                        let l1 = phys_to_virt(l0_entry & 0x0000_FFFF_FFFF_F000) as *const u64;
+                        let l1_entry = ptr::read_volatile(l1.add(l1_index(va)));
+                        if l1_entry & 0b11 == 0b01 {
+                            block_size = HUGE_PAGE_1G_SIZE;
+                            block_base = va & !(HUGE_PAGE_1G_SIZE - 1);
+                            block_phys = l1_entry & 0x0000_FFFF_C000_0000;
+                        } else if l1_entry & 0b11 == 0b11 {
+                            let l2 = phys_to_virt(l1_entry & 0x0000_FFFF_FFFF_F000) as *const u64;
+                            let l2_entry = ptr::read_volatile(l2.add(l2_index(va)));
+                            if l2_entry & 0b11 == 0b01 {
+                                block_size = HUGE_PAGE_2M_SIZE;
+                                block_base = region;
+                                block_phys = l2_entry & 0x0000_FFFF_FFE0_0000;
+                            } else if l2_entry & 0b11 == 0b11 {
+                                l3_ptr =
+                                    phys_to_virt(l2_entry & 0x0000_FFFF_FFFF_F000) as *const u64;
+                            }
+                        }
+                    }
+                }
+                let phys = if !l3_ptr.is_null() {
+                    let l3_entry = ptr::read_volatile(l3_ptr.add(l3_index(va)));
+                    if l3_entry & 0b11 == 0b11 {
+                        (l3_entry & 0x0000_FFFF_FFFF_F000) | (va & 0xFFF)
+                    } else {
+                        0
+                    }
+                } else if block_size != 0 {
+                    block_phys | ((va - block_base) & (block_size - 1))
+                } else {
+                    0
+                };
+                out[written] = phys;
+                written += 1;
+            }
+        }
+        written
+    }
+
     /// 读取 L3 页表项原始值 (用于 swap entry 检测)
     #[must_use]
     pub fn get_pte_value(root_paddr: u64, virt: VirtAddr) -> Option<u64> {
@@ -1689,16 +1769,17 @@ impl Aarch64Vmm {
     /// 大页 leaf (L2 块描述符 `0b01`) 不参与计数, 与 `x86_64` 一致.
     fn destroy_l3_table(paddr: u64) {
         let l3 = phys_to_virt(paddr) as *mut u64;
+        let mut data_frames = [PhysAddr(0); super::RANGE_UNMAP_PAGE_CAP];
+        let mut data_count = 0usize;
         for i in 0..512 {
             // SAFETY: `l3` 是 `phys_to_virt(paddr)` 的 HHDM 映射, paddr 来自上一级 table descriptor 的帧位域; 遍历 0..512 恰覆盖整页; 调用方 `destroy_page_table` 已持 `VMM_LOCK`.
             let entry = unsafe { ptr::read_volatile(l3.add(i)) };
             if is_user_leaf(entry) {
-                let user_phys = entry & 0x0000_FFFF_FFFF_F000;
-                if get_pmm().frame_dec(PhysAddr(user_phys)) {
-                    super::release_frame_locked(PhysAddr(user_phys));
-                }
+                data_frames[data_count] = PhysAddr(entry & 0x0000_FFFF_FFFF_F000);
+                data_count += 1;
             }
         }
+        super::release_data_frames_locked(&mut data_frames[..data_count]);
         Self::free_table_locked(paddr);
     }
 }

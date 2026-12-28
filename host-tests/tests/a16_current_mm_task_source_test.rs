@@ -8,8 +8,9 @@
 //   2. 访问器必须经 `process_get_current_pid` + `PROCESS_TABLE.with_process` 读/写
 //      **当前任务槽位**, 且表锁只在闭包内做一次原子读写 (层级 7 不与层级 3 的
 //      `MmStruct::vmas` 嵌套).
-//   3. `Process` 必须携带 `mm: AtomicPtr<MmStruct>` 字段, fork 与 CLONE_VM 两条
-//      继承路径都必须复制父指针 —— 缺任一条, 子任务读到 None 或旧地址空间.
+//   3. `Process` 必须携带 `mm: AtomicPtr<MmStruct>` 字段; CLONE_VM 共享父指针并
+//      `mm_retain`, fork 则复制独立 `MmStruct` —— 缺任一条, 子任务读到 None 或
+//      错误共享的地址空间.
 //   4. EL0 缺页入口按当前任务取 mm; 核态 uaccess 的 COW 窄支路**不得**取 (它在
 //      可能持有 `PROCESS_TABLE` 的内核上下文里触发, 再进表锁即自死锁).
 
@@ -124,27 +125,35 @@ fn test_process_field_and_both_inherit_paths() {
     let ops = code_only(&read(PROC_OPS));
     let fork_inherit = body_of(&ops, "fn inherit_parent_state");
     assert!(
-        fork_inherit.contains("child.inherit_mm_from(parent_pid)"),
-        "fork 必须经统一继承入口复制父进程 mm (M5 起入口内同时登记持有引用)"
+        fork_inherit.contains("child.fork_mm_from(parent_pid)"),
+        "fork 必须复制独立 MmStruct/VMA 描述符 (MM-02/TM-5)"
     );
 
     let clone = code_only(&read(CLONE));
     let vm_inherit = body_of(&clone, "fn vm_child_inherit");
     assert!(
         vm_inherit.contains("child.inherit_mm_from(parent_pid)"),
-        "CLONE_VM 必须经同一继承入口复制父线程 mm (线程共享地址空间)"
+        "CLONE_VM 必须经共享继承入口复制父线程 mm (线程共享地址空间)"
     );
 
-    // 两条路径的实体在 privileged 层: 读父槽位 → 写子槽位 → 登记第二份引用.
+    // 两条路径的实体在 privileged 层: 共享路径读父槽位 → 写子槽位 → retain;
+    // fork 路径读父槽位 → dup_for_fork → 写子槽位 (新对象 ref_count = 1).
     let inherit = body_of(&process, "pub fn inherit_mm_from");
     assert!(
         inherit.contains("p.mm.load(Ordering::Acquire)")
             && inherit.contains("self.mm.store(mm, Ordering::Release)"),
-        "继承入口必须读取父进程 mm 并写入子进程槽位 (VMA 描述符跨 fork 共享)"
+        "CLONE_VM 共享入口必须读取父任务 mm 并写入子任务槽位"
     );
     assert!(
         inherit.contains("mm_retain(mm)"),
-        "M5: 继承入口必须登记子侧持有引用, 否则先退出方会提前回收共享 mm"
+        "CLONE_VM 共享入口必须登记子侧持有引用, 否则先退出方会提前回收共享 mm"
+    );
+    let fork_copy = body_of(&process, "pub fn fork_mm_from");
+    assert!(
+        fork_copy.contains("p.mm.load(Ordering::Acquire)")
+            && fork_copy.contains("dup_for_fork()")
+            && fork_copy.contains("self.mm.store(child_mm, Ordering::Release)"),
+        "fork 入口必须读取父 mm、复制独立描述符并写入子进程槽位"
     );
 }
 

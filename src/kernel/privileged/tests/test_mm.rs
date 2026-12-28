@@ -663,6 +663,56 @@ fn test_count_present_user_pages() -> TestResult {
     TestResult::Pass
 }
 
+/// host-test 无 PMM 初始化 → 跳过 (依赖裸机页表分配)
+#[cfg(feature = "host-test")]
+fn test_destroy_page_table_batches_leaf_frames() -> TestResult {
+    TestResult::Skip("E-04: host 无 PMM 初始化, 跳过 (依赖裸机页表分配)")
+}
+
+/// 整表销毁必须跨多张 PT 批量注销全部用户 leaf 帧, 不遗漏、不误伤.
+///
+/// 同时记录 520 页拆除的序列化周期读数, 作为 TM-4 的耗时基线观测点.
+#[cfg(not(feature = "host-test"))]
+fn test_destroy_page_table_batches_leaf_frames() -> TestResult {
+    use crate::privileged::mm::mechanism::{
+        vmm_create_user_page_table, vmm_destroy_page_table, vmm_map_page_in_table,
+    };
+    use crate::privileged::mm::pmm::get_pmm;
+
+    const PAGES: usize = 520;
+    const BASE: u64 = 0xC0_0000;
+    let pml4 = vmm_create_user_page_table();
+    if pml4 == 0 {
+        return TestResult::Fail("create_user_page_table failed");
+    }
+    let flags = PageFlags::PRESENT | PageFlags::WRITABLE | PageFlags::USER;
+    let pmm = get_pmm();
+    let mut frames = alloc::vec::Vec::with_capacity(PAGES);
+    for index in 0..PAGES {
+        let Some(phys) = pmm.alloc_page() else {
+            return TestResult::Fail("pmm alloc_page failed");
+        };
+        let va = BASE + index as u64 * PAGE_SIZE;
+        vmm_map_page_in_table(pml4, va, phys.as_u64(), flags.bits());
+        frames.push(phys);
+    }
+
+    let start = crate::arch!(timestamp_serialized());
+    vmm_destroy_page_table(pml4);
+    let cycles = crate::arch!(timestamp_serialized()).saturating_sub(start);
+    crate::klog_info!(
+        Kernel,
+        "[tm4-perf] destroy_page_table {} pages = {} cycles",
+        PAGES,
+        cycles
+    );
+    check!(
+        frames.iter().all(|phys| pmm.frame_ref_count(*phys) == 0),
+        "整表销毁后所有用户 leaf 帧计数必须归零"
+    );
+    TestResult::Pass
+}
+
 // ============================================================
 // 帧持有计数: COW 语义 (docs/plan/archive/cr3-lifetime-ownership.md §8.1)
 // ============================================================
@@ -1641,6 +1691,203 @@ fn test_range_protect_spans_2mb_boundary() -> TestResult {
     TestResult::Pass
 }
 
+/// host-test 无 PMM/VMM 初始化 → 跳过 (依赖裸机页表分配)
+#[cfg(feature = "host-test")]
+fn test_fork_mm_independent_descriptor() -> TestResult {
+    TestResult::Skip("E-04: host 无 VMM/PMM 初始化, 跳过 (依赖裸机页表分配)")
+}
+
+/// TM-5/MM-02: fork 后父子 VMA 描述符独立, 父/子 munmap/mprotect 互不影响,
+/// 共享映射仍指向同一物理帧, 私有 COW 仍隔离, 退出后帧计数归零.
+#[cfg(not(feature = "host-test"))]
+struct ForkMmFixture {
+    pml4: u64,
+    child_cr3: u64,
+    a_phys: PhysAddr,
+    b_phys: PhysAddr,
+    parent: crate::privileged::mm::vma::MmStruct,
+    child: crate::privileged::mm::vma::MmStruct,
+    page: usize,
+    va_a: usize,
+    va_b: usize,
+}
+
+/// 构造 fork 独立描述符夹具: 父侧一个私有匿名 VMA + 一个 `AnonShared` VMA,
+/// COW clone 出子页表后由 `dup_for_fork` 复制子 VMA 描述符.
+#[cfg(not(feature = "host-test"))]
+fn setup_fork_mm_fixture() -> Result<ForkMmFixture, &'static str> {
+    use crate::privileged::mm::cow::clone_user_page_table_cow_with_ranges;
+    use crate::privileged::mm::mechanism::{
+        vmm_create_user_page_table, vmm_destroy_page_table, vmm_map_page_in_table,
+    };
+    use crate::privileged::mm::pmm::get_pmm;
+    use crate::privileged::mm::vma::{MmStruct, Vma, VmaType};
+    use crate::privileged::mm::{AnonShared, SharedAnonRange};
+
+    const VA_A: u64 = 0x70_0000;
+    const VA_B: u64 = 0x72_0000;
+    let page = crate::privileged::glue::usize_from_u64(PAGE_SIZE);
+    let va_a = crate::privileged::glue::usize_from_u64(VA_A);
+    let va_b = crate::privileged::glue::usize_from_u64(VA_B);
+    let pml4 = vmm_create_user_page_table();
+    if pml4 == 0 {
+        return Err("create_user_page_table failed");
+    }
+    let pmm = get_pmm();
+    let Some(a_phys) = pmm.alloc_page() else {
+        vmm_destroy_page_table(pml4);
+        return Err("alloc a frame failed");
+    };
+    let Some(b_phys) = pmm.alloc_page() else {
+        pmm.free_page(a_phys);
+        vmm_destroy_page_table(pml4);
+        return Err("alloc b frame failed");
+    };
+    let flags = PageFlags::PRESENT | PageFlags::WRITABLE | PageFlags::USER;
+    let parent = MmStruct::new();
+    if parent
+        .insert_vma(Vma::new(va_a, va_a + page, flags, VmaType::Anonymous))
+        .is_err()
+        || parent
+            .insert_vma(Vma::anon_shared(
+                va_b,
+                va_b + page,
+                flags,
+                alloc::sync::Arc::new(AnonShared::new(page)),
+            ))
+            .is_err()
+    {
+        pmm.free_page(a_phys);
+        pmm.free_page(b_phys);
+        vmm_destroy_page_table(pml4);
+        return Err("insert parent VMA failed");
+    }
+    vmm_map_page_in_table(pml4, VA_A, a_phys.as_u64(), flags.bits());
+    vmm_map_page_in_table(pml4, VA_B, b_phys.as_u64(), flags.bits());
+    let ranges = [SharedAnonRange {
+        start: VA_B,
+        end: VA_B + PAGE_SIZE,
+    }];
+    let Some(child_cr3) = clone_user_page_table_cow_with_ranges(pml4, &[], &ranges) else {
+        vmm_destroy_page_table(pml4);
+        return Err("COW clone failed");
+    };
+    let child = parent.dup_for_fork();
+    Ok(ForkMmFixture {
+        pml4,
+        child_cr3,
+        a_phys,
+        b_phys,
+        parent,
+        child,
+        page,
+        va_a,
+        va_b,
+    })
+}
+
+#[cfg(not(feature = "host-test"))]
+fn test_fork_mm_independent_descriptor() -> TestResult {
+    use crate::privileged::mm::Vmm;
+    use crate::privileged::mm::mechanism::{vmm_destroy_page_table, vmm_get_physical_in_table};
+    use crate::privileged::mm::pmm::get_pmm;
+
+    let Ok(ForkMmFixture {
+        pml4,
+        child_cr3,
+        a_phys,
+        b_phys,
+        parent,
+        child,
+        page,
+        va_a,
+        va_b,
+    }) = setup_fork_mm_fixture()
+    else {
+        return TestResult::Fail("fork mm fixture setup failed");
+    };
+    let pmm = get_pmm();
+
+    let parent_arc = {
+        let vmas = parent.vmas.lock();
+        vmas.iter()
+            .find(|v| v.start == va_b)
+            .and_then(|v| v.anon_shared.clone())
+    };
+    let child_arc = {
+        let vmas = child.vmas.lock();
+        vmas.iter()
+            .find(|v| v.start == va_b)
+            .and_then(|v| v.anon_shared.clone())
+    };
+    let arcs_shared = parent_arc
+        .as_ref()
+        .zip(child_arc.as_ref())
+        .is_some_and(|(a, b)| alloc::sync::Arc::ptr_eq(a, b));
+
+    // 子侧 munmap 私有页: 只拆子 VMA 与子 PTE, 父侧描述符/映射/帧引用不受影响.
+    child.remove_range(va_a, va_a + page, child_cr3);
+    let child_a_gone = child.find_vma(va_a).is_none();
+    let parent_a_kept = parent.find_vma(va_a).is_some();
+    let child_pte_a_zero = vmm_get_physical_in_table(child_cr3, va_a as u64) == 0;
+    let parent_pte_a_kept = vmm_get_physical_in_table(pml4, va_a as u64) == a_phys.as_u64();
+    let a_refs_after_child_unmap = pmm.frame_ref_count(a_phys);
+
+    // 子侧 mprotect 共享页只读: 只改子 VMA 与子 PTE, 父侧仍可写, 物理帧共享不变.
+    let parent_pte_b_before = Vmm::get_pte_value(pml4, VirtAddr(va_b as u64));
+    let child_pte_b_before = Vmm::get_pte_value(child_cr3, VirtAddr(va_b as u64));
+    let ro = PageFlags::PRESENT | PageFlags::USER;
+    let child_protect_ok = child.mprotect(va_b, page, ro, child_cr3).is_ok();
+    let child_vma_ro = child.find_vma(va_b).is_some_and(|v| {
+        v.flags.contains(PageFlags::PRESENT | PageFlags::USER)
+            && !v.flags.contains(PageFlags::WRITABLE)
+    });
+    let parent_vma_rw = parent
+        .find_vma(va_b)
+        .is_some_and(|v| v.flags.contains(PageFlags::WRITABLE));
+    let child_pte_b_changed =
+        Vmm::get_pte_value(child_cr3, VirtAddr(va_b as u64)) != child_pte_b_before;
+    let shared_parent_pte_unchanged =
+        Vmm::get_pte_value(pml4, VirtAddr(va_b as u64)) == parent_pte_b_before;
+    let shared_maps_same = vmm_get_physical_in_table(child_cr3, va_b as u64) == b_phys.as_u64()
+        && vmm_get_physical_in_table(pml4, va_b as u64) == b_phys.as_u64();
+    let b_refs_before_exit = pmm.frame_ref_count(b_phys);
+
+    // 进程退出/页表销毁: 子根归 1 (父仍持 leaf), 父根归 0; 私有帧同样先 1 后 0.
+    vmm_destroy_page_table(child_cr3);
+    let a_refs_after_child_exit = pmm.frame_ref_count(a_phys);
+    let b_refs_after_child_exit = pmm.frame_ref_count(b_phys);
+    vmm_destroy_page_table(pml4);
+    let a_refs_zero = pmm.frame_ref_count(a_phys) == 0;
+    let b_refs_zero = pmm.frame_ref_count(b_phys) == 0;
+    drop(child);
+    drop(parent);
+
+    check!(arcs_shared, "共享 VMA 的 AnonShared 应只加 Arc 引用");
+    check!(child_a_gone && parent_a_kept, "子侧 munmap 只能删除子 VMA");
+    check!(
+        child_pte_a_zero && parent_pte_a_kept && a_refs_after_child_unmap == 1,
+        "子侧 munmap 只拆子 PTE, 父侧映射与帧保留"
+    );
+    check!(
+        child_protect_ok && child_vma_ro && parent_vma_rw,
+        "子侧 mprotect 不得改动父 VMA 权限"
+    );
+    check!(
+        child_pte_b_changed && shared_parent_pte_unchanged,
+        "子侧 mprotect 只改子页表权限"
+    );
+    check!(
+        shared_maps_same && b_refs_before_exit == 2,
+        "共享映射在父子页表中应指向同一物理帧 (各持一份 leaf 引用)"
+    );
+    check!(
+        a_refs_after_child_exit == 1 && b_refs_after_child_exit == 1 && a_refs_zero && b_refs_zero,
+        "子退出后父仍持有帧, 父退出后帧计数归零"
+    );
+    TestResult::Pass
+}
+
 /// 非 aarch64 / host-test: ASID 注册表只存在于 aarch64 裸机页表路径.
 #[cfg(any(not(target_arch = "aarch64"), feature = "host-test"))]
 fn test_asid_allocation_isolation() -> TestResult {
@@ -1983,6 +2230,8 @@ const PCACHE_TEST_INODE_RELEASE: u32 = 0x5102;
 const PCACHE_TEST_INODE_STALE: u32 = 0x5103;
 #[cfg(not(feature = "host-test"))]
 const PCACHE_TEST_INODE_CLOSE: u32 = 0x5104;
+#[cfg(not(feature = "host-test"))]
+const PCACHE_TEST_INODE_RANGE: u32 = 0x5105;
 
 /// host-test 无 PMM/VMM 初始化 → 跳过 (依赖裸机页表与物理页)
 #[cfg(feature = "host-test")]
@@ -2131,6 +2380,150 @@ fn test_pcache_release_requires_actual_holding() -> TestResult {
     check!(pcache_ref_count(inode, 0).is_none(), "条目应释放");
     check!(pmm.frame_ref_count(PhysAddr(phys)) == 0, "缓存帧应归还");
 
+    vmm_destroy_page_table(pml4);
+    TestResult::Pass
+}
+
+/// host-test 无 PMM/VMM 初始化 → 跳过 (依赖裸机页表分配)
+#[cfg(feature = "host-test")]
+fn test_pcache_release_range_for_va() -> TestResult {
+    TestResult::Skip("E-04: host 无 VMM/PMM 初始化, 跳过 (依赖裸机页表分配)")
+}
+
+/// 分配并映射一段页缓存页, 供单页/范围注销测试复用.
+#[cfg(not(feature = "host-test"))]
+fn acquire_mapped_pcache_range(
+    pml4: u64,
+    base: u64,
+    inode: u32,
+    index_base: u64,
+    pages: usize,
+    flags_bits: u64,
+) -> Option<alloc::vec::Vec<u64>> {
+    use crate::privileged::mm::mechanism::vmm_map_page_in_table;
+    use crate::privileged::mm::pcache::pcache_acquire_for_va;
+
+    let mut frames = alloc::vec::Vec::with_capacity(pages);
+    for index in 0..pages {
+        let va = base + index as u64 * PAGE_SIZE;
+        let page_index = index_base + index as u64;
+        let (phys, inserted) = pcache_acquire_for_va(pml4, va, inode, page_index)?;
+        if !inserted {
+            return None;
+        }
+        vmm_map_page_in_table(pml4, va, phys, flags_bits);
+        frames.push(phys);
+    }
+    Some(frames)
+}
+
+/// 连续文件页范围注销必须与单页判据等价, 并在同一台机上记录单页/范围耗时对照.
+#[cfg(not(feature = "host-test"))]
+fn test_pcache_release_range_for_va() -> TestResult {
+    use crate::privileged::mm::mechanism::{vmm_create_user_page_table, vmm_destroy_page_table};
+    use crate::privileged::mm::pcache::{
+        pcache_ref_count, pcache_release_for_va, pcache_release_range_for_va,
+    };
+    use crate::privileged::mm::pmm::get_pmm;
+
+    const PAGES: usize = 256;
+    const SINGLE_BASE: u64 = 0x82_0000;
+    const RANGE_BASE: u64 = 0xA8_0000;
+    let pml4 = vmm_create_user_page_table();
+    if pml4 == 0 {
+        return TestResult::Fail("create_user_page_table failed");
+    }
+    let flags = PageFlags::PRESENT | PageFlags::WRITABLE | PageFlags::USER;
+    let pmm = get_pmm();
+    let inode = PCACHE_TEST_INODE_RANGE;
+    let vmm = crate::privileged::mm::get_vmm();
+
+    // 两组各多建一页用于预热入口, 计时区间各含 PAGES 页.
+    let total = PAGES + 1;
+    let range_index_base = total as u64;
+    let Some(single_frames) =
+        acquire_mapped_pcache_range(pml4, SINGLE_BASE, inode, 0, total, flags.bits())
+    else {
+        vmm_destroy_page_table(pml4);
+        return TestResult::Fail("single acquire failed");
+    };
+    let Some(range_frames) = acquire_mapped_pcache_range(
+        pml4,
+        RANGE_BASE,
+        inode,
+        range_index_base,
+        total,
+        flags.bits(),
+    ) else {
+        vmm_destroy_page_table(pml4);
+        return TestResult::Fail("range acquire failed");
+    };
+
+    // 预热单页入口与范围入口 (含只读页表批量翻译路径), 计时只统计稳态.
+    if pcache_release_for_va(pml4, SINGLE_BASE, inode, 0).is_none() {
+        return TestResult::Fail("single warmup failed");
+    }
+    if pcache_release_range_for_va(pml4, RANGE_BASE, 1, inode, range_index_base) != 1 {
+        return TestResult::Fail("range warmup failed");
+    }
+
+    let start = crate::arch!(timestamp_serialized());
+    for index in 1..total {
+        let va = SINGLE_BASE + index as u64 * PAGE_SIZE;
+        if pcache_release_for_va(pml4, va, inode, index as u64).is_none() {
+            return TestResult::Fail("single release failed");
+        }
+    }
+    let single_cycles = crate::arch!(timestamp_serialized()).saturating_sub(start);
+
+    let start = crate::arch!(timestamp_serialized());
+    let released = pcache_release_range_for_va(
+        pml4,
+        RANGE_BASE + PAGE_SIZE,
+        PAGES,
+        inode,
+        range_index_base + 1,
+    );
+    let range_cycles = crate::arch!(timestamp_serialized()).saturating_sub(start);
+    crate::klog_info!(
+        Kernel,
+        "[tm4-perf] pcache release {} pages single={} range={} cycles",
+        PAGES,
+        single_cycles,
+        range_cycles
+    );
+    check!(released == PAGES, "范围注销页数应覆盖全部登记页");
+
+    for index in 0..total {
+        check!(
+            pcache_ref_count(inode, index as u64).is_none(),
+            "单页注销后条目应消失"
+        );
+        check!(
+            pcache_ref_count(inode, range_index_base + index as u64).is_none(),
+            "范围注销后条目应消失"
+        );
+        check!(
+            pmm.frame_ref_count(PhysAddr(single_frames[index])) == 1,
+            "单页注销后缓存帧只剩 leaf 一份持有"
+        );
+        check!(
+            pmm.frame_ref_count(PhysAddr(range_frames[index])) == 1,
+            "范围注销后缓存帧只剩 leaf 一份持有"
+        );
+        let va = SINGLE_BASE + index as u64 * PAGE_SIZE;
+        vmm.unmap_page_in_table(pml4, VirtAddr(va));
+        let va = RANGE_BASE + index as u64 * PAGE_SIZE;
+        vmm.unmap_page_in_table(pml4, VirtAddr(va));
+        check!(
+            pmm.frame_ref_count(PhysAddr(single_frames[index])) == 0,
+            "单页帧 leaf 拆除后应归零"
+        );
+        check!(
+            pmm.frame_ref_count(PhysAddr(range_frames[index])) == 0,
+            "范围帧 leaf 拆除后应归零"
+        );
+    }
     vmm_destroy_page_table(pml4);
     TestResult::Pass
 }
@@ -3742,6 +4135,35 @@ fn test_reject_user_1g_huge() -> TestResult {
     TestResult::Skip("1GiB 拒绝为 x86_64 全局根语义 (D-1), aarch64 跳过")
 }
 
+/// 注册 pcache 注销与范围批量测试 (独立函数避免 `register_mm_tests` 超过行数门禁).
+fn register_mm_pcache_tests(r: &crate::privileged::tests::TestRunner) {
+    r.register(
+        "mm::pcache",
+        "ref_count_matches_mapping_matrix",
+        test_pcache_ref_count_matches_mapping_matrix,
+    );
+    r.register(
+        "mm::pcache",
+        "release_requires_actual_holding",
+        test_pcache_release_requires_actual_holding,
+    );
+    r.register(
+        "mm::pcache",
+        "release_range_for_va",
+        test_pcache_release_range_for_va,
+    );
+    r.register(
+        "mm::pcache",
+        "stale_leaf_replacement_releases_old_frame",
+        test_pcache_stale_leaf_replacement_releases_old_frame,
+    );
+    r.register(
+        "mm::pcache",
+        "close_fd_keeps_mapped_entry",
+        test_pcache_close_fd_keeps_mapped_entry,
+    );
+}
+
 /// 注册 TM-3 TLB 活跃核集合测试 (独立函数避免 `register_mm_tests` 超过行数门禁).
 fn register_tlb_active_mm_tests(r: &crate::privileged::tests::TestRunner) {
     r.register(
@@ -3764,6 +4186,7 @@ fn register_tlb_active_mm_tests(r: &crate::privileged::tests::TestRunner) {
 pub fn register_mm_tests() {
     let r = runner();
     register_tlb_active_mm_tests(r);
+    register_mm_pcache_tests(r);
     register_tests_inner! { r:
         "mm::phys_addr": {
             "basic": test_phys_addr,
@@ -3793,6 +4216,7 @@ pub fn register_mm_tests() {
         },
         "mm::vmm": {
             "count_present_user_pages": test_count_present_user_pages,
+            "destroy_batches_leaf_frames": test_destroy_page_table_batches_leaf_frames,
         },
         "mm::global_root": {
             "user_root_slot_511_retired": test_user_root_slot_511_retired,
@@ -3837,18 +4261,12 @@ pub fn register_mm_tests() {
             "mprotect_targets_user_table": test_mprotect_targets_user_table,
             "range_unmap_spans_2mb_boundary": test_range_unmap_spans_2mb_boundary,
             "range_protect_spans_2mb_boundary": test_range_protect_spans_2mb_boundary,
+            "fork_mm_independent_descriptor": test_fork_mm_independent_descriptor,
         },
         "mm::asid_aarch64": {
             "allocation_isolation": test_asid_allocation_isolation,
             "cow_child_independent": test_asid_cow_child_independent,
             "rollover_preserves_active": test_asid_rollover_preserves_active,
-        },
-        "mm::pcache": {
-            "ref_count_matches_mapping_matrix": test_pcache_ref_count_matches_mapping_matrix,
-            "release_requires_actual_holding": test_pcache_release_requires_actual_holding,
-            "stale_leaf_replacement_releases_old_frame":
-                test_pcache_stale_leaf_replacement_releases_old_frame,
-            "close_fd_keeps_mapped_entry": test_pcache_close_fd_keeps_mapped_entry,
         },
         "mm::frame": {
             "handle_clone_drop_pairing": test_frame_handle_clone_drop_pairing,

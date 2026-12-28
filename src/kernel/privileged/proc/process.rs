@@ -692,12 +692,13 @@ impl Process {
         self.allocate_kernel_stack_sized(crate::privileged::glue::usize_from_u64(USER_KSTACK_SIZE))
     }
 
-    /// fork / clone: 按指针继承父进程的地址空间描述符, 并在子进程侧登记一份
-    /// 持有引用 (`mm_retain`). 父进程尚未挂载 mm 时子进程保持 null.
+    /// `CLONE_VM`: 按指针共享父进程的地址空间描述符, 并在子任务侧登记一份
+    /// 持有引用 (`mm_retain`). 父进程尚未挂载 mm 时子任务保持 null.
     ///
-    /// 返回 `false` 仅表示父进程不在进程表; 正常继承 (含父 mm 为空的同态)
-    /// 返回 `true`. 这是 functions 层唯一可安全调用的 mm 继承入口 ——
-    /// 裸指针的读取与计数登记都收在本层, functions 层不接触 unsafe.
+    /// `fork` 不调用本入口 —— fork 子进程需要独立 VMA 描述符, 走
+    /// [`Self::fork_mm_from`]. 返回 `false` 仅表示父进程不在进程表; 正常继承
+    /// (含父 mm 为空的同态) 返回 `true`. 这是 functions 层唯一可安全调用的
+    /// 共享 mm 继承入口 —— 裸指针的读取与计数登记都收在本层.
     pub fn inherit_mm_from(&mut self, parent_pid: Pid) -> bool {
         let Some(mm) = PROCESS_TABLE.with_process(parent_pid, |p| p.mm.load(Ordering::Acquire))
         else {
@@ -719,6 +720,43 @@ impl Process {
             cid
         };
         self.mm.store(mm, Ordering::Release);
+        self.mm_cid.store(cid, Ordering::Release);
+        true
+    }
+
+    /// fork: 复制父进程的地址空间描述符为子进程独占的新 `MmStruct` (MM-02).
+    ///
+    /// VMA 列表深拷贝, `AnonShared` 仅增加 `Arc` 引用; 页表仍由调用方走
+    /// COW 克隆. 子进程获得独立的 `ref_count = 1` 描述符与自己的 `mm_cid`;
+    /// 父/子此后的 `munmap`/`mprotect` 只修改各自 VMA 列表, 互不影响.
+    ///
+    /// 返回 `false` 表示父进程不在进程表或无法为子进程分配 `mm_cid`
+    /// (后者在 fresh 位图上不会发生); 父 mm 为空时保持 null 同态并返回 `true`.
+    pub fn fork_mm_from(&mut self, parent_pid: Pid) -> bool {
+        let Some(parent_mm) =
+            PROCESS_TABLE.with_process(parent_pid, |p| p.mm.load(Ordering::Acquire))
+        else {
+            return false;
+        };
+        if parent_mm.is_null() {
+            self.mm.store(core::ptr::null_mut(), Ordering::Release);
+            self.mm_cid.store(0, Ordering::Release);
+            return true;
+        }
+        // SAFETY: parent_mm 来自仍在进程表中的父进程槽位, fork 由父任务
+        // 发起且本调用期间父进程不会退出; `dup_for_fork` 只读父 mm 的锁/
+        // 原子字段并克隆 VMA, 不改变父侧所有权.
+        let child_mm = alloc::boxed::Box::into_raw(alloc::boxed::Box::new(unsafe {
+            (*parent_mm).dup_for_fork()
+        }));
+        // SAFETY: 新 Box 对象 `ref_count = 1`, 当前只有本进程持有; 分配
+        // `mm_cid` 只访问新对象的 per-mm 位图, 不触碰父进程.
+        let Some(cid) = (unsafe { (*child_mm).alloc_mm_cid() }) else {
+            // SAFETY: 新对象尚无人共享, 撤销唯一引用并回收 VMA 容器.
+            unsafe { crate::privileged::mm::mm_release(child_mm) };
+            return false;
+        };
+        self.mm.store(child_mm, Ordering::Release);
         self.mm_cid.store(cid, Ordering::Release);
         true
     }

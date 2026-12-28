@@ -2123,6 +2123,48 @@ impl PhysicalMemoryManager {
         zero
     }
 
+    /// 批量注销帧持有者 (单次 PMM 锁).
+    ///
+    /// 与 [`Self::frame_dec`] 同契约: 每帧计数恰好从 1 减到 0 才视为归零;
+    /// 归零帧按原相对顺序紧凑写到 `frames` 前部, 返回归零数量. 未计数 /
+    /// 越界帧 fail-closed 跳过. 调用方只对 `frames[..返回值]` 执行延迟释放.
+    #[track_caller]
+    pub fn frame_dec_batch(&self, frames: &mut [PhysAddr]) -> usize {
+        if frames.is_empty() {
+            return 0;
+        }
+        let flags = self.acquire_lock();
+        let mut zeroed = 0usize;
+        let mut index = 0usize;
+        while index < frames.len() {
+            let addr = frames[index];
+            if addr.0 != 0 {
+                let is_zero = match self.frame_counts_pfn(addr) {
+                    Some(pfn) => {
+                        let cur = self.frame_counts_read(pfn);
+                        if cur == 0 {
+                            false
+                        } else if cur == 1 {
+                            self.frame_counts_write(pfn, 0);
+                            true
+                        } else {
+                            self.frame_counts_write(pfn, cur - 1);
+                            false
+                        }
+                    }
+                    None => false,
+                };
+                if is_zero {
+                    frames[zeroed] = addr;
+                    zeroed += 1;
+                }
+            }
+            index += 1;
+        }
+        self.release_lock(flags);
+        zeroed
+    }
+
     /// 观测单页帧的分配点与最近归还点 (file, line, file, line).
     ///
     /// 仅供 P8 取证：帧被提前归还后重用是 RIP=0 的主要嫌疑，必须能点名

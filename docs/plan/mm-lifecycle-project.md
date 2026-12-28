@@ -175,15 +175,17 @@
   1. `MmStruct` 新增 `ref_count: AtomicU32`（`new()` 置 1）；`mm_retain` / `mm_release` 落在
      `privileged/mm/vma.rs`：非空才动，release 走 `fetch_sub`，仅 `prev == 1` 时 `Box::from_raw`
      回收本体与 VMA 容器；null 幂等（未挂载同态）。
-  2. **继承边**收敛为 `Process::inherit_mm_from(parent_pid)` 单入口：读父槽位 → 写子槽位 →
-     `mm_retain`。fork 的 `inherit_parent_state` 与 CLONE_VM 的 `vm_child_inherit` 都调它 ——
+  2. **继承边**在 M5 时收敛为 `Process::inherit_mm_from(parent_pid)` 单入口：读父槽位 → 写子槽位 →
+     `mm_retain`；TM-5 起 fork 改走 `Process::fork_mm_from` 复制独立 `MmStruct`/VMA，
+     `CLONE_VM` 的 `vm_child_inherit` 继续调用 `inherit_mm_from` 共享同一描述符 ——
      functions 子树 `#![forbid(unsafe_code)]`，裸指针读取与计数登记全部收在 privileged 层。
   3. **注销边**两处：`Process::drop` 读槽一次、`mm_release` 一次（每个持有指针的 Process 各一份）；
      `USER_PROC_MANAGER::replace_user_space` 在 `store_mm(new_mm)` 前记下 `old_mm`，store 后注销旧 mm。
   4. **转移边**：装载路径 `Box::into_raw(mm)` 把 `ref_count = 1` 的创建者引用交给 `Process::mm`；
      exec 成功时临时进程的槽位只清空、**不** release（移动语义），否则会把当前进程正在用的描述符减穿。
-  5. **分层不变式**：mm 计数与 cr3 帧计数互不代表 —— fork 的 COW 克隆会产生新 cr3，但 VMA 描述符
-     仍与父共享同一 `MmStruct`；页表帧由 `frame_dec` 归零门回收，`mm_release` 不触碰页表。
+  5. **分层不变式**：mm 计数与 cr3 帧计数互不代表 —— fork 的 COW 克隆会产生新 cr3，TM-5 后
+     同时复制独立 `MmStruct`/VMA 描述符，`CLONE_VM` 才共享同一 `MmStruct`；页表帧由
+     `frame_dec` 归零门回收，`mm_release` 不触碰页表。
   6. **内核测试适配**：`test_current_mm_follows_current_task` 把栈上 `MmStruct` 挂进临时 Process，
      拆表前必须清空槽位，避免 `Process::drop` 把栈指针当堆对象注销。
   7. **契约锁**：新增 `host-tests/tests/mm_refcount_lifecycle_test.rs`（7 项：唯一释放点与归零门、
@@ -194,9 +196,9 @@
   `_kernel_end_phys=0x3DB000, margin=0x25000` 不变）；`make test-host` **rc=0**（216 个测试二进制，
   含新增 7 项）；`make test-kernel-host` **rc=0**（12 + 745 + **652**，较 M4 的 649 增 3 项 mm
   计数单测）；QEMU / initramfs / wasmi 双架构与 `ci/audit.sh full` 见「验收判据」读数段。
-  边界：fork 仍共享 VMA 描述符（M2 的 B 口径未改），本次只补所有权注销，不改变「fork 后子进程
-  写 VMA 影响父」的既有语义；`get_current_mm` 的 `&'static` 借用合法性由「当前任务自身持有一份
-  引用、归零前不释放」保证。
+  边界：M5 当时 fork 仍共享 VMA 描述符（M2 的 B 口径），该限制已由后续
+  [tlb-mm-root-project.md](./tlb-mm-root-project.md) TM-5 关闭（fork 独立 `MmStruct`/VMA）；
+  `get_current_mm` 的 `&'static` 借用合法性由「当前任务自身持有一份引用、归零前不释放」保证。
 
 ## 附: ELF 整文件读上限的余量 (记录, 不在本工程擅自改)
 

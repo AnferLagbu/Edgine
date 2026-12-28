@@ -148,8 +148,7 @@ fn create_rollback_releases_only_unmapped_guard(body: &str) -> bool {
 /// 单一实现: 销毁路径对每个 `PRESENT|USER` leaf 走计数门 + 延迟释放.
 fn has_single_leaf_release_in_destroy(vmm_body: &str) -> bool {
     vmm_body.contains("is_present() && pte.is_user()")
-        && vmm_body.contains(".frame_dec(")
-        && vmm_body.contains("release_frame_locked(")
+        && vmm_body.contains("release_data_frames_locked(")
 }
 
 /// 归因穿透: `extern "C"` 声明块内不得再出现 PMM 入口 (站点会被吞到 api.rs).
@@ -341,7 +340,7 @@ fn destroy_page_table_is_the_single_user_leaf_release() {
     let body = item_from(&prod, "pub fn destroy_page_table(");
     assert!(
         has_single_leaf_release_in_destroy(&body),
-        "destroy_page_table 必须逐 USER leaf 走 frame_dec 门 + 延迟释放 (唯一实现)"
+        "destroy_page_table 必须逐 USER leaf 收集帧并走批量 frame_dec + 延迟释放 (唯一实现)"
     );
 }
 
@@ -478,7 +477,7 @@ fn assert_destroy_single_source_rejected() {
 ";
     assert!(
         !has_single_leaf_release_in_destroy(regressed_vmm),
-        "负控制失效: 未过滤 USER 位 / 未走 frame_dec 的销毁路径未被识别"
+        "负控制失效: 未过滤 USER 位 / 未走批量 frame_dec 的销毁路径未被识别"
     );
 
     // 归因回退: 改走 extern C 入口.

@@ -332,7 +332,7 @@ pub use alloc_trait::{
 /// `Process::drop` 与 exec 换表在销毁用户页表前调用: 这两条路径不经过
 /// `munmap` 的 `release_file_pages`, 若只 `destroy_page_table` 逐 leaf
 /// `frame_dec`, 页缓存条目的 `ref_count` 不会同步下降, 会留下永久映射持有.
-/// 本函数按 VMA 区间逐页走与 `munmap` 相同的 `pcache_release_for_va` 判据
+/// 本函数按 VMA 区间走与 `munmap` 相同的 `pcache_release_range_for_va` 判据
 /// (PTE 帧恰为缓存帧才注销), 故 COW 已换出的私有页、从未缺页的页均不会误减.
 ///
 /// # Safety
@@ -346,6 +346,7 @@ pub unsafe fn release_file_mappings(mm: *mut MmStruct, cr3: u64) {
     // SAFETY: mm 由 Process::drop / replace_user_space 在本进程 mm 引用注销前传入,
     // 此时指针非空且 VMA 容器未释放; VMA 锁序与 release_file_pages 拆除路径相同.
     let vmas = unsafe { (*mm).vmas.lock() };
+    let page_size = crate::privileged::glue::usize_from_u64(PAGE_SIZE);
     for vma in vmas.iter() {
         if vma.kind != VmaType::FileBacked {
             continue;
@@ -353,12 +354,16 @@ pub unsafe fn release_file_mappings(mm: *mut MmStruct, cr3: u64) {
         let Some(inode_id) = vma.inode_id else {
             continue;
         };
-        let mut addr = vma.start;
-        while addr < vma.end {
-            let page_index = ((addr - vma.start) as u64 + vma.offset) / PAGE_SIZE;
-            let _ = pcache::pcache_release_for_va(cr3, addr as u64, inode_id, page_index);
-            addr += crate::privileged::glue::usize_from_u64(PAGE_SIZE);
-        }
+        let page_count = (vma.end - vma.start) / page_size;
+        let first_page_index = vma.offset / PAGE_SIZE;
+        // 忽略理由：批量注销按 VMA 尽力释放缓存持有, 返回值仅用于统计.
+        let _ = pcache::pcache_release_range_for_va(
+            cr3,
+            vma.start as u64,
+            page_count,
+            inode_id,
+            first_page_index,
+        );
     }
 }
 
@@ -647,6 +652,18 @@ pub(crate) fn release_frame_locked(phys: PhysAddr) {
 pub(crate) fn release_table_frame_locked(phys: PhysAddr) {
     if get_pmm().frame_dec(phys) {
         deferred_free::defer_free(phys.0);
+    }
+}
+
+/// 批量归还用户数据帧 —— **要求调用方已持 `VMM_LOCK`**
+///
+/// `frames` 内每帧是一次独立持有注销; 内部以单次 PMM 锁批量 `frame_dec`,
+/// 仅对真正归零的帧送入延迟释放链. 锁序与单帧路径一致 (`VMM_LOCK → PMM`).
+#[track_caller]
+pub(crate) fn release_data_frames_locked(frames: &mut [PhysAddr]) {
+    let zeroed = get_pmm().frame_dec_batch(frames);
+    for phys in &frames[..zeroed] {
+        release_frame_locked(*phys);
     }
 }
 

@@ -381,13 +381,15 @@ const MM_CID_WORDS: usize = MM_CID_SLOTS / 64;
 ///
 /// ## 生命周期（M5 起计数化）
 ///
-/// `MmStruct` 由装载路径以 `Box` 创建（`ref_count = 1`），fork / clone 的子进程
-/// 按指针继承时 `mm_retain`，进程退出（`Process::drop`）与 exec 换表（旧 mm）
-/// `mm_release`；最后一个持有者归零时回收本对象与 VMA 容器。
-/// 页表（cr3）另有帧持有计数，二者分层：fork 的 COW 克隆会得到新 cr3，但 VMA
-/// 描述符仍与父共享同一 `MmStruct`。
+/// `MmStruct` 由装载路径以 `Box` 创建（`ref_count = 1`），`CLONE_VM` 子任务
+/// 按指针共享时 `mm_retain`，`fork` 时经 [`MmStruct::dup_for_fork`] 复制出独立
+/// 描述符（新对象 `ref_count = 1`，VMA 列表深拷贝、`AnonShared` 仅加 `Arc` 引用）；
+/// 进程退出（`Process::drop`）与 exec 换表（旧 mm）`mm_release`；最后一个持有者
+/// 归零时回收本对象与 VMA 容器。
+/// 页表（cr3）另有帧持有计数，二者分层：fork 的 COW 克隆会得到新 cr3，且 VMA
+/// 描述符也独立；`CLONE_VM` 仍共享同一 `MmStruct` 与页表根。
 pub struct MmStruct {
-    /// 持有者引用计数（1 = 创建者；每次 fork/clone 继承 +1；退出/换表 -1）
+    /// 持有者引用计数（1 = 创建者；`CLONE_VM` 共享继承 +1；退出/换表 -1；fork 独立副本为新 1）
     pub ref_count: AtomicU32,
     /// 按起始地址排序的 VMA 列表 (受锁保护)
     pub vmas: Mutex<Vec<Vma>>,
@@ -400,7 +402,7 @@ pub struct MmStruct {
     /// mmap 区域分配起始地址
     pub mmap_base: usize,
     /// 已锁定物理字节数 (mlock 累计). 用于 `RLIMIT_MEMLOCK` 校验.
-    /// 跨 fork 共享 (`MmStruct` 在 fork 中不复制, 见 `sys_fork`).
+    /// fork 时按父进程当前值复制到子进程独立描述符; `CLONE_VM` 线程共享.
     pub locked_vm: AtomicUsize,
     /// 进程级 mlockall 标志 (`MCL_CURRENT` | `MCL_FUTURE` | `MCL_ONFAULT`).
     pub mlock_all_flags: AtomicU32,
@@ -575,7 +577,7 @@ impl Default for MmStruct {
     }
 }
 
-/// 增加一次 `MmStruct` 持有引用（fork / clone 按指针继承时调用）。
+/// 增加一次 `MmStruct` 持有引用（`CLONE_VM` 按指针共享继承时调用）。
 ///
 /// 继承方把父 `Process::mm` 写入子进程槽位后调用本函数，使「同一 mm 指针被
 /// N 个进程持有」在计数上可见；这样任一方退出只注销自己那一份。
@@ -596,7 +598,7 @@ pub unsafe fn mm_retain(mm: *mut MmStruct) {
 
 /// 注销一次 `MmStruct` 持有引用；最后一个持有者归零时回收本体与 VMA 容器。
 ///
-/// 进程退出（`Process::drop`）与 exec 换表（旧 mm）调用；fork 共享者各持一份，
+/// 进程退出（`Process::drop`）与 exec 换表（旧 mm）调用；`CLONE_VM` 共享者各持一份，
 /// 因此先退出的一方只减计数，不会拆掉仍在用的 VMA 描述符。
 ///
 /// # Safety
@@ -629,6 +631,28 @@ impl MmStruct {
             mmap_base: 0,
             locked_vm: AtomicUsize::new(0),
             mlock_all_flags: AtomicU32::new(0),
+            mm_cid_bits: core::array::from_fn(|_| AtomicU64::new(0)),
+        }
+    }
+
+    /// fork 时复制出子进程独立的地址空间描述符.
+    ///
+    /// VMA 列表逐项克隆: 标量字段与 `Vma` 布局独立可变, `Arc<AnonShared>` 仅
+    /// 增加引用计数以延续共享对象; 页表由调用方另走 COW 克隆. 新描述符
+    /// `ref_count = 1` 归子进程独占, `mm_cid` 位图为空 (per-mm 编号不继承,
+    /// 由子进程随后自行分配).
+    #[must_use]
+    pub fn dup_for_fork(&self) -> Self {
+        let vmas = self.vmas.lock().clone();
+        Self {
+            ref_count: AtomicU32::new(1),
+            vmas: Mutex::new(vmas),
+            start_brk: AtomicUsize::new(self.start_brk.load(Ordering::Acquire)),
+            brk: AtomicUsize::new(self.brk.load(Ordering::Acquire)),
+            start_stack: self.start_stack,
+            mmap_base: self.mmap_base,
+            locked_vm: AtomicUsize::new(self.locked_vm.load(Ordering::Acquire)),
+            mlock_all_flags: AtomicU32::new(self.mlock_all_flags.load(Ordering::Acquire)),
             mm_cid_bits: core::array::from_fn(|_| AtomicU64::new(0)),
         }
     }
@@ -1731,7 +1755,7 @@ mod tests {
         // 后仍保留创建者的 1 份引用, 最后以 Box::from_raw 收回, 不触发释放路径.
         unsafe {
             assert_eq!((*raw).ref_count.load(Ordering::SeqCst), 1);
-            // 模拟一方 fork 继承: +1 → 2
+            // 模拟一方 CLONE_VM 共享继承: +1 → 2
             mm_retain(raw);
             assert_eq!((*raw).ref_count.load(Ordering::SeqCst), 2);
             // 模拟继承方退出: -1 → 1
@@ -1894,5 +1918,70 @@ mod tests {
         }
         mm.release_mm_cid(0);
         mm.release_mm_cid(9999);
+    }
+
+    #[test]
+    fn dup_for_fork_copies_metadata_and_vma_list_independently() {
+        let page = page_size();
+        let base = 0x90_0000usize;
+        let mut mm = MmStruct::new();
+        mm.start_brk.store(base, Ordering::SeqCst);
+        mm.brk.store(base + 0x4000, Ordering::SeqCst);
+        mm.start_stack = base + page * 16;
+        mm.mmap_base = base + page * 32;
+        mm.locked_vm.store(page, Ordering::SeqCst);
+        mm.mlock_all_flags.store(1, Ordering::SeqCst);
+        let flags = PageFlags::PRESENT | PageFlags::USER | PageFlags::WRITABLE;
+        let shared = alloc::sync::Arc::new(AnonShared::new(page));
+        mm.insert_vma(Vma::anon_shared(
+            base,
+            base + page,
+            flags,
+            alloc::sync::Arc::clone(&shared),
+        ))
+        .expect("shared VMA insert");
+        mm.insert_vma(Vma::new(
+            base + page,
+            base + (2 * page),
+            flags,
+            VmaType::Anonymous,
+        ))
+        .expect("private VMA insert");
+        let parent_cid = mm.alloc_mm_cid().expect("parent mm_cid");
+
+        let child = mm.dup_for_fork();
+        assert_eq!(child.ref_count.load(Ordering::SeqCst), 1);
+        assert_eq!(child.start_brk.load(Ordering::SeqCst), base);
+        assert_eq!(child.brk.load(Ordering::SeqCst), base + 0x4000);
+        assert_eq!(child.start_stack, base + page * 16);
+        assert_eq!(child.mmap_base, base + page * 32);
+        assert_eq!(child.locked_vm.load(Ordering::SeqCst), page);
+        assert_eq!(child.mlock_all_flags.load(Ordering::SeqCst), 1);
+        {
+            let child_vmas = child.vmas.lock();
+            assert_eq!(child_vmas.len(), 2, "dup_for_fork 必须复制全部 VMA");
+            assert_eq!(child_vmas[0].start, base);
+            let child_shared = child_vmas[0]
+                .anon_shared
+                .as_ref()
+                .expect("共享 VMA 必须保留 AnonShared");
+            assert!(
+                alloc::sync::Arc::ptr_eq(child_shared, &shared),
+                "AnonShared 只增加 Arc 引用, 不得复制对象"
+            );
+        }
+        let child_cid = child.alloc_mm_cid().expect("child mm_cid");
+        assert_eq!(
+            child_cid, parent_cid,
+            "子 mm 的 per-mm 位图独立, 从空位图重新分配首号"
+        );
+        assert_eq!(child.alloc_mm_cid(), Some(parent_cid + 1));
+        child.release_mm_cid(child_cid);
+
+        // 子侧删除共享 VMA 不得影响父侧描述符.
+        child.remove_range(base, base + page, 0);
+        assert!(child.find_vma(base).is_none(), "子侧 VMA 应已删除");
+        assert_eq!(mm.find_vma(base).map(|v| v.end), Some(base + page));
+        assert_eq!(mm.vmas.lock().len(), 2, "父侧 VMA 列表不得被改动");
     }
 }

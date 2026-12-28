@@ -46,20 +46,20 @@
     {
       "file": "src/kernel/privileged/proc/process.rs",
       "kind": "release",
-      "count": 2,
-      "reason": "`Process::drop` 注销自有 mm（PCB 释放发生在 drop(table) 之后，无读者）；`inherit_mm_from` 在子进程 mm_cid 位图分配失败时撤销刚登记的 mm_retain，回滚发生在子进程发布前且父进程仍持有有效引用，不涉及跨进程读者。"
+      "count": 3,
+      "reason": "`Process::drop` 注销自有 mm（PCB 释放发生在 drop(table) 之后，无读者）；`inherit_mm_from` 在子任务 mm_cid 位图分配失败时撤销刚登记的 mm_retain，回滚发生在子任务发布前且父进程仍持有有效引用；`fork_mm_from` 在同点位回滚刚创建、尚未发布且仅驻留局部的独立子 mm，不涉及跨进程读者。"
     },
     {
       "file": "src/kernel/privileged/proc/process.rs",
       "kind": "retain",
       "count": 1,
-      "reason": "fork 继承：子进程槽位写入后 retain 一份，使「同一 mm 被 N 个进程持有」在计数上可见。"
+      "reason": "`CLONE_VM` 共享继承：子任务槽位写入后 retain 一份，使「同一 mm 被 N 个任务持有」在计数上可见；fork 复制独立 MmStruct 自带 ref_count=1，不走 retain。"
     },
     {
       "file": "src/kernel/privileged/proc/process.rs",
       "kind": "store",
-      "count": 1,
-      "reason": "fork 把父 mm 指针写进子进程槽位，紧随其后 `mm_retain`；子进程尚未插入进程表，无读者。"
+      "count": 3,
+      "reason": "`inherit_mm_from` 把父 mm 指针写进 `CLONE_VM` 子任务槽位并随后 retain；`fork_mm_from` 写入全新独立 `MmStruct` 指针（父 mm 为空时写 null 同态）；子进程均尚未插入进程表，无跨进程读者。"
     },
     {
       "file": "src/kernel/privileged/proc/user_proc.rs",

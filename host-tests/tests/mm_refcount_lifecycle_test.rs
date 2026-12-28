@@ -4,11 +4,12 @@
 //! 进程退出与 exec 换表都不注销, VMA 容器随进程数单调增长. M5 的收口形态是
 //! 「创建者 1 / fork·clone 继承 +1 / 退出或换表 -1 / 归零回收」:
 //!
-//! - 计数与**页表 (cr3) 帧计数分层** —— fork 的 COW 克隆产生新 cr3, 但 VMA
-//!   描述符仍与父共享同一 `MmStruct`, 故不能用 cr3 计数代替 mm 计数;
+//! - 计数与**页表 (cr3) 帧计数分层** —— fork 的 COW 克隆产生新 cr3 且复制出
+//!   独立的 `MmStruct`/VMA 描述符（`fork_mm_from` → `dup_for_fork`）,
+//!   `CLONE_VM` 线程才按指针共享并 `mm_retain`, 故不能用 cr3 计数代替 mm 计数;
 //! - 注销点必须收敛到两处: `Process::drop`（进程退出）与
 //!   `UserProcManager::replace_user_space`（exec 旧 mm），否则先退出的一方会
-//!   拆掉仍被 fork 子进程使用的 VMA 描述符;
+//!   拆掉其他共享者仍在用的 VMA 描述符;
 //! - exec 的新 mm 是**所有权转移**（临时进程 → 当前进程），不得再 retain 一次,
 //!   源槽位只清空、不 release.
 //!
@@ -152,19 +153,19 @@ fn process_drop_is_the_only_mm_release_site() {
 // ============================================================================
 
 #[test]
-fn fork_and_clone_register_a_second_reference() {
+fn clone_shares_mm_while_fork_copies_independent_descriptor() {
     let process = read(PROCESS_RS);
     let inherit = item_from(&prod_code(&process), "pub fn inherit_mm_from(");
     assert!(
         inherit_registers_reference(&inherit),
-        "继承入口必须在写入子进程槽位后 mm_retain, 否则子进程退出会提前回收"
+        "CLONE_VM 共享入口必须在写入子任务槽位后 mm_retain, 否则先退出者会提前回收"
     );
 
     let clone = read(CLONE_RS);
     let vm_child = item_from(&prod_code(&clone), "fn vm_child_inherit(");
     assert!(
         vm_child.contains("inherit_mm_from(parent_pid)"),
-        "CLONE_VM 子线程必须走统一继承入口 (functions 层不得直接碰裸指针计数)"
+        "CLONE_VM 子线程必须走共享继承入口 (functions 层不得直接碰裸指针计数)"
     );
     assert!(
         !vm_child.contains("mm.store(parent_mm"),
@@ -174,8 +175,32 @@ fn fork_and_clone_register_a_second_reference() {
     let proc_ops = read(PROC_OPS_RS);
     let fork_state = item_from(&prod_code(&proc_ops), "fn inherit_parent_state(");
     assert!(
-        fork_state.contains("inherit_mm_from(parent_pid)"),
-        "fork 子进程必须与 clone 共用同一继承入口"
+        fork_state.contains("fork_mm_from(parent_pid)"),
+        "fork 子进程必须复制独立 MmStruct/VMA 描述符 (MM-02/TM-5)"
+    );
+    assert!(
+        !fork_state.contains("inherit_mm_from(parent_pid)"),
+        "fork 不得再与父进程共享同一 MmStruct, 否则任一侧 munmap/mprotect 仍互相影响"
+    );
+
+    let fork_copy = item_from(&prod_code(&process), "pub fn fork_mm_from(");
+    assert!(
+        fork_copy.contains("dup_for_fork()")
+            && fork_copy.contains("Box::into_raw")
+            && fork_copy.contains("self.mm.store(child_mm, Ordering::Release)"),
+        "fork_mm_from 必须复制新 MmStruct 并写入子进程槽位"
+    );
+    assert!(
+        !fork_copy.contains("mm_retain("),
+        "fork 新描述符自带 ref_count = 1, 不得再对父 mm 做 retain"
+    );
+
+    let dup = item_from(&prod_code(&read(VMA_RS)), "pub fn dup_for_fork(");
+    assert!(
+        dup.contains("self.vmas.lock().clone()")
+            && dup.contains("ref_count: AtomicU32::new(1)")
+            && dup.contains("mm_cid_bits: core::array::from_fn"),
+        "dup_for_fork 必须深拷贝 VMA 列表、重置 ref_count 与 per-mm mm_cid 位图"
     );
 }
 

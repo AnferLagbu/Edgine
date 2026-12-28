@@ -33,7 +33,7 @@
        需要独立 `dup_mm` 语义（见 [unimplemented-unwired-register.md](./unimplemented-unwired-register.md) MM-02）。
   - 方案：本册作为统一台账，按 TM-0..TM-5 分阶段推进；每个阶段独立验收，不改写
     `docs/explain/` 中的内核机制边界。
-  - 状态：[X]（已登记；TM-1、TM-2、TM-3 已闭，TM-4/TM-5 待开工）
+  - 状态：[X]（已登记；TM-1..TM-5 全部已闭）
 - **非缺陷边界：simpledrm 无 vblank**
   - 描述：simpledrm 固定模式后端没有扫描时序中断，`WAIT_VBLANK` 返回 `-EINVAL`
     是诚实能力上报，不是待修缺陷。
@@ -75,7 +75,19 @@
     `destroy_page_table` 的整树扫描/延迟结算，降低进程退出与共享缓冲销毁的锁持有时长。
   - 方案：先以真实大文件映射与进程退出压力测出耗时基线，再做批量接口；保持 pcache
     引用计数判据与延迟释放契约不变，不牺牲正确性换吞吐。
-  - 状态：[ ]
+  - 状态：[X]
+  - 详情：`PhysicalMemoryManager::frame_dec_batch` 在单次 PMM 锁内批量递减并按顺序
+    紧凑返回归零帧，`release_data_frames_locked` 在持 `VMM_LOCK` 时对归零帧统一延迟释放；
+    双架构 `destroy_page_table` / `destroy_l3_table` 每张 PT 收集至多 512 个用户 leaf 帧
+    后走批处理（页表结构帧仍逐表释放，保持 VMM→PMM 锁序）。`pcache_release_range_for_va`
+    每 512 页经新增的 `Vmm::get_physical_range_in_pml4` 一次批量翻译页表（兼容 2 MiB/1 GiB
+    大页），逐页在单次桶锁内完成「PTE 帧匹配 + 注销」，每 64 页合并一次
+    `flush_released_frames`；`release_file_pages` / `release_file_mappings` 均改走范围接口。
+    新增内核用例 `mm::vmm::destroy_batches_leaf_frames` 与 `mm::pcache::release_range_for_va`。
+    QEMU TCG 实测 256 页 pcache 注销（2026-12-28 最终复跑）：x86_64 `range=515,382`
+    vs `single=1,125,054` cycles（-54.2%），aarch64 `range=702,687` vs `single=1,243,767`
+    cycles（-43.5%）；520 页 `destroy_page_table` 改动后读数 x86_64 12,202,218 /
+    aarch64 2,363,020 cycles（未伪造改动前基线，TCG 波动较大）；全部测试断言帧计数正确归零。
 - **TM-5 MM-02：fork 后 VMA/地址空间描述符独立化**
   - 描述：落实 `dup_mm` 语义，使父/子进程的 VMA 列表与生命周期解耦，任一侧
     `munmap`/`mprotect`/退出不影响另一侧；与 COW 页表克隆和共享映射（`AnonShared`/
@@ -83,7 +95,19 @@
   - 方案：承接 [unimplemented-unwired-register.md](./unimplemented-unwired-register.md)
     MM-02，单独拆 `MmStruct` 与 VMA 描述符，`fork` 增加引用/复制规则；验收覆盖父子
     独立 `munmap`、独立 `mprotect`、共享映射仍可见、COW 仍隔离、进程退出帧计数。
-  - 状态：[ ]
+  - 状态：[X]
+  - 详情：`MmStruct::dup_for_fork` 克隆 VMA 列表（`Vma` 布局独立、`Arc<AnonShared>` 仅加
+    引用），复制 brk/stack/mmap_base/locked_vm/mlock 元数据，新对象 `ref_count = 1` 且
+    `mm_cid_bits` 为空；`Process::fork_mm_from` 为子进程分配独立 `MmStruct` 与 per-mm
+    `mm_cid`（分配失败回滚），fork 的 `inherit_parent_state` 改调该入口；`CLONE_VM`
+    线程继续经 `Process::inherit_mm_from` 共享同一描述符并 `mm_retain`，exec 换表的
+    所有权转移与 `Process::drop` 注销语义不变。宿主新增
+    `vma::tests::dup_for_fork_copies_metadata_and_vma_list_independently`，内核新增
+    `mm::vma_teardown::fork_mm_independent_descriptor`（父/子独立 munmap、mprotect、
+    AnonShared 同对象、共享帧双 leaf 引用与退出归零、COW 只读隔离），并同步
+    `mm_refcount_lifecycle_test.rs`、`a16_current_mm_task_source_test.rs` 与
+    `scripts/mm_swap_points.json` 登记；`explain-address-space.md` 与
+    `unimplemented-unwired-register.md` MM-02 已同步关闭。
 
 ### 非目标与后置边界
 
@@ -196,12 +220,12 @@
   - 描述：收口 `release_file_pages` 逐页 pcache 注销与 `destroy_page_table` 粗粒度扫描。
   - 方案：按 VMA/区间批量注销 pcache 引用；销毁路径分段扫描与结算；先测基线再验收
     耗时与帧计数正确性。
-  - 状态：[ ]
+  - 状态：[X]（落地细节与 TCG 读数见上文目标 TM-4 条目）
 - **TM-5：MM-02 fork 后独立 VMA/MM 描述符**
   - 描述：解决父/子 VMA 共享导致独立 `munmap`/`mprotect` 互相影响。
   - 方案：承接 MM-02 登记，`dup_mm` 拆 VMA 列表与生命周期，与 COW 页表、共享映射
     对齐；验收父子独立拆除/改权限/退出。
-  - 状态：[ ]
+  - 状态：[X]（落地细节见上文目标 TM-5 条目；MM-02 已关闭）
 
 ### 验证与收口判据
 
@@ -233,6 +257,20 @@
     [baseline-kernel-test-repair.md](./baseline-kernel-test-repair.md) 单独收口，不作为
     TM-3 放行依据。
   - 状态：[X]（读数见 [progress-active-tasks.md](./progress-active-tasks.md) 顶部）
+- **TM-4 验收**
+  - 描述：双架构构建、宿主/内核宿主/双架构 kernel_test QEMU 用例全绿；
+    `release_file_pages` 与 `destroy_page_table` 走批量路径且不破坏 pcache 持有判据、
+    延迟释放与 VMM→PMM 锁序；新增批量测试断言帧计数归零并记录 TCG 计时对照。
+  - 方案：以实际门禁读数与日志回填；性能读数按 QEMU TCG 观测值记录，不将其当作物理机
+    绝对值，也不以未采集的改动前 destroy 基线冒充前后对照。
+  - 状态：[X]（读数见 [progress-active-tasks.md](./progress-active-tasks.md) 顶部）
+- **TM-5 验收**
+  - 描述：双架构构建、宿主/内核宿主/双架构 kernel_test QEMU 用例全绿；fork 子进程
+    获得独立 `MmStruct`/VMA 描述符，父子独立 `munmap`/`mprotect` 互不影响，共享映射
+    仍可见、COW 仍隔离、退出帧计数归零；`CLONE_VM` 仍共享同一描述符。
+  - 方案：以实际门禁读数与日志回填；宿主契约锁同步 fork/fork_mm_from 与
+    `dup_for_fork` 形状，内核运行期用例在 x86_64 与 aarch64 均实跑 PASS。
+  - 状态：[X]（读数见 [progress-active-tasks.md](./progress-active-tasks.md) 顶部）
 
 ### 变更记录
 
@@ -245,3 +283,15 @@
   目标集合；补充 `targeted_smp`/`root_registry` 内核用例及宿主契约锁，保留 fail-closed
   链遍历上界且不引入 ACK 等待。收尾时原登记的基线测试问题转入
   [baseline-kernel-test-repair.md](./baseline-kernel-test-repair.md) 单独立项收口。
+- TM-4/TM-5：落地 pcache 范围批量注销 + 页表批量翻译、双架构整表销毁 leaf 批处理；
+  fork 改为复制独立 `MmStruct`/VMA 描述符（`dup_for_fork`/`fork_mm_from`），`CLONE_VM`
+  保留共享 `inherit_mm_from`；新增双架构内核用例、宿主契约更新与 swap-point 登记，
+  `MM-02` 关闭。收尾定位 x86_64 SMP QEMU 启动回归（用户栈 `Result` 返回槽在
+  `0`/`0x1_0000_0001` 间变化）的根因不在 TLB/COW：TM-5 后 fork 子进程拥有独立 mm，
+  per-mm 的 `mm_cid` 各自从 1 起算，`lc3_rseq_probe` 旧判据 `child_cid != parent_cid`
+  误判失败并在主线程栈上留下未注销的 rseq 注册；后续函数复用该栈槽后，内核每次返回
+  用户态按登记指针刷新 `cpu_pair(cpu)`（CPU0 为 0、CPU1 为 `0x1_0000_0001`）及扩展
+  字段，覆盖了仍在使用的局部变量（`group-exit-status code=0/1` 亦由此产生）。已把
+  探针判据改为只校验两侧 `mm_cid` 合法，并新增 `RseqGuard`（Drop 兜底注销）保证所有
+  提前返回路径在栈帧失效前注销注册；复跑 QEMU 全里程碑通过（`[COMPAT] LC3 RSEQ PASS`、
+  `[THREAD] PASS`）。

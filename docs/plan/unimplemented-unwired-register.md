@@ -183,19 +183,19 @@
 
 | 编号 | 条目 | 类型 | 影响 |
 | --- | --- | --- | --- |
-| MM-01 | 匿名 `MAP_SHARED` 已转实装（0.1 功能与帧计数均闭） | 0.1 发布阻塞（已闭） | QEMU 父子写读 e2e + 退出帧计数通过；独立 `munmap` 归 `MM-02` |
-| MM-02 | fork 后独立 `munmap` / VMA 描述符未分离 | 后置（M2 架构限制） | VMA 跨 fork 共享，任一侧 `munmap` 会影响双方；需 `dup_mm` |
+| MM-01 | 匿名 `MAP_SHARED` 已转实装（0.1 功能与帧计数均闭） | 0.1 发布阻塞（已闭） | QEMU 父子写读 e2e + 退出帧计数通过；独立 `munmap` 已随 `MM-02` 关闭 |
+| MM-02 | fork 后独立 `munmap` / VMA 描述符独立化 | 后置（已由 TM-5 根治关闭） | fork 子进程复制独立 `MmStruct`/VMA，父子 `munmap`/`mprotect` 互不影响 |
 
 ### 匿名共享映射
 
 - **MM-01 匿名 `MAP_SHARED` 已转实装（0.1 范围）**
-  - 描述：**0.1 范围已闭**。用户已把既有“暂不实现”裁定覆盖为“0.1 转实装”，施工编排见 [v0.1-release-closure.md](./v0.1-release-closure.md) 的 R1-3 与 §4。当前 `mmap` 匿名分支对 `MAP_SHARED` 创建 `AnonShared` 对象并绑定到 VMA；缺页从对象取同一物理页；`fork` 页表克隆对共享区间只加 leaf 帧引用、跳过 COW；`munmap`/进程退出随 VMA 的 `Arc` 归零释放；`msync` 对匿名共享校验范围后 no-op。已通过：QEMU 30s 启动的父子写读 e2e（含 fork 前已触页与 fork 后子进程首次触页）、`MAP_PRIVATE` COW 隔离负测试、`msync` no-op 不破坏数据、两页共享映射解除；日志打印 `[ANONSHARED] PASS: ...+frames 471408/471420`，无 panic。退出帧计数以“共享映射仍在”为基线，munmap 后 `MemFree` 增加 12 KiB（两页共享数据 + 页表 leaf，≥ 两页门禁）；读数走 `sysinfo(2)` 的真实 PMM 字段，不再用硬编码内存数。M2 的 VMA 列表仍跨 fork 共享，独立 `munmap` 另立 `MM-02`，0.1 不宣称完整 Linux `munmap` 语义。
+  - 描述：**0.1 范围已闭**。用户已把既有“暂不实现”裁定覆盖为“0.1 转实装”，施工编排见 [v0.1-release-closure.md](./v0.1-release-closure.md) 的 R1-3 与 §4。当前 `mmap` 匿名分支对 `MAP_SHARED` 创建 `AnonShared` 对象并绑定到 VMA；缺页从对象取同一物理页；`fork` 页表克隆对共享区间只加 leaf 帧引用、跳过 COW；`munmap`/进程退出随 VMA 的 `Arc` 归零释放；`msync` 对匿名共享校验范围后 no-op。已通过：QEMU 30s 启动的父子写读 e2e（含 fork 前已触页与 fork 后子进程首次触页）、`MAP_PRIVATE` COW 隔离负测试、`msync` no-op 不破坏数据、两页共享映射解除；日志打印 `[ANONSHARED] PASS: ...+frames 471408/471420`，无 panic。退出帧计数以“共享映射仍在”为基线，munmap 后 `MemFree` 增加 12 KiB（两页共享数据 + 页表 leaf，≥ 两页门禁）；读数走 `sysinfo(2)` 的真实 PMM 字段，不再用硬编码内存数。M2 时期 VMA 列表曾跨 fork 共享，该限制已在 `MM-02`（TM-5）根治并关闭，见下文。
   - 方案：最小 shmem 对象 + 引用计数/生命周期 + `fork` 共享（跳过 COW）+ `munmap`/进程退出释放 + `msync` no-op。禁止静默降级为 `shared=false` 私有映射。**关闭验收** = 至少一个双进程（fork 后父子）写读可见的 e2e + 私有映射仍隔离的负测试 + `msync` 不破坏的负测试 + 文档契约同步；边界 = 无 swap、无文件后端、`mremap` 扩容显式 `ENOTSUP`、独立 `munmap` 归 `MM-02`。
-  - 状态：[X]（0.1 功能、e2e 与退出帧计数均已闭；独立 `munmap` 由 `MM-02` 后置）
+  - 状态：[X]（0.1 功能、e2e 与退出帧计数均已闭；独立 `munmap` 由 `MM-02` 关闭）
   - 详情：对象见 [src/kernel/privileged/mm/anon_shared.rs](../../src/kernel/privileged/mm/anon_shared.rs)；入口见 [src/kernel/functions/mm/mmap.rs](../../src/kernel/functions/mm/mmap.rs) 匿名分支；缺页见 [src/kernel/privileged/mm/page_fault.rs](../../src/kernel/privileged/mm/page_fault.rs)；fork 共享见 [src/kernel/privileged/mm/cow.rs](../../src/kernel/privileged/mm/cow.rs) 与 [src/kernel/privileged/proc/proc_ops.rs](../../src/kernel/privileged/proc/proc_ops.rs)；契约锁见 [host-tests/tests/mmap_msync_contract_test.rs](../../host-tests/tests/mmap_msync_contract_test.rs)；施工设计与验收矩阵见 [v0.1-release-closure.md](./v0.1-release-closure.md) §4。
 
-- **MM-02 fork 后独立 `munmap` / VMA 描述符未分离**
-  - 描述：**后置（M2 架构限制）**。fork 子进程按指针继承父进程的 `MmStruct`，VMA 列表不复制；因此任一进程 `munmap` 会移除双方共享的 VMA 描述符，另一侧随后访问会缺 VMA。Linux 语义要求 fork 后地址空间描述符独立，需 `dup_mm` 级改造。
-  - 方案：另立 `dup_mm` 工程：fork 时复制 VMA 列表与 brk/mmap 元数据，页表仍 COW；匿名共享对象按 `Arc` 加引用。触发条件：出现依赖“fork 后一侧独立 `munmap`、另一侧继续使用”的真实用户态程序，或 0.1 对外宣称完整 `munmap` 语义前。
-  - 状态：[~]（已纳入 [tlb-mm-root-project.md](./tlb-mm-root-project.md) TM-5 根治工程；待 TM-2..TM-4 后开工）
-  - 详情：M2 语义见 [docs/explain/explain-address-space.md](../explain/explain-address-space.md)；fork 继承点见 [src/kernel/privileged/proc/process.rs](../../src/kernel/privileged/proc/process.rs) 的 `inherit_mm_from`；`mm_release` 见 [src/kernel/privileged/mm/vma.rs](../../src/kernel/privileged/mm/vma.rs)。
+- **MM-02 fork 后独立 `munmap` / VMA 描述符独立化（已闭）**
+  - 描述：**已由 TM-5 根治关闭**。fork 时 `Process::fork_mm_from` 经 `MmStruct::dup_for_fork` 复制独立 `MmStruct` 与 VMA 列表（`AnonShared` 仅 `Arc` 加引用、brk/mmap/mlock 元数据复制、新对象 `ref_count = 1` 并分配独立 per-mm `mm_cid`），页表仍走 COW 克隆；父/子随后 `munmap`/`mprotect` 只作用于各自 VMA 列表与页表。`CLONE_VM` 线程继续共享同一 `MmStruct`（`inherit_mm_from` + `mm_retain`）。
+  - 方案：见 [tlb-mm-root-project.md](./tlb-mm-root-project.md) TM-5 详情与验收；双架构内核用例 `mm::vma_teardown::fork_mm_independent_descriptor`、宿主单测 `vma::tests::dup_for_fork_copies_metadata_and_vma_list_independently` 与契约测试更新。
+  - 状态：[X]（TM-5 已落地并通过双架构构建、宿主/内核测试与门禁）
+  - 详情：语义见 [docs/explain/explain-address-space.md](../explain/explain-address-space.md)；fork 复制入口见 [src/kernel/privileged/proc/process.rs](../../src/kernel/privileged/proc/process.rs) 的 `fork_mm_from` 与 `inherit_mm_from`；`dup_for_fork`/`mm_release` 见 [src/kernel/privileged/mm/vma.rs](../../src/kernel/privileged/mm/vma.rs)；写点登记见 `scripts/mm_swap_points.json`。
