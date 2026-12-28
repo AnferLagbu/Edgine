@@ -1,0 +1,150 @@
+# BPF 子系统完整化工程
+
+> BPF 当前是封闭的解释器子集：只能创建 Hash/Array map、加载经简化验证的程序，缺少 Linux ABI 对齐、进程 FD 所有权、安全配额、完整验证器、运行时预算与程序挂载/执行闭环。本工程按「先定 ABI → 安全边界 → 验证器/运行时 → map 语义 → 执行闭环 → 可观测性与验收」推进，逐项关闭 [unimplemented-unwired-register.md](./unimplemented-unwired-register.md) 的 B-01..B-17。
+
+## 工程计划 BPF: BPF 子系统完整化
+
+### 背景
+
+- **现状盘点**
+  - 描述：`sys_bpf` 仅接受 Linux 编号的 0/1/2/3/5 五条命令；`BpfSubsystem` 用全局 `BTreeMap<u32, Arc<...>>` 保存对象并返回全局编号，不是进程 fd；`BpfMapType`/`BpfProgType` 枚举值、attr 布局和 helper 编号与 Linux UAPI 不一致；验证器仍是线性遍历，条件跳转不分叉，解释器无指令预算；`BpfSubsystem::prog_run` 无任何生产调用者，`BPF_PROG_LOAD` 后程序无法执行。
+  - 方案：把 [unimplemented-unwired-register.md](./unimplemented-unwired-register.md) 的 B-01..B-17 作为唯一缺口台账，本册作为施工编排与验收依据；每批关闭相应条目时同步更新台账证据，不另造第二份缺口清单。
+  - 状态：[X]（基线已盘点，证据见台账 BPF 节）
+- **0.1 冻结与解冻**
+  - 描述：B-01..B-17 曾在 0.1 阶段统一冻结为 `[~]`，不启用、不宣称 BPF。当前已按用户批注解冻并重启「BPF 子系统完整化」立项；解冻不等于允许继续扩展现有私有表面，第一件事仍是决策 B-01。
+  - 方案：本册立项后，在 B-01 拍板前不扩命令面、不改枚举值、不接挂载点；仅允许先做验证器/运行时内部的 correctness 收口（若提前开工须与 B-01 方案兼容）。
+  - 状态：[X]
+- **架构归属边界**
+  - 描述：BPF 机制（map/prog 存储、对象表、解释器、helper 执行、hook 触发）落在 `privileged/debug/`，策略（验证器、权限判定、配额策略、ABI 解析后的策略选择）落在 `functions/debug/`；`functions` 层保持 100% safe Rust，不引入 `unsafe` 或 `#[allow]`/`#[expect]` 抑制。
+  - 方案：跨层只经 safe 包装与既有 trait（如 `BpfVerifier`）交互；新增 unsafe 必须按 F4 写 SAFETY 注释并进安全审计；不把用户指针生命周期、map value 指针等机制硬塞进 functions。
+  - 状态：[X]
+
+### 目标
+
+- **BPF-0 立项、边界与 B-01 ABI 决策**
+  - 描述：建立本计划册并冻结阶段顺序；完成 B-01 二选一（Linux UAPI 对齐或 Edgine 私有 ABI），拍板后再启动实现批次。
+  - 方案：决策项与取舍见下文「B-01 方案对比」；决策记录写入本册并同步 [unimplemented-unwired-register.md](./unimplemented-unwired-register.md)。
+  - 状态：[]（计划册已立项；B-01 待用户拍板，见 `[~]` 决策项）
+- **BPF-1 ABI/UAPI 基础与对象模型**
+  - 描述：按 B-01 结论冻结 syscall/命令/枚举/attr/helper 编号与错误码；把 map/prog 从全局编号改为按方案定义的进程 FD 或明确私有 handle 语义，补齐 `close`/引用计数/回收与跨进程隔离。
+  - 方案：覆盖 B-01、B-04；若选 Linux ABI，接入进程 fd 表并让 `close(2)` 释放对象引用，补齐 `BPF_OBJ_GET_INFO_BY_FD` 所需最小对象元数据；若选私有 ABI，改用私有 syscall 号与独立命令空间并明确非 fd 语义。
+  - 状态：[]
+- **BPF-2 权限门与资源配额**
+  - 描述：`sys_bpf` 不再无门槛可用；未授权进程返回 `EPERM`，跨进程对象不可越权访问；map 参数与内存上限统一校验，避免用户参数导致内核 panic/OOM。
+  - 方案：覆盖 B-05、B-09；在 `functions`/dispatch 入口加 capability 或 UID/root 等价门；定义 `key_size`/`value_size`/`max_entries` 上限并按架构可用内存限额；Array key_size 仅允许合法宽度，越界返回 `EINVAL`，分配失败返回 `ENOMEM`。
+  - 状态：[]
+- **BPF-3 验证器完整化**
+  - 描述：验证器从单路径线性遍历升级为控制流图（CFG）工作队列与状态合并，拒绝未初始化寄存器在合流点使用；修复 `LD_IMM64` 与 ctx 偏移校验混用；不再静默接受 `STX ATOMIC` 退化。
+  - 方案：覆盖 B-10、B-12、B-14；对每条可达边传播 `RegState`，合流取保守交集；`LD_IMM64` 作为常量加载不做 ctx 偏移校验；`LD_ABS/LD_IND` 与 ctx 访问分路径校验；`STX ATOMIC` 要么实现原子语义，要么验证器明确拒绝，禁止静默降级。
+  - 状态：[]
+- **BPF-4 运行时预算与解释器语义**
+  - 描述：解释器增加指令预算与超限错误，防止单回边无限循环占满 CPU；补齐最小 packet 读取语义；helper 返回语义与时间单位按真实内核语义修正。
+  - 方案：覆盖 B-11、B-13、B-15（基础部分）；运行时每条程序执行路径累计指令数超过 `BPF_MAX_EXEC_INSNS` 即终止并返回错误；`LD_ABS/IND` 按 `ctx.data` 有界读取，越界返回 0 或错误；`KTIME_GET_NS` 做频率换算，`TRACE_PRINTK` 明确是 ftrace 标记还是格式化实现；helper 签名与调用规则进验证器。
+  - 状态：[]
+- **BPF-5 Map 语义完整化**
+  - 描述：Per-CPU map 不再静默退化为共享 map；update flags 实现 `BPF_ANY`/`BPF_NOEXIST`/`BPF_EXIST`；`MAP_LOOKUP_ELEM` 指针语义按 ABI 决策落位，不能把状态码冒充指针。
+  - 方案：覆盖 B-06、B-07、B-08，配额上限复用 BPF-2 的 B-09；选 Linux ABI 时按 Linux 语义实现 Per-CPU 存储与 map value 指针/生命周期规则（或明确拒绝未支持的 map 类型），选私有 ABI 时显式拒绝 PerCpu* 或在文档声明其退化边界并加测试。
+  - 状态：[]
+- **BPF-6 程序挂载/执行闭环**
+  - 描述：`BPF_PROG_LOAD` 之后程序能被真实触发或经 `BPF_PROG_TEST_RUN` 运行并回写 retval；`SocketFilter` 有最小可用挂载点，`Kprobe`/`Tracepoint` 在未实现挂载前由验证器/加载入口诚实拒绝。
+  - 方案：覆盖 B-02、B-03、B-15（按 prog type 补齐）；先落 `BPF_PROG_TEST_RUN` 最小闭环，再接 SocketFilter hook（socket 收发路径的受控调用点），随后按类型补 ctx 布局校验；未实现的 prog type 不得加载成功。
+  - 状态：[]
+- **BPF-7 可观测性、文档与全链验收**
+  - 描述：`BPF_PROG_LOAD` 读取 name/license/log_level/log_buf 并按约定回写 verifier log；用户态最小探针与双架构 QEMU 腿验证创建→加载→执行→关闭回收全链；同步 `docs/explain/`（若新增现状面）、宿主契约锁与台账。
+  - 方案：覆盖 B-17；新增私有/公有 ABI 常量单源（`edgine-abi` 若选 Linux ABI 可直接引用 Linux 编号表），补 host 形状锁、内联测试与 QEMU 探针标记，跑 §2.3 七门槛后收口。
+  - 状态：[]
+
+### B-01 方案对比（待用户拍板）
+
+- **方案 A：对齐 Linux `bpf(2)` UAPI**
+  - 描述：保留 `SYS_BPF` 及其 Linux 编号语义，命令号/枚举值/`union bpf_attr` 字段偏移/对齐与 Linux 对齐；`BPF_MAP_CREATE`/`BPF_PROG_LOAD` 返回进程 fd（进入 fd 表，`close` 释放对象引用，支持 `dup`/继承语义）；helper 编号与 Linux `bpf_func_id` 对齐。首期只实现明确列出的 map/prog 类型与 helper 子集，其余类型/命令/flag 在入口 fail-closed 返回 `-EINVAL` 或 `-EOPNOTSUPP`，不得把不支持的 Linux 枚举静默映射到别的类型。
+  - 方案：`BpfMapType` 对齐 Linux 值（如 `HASH=1`、`ARRAY=2`、`PROG_ARRAY=3`、`PERF_EVENT_ARRAY=4`、`PERCPU_HASH=5`、`PERCPU_ARRAY=6`），`BpfProgType` 对齐 Linux 值（`SOCKET_FILTER=1`、`KPROBE=2`、`SCHED_CLS=3`、`SCHED_ACT=4`、`TRACEPOINT=5`）；`union bpf_attr` 按字段偏移解析并检查尾部零/长度；`BPF_MAP_CREATE`/`BPF_PROG_LOAD` 等返回真实 fd，`bpf_map_*`/`bpf_prog_*` 通过 fd 查找对象；实现 `BPF_OBJ_GET_INFO_BY_FD` 的最小元数据面，日志字段按 `BPF_PROG_LOAD` 的 `log_level`/`log_size`/`log_buf` 处理。
+  - 优点：可直接对接 libbpf/bpftool 及真实 eBPF 用户态工具链；与 Edgine 既有 Linux syscall 编号、DRM/input/network 等 UAPI 对齐方向一致；用户态无需自研专用加载器；未来扩展新 prog type/helper 无需改 ABI 形态。
+  - 缺点：范围更大，需精确处理 `union bpf_attr` 布局、fd 表接入、错误码、helper ID 与 verifier log；不支持的 Linux 命令必须显式拒绝并补负测试，避免「表面兼容、实际误映射」；需要跟踪选定 Linux UAPI 版本的字段集合。
+  - 适用：目标是运行真实 Linux eBPF 工具链/程序，或把 BPF 作为长期 Linux 兼容子系统。
+  - 状态：[~] 待用户选择
+- **方案 B：收口为 Edgine 私有 ABI**
+  - 描述：不再 emulate Linux `bpf(2)`：改用 `PRIVATE_BASE` 段的私有 syscall 号（或独立 `sys_bpf_private` 入口），定义 Edgine 自己的命令号、枚举、attr 布局与 helper 命名；入口拒绝未知类型/命令；文档明确声明「不接受 Linux bpf(2) 程序」。对象可保留全局 handle（但必须明确不是 fd、禁止 `close`/`dup`/`SCM_RIGHTS` 预期）或自定义句柄模型。
+  - 方案：从 `SYS_BPF` 移除 Linux 兼容分支或改接私有号；枚举值重新编号并在 `edgine-abi` 单源导出；attr 改为固定结构/版本化的小型 ABI（仍做长度与尾部检查）；`BPF_MAP_CREATE`/`BPF_PROG_LOAD` 返回私有 handle 并补所有权/回收；只实现内部需要的 map/prog 类型与 helper，PerCpu* 等未实现类型在入口拒绝而不是退化。
+  - 优点：范围小，可围绕 framekernel 调试探针定制最小契约；无需对齐 Linux 数百个枚举/helper/attr 细节；私有编号空间避免与 Linux syscall 语义混淆。
+  - 缺点：放弃 libbpf/bpftool/真实 eBPF 程序兼容；需要自建用户态库/docs 与后续迁移成本；与 Edgine 当前 Linux 兼容主线不一致；一旦以后转向 Linux ABI，命令号/attr/枚举/fd 语义都要推翻重来。
+  - 适用：目标仅是内核内部调试/诊断探针，且确认不需要 Linux eBPF 生态兼容。
+  - 状态：[~] 待用户选择
+- **推荐：方案 A（Linux UAPI 对齐，首期限定支持子集并显式拒绝其余项）**
+  - 描述：Edgine 已把 Linux syscall 编号与 UAPI 作为主要兼容面（system call、DRM legacy、evdev、socket 等），BPF 作为可被用户态程序调用的调试/过滤机制，采用私有 ABI 会在未来引入第二次迁移；选 A 后以「先支持最小闭环、未知项 fail-closed」控制范围，不宣称首期兼容全部 Linux eBPF 特性。
+  - 方案：用户拍板后先做 BPF-1 的 B-01/B-04，再按 BPF-2→BPF-6 顺序推进，每批以一个可独立回滚的提交收口。
+  - 状态：[~] 待用户拍板
+
+### 非目标与后置边界
+
+- **B-16 JIT**
+  - 描述：保持解释器为正确性基线，JIT 另立项；JIT 不得绕过 verifier 与指令预算。
+  - 方案：本工程只做解释器与验证器；JIT 需先锁定位/边界契约和架构代码生成验收。
+  - 状态：[~]
+- **完整 Linux BPF 全特性集合**
+  - 描述：不承诺首期支持全部 Linux map/prog 类型、BTF、CO-RE、ringbuf/perf event、sleepable/原子指令全集或内核 tracing 全挂载面。
+  - 方案：按 B-01 结论建立明确支持矩阵；未支持项必须显式拒绝并登记边界，不静默退化。
+  - 状态：[~]
+- **非 BPF 的 seccomp cBPF**
+  - 描述：seccomp 的 cBPF 解析/执行是独立既有路径，不在本工程改写。
+  - 方案：仅共享必要常量时经 ABI 单源引用，不改 seccomp 语义。
+  - 状态：[~]
+
+### 待办
+
+- **BPF-0：计划册与台账登记**
+  - 描述：新增本册并回链 [unimplemented-unwired-register.md](./unimplemented-unwired-register.md)、[progress-active-tasks.md](./progress-active-tasks.md)；冻结阶段顺序与 B-01 决策入口。
+  - 方案：本册落盘，台账 BPF 关联补本册链接；B-01 决策前不改代码。
+  - 状态：[X]
+- **BPF-1：ABI/UAPI 与对象模型（B-01、B-04）**
+  - 描述：按 B-01 结论统一命令号、枚举、attr 布局、helper 编号和错误码；把对象从全局编号改为方案要求的进程 FD/私有 handle 语义，补 `close`、引用计数、失败回滚与跨进程隔离。
+  - 方案：先补 ABI 常量单源与 attr 解析宿主测试，再改 `sys_bpf`；Linux 路线下接入 fd 表与 `BPF_OBJ_GET_INFO_BY_FD`；私有路线下改用私有 syscall 号并删误导性 Linux 常量。验收：ABI 正/负常量测试、fd/handle 生命周期测试、非法/未知命令负测试。
+  - 状态：[]
+- **BPF-2：权限门与配额（B-05、B-09）**
+  - 描述：限制 `sys_bpf` 调用权限并校验 map 参数与内存上限；补无权限 `EPERM`、跨进程访问拒绝、上限边界与分配失败 `ENOMEM` 测试。
+  - 方案：在统一入口做权限判定（capability/UID 等价物，按最终 ABI 落点）；集中定义 key/value/entries 上限常量；Array key_size 在 create 拒绝非法值；不 panic、不无限预分配。
+  - 状态：[]
+- **BPF-3：验证器完整性（B-10、B-12、B-14）**
+  - 描述：CFG 工作队列 + 状态合流；修正 `LD_IMM64`/ctx 校验；`STX ATOMIC` 明确实现或拒绝；补 branch-uninit、指针 provenance、64 位常量、原子负测试。
+  - 方案：在 `ebpf_verifier.rs` 扩展 `RegState` 传播与合流规则，限制路径/指令分析资源；运行时仍保留纵深边界校验；测试覆盖每条新拒绝路径。
+  - 状态：[]
+- **BPF-4：运行时预算与解释器（B-11、B-13、B-15 基础）**
+  - 描述：解释器加 fuel/指令预算；`LD_ABS/LD_IND` 做有界 packet 读取；helper 时间/返回语义修正并补按类型签名。
+  - 方案：`BpfInterpreter::run` 累计指令计数，超限返回错误；`BpfCtx` 提供 packet 数据/长度边界；`KTIME_GET_NS` 使用纳秒时钟换算；`TRACE_PRINTK` 明确返回与日志语义；补长循环、越界包读、helper 指针边界测试。
+  - 状态：[]
+- **BPF-5：Map 语义（B-06、B-07、B-08）**
+  - 描述：Per-CPU map 实现或显式拒绝；update flags 条件更新；map value 指针语义按最终 ABI 落位并覆盖失效规则。
+  - 方案：Linux 路线下实现 Per-CPU 存储槽与合法指针生命周期（验证器跟踪 map 元数据、update/delete/free 失效），私有路线下在 create/入口拒绝未支持类型并在文档写明；`BPF_NOEXIST`/`BPF_EXIST`/`BPF_ANY` 正负测试到齐。
+  - 状态：[]
+- **BPF-6：挂载/执行闭环（B-02、B-03、B-15 按类型补全）**
+  - 描述：实现最小 `BPF_PROG_TEST_RUN` 与 SocketFilter 挂载点；未实现的 Kprobe/Tracepoint 在加载或挂载入口诚实拒绝；补加载→执行→retval→卸载全链测试。
+  - 方案：先把 `prog_run` 接入 `BPF_PROG_TEST_RUN`，再在 socket 收发路径接入受控 SocketFilter hook；按 prog type 定义 ctx 布局并让验证器按类型校验；每个类型有真实消费者后才开放 `prog_load`。
+  - 状态：[]
+- **BPF-7：日志/可观测性与收口（B-17）**
+  - 描述：`BPF_PROG_LOAD` 解析 name/license/log_level/log_size/log_buf，验证失败回写 verifier log；补用户态最小探针、双架构 QEMU 验收、宿主形状锁与文档/台账同步。
+  - 方案：日志写入走用户指针校验路径；新增探针输出明确 `[BPF]` 判定标记；收口时逐条勾掉 B-01..B-17 并给出代码、测试、文档三面证据。
+  - 状态：[]
+
+### 决策记录
+
+- **DECISION-BPF-01：B-01 ABI 路线（待拍板）**
+  - 描述：方案 A 对齐 Linux `bpf(2)` UAPI；方案 B 收口为 Edgine 私有 ABI。上述对比与推荐 A 已列明，最终由用户选择。
+  - 方案：用户拍板后在此记录选择、理由与放弃方案，并同步更新 B-01 状态与台账。
+  - 状态：[~]
+
+### 验收门槛
+
+- **每批收口**
+  - 描述：每批必须通过仓库 §2.3 七门槛：`./ci/build.sh all`、`bash ci/audit.sh full`、`make test-host`、`make test-kernel-host`、`make -f Makefile.ci ci-rustdoc`，涉及启动/用户态路径时跑 QEMU 双架构腿；BPF 相关内核/宿主单测按批次新增。
+  - 方案：禁止用延时、跳过测试或 `#[allow]`/`#[expect]` 抑制掩盖失败；每次关闭台账条目须同时给出代码、测试与文档契约三面证据。
+  - 状态：[]
+
+### 关联
+
+- 缺口台账：[unimplemented-unwired-register.md](./unimplemented-unwired-register.md) BPF 节（B-01..B-17）
+- 活跃任务总览：[progress-active-tasks.md](./progress-active-tasks.md)
+- K-3 验证器类型追踪历史：[decision-d-kview-retirement.md](./decision-d-kview-retirement.md)
+- 验证器：[src/kernel/functions/debug/ebpf_verifier.rs](../../src/kernel/functions/debug/ebpf_verifier.rs)
+- 运行时/Map/Helper：[src/kernel/privileged/debug/ebpf.rs](../../src/kernel/privileged/debug/ebpf.rs)
+- functions 安全代理：[src/kernel/functions/debug/ebpf.rs](../../src/kernel/functions/debug/ebpf.rs)
+- 既有宿主形状锁：[bpf_verifier_types_shape_test.rs](../../host-tests/tests/bpf_verifier_types_shape_test.rs)

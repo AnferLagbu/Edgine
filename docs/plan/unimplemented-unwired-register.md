@@ -9,6 +9,8 @@
 ## BPF
 
 > **0.1 冻结（2026-12-09，R2-2）**：B-01..B-17 在 0.1 统一后置为 `[~]`，0.1 不启用、不宣称 BPF。唤醒条件：出现真实 BPF 用户态需求或安全审计要求时，先按「BPF 关闭顺序」决策 B-01（Linux ABI 对齐或私有 ABI），再逐项评估；在此之前不实装、不删除条目。
+>
+> **解冻与工程立项**：BPF 子系统完整化已重启并立项，施工编排见 [bpf-completion-project.md](./bpf-completion-project.md)（BPF-0..BPF-7）；B-01 的 Linux UAPI 对齐（方案 A）与私有 ABI（方案 B）对比已列出，待用户拍板后先落 BPF-1；拍板前不改代码，台账条目暂保持 `[~]`。
 
 ### 索引
 
@@ -170,6 +172,7 @@
 
 ### BPF 关联
 
+- BPF 完整化计划：[bpf-completion-project.md](./bpf-completion-project.md)（BPF-0..BPF-7，B-01 待拍板）。
 - K-3 条目：[decision-d-kview-retirement.md](./decision-d-kview-retirement.md) 的「K-3：BPF 验证器类型追踪」。
 - K-4 路径：[k4-p8-implementation-path.md](./k4-p8-implementation-path.md)。
 - 验证器：[src/kernel/functions/debug/ebpf_verifier.rs](../../src/kernel/functions/debug/ebpf_verifier.rs)。
