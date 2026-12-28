@@ -143,7 +143,7 @@ pub(super) fn dispatch_other(num: u64, args: [u64; 6]) -> Option<i64> {
         SYS_IO_URING_ENTER => crate::functions::io::iouring::io_uring_enter_syscall(a0, a1, a2),
 
         // eBPF / kexec (T2 批 4, syscall-followup): 既有安全代理接线,
-        // 委托 privileged 机制 (debug::sys_bpf / driver::sys_kexec)
+        // 委托 functions::debug::ebpf::bpf_syscall（Linux UAPI 解析 + 进程 fd 对象）
         SYS_BPF => crate::functions::debug::ebpf::bpf_syscall(a0, a1, a2),
         SYS_KEXEC_LOAD => crate::functions::driver::kexec::kexec_syscall(a0, a1, a2, a3),
 

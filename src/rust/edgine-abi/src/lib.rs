@@ -15,6 +15,7 @@
 #![deny(missing_docs)]
 
 pub mod arch_prctl;
+pub mod bpf;
 pub mod dhcpv6;
 pub mod drm;
 pub mod egdf;

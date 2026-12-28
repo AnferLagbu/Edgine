@@ -18,7 +18,6 @@
 //! - `api` — 公共 re-export
 // ebpf 公共接口 re-export — 避免跨子系统直接访问 debug::ebpf 内部
 pub use ebpf::bpf_init;
-pub use ebpf::sys_bpf;
 
 pub mod api;
 /// D4: eBPF 扩展包过滤器

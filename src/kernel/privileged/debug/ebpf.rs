@@ -6,21 +6,26 @@
 //!
 //! ### 与 Linux 的差异
 //!
-//! 1. **程序类型**: 仅支持 Kprobe/Tracepoint/SocketFilter 三种,
-//!    不支持 XDP/SchedAct/Cgroup 等 (后续按需扩展)
-//! 2. **验证器**: 采用简化验证 — 有界循环 + 寄存器类型追踪,
+//! 1. **ABI**: 命令号、map/prog 枚举值、attr 偏移与 helper 编号对齐 Linux
+//!    `bpf(2)` UAPI（值域单源见 `edgine_abi::bpf`）；首期只开放 Hash/Array
+//!    map 与 SocketFilter/Kprobe/Tracepoint 程序，未支持类型在入口 fail-closed.
+//! 2. **对象所有权**: 本模块只负责对象机制；fd 归属、`close` 回收与 attr
+//!    解析由 `functions::debug::ebpf` 经进程 fd 表完成.
+//! 3. **验证器**: 采用简化验证 — 有界循环 + 寄存器类型追踪,
 //!    不做 Linux 的完整路径敏感分析
-//! 3. **JIT**: 当前仅解释执行, JIT 编译后续实现
-//! 4. **Helper**: 仅实现 5 个基础 helper, 不支持全部 Linux helper
+//! 4. **JIT**: 当前仅解释执行, JIT 编译后续实现
+//! 5. **Helper**: 仅实现基础 helper 子集, 不支持全部 Linux helper
 //!
 //! ### 架构
 //!
 //! ```text
-//! 用户态 → sys_bpf() → BpfSubsystem
-//!                          ├── BpfMap (HashMap / ArrayMap)
-//!                          ├── BpfProg (insns + type)
-//!                          ├── BpfVerifier (安全检查)
-//!                          └── BpfInterpreter (执行引擎)
+//! 用户态 → functions::debug::ebpf::bpf_syscall()
+//!              ├── 进程 fd 表 → BpfMapFile / BpfProgFile
+//!              └── BpfSubsystem（机制：验证器注入、对象创建）
+//!                      ├── BpfMap (HashMap / ArrayMap)
+//!                      ├── BpfProg (insns + type)
+//!                      ├── BpfVerifier (安全检查)
+//!                      └── BpfInterpreter (执行引擎)
 //! ```
 //!
 //! ## SAFETY
@@ -251,22 +256,22 @@ pub mod reg {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u32)]
 pub enum BpfProgType {
-    /// Socket 过滤器
+    /// Socket 过滤器（Linux `BPF_PROG_TYPE_SOCKET_FILTER`）.
     SocketFilter = 1,
-    /// Kprobe 跟踪点
+    /// Kprobe 跟踪点（Linux `BPF_PROG_TYPE_KPROBE`）.
     Kprobe = 2,
-    /// Tracepoint 跟踪
-    Tracepoint = 3,
+    /// Tracepoint 跟踪（Linux `BPF_PROG_TYPE_TRACEPOINT`）.
+    Tracepoint = 5,
 }
 
 impl BpfProgType {
-    /// 由 u32 程序类型值解析枚举; 未知值返回 `None`.
+    /// 由 u32 程序类型值解析枚举; 未知或首期未支持的类型返回 `None`.
     #[must_use]
     pub fn from_u32(v: u32) -> Option<Self> {
         match v {
-            1 => Some(Self::SocketFilter),
-            2 => Some(Self::Kprobe),
-            3 => Some(Self::Tracepoint),
+            edgine_abi::bpf::BPF_PROG_TYPE_SOCKET_FILTER => Some(Self::SocketFilter),
+            edgine_abi::bpf::BPF_PROG_TYPE_KPROBE => Some(Self::Kprobe),
+            edgine_abi::bpf::BPF_PROG_TYPE_TRACEPOINT => Some(Self::Tracepoint),
             _ => None,
         }
     }
@@ -280,33 +285,53 @@ impl BpfProgType {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u32)]
 pub enum BpfMapType {
-    /// 哈希表
+    /// 哈希表（Linux `BPF_MAP_TYPE_HASH`）.
     Hash = 1,
-    /// 数组
+    /// 数组（Linux `BPF_MAP_TYPE_ARRAY`）.
     Array = 2,
-    /// Per-CPU 哈希表
-    PerCpuHash = 3,
-    /// Per-CPU 数组
-    PerCpuArray = 4,
+    /// 程序数组（Linux `BPF_MAP_TYPE_PROG_ARRAY`，首期未支持）.
+    ProgArray = 3,
+    /// perf event 数组（Linux `BPF_MAP_TYPE_PERF_EVENT_ARRAY`，首期未支持）.
+    PerfEventArray = 4,
+    /// Per-CPU 哈希表（Linux `BPF_MAP_TYPE_PERCPU_HASH`，首期未支持）.
+    PerCpuHash = 5,
+    /// Per-CPU 数组（Linux `BPF_MAP_TYPE_PERCPU_ARRAY`，首期未支持）.
+    PerCpuArray = 6,
 }
 
 impl BpfMapType {
-    /// 由 u32 Map 类型值解析枚举; 未知值返回 `None`.
+    /// 由 u32 Map 类型值解析 Linux 枚举; 未知值返回 `None`.
     #[must_use]
     pub fn from_u32(v: u32) -> Option<Self> {
         match v {
-            1 => Some(Self::Hash),
-            2 => Some(Self::Array),
-            3 => Some(Self::PerCpuHash),
-            4 => Some(Self::PerCpuArray),
+            edgine_abi::bpf::BPF_MAP_TYPE_HASH => Some(Self::Hash),
+            edgine_abi::bpf::BPF_MAP_TYPE_ARRAY => Some(Self::Array),
+            edgine_abi::bpf::BPF_MAP_TYPE_PROG_ARRAY => Some(Self::ProgArray),
+            edgine_abi::bpf::BPF_MAP_TYPE_PERF_EVENT_ARRAY => Some(Self::PerfEventArray),
+            edgine_abi::bpf::BPF_MAP_TYPE_PERCPU_HASH => Some(Self::PerCpuHash),
+            edgine_abi::bpf::BPF_MAP_TYPE_PERCPU_ARRAY => Some(Self::PerCpuArray),
             _ => None,
         }
     }
+
+    /// 当前是否已有完整实现；未实现类型必须 fail-closed，禁止静默退化.
+    #[must_use]
+    pub const fn is_supported(self) -> bool {
+        matches!(self, Self::Hash | Self::Array)
+    }
+}
+
+/// 全局 BPF 对象编号分配（map/prog 共用，从 1 递增）.
+fn next_bpf_object_id() -> u32 {
+    static NEXT_BPF_OBJECT_ID: AtomicU32 = AtomicU32::new(1);
+    NEXT_BPF_OBJECT_ID.fetch_add(1, Ordering::AcqRel)
 }
 
 /// BPF Map 定义
 #[derive(Debug)]
 pub struct BpfMapDef {
+    /// 全局对象编号（从 1 递增）.
+    pub id: u32,
     /// Map 类型 (哈希表或数组).
     pub map_type: BpfMapType,
     /// 键的固定字节数.
@@ -315,6 +340,8 @@ pub struct BpfMapDef {
     pub value_size: u32,
     /// 最大条目数: 数组为容量, 哈希表为插入上限.
     pub max_entries: u32,
+    /// 对象名（Linux `map_name`，NUL 填充）.
+    pub name: [u8; 16],
 }
 
 /// BPF Map 实例
@@ -336,7 +363,7 @@ pub enum BpfMap {
 }
 
 impl BpfMap {
-    /// 创建新的 BPF Map
+    /// 创建新的 BPF Map（对象名置零）.
     #[must_use]
     pub fn create(
         map_type: BpfMapType,
@@ -344,27 +371,45 @@ impl BpfMap {
         value_size: u32,
         max_entries: u32,
     ) -> Option<Self> {
+        Self::create_with_name(map_type, key_size, value_size, max_entries, [0u8; 16])
+    }
+
+    /// 创建带对象名的新 BPF Map；未支持类型返回 `None`（fail-closed）.
+    #[must_use]
+    pub fn create_with_name(
+        map_type: BpfMapType,
+        key_size: u32,
+        value_size: u32,
+        max_entries: u32,
+        name: [u8; 16],
+    ) -> Option<Self> {
         if key_size == 0 || value_size == 0 || max_entries == 0 {
             return None;
         }
         let def = BpfMapDef {
+            id: next_bpf_object_id(),
             map_type,
             key_size,
             value_size,
             max_entries,
+            name,
         };
         match map_type {
-            BpfMapType::Hash | BpfMapType::PerCpuHash => Some(Self::Hash {
+            BpfMapType::Hash => Some(Self::Hash {
                 def,
                 data: IrqSpinLock::new(BTreeMap::new()),
             }),
-            BpfMapType::Array | BpfMapType::PerCpuArray => {
+            BpfMapType::Array => {
                 let data = (0..max_entries).map(|_| None).collect();
                 Some(Self::Array {
                     def,
                     data: IrqSpinLock::new(data),
                 })
             }
+            BpfMapType::ProgArray
+            | BpfMapType::PerfEventArray
+            | BpfMapType::PerCpuHash
+            | BpfMapType::PerCpuArray => None,
         }
     }
 
@@ -489,6 +534,8 @@ impl BpfMap {
 
 /// BPF 程序实例
 pub struct BpfProg {
+    /// 全局对象编号（从 1 递增）.
+    pub id: u32,
     /// 程序类型
     pub prog_type: BpfProgType,
     /// 指令序列
@@ -497,6 +544,8 @@ pub struct BpfProg {
     pub insn_cnt: u32,
     /// 程序名称 (调试用)
     pub name: [u8; 16],
+    /// 程序 license 字符串（如 `GPL`）
+    pub license: Vec<u8>,
     /// 是否已验证
     pub verified: AtomicBool,
     /// 引用计数
@@ -507,12 +556,25 @@ impl BpfProg {
     /// 以程序类型与指令序列创建程序实例, 引用计数初始化为 1.
     #[must_use]
     pub fn new(prog_type: BpfProgType, insns: Vec<BpfInsn>) -> Self {
+        Self::new_with_meta(prog_type, insns, Vec::new(), [0u8; 16])
+    }
+
+    /// 以程序类型、指令序列、license 与名字创建程序实例.
+    #[must_use]
+    pub fn new_with_meta(
+        prog_type: BpfProgType,
+        insns: Vec<BpfInsn>,
+        license: Vec<u8>,
+        name: [u8; 16],
+    ) -> Self {
         let insn_cnt = crate::privileged::glue::low_u32_from_usize(insns.len());
         Self {
+            id: next_bpf_object_id(),
             prog_type,
             insns,
             insn_cnt,
-            name: [0u8; 16],
+            name,
+            license,
             verified: AtomicBool::new(false),
             refcnt: AtomicU32::new(1),
         }
@@ -565,17 +627,17 @@ pub trait BpfVerifier: Sync + Send {
 /// Helper 函数 ID
 pub mod helper_id {
     /// `bpf_trace_printk` 的 helper 编号.
-    pub const TRACE_PRINTK: u32 = 6;
+    pub const TRACE_PRINTK: u32 = edgine_abi::bpf::BPF_FUNC_TRACE_PRINTK;
     /// `bpf_ktime_get_ns` 的 helper 编号.
-    pub const KTIME_GET_NS: u32 = 5;
+    pub const KTIME_GET_NS: u32 = edgine_abi::bpf::BPF_FUNC_KTIME_GET_NS;
     /// `bpf_get_smp_processor_id` 的 helper 编号.
-    pub const GET_SMP_PROCESSOR: u32 = 8;
+    pub const GET_SMP_PROCESSOR: u32 = edgine_abi::bpf::BPF_FUNC_GET_SMP_PROCESSOR_ID;
     /// `bpf_map_lookup_elem` 的 helper 编号.
-    pub const MAP_LOOKUP_ELEM: u32 = 1;
+    pub const MAP_LOOKUP_ELEM: u32 = edgine_abi::bpf::BPF_FUNC_MAP_LOOKUP_ELEM;
     /// `bpf_map_update_elem` 的 helper 编号.
-    pub const MAP_UPDATE_ELEM: u32 = 2;
+    pub const MAP_UPDATE_ELEM: u32 = edgine_abi::bpf::BPF_FUNC_MAP_UPDATE_ELEM;
     /// `bpf_map_delete_elem` 的 helper 编号.
-    pub const MAP_DELETE_ELEM: u32 = 3;
+    pub const MAP_DELETE_ELEM: u32 = edgine_abi::bpf::BPF_FUNC_MAP_DELETE_ELEM;
 }
 
 /// BPF Helper 函数
@@ -1123,20 +1185,15 @@ impl BpfInterpreter {
 // BPF 子系统
 // ============================================================================
 
-/// BPF 子系统 — 管理 Map 和程序的全局状态
+/// BPF 子系统 — 验证器注入与对象创建机制
+///
+/// Linux UAPI 路线下，对象生命周期由进程 fd 表与 `OpenFile` 持有；本子系统
+/// 不再维护全局 map/prog 表或全局 fd 编号，避免跨进程共享与 `close` 不可回收.
 pub struct BpfSubsystem {
-    /// Map FD → `BpfMap`
-    maps: IrqSpinLock<BTreeMap<u32, Arc<BpfMap>>>,
-    /// 程序 FD → `BpfProg`
-    progs: IrqSpinLock<BTreeMap<u32, Arc<BpfProg>>>,
-    /// 下一个 Map FD
-    next_map_fd: AtomicU32,
-    /// 下一个程序 FD
-    next_prog_fd: AtomicU32,
     /// 是否已初始化
     initialized: AtomicBool,
     /// T4-3: 已注册的 verifier (None = 拒绝所有, 安全默认)
-    /// 使用 `IrqSpinLock`<Option<&'static dyn `BpfVerifier`>>, 支持运行时注册/查询
+    /// 使用 `IrqSpinLock<Option<&'static dyn BpfVerifier>>`, 支持运行时注册/查询
     verifier: IrqSpinLock<Option<&'static dyn BpfVerifier>>,
 }
 
@@ -1147,14 +1204,10 @@ impl Default for BpfSubsystem {
 }
 
 impl BpfSubsystem {
-    /// 构造空的子系统状态: 无 Map、无程序、未初始化、未注册 verifier.
+    /// 构造空的子系统状态: 未初始化、未注册 verifier.
     #[must_use]
     pub const fn new() -> Self {
         Self {
-            maps: IrqSpinLock::new(BTreeMap::new()),
-            progs: IrqSpinLock::new(BTreeMap::new()),
-            next_map_fd: AtomicU32::new(1),
-            next_prog_fd: AtomicU32::new(1),
             initialized: AtomicBool::new(false),
             // T4-3: 默认无 verifier, 拒绝所有程序
             verifier: IrqSpinLock::new(None),
@@ -1202,32 +1255,43 @@ impl BpfSubsystem {
         crate::klog_ffi!(klog_ffi_info, "[BPF] subsystem initialized");
     }
 
-    /// 创建 Map
+    /// 创建 Map 对象并返回共享句柄；未支持类型或非法参数 fail-closed.
+    ///
+    /// # Errors
+    ///
+    /// - `-EOPNOTSUPP (-95)`: 首期未实现的 map 类型
+    /// - `-EINVAL (-22)`: `key/value/max_entries` 为零
     pub fn map_create(
         &self,
         map_type: BpfMapType,
         key_size: u32,
         value_size: u32,
         max_entries: u32,
-    ) -> i64 {
-        let map = BpfMap::create(map_type, key_size, value_size, max_entries);
-        match map {
-            Some(m) => {
-                let fd = self.next_map_fd.fetch_add(1, Ordering::AcqRel);
-                let mut maps = self.maps.lock();
-                if maps.len() >= BPF_MAX_MAPS as usize {
-                    return -(22i64); // EINVAL
-                }
-                maps.insert(fd, Arc::new(m));
-                i64::from(fd)
-            }
-            None => -(22i64), // EINVAL
+        name: [u8; 16],
+    ) -> Result<Arc<BpfMap>, i64> {
+        let _ = self;
+        if !map_type.is_supported() {
+            return Err(-(95i64));
         }
+        BpfMap::create_with_name(map_type, key_size, value_size, max_entries, name)
+            .map(Arc::new)
+            .ok_or(-(22i64))
     }
 
-    /// 加载程序
-    pub fn prog_load(&self, prog_type: BpfProgType, insns: Vec<BpfInsn>) -> i64 {
-        let prog = BpfProg::new(prog_type, insns);
+    /// 加载并验证程序对象；返回共享句柄，由调用方安装进进程 fd 表.
+    ///
+    /// # Errors
+    ///
+    /// - `-EPERM (-1)`: 未注册 verifier（安全默认）
+    /// - `-EINVAL (-22)`: 验证器拒绝
+    pub fn prog_load(
+        &self,
+        prog_type: BpfProgType,
+        insns: Vec<BpfInsn>,
+        license: Vec<u8>,
+        name: [u8; 16],
+    ) -> Result<Arc<BpfProg>, i64> {
+        let prog = BpfProg::new_with_meta(prog_type, insns, license, name);
 
         // T4-3: 验证通过动态分派到注册的 verifier
         // 安全默认: 未注册时拒绝所有程序
@@ -1238,7 +1302,7 @@ impl BpfSubsystem {
                 klog_ffi_warn,
                 "[BPF] no verifier registered, rejecting all programs"
             );
-            return -(1i64); // EPERM
+            return Err(-(1i64)); // EPERM
         };
         let result = verifier.verify(&prog);
         drop(verifier_slot);
@@ -1246,6 +1310,7 @@ impl BpfSubsystem {
         match result {
             VerifyResult::Ok => {
                 prog.verified.store(true, Ordering::Release);
+                Ok(Arc::new(prog))
             }
             VerifyResult::Err(msg) => {
                 crate::klog_ffi!(
@@ -1253,80 +1318,9 @@ impl BpfSubsystem {
                     "[BPF] verifier rejected: {}",
                     core::str::from_utf8(&msg).unwrap_or("???")
                 );
-                return -(22i64); // EINVAL
+                Err(-(22i64)) // EINVAL
             }
         }
-
-        let fd = self.next_prog_fd.fetch_add(1, Ordering::AcqRel);
-        let mut progs = self.progs.lock();
-        if progs.len() >= BPF_MAX_PROGS as usize {
-            return -(22i64);
-        }
-        progs.insert(fd, Arc::new(prog));
-        i64::from(fd)
-    }
-
-    /// Map 操作: lookup
-    pub fn map_lookup_elem(&self, map_fd: u32, key: &[u8], value_out: &mut [u8]) -> i64 {
-        let maps = self.maps.lock();
-        maps.get(&map_fd).map_or(-(9i64), |map| {
-            if map.lookup(key, value_out) {
-                0
-            } else {
-                -(2i64)
-            }
-        })
-    }
-
-    /// Map 操作: update
-    pub fn map_update_elem(&self, map_fd: u32, key: &[u8], value: &[u8]) -> i64 {
-        let maps = self.maps.lock();
-        maps.get(&map_fd).map_or(
-            -(9i64),
-            |map| {
-                if map.update(key, value) { 0 } else { -(22i64) }
-            },
-        )
-    }
-
-    /// Map 操作: delete
-    pub fn map_delete_elem(&self, map_fd: u32, key: &[u8]) -> i64 {
-        let maps = self.maps.lock();
-        maps.get(&map_fd)
-            .map_or(-(9i64), |map| if map.delete(key) { 0 } else { -(2i64) })
-    }
-
-    /// 执行程序
-    pub fn prog_run(&self, prog_fd: u32, ctx_data: &[u8]) -> i64 {
-        let (prog, maps_snapshot) = {
-            let progs = self.progs.lock();
-            let maps = self.maps.lock();
-            match progs.get(&prog_fd) {
-                Some(p) => {
-                    if !p.verified.load(Ordering::Acquire) {
-                        return -(22i64);
-                    }
-                    (Arc::clone(p), maps.clone())
-                }
-                None => return -(9i64),
-            }
-        };
-
-        let ctx = BpfCtx {
-            data: ctx_data,
-            maps: &maps_snapshot,
-        };
-        BpfInterpreter::run(&prog, &ctx).cast_signed()
-    }
-
-    /// 获取 Map (供 Helper 使用)
-    pub fn get_map(&self, fd: u32) -> Option<Arc<BpfMap>> {
-        self.maps.lock().get(&fd).map(Arc::clone)
-    }
-
-    /// 获取程序
-    pub fn get_prog(&self, fd: u32) -> Option<Arc<BpfProg>> {
-        self.progs.lock().get(&fd).map(Arc::clone)
     }
 }
 
@@ -1347,220 +1341,6 @@ pub fn bpf_subsystem() -> &'static BpfSubsystem {
 /// BPF 是否已初始化
 pub fn bpf_is_initialized() -> bool {
     BPF_SUBSYSTEM.initialized.load(Ordering::Acquire)
-}
-
-// ============================================================================
-// 系统调用
-// ============================================================================
-
-/// 用户态指针不可读/不可写时的 BPF 返回值 (`EFAULT`).
-const BPF_EFAULT: i64 = -(14i64);
-
-/// 从用户态拷入 `len` 字节 (判据与逐页翻译由 `copy_from_user` 承担).
-fn bpf_copy_in(ptr: u64, len: usize) -> Option<Vec<u8>> {
-    if len == 0 {
-        return Some(Vec::new());
-    }
-    let mut buf = alloc::vec![0u8; len];
-    crate::privileged::mm::copy_user::copy_from_user(&mut buf, ptr, len)
-        .ok()
-        .map(|_| buf)
-}
-
-/// 把内核缓冲回写用户态; 空缓冲视为成功.
-fn bpf_copy_out(ptr: u64, bytes: &[u8]) -> bool {
-    bytes.is_empty()
-        || crate::privileged::mm::copy_user::copy_to_user(ptr, bytes, bytes.len()).is_ok()
-}
-
-/// 读取 BPF `attr` 头部 `need` 字节到栈缓冲 (尾部补 0, 最多 32 字节).
-fn bpf_read_attr(attr: u64, need: usize) -> Option<[u8; 32]> {
-    let mut buf = [0u8; 32];
-    crate::privileged::mm::copy_user::copy_from_user(&mut buf[..need], attr, need).ok()?;
-    Some(buf)
-}
-
-/// `attr` 缓冲内的原生序 `u32`.
-fn attr_u32(buf: &[u8; 32], off: usize) -> u32 {
-    u32::from_ne_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]])
-}
-
-/// `attr` 缓冲内的原生序 `u64`.
-fn attr_u64(buf: &[u8; 32], off: usize) -> u64 {
-    let mut b = [0u8; 8];
-    b.copy_from_slice(&buf[off..off + 8]);
-    u64::from_ne_bytes(b)
-}
-
-/// `sys_bpf` — BPF 系统调用多路复用
-///
-/// `a0`: cmd (`BPF_CMD`_*)
-/// `a1`: attr 指针
-/// `a2`: attr 大小
-///
-/// cmd 值:
-///   0 = `MAP_CREATE`
-///   1 = `MAP_LOOKUP_ELEM`
-///   2 = `MAP_UPDATE_ELEM`
-///   3 = `MAP_DELETE_ELEM`
-///   5 = `PROG_LOAD`
-// SAFETY: FFI 导出函数，通过 C ABI 与外部代码互操作
-#[unsafe(no_mangle)]
-pub extern "C" fn sys_bpf(cmd: u64, attr: u64, size: u64) -> i64 {
-    if !bpf_is_initialized() {
-        return -(11i64); // EAGAIN
-    }
-
-    match cmd {
-        0 => bpf_cmd_map_create(attr, size),
-        1 => bpf_cmd_map_lookup_elem(attr, size),
-        2 => bpf_cmd_map_update_elem(attr, size),
-        3 => bpf_cmd_map_delete_elem(attr, size),
-        5 => bpf_cmd_prog_load(attr, size),
-        _ => -(38i64), // ENOSYS
-    }
-}
-
-/// `BPF_MAP_CREATE`: attr 布局 `[map_type:u32, key_size:u32, value_size:u32, max_entries:u32]`
-fn bpf_cmd_map_create(attr: u64, size: u64) -> i64 {
-    if size < 16 || attr == 0 {
-        return -(22i64);
-    }
-    let Some(buf) = bpf_read_attr(attr, 16) else {
-        return BPF_EFAULT;
-    };
-    let Some(mt) = BpfMapType::from_u32(attr_u32(&buf, 0)) else {
-        return -(22i64);
-    };
-    bpf_subsystem().map_create(mt, attr_u32(&buf, 4), attr_u32(&buf, 8), attr_u32(&buf, 12))
-}
-
-/// `BPF_MAP_LOOKUP_ELEM`: attr 布局 `[map_fd:u32, key_ptr:u64, value_ptr:u64]`
-fn bpf_cmd_map_lookup_elem(attr: u64, size: u64) -> i64 {
-    if size < 20 || attr == 0 {
-        return -(22i64);
-    }
-    let need = usize::try_from(size).unwrap_or(usize::MAX).min(32);
-    let Some(buf) = bpf_read_attr(attr, need) else {
-        return BPF_EFAULT;
-    };
-    if need < 24 {
-        return -(22i64);
-    }
-    let map_fd = attr_u32(&buf, 0);
-    let key_ptr = attr_u64(&buf, 8);
-    let val_ptr = attr_u64(&buf, 16);
-    let (key_size, val_size) = {
-        let maps = bpf_subsystem().maps.lock();
-        match maps.get(&map_fd) {
-            Some(m) => (m.def().key_size as usize, m.def().value_size as usize),
-            None => return -(9i64),
-        }
-    };
-    let Some(key) = bpf_copy_in(key_ptr, key_size) else {
-        return BPF_EFAULT;
-    };
-    let mut value = alloc::vec![0u8; val_size];
-    let result = bpf_subsystem().map_lookup_elem(map_fd, &key, &mut value);
-    if result == 0 && !bpf_copy_out(val_ptr, &value) {
-        return BPF_EFAULT;
-    }
-    result
-}
-
-/// `BPF_MAP_UPDATE_ELEM`: attr 布局 `[map_fd:u32, key_ptr:u64, value_ptr:u64, flags:u64]`
-fn bpf_cmd_map_update_elem(attr: u64, size: u64) -> i64 {
-    if size < 28 || attr == 0 {
-        return -(22i64);
-    }
-    let need = usize::try_from(size).unwrap_or(usize::MAX).min(32);
-    let Some(buf) = bpf_read_attr(attr, need) else {
-        return BPF_EFAULT;
-    };
-    if need < 24 {
-        return -(22i64);
-    }
-    let map_fd = attr_u32(&buf, 0);
-    let key_ptr = attr_u64(&buf, 8);
-    let val_ptr = attr_u64(&buf, 16);
-    let (key_size, val_size) = {
-        let maps = bpf_subsystem().maps.lock();
-        match maps.get(&map_fd) {
-            Some(m) => (m.def().key_size as usize, m.def().value_size as usize),
-            None => return -(9i64),
-        }
-    };
-    let Some(key) = bpf_copy_in(key_ptr, key_size) else {
-        return BPF_EFAULT;
-    };
-    let Some(value) = bpf_copy_in(val_ptr, val_size) else {
-        return BPF_EFAULT;
-    };
-    bpf_subsystem().map_update_elem(map_fd, &key, &value)
-}
-
-/// `BPF_MAP_DELETE_ELEM`: attr 布局 `[map_fd:u32, key_ptr:u64]`
-fn bpf_cmd_map_delete_elem(attr: u64, size: u64) -> i64 {
-    if size < 12 || attr == 0 {
-        return -(22i64);
-    }
-    let need = usize::try_from(size).unwrap_or(usize::MAX).min(32);
-    let Some(buf) = bpf_read_attr(attr, need) else {
-        return BPF_EFAULT;
-    };
-    if need < 16 {
-        return -(22i64);
-    }
-    let map_fd = attr_u32(&buf, 0);
-    let key_ptr = attr_u64(&buf, 8);
-    let key_size = {
-        let maps = bpf_subsystem().maps.lock();
-        match maps.get(&map_fd) {
-            Some(m) => m.def().key_size as usize,
-            None => return -(9i64),
-        }
-    };
-    let Some(key) = bpf_copy_in(key_ptr, key_size) else {
-        return BPF_EFAULT;
-    };
-    bpf_subsystem().map_delete_elem(map_fd, &key)
-}
-
-/// `BPF_PROG_LOAD`: attr 布局 `[prog_type:u32, insn_cnt:u32, insns_ptr:u64, name:u64]`
-fn bpf_cmd_prog_load(attr: u64, size: u64) -> i64 {
-    if size < 24 || attr == 0 {
-        return -(22i64);
-    }
-    let need = usize::try_from(size).unwrap_or(usize::MAX).min(32);
-    let Some(buf) = bpf_read_attr(attr, need) else {
-        return BPF_EFAULT;
-    };
-    if need < 16 {
-        return -(22i64);
-    }
-    let Some(pt) = BpfProgType::from_u32(attr_u32(&buf, 0)) else {
-        return -(22i64);
-    };
-    let insn_cnt = attr_u32(&buf, 4);
-    let insns_ptr = attr_u64(&buf, 8);
-    if insn_cnt == 0 || insn_cnt > BPF_MAX_INSNS {
-        return -(22i64);
-    }
-    let total = (insn_cnt as usize) * core::mem::size_of::<BpfInsn>();
-    let Some(raw) = bpf_copy_in(insns_ptr, total) else {
-        return BPF_EFAULT;
-    };
-    let mut insns = Vec::with_capacity(insn_cnt as usize);
-    let chunk_size = core::mem::size_of::<BpfInsn>();
-    for chunk in raw.chunks_exact(chunk_size) {
-        insns.push(BpfInsn {
-            op: chunk[0],
-            dst_reg: chunk[1],
-            off: i16::from_ne_bytes([chunk[2], chunk[3]]),
-            imm: i32::from_ne_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]),
-        });
-    }
-    bpf_subsystem().prog_load(pt, insns)
 }
 
 #[cfg(test)]
@@ -1600,5 +1380,41 @@ mod tests {
         assert_eq!(lookup_with_key_ptr(base + 505, base), u64::MAX);
         // 完全在栈外的伪造指针同样拒绝.
         assert_eq!(lookup_with_key_ptr(0xdead_beef, base), u64::MAX);
+    }
+}
+
+#[cfg(test)]
+mod abi_tests {
+    use super::*;
+
+    #[test]
+    fn linux_enum_values_align_uapi() {
+        assert_eq!(BpfMapType::from_u32(1), Some(BpfMapType::Hash));
+        assert_eq!(BpfMapType::from_u32(2), Some(BpfMapType::Array));
+        assert_eq!(BpfMapType::from_u32(3), Some(BpfMapType::ProgArray));
+        assert_eq!(BpfMapType::from_u32(4), Some(BpfMapType::PerfEventArray));
+        assert_eq!(BpfMapType::from_u32(5), Some(BpfMapType::PerCpuHash));
+        assert_eq!(BpfMapType::from_u32(6), Some(BpfMapType::PerCpuArray));
+        assert_eq!(BpfMapType::from_u32(0), None);
+        assert_eq!(BpfProgType::from_u32(1), Some(BpfProgType::SocketFilter));
+        assert_eq!(BpfProgType::from_u32(2), Some(BpfProgType::Kprobe));
+        assert_eq!(BpfProgType::from_u32(5), Some(BpfProgType::Tracepoint));
+        assert_eq!(BpfProgType::from_u32(3), None);
+        assert_eq!(BpfProgType::from_u32(4), None);
+    }
+
+    #[test]
+    fn unsupported_map_types_are_not_silently_downgraded() {
+        for ty in [
+            BpfMapType::ProgArray,
+            BpfMapType::PerfEventArray,
+            BpfMapType::PerCpuHash,
+            BpfMapType::PerCpuArray,
+        ] {
+            assert!(!ty.is_supported());
+            assert!(BpfMap::create(ty, 4, 8, 4).is_none());
+        }
+        let map = BpfMap::create(BpfMapType::Hash, 4, 8, 4).expect("Hash map create");
+        assert!(map.def().id >= 1);
     }
 }

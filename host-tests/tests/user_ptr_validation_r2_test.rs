@@ -107,7 +107,7 @@ fn bpf_syscall_user_pointers_go_through_copy_paths() {
     // 追加发现（批次 8）：`debug/ebpf.rs` 的影子 bpf syscall 面原先把 attr /
     // key_ptr / value_ptr / insns_ptr 当裸指针直读直写, 且无 smap 标记, 是
     // `smap` 清单之外的漏网用户 VA 直访; 批次 8 一并迁到 copy_*_user.
-    let src = std::fs::read_to_string("../src/kernel/privileged/debug/ebpf.rs").unwrap();
+    let src = std::fs::read_to_string("../src/kernel/functions/debug/ebpf.rs").unwrap();
     for f in [
         "fn bpf_cmd_map_create(",
         "fn bpf_cmd_map_lookup_elem(",

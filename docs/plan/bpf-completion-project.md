@@ -23,12 +23,12 @@
 
 - **BPF-0 立项、边界与 B-01 ABI 决策**
   - 描述：建立本计划册并冻结阶段顺序；完成 B-01 二选一（Linux UAPI 对齐或 Edgine 私有 ABI），拍板后再启动实现批次。
-  - 方案：决策项与取舍见下文「B-01 方案对比」；决策记录写入本册并同步 [unimplemented-unwired-register.md](./unimplemented-unwired-register.md)。
-  - 状态：[]（计划册已立项；B-01 待用户拍板，见 `[~]` 决策项）
+  - 方案：决策项与取舍见下文「B-01 方案对比」；用户已拍板方案 A（Linux `bpf(2)` UAPI），决策记录见 `DECISION-BPF-01` 并已同步 [unimplemented-unwired-register.md](./unimplemented-unwired-register.md)。
+  - 状态：[X]
 - **BPF-1 ABI/UAPI 基础与对象模型**
   - 描述：按 B-01 结论冻结 syscall/命令/枚举/attr/helper 编号与错误码；把 map/prog 从全局编号改为按方案定义的进程 FD 或明确私有 handle 语义，补齐 `close`/引用计数/回收与跨进程隔离。
-  - 方案：覆盖 B-01、B-04；若选 Linux ABI，接入进程 fd 表并让 `close(2)` 释放对象引用，补齐 `BPF_OBJ_GET_INFO_BY_FD` 所需最小对象元数据；若选私有 ABI，改用私有 syscall 号与独立命令空间并明确非 fd 语义。
-  - 状态：[]
+  - 方案：覆盖 B-01、B-04；已按方案 A 落地 `edgine-abi::bpf` 单源常量/attr 偏移/`BpfMapInfo`/`BpfProgInfo` 布局，拆除 privileged 全局 map/prog 表与全局 fd，functions 层解析 `union bpf_attr` 并将 `BpfMapFile`/`BpfProgFile` 安装进当前进程 fd 表（`close`/`dup`/跨进程隔离），实现 `BPF_MAP_CREATE/LOOKUP/UPDATE/DELETE`、`BPF_PROG_LOAD`、`BPF_OBJ_GET_INFO_BY_FD`；未支持命令/类型/非零尾字段 fail-closed。
+  - 状态：[X]
 - **BPF-2 权限门与资源配额**
   - 描述：`sys_bpf` 不再无门槛可用；未授权进程返回 `EPERM`，跨进程对象不可越权访问；map 参数与内存上限统一校验，避免用户参数导致内核 panic/OOM。
   - 方案：覆盖 B-05、B-09；在 `functions`/dispatch 入口加 capability 或 UID/root 等价门；定义 `key_size`/`value_size`/`max_entries` 上限并按架构可用内存限额；Array key_size 仅允许合法宽度，越界返回 `EINVAL`，分配失败返回 `ENOMEM`。
@@ -54,7 +54,7 @@
   - 方案：覆盖 B-17；新增私有/公有 ABI 常量单源（`edgine-abi` 若选 Linux ABI 可直接引用 Linux 编号表），补 host 形状锁、内联测试与 QEMU 探针标记，跑 §2.3 七门槛后收口。
   - 状态：[]
 
-### B-01 方案对比（待用户拍板）
+### B-01 方案对比（已拍板：方案 A）
 
 - **方案 A：对齐 Linux `bpf(2)` UAPI**
   - 描述：保留 `SYS_BPF` 及其 Linux 编号语义，命令号/枚举值/`union bpf_attr` 字段偏移/对齐与 Linux 对齐；`BPF_MAP_CREATE`/`BPF_PROG_LOAD` 返回进程 fd（进入 fd 表，`close` 释放对象引用，支持 `dup`/继承语义）；helper 编号与 Linux `bpf_func_id` 对齐。首期只实现明确列出的 map/prog 类型与 helper 子集，其余类型/命令/flag 在入口 fail-closed 返回 `-EINVAL` 或 `-EOPNOTSUPP`，不得把不支持的 Linux 枚举静默映射到别的类型。
@@ -62,18 +62,18 @@
   - 优点：可直接对接 libbpf/bpftool 及真实 eBPF 用户态工具链；与 Edgine 既有 Linux syscall 编号、DRM/input/network 等 UAPI 对齐方向一致；用户态无需自研专用加载器；未来扩展新 prog type/helper 无需改 ABI 形态。
   - 缺点：范围更大，需精确处理 `union bpf_attr` 布局、fd 表接入、错误码、helper ID 与 verifier log；不支持的 Linux 命令必须显式拒绝并补负测试，避免「表面兼容、实际误映射」；需要跟踪选定 Linux UAPI 版本的字段集合。
   - 适用：目标是运行真实 Linux eBPF 工具链/程序，或把 BPF 作为长期 Linux 兼容子系统。
-  - 状态：[~] 待用户选择
+  - 状态：[X] 已采用（用户拍板方案 A）
 - **方案 B：收口为 Edgine 私有 ABI**
   - 描述：不再 emulate Linux `bpf(2)`：改用 `PRIVATE_BASE` 段的私有 syscall 号（或独立 `sys_bpf_private` 入口），定义 Edgine 自己的命令号、枚举、attr 布局与 helper 命名；入口拒绝未知类型/命令；文档明确声明「不接受 Linux bpf(2) 程序」。对象可保留全局 handle（但必须明确不是 fd、禁止 `close`/`dup`/`SCM_RIGHTS` 预期）或自定义句柄模型。
   - 方案：从 `SYS_BPF` 移除 Linux 兼容分支或改接私有号；枚举值重新编号并在 `edgine-abi` 单源导出；attr 改为固定结构/版本化的小型 ABI（仍做长度与尾部检查）；`BPF_MAP_CREATE`/`BPF_PROG_LOAD` 返回私有 handle 并补所有权/回收；只实现内部需要的 map/prog 类型与 helper，PerCpu* 等未实现类型在入口拒绝而不是退化。
   - 优点：范围小，可围绕 framekernel 调试探针定制最小契约；无需对齐 Linux 数百个枚举/helper/attr 细节；私有编号空间避免与 Linux syscall 语义混淆。
   - 缺点：放弃 libbpf/bpftool/真实 eBPF 程序兼容；需要自建用户态库/docs 与后续迁移成本；与 Edgine 当前 Linux 兼容主线不一致；一旦以后转向 Linux ABI，命令号/attr/枚举/fd 语义都要推翻重来。
   - 适用：目标仅是内核内部调试/诊断探针，且确认不需要 Linux eBPF 生态兼容。
-  - 状态：[~] 待用户选择
+  - 状态：[~] 未采用（用户放弃方案 B）
 - **推荐：方案 A（Linux UAPI 对齐，首期限定支持子集并显式拒绝其余项）**
   - 描述：Edgine 已把 Linux syscall 编号与 UAPI 作为主要兼容面（system call、DRM legacy、evdev、socket 等），BPF 作为可被用户态程序调用的调试/过滤机制，采用私有 ABI 会在未来引入第二次迁移；选 A 后以「先支持最小闭环、未知项 fail-closed」控制范围，不宣称首期兼容全部 Linux eBPF 特性。
   - 方案：用户拍板后先做 BPF-1 的 B-01/B-04，再按 BPF-2→BPF-6 顺序推进，每批以一个可独立回滚的提交收口。
-  - 状态：[~] 待用户拍板
+  - 状态：[X] 已采纳
 
 ### 非目标与后置边界
 
@@ -98,8 +98,8 @@
   - 状态：[X]
 - **BPF-1：ABI/UAPI 与对象模型（B-01、B-04）**
   - 描述：按 B-01 结论统一命令号、枚举、attr 布局、helper 编号和错误码；把对象从全局编号改为方案要求的进程 FD/私有 handle 语义，补 `close`、引用计数、失败回滚与跨进程隔离。
-  - 方案：先补 ABI 常量单源与 attr 解析宿主测试，再改 `sys_bpf`；Linux 路线下接入 fd 表与 `BPF_OBJ_GET_INFO_BY_FD`；私有路线下改用私有 syscall 号并删误导性 Linux 常量。验收：ABI 正/负常量测试、fd/handle 生命周期测试、非法/未知命令负测试。
-  - 状态：[]
+  - 方案：已落地 `edgine-abi::bpf` 单源常量/attr 偏移/`BpfMapInfo`/`BpfProgInfo` 布局，`BpfSubsystem` 拆除全局 map/prog 表与全局 fd，functions 层 `bpf_syscall` 解析 `union bpf_attr` 并接入当前进程 fd 表（`BpfMapFile`/`BpfProgFile`）；支持 Hash/Array map 与 SocketFilter/Kprobe/Tracepoint 程序类型，未支持命令返回 `EOPNOTSUPP`、未知命令/非法字段 fail-closed；新增 `host-tests/tests/bpf_uapi_abi_test.rs` 覆盖常量布局、fd 生命周期/`dup`/`close`/跨进程隔离、info 截断与负路径。
+  - 状态：[X]
 - **BPF-2：权限门与配额（B-05、B-09）**
   - 描述：限制 `sys_bpf` 调用权限并校验 map 参数与内存上限；补无权限 `EPERM`、跨进程访问拒绝、上限边界与分配失败 `ENOMEM` 测试。
   - 方案：在统一入口做权限判定（capability/UID 等价物，按最终 ABI 落点）；集中定义 key/value/entries 上限常量；Array key_size 在 create 拒绝非法值；不 panic、不无限预分配。
@@ -127,10 +127,10 @@
 
 ### 决策记录
 
-- **DECISION-BPF-01：B-01 ABI 路线（待拍板）**
-  - 描述：方案 A 对齐 Linux `bpf(2)` UAPI；方案 B 收口为 Edgine 私有 ABI。上述对比与推荐 A 已列明，最终由用户选择。
-  - 方案：用户拍板后在此记录选择、理由与放弃方案，并同步更新 B-01 状态与台账。
-  - 状态：[~]
+- **DECISION-BPF-01：B-01 ABI 路线（已拍板方案 A）**
+  - 描述：用户选定方案 A：对齐 Linux `bpf(2)` UAPI，命令号/枚举/attr/helper 编号与 `edgine-abi::bpf` 单源一致，map/prog 进入真实进程 fd 表并支持 `close`/`dup`/跨进程隔离；首期只支持 Hash/Array map、SocketFilter/Kprobe/Tracepoint 程序类型与最小命令子集，未支持项显式拒绝且不静默降级。放弃方案 B（Edgine 私有 ABI）。
+  - 方案：决策与实现证据同步 [unimplemented-unwired-register.md](./unimplemented-unwired-register.md) B-01/B-04；代码落在 `src/rust/edgine-abi/src/bpf.rs`、`src/kernel/privileged/debug/ebpf.rs`、`src/kernel/functions/debug/ebpf.rs`；回归锁见 `host-tests/tests/bpf_uapi_abi_test.rs`。
+  - 状态：[X]
 
 ### 验收门槛
 
@@ -148,3 +148,5 @@
 - 运行时/Map/Helper：[src/kernel/privileged/debug/ebpf.rs](../../src/kernel/privileged/debug/ebpf.rs)
 - functions 安全代理：[src/kernel/functions/debug/ebpf.rs](../../src/kernel/functions/debug/ebpf.rs)
 - 既有宿主形状锁：[bpf_verifier_types_shape_test.rs](../../host-tests/tests/bpf_verifier_types_shape_test.rs)
+- BPF UAPI/fd 回归锁：[bpf_uapi_abi_test.rs](../../host-tests/tests/bpf_uapi_abi_test.rs)
+- ABI 单源：[src/rust/edgine-abi/src/bpf.rs](../../src/rust/edgine-abi/src/bpf.rs)

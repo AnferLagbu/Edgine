@@ -1781,8 +1781,13 @@ mod tests {
         // 安全默认: 未注册 verifier 时, prog_load 拒绝所有
         // (framekernel 设计, 拒绝 = 安全默认). 用局部实例, 不扰动全局 BPF_SUBSYSTEM.
         let subsys = BpfSubsystem::new();
-        let result = subsys.prog_load(BpfProgType::SocketFilter, bench_min_valid_insns());
-        assert_eq!(result, -1); // EPERM: no verifier registered
+        let result = subsys.prog_load(
+            BpfProgType::SocketFilter,
+            bench_min_valid_insns(),
+            Vec::new(),
+            [0u8; 16],
+        );
+        assert_eq!(result.err(), Some(-1)); // EPERM: no verifier registered
     }
 
     #[test]
@@ -1790,8 +1795,15 @@ mod tests {
         // 注册后 prog_load 走 verifier (局部实例, 不扰动全局 BPF_SUBSYSTEM)
         let subsys = BpfSubsystem::new();
         subsys.set_verifier(&STANDARD_VERIFIER);
-        let result = subsys.prog_load(BpfProgType::SocketFilter, bench_min_valid_insns());
-        assert_eq!(result, 1); // fd = 1
+        let result = subsys.prog_load(
+            BpfProgType::SocketFilter,
+            bench_min_valid_insns(),
+            Vec::new(),
+            [0u8; 16],
+        );
+        let prog = result.expect("verifier 通过后应返回程序对象");
+        assert!(prog.id >= 1);
+        assert!(prog.verified.load(Ordering::Acquire));
     }
 
     #[test]

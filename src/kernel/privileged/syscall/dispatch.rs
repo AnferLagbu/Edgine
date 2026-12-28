@@ -258,7 +258,7 @@ fn syscall_dispatch_impl(num: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, 
 
         // ==================== D4: eBPF ====================
         // T2 批 4 (syscall-followup): SYS_BPF 分支已迁至 functions
-        // (functions::debug::ebpf::bpf_syscall, 委托 privileged debug::sys_bpf).
+        // (functions::debug::ebpf::bpf_syscall, Linux UAPI 解析 + 进程 fd 对象).
 
         // ==================== D5: 电源管理 ====================
         EG_PM => dispatch!(crate::privileged::driver::sys_pm(a0, a1, a2), b"pm\0"),

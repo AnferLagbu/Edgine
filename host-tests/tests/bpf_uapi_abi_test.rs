@@ -1,0 +1,411 @@
+//! BPF-1: Linux `bpf(2)` UAPI 对齐 + 进程 fd 对象模型行为回归锁.
+//!
+//! 覆盖:
+//! - 枚举/命令/attr 偏移/helper 编号与 Linux UAPI 值域一致（`edgine-abi` 单源）；
+//! - `BPF_MAP_CREATE`/`BPF_PROG_LOAD` 返回真实进程 fd、`close` 回收、`dup` 共享；
+//! - map 元素操作与 `BPF_OBJ_GET_INFO_BY_FD` 最小元数据；
+//! - 跨进程 fd 隔离与未支持命令/类型/属性字段 fail-closed 负测试.
+
+use std::sync::{Mutex, Once};
+
+use edgine::kernel::functions::debug::ebpf::{self, BpfInsn};
+use edgine::kernel::functions::fs::handle::vfs_dup;
+use edgine::kernel::functions::fs::open::close_syscall;
+use edgine::kernel::privileged::debug::ebpf::opcode;
+use edgine::kernel::privileged::proc::{PROCESS_TABLE, Process, Scheduler};
+use edgine_abi::bpf as abi;
+
+/// 本测试二进制内串行化全局进程表 / 当前进程 / `OpenFileTable` 操作.
+static GLOBAL: Mutex<()> = Mutex::new(());
+static INIT: Once = Once::new();
+
+/// 临时当前进程: 真实 `Process::new` 插入全局表, Drop 时回收.
+struct TestProc {
+    pid: u32,
+}
+
+impl TestProc {
+    fn new(name: &str) -> Self {
+        let pid = PROCESS_TABLE
+            .allocate_pid()
+            .expect("PROCESS_TABLE.allocate_pid 失败");
+        let proc = Box::new(Process::new(pid, name, None));
+        PROCESS_TABLE.insert(Box::into_raw(proc));
+        Scheduler::set_current(pid);
+        Self { pid }
+    }
+
+    fn activate(&self) {
+        Scheduler::set_current(self.pid);
+    }
+}
+
+impl Drop for TestProc {
+    fn drop(&mut self) {
+        PROCESS_TABLE.remove_and_free(self.pid);
+        Scheduler::set_current(0);
+    }
+}
+
+fn init_bpf_once() {
+    INIT.call_once(|| {
+        ebpf::init();
+    });
+}
+
+fn put_u32(buf: &mut [u8], off: usize, value: u32) {
+    buf[off..off + 4].copy_from_slice(&value.to_ne_bytes());
+}
+
+fn put_u64(buf: &mut [u8], off: usize, value: u64) {
+    buf[off..off + 8].copy_from_slice(&value.to_ne_bytes());
+}
+
+fn get_u32(buf: &[u8], off: usize) -> u32 {
+    u32::from_ne_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]])
+}
+
+fn ptr_u64<T: ?Sized>(ptr: *const T) -> u64 {
+    ptr.cast::<()>() as u64
+}
+
+fn syscall(cmd: u32, attr: &[u8]) -> i64 {
+    ebpf::bpf_syscall(
+        u64::from(cmd),
+        ptr_u64(attr.as_ptr()),
+        u64::try_from(attr.len()).expect("attr len"),
+    )
+}
+
+fn syscall_mut(cmd: u32, attr: &mut [u8]) -> i64 {
+    ebpf::bpf_syscall(
+        u64::from(cmd),
+        ptr_u64(attr.as_mut_ptr()),
+        u64::try_from(attr.len()).expect("attr len"),
+    )
+}
+
+fn map_create_attr(map_type: u32, key_size: u32, value_size: u32, max_entries: u32) -> [u8; 48] {
+    let mut attr = [0u8; 48];
+    put_u32(&mut attr, abi::BPF_MAP_CREATE_MAP_TYPE, map_type);
+    put_u32(&mut attr, abi::BPF_MAP_CREATE_KEY_SIZE, key_size);
+    put_u32(&mut attr, abi::BPF_MAP_CREATE_VALUE_SIZE, value_size);
+    put_u32(&mut attr, abi::BPF_MAP_CREATE_MAX_ENTRIES, max_entries);
+    attr
+}
+
+fn map_lookup_attr(map_fd: u32, key_ptr: u64, value_ptr: u64) -> [u8; 24] {
+    let mut attr = [0u8; 24];
+    put_u32(&mut attr, abi::BPF_MAP_ELEM_MAP_FD, map_fd);
+    put_u64(&mut attr, abi::BPF_MAP_ELEM_KEY, key_ptr);
+    put_u64(&mut attr, abi::BPF_MAP_ELEM_VALUE, value_ptr);
+    attr
+}
+
+fn map_update_attr(map_fd: u32, key_ptr: u64, value_ptr: u64, flags: u64) -> [u8; 32] {
+    let mut attr = [0u8; 32];
+    put_u32(&mut attr, abi::BPF_MAP_ELEM_MAP_FD, map_fd);
+    put_u64(&mut attr, abi::BPF_MAP_ELEM_KEY, key_ptr);
+    put_u64(&mut attr, abi::BPF_MAP_ELEM_VALUE, value_ptr);
+    put_u64(&mut attr, abi::BPF_MAP_ELEM_FLAGS, flags);
+    attr
+}
+
+fn map_delete_attr(map_fd: u32, key_ptr: u64) -> [u8; 16] {
+    let mut attr = [0u8; 16];
+    put_u32(&mut attr, abi::BPF_MAP_ELEM_MAP_FD, map_fd);
+    put_u64(&mut attr, abi::BPF_MAP_ELEM_KEY, key_ptr);
+    attr
+}
+
+fn valid_insns() -> Vec<BpfInsn> {
+    vec![
+        BpfInsn::new(opcode::ALU64 | opcode::MOV, 0, 0, 0, 0),
+        BpfInsn::new(opcode::JMP | opcode::EXIT, 0, 0, 0, 0),
+    ]
+}
+
+fn prog_load_attr(prog_type: u32, insns: &[BpfInsn], license: &[u8]) -> [u8; 64] {
+    let mut attr = [0u8; 64];
+    put_u32(&mut attr, abi::BPF_PROG_LOAD_PROG_TYPE, prog_type);
+    put_u32(
+        &mut attr,
+        abi::BPF_PROG_LOAD_INSN_CNT,
+        u32::try_from(insns.len()).expect("insn count"),
+    );
+    put_u64(&mut attr, abi::BPF_PROG_LOAD_INSNS, ptr_u64(insns.as_ptr()));
+    put_u64(
+        &mut attr,
+        abi::BPF_PROG_LOAD_LICENSE,
+        ptr_u64(license.as_ptr()),
+    );
+    let name = b"prog1";
+    attr[abi::BPF_PROG_LOAD_PROG_NAME..abi::BPF_PROG_LOAD_PROG_NAME + name.len()]
+        .copy_from_slice(name);
+    attr
+}
+
+fn info_attr(fd: u32, info_len: u32, info_ptr: u64) -> [u8; 16] {
+    let mut attr = [0u8; 16];
+    put_u32(&mut attr, abi::BPF_OBJ_GET_INFO_BPF_FD, fd);
+    put_u32(&mut attr, abi::BPF_OBJ_GET_INFO_INFO_LEN, info_len);
+    put_u64(&mut attr, abi::BPF_OBJ_GET_INFO_INFO, info_ptr);
+    attr
+}
+
+#[test]
+fn linux_uapi_constants_and_layout_are_locked() {
+    assert_eq!(abi::BPF_MAP_CREATE, 0);
+    assert_eq!(abi::BPF_MAP_LOOKUP_ELEM, 1);
+    assert_eq!(abi::BPF_MAP_UPDATE_ELEM, 2);
+    assert_eq!(abi::BPF_MAP_DELETE_ELEM, 3);
+    assert_eq!(abi::BPF_PROG_LOAD, 5);
+    assert_eq!(abi::BPF_OBJ_GET_INFO_BY_FD, 15);
+    assert_eq!(abi::BPF_MAP_TYPE_HASH, 1);
+    assert_eq!(abi::BPF_MAP_TYPE_ARRAY, 2);
+    assert_eq!(abi::BPF_MAP_TYPE_PROG_ARRAY, 3);
+    assert_eq!(abi::BPF_MAP_TYPE_PERF_EVENT_ARRAY, 4);
+    assert_eq!(abi::BPF_MAP_TYPE_PERCPU_HASH, 5);
+    assert_eq!(abi::BPF_MAP_TYPE_PERCPU_ARRAY, 6);
+    assert_eq!(abi::BPF_PROG_TYPE_SOCKET_FILTER, 1);
+    assert_eq!(abi::BPF_PROG_TYPE_KPROBE, 2);
+    assert_eq!(abi::BPF_PROG_TYPE_TRACEPOINT, 5);
+    assert_eq!(abi::BPF_FUNC_MAP_LOOKUP_ELEM, 1);
+    assert_eq!(abi::BPF_FUNC_MAP_UPDATE_ELEM, 2);
+    assert_eq!(abi::BPF_FUNC_MAP_DELETE_ELEM, 3);
+    assert_eq!(abi::BPF_FUNC_KTIME_GET_NS, 5);
+    assert_eq!(abi::BPF_FUNC_TRACE_PRINTK, 6);
+    assert_eq!(abi::BPF_FUNC_GET_SMP_PROCESSOR_ID, 8);
+    assert_eq!(abi::BPF_MAP_CREATE_MAP_TYPE, 0);
+    assert_eq!(abi::BPF_MAP_CREATE_MAP_NAME, 28);
+    assert_eq!(abi::BPF_MAP_ELEM_KEY, 8);
+    assert_eq!(abi::BPF_MAP_ELEM_VALUE, 16);
+    assert_eq!(abi::BPF_MAP_ELEM_FLAGS, 24);
+    assert_eq!(abi::BPF_PROG_LOAD_INSNS, 8);
+    assert_eq!(abi::BPF_PROG_LOAD_LICENSE, 16);
+    assert_eq!(abi::BPF_PROG_LOAD_PROG_NAME, 48);
+    assert_eq!(abi::BPF_PROG_LOAD_EXPECTED_ATTACH_TYPE, 68);
+    assert_eq!(abi::BPF_OBJ_GET_INFO_INFO_LEN, 4);
+    assert_eq!(
+        core::mem::size_of::<abi::BpfMapInfo>(),
+        abi::BPF_MAP_INFO_SIZE
+    );
+    assert_eq!(
+        core::mem::size_of::<abi::BpfProgInfo>(),
+        abi::BPF_PROG_INFO_SIZE
+    );
+    assert_eq!(abi::BPF_MAP_INFO_SIZE, 104);
+    assert_eq!(abi::BPF_PROG_INFO_SIZE, 232);
+}
+
+#[test]
+fn map_fd_lifecycle_close_and_dup() {
+    let _guard = GLOBAL.lock().expect("全局测试锁");
+    init_bpf_once();
+    let _proc = TestProc::new("bpf-map-fd");
+    let attr = map_create_attr(abi::BPF_MAP_TYPE_HASH, 4, 8, 4);
+    let fd = syscall(abi::BPF_MAP_CREATE, &attr);
+    assert!((3..=64).contains(&fd), "MAP_CREATE 应返回进程 fd, got {fd}");
+    let fd = u32::try_from(fd).expect("fd 可转 u32");
+
+    let key = 1u32.to_ne_bytes();
+    let value = 0x0102_0304_0506_0708u64.to_ne_bytes();
+    let upd = map_update_attr(fd, ptr_u64(key.as_ptr()), ptr_u64(value.as_ptr()), 0);
+    assert_eq!(syscall(abi::BPF_MAP_UPDATE_ELEM, &upd), 0);
+
+    let mut out = [0u8; 8];
+    let look = map_lookup_attr(fd, ptr_u64(key.as_ptr()), ptr_u64(out.as_mut_ptr()));
+    assert_eq!(syscall(abi::BPF_MAP_LOOKUP_ELEM, &look), 0);
+    assert_eq!(out, value);
+
+    // dup 后共享同一 OpenFile/BpfMap；关闭原 fd 不影响副本.
+    let dup_fd = vfs_dup(fd);
+    assert!(dup_fd >= 3);
+    assert_eq!(close_syscall(i32::try_from(fd).expect("fd")), Ok(0));
+    let look_dup = map_lookup_attr(
+        u32::try_from(dup_fd).expect("dup fd"),
+        ptr_u64(key.as_ptr()),
+        ptr_u64(out.as_mut_ptr()),
+    );
+    assert_eq!(syscall(abi::BPF_MAP_LOOKUP_ELEM, &look_dup), 0);
+    assert_eq!(out, value);
+
+    // 关闭最后一个引用后 fd 失效.
+    assert_eq!(close_syscall(dup_fd), Ok(0));
+    let look_closed = map_lookup_attr(fd, ptr_u64(key.as_ptr()), ptr_u64(out.as_mut_ptr()));
+    assert_eq!(
+        syscall(abi::BPF_MAP_LOOKUP_ELEM, &look_closed),
+        -9, // EBADF
+        "关闭后的 BPF fd 必须不可解析"
+    );
+
+    // 新 fd 上 delete 成功，再次 delete 返回 ENOENT.
+    let attr2 = map_create_attr(abi::BPF_MAP_TYPE_HASH, 4, 8, 4);
+    let fd2 = u32::try_from(syscall(abi::BPF_MAP_CREATE, &attr2)).expect("fd2");
+    let upd2 = map_update_attr(fd2, ptr_u64(key.as_ptr()), ptr_u64(value.as_ptr()), 0);
+    assert_eq!(syscall(abi::BPF_MAP_UPDATE_ELEM, &upd2), 0);
+    let del = map_delete_attr(fd2, ptr_u64(key.as_ptr()));
+    assert_eq!(syscall(abi::BPF_MAP_DELETE_ELEM, &del), 0);
+    assert_eq!(syscall(abi::BPF_MAP_DELETE_ELEM, &del), -2); // ENOENT
+    assert_eq!(close_syscall(i32::try_from(fd2).expect("fd2")), Ok(0));
+}
+
+#[test]
+fn obj_get_info_reports_minimal_map_metadata() {
+    let _guard = GLOBAL.lock().expect("全局测试锁");
+    init_bpf_once();
+    let _proc = TestProc::new("bpf-map-info");
+    let mut attr = map_create_attr(abi::BPF_MAP_TYPE_ARRAY, 4, 8, 7);
+    let name = b"mapname";
+    attr[abi::BPF_MAP_CREATE_MAP_NAME..abi::BPF_MAP_CREATE_MAP_NAME + name.len()]
+        .copy_from_slice(name);
+    let fd = u32::try_from(syscall(abi::BPF_MAP_CREATE, &attr)).expect("map fd");
+
+    let mut info = [0u8; abi::BPF_MAP_INFO_SIZE];
+    let mut iattr = info_attr(fd, 104, ptr_u64(info.as_mut_ptr()));
+    assert_eq!(syscall_mut(abi::BPF_OBJ_GET_INFO_BY_FD, &mut iattr), 0);
+    assert_eq!(get_u32(&iattr, abi::BPF_OBJ_GET_INFO_INFO_LEN), 104);
+    assert_eq!(
+        get_u32(&info, abi::BPF_MAP_INFO_TYPE),
+        abi::BPF_MAP_TYPE_ARRAY
+    );
+    assert!(get_u32(&info, abi::BPF_MAP_INFO_ID) >= 1);
+    assert_eq!(get_u32(&info, abi::BPF_MAP_INFO_KEY_SIZE), 4);
+    assert_eq!(get_u32(&info, abi::BPF_MAP_INFO_VALUE_SIZE), 8);
+    assert_eq!(get_u32(&info, abi::BPF_MAP_INFO_MAX_ENTRIES), 7);
+    assert_eq!(
+        &info[abi::BPF_MAP_INFO_NAME..abi::BPF_MAP_INFO_NAME + name.len()],
+        name
+    );
+
+    // 截断输出：按用户提供的 info_len 拷贝并回写实际长度.
+    let mut short = [0xAAu8; 16];
+    let mut short_attr = info_attr(fd, 12, ptr_u64(short.as_mut_ptr()));
+    assert_eq!(syscall_mut(abi::BPF_OBJ_GET_INFO_BY_FD, &mut short_attr), 0);
+    assert_eq!(get_u32(&short_attr, abi::BPF_OBJ_GET_INFO_INFO_LEN), 12);
+    assert_eq!(get_u32(&short, 0), abi::BPF_MAP_TYPE_ARRAY);
+    assert!(get_u32(&short, 4) >= 1);
+    assert_eq!(get_u32(&short, 8), 4);
+    assert_eq!(short[12], 0xAA, "不得越界写用户 info 缓冲");
+
+    assert_eq!(close_syscall(i32::try_from(fd).expect("map fd")), Ok(0));
+}
+
+#[test]
+fn prog_fd_load_info_and_close() {
+    let _guard = GLOBAL.lock().expect("全局测试锁");
+    init_bpf_once();
+    let _proc = TestProc::new("bpf-prog-fd");
+    let insns = valid_insns();
+    let license = b"GPL\0";
+    let attr = prog_load_attr(abi::BPF_PROG_TYPE_SOCKET_FILTER, &insns, license);
+    let fd = syscall(abi::BPF_PROG_LOAD, &attr);
+    assert!((3..=64).contains(&fd), "PROG_LOAD 应返回进程 fd, got {fd}");
+    let fd = u32::try_from(fd).expect("fd");
+
+    let mut info = [0u8; abi::BPF_PROG_INFO_SIZE];
+    let mut iattr = info_attr(fd, 232, ptr_u64(info.as_mut_ptr()));
+    assert_eq!(syscall_mut(abi::BPF_OBJ_GET_INFO_BY_FD, &mut iattr), 0);
+    assert_eq!(get_u32(&iattr, abi::BPF_OBJ_GET_INFO_INFO_LEN), 232);
+    assert_eq!(
+        get_u32(&info, abi::BPF_PROG_INFO_TYPE),
+        abi::BPF_PROG_TYPE_SOCKET_FILTER
+    );
+    assert!(get_u32(&info, abi::BPF_PROG_INFO_ID) >= 1);
+    assert_eq!(
+        &info[abi::BPF_PROG_INFO_NAME..abi::BPF_PROG_INFO_NAME + 5],
+        b"prog1"
+    );
+    assert_ne!(
+        get_u32(&info, abi::BPF_PROG_INFO_GPL_COMPATIBLE) & 1,
+        0,
+        "GPL license 应置 gpl_compatible 位"
+    );
+
+    assert_eq!(close_syscall(i32::try_from(fd).expect("fd")), Ok(0));
+    let mut closed_attr = info_attr(fd, 232, ptr_u64(info.as_mut_ptr()));
+    assert_eq!(
+        syscall_mut(abi::BPF_OBJ_GET_INFO_BY_FD, &mut closed_attr),
+        -9
+    );
+}
+
+#[test]
+fn cross_process_bpf_fd_is_isolated() {
+    let _guard = GLOBAL.lock().expect("全局测试锁");
+    init_bpf_once();
+    let proc_a = TestProc::new("bpf-proc-a");
+    let attr = map_create_attr(abi::BPF_MAP_TYPE_HASH, 4, 8, 4);
+    let fd = u32::try_from(syscall(abi::BPF_MAP_CREATE, &attr)).expect("map fd");
+    let key = 0u32.to_ne_bytes();
+    let mut out = [0u8; 8];
+    let look = map_lookup_attr(fd, ptr_u64(key.as_ptr()), ptr_u64(out.as_mut_ptr()));
+
+    let proc_b = TestProc::new("bpf-proc-b");
+    assert_eq!(
+        syscall(abi::BPF_MAP_LOOKUP_ELEM, &look),
+        -9,
+        "进程 B 不得解析进程 A 的 BPF fd"
+    );
+    drop(proc_b);
+
+    proc_a.activate();
+    assert_eq!(close_syscall(i32::try_from(fd).expect("fd")), Ok(0));
+    drop(proc_a);
+}
+
+#[test]
+fn unsupported_commands_types_and_attrs_fail_closed() {
+    let _guard = GLOBAL.lock().expect("全局测试锁");
+    init_bpf_once();
+    let _proc = TestProc::new("bpf-negative");
+
+    // 未支持 / 未知命令.
+    let attr = map_create_attr(abi::BPF_MAP_TYPE_HASH, 4, 8, 4);
+    assert_eq!(syscall(abi::BPF_MAP_GET_NEXT_KEY, &attr), -95); // EOPNOTSUPP
+    assert_eq!(syscall(99, &attr), -22); // EINVAL
+
+    // 未支持 map 类型不得静默退化为 Hash/Array.
+    for map_type in [
+        abi::BPF_MAP_TYPE_PROG_ARRAY,
+        abi::BPF_MAP_TYPE_PERF_EVENT_ARRAY,
+        abi::BPF_MAP_TYPE_PERCPU_HASH,
+        abi::BPF_MAP_TYPE_PERCPU_ARRAY,
+    ] {
+        let a = map_create_attr(map_type, 4, 8, 4);
+        assert_eq!(syscall(abi::BPF_MAP_CREATE, &a), -95);
+    }
+    let unknown_map = map_create_attr(99, 4, 8, 4);
+    assert_eq!(syscall(abi::BPF_MAP_CREATE, &unknown_map), -22);
+
+    // attr 长度/对齐/尾部与用户指针 fail-closed.
+    assert_eq!(ebpf::bpf_syscall(0, ptr_u64(attr.as_ptr()), 12), -22);
+    assert_eq!(ebpf::bpf_syscall(0, ptr_u64(attr.as_ptr()), 8), -22);
+    assert_eq!(ebpf::bpf_syscall(0, ptr_u64(attr.as_ptr()), 176), -7);
+    assert_eq!(ebpf::bpf_syscall(0, 0, 48), -14); // EFAULT
+    let mut nonzero_tail = [0u8; 48];
+    nonzero_tail[44] = 1; // map_ifindex 非零，未支持
+    assert_eq!(syscall(abi::BPF_MAP_CREATE, &nonzero_tail), -22);
+
+    // update flags 非 BPF_ANY 在 B-07 前拒绝.
+    let fd = u32::try_from(syscall(abi::BPF_MAP_CREATE, &attr)).expect("map fd");
+    let key = 0u32.to_ne_bytes();
+    let value = 0u64.to_ne_bytes();
+    let upd = map_update_attr(
+        fd,
+        ptr_u64(key.as_ptr()),
+        ptr_u64(value.as_ptr()),
+        abi::BPF_NOEXIST,
+    );
+    assert_eq!(syscall(abi::BPF_MAP_UPDATE_ELEM, &upd), -22);
+    assert_eq!(close_syscall(i32::try_from(fd).expect("fd")), Ok(0));
+
+    // 未支持程序类型 / 非零日志字段 fail-closed.
+    let insns = valid_insns();
+    let license = b"GPL\0";
+    let sched = prog_load_attr(abi::BPF_PROG_TYPE_SCHED_CLS, &insns, license);
+    assert_eq!(syscall(abi::BPF_PROG_LOAD, &sched), -95);
+    let mut log_attr = prog_load_attr(abi::BPF_PROG_TYPE_SOCKET_FILTER, &insns, license);
+    put_u32(&mut log_attr, abi::BPF_PROG_LOAD_LOG_LEVEL, 1);
+    assert_eq!(syscall(abi::BPF_PROG_LOAD, &log_attr), -22);
+}

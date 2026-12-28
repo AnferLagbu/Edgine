@@ -4,13 +4,13 @@
 >
 > 当前已登记：**BPF**（B-01..B-17）、**MM**（MM-01、MM-02）。后续其他子系统的记录直接在本册末尾追加新节，不再另开单册。
 >
-> BPF 当前是**封闭的解释器子集**：Hash/Array map、6 个 helper、3 个 prog type 枚举，能创建 map、加载并验证程序，但没有完整的挂载/执行闭环。若目标是运行真实 Linux eBPF 工具链，先做 ABI 对齐（B-01）；若目标是内部探针，应按私有 ABI 收口，并删掉会误导的 Linux 兼容面。
+> BPF 当前已完成 BPF-1 的 Linux `bpf(2)` UAPI 对齐与对象模型：命令/枚举/attr/helper 编号进入 `edgine-abi::bpf` 单源，map/prog 对象持有真实进程 fd（`close`/`dup`/跨进程隔离），支持 Hash/Array map 与 `BPF_MAP_CREATE/LOOKUP/UPDATE/DELETE`、`BPF_PROG_LOAD`、`BPF_OBJ_GET_INFO_BY_FD` 最小命令子集；未支持类型/命令/字段 fail-closed。仍无权限门/配额、完整验证器与运行时预算、Per-CPU map 语义、程序挂载与执行闭环。
 
 ## BPF
 
 > **0.1 冻结（2026-12-09，R2-2）**：B-01..B-17 在 0.1 统一后置为 `[~]`，0.1 不启用、不宣称 BPF。唤醒条件：出现真实 BPF 用户态需求或安全审计要求时，先按「BPF 关闭顺序」决策 B-01（Linux ABI 对齐或私有 ABI），再逐项评估；在此之前不实装、不删除条目。
 >
-> **解冻与工程立项**：BPF 子系统完整化已重启并立项，施工编排见 [bpf-completion-project.md](./bpf-completion-project.md)（BPF-0..BPF-7）；B-01 的 Linux UAPI 对齐（方案 A）与私有 ABI（方案 B）对比已列出，待用户拍板后先落 BPF-1；拍板前不改代码，台账条目暂保持 `[~]`。
+> **解冻与工程立项**：BPF 子系统完整化已重启并立项，施工编排见 [bpf-completion-project.md](./bpf-completion-project.md)（BPF-0..BPF-7）；用户已拍板 B-01 采用方案 A（Linux `bpf(2)` UAPI 对齐），BPF-0 与 BPF-1 已收口，B-01/B-04 关闭，其余条目待后续批次逐项处理。
 
 ### 索引
 
@@ -37,11 +37,10 @@
 ### 系统调用与 ABI
 
 - **B-01 ABI 常量与 Linux 不一致**
-  - 描述：**未实现/决策缺口**。syscall 号用 Linux `SYS_BPF=321`、cmd 0/1/2/3/5 也按 Linux 布局，但枚举值与 Linux UAPI 不一致：`BpfMapType::PerCpuHash=3` / `PerCpuArray=4`（Linux 3=`PROG_ARRAY`、4=`PERF_EVENT_ARRAY`、5=`PERCPU_HASH`、6=`PERCPU_ARRAY`），`BpfProgType::Tracepoint=3`（Linux 3=`SCHED_CLS`、5=`TRACEPOINT`）。用户态按 Linux 常量调用会得到错误类型，且 `PerCpuHash` 还会被静默接受为共享 Hash。
-  - 方案：二选一。**A 对齐 Linux**：枚举、attr 布局、fd 语义全部按 UAPI 对齐，补 `PROG_ARRAY`/`PERF_EVENT_ARRAY` 或明确拒绝；**B 私有 ABI**：改独立 syscall 号/命令命名，文档声明“不接受 Linux bpf(2) 程序”，并在入口拒绝未知类型。决策前不继续扩命令面。
-  - 状态：[~]
-  - 触发条件：当出现真实 BPF 用户态需求或安全审计要求时，先按「BPF 关闭顺序」决策 B-01（Linux ABI 对齐或私有 ABI），再评估本项；0.1 不实装、不宣称。
-  - 详情：枚举见 [src/kernel/privileged/debug/ebpf.rs](../../src/kernel/privileged/debug/ebpf.rs) 的 `BpfMapType` / `BpfProgType`；syscall 号见 `src/kernel/privileged/syscall/types.rs` 的 `SYS_BPF`；Linux 侧对照 `/usr/include/linux/bpf.h`。
+  - 描述：**已关闭（方案 A，BPF-1）**。用户拍板方案 A：对齐 Linux `bpf(2)` UAPI。`edgine-abi::bpf` 单源导出 Linux 命令号 0..15、map 类型 1..6、prog 类型 1..5、helper 编号、`union bpf_attr` 字段偏移与最小 attr 长度、`BpfMapInfo`/`BpfProgInfo` 布局及编译期大小/偏移断言；`BpfMapType`/`BpfProgType` 枚举值与 Linux 对齐，`BpfMapType::is_supported()` 仅 Hash/Array 为真，未支持类型在 `map_create` 返回 `EOPNOTSUPP` 不再静默退化；`BpfProgType::from_u32` 拒绝未支持的 Linux 类型。
+  - 方案：已按方案 A 实施；决策记录见 [bpf-completion-project.md](./bpf-completion-project.md) 的 `DECISION-BPF-01`。
+  - 状态：[X]
+  - 详情：ABI 单源见 [src/rust/edgine-abi/src/bpf.rs](../../src/rust/edgine-abi/src/bpf.rs)；枚举与对象模型见 [src/kernel/privileged/debug/ebpf.rs](../../src/kernel/privileged/debug/ebpf.rs)；attr 解析见 [src/kernel/functions/debug/ebpf.rs](../../src/kernel/functions/debug/ebpf.rs)；回归锁见 [host-tests/tests/bpf_uapi_abi_test.rs](../../host-tests/tests/bpf_uapi_abi_test.rs)。
 
 - **B-02 程序挂载/执行命令未接线**
   - 描述：**未接线**。`sys_bpf` 只接受 0/1/2/3/5，没有 `BPF_PROG_ATTACH`、`BPF_PROG_DETACH`、`BPF_PROG_TEST_RUN`、`BPF_OBJ_*`；`BpfSubsystem::prog_run` 存在但全仓无调用者。结果：`BPF_PROG_LOAD` 只能拿到一个 handle，程序永远不会执行。
@@ -58,11 +57,10 @@
   - 详情：`BpfProgType::from_u32` 只做枚举转换；`verify_ld/verify_ldx` 的 ctx 检查固定为 ±4096；全仓无 attach/kprobe/tracepoint 注册路径。
 
 - **B-04 BPF FD 生命周期/所有权未接线**
-  - 描述：**未接线/部分实现**。`map_create` / `prog_load` 返回 `next_map_fd` / `next_prog_fd` 生成的全局 u32，不是进程 fd 表项；`BpfProg.refcnt` 只有初始化，无 get/put；没有 `close`、`BPF_OBJ_GET`、`BPF_OBJ_PIN`、fd passing。任何持有该数字的进程都能使用，对象只在关机前存活。
-  - 方案：二选一。**进程 fd 语义**：接入 fd 表、`close` 回调、refcount 和 `BPF_OBJ_GET`；**全局 handle 语义**：明确不是 fd，文档改称 handle，禁止 `close`/`dup`/`SCM_RIGHTS` 预期，并补所有权检查。无论哪条，都要有释放/回收测试。
-  - 状态：[~]
-  - 触发条件：当出现真实 BPF 用户态需求或安全审计要求时，先按「BPF 关闭顺序」决策 B-01（Linux ABI 对齐或私有 ABI），再评估本项；0.1 不实装、不宣称。
-  - 详情：`BpfSubsystem` 的 `maps`/`progs` 是全局 `BTreeMap<u32, Arc<...>>`；`refcnt` 未使用；`get_map/get_prog` 无调用者；`sys_bpf` 直接返回 i64 ID。
+  - 描述：**已关闭（方案 A，BPF-1）**。`BpfSubsystem` 已移除全局 `maps`/`progs` 与 `next_map_fd`/`next_prog_fd`，`map_create`/`prog_load` 返回 `Arc` 对象；functions 层以 `BpfMapFile`/`BpfProgFile` 经 `OpenFile` 安装到当前进程 fd 表，`close(2)` 释放对象引用，`dup` 共享同一对象，跨进程 fd 不可解析，失败路径回滚 `OpenFile` 槽位；对象带全局唯一 id/name/license 元数据并支持 `BPF_OBJ_GET_INFO_BY_FD`。`BPF_OBJ_GET`/`BPF_OBJ_PIN` 与跨进程 fd passing 尚未实现，已在命令入口按未支持命令 fail-closed 返回 `EOPNOTSUPP`，不属 fd 生命周期/隔离缺口。
+  - 方案：接入进程 fd 表并补 `close`/引用计数/失败回滚/跨进程隔离测试；回归锁见 [host-tests/tests/bpf_uapi_abi_test.rs](../../host-tests/tests/bpf_uapi_abi_test.rs) 的 map/prog fd 生命周期、`dup`/`close`、跨进程隔离与 info 截断用例。
+  - 状态：[X]
+  - 详情：fd 安装/查找见 [src/kernel/functions/debug/ebpf.rs](../../src/kernel/functions/debug/ebpf.rs) 的 `install_bpf_file`/`lookup_bpf_map`/`lookup_bpf_prog`；对象模型见 [src/kernel/privileged/debug/ebpf.rs](../../src/kernel/privileged/debug/ebpf.rs)。
 
 - **B-05 `sys_bpf` 权限门未接线**
   - 描述：**未接线（安全相关）**。`sys_bpf` 入口只检查 `bpf_is_initialized()`，没有 capability / UID / namespace / ownership 校验；任何用户进程都可创建 map、加载程序、读写任意 map ID。若上层没有统一拦截，这是权限边界缺口。
@@ -172,7 +170,7 @@
 
 ### BPF 关联
 
-- BPF 完整化计划：[bpf-completion-project.md](./bpf-completion-project.md)（BPF-0..BPF-7，B-01 待拍板）。
+- BPF 完整化计划：[bpf-completion-project.md](./bpf-completion-project.md)（BPF-0..BPF-7，B-01 已拍板方案 A，BPF-0/BPF-1 已收口）。
 - K-3 条目：[decision-d-kview-retirement.md](./decision-d-kview-retirement.md) 的「K-3：BPF 验证器类型追踪」。
 - K-4 路径：[k4-p8-implementation-path.md](./k4-p8-implementation-path.md)。
 - 验证器：[src/kernel/functions/debug/ebpf_verifier.rs](../../src/kernel/functions/debug/ebpf_verifier.rs)。
