@@ -30,7 +30,8 @@
 use alloc::vec::Vec;
 
 use crate::privileged::debug::{
-    BPF_MAX_INSNS, BPF_REG_NUM, BPF_STACK_SIZE, BpfInsn, BpfProg, BpfVerifier, VerifyResult,
+    BPF_MAX_INSNS, BPF_REG_NUM, BPF_STACK_SIZE, BpfInsn, BpfProg, BpfProgType, BpfVerifier,
+    VerifyResult,
 };
 
 /// 寄存器类型 (验证器内部状态, 策略相关, 不导出)
@@ -583,7 +584,7 @@ fn verify_insn(
 
     // LD: 加载到寄存器
     if class == opcode::LD {
-        verify_ld(regs, pc, insn, dst)?;
+        verify_ld(regs, prog, pc, insn, dst, src)?;
     }
     if class == opcode::LDX {
         verify_ldx(regs, pc, insn, dst, src)?;
@@ -611,8 +612,8 @@ fn verify_jump(
         // 无条件跳转
         check_jump_target(prog, pc, insn, "jump out of bounds")?;
     } else if op_low == opcode::CALL {
-        // Helper 调用
-        verify_helper_call(regs, pc, insn)?;
+        // Helper 调用: 仅接受标准 helper 编码; BPF-to-BPF 伪调用未支持, 显式拒绝.
+        verify_helper_call(regs, pc, insn, dst, src)?;
     } else if op_low == opcode::EXIT {
         // EXIT 返回 R0 给调用方, 必须是已初始化标量; 指针返还会泄漏内核地址.
         if regs[reg::R0].r#type != RegType::Scalar {
@@ -695,7 +696,18 @@ fn verify_helper_call(
     regs: &mut [RegState; BPF_REG_NUM],
     pc: usize,
     insn: BpfInsn,
+    dst: usize,
+    src: usize,
 ) -> Result<(), VerifyResult> {
+    if dst != 0 || src != 0 || insn.off != 0 {
+        return Err(VerifyResult::Err(
+            alloc::format!(
+                "unsupported helper CALL encoding at pc={pc}: dst={dst} src={src} off={}",
+                insn.off
+            )
+            .into_bytes(),
+        ));
+    }
     let helper_id = insn.imm.cast_unsigned();
     if !is_valid_helper(helper_id) {
         return Err(VerifyResult::Err(
@@ -732,8 +744,12 @@ fn verify_helper_call(
             },
         }
     }
-    // 调用后 R0 为标量返回值; R1..R5 由 helper 语义决定, 当前不假设仍为指针.
+    // 调用后 R0 为标量返回值; R1..R5 为 helper 调用约定 scratch, 统一标为未初始化,
+    // 防止程序在调用后继续把旧指针/标量当作有效值使用.
     regs[reg::R0] = RegState::scalar();
+    for slot in &mut regs[1..=5] {
+        *slot = RegState::new();
+    }
     Ok(())
 }
 
@@ -827,19 +843,22 @@ fn verify_alu(
     Ok(())
 }
 
-/// LD 验证: 按 opcode 区分 `LD_IMM64` 常量加载与其他 LD 模式.
+/// LD 验证: 按 opcode 区分 `LD_IMM64`、`LD_ABS/LD_IND` 报文读取与其他 LD 模式.
 ///
 /// `LD_IMM64` (`LD|IMM|DW`) 的 `off` 是高 32 位立即数, 不是 ctx 偏移,
 /// 因此不得套用 ctx 偏移边界; 值与解释器 `exec_ld` 保持一致:
 /// `u64::from(imm as u32) | (u64::from(u32_from_i16(off)) << 32)`.
 ///
-/// `LD_ABS`/`LD_IND` 报文读取语义在 BPF-4 实现, 当前验证器显式拒绝,
-/// 避免运行时静默返回 0 的不可见降级.
+/// `LD_ABS`/`LD_IND` 仅允许 `SocketFilter`: 结果写 R0, `LD_ABS` 要求 src=0,
+/// `LD_IND` 要求 src 为已初始化标量索引, `off` 必须为 0; 读取完成后 R1..R5
+/// 作为 scratch 标为未初始化 (与解释器运行时一致).
 fn verify_ld(
     regs: &mut [RegState; BPF_REG_NUM],
+    prog: &BpfProg,
     pc: usize,
     insn: BpfInsn,
     dst: usize,
+    src: usize,
 ) -> Result<(), VerifyResult> {
     let op = insn.op;
     if op == (opcode::LD | opcode::IMM | opcode::DW) {
@@ -850,9 +869,45 @@ fn verify_ld(
     }
     let mode = op & 0xe0;
     if mode == opcode::ABS || mode == opcode::IND {
-        return Err(VerifyResult::Err(
-            alloc::format!("LD_ABS/LD_IND unsupported at pc={pc}: op={op:#04x}").into_bytes(),
-        ));
+        if prog.prog_type != BpfProgType::SocketFilter {
+            return Err(VerifyResult::Err(
+                alloc::format!(
+                    "packet load only allowed for SocketFilter at pc={pc}, got {:?}",
+                    prog.prog_type
+                )
+                .into_bytes(),
+            ));
+        }
+        if dst != reg::R0 {
+            return Err(VerifyResult::Err(
+                alloc::format!("packet load destination must be R0 at pc={pc}").into_bytes(),
+            ));
+        }
+        if insn.off != 0 {
+            return Err(VerifyResult::Err(
+                alloc::format!("packet load requires off=0 at pc={pc}").into_bytes(),
+            ));
+        }
+        if mode == opcode::ABS {
+            if src != 0 {
+                return Err(VerifyResult::Err(
+                    alloc::format!("LD_ABS requires src=0 at pc={pc}").into_bytes(),
+                ));
+            }
+        } else if regs[src].r#type != RegType::Scalar {
+            return Err(VerifyResult::Err(
+                alloc::format!(
+                    "LD_IND requires scalar index R{src} at pc={pc}, got {:?}",
+                    regs[src].r#type
+                )
+                .into_bytes(),
+            ));
+        }
+        regs[reg::R0] = RegState::scalar();
+        for slot in &mut regs[1..=5] {
+            *slot = RegState::new();
+        }
+        return Ok(());
     }
     Err(VerifyResult::Err(
         alloc::format!("unsupported LD opcode at pc={pc}: op={op:#04x}").into_bytes(),
@@ -1009,6 +1064,12 @@ mod tests {
 
     fn make_prog(insns: Vec<BpfInsn>) -> BpfProg {
         let mut prog = BpfProg::new(BpfProgType::Kprobe, insns);
+        prog.insn_cnt = prog.insns.len() as u32;
+        prog
+    }
+
+    fn make_prog_typed(prog_type: BpfProgType, insns: Vec<BpfInsn>) -> BpfProg {
+        let mut prog = BpfProg::new(prog_type, insns);
         prog.insn_cnt = prog.insns.len() as u32;
         prog
     }
@@ -1170,13 +1231,13 @@ mod tests {
         assert!(matches!(result, VerifyResult::Err(_)));
     }
 
-    /// 5. 多 helper 连续调用: 合法
+    /// 5. 多 helper 连续调用: 合法 (R1..R5 为 scratch, R6 保存 ctx 指针)
     #[test]
     fn test_multiple_helper_calls() {
-        // R0 = 0; 调用 ktime_get_ns (R0 = tsc); 调用 trace_printk (R0 保持);
-        // 调用 get_smp_processor; EXIT
+        // R6 = R1 保存 ctx 指针; ktime_get_ns 后 R1..R5 失效;
+        // 从 R6 恢复 R1 并设置 trace_printk 参数; get_smp_processor 后 EXIT.
         let insns = vec![
-            make_insn(opcode::ALU64 | opcode::MOV, 0, 0, 0, 0),
+            make_insn(opcode::ALU64 | opcode::MOV | opcode::X, 6, 1, 0, 0), // R6 = R1 (ctx)
             make_insn(
                 opcode::JMP | opcode::CALL,
                 0,
@@ -1184,6 +1245,7 @@ mod tests {
                 0,
                 helper_id::KTIME_GET_NS as i32,
             ),
+            make_insn(opcode::ALU64 | opcode::MOV | opcode::X, 1, 6, 0, 0), // R1 = R6
             make_insn(opcode::ALU64 | opcode::MOV, 2, 0, 0, 0),
             make_insn(opcode::ALU64 | opcode::MOV, 3, 0, 0, 0),
             make_insn(
@@ -1845,6 +1907,129 @@ mod tests {
         let prog = make_prog(insns);
         assert!(matches!(
             STANDARD_VERIFIER.verify(&prog),
+            VerifyResult::Err(_)
+        ));
+    }
+
+    // ====== BPF-4: packet LD / helper CALL 编码 / scratch 规则 ======
+
+    #[test]
+    fn test_bpf4_ld_abs_socket_filter_accepted() {
+        for width in [opcode::B, opcode::H, opcode::W, opcode::DW] {
+            let insns = vec![
+                make_insn(opcode::LD | opcode::ABS | width, 0, 0, 0, 0),
+                make_insn(opcode::JMP | opcode::EXIT, 0, 0, 0, 0),
+            ];
+            let prog = make_prog_typed(BpfProgType::SocketFilter, insns);
+            assert!(
+                matches!(STANDARD_VERIFIER.verify(&prog), VerifyResult::Ok),
+                "width={width:#04x} 应通过"
+            );
+        }
+    }
+
+    #[test]
+    fn test_bpf4_ld_abs_non_socket_and_encoding_rejected() {
+        let ld_abs = opcode::LD | opcode::ABS | opcode::W;
+        let cases: [(BpfProgType, u8, u8, i16); 4] = [
+            (BpfProgType::Kprobe, 0, 0, 0),       // 非 SocketFilter
+            (BpfProgType::SocketFilter, 1, 0, 0), // dst 必须为 R0
+            (BpfProgType::SocketFilter, 0, 1, 0), // ABS src 必须为 0
+            (BpfProgType::SocketFilter, 0, 0, 1), // off 必须为 0
+        ];
+        for (ty, dst, src, off) in cases {
+            let insns = vec![
+                make_insn(ld_abs, dst, src, off, 0),
+                make_insn(opcode::JMP | opcode::EXIT, 0, 0, 0, 0),
+            ];
+            let prog = make_prog_typed(ty, insns);
+            assert!(
+                matches!(STANDARD_VERIFIER.verify(&prog), VerifyResult::Err(_)),
+                "ty={ty:?} dst={dst} src={src} off={off} 必须拒绝"
+            );
+        }
+    }
+
+    #[test]
+    fn test_bpf4_ld_ind_scalar_index_accepted() {
+        let insns = vec![
+            make_insn(opcode::ALU64 | opcode::MOV, 2, 0, 0, 1),
+            make_insn(opcode::LD | opcode::IND | opcode::H, 0, 2, 0, 2),
+            make_insn(opcode::JMP | opcode::EXIT, 0, 0, 0, 0),
+        ];
+        let prog = make_prog_typed(BpfProgType::SocketFilter, insns);
+        assert!(matches!(STANDARD_VERIFIER.verify(&prog), VerifyResult::Ok));
+    }
+
+    #[test]
+    fn test_bpf4_ld_ind_pointer_index_rejected() {
+        let insns = vec![
+            make_insn(opcode::LD | opcode::IND | opcode::W, 0, 1, 0, 0),
+            make_insn(opcode::JMP | opcode::EXIT, 0, 0, 0, 0),
+        ];
+        assert!(matches!(
+            STANDARD_VERIFIER.verify(&make_prog_typed(BpfProgType::SocketFilter, insns)),
+            VerifyResult::Err(_)
+        ));
+        let insns = vec![
+            make_insn(opcode::LD | opcode::IND | opcode::W, 0, 10, 0, 0),
+            make_insn(opcode::JMP | opcode::EXIT, 0, 0, 0, 0),
+        ];
+        assert!(matches!(
+            STANDARD_VERIFIER.verify(&make_prog_typed(BpfProgType::SocketFilter, insns)),
+            VerifyResult::Err(_)
+        ));
+    }
+
+    #[test]
+    fn test_bpf4_packet_load_clobbers_scratch() {
+        // LD_ABS 后 R1..R5 失效, 再读 R1 必须被拒绝.
+        let insns = vec![
+            make_insn(opcode::LD | opcode::ABS | opcode::W, 0, 0, 0, 0),
+            make_insn(opcode::ALU64 | opcode::ADD, 1, 0, 0, 1),
+            make_insn(opcode::JMP | opcode::EXIT, 0, 0, 0, 0),
+        ];
+        let prog = make_prog_typed(BpfProgType::SocketFilter, insns);
+        assert!(matches!(
+            STANDARD_VERIFIER.verify(&prog),
+            VerifyResult::Err(_)
+        ));
+    }
+
+    #[test]
+    fn test_bpf4_helper_call_encoding_and_clobber() {
+        for (dst, src, off) in [(0u8, 1u8, 0i16), (1, 0, 0), (0, 0, 1)] {
+            let insns = vec![
+                make_insn(
+                    opcode::JMP | opcode::CALL,
+                    dst,
+                    src,
+                    off,
+                    helper_id::KTIME_GET_NS as i32,
+                ),
+                make_insn(opcode::JMP | opcode::EXIT, 0, 0, 0, 0),
+            ];
+            assert!(
+                matches!(
+                    STANDARD_VERIFIER.verify(&make_prog(insns)),
+                    VerifyResult::Err(_)
+                ),
+                "CALL dst={dst} src={src} off={off} 必须拒绝"
+            );
+        }
+        let insns = vec![
+            make_insn(
+                opcode::JMP | opcode::CALL,
+                0,
+                0,
+                0,
+                helper_id::KTIME_GET_NS as i32,
+            ),
+            make_insn(opcode::ALU64 | opcode::ADD, 1, 0, 0, 1),
+            make_insn(opcode::JMP | opcode::EXIT, 0, 0, 0, 0),
+        ];
+        assert!(matches!(
+            STANDARD_VERIFIER.verify(&make_prog(insns)),
             VerifyResult::Err(_)
         ));
     }

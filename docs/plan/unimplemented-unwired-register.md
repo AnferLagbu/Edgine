@@ -4,13 +4,13 @@
 >
 > 当前已登记：**BPF**（B-01..B-17）、**MM**（MM-01、MM-02）。后续其他子系统的记录直接在本册末尾追加新节，不再另开单册。
 >
-> BPF 当前已完成 BPF-1 的 Linux `bpf(2)` UAPI 对齐与对象模型、BPF-2 的权限门与资源配额、BPF-3 的验证器完整化：命令/枚举/attr/helper 编号进入 `edgine-abi::bpf` 单源，map/prog 对象持有真实进程 fd（`close`/`dup`/跨进程隔离），支持 Hash/Array map 与 `BPF_MAP_CREATE/LOOKUP/UPDATE/DELETE`、`BPF_PROG_LOAD`、`BPF_OBJ_GET_INFO_BY_FD` 最小命令子集；`bpf_syscall` 需 `SYSTEM_CAP_BPF`（未授权 `EPERM`），map 参数/内存预算与 Array key_width 校验、`ENOMEM` 分配失败传播已闭合；验证器已升级为 CFG 工作队列与保守状态合流（`LD_IMM64` 常量建模、`STX ATOMIC`/`LD_ABS/IND` 显式拒绝、ctx 只读、EXIT R0 标量校验）；未支持类型/命令/字段 fail-closed。`BPF_OBJ_GET`/`BPF_OBJ_PIN` 与跨进程 fd passing 已排入 BPF-8（`[]`）。仍无运行时预算、Per-CPU map 语义、程序挂载与执行闭环。
+> BPF 当前已完成 BPF-1 的 Linux `bpf(2)` UAPI 对齐与对象模型、BPF-2 的权限门与资源配额、BPF-3 的验证器完整化、BPF-4 的运行时预算与解释器基础：命令/枚举/attr/helper 编号进入 `edgine-abi::bpf` 单源，map/prog 对象持有真实进程 fd（`close`/`dup`/跨进程隔离），支持 Hash/Array map 与 `BPF_MAP_CREATE/LOOKUP/UPDATE/DELETE`、`BPF_PROG_LOAD`、`BPF_OBJ_GET_INFO_BY_FD` 最小命令子集；`bpf_syscall` 需 `SYSTEM_CAP_BPF`（未授权 `EPERM`），map 参数/内存预算与 Array key_width 校验、`ENOMEM` 分配失败传播已闭合；验证器已升级为 CFG 工作队列与保守状态合流（`LD_IMM64` 常量建模、`STX ATOMIC` 显式拒绝、ctx 只读、EXIT R0 标量校验、helper CALL 编码与 R1-R5 scratch 规则）；解释器具备 `BPF_MAX_EXEC_INSNS` 指令预算、SocketFilter 有界 `LD_ABS/IND` 读取（越界返回 0）、`KTIME_GET_NS` 基于系统 uptime 纳秒、`TRACE_PRINTK` 明确为返回 0 的 ftrace 标记；未支持类型/命令/字段 fail-closed。`BPF_OBJ_GET`/`BPF_OBJ_PIN` 与跨进程 fd passing 已排入 BPF-8（`[]`）。仍无 Per-CPU map 语义、程序挂载与执行闭环、verifier log。
 
 ## BPF
 
 > **0.1 冻结（2026-12-09，R2-2）**：B-01..B-17 在 0.1 统一后置为 `[~]`，0.1 不启用、不宣称 BPF。唤醒条件：出现真实 BPF 用户态需求或安全审计要求时，先按「BPF 关闭顺序」决策 B-01（Linux ABI 对齐或私有 ABI），再逐项评估；在此之前不实装、不删除条目。
 >
-> **解冻与工程立项**：BPF 子系统完整化已重启并立项，施工编排见 [bpf-completion-project.md](./bpf-completion-project.md)（BPF-0..BPF-8）；用户已拍板 B-01 采用方案 A（Linux `bpf(2)` UAPI 对齐），BPF-0、BPF-1、BPF-2、BPF-3 已收口，B-01/B-04/B-05/B-09/B-10/B-12/B-14 关闭；`BPF_OBJ_PIN`/`BPF_OBJ_GET` 与跨进程 fd passing 增列 BPF-8（`[]`），其余条目待后续批次逐项处理。
+> **解冻与工程立项**：BPF 子系统完整化已重启并立项，施工编排见 [bpf-completion-project.md](./bpf-completion-project.md)（BPF-0..BPF-8）；用户已拍板 B-01 采用方案 A（Linux `bpf(2)` UAPI 对齐），BPF-0、BPF-1、BPF-2、BPF-3、BPF-4 已收口，B-01/B-04/B-05/B-09/B-10/B-11/B-12/B-13/B-14 关闭，B-15 基础语义已收口但仍为 `[~]`（helper 集按 prog type 在后续批次补全）；`BPF_OBJ_PIN`/`BPF_OBJ_GET` 与跨进程 fd passing 增列 BPF-8（`[]`），其余条目待后续批次逐项处理。
 
 ### 索引
 
@@ -106,11 +106,10 @@
   - 详情：实现见 [src/kernel/functions/debug/ebpf_verifier.rs](../../src/kernel/functions/debug/ebpf_verifier.rs) 的 `verify_cfg`/`merge_reg`/`collect_successors`/`verify_linear`；内联单测 50 例，宿主端到端回归见 `bpf_uapi_abi_test.rs::prog_load_verifier_cfg_ld64_and_atomic_contracts`。循环迭代预算仍归 B-11（BPF-4）。
 
 - **B-11 运行时无指令预算/循环上界**
-  - 描述：**未实现（DoS 防护）**。验证器只限制“回边指令条数”不超过 `BPF_MAX_PATH_DEPTH`，不是循环迭代次数；解释器 `while pc < max_pc` 没有 fuel/时间片，程序可用一个回边跑任意多轮。恶意或错误程序可长期占用 CPU。
-  - 方案：给 `BpfInterpreter::run` 增加指令预算（如 `BPF_MAX_EXEC_INSNS`），超限终止并返回错误；或验证器做真正的有界循环分析（限制迭代次数并证明）。补“单回边长循环被预算截断”的正/负测试。
-  - 状态：[~]
-  - 触发条件：当出现真实 BPF 用户态需求或安全审计要求时，先按「BPF 关闭顺序」决策 B-01（Linux ABI 对齐或私有 ABI），再评估本项；0.1 不实装、不宣称。
-  - 详情：`BpfInterpreter::run` 的 `while pc < max_pc` 无计数器；`count_backward_jump` 只对静态指令计数，不分析循环条件。
+  - 描述：**已关闭（BPF-4）**。解释器 `BpfInterpreter::run` / `run_with_budget` 对每条实际执行指令累计燃料，默认预算 `BPF_MAX_EXEC_INSNS = 1_000_000`；在尝试执行超出预算的下一条指令前返回 `BpfRunError::InstructionBudgetExceeded`（`max_insns == 0` 时任何程序都不执行）。同时运行期对跳转目标、寄存器编号、未知指令/helper 与伪 CALL 编码 fail-closed，直接执行未验证程序也不会越过预算或越界跳转。
+  - 方案：运行时 fuel 计数 + 显式预算测试入口；补单回边长循环截断、零预算与有限程序返回测试。
+  - 状态：[X]
+  - 详情：实现见 [src/kernel/privileged/debug/ebpf.rs](../../src/kernel/privileged/debug/ebpf.rs) 的 `BPF_MAX_EXEC_INSNS`/`BpfRunError`/`run_with_budget`/`jump_target`；内联单测 `interpreter_runs_and_enforces_instruction_budget`、`interpreter_rejects_invalid_helpers_and_clears_scratch`；决策记录 `DECISION-BPF-04`。
 
 - **B-12 `LD_IMM64` 与 ctx LD 校验混用**
   - 描述：**已关闭（BPF-3）**。`verify_ld` 已按 `op` 分路径处理：`LD_IMM64`（`LD|IMM|DW`）采用 `u64::from(imm as u32) | (u64::from(u32_from_i16(off)) << 32)` 建模为 64 位常量，不再套用 ctx ±4096 偏移检查；`LD_ABS/LD_IND` 在 BPF-4 前显式拒绝，未知 LD 操作码拒绝；ctx 访问边界只由 `verify_ldx`/`verify_store` 按访问宽度校验，且 ctx 写入被拒绝（只读）。
@@ -121,11 +120,10 @@
 ### 解释器与 Helper
 
 - **B-13 `LD_ABS/LD_IND` 包读取返回 0**
-  - 描述：**未实现**。解释器对 `LD_ABS_W` / `LD_IND_W` 直接 `regs[dst] = 0`；SocketFilter 无法读取 packet。其他宽度（B/H/DW）没有分支，dst 保持原值，语义不一致。
-  - 方案：按 `ctx.data` 做有界 packet 读取（检查 `offset + size <= data.len()`），支持 B/H/W/DW；越界返回 0 或错误；补 socket filter 读包测试。若暂不支持，verifier 应拒绝 ABS/IND，而不是运行时静默返回 0。
-  - 状态：[~]
-  - 触发条件：当出现真实 BPF 用户态需求或安全审计要求时，先按「BPF 关闭顺序」决策 B-01（Linux ABI 对齐或私有 ABI），再评估本项；0.1 不实装、不宣称。
-  - 详情：`exec_ld` 的 `LD|ABS|W` / `LD|IND|W` 分支注释“简化: 返回 0”；BPF-3 起 `verify_ld` 已对 `LD_ABS/LD_IND` 显式拒绝（`EINVAL`，不再静默返回 0），待 BPF-4 实现按 `ctx.data` 有界读取后再放开并有界测试。
+  - 描述：**已关闭（BPF-4）**。`LD_ABS`/`LD_IND` 仅允许 `SocketFilter`，支持 B/H/W/DW 宽度，按 `ctx.data` 做有界读取并按网络字节序（big-endian）转换；`LD_ABS` 要求 `dst=R0`/`src=0`/`off=0`，`LD_IND` 要求索引寄存器为已初始化标量且 `off=0`；越界返回 0；执行后 R1..R5 scratch 清零、R6..R9 保留，验证器同步将 R1..R5 标为未初始化。非 SocketFilter、错误 dst/src/off 或未知 LD 操作码均显式拒绝，不再静默返回 0。
+  - 方案：验证器 `verify_ld` 按 prog type 与编码校验；解释器 `exec_packet_ld` 有界读取并做运行时纵深校验；补正/负测试覆盖各宽度、越界、间接索引、prog type 与 scratch 规则。
+  - 状态：[X]
+  - 详情：实现见 [src/kernel/functions/debug/ebpf_verifier.rs](../../src/kernel/functions/debug/ebpf_verifier.rs) 的 `verify_ld` 与 [src/kernel/privileged/debug/ebpf.rs](../../src/kernel/privileged/debug/ebpf.rs) 的 `exec_packet_ld`；验证器单测 6 例（BPF-4 新增）、解释器单测 `interpreter_packet_loads_are_bounded_and_big_endian`、宿主回归 `prog_load_packet_ld_contracts`；决策记录 `DECISION-BPF-04`。
 
 - **B-14 `STX ATOMIC` 退化为普通 store**
   - 描述：**已关闭（BPF-3，验证器明确拒绝）**。`verify_store` 对 `(op & 0xe0) == opcode::ATOMIC` 的 STX 指令显式返回错误，禁止静默降级；解释器 `exec_st` 保留同判据纵深防线，直接执行未验证程序时也不把 ATOMIC 当普通 store 写入。`opcode::ATOMIC` 与 `exec_st` 无 XADD/CMPXCHG/FETCH_* 语义的边界已记录在 `DECISION-BPF-03`，后续若需并发原子语义另设计。
@@ -134,11 +132,11 @@
   - 详情：实现见 [src/kernel/functions/debug/ebpf_verifier.rs](../../src/kernel/functions/debug/ebpf_verifier.rs) 的 `verify_store` 与 `src/kernel/privileged/debug/ebpf.rs` 的 `exec_st`；决策记录 `DECISION-BPF-03`。
 
 - **B-15 helper 集与语义不完整**
-  - 描述：**部分实现/未实现**。只有 6 个 helper（`TRACE_PRINTK`、`KTIME_GET_NS`、`GET_SMP_PROCESSOR`、`MAP_LOOKUP/UPDATE/DELETE`），没有 `bpf_get_current_pid_tgid`、`bpf_get_current_comm`、`bpf_probe_read*`、`bpf_ringbuf_output`、`bpf_perf_event_output`、`bpf_tail_call` 等；`TRACE_PRINTK` 不格式化，只记 ftrace 并返回 r2；`KTIME_GET_NS` 返回 raw TSC/CVCT，不是纳秒；`CALL` 的 `imm` 一律当 helper id，没有 BPF-to-BPF call。
-  - 方案：先按 prog type 定义最小可用 helper 集，逐项实现并补签名/边界测试；`ktime_get_ns` 必须做频率换算；`trace_printk` 要么实现格式化，要么标注为“ftrace 标记”并改返回语义；`CALL` 用 `src_reg`/`imm` 区分 helper 与 pseudo call。
+  - 描述：**基础语义已收口（BPF-4），helper 集仍待按 prog type 补全**。现有 6 个 helper 中 `KTIME_GET_NS` 已改用系统 uptime 纳秒；`TRACE_PRINTK` 明确为 ftrace marker（校验格式串指针/长度上限，记录 `(fmt_len, arg1)` 元数据并返回 0，不声称格式化或返回伪写入字节数）；未知 helper 返回 `-EINVAL`。helper 调用后 R1..R5 scratch 在验证器与解释器均失效/清零；`CALL` 仅接受 dst=0/src=0/off=0 的 helper 编码，BPF-to-BPF 伪调用显式拒绝。仍缺 `bpf_get_current_pid_tgid`、`bpf_get_current_comm`、`bpf_probe_read*`、`bpf_ringbuf_output`、`bpf_perf_event_output`、`bpf_tail_call` 等按类型 helper。
+  - 方案：本轮先修正既有 helper 语义与 CALL 编码；后续 BPF-6 按 SocketFilter/Kprobe/Tracepoint 的最小可用集合逐项实现并补签名/边界测试；未支持 helper 继续 fail-closed。
   - 状态：[~]
-  - 触发条件：当出现真实 BPF 用户态需求或安全审计要求时，先按「BPF 关闭顺序」决策 B-01（Linux ABI 对齐或私有 ABI），再评估本项；0.1 不实装、不宣称。
-  - 详情：`BpfHelper::is_valid` 的 6 个 ID；`execute` 的 `TRACE_PRINTK` / `KTIME_GET_NS`；`exec_jmp` 的 `CALL` 直接 `insn.imm` 当 helper id。
+  - 触发条件：按 BPF-6 挂载/执行闭环确定的 prog type 消费面继续补齐。
+  - 详情：实现见 [src/kernel/privileged/debug/ebpf.rs](../../src/kernel/privileged/debug/ebpf.rs) 的 `BpfHelper::execute`/`exec_jmp`；验证器见 [src/kernel/functions/debug/ebpf_verifier.rs](../../src/kernel/functions/debug/ebpf_verifier.rs) 的 `verify_helper_call`；单测 `helper_ktime_and_trace_printk_marker_semantics`、`interpreter_rejects_invalid_helpers_and_clears_scratch`、`test_bpf4_helper_call_encoding_and_clobber`；决策记录 `DECISION-BPF-04`。
 
 ### 低优先级/可观测性
 

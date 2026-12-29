@@ -42,7 +42,8 @@
 - **BPF-4 运行时预算与解释器语义**
   - 描述：解释器增加指令预算与超限错误，防止单回边无限循环占满 CPU；补齐最小 packet 读取语义；helper 返回语义与时间单位按真实内核语义修正。
   - 方案：覆盖 B-11、B-13、B-15（基础部分）；运行时每条程序执行路径累计指令数超过 `BPF_MAX_EXEC_INSNS` 即终止并返回错误；`LD_ABS/IND` 按 `ctx.data` 有界读取，越界返回 0 或错误；`KTIME_GET_NS` 做频率换算，`TRACE_PRINTK` 明确是 ftrace 标记还是格式化实现；helper 签名与调用规则进验证器。
-  - 状态：[]
+  - 状态：[X]
+  - 详情：实现见 `src/kernel/privileged/debug/ebpf.rs` 与 `src/kernel/functions/debug/ebpf_verifier.rs`。① B-11：新增 `BPF_MAX_EXEC_INSNS = 1_000_000` 与 `BpfRunError`，`BpfInterpreter::run` 委托 `run_with_budget`；每条实际执行指令计 1 步，超限返回 `InstructionBudgetExceeded`（零预算不执行），运行期跳转/寄存器/未知指令/helper 均 fail-closed。② B-13：`LD_ABS/LD_IND` 仅允许 SocketFilter，支持 B/H/W/DW、`dst=R0`、`off=0`；`LD_ABS` 要求 `src=0`，`LD_IND` 要求索引为已初始化标量；按 `ctx.data` 有界读取并转网络字节序，越界返回 0；R1..R5 为 scratch（验证器标未初始化、解释器清零），R6..R9 保留。③ B-15 基础：`KTIME_GET_NS` 改用系统 uptime 纳秒；`TRACE_PRINTK` 明确为 ftrace marker，校验指针与 256 字节长度上限，记录 `(fmt_len, arg1)` 并返回 0（不返回伪字节数），越界/超长返回 `-EINVAL`；未知 helper 返回 `-EINVAL`；`CALL` 仅接受 dst=0/src=0/off=0 的 helper 编码并拒绝 BPF-to-BPF 伪调用，调用后 R1..R5 在验证器与解释器同步失效/清零。④ 测试：`ebpf_verifier.rs` 单测 56 例（新增 6 例 BPF-4 packet/helper CALL 规则）；priv 解释器单测 9 例（新增预算、packet 有界读取、helper 语义与 scratch 清零 4 例）；`bpf_uapi_abi_test.rs` 增至 10 例（新增 `prog_load_packet_ld_contracts`）；`bpf_verifier_types_shape_test.rs` 增至 5 例。决策记录见 `DECISION-BPF-04`。
 - **BPF-5 Map 语义完整化**
   - 描述：Per-CPU map 不再静默退化为共享 map；update flags 实现 `BPF_ANY`/`BPF_NOEXIST`/`BPF_EXIST`；`MAP_LOOKUP_ELEM` 指针语义按 ABI 决策落位，不能把状态码冒充指针。
   - 方案：覆盖 B-06、B-07、B-08，配额上限复用 BPF-2 的 B-09；选 Linux ABI 时按 Linux 语义实现 Per-CPU 存储与 map value 指针/生命周期规则（或明确拒绝未支持的 map 类型），选私有 ABI 时显式拒绝 PerCpu* 或在文档声明其退化边界并加测试。
@@ -120,7 +121,8 @@
 - **BPF-4：运行时预算与解释器（B-11、B-13、B-15 基础）**
   - 描述：解释器加 fuel/指令预算；`LD_ABS/LD_IND` 做有界 packet 读取；helper 时间/返回语义修正并补按类型签名。
   - 方案：`BpfInterpreter::run` 累计指令计数，超限返回错误；`BpfCtx` 提供 packet 数据/长度边界；`KTIME_GET_NS` 使用纳秒时钟换算；`TRACE_PRINTK` 明确返回与日志语义；补长循环、越界包读、helper 指针边界测试。
-  - 状态：[]
+  - 状态：[X]
+  - 详情：`BPF_MAX_EXEC_INSNS` 运行时预算与 `BpfRunError`、SocketFilter `LD_ABS/IND` 有界大端读取（越界返回 0、R1..R5 scratch）、`KTIME_GET_NS` 系统 uptime 纳秒、`TRACE_PRINTK` ftrace marker 返回 0、helper CALL 编码限制与 R1..R5 失效规则均已落地；7 个验证器新/改测试、4 个解释器新测试、host 1 个新测试与 1 个形状锁覆盖，`DECISION-BPF-04` 记录契约。
 - **BPF-5：Map 语义（B-06、B-07、B-08）**
   - 描述：Per-CPU map 实现或显式拒绝；update flags 条件更新；map value 指针语义按最终 ABI 落位并覆盖失效规则。
   - 方案：Linux 路线下实现 Per-CPU 存储槽与合法指针生命周期（验证器跟踪 map 元数据、update/delete/free 失效），私有路线下在 create/入口拒绝未支持类型并在文档写明；`BPF_NOEXIST`/`BPF_EXIST`/`BPF_ANY` 正负测试到齐。
@@ -151,6 +153,10 @@
 - **DECISION-BPF-03：BPF-3 过渡期 fail-closed 边界（`STX ATOMIC` 与 `LD_ABS/LD_IND`）**
   - 描述：解释器尚未实现原子操作与 packet 读取，BPF-3 在验证器统一拒绝 `STX | ATOMIC` 与 `LD_ABS/LD_IND`，并拒绝未知 LD 操作码；`STX ATOMIC` 同时在解释器 `exec_st` 保留纵深拒绝，不静默退化为普通 store。ctx 写入同样在验证器拒绝（上下文数据只读）。待 BPF-4 补齐有界 packet 读取与预算语义后再放开 `LD_ABS/LD_IND`；原子语义若后续需要，需单独设计并补原子性测试。
   - 方案：判定集中在 `src/kernel/functions/debug/ebpf_verifier.rs` 的 `verify_ld`/`verify_store`，解释器防线在 `src/kernel/privileged/debug/ebpf.rs` 的 `exec_st`；回归锁覆盖验证器拒绝与 `BPF_PROG_LOAD` 端到端 `EINVAL`，高位 `LD_IMM64` 正例保持可加载。
+  - 状态：[X]
+- **DECISION-BPF-04：BPF-4 运行时预算、packet LD 与 helper 契约**
+  - 描述：运行时采用每程序执行的指令 fuel 预算 `BPF_MAX_EXEC_INSNS = 1_000_000`，超限返回 `BpfRunError::InstructionBudgetExceeded`，不依赖验证器证明循环上界。`LD_ABS/LD_IND` 仅允许 SocketFilter，按 Linux legacy packet access 契约：`dst=R0`、`off=0`、`LD_ABS` `src=0`、`LD_IND` 索引为已初始化标量；支持 B/H/W/DW，按 `ctx.data` 有界读取并以网络字节序转 u64，越界返回 0；R1..R5 scratch 在验证器标未初始化并在解释器清零，R6..R9 保留。`KTIME_GET_NS` 返回系统 monotonic uptime 纳秒。`TRACE_PRINTK` 明确为 ftrace marker：校验格式串指针与 256 字节上限，记录 `(fmt_len, arg1)`，成功返回 0，越界/超长返回 `-EINVAL`；未知 helper 同样 `-EINVAL`。`CALL` 仅支持标准 helper 编码（dst=0/src=0/off=0），BPF-to-BPF 伪调用显式拒绝。
+  - 方案：实现落在 `src/kernel/privileged/debug/ebpf.rs` 与 `src/kernel/functions/debug/ebpf_verifier.rs`；验证器单测、解释器单测、`bpf_uapi_abi_test.rs` 与 `bpf_verifier_types_shape_test.rs` 形状锁锁定上述边界；后续 BPF-6 在挂载/执行闭环中按 prog type 扩展 helper。
   - 状态：[X]
 
 ### 验收门槛

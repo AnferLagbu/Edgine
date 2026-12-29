@@ -108,3 +108,44 @@ fn helper_args_do_not_bypass_arg_bytes() {
         "map update 的 value 必须经 arg_bytes",
     );
 }
+
+#[test]
+fn bpf4_runtime_budget_packet_load_and_helper_contracts() {
+    let priv_src = code_only(&read_src("src/kernel/privileged/debug/ebpf.rs"));
+    assert_contains(&priv_src, "BPF_MAX_EXEC_INSNS", "运行时必须有指令预算常量");
+    assert_contains(
+        &priv_src,
+        "pub fn run_with_budget",
+        "解释器必须支持显式预算",
+    );
+    assert_contains(&priv_src, "InstructionBudgetExceeded", "超预算必须返回错误");
+    assert_contains(&priv_src, "fn exec_packet_ld", "packet 读取必须走有界路径");
+    assert_contains(&priv_src, "u64::from_be_bytes", "packet 读取按网络字节序");
+    assert_contains(
+        &priv_src,
+        "get_uptime_ns",
+        "KTIME_GET_NS 使用系统 uptime 纳秒",
+    );
+    assert_contains(
+        &priv_src,
+        "BPF_TRACE_PRINTK_MAX_FMT_SIZE",
+        "TRACE_PRINTK marker 长度必须有上限",
+    );
+
+    let ver_src = code_only(&read_src("src/kernel/functions/debug/ebpf_verifier.rs"));
+    assert_contains(
+        &ver_src,
+        "packet load only allowed for SocketFilter",
+        "LD_ABS/LD_IND 仅允许 SocketFilter",
+    );
+    assert_contains(
+        &ver_src,
+        "LD_IND requires scalar index",
+        "LD_IND 索引必须是已初始化标量",
+    );
+    assert_contains(
+        &ver_src,
+        "unsupported helper CALL encoding",
+        "helper CALL 非标准编码必须拒绝",
+    );
+}

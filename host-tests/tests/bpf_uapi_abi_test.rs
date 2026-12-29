@@ -554,11 +554,70 @@ fn prog_load_verifier_cfg_ld64_and_atomic_contracts() {
     let atomic_attr = prog_load_attr(abi::BPF_PROG_TYPE_SOCKET_FILTER, &atomic, license);
     assert_eq!(syscall(abi::BPF_PROG_LOAD, &atomic_attr), -22);
 
-    // B-13 过渡边界: BPF-4 实现前 LD_ABS 必须显式拒绝, 不可静默返回 0.
+    // B-13 / BPF-4: SocketFilter 的 LD_ABS 已实现有界 packet 读取, 可加载并分配 fd.
     let ld_abs = vec![
         BpfInsn::new(opcode::LD | opcode::ABS | opcode::W, 0, 0, 0, 0),
         BpfInsn::new(opcode::JMP | opcode::EXIT, 0, 0, 0, 0),
     ];
     let ld_abs_attr = prog_load_attr(abi::BPF_PROG_TYPE_SOCKET_FILTER, &ld_abs, license);
-    assert_eq!(syscall(abi::BPF_PROG_LOAD, &ld_abs_attr), -22);
+    let ld_abs_fd = syscall(abi::BPF_PROG_LOAD, &ld_abs_attr);
+    assert!(
+        (3..=64).contains(&ld_abs_fd),
+        "SocketFilter LD_ABS 应通过验证, got {ld_abs_fd}"
+    );
+    assert_eq!(
+        close_syscall(i32::try_from(ld_abs_fd).expect("ld_abs fd")),
+        Ok(0)
+    );
+}
+
+#[test]
+fn prog_load_packet_ld_contracts() {
+    let _guard = GLOBAL.lock().expect("全局测试锁");
+    init_bpf_once();
+    let _proc = TestProc::new("bpf-packet-ld");
+    let license = b"GPL\0";
+
+    // LD_ABS 仅允许 SocketFilter: Kprobe 必须拒绝.
+    let ld_abs = vec![
+        BpfInsn::new(opcode::LD | opcode::ABS | opcode::W, 0, 0, 0, 0),
+        BpfInsn::new(opcode::JMP | opcode::EXIT, 0, 0, 0, 0),
+    ];
+    let kprobe_attr = prog_load_attr(abi::BPF_PROG_TYPE_KPROBE, &ld_abs, license);
+    assert_eq!(syscall(abi::BPF_PROG_LOAD, &kprobe_attr), -22);
+
+    // dst 必须为 R0, LD_ABS src 必须为 0.
+    let bad_dst = vec![
+        BpfInsn::new(opcode::LD | opcode::ABS | opcode::W, 1, 0, 0, 0),
+        BpfInsn::new(opcode::JMP | opcode::EXIT, 0, 0, 0, 0),
+    ];
+    let bad_dst_attr = prog_load_attr(abi::BPF_PROG_TYPE_SOCKET_FILTER, &bad_dst, license);
+    assert_eq!(syscall(abi::BPF_PROG_LOAD, &bad_dst_attr), -22);
+    let bad_src = vec![
+        BpfInsn::new(opcode::LD | opcode::ABS | opcode::W, 0, 1, 0, 0),
+        BpfInsn::new(opcode::JMP | opcode::EXIT, 0, 0, 0, 0),
+    ];
+    let bad_src_attr = prog_load_attr(abi::BPF_PROG_TYPE_SOCKET_FILTER, &bad_src, license);
+    assert_eq!(syscall(abi::BPF_PROG_LOAD, &bad_src_attr), -22);
+
+    // LD_IND 标量索引合法, 指针索引拒绝.
+    let ld_ind = vec![
+        BpfInsn::new(opcode::ALU64 | opcode::MOV, 2, 0, 0, 1),
+        BpfInsn::new(opcode::LD | opcode::IND | opcode::H, 0, 2, 0, 2),
+        BpfInsn::new(opcode::JMP | opcode::EXIT, 0, 0, 0, 0),
+    ];
+    let ind_attr = prog_load_attr(abi::BPF_PROG_TYPE_SOCKET_FILTER, &ld_ind, license);
+    let fd = syscall(abi::BPF_PROG_LOAD, &ind_attr);
+    assert!(
+        (3..=64).contains(&fd),
+        "LD_IND 标量索引应加载成功, got {fd}"
+    );
+    assert_eq!(close_syscall(i32::try_from(fd).expect("ld_ind fd")), Ok(0));
+
+    let ind_ptr = vec![
+        BpfInsn::new(opcode::LD | opcode::IND | opcode::H, 0, 1, 0, 0),
+        BpfInsn::new(opcode::JMP | opcode::EXIT, 0, 0, 0, 0),
+    ];
+    let ind_ptr_attr = prog_load_attr(abi::BPF_PROG_TYPE_SOCKET_FILTER, &ind_ptr, license);
+    assert_eq!(syscall(abi::BPF_PROG_LOAD, &ind_ptr_attr), -22);
 }

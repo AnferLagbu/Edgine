@@ -67,6 +67,13 @@ pub const BPF_MAX_MAP_BYTES: usize = 4 * 1024 * 1024;
 const BPF_MAP_ENTRY_OVERHEAD_BYTES: usize = 32;
 /// 最大验证路径深度
 pub const BPF_MAX_PATH_DEPTH: u32 = 64;
+/// 单次解释执行允许的最大指令步数 (运行时 fuel 预算).
+///
+/// 验证器只做静态有界性检查; 回边、循环与 helper 调用仍需运行时硬预算,
+/// 超过该值立即返回 [`BpfRunError::InstructionBudgetExceeded`]。
+pub const BPF_MAX_EXEC_INSNS: u32 = 1_000_000;
+/// `bpf_trace_printk` marker 允许的最大格式串字节数.
+const BPF_TRACE_PRINTK_MAX_FMT_SIZE: usize = 256;
 /// 最大栈深度 (字节)
 pub const BPF_STACK_SIZE: usize = 512;
 /// eBPF 寄存器数量
@@ -793,7 +800,14 @@ impl BpfHelper {
     /// - `args.r1`-`args.r3`: eBPF 寄存器值
     /// - `args.maps`: Map FD → `Arc<BpfMap>` 映射
     ///
-    /// 返回: R0 的值
+    /// 返回: R0 的值.
+    ///
+    /// # 语义
+    /// - `KTIME_GET_NS`: 返回系统单调 uptime 纳秒数.
+    /// - `TRACE_PRINTK`: 仅作为 ftrace 标记记录 `(fmt_len, arg1)` 元数据, 不解析
+    ///   或格式化格式串; 成功返回 `0` (不返回写入字节数伪值), 指针越界或长度超过
+    ///   `BPF_TRACE_PRINTK_MAX_FMT_SIZE` 返回 `-EINVAL`.
+    /// - 未知 helper ID fail-closed, 返回 `-EINVAL`.
     #[must_use]
     pub fn execute(args: &BpfHelperArgs<'_>) -> u64 {
         let BpfHelperArgs {
@@ -805,34 +819,25 @@ impl BpfHelper {
             ..
         } = *args;
         match id {
-            helper_id::KTIME_GET_NS => {
-                // 返回纳秒级时间戳 (使用 TSC 近似)
-                #[cfg(target_arch = "x86_64")]
-                {
-                    // SAFETY: rdtsc 是用户态安全指令, 无副作用
-
-                    unsafe { core::arch::x86_64::_rdtsc() }
-                }
-                #[cfg(target_arch = "aarch64")]
-                {
-                    let cnt: u64;
-                    // SAFETY: cntvct_el0 是 EL0 可读的虚拟计数器, 无副作用
-                    unsafe { core::arch::asm!("mrs {}, cntvct_el0", out(reg) cnt) };
-                    cnt
-                }
-            }
+            helper_id::KTIME_GET_NS => crate::privileged::timer::get_uptime_ns(),
             helper_id::GET_SMP_PROCESSOR => u64::from(crate::privileged::smp::current_cpu_index()),
             helper_id::TRACE_PRINTK => {
-                // r1 = fmt 指针, r2 = fmt 长度, r3 = arg1
-                // 简化: 仅记录到 ftrace
+                // r1 = fmt 指针, r2 = fmt 长度, r3 = arg1.
+                let Ok(len) = usize::try_from(r2) else {
+                    return (-(22i64)).cast_unsigned();
+                };
+                if len > BPF_TRACE_PRINTK_MAX_FMT_SIZE || arg_bytes(args, r1, len).is_none() {
+                    return (-(22i64)).cast_unsigned();
+                }
+                // 只记录 marker 元数据 (长度 + 第一个参数), 不声称已格式化输出.
                 crate::privileged::debug::ftrace::record_named(
                     crate::privileged::debug::ftrace::fnv1a_32(b"bpf_trace"),
+                    r2,
                     r3,
                     0,
                     0,
-                    0,
                 );
-                r2 // 返回写入字节数
+                0
             }
             helper_id::MAP_LOOKUP_ELEM => {
                 // r1 = map_fd, r2 = key_ptr
@@ -883,7 +888,7 @@ impl BpfHelper {
                     }
                 })
             }
-            _ => 0,
+            _ => (-(22i64)).cast_unsigned(),
         }
     }
 }
@@ -894,20 +899,61 @@ impl BpfHelper {
 
 /// eBPF 解释器执行上下文
 pub struct BpfCtx<'a> {
-    /// 输入数据 (如 socket buffer / tracepoint 数据)
+    /// 输入数据 (`SocketFilter` 报文数据; 切片长度即 packet 边界)
     pub data: &'a [u8],
     /// Map FD → `Arc<BpfMap>` 映射
     pub maps: &'a BTreeMap<u32, Arc<BpfMap>>,
+}
+
+/// 解释执行错误
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BpfRunError {
+    /// 执行指令数超过 [`BPF_MAX_EXEC_INSNS`] 或调用方给定预算.
+    InstructionBudgetExceeded,
+    /// 未经验证直接执行时遇到非法寄存器编号.
+    InvalidRegister,
+    /// 非法/运行期不支持的指令形态 (如错配的 LD/IND 编码).
+    UnsupportedInstruction,
+    /// 跳转目标越界.
+    InvalidJump,
+    /// helper ID 非法或使用了不支持的伪 CALL 编码.
+    InvalidHelper,
+    /// 程序为空、缺少 EXIT 或直接执行越过末尾.
+    InvalidProgram,
 }
 
 /// eBPF 解释器
 pub struct BpfInterpreter;
 
 impl BpfInterpreter {
-    /// 执行 BPF 程序
+    /// 执行 BPF 程序, 使用默认指令预算 [`BPF_MAX_EXEC_INSNS`].
     ///
-    /// 返回: R0 的值 (程序返回值)
-    pub fn run(prog: &BpfProg, ctx: &BpfCtx) -> u64 {
+    /// # Errors
+    ///
+    /// 见 [`BpfRunError`]. 超预算或遇到非法/不支持指令时 fail-closed, 不返回部分结果.
+    pub fn run(prog: &BpfProg, ctx: &BpfCtx) -> Result<u64, BpfRunError> {
+        Self::run_with_budget(prog, ctx, BPF_MAX_EXEC_INSNS)
+    }
+
+    /// 以显式指令预算执行 BPF 程序.
+    ///
+    /// 每条实际执行的指令消耗 1 步; 第 `max_insns + 1` 条指令之前即返回
+    /// [`BpfRunError::InstructionBudgetExceeded`], 因此 `max_insns == 0` 时
+    /// 任何程序都不会被执行.
+    ///
+    /// # Errors
+    ///
+    /// 见 [`BpfRunError`].
+    pub fn run_with_budget(
+        prog: &BpfProg,
+        ctx: &BpfCtx,
+        max_insns: u32,
+    ) -> Result<u64, BpfRunError> {
+        let insns = &prog.insns;
+        if insns.is_empty() {
+            return Err(BpfRunError::InvalidProgram);
+        }
+
         let mut regs = [0u64; BPF_REG_NUM];
         let mut stack = [0u8; BPF_STACK_SIZE];
 
@@ -917,40 +963,47 @@ impl BpfInterpreter {
         regs[reg::R10] = stack.as_mut_ptr() as u64 + BPF_STACK_SIZE as u64;
 
         let mut pc: usize = 0;
-        let max_pc = prog.insn_cnt as usize;
+        let max_pc = insns.len();
+        let mut executed: u32 = 0;
 
-        while pc < max_pc {
-            let insn = &prog.insns[pc];
-            let class = insn.class();
+        loop {
+            if executed >= max_insns {
+                return Err(BpfRunError::InstructionBudgetExceeded);
+            }
+            if pc >= max_pc {
+                return Err(BpfRunError::InvalidProgram);
+            }
+            let insn = insns[pc];
+            if usize::from(insn.dst()) >= BPF_REG_NUM || usize::from(insn.src()) >= BPF_REG_NUM {
+                return Err(BpfRunError::InvalidRegister);
+            }
+            executed += 1;
 
-            match class {
+            match insn.class() {
                 opcode::ALU | opcode::ALU64 => {
-                    Self::exec_alu(*insn, &mut regs);
+                    Self::exec_alu(insn, &mut regs);
                     pc += 1;
                 }
                 opcode::LD | opcode::LDX => {
-                    Self::exec_ld(insn, &mut regs);
+                    Self::exec_ld(insn, &mut regs, prog.prog_type, ctx.data)?;
                     pc += 1;
                 }
                 opcode::ST | opcode::STX => {
-                    Self::exec_st(insn, &mut regs);
+                    Self::exec_st(&insn, &mut regs);
                     pc += 1;
                 }
                 opcode::JMP | opcode::JMP32 => {
-                    if let Some(next) = Self::exec_jmp(*insn, &mut regs, pc, ctx.maps, ctx.data) {
+                    if let Some(next) =
+                        Self::exec_jmp(insn, &mut regs, pc, max_pc, ctx.maps, ctx.data)?
+                    {
                         pc = next;
                     } else {
-                        break; // EXIT
+                        return Ok(regs[reg::R0]);
                     }
                 }
-                _ => {
-                    // 未知指令类: 终止
-                    break;
-                }
+                _ => return Err(BpfRunError::UnsupportedInstruction),
             }
         }
-
-        regs[reg::R0]
     }
 
     fn exec_alu(insn: BpfInsn, regs: &mut [u64; BPF_REG_NUM]) {
@@ -1021,55 +1074,121 @@ impl BpfInterpreter {
         }
     }
 
-    fn exec_ld(insn: &BpfInsn, regs: &mut [u64; BPF_REG_NUM]) {
-        let dst = insn.dst() as usize;
+    fn exec_ld(
+        insn: BpfInsn,
+        regs: &mut [u64; BPF_REG_NUM],
+        prog_type: BpfProgType,
+        ctx_data: &[u8],
+    ) -> Result<(), BpfRunError> {
+        let dst = usize::from(insn.dst());
         let op = insn.op;
 
-        if op == opcode::LD | opcode::IMM | opcode::DW {
+        if op == (opcode::LD | opcode::IMM | opcode::DW) {
             // 64-bit immediate load (2 条指令)
             regs[dst] = u64::from(insn.imm.cast_unsigned())
                 | (u64::from(crate::privileged::glue::u32_from_i16(insn.off)) << 32);
-        } else if op == opcode::LD | opcode::ABS | opcode::W {
-            // LD_ABS_W: 从 packet 偏移 insn.imm 加载 32-bit
-            // 简化: 返回 0
-            regs[dst] = 0;
-        } else if op == opcode::LD | opcode::IND | opcode::W {
-            // LD_IND_W: 从 packet 偏移 R4 + insn.off 加载
-            regs[dst] = 0;
-        } else if op == opcode::LDX | opcode::MEM | opcode::W {
-            // LDX_MEM_W: 从 *(u32*)(src + off) 加载
-            let src = insn.src() as usize;
-            let addr = regs[src].wrapping_add(i64::from(insn.off).cast_unsigned());
-            let ptr = addr as *const u32;
-            if !ptr.is_null() {
-                // SAFETY: 验证器保证 addr 指向有效内存 (MapValue/Stack/Ctx)
-                regs[dst] = u64::from(unsafe { core::ptr::read_unaligned(ptr) });
-            }
-        } else if op == opcode::LDX | opcode::MEM | opcode::H {
-            let src = insn.src() as usize;
-            let addr = regs[src].wrapping_add(i64::from(insn.off).cast_unsigned());
-            let ptr = addr as *const u16;
-            if !ptr.is_null() {
-                // SAFETY: 同 LDX_MEM_W
-                regs[dst] = u64::from(unsafe { core::ptr::read_unaligned(ptr) });
-            }
-        } else if op == opcode::LDX | opcode::MEM | opcode::B {
-            let src = insn.src() as usize;
-            let addr = regs[src].wrapping_add(i64::from(insn.off).cast_unsigned());
-            let ptr = addr as *const u8;
-            if !ptr.is_null() {
-                // SAFETY: 同 LDX_MEM_W
-                regs[dst] = u64::from(unsafe { core::ptr::read_unaligned(ptr) });
-            }
-        } else if op == opcode::LDX | opcode::MEM | opcode::DW {
-            let src = insn.src() as usize;
-            let addr = regs[src].wrapping_add(i64::from(insn.off).cast_unsigned());
-            let ptr = addr as *const u64;
-            if !ptr.is_null() {
-                // SAFETY: 同 LDX_MEM_W
-                regs[dst] = unsafe { core::ptr::read_unaligned(ptr) };
-            }
+            return Ok(());
         }
+
+        let mode = op & 0xe0;
+        if mode == opcode::ABS || mode == opcode::IND {
+            return Self::exec_packet_ld(insn, regs, prog_type, ctx_data);
+        }
+
+        if insn.class() == opcode::LDX && mode == opcode::MEM {
+            let src = usize::from(insn.src());
+            let addr = regs[src].wrapping_add(i64::from(insn.off).cast_unsigned());
+            match op & 0x18 {
+                opcode::W => {
+                    // LDX_MEM_W: 从 *(u32*)(src + off) 加载
+                    let ptr = addr as *const u32;
+                    if !ptr.is_null() {
+                        // SAFETY: 验证器保证 addr 指向有效内存 (MapValue/Stack/Ctx)
+                        regs[dst] = u64::from(unsafe { core::ptr::read_unaligned(ptr) });
+                    }
+                }
+                opcode::H => {
+                    let ptr = addr as *const u16;
+                    if !ptr.is_null() {
+                        // SAFETY: 同 LDX_MEM_W
+                        regs[dst] = u64::from(unsafe { core::ptr::read_unaligned(ptr) });
+                    }
+                }
+                opcode::B => {
+                    let ptr = addr as *const u8;
+                    if !ptr.is_null() {
+                        // SAFETY: 同 LDX_MEM_W
+                        regs[dst] = u64::from(unsafe { core::ptr::read_unaligned(ptr) });
+                    }
+                }
+                opcode::DW => {
+                    let ptr = addr as *const u64;
+                    if !ptr.is_null() {
+                        // SAFETY: 同 LDX_MEM_W
+                        regs[dst] = unsafe { core::ptr::read_unaligned(ptr) };
+                    }
+                }
+                _ => return Err(BpfRunError::UnsupportedInstruction),
+            }
+            return Ok(());
+        }
+
+        Err(BpfRunError::UnsupportedInstruction)
+    }
+
+    /// 有界 packet 读取: `LD_ABS` 使用 `imm` 偏移, `LD_IND` 使用
+    /// `src` 寄存器标量值 + `imm` 偏移; 仅 `SocketFilter` 允许, 越界返回 0.
+    ///
+    /// 与 Linux legacy packet access 对齐: 结果写入 R0, R1..R5 视为 scratch
+    /// 清零, R6..R9 保留; 读取按网络字节序 (big-endian) 转成 u64.
+    fn exec_packet_ld(
+        insn: BpfInsn,
+        regs: &mut [u64; BPF_REG_NUM],
+        prog_type: BpfProgType,
+        ctx_data: &[u8],
+    ) -> Result<(), BpfRunError> {
+        if prog_type != BpfProgType::SocketFilter || insn.dst() != 0 || insn.off != 0 {
+            return Err(BpfRunError::UnsupportedInstruction);
+        }
+        let size = match insn.op & 0x18 {
+            opcode::B => 1usize,
+            opcode::H => 2,
+            opcode::W => 4,
+            opcode::DW => 8,
+            _ => return Err(BpfRunError::UnsupportedInstruction),
+        };
+        let offset = match insn.op & 0xe0 {
+            opcode::ABS => {
+                if insn.src() != 0 {
+                    return Err(BpfRunError::UnsupportedInstruction);
+                }
+                Some(i64::from(insn.imm))
+            }
+            opcode::IND => {
+                let src = usize::from(insn.src());
+                i64::try_from(regs[src])
+                    .ok()
+                    .and_then(|idx| idx.checked_add(i64::from(insn.imm)))
+            }
+            _ => return Err(BpfRunError::UnsupportedInstruction),
+        };
+
+        let value = offset
+            .and_then(|off| {
+                let start = usize::try_from(off).ok()?;
+                let end = start.checked_add(size)?;
+                let bytes = ctx_data.get(start..end)?;
+                let mut buf = [0u8; 8];
+                buf[8 - size..].copy_from_slice(bytes);
+                Some(u64::from_be_bytes(buf))
+            })
+            .unwrap_or(0);
+
+        regs[reg::R0] = value;
+        for slot in &mut regs[1..=5] {
+            *slot = 0;
+        }
+        Ok(())
     }
 
     fn exec_st(insn: &BpfInsn, regs: &mut [u64; BPF_REG_NUM]) {
@@ -1185,21 +1304,28 @@ impl BpfInterpreter {
         insn: BpfInsn,
         regs: &mut [u64; BPF_REG_NUM],
         pc: usize,
+        max_pc: usize,
         maps: &BTreeMap<u32, Arc<BpfMap>>,
         ctx_data: &[u8],
-    ) -> Option<usize> {
-        let dst = insn.dst() as usize;
-        let src = insn.src() as usize;
+    ) -> Result<Option<usize>, BpfRunError> {
+        let dst = usize::from(insn.dst());
+        let src = usize::from(insn.src());
         let op_low = insn.op & 0xf0;
         let is_32 = insn.class() == opcode::JMP32;
 
         match op_low {
-            opcode::JA => Some(crate::privileged::glue::usize_from_i64(
-                crate::privileged::glue::i64_from_usize(pc) + 1 + i64::from(insn.off),
-            )),
-            opcode::EXIT => None,
+            opcode::JA => Self::jump_target(pc, insn, max_pc).map(Some),
+            opcode::EXIT => Ok(None),
             opcode::CALL => {
+                // helper CALL 编码: dst=0, src=0, off=0, imm=helper_id.
+                // BPF-to-BPF 伪调用 (src=1) 未支持, fail-closed.
+                if insn.dst() != 0 || insn.src() != 0 || insn.off != 0 {
+                    return Err(BpfRunError::InvalidHelper);
+                }
                 let helper_id = insn.imm.cast_unsigned();
+                if !BpfHelper::is_valid(helper_id) {
+                    return Err(BpfRunError::InvalidHelper);
+                }
                 let stack_base = regs[reg::R10]
                     .saturating_sub(u64::try_from(BPF_STACK_SIZE).unwrap_or(u64::MAX));
                 regs[reg::R0] = BpfHelper::execute(&BpfHelperArgs {
@@ -1212,7 +1338,11 @@ impl BpfInterpreter {
                     stack_top: regs[reg::R10],
                     ctx_data,
                 });
-                Some(pc + 1)
+                // helper 调用后 R1..R5 为 scratch, 清零避免未验证程序读取残留值.
+                for slot in &mut regs[1..=5] {
+                    *slot = 0;
+                }
+                Ok(Some(pc + 1))
             }
             _ => {
                 // 条件跳转
@@ -1232,14 +1362,25 @@ impl BpfInterpreter {
                     Self::eval_cond64(op_low, dst_val, src_val)
                 };
                 if taken {
-                    Some(crate::privileged::glue::usize_from_i64(
-                        crate::privileged::glue::i64_from_usize(pc) + 1 + i64::from(insn.off),
-                    ))
+                    Self::jump_target(pc, insn, max_pc).map(Some)
                 } else {
-                    Some(pc + 1)
+                    Ok(Some(pc + 1))
                 }
             }
         }
+    }
+
+    /// 计算并校验运行期跳转目标; 越界 fail-closed.
+    fn jump_target(pc: usize, insn: BpfInsn, max_pc: usize) -> Result<usize, BpfRunError> {
+        let target = crate::privileged::glue::i64_from_usize(pc) + 1 + i64::from(insn.off);
+        if target < 0 {
+            return Err(BpfRunError::InvalidJump);
+        }
+        let target = crate::privileged::glue::usize_from_i64(target);
+        if target >= max_pc {
+            return Err(BpfRunError::InvalidJump);
+        }
+        Ok(target)
     }
 
     fn eval_cond64(op: u8, dst: u64, src: u64) -> bool {
@@ -1472,6 +1613,270 @@ mod tests {
         assert_eq!(lookup_with_key_ptr(base + 505, base), u64::MAX);
         // 完全在栈外的伪造指针同样拒绝.
         assert_eq!(lookup_with_key_ptr(0xdead_beef, base), u64::MAX);
+    }
+
+    #[test]
+    fn interpreter_runs_and_enforces_instruction_budget() {
+        let maps = BTreeMap::new();
+        let ctx = BpfCtx {
+            data: &[],
+            maps: &maps,
+        };
+        let prog = BpfProg::new(
+            BpfProgType::SocketFilter,
+            vec![
+                BpfInsn::new(opcode::ALU64 | opcode::MOV, 0, 0, 0, 7),
+                BpfInsn::new(opcode::JMP | opcode::EXIT, 0, 0, 0, 0),
+            ],
+        );
+        assert_eq!(BpfInterpreter::run(&prog, &ctx), Ok(7));
+        assert_eq!(BPF_MAX_EXEC_INSNS, 1_000_000);
+
+        let loop_prog = BpfProg::new(
+            BpfProgType::SocketFilter,
+            vec![
+                BpfInsn::new(opcode::JMP | opcode::JA, 0, 0, -1, 0),
+                BpfInsn::new(opcode::JMP | opcode::EXIT, 0, 0, 0, 0),
+            ],
+        );
+        assert_eq!(
+            BpfInterpreter::run_with_budget(&loop_prog, &ctx, 4),
+            Err(BpfRunError::InstructionBudgetExceeded)
+        );
+        assert_eq!(
+            BpfInterpreter::run_with_budget(&prog, &ctx, 0),
+            Err(BpfRunError::InstructionBudgetExceeded)
+        );
+    }
+
+    #[test]
+    fn interpreter_packet_loads_are_bounded_and_big_endian() {
+        let maps = BTreeMap::new();
+        let packet = [
+            0xde, 0xad, 0xbe, 0xef, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09,
+        ];
+        let ctx = BpfCtx {
+            data: &packet,
+            maps: &maps,
+        };
+
+        let abs_w = BpfProg::new(
+            BpfProgType::SocketFilter,
+            vec![
+                BpfInsn::new(opcode::LD | opcode::ABS | opcode::W, 0, 0, 0, 1),
+                BpfInsn::new(opcode::JMP | opcode::EXIT, 0, 0, 0, 0),
+            ],
+        );
+        assert_eq!(
+            BpfInterpreter::run(&abs_w, &ctx),
+            Ok(0xadbe_ef01u64),
+            "LD_ABS_W 按网络字节序读取"
+        );
+
+        let abs_dw = BpfProg::new(
+            BpfProgType::SocketFilter,
+            vec![
+                BpfInsn::new(opcode::LD | opcode::ABS | opcode::DW, 0, 0, 0, 1),
+                BpfInsn::new(opcode::JMP | opcode::EXIT, 0, 0, 0, 0),
+            ],
+        );
+        assert_eq!(
+            BpfInterpreter::run(&abs_dw, &ctx),
+            Ok(0xadbe_ef01_0203_0405u64)
+        );
+
+        let abs_oob = BpfProg::new(
+            BpfProgType::SocketFilter,
+            vec![
+                BpfInsn::new(opcode::LD | opcode::ABS | opcode::W, 0, 0, 0, 10),
+                BpfInsn::new(opcode::JMP | opcode::EXIT, 0, 0, 0, 0),
+            ],
+        );
+        assert_eq!(BpfInterpreter::run(&abs_oob, &ctx), Ok(0));
+
+        let ind_h = BpfProg::new(
+            BpfProgType::SocketFilter,
+            vec![
+                BpfInsn::new(opcode::ALU64 | opcode::MOV, 2, 0, 0, 2),
+                BpfInsn::new(opcode::LD | opcode::IND | opcode::H, 0, 2, 0, 1),
+                BpfInsn::new(opcode::JMP | opcode::EXIT, 0, 0, 0, 0),
+            ],
+        );
+        assert_eq!(BpfInterpreter::run(&ind_h, &ctx), Ok(0xef01));
+
+        let kprobe_abs = BpfProg::new(
+            BpfProgType::Kprobe,
+            vec![
+                BpfInsn::new(opcode::LD | opcode::ABS | opcode::W, 0, 0, 0, 0),
+                BpfInsn::new(opcode::JMP | opcode::EXIT, 0, 0, 0, 0),
+            ],
+        );
+        assert_eq!(
+            BpfInterpreter::run(&kprobe_abs, &ctx),
+            Err(BpfRunError::UnsupportedInstruction)
+        );
+
+        let bad_dst = BpfProg::new(
+            BpfProgType::SocketFilter,
+            vec![
+                BpfInsn::new(opcode::LD | opcode::ABS | opcode::W, 1, 0, 0, 0),
+                BpfInsn::new(opcode::JMP | opcode::EXIT, 0, 0, 0, 0),
+            ],
+        );
+        assert_eq!(
+            BpfInterpreter::run(&bad_dst, &ctx),
+            Err(BpfRunError::UnsupportedInstruction)
+        );
+    }
+
+    #[test]
+    fn interpreter_rejects_invalid_helpers_and_clears_scratch() {
+        let maps = BTreeMap::new();
+        let ctx = BpfCtx {
+            data: &[],
+            maps: &maps,
+        };
+        let unknown = BpfProg::new(
+            BpfProgType::Kprobe,
+            vec![
+                BpfInsn::new(opcode::JMP | opcode::CALL, 0, 0, 0, 99),
+                BpfInsn::new(opcode::JMP | opcode::EXIT, 0, 0, 0, 0),
+            ],
+        );
+        assert_eq!(
+            BpfInterpreter::run(&unknown, &ctx),
+            Err(BpfRunError::InvalidHelper)
+        );
+
+        let pseudo = BpfProg::new(
+            BpfProgType::Kprobe,
+            vec![
+                BpfInsn::new(
+                    opcode::JMP | opcode::CALL,
+                    0,
+                    1,
+                    0,
+                    helper_id::KTIME_GET_NS as i32,
+                ),
+                BpfInsn::new(opcode::JMP | opcode::EXIT, 0, 0, 0, 0),
+            ],
+        );
+        assert_eq!(
+            BpfInterpreter::run(&pseudo, &ctx),
+            Err(BpfRunError::InvalidHelper)
+        );
+
+        let ktime = BpfProg::new(
+            BpfProgType::Kprobe,
+            vec![
+                BpfInsn::new(
+                    opcode::JMP | opcode::CALL,
+                    0,
+                    0,
+                    0,
+                    helper_id::KTIME_GET_NS as i32,
+                ),
+                BpfInsn::new(opcode::JMP | opcode::EXIT, 0, 0, 0, 0),
+            ],
+        );
+        let before = crate::privileged::timer::get_uptime_ns();
+        let result = BpfInterpreter::run(&ktime, &ctx).expect("ktime program");
+        let after = crate::privileged::timer::get_uptime_ns();
+        assert!(result >= before && result <= after);
+
+        // 初始 R1 = ctx 指针 (非零); TRACE_PRINTK 返回 0 后 R1 必须被清零.
+        let data = b"x";
+        let ctx = BpfCtx { data, maps: &maps };
+        let scratch = BpfProg::new(
+            BpfProgType::Kprobe,
+            vec![
+                BpfInsn::new(opcode::ALU64 | opcode::MOV, 2, 0, 0, 0),
+                BpfInsn::new(opcode::ALU64 | opcode::MOV, 3, 0, 0, 0),
+                BpfInsn::new(
+                    opcode::JMP | opcode::CALL,
+                    0,
+                    0,
+                    0,
+                    helper_id::TRACE_PRINTK as i32,
+                ),
+                BpfInsn::new(opcode::ALU64 | opcode::ADD | opcode::X, 0, 1, 0, 0),
+                BpfInsn::new(opcode::JMP | opcode::EXIT, 0, 0, 0, 0),
+            ],
+        );
+        assert_eq!(BpfInterpreter::run(&scratch, &ctx), Ok(0));
+    }
+
+    #[test]
+    fn helper_ktime_and_trace_printk_marker_semantics() {
+        let maps = BTreeMap::new();
+        fn make_args<'a>(
+            maps: &'a BTreeMap<u32, Arc<BpfMap>>,
+            ctx_data: &'a [u8],
+            id: u32,
+            r1: u64,
+            r2: u64,
+            r3: u64,
+        ) -> BpfHelperArgs<'a> {
+            BpfHelperArgs {
+                id,
+                r1,
+                r2,
+                r3,
+                maps,
+                stack_base: 0,
+                stack_top: 0,
+                ctx_data,
+            }
+        }
+
+        let before = crate::privileged::timer::get_uptime_ns();
+        let now = BpfHelper::execute(&make_args(&maps, &[], helper_id::KTIME_GET_NS, 0, 0, 0));
+        let after = crate::privileged::timer::get_uptime_ns();
+        assert!(now >= before && now <= after);
+
+        let fmt = b"%d";
+        let fmt_ptr = fmt.as_ptr() as u64;
+        assert_eq!(
+            BpfHelper::execute(&make_args(
+                &maps,
+                fmt,
+                helper_id::TRACE_PRINTK,
+                fmt_ptr,
+                2,
+                9
+            )),
+            0,
+            "trace_printk 作为 ftrace marker 成功返回 0, 不返回伪字节数"
+        );
+        assert_eq!(
+            BpfHelper::execute(&make_args(
+                &maps,
+                fmt,
+                helper_id::TRACE_PRINTK,
+                0xdead_beef,
+                2,
+                9
+            )),
+            (-(22i64)).cast_unsigned(),
+            "越界格式串指针必须 EINVAL"
+        );
+        assert_eq!(
+            BpfHelper::execute(&make_args(
+                &maps,
+                fmt,
+                helper_id::TRACE_PRINTK,
+                fmt_ptr,
+                BPF_TRACE_PRINTK_MAX_FMT_SIZE as u64 + 1,
+                9
+            )),
+            (-(22i64)).cast_unsigned(),
+            "超长格式串必须 EINVAL"
+        );
+        assert_eq!(
+            BpfHelper::execute(&make_args(&maps, &[], 999, 0, 0, 0)),
+            (-(22i64)).cast_unsigned(),
+            "未知 helper fail-closed"
+        );
     }
 }
 
