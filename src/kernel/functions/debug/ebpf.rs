@@ -24,9 +24,9 @@ use crate::privileged::syscall::Errno;
 
 // 重导出强类型
 pub use crate::privileged::debug::{
-    BPF_MAX_INSNS, BPF_MAX_MAPS, BPF_MAX_PROGS, BPF_REG_NUM, BPF_STACK_SIZE, BpfCtx, BpfHelper,
-    BpfInsn, BpfInterpreter, BpfMap, BpfMapDef, BpfMapType, BpfProg, BpfProgType, BpfSubsystem,
-    BpfVerifier,
+    BPF_MAX_ENTRIES, BPF_MAX_INSNS, BPF_MAX_KEY_SIZE, BPF_MAX_MAP_BYTES, BPF_MAX_MAPS,
+    BPF_MAX_PROGS, BPF_MAX_VALUE_SIZE, BPF_REG_NUM, BPF_STACK_SIZE, BpfCtx, BpfHelper, BpfInsn,
+    BpfInterpreter, BpfMap, BpfMapDef, BpfMapType, BpfProg, BpfProgType, BpfSubsystem, BpfVerifier,
 };
 
 use crate::privileged::debug::{bpf_init, bpf_is_initialized, bpf_subsystem};
@@ -160,20 +160,45 @@ fn einval() -> i64 {
     Errno::Einval.as_ret()
 }
 
+/// 调用者缺少 BPF 能力 (`EPERM`).
+fn eperm() -> i64 {
+    Errno::Eperm.as_ret()
+}
+
+/// 内存配额超限或分配失败 (`ENOMEM`).
+fn enomem() -> i64 {
+    Errno::Enomem.as_ret()
+}
+
 /// 首期未实现的合法 Linux 命令/类型 (`EOPNOTSUPP`).
 fn enotsup() -> i64 {
     Errno::Enotsup.as_ret()
 }
 
-/// 从用户态拷入 `len` 字节 (判据与逐页翻译由 `copy_from_user` 承担).
-fn bpf_copy_in(ptr: u64, len: usize) -> Option<Vec<u8>> {
+/// 可失败分配 `len` 字节并清零；分配失败返回 `None`（由调用方转 `ENOMEM`）.
+fn alloc_zeroed_bytes(len: usize) -> Option<Vec<u8>> {
     if len == 0 {
         return Some(Vec::new());
     }
-    let mut buf = alloc::vec![0u8; len];
+    let mut buf = Vec::new();
+    buf.try_reserve_exact(len).ok()?;
+    buf.resize(len, 0);
+    Some(buf)
+}
+
+/// 从用户态拷入 `len` 字节 (判据与逐页翻译由 `copy_from_user` 承担).
+///
+/// 分配失败返回 `Err(ENOMEM)`，用户指针非法返回 `Err(EFAULT)`.
+fn bpf_copy_in(ptr: u64, len: usize) -> Result<Vec<u8>, i64> {
+    if len == 0 {
+        return Ok(Vec::new());
+    }
+    let Some(mut buf) = alloc_zeroed_bytes(len) else {
+        return Err(enomem());
+    };
     crate::privileged::mm::copy_user::copy_from_user(&mut buf, ptr, len)
-        .ok()
         .map(|_| buf)
+        .map_err(|_| efault())
 }
 
 /// 把内核缓冲回写用户态; 空缓冲视为成功.
@@ -198,9 +223,7 @@ fn bpf_read_attr(attr: u64, size: u64, min_size: usize) -> Result<[u8; abi::BPF_
     if size_usize < min_size {
         return Err(einval());
     }
-    let Some(raw) = bpf_copy_in(attr, size_usize) else {
-        return Err(efault());
-    };
+    let raw = bpf_copy_in(attr, size_usize)?;
     let mut buf = [0u8; abi::BPF_ATTR_SIZE];
     buf[..size_usize].copy_from_slice(&raw);
     Ok(buf)
@@ -307,13 +330,28 @@ fn lookup_bpf_prog(fd: u32) -> Option<Arc<BpfProg>> {
 // 命令实现
 // ============================================================================
 
+/// 当前进程是否持有 SYSTEM 域 `SYSTEM_CAP_BPF` 能力（bootstrap PWM 0 恒有）.
+fn current_has_bpf_capability() -> bool {
+    crate::privileged::sgeg::pwm_has_capability(
+        subject::current_raw(),
+        crate::privileged::sgeg::CAP_DOMAIN_SYSTEM,
+        crate::privileged::sgeg::SYSTEM_CAP_BPF,
+    )
+}
+
 /// `bpf(2)` 系统调用入口（Linux 命令号与 `union bpf_attr` 偏移）.
+///
+/// 权限门先于命令解析：无 `SYSTEM_CAP_BPF` 的进程统一返回 `EPERM`；随后
+/// 每个命令从当前进程 fd 表解析对象，跨进程 fd 天然不可解析.
 ///
 /// `cmd`: Linux `bpf_cmd` 枚举；`attr`: 用户 attr 指针；`size`: attr 字节数.
 #[must_use]
 pub fn bpf_syscall(cmd: u64, attr: u64, size: u64) -> i64 {
     if !bpf_is_initialized() {
         return Errno::Eagain.as_ret();
+    }
+    if !current_has_bpf_capability() {
+        return eperm();
     }
     let Ok(cmd_u32) = u32::try_from(cmd) else {
         return einval();
@@ -411,10 +449,13 @@ fn bpf_cmd_map_lookup_elem(attr: u64, size: u64) -> i64 {
     };
     let key_size = usize::try_from(map.def().key_size).unwrap_or(0);
     let value_size = usize::try_from(map.def().value_size).unwrap_or(0);
-    let Some(key) = bpf_copy_in(key_ptr, key_size) else {
-        return efault();
+    let key = match bpf_copy_in(key_ptr, key_size) {
+        Ok(key) => key,
+        Err(e) => return e,
     };
-    let mut value = alloc::vec![0u8; value_size];
+    let Some(mut value) = alloc_zeroed_bytes(value_size) else {
+        return enomem();
+    };
     if !map.lookup(&key, &mut value) {
         return Errno::Enoent.as_ret();
     }
@@ -442,16 +483,17 @@ fn bpf_cmd_map_update_elem(attr: u64, size: u64) -> i64 {
     };
     let key_size = usize::try_from(map.def().key_size).unwrap_or(0);
     let value_size = usize::try_from(map.def().value_size).unwrap_or(0);
-    let Some(key) = bpf_copy_in(key_ptr, key_size) else {
-        return efault();
+    let key = match bpf_copy_in(key_ptr, key_size) {
+        Ok(key) => key,
+        Err(e) => return e,
     };
-    let Some(value) = bpf_copy_in(value_ptr, value_size) else {
-        return efault();
+    let value = match bpf_copy_in(value_ptr, value_size) {
+        Ok(value) => value,
+        Err(e) => return e,
     };
-    if map.update(&key, &value) {
-        0
-    } else {
-        einval()
+    match map.update(&key, &value) {
+        Ok(()) => 0,
+        Err(e) => e,
     }
 }
 
@@ -467,8 +509,9 @@ fn bpf_cmd_map_delete_elem(attr: u64, size: u64) -> i64 {
         return Errno::Ebadf.as_ret();
     };
     let key_size = usize::try_from(map.def().key_size).unwrap_or(0);
-    let Some(key) = bpf_copy_in(key_ptr, key_size) else {
-        return efault();
+    let key = match bpf_copy_in(key_ptr, key_size) {
+        Ok(key) => key,
+        Err(e) => return e,
     };
     if map.delete(&key) {
         0
@@ -507,10 +550,14 @@ fn bpf_cmd_prog_load(attr: u64, size: u64) -> i64 {
         return einval();
     };
     let insns_ptr = attr_u64(&buf, abi::BPF_PROG_LOAD_INSNS);
-    let Some(raw_insns) = bpf_copy_in(insns_ptr, total) else {
-        return efault();
+    let raw_insns = match bpf_copy_in(insns_ptr, total) {
+        Ok(raw_insns) => raw_insns,
+        Err(e) => return e,
     };
-    let mut insns = Vec::with_capacity(insn_cnt_usize);
+    let mut insns = Vec::new();
+    if insns.try_reserve_exact(insn_cnt_usize).is_err() {
+        return enomem();
+    }
     for chunk in raw_insns
         .as_chunks::<{ core::mem::size_of::<BpfInsn>() }>()
         .0

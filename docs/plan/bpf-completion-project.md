@@ -1,13 +1,13 @@
 # BPF 子系统完整化工程
 
-> BPF 当前是封闭的解释器子集：只能创建 Hash/Array map、加载经简化验证的程序，缺少 Linux ABI 对齐、进程 FD 所有权、安全配额、完整验证器、运行时预算与程序挂载/执行闭环。本工程按「先定 ABI → 安全边界 → 验证器/运行时 → map 语义 → 执行闭环 → 可观测性与验收」推进，逐项关闭 [unimplemented-unwired-register.md](./unimplemented-unwired-register.md) 的 B-01..B-17。
+> BPF 当前是封闭的解释器子集：最初只能创建 Hash/Array map、加载经简化验证的程序，缺少 Linux ABI 对齐、进程 FD 所有权、安全配额、完整验证器、运行时预算与程序挂载/执行闭环。本工程按「先定 ABI → 安全边界 → 验证器/运行时 → map 语义 → 执行闭环 → 可观测性与验收 → 对象持久引用与跨进程传递」推进，逐项关闭 [unimplemented-unwired-register.md](./unimplemented-unwired-register.md) 的 B-01..B-17；用户批注要求把 `BPF_OBJ_GET`、`BPF_OBJ_PIN` 与跨进程 fd passing 纳入工程，已增列 **BPF-8** 跟踪。
 
 ## 工程计划 BPF: BPF 子系统完整化
 
 ### 背景
 
-- **现状盘点**
-  - 描述：`sys_bpf` 仅接受 Linux 编号的 0/1/2/3/5 五条命令；`BpfSubsystem` 用全局 `BTreeMap<u32, Arc<...>>` 保存对象并返回全局编号，不是进程 fd；`BpfMapType`/`BpfProgType` 枚举值、attr 布局和 helper 编号与 Linux UAPI 不一致；验证器仍是线性遍历，条件跳转不分叉，解释器无指令预算；`BpfSubsystem::prog_run` 无任何生产调用者，`BPF_PROG_LOAD` 后程序无法执行。
+- **现状盘点（BPF-0 立项基线）**
+  - 描述：立项时 `sys_bpf` 仅接受 Linux 编号的 0/1/2/3/5 五条命令；`BpfSubsystem` 用全局 `BTreeMap<u32, Arc<...>>` 保存对象并返回全局编号，不是进程 fd；`BpfMapType`/`BpfProgType` 枚举值、attr 布局和 helper 编号与 Linux UAPI 不一致；验证器仍是线性遍历，条件跳转不分叉，解释器无指令预算；`BpfSubsystem::prog_run` 无任何生产调用者，`BPF_PROG_LOAD` 后程序无法执行。BPF-1 已改写命令/对象/fd 基线，BPF-2 已补权限门与配额，当前状态以上文目标与台账为准。
   - 方案：把 [unimplemented-unwired-register.md](./unimplemented-unwired-register.md) 的 B-01..B-17 作为唯一缺口台账，本册作为施工编排与验收依据；每批关闭相应条目时同步更新台账证据，不另造第二份缺口清单。
   - 状态：[X]（基线已盘点，证据见台账 BPF 节）
 - **0.1 冻结与解冻**
@@ -15,7 +15,7 @@
   - 方案：本册立项后，在 B-01 拍板前不扩命令面、不改枚举值、不接挂载点；仅允许先做验证器/运行时内部的 correctness 收口（若提前开工须与 B-01 方案兼容）。
   - 状态：[X]
 - **架构归属边界**
-  - 描述：BPF 机制（map/prog 存储、对象表、解释器、helper 执行、hook 触发）落在 `privileged/debug/`，策略（验证器、权限判定、配额策略、ABI 解析后的策略选择）落在 `functions/debug/`；`functions` 层保持 100% safe Rust，不引入 `unsafe` 或 `#[allow]`/`#[expect]` 抑制。
+  - 描述：BPF 机制（map/prog 存储、对象表、解释器、helper 执行、hook 触发）落在 `privileged/debug/`，策略（验证器、权限判定、ABI 解析后的策略选择）落在 `functions/debug/`；map 参数与内存配额作为 privileged 对象创建不可绕过的底层不变量集中校验（`BPF_MAX_*`），functions 入口负责 ABI 字段解析并原样传播错误码；`functions` 层保持 100% safe Rust，不引入 `unsafe` 或 `#[allow]`/`#[expect]` 抑制。
   - 方案：跨层只经 safe 包装与既有 trait（如 `BpfVerifier`）交互；新增 unsafe 必须按 F4 写 SAFETY 注释并进安全审计；不把用户指针生命周期、map value 指针等机制硬塞进 functions。
   - 状态：[X]
 
@@ -31,8 +31,9 @@
   - 状态：[X]
 - **BPF-2 权限门与资源配额**
   - 描述：`sys_bpf` 不再无门槛可用；未授权进程返回 `EPERM`，跨进程对象不可越权访问；map 参数与内存上限统一校验，避免用户参数导致内核 panic/OOM。
-  - 方案：覆盖 B-05、B-09；在 `functions`/dispatch 入口加 capability 或 UID/root 等价门；定义 `key_size`/`value_size`/`max_entries` 上限并按架构可用内存限额；Array key_size 仅允许合法宽度，越界返回 `EINVAL`，分配失败返回 `ENOMEM`。
-  - 状态：[]
+  - 方案：覆盖 B-05、B-09；已落地 `SYSTEM_CAP_BPF`（SYSTEM 域 bit11）专用能力位并接入 `bpf_syscall` 入口权限门（无能力统一 `EPERM`，权限门先于命令解析；bootstrap PWM 0 恒有）；集中定义 `BPF_MAX_KEY_SIZE=512`、`BPF_MAX_VALUE_SIZE=4096`、`BPF_MAX_ENTRIES=65536`、`BPF_MAX_MAP_BYTES=4 MiB` 与保守元数据开销估算；零值/越界/Array 非 1/2/4/8 key_size 返回 `EINVAL`，组合超内存预算与可失败分配（`try_reserve_exact`）返回 `ENOMEM`，不 panic。
+  - 状态：[X]
+  - 详情：实现见 `src/kernel/privileged/sgeg/capability.rs`（`SYSTEM_CAP_BPF`）、`src/kernel/privileged/debug/ebpf.rs`（`validate_map_params`/`estimate_map_bytes`/`BpfMap::create_with_name` 与 `update` 可失败分配）、`src/kernel/functions/debug/ebpf.rs`（`current_has_bpf_capability` 权限门、`bpf_copy_in`/value 缓冲 `ENOMEM` 路径）；回归锁见 `host-tests/tests/bpf_uapi_abi_test.rs` 的 `bpf_syscall_requires_system_bpf_capability` 与 `map_create_enforces_parameter_and_memory_quotas`。
 - **BPF-3 验证器完整化**
   - 描述：验证器从单路径线性遍历升级为控制流图（CFG）工作队列与状态合并，拒绝未初始化寄存器在合流点使用；修复 `LD_IMM64` 与 ctx 偏移校验混用；不再静默接受 `STX ATOMIC` 退化。
   - 方案：覆盖 B-10、B-12、B-14；对每条可达边传播 `RegState`，合流取保守交集；`LD_IMM64` 作为常量加载不做 ctx 偏移校验；`LD_ABS/LD_IND` 与 ctx 访问分路径校验；`STX ATOMIC` 要么实现原子语义，要么验证器明确拒绝，禁止静默降级。
@@ -53,6 +54,11 @@
   - 描述：`BPF_PROG_LOAD` 读取 name/license/log_level/log_buf 并按约定回写 verifier log；用户态最小探针与双架构 QEMU 腿验证创建→加载→执行→关闭回收全链；同步 `docs/explain/`（若新增现状面）、宿主契约锁与台账。
   - 方案：覆盖 B-17；新增私有/公有 ABI 常量单源（`edgine-abi` 若选 Linux ABI 可直接引用 Linux 编号表），补 host 形状锁、内联测试与 QEMU 探针标记，跑 §2.3 七门槛后收口。
   - 状态：[]
+- **BPF-8 对象持久引用与跨进程传递（`BPF_OBJ_PIN`/`BPF_OBJ_GET`/`SCM_RIGHTS`）**
+  - 描述：把用户批注明确要求纳入工程的未实现边界正式排期：`BPF_OBJ_PIN` 将 map/prog 对象钉住到 bpffs 路径、`BPF_OBJ_GET` 从 bpffs 路径重新取得对象 fd，以及 BPF 对象 fd 通过 UDS `SCM_RIGHTS` 跨进程传递的权限与生命周期契约；在落地前命令入口继续显式 `EOPNOTSUPP`。
+  - 方案：先补 BPF fd 经既有 generic `SCM_RIGHTS` 传递的宿主/双架构端到端回归（传递后共享同一对象、关闭原 fd 不影响接收方、接收方仍受 `SYSTEM_CAP_BPF` 权限门约束、传递失败回滚无泄漏）；再设计 bpffs 最小子集（路径解析、pin/get/unpin、引用计数与回收、权限门与跨进程权限边界），按 Linux `union bpf_attr` 的 `pathname` 字段偏移补 `edgine-abi::bpf` 单源常量并实现 `BPF_OBJ_PIN`/`BPF_OBJ_GET`；bpffs 未挂载/路径非法/无权限 fail-closed。
+  - 状态：[]
+  - 详情：不在 BPF-1/BPF-2 直接实现的原因：`BPF_OBJ_PIN`/`BPF_OBJ_GET` 依赖尚不存在的 bpffs 文件系统与持久引用语义，需单独立项设计；`SCM_RIGHTS` 机制已由 GFX-4 在 UDS 层泛化实现，但 BPF fd 尚未有专项回归锁与权限语义证据，故在 BPF-8 一并收口。
 
 ### B-01 方案对比（已拍板：方案 A）
 
@@ -102,8 +108,9 @@
   - 状态：[X]
 - **BPF-2：权限门与配额（B-05、B-09）**
   - 描述：限制 `sys_bpf` 调用权限并校验 map 参数与内存上限；补无权限 `EPERM`、跨进程访问拒绝、上限边界与分配失败 `ENOMEM` 测试。
-  - 方案：在统一入口做权限判定（capability/UID 等价物，按最终 ABI 落点）；集中定义 key/value/entries 上限常量；Array key_size 在 create 拒绝非法值；不 panic、不无限预分配。
-  - 状态：[]
+  - 方案：已落地 `SYSTEM_CAP_BPF` 专用能力位入口门（未授权统一 `EPERM`，权限门先于命令解析）；集中定义 key/value/entries/单 map 内存预算常量，Array key_size 仅允许 1/2/4/8；创建/更新/读取路径的可失败分配转 `ENOMEM`，不 panic。回归锁覆盖无能力拒绝、授权放行、零值、上限、上限+1、Array 非标准 key、内存预算超限与上限边界。
+  - 状态：[X]
+  - 详情：能力位见 `src/kernel/privileged/sgeg/capability.rs`；配额与分配见 `src/kernel/privileged/debug/ebpf.rs` / `src/kernel/functions/debug/ebpf.rs`；回归锁 `host-tests/tests/bpf_uapi_abi_test.rs`（8 例）。
 - **BPF-3：验证器完整性（B-10、B-12、B-14）**
   - 描述：CFG 工作队列 + 状态合流；修正 `LD_IMM64`/ctx 校验；`STX ATOMIC` 明确实现或拒绝；补 branch-uninit、指针 provenance、64 位常量、原子负测试。
   - 方案：在 `ebpf_verifier.rs` 扩展 `RegState` 传播与合流规则，限制路径/指令分析资源；运行时仍保留纵深边界校验；测试覆盖每条新拒绝路径。
@@ -124,12 +131,20 @@
   - 描述：`BPF_PROG_LOAD` 解析 name/license/log_level/log_size/log_buf，验证失败回写 verifier log；补用户态最小探针、双架构 QEMU 验收、宿主形状锁与文档/台账同步。
   - 方案：日志写入走用户指针校验路径；新增探针输出明确 `[BPF]` 判定标记；收口时逐条勾掉 B-01..B-17 并给出代码、测试、文档三面证据。
   - 状态：[]
+- **BPF-8：对象持久引用与跨进程传递（BPF_OBJ_PIN / BPF_OBJ_GET / SCM_RIGHTS）**
+  - 描述：承接用户批注「安排进工程」；补齐 `BPF_OBJ_PIN`/`BPF_OBJ_GET` 未实现边界与 BPF fd 跨进程 passing 的专项验收。
+  - 方案：先验证 BPF map/prog fd 经既有 UDS `SCM_RIGHTS` 传递的共享/回收/权限语义并补回归锁；再落 bpffs 最小子集（pin/get/unpin、路径生命周期、权限门与跨进程边界），按 Linux `union bpf_attr` 补 ABI 单源字段与失败路径测试。
+  - 状态：[]
 
 ### 决策记录
 
 - **DECISION-BPF-01：B-01 ABI 路线（已拍板方案 A）**
   - 描述：用户选定方案 A：对齐 Linux `bpf(2)` UAPI，命令号/枚举/attr/helper 编号与 `edgine-abi::bpf` 单源一致，map/prog 进入真实进程 fd 表并支持 `close`/`dup`/跨进程隔离；首期只支持 Hash/Array map、SocketFilter/Kprobe/Tracepoint 程序类型与最小命令子集，未支持项显式拒绝且不静默降级。放弃方案 B（Edgine 私有 ABI）。
   - 方案：决策与实现证据同步 [unimplemented-unwired-register.md](./unimplemented-unwired-register.md) B-01/B-04；代码落在 `src/rust/edgine-abi/src/bpf.rs`、`src/kernel/privileged/debug/ebpf.rs`、`src/kernel/functions/debug/ebpf.rs`；回归锁见 `host-tests/tests/bpf_uapi_abi_test.rs`。
+  - 状态：[X]
+- **DECISION-BPF-02：BPF 权限门采用专用 `SYSTEM_CAP_BPF` 与集中配额**
+  - 描述：BPF 权限不复用 `CAP_SYS_ADMIN`、不以 UID/root 代替，采用 SYSTEM 域 bit11 `SYSTEM_CAP_BPF`；无此位统一 `EPERM`，bootstrap PWM 0 恒有。配额采用固定保守常量（key 512 B / value 4096 B / entries 65536 / 单 map 4 MiB 估算预算），不对架构做动态浮动；越界 `EINVAL`，预算或分配失败 `ENOMEM`。
+  - 方案：实现落在 `src/kernel/privileged/sgeg/capability.rs`、`src/kernel/privileged/debug/ebpf.rs`、`src/kernel/functions/debug/ebpf.rs`；验收锁见 `host-tests/tests/bpf_uapi_abi_test.rs` 的权限门与配额用例；后续 BPF-5 Per-CPU map 复用同一配额入口。
   - 状态：[X]
 
 ### 验收门槛

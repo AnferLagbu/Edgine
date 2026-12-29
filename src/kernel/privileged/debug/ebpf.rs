@@ -55,6 +55,16 @@ pub const BPF_MAX_INSNS: u32 = 4096;
 pub const BPF_MAX_MAPS: u32 = 1024;
 /// 最大程序数量
 pub const BPF_MAX_PROGS: u32 = 1024;
+/// 单个 Map 的 key 最大字节数.
+pub const BPF_MAX_KEY_SIZE: u32 = 512;
+/// 单个 Map 的 value 最大字节数.
+pub const BPF_MAX_VALUE_SIZE: u32 = 4096;
+/// 单个 Map 的最大条目数.
+pub const BPF_MAX_ENTRIES: u32 = 65_536;
+/// 单个 Map 的预估内存配额上限（字节，含槽位/节点元数据）.
+pub const BPF_MAX_MAP_BYTES: usize = 4 * 1024 * 1024;
+/// 每个 map 条目的保守元数据开销估算（字节）.
+const BPF_MAP_ENTRY_OVERHEAD_BYTES: usize = 32;
 /// 最大验证路径深度
 pub const BPF_MAX_PATH_DEPTH: u32 = 64;
 /// 最大栈深度 (字节)
@@ -362,30 +372,96 @@ pub enum BpfMap {
     },
 }
 
+/// 计算 Map 的保守内存估算（字节）；仅接受已支持的 Hash/Array 类型.
+fn estimate_map_bytes(
+    map_type: BpfMapType,
+    key_size: u32,
+    value_size: u32,
+    max_entries: u32,
+) -> Option<usize> {
+    let key = usize::try_from(key_size).ok()?;
+    let value = usize::try_from(value_size).ok()?;
+    let entries = usize::try_from(max_entries).ok()?;
+    let per_entry = match map_type {
+        BpfMapType::Hash => key
+            .checked_add(value)?
+            .checked_add(BPF_MAP_ENTRY_OVERHEAD_BYTES)?,
+        BpfMapType::Array => value.checked_add(core::mem::size_of::<Option<Vec<u8>>>())?,
+        _ => return None,
+    };
+    entries.checked_mul(per_entry)
+}
+
+/// 校验 Map 创建参数：上限违例返回 `EINVAL`，内存配额超限返回 `ENOMEM`.
+fn validate_map_params(
+    map_type: BpfMapType,
+    key_size: u32,
+    value_size: u32,
+    max_entries: u32,
+) -> Result<(), i64> {
+    if !map_type.is_supported() {
+        return Err(-(95i64));
+    }
+    if key_size == 0
+        || value_size == 0
+        || max_entries == 0
+        || key_size > BPF_MAX_KEY_SIZE
+        || value_size > BPF_MAX_VALUE_SIZE
+        || max_entries > BPF_MAX_ENTRIES
+    {
+        return Err(-(22i64));
+    }
+    if matches!(map_type, BpfMapType::Array) && !matches!(key_size, 1 | 2 | 4 | 8) {
+        return Err(-(22i64));
+    }
+    let Some(bytes) = estimate_map_bytes(map_type, key_size, value_size, max_entries) else {
+        return Err(-(12i64));
+    };
+    if bytes > BPF_MAX_MAP_BYTES {
+        return Err(-(12i64));
+    }
+    Ok(())
+}
+
+/// 可失败分配并复制字节数组；分配失败返回 `ENOMEM`.
+fn try_copy_bytes(bytes: &[u8]) -> Result<Vec<u8>, i64> {
+    let mut out = Vec::new();
+    out.try_reserve_exact(bytes.len()).map_err(|_| -(12i64))?;
+    out.extend_from_slice(bytes);
+    Ok(out)
+}
+
 impl BpfMap {
     /// 创建新的 BPF Map（对象名置零）.
-    #[must_use]
+    ///
+    /// # Errors
+    ///
+    /// - `-EOPNOTSUPP`: 未支持 map 类型
+    /// - `-EINVAL`: 零值、超过 key/value/entries 上限或 Array 非 1/2/4/8 `key_size`
+    /// - `-ENOMEM`: 内存配额超限或预分配失败
     pub fn create(
         map_type: BpfMapType,
         key_size: u32,
         value_size: u32,
         max_entries: u32,
-    ) -> Option<Self> {
+    ) -> Result<Self, i64> {
         Self::create_with_name(map_type, key_size, value_size, max_entries, [0u8; 16])
     }
 
-    /// 创建带对象名的新 BPF Map；未支持类型返回 `None`（fail-closed）.
-    #[must_use]
+    /// 创建带对象名的新 BPF Map；参数/配额校验见 `validate_map_params`.
+    ///
+    /// # Errors
+    ///
+    /// 同 [`BpfMap::create`]；Array 预分配走 `try_reserve_exact`，失败返回 `-ENOMEM`
+    /// 而不 panic.
     pub fn create_with_name(
         map_type: BpfMapType,
         key_size: u32,
         value_size: u32,
         max_entries: u32,
         name: [u8; 16],
-    ) -> Option<Self> {
-        if key_size == 0 || value_size == 0 || max_entries == 0 {
-            return None;
-        }
+    ) -> Result<Self, i64> {
+        validate_map_params(map_type, key_size, value_size, max_entries)?;
         let def = BpfMapDef {
             id: next_bpf_object_id(),
             map_type,
@@ -395,13 +471,16 @@ impl BpfMap {
             name,
         };
         match map_type {
-            BpfMapType::Hash => Some(Self::Hash {
+            BpfMapType::Hash => Ok(Self::Hash {
                 def,
                 data: IrqSpinLock::new(BTreeMap::new()),
             }),
             BpfMapType::Array => {
-                let data = (0..max_entries).map(|_| None).collect();
-                Some(Self::Array {
+                let entries = usize::try_from(max_entries).map_err(|_| -(12i64))?;
+                let mut data = Vec::new();
+                data.try_reserve_exact(entries).map_err(|_| -(12i64))?;
+                data.resize(entries, None);
+                Ok(Self::Array {
                     def,
                     data: IrqSpinLock::new(data),
                 })
@@ -409,7 +488,7 @@ impl BpfMap {
             BpfMapType::ProgArray
             | BpfMapType::PerfEventArray
             | BpfMapType::PerCpuHash
-            | BpfMapType::PerCpuArray => None,
+            | BpfMapType::PerCpuArray => Err(-(95i64)),
         }
     }
 
@@ -448,33 +527,41 @@ impl BpfMap {
         }
     }
 
-    /// 更新/插入元素
-    pub fn update(&self, key: &[u8], value: &[u8]) -> bool {
+    /// 更新/插入元素.
+    ///
+    /// # Errors
+    ///
+    /// - `-EINVAL`: key/value 长度不匹配、Hash 已满或 Array 索引越界
+    /// - `-ENOMEM`: 键值副本分配失败
+    pub fn update(&self, key: &[u8], value: &[u8]) -> Result<(), i64> {
         match self {
             Self::Hash { def, data } => {
                 if key.len() != def.key_size as usize || value.len() != def.value_size as usize {
-                    return false;
+                    return Err(-(22i64));
                 }
+                let key_copy = try_copy_bytes(key)?;
+                let value_copy = try_copy_bytes(value)?;
                 let mut map = data.lock();
                 if map.len() >= def.max_entries as usize && !map.contains_key(key) {
-                    return false; // 满
+                    return Err(-(22i64)); // 满
                 }
-                map.insert(key.to_vec(), value.to_vec());
-                true
+                map.insert(key_copy, value_copy);
+                Ok(())
             }
             Self::Array { def, data } => {
                 if key.len() != def.key_size as usize || value.len() != def.value_size as usize {
-                    return false;
+                    return Err(-(22i64));
                 }
                 let Some(idx) = Self::key_to_index(key, def.key_size) else {
-                    return false;
+                    return Err(-(22i64));
                 };
+                let value_copy = try_copy_bytes(value)?;
                 let mut map = data.lock();
                 if idx < map.len() {
-                    map[idx] = Some(value.to_vec());
-                    true
+                    map[idx] = Some(value_copy);
+                    Ok(())
                 } else {
-                    false
+                    Err(-(22i64))
                 }
             }
         }
@@ -755,7 +842,12 @@ impl BpfHelper {
                     let Some(key) = arg_bytes(args, r2, key_size) else {
                         return (-(1i64)).cast_unsigned();
                     };
-                    let mut value = alloc::vec![0u8; map.def().value_size as usize];
+                    let value_size = usize::try_from(map.def().value_size).unwrap_or(0);
+                    let mut value = Vec::new();
+                    if value.try_reserve_exact(value_size).is_err() {
+                        return (-(12i64)).cast_unsigned();
+                    }
+                    value.resize(value_size, 0);
                     // 返回 1 表示找到 (简化: 不返回 value 指针)
                     u64::from(map.lookup(key, &mut value))
                 })
@@ -771,10 +863,9 @@ impl BpfHelper {
                     else {
                         return (-(1i64)).cast_unsigned();
                     };
-                    if map.update(key, value) {
-                        0
-                    } else {
-                        (-(1i64)).cast_unsigned()
+                    match map.update(key, value) {
+                        Ok(()) => 0,
+                        Err(e) => e.cast_unsigned(),
                     }
                 })
             }
@@ -1260,7 +1351,8 @@ impl BpfSubsystem {
     /// # Errors
     ///
     /// - `-EOPNOTSUPP (-95)`: 首期未实现的 map 类型
-    /// - `-EINVAL (-22)`: `key/value/max_entries` 为零
+    /// - `-EINVAL (-22)`: `key/value/max_entries` 为零、超过上限或 Array key 宽度非法
+    /// - `-ENOMEM (-12)`: 内存配额超限或 Array 预分配失败
     pub fn map_create(
         &self,
         map_type: BpfMapType,
@@ -1270,12 +1362,7 @@ impl BpfSubsystem {
         name: [u8; 16],
     ) -> Result<Arc<BpfMap>, i64> {
         let _ = self;
-        if !map_type.is_supported() {
-            return Err(-(95i64));
-        }
-        BpfMap::create_with_name(map_type, key_size, value_size, max_entries, name)
-            .map(Arc::new)
-            .ok_or(-(22i64))
+        BpfMap::create_with_name(map_type, key_size, value_size, max_entries, name).map(Arc::new)
     }
 
     /// 加载并验证程序对象；返回共享句柄，由调用方安装进进程 fd 表.
@@ -1349,7 +1436,7 @@ mod tests {
 
     fn lookup_with_key_ptr(key_ptr: u64, stack_base: u64) -> u64 {
         let map = BpfMap::create(BpfMapType::Hash, 8, 8, 8).expect("map create");
-        assert!(map.update(&[0u8; 8], &[1u8; 8]));
+        assert!(map.update(&[0u8; 8], &[1u8; 8]).is_ok());
         let mut maps = BTreeMap::new();
         maps.insert(0u32, Arc::new(map));
         BpfHelper::execute(&BpfHelperArgs {
@@ -1412,9 +1499,53 @@ mod abi_tests {
             BpfMapType::PerCpuArray,
         ] {
             assert!(!ty.is_supported());
-            assert!(BpfMap::create(ty, 4, 8, 4).is_none());
+            assert_eq!(BpfMap::create(ty, 4, 8, 4).err(), Some(-95));
         }
         let map = BpfMap::create(BpfMapType::Hash, 4, 8, 4).expect("Hash map create");
         assert!(map.def().id >= 1);
+    }
+
+    #[test]
+    fn map_params_enforce_bounds_and_array_key_width() {
+        assert_eq!(BpfMap::create(BpfMapType::Hash, 0, 8, 4).err(), Some(-22));
+        assert_eq!(BpfMap::create(BpfMapType::Hash, 4, 0, 4).err(), Some(-22));
+        assert_eq!(BpfMap::create(BpfMapType::Hash, 4, 8, 0).err(), Some(-22));
+        assert_eq!(
+            BpfMap::create(BpfMapType::Hash, BPF_MAX_KEY_SIZE + 1, 8, 4).err(),
+            Some(-22)
+        );
+        assert_eq!(
+            BpfMap::create(BpfMapType::Hash, 4, BPF_MAX_VALUE_SIZE + 1, 4).err(),
+            Some(-22)
+        );
+        assert_eq!(
+            BpfMap::create(BpfMapType::Hash, 4, 8, BPF_MAX_ENTRIES + 1).err(),
+            Some(-22)
+        );
+        for key_size in [1u32, 2, 4, 8] {
+            assert!(BpfMap::create(BpfMapType::Array, key_size, 8, 4).is_ok());
+        }
+        for key_size in [3u32, 5, 16, BPF_MAX_KEY_SIZE] {
+            assert_eq!(
+                BpfMap::create(BpfMapType::Array, key_size, 8, 4).err(),
+                Some(-22)
+            );
+        }
+        // 单项合法但组合超过 4 MiB 预算：返回 ENOMEM，不触发预分配.
+        assert_eq!(
+            BpfMap::create(BpfMapType::Array, 4, BPF_MAX_VALUE_SIZE, 2048).err(),
+            Some(-12)
+        );
+        assert_eq!(
+            BpfMap::create(BpfMapType::Hash, 8, BPF_MAX_VALUE_SIZE, 2048).err(),
+            Some(-12)
+        );
+        // 上限本身的合法 Hash/Array 组合可创建.
+        let max_hash =
+            BpfMap::create(BpfMapType::Hash, 4, 8, BPF_MAX_ENTRIES).expect("Hash 上限边界应允许");
+        assert_eq!(max_hash.def().max_entries, BPF_MAX_ENTRIES);
+        let max_array =
+            BpfMap::create(BpfMapType::Array, 4, 8, BPF_MAX_ENTRIES).expect("Array 上限边界应允许");
+        assert_eq!(max_array.def().max_entries, BPF_MAX_ENTRIES);
     }
 }

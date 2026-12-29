@@ -4,13 +4,13 @@
 >
 > 当前已登记：**BPF**（B-01..B-17）、**MM**（MM-01、MM-02）。后续其他子系统的记录直接在本册末尾追加新节，不再另开单册。
 >
-> BPF 当前已完成 BPF-1 的 Linux `bpf(2)` UAPI 对齐与对象模型：命令/枚举/attr/helper 编号进入 `edgine-abi::bpf` 单源，map/prog 对象持有真实进程 fd（`close`/`dup`/跨进程隔离），支持 Hash/Array map 与 `BPF_MAP_CREATE/LOOKUP/UPDATE/DELETE`、`BPF_PROG_LOAD`、`BPF_OBJ_GET_INFO_BY_FD` 最小命令子集；未支持类型/命令/字段 fail-closed。仍无权限门/配额、完整验证器与运行时预算、Per-CPU map 语义、程序挂载与执行闭环。
+> BPF 当前已完成 BPF-1 的 Linux `bpf(2)` UAPI 对齐与对象模型、BPF-2 的权限门与资源配额：命令/枚举/attr/helper 编号进入 `edgine-abi::bpf` 单源，map/prog 对象持有真实进程 fd（`close`/`dup`/跨进程隔离），支持 Hash/Array map 与 `BPF_MAP_CREATE/LOOKUP/UPDATE/DELETE`、`BPF_PROG_LOAD`、`BPF_OBJ_GET_INFO_BY_FD` 最小命令子集；`bpf_syscall` 需 `SYSTEM_CAP_BPF`（未授权 `EPERM`），map 参数/内存预算与 Array key_width 校验、`ENOMEM` 分配失败传播已闭合；未支持类型/命令/字段 fail-closed。`BPF_OBJ_GET`/`BPF_OBJ_PIN` 与跨进程 fd passing 已排入 BPF-8（`[]`）。仍无完整验证器与运行时预算、Per-CPU map 语义、程序挂载与执行闭环。
 
 ## BPF
 
 > **0.1 冻结（2026-12-09，R2-2）**：B-01..B-17 在 0.1 统一后置为 `[~]`，0.1 不启用、不宣称 BPF。唤醒条件：出现真实 BPF 用户态需求或安全审计要求时，先按「BPF 关闭顺序」决策 B-01（Linux ABI 对齐或私有 ABI），再逐项评估；在此之前不实装、不删除条目。
 >
-> **解冻与工程立项**：BPF 子系统完整化已重启并立项，施工编排见 [bpf-completion-project.md](./bpf-completion-project.md)（BPF-0..BPF-7）；用户已拍板 B-01 采用方案 A（Linux `bpf(2)` UAPI 对齐），BPF-0 与 BPF-1 已收口，B-01/B-04 关闭，其余条目待后续批次逐项处理。
+> **解冻与工程立项**：BPF 子系统完整化已重启并立项，施工编排见 [bpf-completion-project.md](./bpf-completion-project.md)（BPF-0..BPF-8）；用户已拍板 B-01 采用方案 A（Linux `bpf(2)` UAPI 对齐），BPF-0、BPF-1、BPF-2 已收口，B-01/B-04/B-05/B-09 关闭；`BPF_OBJ_PIN`/`BPF_OBJ_GET` 与跨进程 fd passing 增列 BPF-8（`[]`），其余条目待后续批次逐项处理。
 
 ### 索引
 
@@ -43,11 +43,11 @@
   - 详情：ABI 单源见 [src/rust/edgine-abi/src/bpf.rs](../../src/rust/edgine-abi/src/bpf.rs)；枚举与对象模型见 [src/kernel/privileged/debug/ebpf.rs](../../src/kernel/privileged/debug/ebpf.rs)；attr 解析见 [src/kernel/functions/debug/ebpf.rs](../../src/kernel/functions/debug/ebpf.rs)；回归锁见 [host-tests/tests/bpf_uapi_abi_test.rs](../../host-tests/tests/bpf_uapi_abi_test.rs)。
 
 - **B-02 程序挂载/执行命令未接线**
-  - 描述：**未接线**。`sys_bpf` 只接受 0/1/2/3/5，没有 `BPF_PROG_ATTACH`、`BPF_PROG_DETACH`、`BPF_PROG_TEST_RUN`、`BPF_OBJ_*`；`BpfSubsystem::prog_run` 存在但全仓无调用者。结果：`BPF_PROG_LOAD` 只能拿到一个 handle，程序永远不会执行。
+  - 描述：**未接线**。`sys_bpf` 已支持 0/1/2/3/5/15，仍没有 `BPF_PROG_ATTACH`、`BPF_PROG_DETACH`、`BPF_PROG_TEST_RUN`；`BPF_OBJ_PIN`/`BPF_OBJ_GET` 与跨进程 fd passing 已单独排入 BPF-8（不再混记于本项）；`BpfSubsystem::prog_run` 存在但全仓无调用者。结果：`BPF_PROG_LOAD` 只能拿到一个 fd，程序永远不会执行。
   - 方案：先做最小闭环：`BPF_PROG_TEST_RUN`（用户给 ctx，内核跑一次并回写 retval）或 `BPF_PROG_ATTACH` 到 SocketFilter；在挂载点/执行入口落地前，不要把 `prog_load` 标成“可用”。补正测试：加载→执行→返回值可见；负测试：未 attach 的程序不可被外部触发。
   - 状态：[~]
   - 触发条件：当出现真实 BPF 用户态需求或安全审计要求时，先按「BPF 关闭顺序」决策 B-01（Linux ABI 对齐或私有 ABI），再评估本项；0.1 不实装、不宣称。
-  - 详情：`sys_bpf` 的 match 只有 `0|1|2|3|5`；`prog_run` 只在 [src/kernel/privileged/debug/ebpf.rs](../../src/kernel/privileged/debug/ebpf.rs) 定义，无调用者；全仓无 `BPF_PROG_ATTACH` / `BPF_PROG_TEST_RUN` 符号。
+  - 详情：`functions/debug/ebpf.rs` 的 `bpf_syscall` match 支持 `BPF_MAP_CREATE/LOOKUP/UPDATE/DELETE`、`BPF_PROG_LOAD`、`BPF_OBJ_GET_INFO_BY_FD`，其余列举命令（含 ATTACH/DETACH/TEST_RUN/OBJ_PIN/OBJ_GET）返回 `EOPNOTSUPP`；`prog_run` 只在 [src/kernel/privileged/debug/ebpf.rs](../../src/kernel/privileged/debug/ebpf.rs) 定义，无调用者；全仓无 `BPF_PROG_ATTACH` / `BPF_PROG_TEST_RUN` 实现。
 
 - **B-03 程序类型到挂载点未实现**
   - 描述：**未实现**。枚举有 `SocketFilter` / `Kprobe` / `Tracepoint`，但没有 socket filter hook、kprobe 注册、tracepoint 注册；`prog_type` 不参与验证器的 ctx 布局校验，所有类型共用 `ctx_access_ok` 的 ±4096 静态窗口。
@@ -57,17 +57,16 @@
   - 详情：`BpfProgType::from_u32` 只做枚举转换；`verify_ld/verify_ldx` 的 ctx 检查固定为 ±4096；全仓无 attach/kprobe/tracepoint 注册路径。
 
 - **B-04 BPF FD 生命周期/所有权未接线**
-  - 描述：**已关闭（方案 A，BPF-1）**。`BpfSubsystem` 已移除全局 `maps`/`progs` 与 `next_map_fd`/`next_prog_fd`，`map_create`/`prog_load` 返回 `Arc` 对象；functions 层以 `BpfMapFile`/`BpfProgFile` 经 `OpenFile` 安装到当前进程 fd 表，`close(2)` 释放对象引用，`dup` 共享同一对象，跨进程 fd 不可解析，失败路径回滚 `OpenFile` 槽位；对象带全局唯一 id/name/license 元数据并支持 `BPF_OBJ_GET_INFO_BY_FD`。`BPF_OBJ_GET`/`BPF_OBJ_PIN` 与跨进程 fd passing 尚未实现，已在命令入口按未支持命令 fail-closed 返回 `EOPNOTSUPP`，不属 fd 生命周期/隔离缺口。
+  - 描述：**已关闭（方案 A，BPF-1）**。`BpfSubsystem` 已移除全局 `maps`/`progs` 与 `next_map_fd`/`next_prog_fd`，`map_create`/`prog_load` 返回 `Arc` 对象；functions 层以 `BpfMapFile`/`BpfProgFile` 经 `OpenFile` 安装到当前进程 fd 表，`close(2)` 释放对象引用，`dup` 共享同一对象，跨进程 fd 不可解析，失败路径回滚 `OpenFile` 槽位；对象带全局唯一 id/name/license 元数据并支持 `BPF_OBJ_GET_INFO_BY_FD`。`BPF_OBJ_GET`/`BPF_OBJ_PIN` 与跨进程 fd passing 仍未实现，已在命令入口按未支持命令 fail-closed 返回 `EOPNOTSUPP`，并已增列 BPF-8 跟踪，不属 fd 生命周期/隔离缺口。
   - 方案：接入进程 fd 表并补 `close`/引用计数/失败回滚/跨进程隔离测试；回归锁见 [host-tests/tests/bpf_uapi_abi_test.rs](../../host-tests/tests/bpf_uapi_abi_test.rs) 的 map/prog fd 生命周期、`dup`/`close`、跨进程隔离与 info 截断用例。
   - 状态：[X]
   - 详情：fd 安装/查找见 [src/kernel/functions/debug/ebpf.rs](../../src/kernel/functions/debug/ebpf.rs) 的 `install_bpf_file`/`lookup_bpf_map`/`lookup_bpf_prog`；对象模型见 [src/kernel/privileged/debug/ebpf.rs](../../src/kernel/privileged/debug/ebpf.rs)。
 
 - **B-05 `sys_bpf` 权限门未接线**
-  - 描述：**未接线（安全相关）**。`sys_bpf` 入口只检查 `bpf_is_initialized()`，没有 capability / UID / namespace / ownership 校验；任何用户进程都可创建 map、加载程序、读写任意 map ID。若上层没有统一拦截，这是权限边界缺口。
-  - 方案：在 `functions::debug::ebpf::bpf_syscall` 或 `sys_bpf` 入口加能力门（至少 root/CAP_BPF 等价物），并按进程记录 map/prog 所有权；补负测试：无权限调用返回 `EPERM`，跨进程 handle 不可用。若设计上只允许内核内部使用，直接不暴露 `SYS_BPF` 分支。
-  - 状态：[~]
-  - 触发条件：当出现真实 BPF 用户态需求或安全审计要求时，先按「BPF 关闭顺序」决策 B-01（Linux ABI 对齐或私有 ABI），再评估本项；0.1 不实装、不宣称。
-  - 详情：`sys_bpf` 仅有 `if !bpf_is_initialized() { return -EAGAIN }`；`dispatch_other` 的 `SYS_BPF` 分支直接调用，无额外检查。
+  - 描述：**已关闭（BPF-2）**。新增 SYSTEM 域专用能力位 `SYSTEM_CAP_BPF`（bit11），`functions::debug::ebpf::bpf_syscall` 在初始化检查后、命令解析前调用 `current_has_bpf_capability()`；无此位统一返回 `EPERM`，bootstrap PWM 0 恒有。BPF 对象访问仍以当前进程 fd 表为准（跨进程 fd 不可解析，传递另见 BPF-8），不依赖 UID/root 或 `CAP_SYS_ADMIN` 越权复用。
+  - 方案：已按专用能力位落地；回归锁 `bpf_uapi_abi_test.rs::bpf_syscall_requires_system_bpf_capability` 覆盖无能力 `EPERM`（权限门先于命令解析）、授予 `SYSTEM_CAP_BPF` 后放行、登出回 bootstrap PWM 0 放行，以及既有跨进程 fd 隔离用例。
+  - 状态：[X]
+  - 详情：能力定义见 [src/kernel/privileged/sgeg/capability.rs](../../src/kernel/privileged/sgeg/capability.rs) 与 `sgeg/mod.rs` re-export；入口门见 [src/kernel/functions/debug/ebpf.rs](../../src/kernel/functions/debug/ebpf.rs) 的 `current_has_bpf_capability`/`bpf_syscall`；决策记录 `DECISION-BPF-02`。
 
 ### Map 语义
 
@@ -93,11 +92,10 @@
   - 详情：`BpfHelper::execute` 的 `MAP_LOOKUP_ELEM`；`BpfMap` 存储为 `BTreeMap<Vec<u8>, Vec<u8>>` / `Vec<Option<Vec<u8>>>`；`BpfVerifier::verify` 只接收 `BpfProg`，不接收 map 表。当前 status-only 路径本身不暴露指针，**不是已可利用漏洞**，但属于 ABI 不完整。
 
 - **B-09 map 参数/内存配额校验不足**
-  - 描述：**未实现（资源/参数校验）**。`BpfMap::create` 只拒绝 0；`max_entries` 直接用于 Array 预分配，`key_size` / `value_size` 无上限；`BPF_MAP_CREATE` 可由用户传入巨大值，`bpf_copy_in` 按 `value_size` 分配。Array 的 `key_size` 只支持 1/2/4/8，create 不拒绝其他值，后续所有操作静默失败。
-  - 方案：定义 `BPF_MAX_KEY_SIZE` / `BPF_MAX_VALUE_SIZE` / `BPF_MAX_ENTRIES` 并在 create 拒绝；Array 仅允许 1/2/4/8，或统一转为 u32 索引；分配失败返回 `ENOMEM`，不 panic；补边界测试（0、上限、上限+1、Array 非标准 key_size）。
-  - 状态：[~]
-  - 触发条件：当出现真实 BPF 用户态需求或安全审计要求时，先按「BPF 关闭顺序」决策 B-01（Linux ABI 对齐或私有 ABI），再评估本项；0.1 不实装、不宣称。
-  - 详情：`BpfMap::create` 只做非零检查；Array 用 `(0..max_entries).map(|_| None).collect()` 预分配；`key_to_index` 的 `_ => None`；`bpf_cmd_map_create` 不校验上限。
+  - 描述：**已关闭（BPF-2）**。定义 `BPF_MAX_KEY_SIZE=512`、`BPF_MAX_VALUE_SIZE=4096`、`BPF_MAX_ENTRIES=65536`、`BPF_MAX_MAP_BYTES=4 MiB` 与每 entry 保守元数据开销估算；`BpfMap::create_with_name` 零值/超单项上限/Array 非 1/2/4/8 key_size 返回 `EINVAL`，组合超内存预算返回 `ENOMEM`；Array 预分配改 `try_reserve_exact`，Hash/Array 键值副本、`bpf_copy_in`、lookup 临时 value 与 prog insns 分配全部走可失败路径并传播 `ENOMEM`，不 panic。`bpf_copy_in` 与 `update` 不再使用无界 `vec!`/`to_vec` 直接吞分配失败。
+  - 方案：已按集中常量与可失败分配落地；回归锁 `bpf_uapi_abi_test.rs::map_create_enforces_parameter_and_memory_quotas` 覆盖 0、上限、上限+1、Array 非标准 key_size、4 MiB 预算 `ENOMEM` 与上限边界；内核单测 `map_params_enforce_bounds_and_array_key_width` 覆盖同一组边界与 unsupported 类型 `EOPNOTSUPP`。
+  - 状态：[X]
+  - 详情：实现见 [src/kernel/privileged/debug/ebpf.rs](../../src/kernel/privileged/debug/ebpf.rs) 的 `validate_map_params`/`estimate_map_bytes`/`BpfMap::create_with_name`/`BpfMap::update` 与 [src/kernel/functions/debug/ebpf.rs](../../src/kernel/functions/debug/ebpf.rs) 的 `alloc_zeroed_bytes`/`bpf_copy_in`；决策记录 `DECISION-BPF-02`。
 
 ### 验证器
 
@@ -170,7 +168,7 @@
 
 ### BPF 关联
 
-- BPF 完整化计划：[bpf-completion-project.md](./bpf-completion-project.md)（BPF-0..BPF-7，B-01 已拍板方案 A，BPF-0/BPF-1 已收口）。
+- BPF 完整化计划：[bpf-completion-project.md](./bpf-completion-project.md)（BPF-0..BPF-8，B-01 已拍板方案 A，BPF-0/BPF-1/BPF-2 已收口，BPF_OBJ_PIN/GET 与跨进程 fd passing 排入 BPF-8）。
 - K-3 条目：[decision-d-kview-retirement.md](./decision-d-kview-retirement.md) 的「K-3：BPF 验证器类型追踪」。
 - K-4 路径：[k4-p8-implementation-path.md](./k4-p8-implementation-path.md)。
 - 验证器：[src/kernel/functions/debug/ebpf_verifier.rs](../../src/kernel/functions/debug/ebpf_verifier.rs)。

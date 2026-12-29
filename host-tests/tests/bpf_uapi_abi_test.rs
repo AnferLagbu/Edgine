@@ -1,18 +1,24 @@
-//! BPF-1: Linux `bpf(2)` UAPI 对齐 + 进程 fd 对象模型行为回归锁.
+//! BPF-1/BPF-2: Linux `bpf(2)` UAPI 对齐 + 进程 fd 对象模型 + 权限门/配额回归锁.
 //!
 //! 覆盖:
 //! - 枚举/命令/attr 偏移/helper 编号与 Linux UAPI 值域一致（`edgine-abi` 单源）；
 //! - `BPF_MAP_CREATE`/`BPF_PROG_LOAD` 返回真实进程 fd、`close` 回收、`dup` 共享；
 //! - map 元素操作与 `BPF_OBJ_GET_INFO_BY_FD` 最小元数据；
-//! - 跨进程 fd 隔离与未支持命令/类型/属性字段 fail-closed 负测试.
+//! - 跨进程 fd 隔离与未支持命令/类型/属性字段 fail-closed 负测试；
+//! - 无 `SYSTEM_CAP_BPF` 身份统一 `EPERM`，授权后放行；
+//! - map key/value/entries 上限、Array key 宽度与单 map 内存配额 (`ENOMEM`).
 
 use std::sync::{Mutex, Once};
 
 use edgine::kernel::functions::debug::ebpf::{self, BpfInsn};
 use edgine::kernel::functions::fs::handle::vfs_dup;
 use edgine::kernel::functions::fs::open::close_syscall;
+use edgine::kernel::functions::sgeg::types::{CapBits, CapDomain};
 use edgine::kernel::privileged::debug::ebpf::opcode;
 use edgine::kernel::privileged::proc::{PROCESS_TABLE, Process, Scheduler};
+use edgine::kernel::privileged::sgeg::SYSTEM_CAP_BPF;
+use edgine::kernel::privileged::sgeg::identity;
+use edgine::kernel::privileged::sgeg::session;
 use edgine_abi::bpf as abi;
 
 /// 本测试二进制内串行化全局进程表 / 当前进程 / `OpenFileTable` 操作.
@@ -408,4 +414,105 @@ fn unsupported_commands_types_and_attrs_fail_closed() {
     let mut log_attr = prog_load_attr(abi::BPF_PROG_TYPE_SOCKET_FILTER, &insns, license);
     put_u32(&mut log_attr, abi::BPF_PROG_LOAD_LOG_LEVEL, 1);
     assert_eq!(syscall(abi::BPF_PROG_LOAD, &log_attr), -22);
+}
+
+#[test]
+fn bpf_syscall_requires_system_bpf_capability() {
+    let _guard = GLOBAL.lock().expect("全局测试锁");
+    init_bpf_once();
+    let _proc = TestProc::new("bpf-capability-gate");
+
+    let table = identity::get_table();
+    let note = "bpf2-cap-user";
+    let password = "bpf2-cap-password";
+    let pwm = table.create(password, note, 0).expect("测试身份创建应成功");
+    session::login(note, password).expect("测试身份登录应成功");
+    assert_eq!(session::get_current_pwm(), pwm);
+
+    let attr = map_create_attr(abi::BPF_MAP_TYPE_HASH, 4, 8, 4);
+    assert_eq!(
+        syscall(abi::BPF_MAP_CREATE, &attr),
+        -1,
+        "无 SYSTEM_CAP_BPF 身份创建 map 必须返回 EPERM"
+    );
+    assert_eq!(syscall(99, &attr), -1, "权限门必须先于命令解析拒绝未知命令");
+
+    // 仅补齐 BPF 能力位后放行，验证专用能力位确实被入口读取.
+    identity::find(pwm)
+        .expect("测试身份应存在")
+        .fetch_or_caps(CapDomain::SYSTEM, CapBits(SYSTEM_CAP_BPF));
+    let fd = syscall(abi::BPF_MAP_CREATE, &attr);
+    assert!((3..=64).contains(&fd), "授权后 MAP_CREATE 应成功, got {fd}");
+    assert_eq!(close_syscall(i32::try_from(fd).expect("fd")), Ok(0));
+
+    session::logout();
+    assert_eq!(session::get_current_pwm(), 0, "登出应回到 bootstrap PWM 0");
+    let fd0 = syscall(abi::BPF_MAP_CREATE, &attr);
+    assert!(fd0 >= 3, "bootstrap PWM 0 应具备全部能力, got {fd0}");
+    assert_eq!(close_syscall(i32::try_from(fd0).expect("fd0")), Ok(0));
+
+    table.delete(pwm).expect("测试身份清理应成功");
+}
+
+#[test]
+fn map_create_enforces_parameter_and_memory_quotas() {
+    let _guard = GLOBAL.lock().expect("全局测试锁");
+    init_bpf_once();
+    let _proc = TestProc::new("bpf-map-quota");
+    assert_eq!(ebpf::BPF_MAX_MAP_BYTES, 4 * 1024 * 1024);
+
+    // 零值与单项越界统一 EINVAL.
+    for (key_size, value_size, max_entries) in [
+        (0u32, 8u32, 4u32),
+        (4, 0, 4),
+        (4, 8, 0),
+        (ebpf::BPF_MAX_KEY_SIZE + 1, 8, 4),
+        (4, ebpf::BPF_MAX_VALUE_SIZE + 1, 4),
+        (4, 8, ebpf::BPF_MAX_ENTRIES + 1),
+    ] {
+        let attr = map_create_attr(abi::BPF_MAP_TYPE_HASH, key_size, value_size, max_entries);
+        assert_eq!(
+            syscall(abi::BPF_MAP_CREATE, &attr),
+            -22,
+            "越界参数 ({key_size}, {value_size}, {max_entries}) 必须 EINVAL"
+        );
+    }
+
+    // Array key_size 仅允许 1/2/4/8，其他宽度在 create 即拒绝.
+    for key_size in [1u32, 2, 4, 8] {
+        let attr = map_create_attr(abi::BPF_MAP_TYPE_ARRAY, key_size, 8, 4);
+        let fd = syscall(abi::BPF_MAP_CREATE, &attr);
+        assert!((3..=64).contains(&fd), "Array key_size={key_size} 应允许");
+        assert_eq!(close_syscall(i32::try_from(fd).expect("fd")), Ok(0));
+    }
+    for key_size in [3u32, 5, 16, ebpf::BPF_MAX_KEY_SIZE] {
+        let attr = map_create_attr(abi::BPF_MAP_TYPE_ARRAY, key_size, 8, 4);
+        assert_eq!(
+            syscall(abi::BPF_MAP_CREATE, &attr),
+            -22,
+            "Array key_size={key_size} 必须 EINVAL"
+        );
+    }
+
+    // 单项合法但预估内存超过 4 MiB 预算：ENOMEM，不进入大块预分配.
+    let big_array = map_create_attr(abi::BPF_MAP_TYPE_ARRAY, 4, ebpf::BPF_MAX_VALUE_SIZE, 2048);
+    assert_eq!(syscall(abi::BPF_MAP_CREATE, &big_array), -12);
+    let big_hash = map_create_attr(abi::BPF_MAP_TYPE_HASH, 8, ebpf::BPF_MAX_VALUE_SIZE, 2048);
+    assert_eq!(syscall(abi::BPF_MAP_CREATE, &big_hash), -12);
+
+    // 上限边界本身可按预算创建（Hash 无预分配，Array 4*8 key/value 组合约 2 MiB）.
+    let max_hash = map_create_attr(abi::BPF_MAP_TYPE_HASH, 4, 8, ebpf::BPF_MAX_ENTRIES);
+    let hash_fd = syscall(abi::BPF_MAP_CREATE, &max_hash);
+    assert!((3..=64).contains(&hash_fd), "Hash 上限边界应允许");
+    assert_eq!(
+        close_syscall(i32::try_from(hash_fd).expect("hash_fd")),
+        Ok(0)
+    );
+    let max_array = map_create_attr(abi::BPF_MAP_TYPE_ARRAY, 4, 8, ebpf::BPF_MAX_ENTRIES);
+    let array_fd = syscall(abi::BPF_MAP_CREATE, &max_array);
+    assert!((3..=64).contains(&array_fd), "Array 上限边界应允许");
+    assert_eq!(
+        close_syscall(i32::try_from(array_fd).expect("array_fd")),
+        Ok(0)
+    );
 }

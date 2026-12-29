@@ -74,6 +74,13 @@ pub const SYSTEM_CAP_UTS_SETNAME: u64 = 1 << 9;
 /// PWM 0 经 `engine::check` 恒全权.
 pub const SYSTEM_CAP_SET_RLIMIT: u64 = 1 << 10;
 
+/// SYSTEM 域 bit11 — 使用 `bpf(2)` 与 BPF 对象 (`BPF_MAP_CREATE` / `BPF_PROG_LOAD` 等).
+///
+/// 与 `CAP_SYS_ADMIN` (bit0) 分离: BPF 程序可访问内核探针与网络路径, 需要
+/// 独立授权; 无此位时 `bpf_syscall` 统一返回 `EPERM`. bootstrap PWM 0 经
+/// `engine::check` 恒有全部能力.
+pub const SYSTEM_CAP_BPF: u64 = 1 << 11;
+
 /// FS 域: 读取文件内容与元数据
 pub const FS_CAP_READ: u64 = 1 << 0;
 /// FS 域: 写入文件内容
