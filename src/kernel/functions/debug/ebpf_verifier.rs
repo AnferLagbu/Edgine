@@ -30,8 +30,8 @@
 use alloc::vec::Vec;
 
 use crate::privileged::debug::{
-    BPF_MAX_INSNS, BPF_REG_NUM, BPF_STACK_SIZE, BpfInsn, BpfProg, BpfProgType, BpfVerifier,
-    VerifyResult,
+    BPF_MAX_INSNS, BPF_REG_NUM, BPF_STACK_SIZE, BpfInsn, BpfMapMeta, BpfProg, BpfProgType,
+    BpfVerifier, VerifyResult,
 };
 
 /// 寄存器类型 (验证器内部状态, 策略相关, 不导出)
@@ -45,6 +45,10 @@ enum RegType {
     StackPtr,
     /// 指向上下文的指针
     CtxPtr,
+    /// 指向 map value 的非空指针（map lookup 结果经空检查后）.
+    MapValuePtr,
+    /// `map_lookup_elem` 返回值：可空 `MapValuePtr`，空检查前不得解引用.
+    MapValuePtrOrNull,
 }
 
 /// 验证器寄存器状态 (验证器内部状态)
@@ -57,8 +61,11 @@ enum RegType {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct RegState {
     const_value: u64,
-    /// `StackPtr` 相对 R10 的字节偏移 (R10 自身为 0, 栈内为负).
+    /// `StackPtr` 相对 R10 的字节偏移（R10 自身为 0，栈内为负）；
+    /// `MapValuePtr`/`MapValuePtrOrNull` 相对 value 起点的偏移.
     stack_off: i32,
+    /// `MapValuePtr`/`MapValuePtrOrNull` 所属 map 对象 id（其余类型为 0）.
+    map_id: u32,
     r#type: RegType,
     has_const: bool,
 }
@@ -68,6 +75,7 @@ impl RegState {
         Self {
             const_value: 0,
             stack_off: 0,
+            map_id: 0,
             r#type: RegType::NotInit,
             has_const: false,
         }
@@ -76,6 +84,7 @@ impl RegState {
         Self {
             const_value: 0,
             stack_off: 0,
+            map_id: 0,
             r#type: RegType::Scalar,
             has_const: false,
         }
@@ -85,6 +94,7 @@ impl RegState {
         Self {
             const_value: v,
             stack_off: 0,
+            map_id: 0,
             r#type: RegType::Scalar,
             has_const: true,
         }
@@ -109,6 +119,7 @@ impl RegState {
         Self {
             const_value: 0,
             stack_off: off,
+            map_id: 0,
             r#type: RegType::StackPtr,
             has_const: false,
         }
@@ -118,7 +129,28 @@ impl RegState {
         Self {
             const_value: 0,
             stack_off: 0,
+            map_id: 0,
             r#type: RegType::CtxPtr,
+            has_const: false,
+        }
+    }
+    /// 非空 map value 指针及其归属 map id 与 value 内偏移.
+    fn map_value_ptr(map_id: u32, off: i32) -> Self {
+        Self {
+            const_value: 0,
+            stack_off: off,
+            map_id,
+            r#type: RegType::MapValuePtr,
+            has_const: false,
+        }
+    }
+    /// 可空 map value 指针（lookup 结果，必须空检查）.
+    fn map_value_ptr_or_null(map_id: u32, off: i32) -> Self {
+        Self {
+            const_value: 0,
+            stack_off: off,
+            map_id,
+            r#type: RegType::MapValuePtrOrNull,
             has_const: false,
         }
     }
@@ -155,6 +187,43 @@ fn merge_reg(a: RegState, b: RegState) -> RegState {
             }
         }
         RegType::CtxPtr => RegState::ctx_ptr(),
+        RegType::MapValuePtr => {
+            if a.map_id == b.map_id && a.stack_off == b.stack_off {
+                RegState::map_value_ptr(a.map_id, a.stack_off)
+            } else {
+                RegState::new()
+            }
+        }
+        RegType::MapValuePtrOrNull => {
+            if a.map_id == b.map_id && a.stack_off == b.stack_off {
+                RegState::map_value_ptr_or_null(a.map_id, a.stack_off)
+            } else {
+                RegState::new()
+            }
+        }
+    }
+}
+
+/// 按 fd 查找当前加载快照中的 map 元数据.
+fn find_map_meta(maps: &[BpfMapMeta], fd: u32) -> Option<BpfMapMeta> {
+    maps.iter().find(|meta| meta.fd == fd).copied()
+}
+
+/// 按 map 对象 id 查找当前加载快照中的 map 元数据.
+fn map_meta_by_id(maps: &[BpfMapMeta], id: u32) -> Option<BpfMapMeta> {
+    maps.iter().find(|meta| meta.id == id).copied()
+}
+
+/// 将仍持有指定 map value 指针的寄存器统一置为未初始化（生命周期失效）.
+fn invalidate_map_value_regs(regs: &mut [RegState; BPF_REG_NUM], map_id: u32) {
+    for state in regs.iter_mut() {
+        if matches!(
+            state.r#type,
+            RegType::MapValuePtr | RegType::MapValuePtrOrNull
+        ) && state.map_id == map_id
+        {
+            *state = RegState::new();
+        }
     }
 }
 
@@ -211,6 +280,8 @@ mod opcode {
     pub const SUB: u8 = 0x10; // ALU 操作子码
     pub const MUL: u8 = 0x20; // ALU 操作子码
     pub const JA: u8 = 0x00; // JMP 操作子码: 无条件跳转
+    pub const JEQ: u8 = 0x10; // JMP 操作子码: 相等跳转
+    pub const JNE: u8 = 0x50; // JMP 操作子码: 不等跳转
     pub const CALL: u8 = 0x80; // JMP 操作子码: helper 调用
     pub const EXIT: u8 = 0x90; // JMP 操作子码: 退出
     pub const X: u8 = 0x08; // 源操作数为寄存器
@@ -302,6 +373,10 @@ const BPF_CTX_ACCESS_WINDOW: i32 = 4096;
 
 impl BpfVerifier for StandardBpfVerifier {
     fn verify(&self, prog: &BpfProg) -> VerifyResult {
+        self.verify_with_maps(prog, &[])
+    }
+
+    fn verify_with_maps(&self, prog: &BpfProg, maps: &[BpfMapMeta]) -> VerifyResult {
         // 前置校验: 规则 1/5 + 静态回边预算
         if let Some(err) = verify_program_checks(prog) {
             return err;
@@ -312,9 +387,9 @@ impl BpfVerifier for StandardBpfVerifier {
 
         // 直线程序走零状态表快路径 (bench 路径); 含跳转/提前退出走 CFG 工作队列.
         if needs_cfg(prog) {
-            verify_cfg(prog, BPF_MAX_VERIFY_WORK_ITEMS)
+            verify_cfg(prog, maps, BPF_MAX_VERIFY_WORK_ITEMS)
         } else {
-            verify_linear(prog)
+            verify_linear(prog, maps)
         }
     }
 }
@@ -334,10 +409,10 @@ fn needs_cfg(prog: &BpfProg) -> bool {
 }
 
 /// 直线程序验证: 单一路径依次验证每条指令.
-fn verify_linear(prog: &BpfProg) -> VerifyResult {
+fn verify_linear(prog: &BpfProg, maps: &[BpfMapMeta]) -> VerifyResult {
     let mut regs = entry_regs();
     for (pc, insn) in prog.insns.iter().enumerate() {
-        if let Err(err) = verify_insn(&mut regs, prog, pc, *insn) {
+        if let Err(err) = verify_insn(&mut regs, prog, pc, *insn, maps) {
             return err;
         }
     }
@@ -347,7 +422,7 @@ fn verify_linear(prog: &BpfProg) -> VerifyResult {
 /// CFG 工作队列验证: 按可达边传播状态, 合流点保守合并.
 ///
 /// `max_work` 限制工作项处理次数 (测试可用较小预算验证超限拒绝路径).
-fn verify_cfg(prog: &BpfProg, max_work: u32) -> VerifyResult {
+fn verify_cfg(prog: &BpfProg, maps: &[BpfMapMeta], max_work: u32) -> VerifyResult {
     let insn_count = prog.insns.len();
     let mut states: Vec<Option<RegFile>> = Vec::new();
     if states.try_reserve_exact(insn_count).is_err() {
@@ -377,7 +452,7 @@ fn verify_cfg(prog: &BpfProg, max_work: u32) -> VerifyResult {
         };
         let mut state = incoming;
         let insn = prog.insns[pc];
-        if let Err(err) = verify_insn(&mut state, prog, pc, insn) {
+        if let Err(err) = verify_insn(&mut state, prog, pc, insn, maps) {
             return err;
         }
 
@@ -386,13 +461,17 @@ fn verify_cfg(prog: &BpfProg, max_work: u32) -> VerifyResult {
             Ok(count) => count,
             Err(err) => return err,
         };
-        for &succ in &successors[..successor_count] {
+        for (edge_idx, &succ) in successors[..successor_count].iter().enumerate() {
+            let mut edge_state = state;
+            if successor_count == 2 {
+                refine_branch_state(&mut edge_state, insn, edge_idx == 0);
+            }
             let changed = match &mut states[succ] {
                 None => {
-                    states[succ] = Some(state);
+                    states[succ] = Some(edge_state);
                     true
                 }
-                Some(existing) => merge_state(existing, &state),
+                Some(existing) => merge_state(existing, &edge_state),
             };
             if changed {
                 if work.try_reserve(1).is_err() {
@@ -403,6 +482,28 @@ fn verify_cfg(prog: &BpfProg, max_work: u32) -> VerifyResult {
         }
     }
     VerifyResult::Ok
+}
+
+/// 条件跳转边上的类型精化：仅对 `OrNull == 0` / `OrNull != 0` 模式
+/// 将对应分支的寄存器精化为非空 `MapValuePtr` 或常量 0 标量.
+fn refine_branch_state(state: &mut RegFile, insn: BpfInsn, taken: bool) {
+    let dst = insn.dst() as usize;
+    let state_dst = state[dst];
+    if state_dst.r#type != RegType::MapValuePtrOrNull || (insn.op & opcode::X) != 0 || insn.imm != 0
+    {
+        return;
+    }
+    let op_low = insn.op & 0xf0;
+    let non_null = match op_low {
+        opcode::JEQ => !taken,
+        opcode::JNE => taken,
+        _ => return,
+    };
+    state[dst] = if non_null {
+        RegState::map_value_ptr(state_dst.map_id, state_dst.stack_off)
+    } else {
+        RegState::const_value(0)
+    };
 }
 
 /// 计算一条已通过验证指令的后继 pc (最多 2 个: 条件跳转的 target/fallthrough).
@@ -542,12 +643,58 @@ fn adjust_stack_ptr(state: RegState, op_low: u8, imm: i32) -> Option<RegState> {
     }
 }
 
+/// map value 指针的 ADD/SUB 立即数调整; 结果必须落在 `[0, value_size]` 内.
+fn adjust_map_value_ptr(
+    state: RegState,
+    op_low: u8,
+    imm: i32,
+    maps: &[BpfMapMeta],
+) -> Option<RegState> {
+    let meta = map_meta_by_id(maps, state.map_id)?;
+    let value_size = i32::try_from(meta.value_size).ok()?;
+    let base = i64::from(state.stack_off);
+    let delta = i64::from(imm);
+    let next = match op_low {
+        opcode::ADD => base.checked_add(delta)?,
+        opcode::SUB => base.checked_sub(delta)?,
+        _ => return None,
+    };
+    let next = i32::try_from(next).ok()?;
+    if next >= 0 && next <= value_size {
+        Some(RegState::map_value_ptr(state.map_id, next))
+    } else {
+        None
+    }
+}
+
+/// map value 内偏移 + 指令偏移/访问宽度是否落在 `[0, value_size]` 内.
+fn map_value_access_ok(state: RegState, insn_off: i16, size: usize, maps: &[BpfMapMeta]) -> bool {
+    let Some(meta) = map_meta_by_id(maps, state.map_id) else {
+        return false;
+    };
+    if state.stack_off < 0 {
+        return false;
+    }
+    let Some(eff) = i64::from(state.stack_off).checked_add(i64::from(insn_off)) else {
+        return false;
+    };
+    let Ok(size_i64) = i64::try_from(size) else {
+        return false;
+    };
+    if eff < 0 {
+        return false;
+    }
+    eff.checked_add(size_i64)
+        .is_some_and(|end| end <= i64::from(meta.value_size))
+}
+
 /// 单条指令验证 (规则 2/7 前置检查, 之后按指令类别分派)
 fn verify_insn(
     regs: &mut [RegState; BPF_REG_NUM],
     prog: &BpfProg,
     pc: usize,
     insn: BpfInsn,
+    maps: &[BpfMapMeta],
 ) -> Result<(), VerifyResult> {
     // 规则 2: 寄存器编号检查
     let dst = insn.dst() as usize;
@@ -558,11 +705,11 @@ fn verify_insn(
         ));
     }
 
-    // 规则 7: R10 只读 (帧指针只能作为基址, 不能被任何写寄存器指令改写).
+    // 规则 7: R10 只读 (帧指针只能作为 ST/STX 基址, 不能被写寄存器指令改写).
     if dst == reg::R10
         && matches!(
             insn.class(),
-            opcode::ST | opcode::STX | opcode::ALU | opcode::ALU64 | opcode::LD | opcode::LDX
+            opcode::ALU | opcode::ALU64 | opcode::LD | opcode::LDX
         )
     {
         return Err(VerifyResult::Err(
@@ -574,12 +721,12 @@ fn verify_insn(
 
     // 跳转目标 / helper 调用 / 条件跳转操作数检查
     if class == opcode::JMP || class == opcode::JMP32 {
-        verify_jump(regs, prog, pc, insn, dst, src)?;
+        verify_jump(regs, prog, pc, insn, dst, src, maps)?;
     }
 
     // ALU 操作
     if class == opcode::ALU || class == opcode::ALU64 {
-        verify_alu(regs, pc, insn, dst, src, class)?;
+        verify_alu(regs, pc, insn, dst, src, class, maps)?;
     }
 
     // LD: 加载到寄存器
@@ -587,12 +734,12 @@ fn verify_insn(
         verify_ld(regs, prog, pc, insn, dst, src)?;
     }
     if class == opcode::LDX {
-        verify_ldx(regs, pc, insn, dst, src)?;
+        verify_ldx(regs, pc, insn, dst, src, maps)?;
     }
 
     // ST/STX: 存储操作
     if class == opcode::ST || class == opcode::STX {
-        verify_store(regs, pc, insn, dst, src, class)?;
+        verify_store(regs, pc, insn, dst, src, class, maps)?;
     }
 
     Ok(())
@@ -606,6 +753,7 @@ fn verify_jump(
     insn: BpfInsn,
     dst: usize,
     src: usize,
+    maps: &[BpfMapMeta],
 ) -> Result<(), VerifyResult> {
     let op_low = insn.op & 0xf0;
     if op_low == opcode::JA {
@@ -613,7 +761,7 @@ fn verify_jump(
         check_jump_target(prog, pc, insn, "jump out of bounds")?;
     } else if op_low == opcode::CALL {
         // Helper 调用: 仅接受标准 helper 编码; BPF-to-BPF 伪调用未支持, 显式拒绝.
-        verify_helper_call(regs, pc, insn, dst, src)?;
+        verify_helper_call(regs, pc, insn, dst, src, maps)?;
     } else if op_low == opcode::EXIT {
         // EXIT 返回 R0 给调用方, 必须是已初始化标量; 指针返还会泄漏内核地址.
         if regs[reg::R0].r#type != RegType::Scalar {
@@ -639,6 +787,22 @@ fn verify_jump(
             return Err(VerifyResult::Err(
                 alloc::format!("use of uninitialized R{dst} at pc={pc}").into_bytes(),
             ));
+        }
+        let is_pointer =
+            |t: RegType| matches!(t, RegType::MapValuePtr | RegType::MapValuePtrOrNull);
+        if is_pointer(regs[dst].r#type)
+            || (insn.op & opcode::X != 0 && is_pointer(regs[src].r#type))
+        {
+            let is_null_check = insn.class() == opcode::JMP
+                && (insn.op & opcode::X) == 0
+                && insn.imm == 0
+                && (op_low == opcode::JEQ || op_low == opcode::JNE)
+                && regs[dst].r#type == RegType::MapValuePtrOrNull;
+            if !is_null_check {
+                return Err(VerifyResult::Err(
+                    alloc::format!("invalid map value pointer condition at pc={pc}").into_bytes(),
+                ));
+            }
         }
     }
 
@@ -691,6 +855,156 @@ fn count_backward_jump(pc: usize, insn: BpfInsn, path_depth: &mut u32) -> Result
     Ok(())
 }
 
+/// 校验 map helper 的 key/value 指针参数：允许栈、ctx 或非空 `MapValuePtr`，
+/// 并按目标 map 的 `value_size` 对 `MapValuePtr` 做边界检查；`OrNull` 必须先空检查.
+fn verify_map_pointer_arg(
+    state: RegState,
+    needed: u32,
+    meta: BpfMapMeta,
+    pc: usize,
+    helper_id: u32,
+    arg_reg: usize,
+) -> Result<(), VerifyResult> {
+    let needed_usize = usize::try_from(needed).unwrap_or(usize::MAX);
+    match state.r#type {
+        RegType::StackPtr if state.stack_off < 0 => {
+            let available = state.stack_off.unsigned_abs() as usize;
+            if needed_usize > available {
+                return Err(VerifyResult::Err(
+                    alloc::format!(
+                        "helper {helper_id} at pc={pc} map pointer R{arg_reg} exceeds stack"
+                    )
+                    .into_bytes(),
+                ));
+            }
+        }
+        RegType::CtxPtr => {
+            if needed_usize > usize::try_from(BPF_CTX_ACCESS_WINDOW).unwrap_or(0) {
+                return Err(VerifyResult::Err(
+                    alloc::format!(
+                        "helper {helper_id} at pc={pc} map pointer R{arg_reg} exceeds ctx"
+                    )
+                    .into_bytes(),
+                ));
+            }
+        }
+        RegType::MapValuePtr => {
+            let value_size = usize::try_from(meta.value_size).unwrap_or(0);
+            let Ok(offset) = usize::try_from(state.stack_off) else {
+                return Err(VerifyResult::Err(
+                    alloc::format!(
+                        "helper {helper_id} at pc={pc} map value pointer R{arg_reg} out of range"
+                    )
+                    .into_bytes(),
+                ));
+            };
+            if offset.saturating_add(needed_usize) > value_size {
+                return Err(VerifyResult::Err(
+                    alloc::format!(
+                        "helper {helper_id} at pc={pc} map value pointer R{arg_reg} out of range"
+                    )
+                    .into_bytes(),
+                ));
+            }
+        }
+        RegType::MapValuePtrOrNull => {
+            return Err(VerifyResult::Err(
+                alloc::format!(
+                    "helper {helper_id} at pc={pc} requires null-check before using R{arg_reg}"
+                )
+                .into_bytes(),
+            ));
+        }
+        _ => {
+            return Err(VerifyResult::Err(
+                alloc::format!(
+                    "helper {helper_id} at pc={pc} requires R{arg_reg} pointer, got {:?}",
+                    state.r#type
+                )
+                .into_bytes(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// 解析 map helper 的 map 元数据：要求 R1 为常量 map fd 且在已加载 map 表内.
+fn resolve_map_helper_meta(
+    regs: &[RegState; BPF_REG_NUM],
+    helper_id: u32,
+    pc: usize,
+    maps: &[BpfMapMeta],
+) -> Result<Option<BpfMapMeta>, VerifyResult> {
+    let is_map_helper = matches!(
+        helper_id,
+        helper_id::MAP_LOOKUP_ELEM | helper_id::MAP_UPDATE_ELEM | helper_id::MAP_DELETE_ELEM
+    );
+    if !is_map_helper {
+        return Ok(None);
+    }
+    if regs[1].r#type != RegType::Scalar {
+        return Err(VerifyResult::Err(
+            alloc::format!(
+                "map helper requires constant map fd in R1 at pc={pc}, got {:?}",
+                regs[1].r#type
+            )
+            .into_bytes(),
+        ));
+    }
+    let Some(fd_u64) = regs[1].constant() else {
+        return Err(VerifyResult::Err(
+            alloc::format!("map helper requires constant map fd in R1 at pc={pc}").into_bytes(),
+        ));
+    };
+    let Ok(fd) = u32::try_from(fd_u64) else {
+        return Err(VerifyResult::Err(
+            alloc::format!("map helper requires constant map fd in R1 at pc={pc}").into_bytes(),
+        ));
+    };
+    let Some(meta) = find_map_meta(maps, fd) else {
+        return Err(VerifyResult::Err(
+            alloc::format!("unknown map fd {fd} at pc={pc}").into_bytes(),
+        ));
+    };
+    Ok(Some(meta))
+}
+
+/// 校验 map helper 的 key/value/flags 参数与目标 map 的尺寸约束.
+fn verify_map_helper_args(
+    regs: &[RegState; BPF_REG_NUM],
+    helper_id: u32,
+    pc: usize,
+    meta: BpfMapMeta,
+) -> Result<(), VerifyResult> {
+    match helper_id {
+        helper_id::MAP_LOOKUP_ELEM | helper_id::MAP_DELETE_ELEM => {
+            verify_map_pointer_arg(regs[2], meta.key_size, meta, pc, helper_id, 2)?;
+        }
+        helper_id::MAP_UPDATE_ELEM => {
+            verify_map_pointer_arg(regs[2], meta.key_size, meta, pc, helper_id, 2)?;
+            verify_map_pointer_arg(regs[3], meta.value_size, meta, pc, helper_id, 3)?;
+            if regs[4].r#type != RegType::Scalar {
+                return Err(VerifyResult::Err(
+                    alloc::format!(
+                        "helper {helper_id} at pc={pc} requires R4 scalar flags, got {:?}",
+                        regs[4].r#type
+                    )
+                    .into_bytes(),
+                ));
+            }
+            if let Some(flags) = regs[4].constant()
+                && flags > u64::from(2u32)
+            {
+                return Err(VerifyResult::Err(
+                    alloc::format!("invalid map update flags {flags} at pc={pc}").into_bytes(),
+                ));
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
 /// Helper 调用验证 (K-3: 按签名校验标量/指针类型, 拒绝标量冒充指针).
 fn verify_helper_call(
     regs: &mut [RegState; BPF_REG_NUM],
@@ -698,6 +1012,7 @@ fn verify_helper_call(
     insn: BpfInsn,
     dst: usize,
     src: usize,
+    maps: &[BpfMapMeta],
 ) -> Result<(), VerifyResult> {
     if dst != 0 || src != 0 || insn.off != 0 {
         return Err(VerifyResult::Err(
@@ -714,6 +1029,11 @@ fn verify_helper_call(
             alloc::format!("unknown helper {helper_id} at pc={pc}").into_bytes(),
         ));
     }
+    let target_meta = resolve_map_helper_meta(regs, helper_id, pc, maps)?;
+    if let Some(meta) = target_meta {
+        verify_map_helper_args(regs, helper_id, pc, meta)?;
+    }
+
     for (idx, kind) in helper_args(helper_id).iter().enumerate() {
         let arg_reg = idx + 1;
         let state = regs[arg_reg];
@@ -732,6 +1052,15 @@ fn verify_helper_call(
             ArgKind::Pointer => match state.r#type {
                 RegType::StackPtr if state.stack_off < 0 => {}
                 RegType::CtxPtr => {}
+                RegType::MapValuePtr if state.stack_off >= 0 => {}
+                RegType::MapValuePtrOrNull => {
+                    return Err(VerifyResult::Err(
+                        alloc::format!(
+                            "helper {helper_id} at pc={pc} requires null-check before using R{arg_reg}"
+                        )
+                        .into_bytes(),
+                    ));
+                }
                 _ => {
                     return Err(VerifyResult::Err(
                         alloc::format!(
@@ -744,9 +1073,20 @@ fn verify_helper_call(
             },
         }
     }
-    // 调用后 R0 为标量返回值; R1..R5 为 helper 调用约定 scratch, 统一标为未初始化,
-    // 防止程序在调用后继续把旧指针/标量当作有效值使用.
-    regs[reg::R0] = RegState::scalar();
+
+    // 生命周期失效：同一 map 的 update/delete/lookup 都使已有 map value 指针失效.
+    if let Some(meta) = target_meta {
+        invalidate_map_value_regs(regs, meta.id);
+    }
+    // 调用后 R0 为标量返回值（map lookup 为可空 MapValuePtr）;
+    // R1..R5 为 helper 调用约定 scratch, 统一标为未初始化.
+    regs[reg::R0] = if let Some(meta) = target_meta
+        && helper_id == helper_id::MAP_LOOKUP_ELEM
+    {
+        RegState::map_value_ptr_or_null(meta.id, 0)
+    } else {
+        RegState::scalar()
+    };
     for slot in &mut regs[1..=5] {
         *slot = RegState::new();
     }
@@ -761,6 +1101,7 @@ fn verify_alu(
     dst: usize,
     src: usize,
     class: u8,
+    maps: &[BpfMapMeta],
 ) -> Result<(), VerifyResult> {
     let op_low = insn.op & 0xf0;
     let src_is_reg = (insn.op & opcode::X) != 0;
@@ -774,7 +1115,13 @@ fn verify_alu(
             }
             // 32 位 MOV 会截断指针高 32 位, 不能保留指针 provenance.
             if class != opcode::ALU64
-                && matches!(regs[src].r#type, RegType::StackPtr | RegType::CtxPtr)
+                && matches!(
+                    regs[src].r#type,
+                    RegType::StackPtr
+                        | RegType::CtxPtr
+                        | RegType::MapValuePtr
+                        | RegType::MapValuePtrOrNull
+                )
             {
                 return Err(VerifyResult::Err(
                     alloc::format!("MOV32 cannot copy pointer at pc={pc}").into_bytes(),
@@ -787,9 +1134,15 @@ fn verify_alu(
         return Ok(());
     }
 
-    // 指针只能做受限的栈偏移加减; 任何寄存器运算或对 CtxPtr 的算术都拒绝.
-    let dst_is_ptr = matches!(regs[dst].r#type, RegType::StackPtr | RegType::CtxPtr);
-    let src_is_ptr = src_is_reg && matches!(regs[src].r#type, RegType::StackPtr | RegType::CtxPtr);
+    // 指针只能做受限的偏移加减; 任何寄存器运算或对 CtxPtr 的算术都拒绝.
+    let is_pointer_type = |t: RegType| {
+        matches!(
+            t,
+            RegType::StackPtr | RegType::CtxPtr | RegType::MapValuePtr | RegType::MapValuePtrOrNull
+        )
+    };
+    let dst_is_ptr = is_pointer_type(regs[dst].r#type);
+    let src_is_ptr = src_is_reg && is_pointer_type(regs[src].r#type);
     // 32 位 ALU 会截断 64 位指针, 任何指针参与 ALU32 都必须拒绝.
     if class != opcode::ALU64 && (dst_is_ptr || src_is_ptr) {
         return Err(VerifyResult::Err(
@@ -800,6 +1153,13 @@ fn verify_alu(
         if regs[dst].r#type == RegType::StackPtr
             && !src_is_reg
             && let Some(next) = adjust_stack_ptr(regs[dst], op_low, insn.imm)
+        {
+            regs[dst] = next;
+            return Ok(());
+        }
+        if regs[dst].r#type == RegType::MapValuePtr
+            && !src_is_reg
+            && let Some(next) = adjust_map_value_ptr(regs[dst], op_low, insn.imm, maps)
         {
             regs[dst] = next;
             return Ok(());
@@ -921,6 +1281,7 @@ fn verify_ldx(
     insn: BpfInsn,
     dst: usize,
     src: usize,
+    maps: &[BpfMapMeta],
 ) -> Result<(), VerifyResult> {
     if regs[src].r#type == RegType::NotInit {
         return Err(VerifyResult::Err(
@@ -953,6 +1314,24 @@ fn verify_ldx(
                 ));
             }
         }
+        RegType::MapValuePtr => {
+            if !map_value_access_ok(regs[src], insn.off, size, maps) {
+                return Err(VerifyResult::Err(
+                    alloc::format!(
+                        "map value load out of range at pc={pc}: base_off={} off={} size={size}",
+                        regs[src].stack_off,
+                        insn.off
+                    )
+                    .into_bytes(),
+                ));
+            }
+        }
+        RegType::MapValuePtrOrNull => {
+            return Err(VerifyResult::Err(
+                alloc::format!("map value load requires null-check at pc={pc} (R{src})")
+                    .into_bytes(),
+            ));
+        }
         _ => {
             return Err(VerifyResult::Err(
                 alloc::format!(
@@ -980,6 +1359,7 @@ fn verify_store(
     dst: usize,
     src: usize,
     class: u8,
+    maps: &[BpfMapMeta],
 ) -> Result<(), VerifyResult> {
     if class == opcode::STX && (insn.op & 0xe0) == opcode::ATOMIC {
         return Err(VerifyResult::Err(
@@ -1008,6 +1388,24 @@ fn verify_store(
                     .into_bytes(),
                 ));
             }
+        }
+        RegType::MapValuePtr => {
+            if !map_value_access_ok(regs[dst], insn.off, size, maps) {
+                return Err(VerifyResult::Err(
+                    alloc::format!(
+                        "map value store out of range at pc={pc}: base_off={} off={} size={size}",
+                        regs[dst].stack_off,
+                        insn.off
+                    )
+                    .into_bytes(),
+                ));
+            }
+        }
+        RegType::MapValuePtrOrNull => {
+            return Err(VerifyResult::Err(
+                alloc::format!("map value store requires null-check at pc={pc} (R{dst})")
+                    .into_bytes(),
+            ));
         }
         RegType::CtxPtr => {
             return Err(VerifyResult::Err(
@@ -1053,9 +1451,20 @@ fn is_valid_helper(id: u32) -> bool {
 mod tests {
     use super::*;
     use crate::privileged::debug::opcode;
-    use crate::privileged::debug::{BpfInsn, BpfProgType};
+    use crate::privileged::debug::{BpfInsn, BpfMapType, BpfProgType};
     use alloc::vec;
     use alloc::vec::Vec;
+
+    fn test_map_meta() -> BpfMapMeta {
+        BpfMapMeta {
+            fd: 0,
+            id: 1,
+            map_type: BpfMapType::Hash,
+            key_size: 8,
+            value_size: 8,
+            max_entries: 8,
+        }
+    }
 
     fn make_insn(op: u8, dst: u8, src: u8, off: i16, imm: i32) -> BpfInsn {
         // BpfInsn 已将 dst/src 打包进 dst_reg 字段, 构造统一走 BpfInsn::new.
@@ -1285,6 +1694,7 @@ mod tests {
             match h as u32 {
                 helper_id::MAP_UPDATE_ELEM => {
                     insns.push(make_insn(opcode::ALU64 | opcode::MOV, 1, 0, 0, 0));
+                    insns.push(make_insn(opcode::ALU64 | opcode::MOV, 4, 0, 0, 0));
                     insns.extend(stack_ptr_reg(2, -8));
                     insns.extend(stack_ptr_reg(3, -16));
                 }
@@ -1299,10 +1709,17 @@ mod tests {
                 _ => {}
             }
             insns.push(make_insn(opcode::JMP | opcode::CALL, 0, 0, 0, h));
+            // MapValuePtr 不能直接作为标量 EXIT 返回值, 测试中显式丢弃为标量.
+            if h as u32 == helper_id::MAP_LOOKUP_ELEM {
+                insns.push(make_insn(opcode::ALU64 | opcode::MOV, 0, 0, 0, 0));
+            }
             insns.push(make_insn(opcode::JMP | opcode::EXIT, 0, 0, 0, 0));
             let prog = make_prog(insns);
             assert!(
-                matches!(STANDARD_VERIFIER.verify(&prog), VerifyResult::Ok),
+                matches!(
+                    STANDARD_VERIFIER.verify_with_maps(&prog, &[test_map_meta()]),
+                    VerifyResult::Ok
+                ),
                 "helper {} should be accepted",
                 h
             );
@@ -1600,9 +2017,13 @@ mod tests {
             0,
             helper_id::MAP_LOOKUP_ELEM as i32,
         ));
+        insns.push(make_insn(opcode::ALU64 | opcode::MOV, 0, 0, 0, 0));
         insns.push(make_insn(opcode::JMP | opcode::EXIT, 0, 0, 0, 0));
         let prog = make_prog(insns);
-        assert!(matches!(STANDARD_VERIFIER.verify(&prog), VerifyResult::Ok));
+        assert!(matches!(
+            STANDARD_VERIFIER.verify_with_maps(&prog, &[test_map_meta()]),
+            VerifyResult::Ok
+        ));
     }
 
     #[test]
@@ -1618,10 +2039,14 @@ mod tests {
                 0,
                 helper_id::MAP_LOOKUP_ELEM as i32,
             ),
+            make_insn(opcode::ALU64 | opcode::MOV, 0, 0, 0, 0),
             make_insn(opcode::JMP | opcode::EXIT, 0, 0, 0, 0),
         ];
         let prog = make_prog(insns);
-        assert!(matches!(STANDARD_VERIFIER.verify(&prog), VerifyResult::Ok));
+        assert!(matches!(
+            STANDARD_VERIFIER.verify_with_maps(&prog, &[test_map_meta()]),
+            VerifyResult::Ok
+        ));
     }
 
     #[test]
@@ -1816,7 +2241,7 @@ mod tests {
         ];
         let prog = make_prog(insns);
         assert!(matches!(STANDARD_VERIFIER.verify(&prog), VerifyResult::Ok));
-        assert!(matches!(verify_cfg(&prog, 1), VerifyResult::Err(_)));
+        assert!(matches!(verify_cfg(&prog, &[], 1), VerifyResult::Err(_)));
     }
 
     #[test]
@@ -2030,6 +2455,153 @@ mod tests {
         ];
         assert!(matches!(
             STANDARD_VERIFIER.verify(&make_prog(insns)),
+            VerifyResult::Err(_)
+        ));
+    }
+    #[test]
+    fn test_bpf5_map_value_ptr_null_check_bounds_and_lifetimes() {
+        let mut meta = test_map_meta();
+        meta.key_size = 4;
+        let mut good = vec![
+            make_insn(opcode::ALU64 | opcode::MOV, 1, 0, 0, 0),
+            make_insn(opcode::ST | opcode::W, 10, 0, -4, 0),
+            make_insn(opcode::ALU64 | opcode::MOV | opcode::X, 2, 10, 0, 0),
+            make_insn(opcode::ALU64 | opcode::ADD, 2, 0, 0, -4),
+            make_insn(
+                opcode::JMP | opcode::CALL,
+                0,
+                0,
+                0,
+                helper_id::MAP_LOOKUP_ELEM as i32,
+            ),
+            make_insn(opcode::JMP | opcode::JEQ, 0, 0, 4, 0),
+            make_insn(opcode::LDX | opcode::DW | opcode::MEM, 1, 0, 0, 0),
+            make_insn(opcode::STX | opcode::DW | opcode::MEM, 0, 1, 0, 0),
+            make_insn(opcode::ALU64 | opcode::MOV, 0, 0, 0, 0),
+            make_insn(opcode::JMP | opcode::EXIT, 0, 0, 0, 0),
+            make_insn(opcode::ALU64 | opcode::MOV, 0, 0, 0, 1),
+            make_insn(opcode::JMP | opcode::EXIT, 0, 0, 0, 0),
+        ];
+        let good_res = STANDARD_VERIFIER.verify_with_maps(&make_prog(good.clone()), &[meta]);
+        assert!(
+            matches!(good_res, VerifyResult::Ok),
+            "good rejected: {:?}",
+            good_res
+        );
+
+        // 未空检查直接解引用: 必须拒绝.
+        good[5] = make_insn(opcode::ALU64 | opcode::MOV, 0, 0, 0, 0);
+        assert!(matches!(
+            STANDARD_VERIFIER.verify_with_maps(&make_prog(good), &[meta]),
+            VerifyResult::Err(_)
+        ));
+
+        // 空检查后访问越过 value_size: 必须拒绝.
+        let oob = vec![
+            make_insn(opcode::ALU64 | opcode::MOV, 1, 0, 0, 0),
+            make_insn(opcode::ST | opcode::W, 10, 0, -4, 0),
+            make_insn(opcode::ALU64 | opcode::MOV | opcode::X, 2, 10, 0, 0),
+            make_insn(opcode::ALU64 | opcode::ADD, 2, 0, 0, -4),
+            make_insn(
+                opcode::JMP | opcode::CALL,
+                0,
+                0,
+                0,
+                helper_id::MAP_LOOKUP_ELEM as i32,
+            ),
+            make_insn(opcode::JMP | opcode::JEQ, 0, 0, 2, 0),
+            make_insn(opcode::LDX | opcode::DW | opcode::MEM, 1, 0, 4, 0),
+            make_insn(opcode::ALU64 | opcode::MOV, 0, 0, 0, 0),
+            make_insn(opcode::JMP | opcode::EXIT, 0, 0, 0, 0),
+        ];
+        assert!(matches!(
+            STANDARD_VERIFIER.verify_with_maps(&make_prog(oob), &[meta]),
+            VerifyResult::Err(_)
+        ));
+
+        // 保存 R6，再 lookup 同 map 使旧指针失效: 必须拒绝.
+        let stale = vec![
+            make_insn(opcode::ALU64 | opcode::MOV, 1, 0, 0, 0),
+            make_insn(opcode::ST | opcode::W, 10, 0, -4, 0),
+            make_insn(opcode::ALU64 | opcode::MOV | opcode::X, 2, 10, 0, 0),
+            make_insn(opcode::ALU64 | opcode::ADD, 2, 0, 0, -4),
+            make_insn(
+                opcode::JMP | opcode::CALL,
+                0,
+                0,
+                0,
+                helper_id::MAP_LOOKUP_ELEM as i32,
+            ),
+            make_insn(opcode::JMP | opcode::JEQ, 0, 0, 7, 0),
+            make_insn(opcode::ALU64 | opcode::MOV | opcode::X, 6, 0, 0, 0),
+            make_insn(opcode::ALU64 | opcode::MOV, 1, 0, 0, 0),
+            make_insn(opcode::ALU64 | opcode::MOV | opcode::X, 2, 10, 0, 0),
+            make_insn(opcode::ALU64 | opcode::ADD, 2, 0, 0, -4),
+            make_insn(
+                opcode::JMP | opcode::CALL,
+                0,
+                0,
+                0,
+                helper_id::MAP_LOOKUP_ELEM as i32,
+            ),
+            make_insn(opcode::LDX | opcode::DW | opcode::MEM, 1, 6, 0, 0),
+            make_insn(opcode::ALU64 | opcode::MOV, 0, 0, 0, 0),
+            make_insn(opcode::JMP | opcode::EXIT, 0, 0, 0, 0),
+        ];
+        assert!(matches!(
+            STANDARD_VERIFIER.verify_with_maps(&make_prog(stale), &[meta]),
+            VerifyResult::Err(_)
+        ));
+
+        // MapValuePtr 作为 map helper 的 key/value 输入指针合法; 标量冒充拒绝.
+        let helper_ptr = vec![
+            make_insn(opcode::ALU64 | opcode::MOV, 1, 0, 0, 0),
+            make_insn(opcode::ST | opcode::W, 10, 0, -4, 0),
+            make_insn(opcode::ALU64 | opcode::MOV | opcode::X, 2, 10, 0, 0),
+            make_insn(opcode::ALU64 | opcode::ADD, 2, 0, 0, -4),
+            make_insn(
+                opcode::JMP | opcode::CALL,
+                0,
+                0,
+                0,
+                helper_id::MAP_LOOKUP_ELEM as i32,
+            ),
+            make_insn(opcode::JMP | opcode::JEQ, 0, 0, 6, 0),
+            make_insn(opcode::ALU64 | opcode::MOV | opcode::X, 2, 0, 0, 0),
+            make_insn(opcode::ALU64 | opcode::MOV, 1, 0, 0, 0),
+            make_insn(opcode::ALU64 | opcode::MOV, 4, 0, 0, 0),
+            make_insn(opcode::ALU64 | opcode::MOV | opcode::X, 3, 0, 0, 0),
+            make_insn(
+                opcode::JMP | opcode::CALL,
+                0,
+                0,
+                0,
+                helper_id::MAP_UPDATE_ELEM as i32,
+            ),
+            make_insn(opcode::ALU64 | opcode::MOV, 0, 0, 0, 0),
+            make_insn(opcode::JMP | opcode::EXIT, 0, 0, 0, 0),
+            make_insn(opcode::ALU64 | opcode::MOV, 0, 0, 0, 0),
+            make_insn(opcode::JMP | opcode::EXIT, 0, 0, 0, 0),
+        ];
+        assert!(matches!(
+            STANDARD_VERIFIER.verify_with_maps(&make_prog(helper_ptr), &[meta]),
+            VerifyResult::Ok
+        ));
+
+        // 已知 map fd 之外使用 helper: 拒绝.
+        let no_meta = vec![
+            make_insn(opcode::ALU64 | opcode::MOV, 1, 0, 0, 0),
+            make_insn(
+                opcode::JMP | opcode::CALL,
+                0,
+                0,
+                0,
+                helper_id::MAP_LOOKUP_ELEM as i32,
+            ),
+            make_insn(opcode::JMP | opcode::EXIT, 0, 0, 0, 0),
+        ];
+        assert!(matches!(
+            STANDARD_VERIFIER.verify(&make_prog(no_meta)),
             VerifyResult::Err(_)
         ));
     }

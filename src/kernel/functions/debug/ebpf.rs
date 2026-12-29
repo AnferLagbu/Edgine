@@ -26,7 +26,8 @@ use crate::privileged::syscall::Errno;
 pub use crate::privileged::debug::{
     BPF_MAX_ENTRIES, BPF_MAX_INSNS, BPF_MAX_KEY_SIZE, BPF_MAX_MAP_BYTES, BPF_MAX_MAPS,
     BPF_MAX_PROGS, BPF_MAX_VALUE_SIZE, BPF_REG_NUM, BPF_STACK_SIZE, BpfCtx, BpfHelper, BpfInsn,
-    BpfInterpreter, BpfMap, BpfMapDef, BpfMapType, BpfProg, BpfProgType, BpfSubsystem, BpfVerifier,
+    BpfInterpreter, BpfMap, BpfMapDef, BpfMapMeta, BpfMapType, BpfProg, BpfProgType, BpfSubsystem,
+    BpfVerifier, percpu_user_buffer_size,
 };
 
 use crate::privileged::debug::{bpf_init, bpf_is_initialized, bpf_subsystem};
@@ -311,6 +312,35 @@ fn lookup_bpf_map(fd: u32) -> Option<Arc<BpfMap>> {
         .flatten()
 }
 
+/// 收集当前进程 fd 表内所有 BPF map 的元数据快照（加载期传给验证器）.
+fn current_bpf_map_metas() -> Result<Vec<BpfMapMeta>, i64> {
+    let Some(fds) = crate::privileged::proc::with_current_fd_table(
+        crate::privileged::proc::FdTable::get_all_fds,
+    ) else {
+        return Err(-(1i64));
+    };
+    let mut metas = Vec::new();
+    for (fd, handle_id) in fds {
+        let Ok(fd_u32) = u32::try_from(fd) else {
+            continue;
+        };
+        let meta = OPEN_FILE_TABLE
+            .with_file(handle_id, |open_file| {
+                open_file
+                    .file()
+                    .as_any()
+                    .downcast_ref::<BpfMapFile>()
+                    .map(|file| file.map.meta_with_fd(fd_u32))
+            })
+            .flatten();
+        if let Some(meta) = meta {
+            metas.try_reserve(1).map_err(|_| -(12i64))?;
+            metas.push(meta);
+        }
+    }
+    Ok(metas)
+}
+
 /// 从当前进程 fd 表解析 BPF 程序对象；fd 非程序或不存在返回 `None`.
 fn lookup_bpf_prog(fd: u32) -> Option<Arc<BpfProg>> {
     let fd_idx = usize::try_from(fd).ok()?;
@@ -448,7 +478,11 @@ fn bpf_cmd_map_lookup_elem(attr: u64, size: u64) -> i64 {
         return Errno::Ebadf.as_ret();
     };
     let key_size = usize::try_from(map.def().key_size).unwrap_or(0);
-    let value_size = usize::try_from(map.def().value_size).unwrap_or(0);
+    let value_size = if map.def().map_type.is_percpu() {
+        percpu_user_buffer_size(map.def().value_size)
+    } else {
+        usize::try_from(map.def().value_size).unwrap_or(0)
+    };
     let key = match bpf_copy_in(key_ptr, key_size) {
         Ok(key) => key,
         Err(e) => return e,
@@ -456,7 +490,7 @@ fn bpf_cmd_map_lookup_elem(attr: u64, size: u64) -> i64 {
     let Some(mut value) = alloc_zeroed_bytes(value_size) else {
         return enomem();
     };
-    if !map.lookup(&key, &mut value) {
+    if map.lookup_all_cpus(&key, &mut value).is_none() {
         return Errno::Enoent.as_ret();
     }
     if !bpf_copy_out(value_ptr, &value) {
@@ -471,10 +505,7 @@ fn bpf_cmd_map_update_elem(attr: u64, size: u64) -> i64 {
         Ok(buf) => buf,
         Err(e) => return e,
     };
-    // B-07 实现条件更新前，非 BPF_ANY 标志一律 fail-closed.
-    if attr_u64(&buf, abi::BPF_MAP_ELEM_FLAGS) != abi::BPF_ANY {
-        return einval();
-    }
+    let flags = attr_u64(&buf, abi::BPF_MAP_ELEM_FLAGS);
     let map_fd = attr_u32(&buf, abi::BPF_MAP_ELEM_MAP_FD);
     let key_ptr = attr_u64(&buf, abi::BPF_MAP_ELEM_KEY);
     let value_ptr = attr_u64(&buf, abi::BPF_MAP_ELEM_VALUE);
@@ -482,7 +513,11 @@ fn bpf_cmd_map_update_elem(attr: u64, size: u64) -> i64 {
         return Errno::Ebadf.as_ret();
     };
     let key_size = usize::try_from(map.def().key_size).unwrap_or(0);
-    let value_size = usize::try_from(map.def().value_size).unwrap_or(0);
+    let value_size = if map.def().map_type.is_percpu() {
+        percpu_user_buffer_size(map.def().value_size)
+    } else {
+        usize::try_from(map.def().value_size).unwrap_or(0)
+    };
     let key = match bpf_copy_in(key_ptr, key_size) {
         Ok(key) => key,
         Err(e) => return e,
@@ -491,8 +526,8 @@ fn bpf_cmd_map_update_elem(attr: u64, size: u64) -> i64 {
         Ok(value) => value,
         Err(e) => return e,
     };
-    match map.update(&key, &value) {
-        Ok(()) => 0,
+    match map.update_all_cpus(&key, &value, flags) {
+        Ok(_) => 0,
         Err(e) => e,
     }
 }
@@ -597,7 +632,11 @@ fn bpf_cmd_prog_load(attr: u64, size: u64) -> i64 {
         Err(_) => return efault(),
     };
     let name = parse_obj_name(&buf, abi::BPF_PROG_LOAD_PROG_NAME, size_usize);
-    let prog = match bpf_subsystem().prog_load(prog_type, insns, license, name) {
+    let metas = match current_bpf_map_metas() {
+        Ok(metas) => metas,
+        Err(e) => return e,
+    };
+    let prog = match bpf_subsystem().prog_load_with_maps(prog_type, insns, license, name, &metas) {
         Ok(prog) => prog,
         Err(e) => return e,
     };

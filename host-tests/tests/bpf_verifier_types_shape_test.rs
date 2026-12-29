@@ -149,3 +149,77 @@ fn bpf4_runtime_budget_packet_load_and_helper_contracts() {
         "helper CALL 非标准编码必须拒绝",
     );
 }
+
+#[test]
+fn bpf5_percpu_update_flags_and_map_value_ptr_contracts() {
+    let priv_src = code_only(&read_src("src/kernel/privileged/debug/ebpf.rs"));
+    assert_contains(
+        &priv_src,
+        "BPF_MAX_MAP_VALUE_SNAPSHOTS",
+        "MapValuePtr 快照 arena 必须有数量上限",
+    );
+    assert_contains(
+        &priv_src,
+        "pub struct BpfMapMeta",
+        "加载期 map 元数据快照必须为公共契约",
+    );
+    assert_contains(
+        &priv_src,
+        "fn commit_value_at_generation",
+        "MapValuePtr 写穿必须做代际校验",
+    );
+    assert_contains(
+        &priv_src,
+        "fn percpu_value_stride",
+        "Per-CPU 用户缓冲必须按 stride 对齐",
+    );
+    assert_contains(
+        &priv_src,
+        "verify_with_maps",
+        "验证器必须接收加载期 map 元数据",
+    );
+    assert_contains(
+        &priv_src,
+        "bytes_for_ptr",
+        "helper 必须从快照 arena 读取 map value",
+    );
+    assert_contains(
+        &priv_src,
+        "InvalidMapValue",
+        "过期 MapValuePtr 必须 fail-closed",
+    );
+
+    let ver_src = code_only(&read_src("src/kernel/functions/debug/ebpf_verifier.rs"));
+    assert_contains(&ver_src, "MapValuePtr", "验证器必须跟踪 MapValuePtr");
+    assert_contains(
+        &ver_src,
+        "MapValuePtrOrNull",
+        "lookup 返回值必须为可空指针类型",
+    );
+    assert_contains(
+        &ver_src,
+        "fn map_value_ptr_or_null",
+        "lookup 返回类型构造必须集中",
+    );
+    assert_contains(
+        &ver_src,
+        "fn invalidate_map_value_regs",
+        "下一轮 map helper 调用必须使旧指针失效",
+    );
+    assert_contains(
+        &ver_src,
+        "map helper requires constant map fd in R1",
+        "map helper 必须解析常量 map fd",
+    );
+    assert_contains(&ver_src, "unknown map fd", "未登记的 map fd 必须拒绝");
+    assert_contains(
+        &ver_src,
+        "requires null-check",
+        "未空检查的 MapValuePtrOrNull 必须拒绝",
+    );
+    assert_contains(
+        &ver_src,
+        "fn verify_with_maps",
+        "StandardBpfVerifier 必须实现 map 元数据校验",
+    );
+}

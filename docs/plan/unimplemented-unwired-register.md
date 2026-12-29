@@ -4,13 +4,13 @@
 >
 > 当前已登记：**BPF**（B-01..B-17）、**MM**（MM-01、MM-02）。后续其他子系统的记录直接在本册末尾追加新节，不再另开单册。
 >
-> BPF 当前已完成 BPF-1 的 Linux `bpf(2)` UAPI 对齐与对象模型、BPF-2 的权限门与资源配额、BPF-3 的验证器完整化、BPF-4 的运行时预算与解释器基础：命令/枚举/attr/helper 编号进入 `edgine-abi::bpf` 单源，map/prog 对象持有真实进程 fd（`close`/`dup`/跨进程隔离），支持 Hash/Array map 与 `BPF_MAP_CREATE/LOOKUP/UPDATE/DELETE`、`BPF_PROG_LOAD`、`BPF_OBJ_GET_INFO_BY_FD` 最小命令子集；`bpf_syscall` 需 `SYSTEM_CAP_BPF`（未授权 `EPERM`），map 参数/内存预算与 Array key_width 校验、`ENOMEM` 分配失败传播已闭合；验证器已升级为 CFG 工作队列与保守状态合流（`LD_IMM64` 常量建模、`STX ATOMIC` 显式拒绝、ctx 只读、EXIT R0 标量校验、helper CALL 编码与 R1-R5 scratch 规则）；解释器具备 `BPF_MAX_EXEC_INSNS` 指令预算、SocketFilter 有界 `LD_ABS/IND` 读取（越界返回 0）、`KTIME_GET_NS` 基于系统 uptime 纳秒、`TRACE_PRINTK` 明确为返回 0 的 ftrace 标记；未支持类型/命令/字段 fail-closed。`BPF_OBJ_GET`/`BPF_OBJ_PIN` 与跨进程 fd passing 已排入 BPF-8（`[]`）。仍无 Per-CPU map 语义、程序挂载与执行闭环、verifier log。
+> BPF 当前已完成 BPF-1 的 Linux `bpf(2)` UAPI 对齐与对象模型、BPF-2 的权限门与资源配额、BPF-3 的验证器完整化、BPF-4 的运行时预算与解释器基础、BPF-5 的 Map 语义完整化：命令/枚举/attr/helper 编号进入 `edgine-abi::bpf` 单源，map/prog 对象持有真实进程 fd（`close`/`dup`/跨进程隔离），支持 Hash/Array map 与 `BPF_MAP_CREATE/LOOKUP/UPDATE/DELETE`、`BPF_PROG_LOAD`、`BPF_OBJ_GET_INFO_BY_FD` 最小命令子集；`bpf_syscall` 需 `SYSTEM_CAP_BPF`（未授权 `EPERM`），map 参数/内存预算与 Array key_width 校验、`ENOMEM` 分配失败传播已闭合；验证器已升级为 CFG 工作队列与保守状态合流（`LD_IMM64` 常量建模、`STX ATOMIC` 显式拒绝、ctx 只读、EXIT R0 标量校验、helper CALL 编码与 R1-R5 scratch 规则）；解释器具备 `BPF_MAX_EXEC_INSNS` 指令预算、SocketFilter 有界 `LD_ABS/IND` 读取（越界返回 0）、`KTIME_GET_NS` 基于系统 uptime 纳秒、`TRACE_PRINTK` 明确为返回 0 的 ftrace 标记；未支持类型/命令/字段 fail-closed；BPF-5 已补齐 PerCpuHash/PerCpuArray 独立槽与全 CPU 缓冲、`BPF_ANY/NOEXIST/EXIST` 条件更新（`EEXIST`/`ENOENT`/`EINVAL`）及 `MapValuePtr` 验证器 provenance/空检查/边界/代际失效与运行时快照 arena 写穿。`BPF_OBJ_GET`/`BPF_OBJ_PIN` 与跨进程 fd passing 已排入 BPF-8（`[]`）。仍无程序挂载与执行闭环、verifier log。
 
 ## BPF
 
 > **0.1 冻结（2026-12-09，R2-2）**：B-01..B-17 在 0.1 统一后置为 `[~]`，0.1 不启用、不宣称 BPF。唤醒条件：出现真实 BPF 用户态需求或安全审计要求时，先按「BPF 关闭顺序」决策 B-01（Linux ABI 对齐或私有 ABI），再逐项评估；在此之前不实装、不删除条目。
 >
-> **解冻与工程立项**：BPF 子系统完整化已重启并立项，施工编排见 [bpf-completion-project.md](./bpf-completion-project.md)（BPF-0..BPF-8）；用户已拍板 B-01 采用方案 A（Linux `bpf(2)` UAPI 对齐），BPF-0、BPF-1、BPF-2、BPF-3、BPF-4 已收口，B-01/B-04/B-05/B-09/B-10/B-11/B-12/B-13/B-14 关闭，B-15 基础语义已收口但仍为 `[~]`（helper 集按 prog type 在后续批次补全）；`BPF_OBJ_PIN`/`BPF_OBJ_GET` 与跨进程 fd passing 增列 BPF-8（`[]`），其余条目待后续批次逐项处理。
+> **解冻与工程立项**：BPF 子系统完整化已重启并立项，施工编排见 [bpf-completion-project.md](./bpf-completion-project.md)（BPF-0..BPF-8）；用户已拍板 B-01 采用方案 A（Linux `bpf(2)` UAPI 对齐），BPF-0、BPF-1、BPF-2、BPF-3、BPF-4、BPF-5 已收口，B-01/B-04/B-05/B-06/B-07/B-08/B-09/B-10/B-11/B-12/B-13/B-14 关闭，B-15 基础语义已收口但仍为 `[~]`（helper 集按 prog type 在后续批次补全）；`BPF_OBJ_PIN`/`BPF_OBJ_GET` 与跨进程 fd passing 增列 BPF-8（`[]`），其余条目待后续批次逐项处理。
 
 ### 索引
 
@@ -71,25 +71,22 @@
 ### Map 语义
 
 - **B-06 Per-CPU map 类型退化为共享 map**
-  - 描述：**部分实现/语义退化**。`BpfMapType::PerCpuHash/PerCpuArray` 被 `from_u32` 接受，但 `BpfMap::create` 分别落到 `Hash`/`Array`；没有 per-CPU value 数组、CPU 索引选择、并发无锁语义。用户态以为拿到 per-CPU map，实际是全局共享 map。
-  - 方案：要么实现 per-CPU 存储（每 CPU 一份 value，lookup/update 按当前 CPU，必要时支持 all-CPU 聚合），要么在 `map_create` 直接拒绝 3/4，避免静默退化；若保留私有 ABI，文档明确“PerCpu* 暂等同共享 map”。补测试：两个 CPU 写同 key 互不覆盖（实现后）或 create 返回 EINVAL（拒绝后）。
-  - 状态：[~]
-  - 触发条件：当出现真实 BPF 用户态需求或安全审计要求时，先按「BPF 关闭顺序」决策 B-01（Linux ABI 对齐或私有 ABI），再评估本项；0.1 不实装、不宣称。
-  - 详情：`BpfMap::create` 的 match 把 `PerCpuHash` 并入 `Hash`、`PerCpuArray` 并入 `Array`；全仓没有 per-CPU 分支，只有枚举与这处映射。
+  - 描述：**已关闭（BPF-5）**。`BpfMapData` 新增独立 `PerCpuHash(BTreeMap<Vec<u8>, Vec<Vec<u8>>>)` 与 `PerCpuArray(Vec<Option<Vec<Vec<u8>>>>)` 存储，不再把 `PerCpuHash`/`PerCpuArray` 并入共享 Hash/Array；`lookup_current_cpu`/`update_current_cpu` 按 CPU 索引读写独立槽，用户态 `MAP_LOOKUP_ELEM`/`MAP_UPDATE_ELEM` 经 `lookup_all_cpus`/`update_all_cpus` 按 `round_up(value_size, 8) * map_cpu_count()` 缓冲区处理全部 CPU（空洞补 0），`map_cpu_count = smp::get_cpu_count().max(1)`；配额估算与 BPF-2 复用，`ProgArray`/`PerfEventArray` 继续显式 `EOPNOTSUPP`。
+  - 方案：已按 Linux ABI 每 CPU 独立 value 实现；测试覆盖双 CPU 同 key 独立槽、stride 填充与全 CPU 往返（priv 单测 14 例中的 Per-CPU 用例 + `bpf_uapi_abi_test.rs::map_percpu_and_update_flags_contracts`）。
+  - 状态：[X]
+  - 详情：实现见 [src/kernel/privileged/debug/ebpf.rs](../../src/kernel/privileged/debug/ebpf.rs) 的 `BpfMapData`/`lookup_current_cpu`/`update_current_cpu`/`lookup_all_cpus`/`update_all_cpus`/`percpu_value_stride`/`percpu_user_buffer_size`；syscall 层见 [src/kernel/functions/debug/ebpf.rs](../../src/kernel/functions/debug/ebpf.rs)；决策记录 `DECISION-BPF-05`。
 
 - **B-07 map update flags 被忽略**
-  - 描述：**未实现**。`bpf_cmd_map_update_elem` 要求 attr ≥28 字节，但只读 `map_fd` / `key_ptr` / `value_ptr`，偏移 24 的 `flags` 从未使用；`BpfMap::update` 总是插入/替换。`BPF_NOEXIST` / `BPF_EXIST` / `BPF_ANY` 语义缺失。
-  - 方案：解析 flags，按 `BPF_ANY`（默认）、`BPF_NOEXIST`（仅不存在时插入）、`BPF_EXIST`（仅存在时替换）实现条件更新；非法 flags 返回 `EINVAL`；补三种语义的正/负测试。
-  - 状态：[~]
-  - 触发条件：当出现真实 BPF 用户态需求或安全审计要求时，先按「BPF 关闭顺序」决策 B-01（Linux ABI 对齐或私有 ABI），再评估本项；0.1 不实装、不宣称。
-  - 详情：`bpf_cmd_map_update_elem` 没有 `attr_u64(&buf, 24)`；`BpfMap::update` 的 Hash 分支只检查容量后 `insert`，Array 分支直接覆盖。
+  - 描述：**已关闭（BPF-5）**。函数层解析 attr 偏移 24 的 `flags` 并透传到 privileged 侧，`validate_update_flags` 仅接受 `BPF_ANY(0)`/`BPF_NOEXIST(1)`/`BPF_EXIST(2)`（其他返回 `-EINVAL`）；`check_update_flags` 对已存在 + NOEXIST 返回 `-EEXIST`、不存在 + EXIST 返回 `-ENOENT`；Hash/Array/Per-CPU 路径统一在锁内先判存在性再更新，`update` helper 同样读取并校验 R4 flags。
+  - 方案：已按 Linux `bpf(2)` 条件更新语义落地；测试覆盖三种 flags 成功路径、NOEXIST 冲突 `-EEXIST`、EXIST 缺失 `-ENOENT`、非法 flags `-EINVAL` 与非法 flags 不改变 map 代际（`bpf_uapi_abi_test.rs::map_percpu_and_update_flags_contracts` + priv 单测）。
+  - 状态：[X]
+  - 详情：实现见 [src/kernel/privileged/debug/ebpf.rs](../../src/kernel/privileged/debug/ebpf.rs) 的 `validate_update_flags`/`check_update_flags`/`update_current_cpu`/`update_all_cpus` 与 [src/kernel/functions/debug/ebpf.rs](../../src/kernel/functions/debug/ebpf.rs) 的 `bpf_cmd_map_update_elem`；决策记录 `DECISION-BPF-05`。
 
 - **B-08 MapValuePtr / lookup 指针语义缺失**
-  - 描述：**未实现（ABI 不完整）**。`MAP_LOOKUP_ELEM` 分配临时 `Vec<u8>`，调用 `BpfMap::lookup` 复制 value，然后返回 `u64::from(bool)`；临时 value 随即释放。验证器 `RegType` 只有 `NotInit` / `Scalar` / `StackPtr` / `CtxPtr`，helper R0 置标量；无法支持 `*(u64 *)(map_value + off)` 的 Linux 惯用写法。
-  - 方案：当前保持 status-only（C 方案），不把状态码当指针，不用 `Scalar` 冒充 `MapValuePtr`。若需 Linux 语义，按 A 方案做稳定存储（`Arc<[u8]>` 或固定槽 slab）+ `MapValuePtr { map_id, size, generation }` + 验证器 map 元数据 + update/delete/free 失效规则；B 方案 scratch 仅限内部探针。关闭验收：类型面（不可与 `Scalar`/`StackPtr`/`CtxPtr` 互冒充）、生命周期面（update/delete/free/下一次 lookup 失效）、边界面（LDX/STX 与 helper 参数按 `value_size`）、负测试面（标量冒充、越界、失效后访问、map 释放后访问全部拒绝）。
-  - 状态：[~]
-  - 触发条件：当出现真实 BPF 用户态需求或安全审计要求时，先按「BPF 关闭顺序」决策 B-01（Linux ABI 对齐或私有 ABI），再评估本项；0.1 不实装、不宣称。
-  - 详情：`BpfHelper::execute` 的 `MAP_LOOKUP_ELEM`；`BpfMap` 存储为 `BTreeMap<Vec<u8>, Vec<u8>>` / `Vec<Option<Vec<u8>>>`；`BpfVerifier::verify` 只接收 `BpfProg`，不接收 map 表。当前 status-only 路径本身不暴露指针，**不是已可利用漏洞**，但属于 ABI 不完整。
+  - 描述：**已关闭（BPF-5）**。验证器 `RegType` 新增 `MapValuePtr`/`MapValuePtrOrNull`，`RegState` 携带 `map_id`；`BPF_PROG_LOAD` 经 `current_bpf_map_metas()` 收集当前进程 fd 表中的 map 元数据并由 `prog_load_with_maps` 传入验证器。map helper 要求 R1 为常量 map fd 且元数据存在，`MAP_LOOKUP_ELEM` 返回 `MapValuePtrOrNull`；未做 64 位 `JEQ/JNE imm=0` 空检查前禁止 LDX/STX 或作为 helper 指针；LDX/STX、指针算术与 helper 指针参数按目标 map `value_size` 校验边界；同 map 的 update/delete/lookup 使旧 `MapValuePtr` 失效；MapValuePtr 不可与 Scalar/StackPtr/CtxPtr 互冒充。运行时 `BpfMapValueArena` 以最多 `BPF_MAX_MAP_VALUE_SNAPSHOTS = 16` 个快照承载 lookup 结果（同 map 新 lookup 释放旧快照），LDX/STX 只在 arena 中按完整覆盖区间读写、从不裸解引用寄存器地址；STX 写穿经 `commit_value_at_generation` 校验 map 代际，过期返回 `InvalidMapValue`/`-EAGAIN`。
+  - 方案：已按 Linux ABI 的验证器 provenance + 运行时快照双层实现；测试覆盖 lookup→空检查→LDX/STX 正例、未空检查拒绝、越界拒绝、旧指针失效拒绝、MapValuePtr 冒充/非法 helper 指针拒绝、arena 写穿与代际失效（`bpf_uapi_abi_test.rs::prog_load_map_value_ptr_contracts`、verifier 57 例与 priv 14 例）。
+  - 状态：[X]
+  - 详情：实现见 [src/kernel/functions/debug/ebpf_verifier.rs](../../src/kernel/functions/debug/ebpf_verifier.rs) 的 `RegType`/`verify_with_maps`/`refine_branch_state`/`verify_map_pointer_arg`/`invalidate_map_value_regs` 与 [src/kernel/privileged/debug/ebpf.rs](../../src/kernel/privileged/debug/ebpf.rs) 的 `BpfMapValueArena`/`BpfHelper::execute`/解释器 LDX/STX；syscall 层见 [src/kernel/functions/debug/ebpf.rs](../../src/kernel/functions/debug/ebpf.rs)；决策记录 `DECISION-BPF-05`。
 
 - **B-09 map 参数/内存配额校验不足**
   - 描述：**已关闭（BPF-2）**。定义 `BPF_MAX_KEY_SIZE=512`、`BPF_MAX_VALUE_SIZE=4096`、`BPF_MAX_ENTRIES=65536`、`BPF_MAX_MAP_BYTES=4 MiB` 与每 entry 保守元数据开销估算；`BpfMap::create_with_name` 零值/超单项上限/Array 非 1/2/4/8 key_size 返回 `EINVAL`，组合超内存预算返回 `ENOMEM`；Array 预分配改 `try_reserve_exact`，Hash/Array 键值副本、`bpf_copy_in`、lookup 临时 value 与 prog insns 分配全部走可失败路径并传播 `ENOMEM`，不 panic。`bpf_copy_in` 与 `update` 不再使用无界 `vec!`/`to_vec` 直接吞分配失败。

@@ -135,6 +135,12 @@
       "note": "复合设备串行门; 复合设备不建队列, 子盘 I/O 在子盘队列中等待"
     },
     { "level": 14, "name": "HOTPLUG_MANAGER", "anchor": "symbol", "note": "可移动/热插拔设备注册面" },
+    {
+      "level": 14,
+      "name": "BPF_MAP.bpf_map_inner",
+      "anchor": "lockdep",
+      "note": "BPF Map 数据面锁 (BpfMap 内 IrqSpinLock::named_lazy); 独立叶锁, 锁内只访问 map 数据与代际, 不嵌套其它锁"
+    },
     { "level": 14, "name": "TIMER_INIT_LOCK", "anchor": "symbol", "note": "hrtimer 初始化/首次绑定锁; 只在 try_init 与 Inactive→Pending 首次入队时取, 嵌套 TIMER_BASE (14→14)" },
     { "level": 14, "name": "TIMER_BASE.base_lock", "anchor": "symbol", "note": "per-CPU 定时器 base 锁 (每 CPU 一把); run_queues 释放后才执行回调, 回调用 TIMER_INIT_LOCK→base 不会反向嵌套" },
     {

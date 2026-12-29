@@ -298,6 +298,43 @@ impl BpfProgType {
 // BPF Map
 // ============================================================================
 
+/// Per-CPU value 在用户态缓冲区中的对齐步长（Linux `round_up(value_size, 8)`）.
+#[must_use]
+pub fn percpu_value_stride(value_size: u32) -> usize {
+    let value = usize::try_from(value_size).unwrap_or(usize::MAX);
+    value.saturating_add(7) & !7
+}
+
+/// 当前 CPU 槽位数（至少 1，与 map 创建时快照一致）.
+fn map_cpu_count() -> u32 {
+    crate::privileged::smp::get_cpu_count().max(1)
+}
+
+/// Per-CPU map 用户态 `lookup`/`update` 缓冲区字节数:
+/// `round_up(value_size, 8) * num_cpus`.
+#[must_use]
+pub fn percpu_user_buffer_size(value_size: u32) -> usize {
+    percpu_value_stride(value_size)
+        .saturating_mul(usize::try_from(map_cpu_count()).unwrap_or(usize::MAX))
+}
+
+/// Map 元数据快照，供验证器在加载期按 map fd 解析 map value 指针边界.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BpfMapMeta {
+    /// 加载期当前进程 fd（与程序 R1 中的标量 map fd 对应）.
+    pub fd: u32,
+    /// Map 全局对象编号.
+    pub id: u32,
+    /// Map 类型.
+    pub map_type: BpfMapType,
+    /// Key 字节数.
+    pub key_size: u32,
+    /// 单 CPU/单元素 value 字节数.
+    pub value_size: u32,
+    /// 最大条目数.
+    pub max_entries: u32,
+}
+
 /// BPF Map 类型
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u32)]
@@ -310,9 +347,9 @@ pub enum BpfMapType {
     ProgArray = 3,
     /// perf event 数组（Linux `BPF_MAP_TYPE_PERF_EVENT_ARRAY`，首期未支持）.
     PerfEventArray = 4,
-    /// Per-CPU 哈希表（Linux `BPF_MAP_TYPE_PERCPU_HASH`，首期未支持）.
+    /// Per-CPU 哈希表（Linux `BPF_MAP_TYPE_PERCPU_HASH`）.
     PerCpuHash = 5,
-    /// Per-CPU 数组（Linux `BPF_MAP_TYPE_PERCPU_ARRAY`，首期未支持）.
+    /// Per-CPU 数组（Linux `BPF_MAP_TYPE_PERCPU_ARRAY`）.
     PerCpuArray = 6,
 }
 
@@ -334,7 +371,16 @@ impl BpfMapType {
     /// 当前是否已有完整实现；未实现类型必须 fail-closed，禁止静默退化.
     #[must_use]
     pub const fn is_supported(self) -> bool {
-        matches!(self, Self::Hash | Self::Array)
+        matches!(
+            self,
+            Self::Hash | Self::Array | Self::PerCpuHash | Self::PerCpuArray
+        )
+    }
+
+    /// 是否为 Per-CPU map 类型.
+    #[must_use]
+    pub const fn is_percpu(self) -> bool {
+        matches!(self, Self::PerCpuHash | Self::PerCpuArray)
     }
 }
 
@@ -349,51 +395,67 @@ fn next_bpf_object_id() -> u32 {
 pub struct BpfMapDef {
     /// 全局对象编号（从 1 递增）.
     pub id: u32,
-    /// Map 类型 (哈希表或数组).
+    /// Map 类型（哈希/数组/Per-CPU 哈希/Per-CPU 数组）.
     pub map_type: BpfMapType,
     /// 键的固定字节数.
     pub key_size: u32,
-    /// 值的固定字节数.
+    /// 单 CPU/单元素值的固定字节数.
     pub value_size: u32,
     /// 最大条目数: 数组为容量, 哈希表为插入上限.
     pub max_entries: u32,
     /// 对象名（Linux `map_name`，NUL 填充）.
     pub name: [u8; 16],
+    /// Per-CPU 槽位数（非 Per-CPU map 固定为 1）.
+    pub num_cpus: u32,
+}
+
+/// Map 内部数据（由自旋锁保护）.
+enum BpfMapData {
+    /// 哈希表: key → value.
+    Hash(BTreeMap<Vec<u8>, Vec<u8>>),
+    /// 数组: index → value; 空槽为 `None`.
+    Array(Vec<Option<Vec<u8>>>),
+    /// Per-CPU 哈希表: key → 每 CPU value.
+    PerCpuHash(BTreeMap<Vec<u8>, Vec<Vec<u8>>>),
+    /// Per-CPU 数组: index → 每 CPU value.
+    PerCpuArray(Vec<Option<Vec<Vec<u8>>>>),
+}
+
+/// 锁内完整状态（数据 + 变更代际）.
+struct BpfMapInner {
+    data: BpfMapData,
+    generation: u64,
 }
 
 /// BPF Map 实例
-pub enum BpfMap {
-    /// 哈希表: key → value
-    Hash {
-        /// Map 定义 (键值尺寸与条目上限).
-        def: BpfMapDef,
-        /// 哈希表存储, 由自旋锁保护.
-        data: IrqSpinLock<BTreeMap<Vec<u8>, Vec<u8>>>,
-    },
-    /// 数组: index → value
-    Array {
-        /// Map 定义 (键值尺寸与容量).
-        def: BpfMapDef,
-        /// 数组槽位; 空槽为 `None`.
-        data: IrqSpinLock<Vec<Option<Vec<u8>>>>,
-    },
+pub struct BpfMap {
+    def: BpfMapDef,
+    bpf_map_inner: IrqSpinLock<BpfMapInner>,
 }
 
-/// 计算 Map 的保守内存估算（字节）；仅接受已支持的 Hash/Array 类型.
+/// 计算 Map 的保守内存估算（字节）；仅接受已支持的 map 类型.
 fn estimate_map_bytes(
     map_type: BpfMapType,
     key_size: u32,
     value_size: u32,
     max_entries: u32,
+    num_cpus: u32,
 ) -> Option<usize> {
     let key = usize::try_from(key_size).ok()?;
     let value = usize::try_from(value_size).ok()?;
     let entries = usize::try_from(max_entries).ok()?;
+    let cpus = usize::try_from(num_cpus).ok()?;
     let per_entry = match map_type {
         BpfMapType::Hash => key
             .checked_add(value)?
             .checked_add(BPF_MAP_ENTRY_OVERHEAD_BYTES)?,
         BpfMapType::Array => value.checked_add(core::mem::size_of::<Option<Vec<u8>>>())?,
+        BpfMapType::PerCpuHash => key
+            .checked_add(value.checked_mul(cpus)?)?
+            .checked_add(BPF_MAP_ENTRY_OVERHEAD_BYTES)?,
+        BpfMapType::PerCpuArray => value
+            .checked_mul(cpus)?
+            .checked_add(core::mem::size_of::<Option<Vec<Vec<u8>>>>())?,
         _ => return None,
     };
     entries.checked_mul(per_entry)
@@ -405,6 +467,7 @@ fn validate_map_params(
     key_size: u32,
     value_size: u32,
     max_entries: u32,
+    num_cpus: u32,
 ) -> Result<(), i64> {
     if !map_type.is_supported() {
         return Err(-(95i64));
@@ -412,16 +475,20 @@ fn validate_map_params(
     if key_size == 0
         || value_size == 0
         || max_entries == 0
+        || num_cpus == 0
         || key_size > BPF_MAX_KEY_SIZE
         || value_size > BPF_MAX_VALUE_SIZE
         || max_entries > BPF_MAX_ENTRIES
     {
         return Err(-(22i64));
     }
-    if matches!(map_type, BpfMapType::Array) && !matches!(key_size, 1 | 2 | 4 | 8) {
+    if matches!(map_type, BpfMapType::Array | BpfMapType::PerCpuArray)
+        && !matches!(key_size, 1 | 2 | 4 | 8)
+    {
         return Err(-(22i64));
     }
-    let Some(bytes) = estimate_map_bytes(map_type, key_size, value_size, max_entries) else {
+    let Some(bytes) = estimate_map_bytes(map_type, key_size, value_size, max_entries, num_cpus)
+    else {
         return Err(-(12i64));
     };
     if bytes > BPF_MAX_MAP_BYTES {
@@ -436,6 +503,42 @@ fn try_copy_bytes(bytes: &[u8]) -> Result<Vec<u8>, i64> {
     out.try_reserve_exact(bytes.len()).map_err(|_| -(12i64))?;
     out.extend_from_slice(bytes);
     Ok(out)
+}
+
+/// 分配 `num_cpus` 个零初始化的 `value_size` 字节槽.
+fn alloc_cpu_values(num_cpus: u32, value_size: u32) -> Result<Vec<Vec<u8>>, i64> {
+    let cpus = usize::try_from(num_cpus).map_err(|_| -(12i64))?;
+    let size = usize::try_from(value_size).map_err(|_| -(12i64))?;
+    let mut out = Vec::new();
+    out.try_reserve_exact(cpus).map_err(|_| -(12i64))?;
+    for _ in 0..cpus {
+        let mut slot = Vec::new();
+        slot.try_reserve_exact(size).map_err(|_| -(12i64))?;
+        slot.resize(size, 0);
+        out.push(slot);
+    }
+    Ok(out)
+}
+
+/// 解析并校验 map update flags（Linux 仅接受 ANY/NOEXIST/EXIST）.
+fn validate_update_flags(flags: u64) -> Result<(), i64> {
+    if matches!(
+        flags,
+        edgine_abi::bpf::BPF_ANY | edgine_abi::bpf::BPF_NOEXIST | edgine_abi::bpf::BPF_EXIST
+    ) {
+        Ok(())
+    } else {
+        Err(-(22i64))
+    }
+}
+
+/// 判断条件更新 flags 与条目是否存在是否兼容.
+fn check_update_flags(exists: bool, flags: u64) -> Result<(), i64> {
+    match flags {
+        edgine_abi::bpf::BPF_NOEXIST if exists => Err(-(17i64)), // EEXIST
+        edgine_abi::bpf::BPF_EXIST if !exists => Err(-(2i64)),   // ENOENT
+        _ => Ok(()),
+    }
 }
 
 impl BpfMap {
@@ -459,8 +562,8 @@ impl BpfMap {
     ///
     /// # Errors
     ///
-    /// 同 [`BpfMap::create`]；Array 预分配走 `try_reserve_exact`，失败返回 `-ENOMEM`
-    /// 而不 panic.
+    /// 同 [`BpfMap::create`]；Array/Per-CPU 预分配走 `try_reserve_exact`，失败返回
+    /// `-ENOMEM` 而不 panic.
     pub fn create_with_name(
         map_type: BpfMapType,
         key_size: u32,
@@ -468,7 +571,24 @@ impl BpfMap {
         max_entries: u32,
         name: [u8; 16],
     ) -> Result<Self, i64> {
-        validate_map_params(map_type, key_size, value_size, max_entries)?;
+        let num_cpus = if map_type.is_percpu() {
+            map_cpu_count()
+        } else {
+            1
+        };
+        Self::create_with_name_and_cpus(map_type, key_size, value_size, max_entries, name, num_cpus)
+    }
+
+    /// 以显式 CPU 槽位数创建 Map（供创建路径与双 CPU 单元测试复用）.
+    fn create_with_name_and_cpus(
+        map_type: BpfMapType,
+        key_size: u32,
+        value_size: u32,
+        max_entries: u32,
+        name: [u8; 16],
+        num_cpus: u32,
+    ) -> Result<Self, i64> {
+        validate_map_params(map_type, key_size, value_size, max_entries, num_cpus)?;
         let def = BpfMapDef {
             id: next_bpf_object_id(),
             map_type,
@@ -476,132 +596,395 @@ impl BpfMap {
             value_size,
             max_entries,
             name,
+            num_cpus,
         };
-        match map_type {
-            BpfMapType::Hash => Ok(Self::Hash {
-                def,
-                data: IrqSpinLock::new(BTreeMap::new()),
-            }),
+        let data = match map_type {
+            BpfMapType::Hash => BpfMapData::Hash(BTreeMap::new()),
             BpfMapType::Array => {
                 let entries = usize::try_from(max_entries).map_err(|_| -(12i64))?;
                 let mut data = Vec::new();
                 data.try_reserve_exact(entries).map_err(|_| -(12i64))?;
                 data.resize(entries, None);
-                Ok(Self::Array {
-                    def,
-                    data: IrqSpinLock::new(data),
-                })
+                BpfMapData::Array(data)
             }
-            BpfMapType::ProgArray
-            | BpfMapType::PerfEventArray
-            | BpfMapType::PerCpuHash
-            | BpfMapType::PerCpuArray => Err(-(95i64)),
-        }
+            BpfMapType::PerCpuHash => BpfMapData::PerCpuHash(BTreeMap::new()),
+            BpfMapType::PerCpuArray => {
+                let entries = usize::try_from(max_entries).map_err(|_| -(12i64))?;
+                let mut data = Vec::new();
+                data.try_reserve_exact(entries).map_err(|_| -(12i64))?;
+                data.resize(entries, None);
+                BpfMapData::PerCpuArray(data)
+            }
+            BpfMapType::ProgArray | BpfMapType::PerfEventArray => return Err(-(95i64)),
+        };
+        Ok(Self {
+            def,
+            bpf_map_inner: IrqSpinLock::named_lazy(
+                "BPF_MAP.bpf_map_inner",
+                BpfMapInner {
+                    data,
+                    generation: 0,
+                },
+            ),
+        })
     }
 
-    /// 查找元素
+    /// 查找元素（非 Per-CPU 读唯一槽；Per-CPU 读当前 CPU 槽）并复制到 `value_out`.
     pub fn lookup(&self, key: &[u8], value_out: &mut [u8]) -> bool {
-        match self {
-            Self::Hash { def, data } => {
-                if key.len() != def.key_size as usize {
-                    return false;
-                }
-                let map = data.lock();
-                map.get(key).is_some_and(|v| {
+        let cpu = if self.def.map_type.is_percpu() {
+            crate::privileged::smp::current_cpu_index()
+        } else {
+            0
+        };
+        self.lookup_current_cpu(key, cpu, value_out).is_some()
+    }
+
+    /// 查找当前 CPU（Per-CPU map）或唯一槽值，返回条目代际.
+    pub fn lookup_current_cpu(&self, key: &[u8], cpu: u32, value_out: &mut [u8]) -> Option<u64> {
+        if key.len() != self.def.key_size as usize {
+            return None;
+        }
+        let inner = self.bpf_map_inner.lock();
+        match &inner.data {
+            BpfMapData::Hash(map) => map.get(key).map(|v| {
+                let copy_len = core::cmp::min(v.len(), value_out.len());
+                value_out[..copy_len].copy_from_slice(&v[..copy_len]);
+                inner.generation
+            }),
+            BpfMapData::Array(array) => {
+                let idx = Self::key_to_index(key, self.def.key_size)?;
+                array.get(idx)?.as_ref().map(|v| {
                     let copy_len = core::cmp::min(v.len(), value_out.len());
                     value_out[..copy_len].copy_from_slice(&v[..copy_len]);
-                    true
+                    inner.generation
                 })
             }
-            Self::Array { def, data } => {
-                if key.len() != def.key_size as usize {
-                    return false;
+            BpfMapData::PerCpuHash(map) => {
+                let cpu_idx = usize::try_from(cpu).ok()?;
+                if cpu_idx >= self.def.num_cpus as usize {
+                    return None;
                 }
-                let Some(idx) = Self::key_to_index(key, def.key_size) else {
-                    return false;
-                };
-                let map = data.lock();
-                if idx < map.len() {
-                    map[idx].as_ref().is_some_and(|v| {
+                map.get(key).and_then(|slots| slots.get(cpu_idx)).map(|v| {
+                    let copy_len = core::cmp::min(v.len(), value_out.len());
+                    value_out[..copy_len].copy_from_slice(&v[..copy_len]);
+                    inner.generation
+                })
+            }
+            BpfMapData::PerCpuArray(array) => {
+                let idx = Self::key_to_index(key, self.def.key_size)?;
+                let cpu_idx = usize::try_from(cpu).ok()?;
+                if cpu_idx >= self.def.num_cpus as usize {
+                    return None;
+                }
+                array
+                    .get(idx)?
+                    .as_ref()
+                    .and_then(|slots| slots.get(cpu_idx))
+                    .map(|v| {
                         let copy_len = core::cmp::min(v.len(), value_out.len());
                         value_out[..copy_len].copy_from_slice(&v[..copy_len]);
-                        true
+                        inner.generation
                     })
-                } else {
-                    false
-                }
             }
         }
     }
 
-    /// 更新/插入元素.
+    /// 用户态 `MAP_LOOKUP_ELEM`：非 Per-CPU 复制单值；Per-CPU 按
+    /// `round_up(value_size, 8) * num_cpus` 写出全部 CPU 槽（空洞填 0）.
+    ///
+    /// 返回条目代际；未找到返回 `None`.
+    pub fn lookup_all_cpus(&self, key: &[u8], value_out: &mut [u8]) -> Option<u64> {
+        if !self.def.map_type.is_percpu() {
+            return self.lookup_current_cpu(key, 0, value_out);
+        }
+        let stride = percpu_value_stride(self.def.value_size);
+        let required = stride.checked_mul(self.def.num_cpus as usize)?;
+        if value_out.len() < required {
+            return None;
+        }
+        let inner = self.bpf_map_inner.lock();
+        let generation = inner.generation;
+        match &inner.data {
+            BpfMapData::PerCpuHash(map) => {
+                if key.len() != self.def.key_size as usize {
+                    return None;
+                }
+                let slots = map.get(key)?;
+                for (cpu, slot) in slots.iter().enumerate().take(self.def.num_cpus as usize) {
+                    let base = cpu * stride;
+                    value_out[base..base + stride].fill(0);
+                    value_out[base..base + slot.len()].copy_from_slice(slot);
+                }
+                Some(generation)
+            }
+            BpfMapData::PerCpuArray(array) => {
+                let idx = Self::key_to_index(key, self.def.key_size)?;
+                let slots = array.get(idx)?.as_ref()?;
+                for (cpu, slot) in slots.iter().enumerate().take(self.def.num_cpus as usize) {
+                    let base = cpu * stride;
+                    value_out[base..base + stride].fill(0);
+                    value_out[base..base + slot.len()].copy_from_slice(slot);
+                }
+                Some(generation)
+            }
+            _ => None,
+        }
+    }
+
+    /// 更新/插入元素（使用 `BPF_ANY`；Per-CPU map 更新当前 CPU 槽）.
     ///
     /// # Errors
     ///
-    /// - `-EINVAL`: key/value 长度不匹配、Hash 已满或 Array 索引越界
+    /// - `-EINVAL`: key/value 长度不匹配、Hash 已满、Array 索引越界或 flags 非法
     /// - `-ENOMEM`: 键值副本分配失败
     pub fn update(&self, key: &[u8], value: &[u8]) -> Result<(), i64> {
-        match self {
-            Self::Hash { def, data } => {
-                if key.len() != def.key_size as usize || value.len() != def.value_size as usize {
-                    return Err(-(22i64));
-                }
-                let key_copy = try_copy_bytes(key)?;
-                let value_copy = try_copy_bytes(value)?;
-                let mut map = data.lock();
-                if map.len() >= def.max_entries as usize && !map.contains_key(key) {
-                    return Err(-(22i64)); // 满
-                }
-                map.insert(key_copy, value_copy);
-                Ok(())
-            }
-            Self::Array { def, data } => {
-                if key.len() != def.key_size as usize || value.len() != def.value_size as usize {
-                    return Err(-(22i64));
-                }
-                let Some(idx) = Self::key_to_index(key, def.key_size) else {
-                    return Err(-(22i64));
-                };
-                let value_copy = try_copy_bytes(value)?;
-                let mut map = data.lock();
-                if idx < map.len() {
-                    map[idx] = Some(value_copy);
-                    Ok(())
-                } else {
-                    Err(-(22i64))
-                }
-            }
-        }
+        let cpu = if self.def.map_type.is_percpu() {
+            crate::privileged::smp::current_cpu_index()
+        } else {
+            0
+        };
+        self.update_current_cpu(key, value, cpu, edgine_abi::bpf::BPF_ANY)
+            .map(|_| ())
     }
 
-    /// 删除元素
-    pub fn delete(&self, key: &[u8]) -> bool {
-        match self {
-            Self::Hash { def, data } => {
-                if key.len() != def.key_size as usize {
-                    return false;
+    /// 更新/插入单个 CPU 槽（Helper 路径；非 Per-CPU 时 `cpu` 忽略）.
+    ///
+    /// # Errors
+    ///
+    /// - `-EINVAL`: 参数/索引/flags 非法或 Hash 满
+    /// - `-EEXIST` / `-ENOENT`: `BPF_NOEXIST` / `BPF_EXIST` 条件不满足
+    /// - `-ENOMEM`: 副本或 Per-CPU 槽分配失败
+    pub fn update_current_cpu(
+        &self,
+        key: &[u8],
+        value: &[u8],
+        cpu: u32,
+        flags: u64,
+    ) -> Result<u64, i64> {
+        validate_update_flags(flags)?;
+        if key.len() != self.def.key_size as usize || value.len() != self.def.value_size as usize {
+            return Err(-(22i64));
+        }
+        if self.def.map_type.is_percpu() && cpu >= self.def.num_cpus {
+            return Err(-(22i64));
+        }
+        let value_copy = try_copy_bytes(value)?;
+        let key_copy = try_copy_bytes(key)?;
+        let mut inner = self.bpf_map_inner.lock();
+        match &mut inner.data {
+            BpfMapData::Hash(map) => {
+                let exists = map.contains_key(key);
+                check_update_flags(exists, flags)?;
+                if !exists && map.len() >= self.def.max_entries as usize {
+                    return Err(-(22i64));
                 }
-                data.lock().remove(key).is_some()
-            }
-            Self::Array { def, data } => {
-                let Some(idx) = Self::key_to_index(key, def.key_size) else {
-                    return false;
-                };
-                let mut map = data.lock();
-                if idx < map.len() {
-                    map[idx] = None;
-                    true
+                if let Some(slot) = map.get_mut(key) {
+                    slot.copy_from_slice(&value_copy);
                 } else {
-                    false
+                    map.insert(key_copy, value_copy);
+                }
+            }
+            BpfMapData::Array(array) => {
+                let idx = Self::key_to_index(key, self.def.key_size).ok_or(-(22i64))?;
+                let slot = array.get_mut(idx).ok_or(-(22i64))?;
+                let exists = slot.is_some();
+                check_update_flags(exists, flags)?;
+                *slot = Some(value_copy);
+            }
+            BpfMapData::PerCpuHash(map) => {
+                let exists = map.contains_key(key);
+                check_update_flags(exists, flags)?;
+                let cpu_idx = cpu as usize;
+                if let Some(slots) = map.get_mut(key) {
+                    slots[cpu_idx] = value_copy;
+                } else {
+                    if map.len() >= self.def.max_entries as usize {
+                        return Err(-(22i64));
+                    }
+                    let mut slots = alloc_cpu_values(self.def.num_cpus, self.def.value_size)?;
+                    slots[cpu_idx] = value_copy;
+                    map.insert(key_copy, slots);
+                }
+            }
+            BpfMapData::PerCpuArray(array) => {
+                let idx = Self::key_to_index(key, self.def.key_size).ok_or(-(22i64))?;
+                let slot = array.get_mut(idx).ok_or(-(22i64))?;
+                let exists = slot.is_some();
+                check_update_flags(exists, flags)?;
+                let cpu_idx = cpu as usize;
+                if let Some(slots) = slot {
+                    slots[cpu_idx] = value_copy;
+                } else {
+                    let mut slots = alloc_cpu_values(self.def.num_cpus, self.def.value_size)?;
+                    slots[cpu_idx] = value_copy;
+                    *slot = Some(slots);
                 }
             }
         }
+        inner.generation = inner.generation.wrapping_add(1);
+        Ok(inner.generation)
+    }
+
+    /// 用户态 `MAP_UPDATE_ELEM`：非 Per-CPU 单值；Per-CPU 输入为
+    /// `round_up(value_size, 8) * num_cpus` 字节并一次性写入全部 CPU 槽.
+    ///
+    /// # Errors
+    ///
+    /// 同 [`BpfMap::update_current_cpu`]；Per-CPU 缓冲区长度/条件不满足返回错误.
+    pub fn update_all_cpus(&self, key: &[u8], value: &[u8], flags: u64) -> Result<u64, i64> {
+        if !self.def.map_type.is_percpu() {
+            return self.update_current_cpu(key, value, 0, flags);
+        }
+        validate_update_flags(flags)?;
+        if key.len() != self.def.key_size as usize {
+            return Err(-(22i64));
+        }
+        let stride = percpu_value_stride(self.def.value_size);
+        let required = stride
+            .checked_mul(self.def.num_cpus as usize)
+            .ok_or(-(22i64))?;
+        if value.len() != required {
+            return Err(-(22i64));
+        }
+        let mut slots = Vec::new();
+        slots
+            .try_reserve_exact(self.def.num_cpus as usize)
+            .map_err(|_| -(12i64))?;
+        for cpu in 0..self.def.num_cpus as usize {
+            let base = cpu * stride;
+            slots.push(try_copy_bytes(
+                &value[base..base + self.def.value_size as usize],
+            )?);
+        }
+        let key_copy = try_copy_bytes(key)?;
+        let mut inner = self.bpf_map_inner.lock();
+        match &mut inner.data {
+            BpfMapData::PerCpuHash(map) => {
+                let exists = map.contains_key(key);
+                check_update_flags(exists, flags)?;
+                if !exists && map.len() >= self.def.max_entries as usize {
+                    return Err(-(22i64));
+                }
+                map.insert(key_copy, slots);
+            }
+            BpfMapData::PerCpuArray(array) => {
+                let idx = Self::key_to_index(key, self.def.key_size).ok_or(-(22i64))?;
+                let slot = array.get_mut(idx).ok_or(-(22i64))?;
+                let exists = slot.is_some();
+                check_update_flags(exists, flags)?;
+                *slot = Some(slots);
+            }
+            _ => return Err(-(22i64)),
+        }
+        inner.generation = inner.generation.wrapping_add(1);
+        Ok(inner.generation)
+    }
+
+    /// 删除元素（Per-CPU map 删除全部 CPU 槽）并递增代际.
+    pub fn delete_with_generation(&self, key: &[u8]) -> bool {
+        if key.len() != self.def.key_size as usize {
+            return false;
+        }
+        let mut inner = self.bpf_map_inner.lock();
+        let removed = match &mut inner.data {
+            BpfMapData::Hash(map) => map.remove(key).is_some(),
+            BpfMapData::Array(array) => Self::key_to_index(key, self.def.key_size)
+                .and_then(|idx| array.get_mut(idx))
+                .is_some_and(|slot| slot.take().is_some()),
+            BpfMapData::PerCpuHash(map) => map.remove(key).is_some(),
+            BpfMapData::PerCpuArray(array) => Self::key_to_index(key, self.def.key_size)
+                .and_then(|idx| array.get_mut(idx))
+                .is_some_and(|slot| slot.take().is_some()),
+        };
+        if removed {
+            inner.generation = inner.generation.wrapping_add(1);
+        }
+        removed
+    }
+
+    /// 删除元素（兼容包装，语义同 [`BpfMap::delete_with_generation`]）.
+    pub fn delete(&self, key: &[u8]) -> bool {
+        self.delete_with_generation(key)
+    }
+
+    /// 当前 map 数据代际；每次成功 update/delete/commit 递增.
+    #[must_use]
+    pub fn generation(&self) -> u64 {
+        self.bpf_map_inner.lock().generation
+    }
+
+    /// 在代际仍为 `expected_generation` 时原地写回 map value 一段字节.
+    ///
+    /// 用于解释器 `ST/STX` 写穿 `MapValuePtr`.
+    ///
+    /// # Errors
+    ///
+    /// - `-EINVAL`: key 长度不匹配、`bytes` 为空、偏移越界或 Per-CPU CPU 索引非法
+    /// - `-EAGAIN`: map 代际已变化，旧 `MapValuePtr` 已失效
+    /// - `-ENOENT`: 目标条目不存在
+    pub fn commit_value_at_generation(
+        &self,
+        key: &[u8],
+        cpu: u32,
+        offset: usize,
+        bytes: &[u8],
+        expected_generation: u64,
+    ) -> Result<u64, i64> {
+        if key.len() != self.def.key_size as usize || bytes.is_empty() {
+            return Err(-(22i64));
+        }
+        let Some(end) = offset.checked_add(bytes.len()) else {
+            return Err(-(22i64));
+        };
+        if end > self.def.value_size as usize {
+            return Err(-(22i64));
+        }
+        if self.def.map_type.is_percpu() && cpu >= self.def.num_cpus {
+            return Err(-(22i64));
+        }
+        let mut inner = self.bpf_map_inner.lock();
+        if inner.generation != expected_generation {
+            return Err(-(11i64)); // EAGAIN
+        }
+        let target: Option<&mut Vec<u8>> = match &mut inner.data {
+            BpfMapData::Hash(map) => map.get_mut(key),
+            BpfMapData::Array(array) => Self::key_to_index(key, self.def.key_size)
+                .and_then(|idx| array.get_mut(idx))
+                .and_then(Option::as_mut),
+            BpfMapData::PerCpuHash(map) => map
+                .get_mut(key)
+                .and_then(|slots| slots.get_mut(cpu as usize)),
+            BpfMapData::PerCpuArray(array) => Self::key_to_index(key, self.def.key_size)
+                .and_then(|idx| array.get_mut(idx))
+                .and_then(Option::as_mut)
+                .and_then(|slots| slots.get_mut(cpu as usize)),
+        };
+        let Some(value) = target else {
+            return Err(-(2i64));
+        };
+        let Some(dst) = value.get_mut(offset..end) else {
+            return Err(-(22i64));
+        };
+        dst.copy_from_slice(bytes);
+        inner.generation = inner.generation.wrapping_add(1);
+        Ok(inner.generation)
     }
 
     /// 获取 Map 定义
     pub fn def(&self) -> &BpfMapDef {
-        match self {
-            Self::Hash { def, .. } | Self::Array { def, .. } => def,
+        &self.def
+    }
+
+    /// 生成带加载期 fd 的只读元数据快照.
+    #[must_use]
+    pub fn meta_with_fd(&self, fd: u32) -> BpfMapMeta {
+        BpfMapMeta {
+            fd,
+            id: self.def.id,
+            map_type: self.def.map_type,
+            key_size: self.def.key_size,
+            value_size: self.def.value_size,
+            max_entries: self.def.max_entries,
         }
     }
 
@@ -710,8 +1093,17 @@ pub enum VerifyResult {
 ///
 /// 若未注册 verifier, `prog_load` 默认拒绝所有程序 (拒绝 = 安全默认).
 pub trait BpfVerifier: Sync + Send {
-    /// 验证 BPF 程序
+    /// 验证 BPF 程序（无加载期 map 元数据；map helper 将 fail-closed）.
     fn verify(&self, prog: &BpfProg) -> VerifyResult;
+
+    /// 带加载期当前进程 map 元数据快照验证 BPF 程序.
+    ///
+    /// 默认策略复用 [`BpfVerifier::verify`]（忽略 map 元数据），保持旧实现兼容；
+    /// 需要 `MapValuePtr` 边界校验的验证器必须覆盖本方法.
+    fn verify_with_maps(&self, prog: &BpfProg, maps: &[BpfMapMeta]) -> VerifyResult {
+        let _ = maps;
+        self.verify(prog)
+    }
 }
 
 // ============================================================================
@@ -737,6 +1129,139 @@ pub mod helper_id {
 /// BPF Helper 函数
 pub struct BpfHelper;
 
+/// 解释器单次执行期间最多同时保持的 map value 快照数.
+///
+/// 验证器在每次 map lookup / update / delete 后使旧 `MapValuePtr` 失效；同一
+/// map 的新 lookup 会先释放该 map 的旧快照，因此该上限只对直接执行未验证
+/// 程序的防御路径有意义（fail-closed，不无限分配内核内存）.
+pub const BPF_MAX_MAP_VALUE_SNAPSHOTS: usize = 16;
+
+/// 单个 `MapValuePtr` 背后的快照条目（解释器独占，绝不解引用裸指针）.
+struct BpfMapValueSnapshot {
+    map: Arc<BpfMap>,
+    key: Vec<u8>,
+    cpu: u32,
+    generation: u64,
+    value: Vec<u8>,
+}
+
+/// `MapValuePtr` 运行时快照 arena.
+///
+/// helper `MAP_LOOKUP_ELEM` 返回的指针编码为快照 `value` 缓冲区地址；
+/// `LDX/STX` 只在 arena 中找到完整覆盖的条目时才访问数据，从不直接解引用
+/// eBPF 寄存器中的地址。`STX` 写穿通过 `commit_value_at_generation` 在代际
+/// 匹配时回写 map；代际不匹配（update/delete 后）fail-closed.
+#[derive(Default)]
+pub struct BpfMapValueArena {
+    entries: Vec<BpfMapValueSnapshot>,
+}
+
+impl BpfMapValueArena {
+    /// 创建空 arena.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            entries: Vec::new(),
+        }
+    }
+
+    /// 推入一个快照并返回其 value 缓冲区地址；同一 map 旧快照先失效释放.
+    fn push(&mut self, snapshot: BpfMapValueSnapshot) -> Option<u64> {
+        let map_id = snapshot.map.def().id;
+        self.entries.retain(|entry| entry.map.def().id != map_id);
+        if self.entries.len() >= BPF_MAX_MAP_VALUE_SNAPSHOTS {
+            return None;
+        }
+        self.entries.try_reserve(1).ok()?;
+        let ptr = snapshot.value.as_ptr() as u64;
+        self.entries.push(snapshot);
+        Some(ptr)
+    }
+
+    /// 找到完整覆盖 `[ptr, ptr+len)` 的快照条目及其内部偏移.
+    fn find(&self, ptr: u64, len: usize) -> Option<(usize, usize)> {
+        let len_u64 = u64::try_from(len).ok()?;
+        let end = ptr.checked_add(len_u64)?;
+        for (idx, entry) in self.entries.iter().enumerate() {
+            let base = entry.value.as_ptr() as u64;
+            let Some(entry_end) = base.checked_add(entry.value.len() as u64) else {
+                continue;
+            };
+            if ptr >= base && end <= entry_end {
+                let off = usize::try_from(ptr - base).ok()?;
+                return Some((idx, off));
+            }
+        }
+        None
+    }
+
+    /// 读取 helper 指针参数（必须完整落在存活 map value 快照内）.
+    fn bytes_for_ptr(&self, ptr: u64, len: usize) -> Option<&[u8]> {
+        if len == 0 {
+            return Some(&[]);
+        }
+        let (idx, off) = self.find(ptr, len)?;
+        self.entries[idx].value.get(off..off + len)
+    }
+
+    /// 检查快照对应 map 代际是否仍匹配.
+    fn validate_entry(&self, idx: usize) -> Result<(), BpfRunError> {
+        let entry = &self.entries[idx];
+        if entry.map.generation() == entry.generation {
+            Ok(())
+        } else {
+            Err(BpfRunError::InvalidMapValue)
+        }
+    }
+
+    /// 从 map value 快照读取 `size` 字节（本机小端）.
+    fn read(&self, ptr: u64, size: usize) -> Result<u64, BpfRunError> {
+        let (idx, off) = self
+            .find(ptr, size)
+            .ok_or(BpfRunError::InvalidMemoryAccess)?;
+        self.validate_entry(idx)?;
+        let bytes = self.entries[idx]
+            .value
+            .get(off..off + size)
+            .ok_or(BpfRunError::InvalidMapValue)?;
+        let mut buf = [0u8; 8];
+        buf[..size].copy_from_slice(bytes);
+        Ok(u64::from_le_bytes(buf))
+    }
+
+    /// 向 map value 快照写入并写穿回 map；成功时代际与本地快照同步更新.
+    fn write(&mut self, ptr: u64, bytes: &[u8]) -> Result<(), BpfRunError> {
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        let (idx, off) = self
+            .find(ptr, bytes.len())
+            .ok_or(BpfRunError::InvalidMemoryAccess)?;
+        self.validate_entry(idx)?;
+        let new_generation = {
+            let entry = &self.entries[idx];
+            entry
+                .map
+                .commit_value_at_generation(&entry.key, entry.cpu, off, bytes, entry.generation)
+                .map_err(|_| BpfRunError::InvalidMapValue)?
+        };
+        let entry = &mut self.entries[idx];
+        let dst = entry
+            .value
+            .get_mut(off..off + bytes.len())
+            .ok_or(BpfRunError::InvalidMapValue)?;
+        dst.copy_from_slice(bytes);
+        entry.generation = new_generation;
+        Ok(())
+    }
+
+    /// arena 是否为空（测试/调试）.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+}
+
 /// BPF helper 调用参数
 pub struct BpfHelperArgs<'a> {
     /// helper 函数 ID
@@ -747,6 +1272,8 @@ pub struct BpfHelperArgs<'a> {
     pub r2: u64,
     /// eBPF 寄存器 R3 值
     pub r3: u64,
+    /// eBPF 寄存器 R4 值（map update flags）.
+    pub r4: u64,
     /// Map FD → `Arc<BpfMap>` 映射
     pub maps: &'a BTreeMap<u32, Arc<BpfMap>>,
     /// 当前解释器栈的起始地址 (含).
@@ -755,12 +1282,18 @@ pub struct BpfHelperArgs<'a> {
     pub stack_top: u64,
     /// 当前程序上下文数据, helper 指针参数只允许落在此区间或栈内.
     pub ctx_data: &'a [u8],
+    /// 解释器持有的 map value 快照 arena（lookup 写入，指针参数读取）.
+    pub map_values: &'a mut BpfMapValueArena,
 }
 
-/// 校验 helper 指针参数并转为切片: 必须整体落在解释器栈或上下文中.
+/// 校验 helper 指针参数并转为切片: 必须整体落在解释器栈、上下文或存活
+/// map value 快照内；绝不直接解引用任意寄存器地址.
 fn arg_bytes<'a>(args: &'a BpfHelperArgs<'_>, ptr: u64, len: usize) -> Option<&'a [u8]> {
     if len == 0 {
         return Some(&[]);
+    }
+    if let Some(bytes) = args.map_values.bytes_for_ptr(ptr, len) {
+        return Some(bytes);
     }
     let Ok(len_u64) = u64::try_from(len) else {
         return None;
@@ -795,11 +1328,6 @@ impl BpfHelper {
 
     /// 执行 helper 函数
     ///
-    /// # 参数
-    /// - `args.id`: helper 函数 ID
-    /// - `args.r1`-`args.r3`: eBPF 寄存器值
-    /// - `args.maps`: Map FD → `Arc<BpfMap>` 映射
-    ///
     /// 返回: R0 的值.
     ///
     /// # 语义
@@ -807,17 +1335,21 @@ impl BpfHelper {
     /// - `TRACE_PRINTK`: 仅作为 ftrace 标记记录 `(fmt_len, arg1)` 元数据, 不解析
     ///   或格式化格式串; 成功返回 `0` (不返回写入字节数伪值), 指针越界或长度超过
     ///   `BPF_TRACE_PRINTK_MAX_FMT_SIZE` 返回 `-EINVAL`.
+    /// - `MAP_LOOKUP_ELEM`: 返回指向当前 CPU（Per-CPU map）或唯一槽 value 的
+    ///   `MapValuePtr`；key 不存在或 map 不可解析返回 `0`（NULL），调用方必须
+    ///   做空指针检查后才能解引用；分配失败/arena 满同样返回 `0` fail-closed.
+    /// - `MAP_UPDATE_ELEM`: 解析 R4 flags（ANY/NOEXIST/EXIST）并按当前 CPU 更新；
+    ///   非法 flags 返回 `-EINVAL`.
+    /// - `MAP_DELETE_ELEM`: 删除整个 key（Per-CPU map 含全部 CPU 槽）；不存在
+    ///   返回 `-ENOENT`.
     /// - 未知 helper ID fail-closed, 返回 `-EINVAL`.
     #[must_use]
-    pub fn execute(args: &BpfHelperArgs<'_>) -> u64 {
-        let BpfHelperArgs {
-            id,
-            r1,
-            r2,
-            r3,
-            maps,
-            ..
-        } = *args;
+    pub fn execute(args: &mut BpfHelperArgs<'_>) -> u64 {
+        let id = args.id;
+        let r1 = args.r1;
+        let r2 = args.r2;
+        let r3 = args.r3;
+        let r4 = args.r4;
         match id {
             helper_id::KTIME_GET_NS => crate::privileged::timer::get_uptime_ns(),
             helper_id::GET_SMP_PROCESSOR => u64::from(crate::privileged::smp::current_cpu_index()),
@@ -840,55 +1372,108 @@ impl BpfHelper {
                 0
             }
             helper_id::MAP_LOOKUP_ELEM => {
-                // r1 = map_fd, r2 = key_ptr
                 let map_fd = crate::privileged::glue::low_u32_from_u64(r1);
-                maps.get(&map_fd).map_or(0, |map| {
-                    let key_size = map.def().key_size as usize;
-                    let Some(key) = arg_bytes(args, r2, key_size) else {
-                        return (-(1i64)).cast_unsigned();
-                    };
-                    let value_size = usize::try_from(map.def().value_size).unwrap_or(0);
-                    let mut value = Vec::new();
-                    if value.try_reserve_exact(value_size).is_err() {
-                        return (-(12i64)).cast_unsigned();
-                    }
-                    value.resize(value_size, 0);
-                    // 返回 1 表示找到 (简化: 不返回 value 指针)
-                    u64::from(map.lookup(key, &mut value))
-                })
+                Self::map_lookup_helper(args, map_fd, r2)
             }
             helper_id::MAP_UPDATE_ELEM => {
-                // 寄存器分配: r1=map_fd, r2=key_ptr, r3=value_ptr, r4=flags
                 let map_fd = crate::privileged::glue::low_u32_from_u64(r1);
-                maps.get(&map_fd).map_or((-(1i64)).cast_unsigned(), |map| {
-                    let key_size = map.def().key_size as usize;
-                    let val_size = map.def().value_size as usize;
-                    let (Some(key), Some(value)) =
-                        (arg_bytes(args, r2, key_size), arg_bytes(args, r3, val_size))
-                    else {
-                        return (-(1i64)).cast_unsigned();
-                    };
-                    match map.update(key, value) {
-                        Ok(()) => 0,
-                        Err(e) => e.cast_unsigned(),
-                    }
-                })
+                Self::map_update_helper(args, map_fd, r2, r3, r4)
             }
             helper_id::MAP_DELETE_ELEM => {
                 let map_fd = crate::privileged::glue::low_u32_from_u64(r1);
-                maps.get(&map_fd).map_or((-(1i64)).cast_unsigned(), |map| {
-                    let key_size = map.def().key_size as usize;
-                    let Some(key) = arg_bytes(args, r2, key_size) else {
-                        return (-(1i64)).cast_unsigned();
-                    };
-                    if map.delete(key) {
-                        0
-                    } else {
-                        (-(1i64)).cast_unsigned()
-                    }
-                })
+                Self::map_delete_helper(args, map_fd, r2)
             }
             _ => (-(22i64)).cast_unsigned(),
+        }
+    }
+
+    /// `MAP_LOOKUP_ELEM` helper：R1 为 map fd、R2 为 key 指针；返回 `MapValuePtr` 或 NULL(0).
+    fn map_lookup_helper(args: &mut BpfHelperArgs<'_>, map_fd: u32, r2: u64) -> u64 {
+        let Some(map) = args.maps.get(&map_fd).cloned() else {
+            return 0;
+        };
+        let key_size = map.def().key_size as usize;
+        let key = {
+            let Some(key) = arg_bytes(args, r2, key_size) else {
+                return (-(1i64)).cast_unsigned();
+            };
+            match try_copy_bytes(key) {
+                Ok(key) => key,
+                Err(e) => return e.cast_unsigned(),
+            }
+        };
+        let cpu = if map.def().map_type.is_percpu() {
+            crate::privileged::smp::current_cpu_index()
+        } else {
+            0
+        };
+        let Ok(value_size) = usize::try_from(map.def().value_size) else {
+            return 0;
+        };
+        let mut value = Vec::new();
+        if value.try_reserve_exact(value_size).is_err() {
+            return 0;
+        }
+        value.resize(value_size, 0);
+        let Some(generation) = map.lookup_current_cpu(&key, cpu, &mut value) else {
+            return 0;
+        };
+        args.map_values
+            .push(BpfMapValueSnapshot {
+                map,
+                key,
+                cpu,
+                generation,
+                value,
+            })
+            .unwrap_or(0)
+    }
+
+    /// `MAP_UPDATE_ELEM` helper：R1 为 map fd、R2 为 key 指针、R3 为 value 指针、R4 为 flags.
+    fn map_update_helper(
+        args: &BpfHelperArgs<'_>,
+        map_fd: u32,
+        r2: u64,
+        r3: u64,
+        flags: u64,
+    ) -> u64 {
+        if validate_update_flags(flags).is_err() {
+            return (-(22i64)).cast_unsigned();
+        }
+        let Some(map) = args.maps.get(&map_fd) else {
+            return (-(1i64)).cast_unsigned();
+        };
+        let key_size = map.def().key_size as usize;
+        let val_size = map.def().value_size as usize;
+        let (Some(key), Some(value)) =
+            (arg_bytes(args, r2, key_size), arg_bytes(args, r3, val_size))
+        else {
+            return (-(1i64)).cast_unsigned();
+        };
+        let cpu = if map.def().map_type.is_percpu() {
+            crate::privileged::smp::current_cpu_index()
+        } else {
+            0
+        };
+        match map.update_current_cpu(key, value, cpu, flags) {
+            Ok(_) => 0,
+            Err(e) => e.cast_unsigned(),
+        }
+    }
+
+    /// `MAP_DELETE_ELEM` helper：R1 为 map fd、R2 为 key 指针.
+    fn map_delete_helper(args: &BpfHelperArgs<'_>, map_fd: u32, r2: u64) -> u64 {
+        let Some(map) = args.maps.get(&map_fd) else {
+            return (-(1i64)).cast_unsigned();
+        };
+        let key_size = map.def().key_size as usize;
+        let Some(key) = arg_bytes(args, r2, key_size) else {
+            return (-(1i64)).cast_unsigned();
+        };
+        if map.delete_with_generation(key) {
+            0
+        } else {
+            (-(2i64)).cast_unsigned()
         }
     }
 }
@@ -920,9 +1505,86 @@ pub enum BpfRunError {
     InvalidHelper,
     /// 程序为空、缺少 EXIT 或直接执行越过末尾.
     InvalidProgram,
+    /// 访问了已失效/不在存活快照中的 `MapValuePtr` 或写穿失败.
+    InvalidMapValue,
+    /// 运行期 LDX/ST 访问落在栈、ctx 与 map value 快照之外.
+    InvalidMemoryAccess,
+}
+
+/// 解释器执行期只读环境（maps/ctx/栈边界）.
+struct BpfExecEnv<'a> {
+    maps: &'a BTreeMap<u32, Arc<BpfMap>>,
+    ctx_data: &'a [u8],
+    stack_base: u64,
+    stack_top: u64,
 }
 
 /// eBPF 解释器
+/// 检查 `[addr, addr+size)` 是否完整落在 `[base, top)` 内（溢出返回 false）.
+fn memory_range_in(addr: u64, size: usize, base: u64, top: u64) -> bool {
+    let Ok(size_u64) = u64::try_from(size) else {
+        return false;
+    };
+    addr >= base && addr.checked_add(size_u64).is_some_and(|end| end <= top)
+}
+
+/// 从已验证落在栈/ctx 内的地址按本机小端读取 1/2/4/8 字节.
+fn load_native(addr: u64, size: usize) -> Result<u64, BpfRunError> {
+    let ptr = addr as *const u8;
+    match size {
+        1 => {
+            // SAFETY: 调用方已校验 [addr, addr+1) 落在解释器栈或 ctx 内.
+            Ok(u64::from(unsafe { core::ptr::read_unaligned(ptr) }))
+        }
+        2 => {
+            // SAFETY: 调用方已校验 [addr, addr+2) 落在解释器栈或 ctx 内.
+            let v = unsafe { core::ptr::read_unaligned(ptr.cast::<u16>()) };
+            Ok(u64::from(v))
+        }
+        4 => {
+            // SAFETY: 调用方已校验 [addr, addr+4) 落在解释器栈或 ctx 内.
+            let v = unsafe { core::ptr::read_unaligned(ptr.cast::<u32>()) };
+            Ok(u64::from(v))
+        }
+        8 => {
+            // SAFETY: 调用方已校验 [addr, addr+8) 落在解释器栈或 ctx 内.
+            Ok(unsafe { core::ptr::read_unaligned(ptr.cast::<u64>()) })
+        }
+        _ => Err(BpfRunError::UnsupportedInstruction),
+    }
+}
+
+/// 向已验证落在栈内的地址写入 1/2/4/8 字节（小端）.
+fn store_native(addr: u64, bytes: &[u8]) -> Result<(), BpfRunError> {
+    let ptr = addr as *mut u8;
+    match bytes.len() {
+        1 => {
+            // SAFETY: 调用方已校验 [addr, addr+1) 落在解释器栈内.
+            unsafe { core::ptr::write_unaligned(ptr, bytes[0]) };
+        }
+        2 => {
+            let v = u16::from_le_bytes([bytes[0], bytes[1]]);
+            // SAFETY: 调用方已校验 [addr, addr+2) 落在解释器栈内.
+            unsafe { core::ptr::write_unaligned(ptr.cast::<u16>(), v) };
+        }
+        4 => {
+            let v = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+            // SAFETY: 调用方已校验 [addr, addr+4) 落在解释器栈内.
+            unsafe { core::ptr::write_unaligned(ptr.cast::<u32>(), v) };
+        }
+        8 => {
+            let v = u64::from_le_bytes([
+                bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+            ]);
+            // SAFETY: 调用方已校验 [addr, addr+8) 落在解释器栈内.
+            unsafe { core::ptr::write_unaligned(ptr.cast::<u64>(), v) };
+        }
+        _ => return Err(BpfRunError::UnsupportedInstruction),
+    }
+    Ok(())
+}
+
+/// eBPF 解释器：在资源预算内执行已加载程序.
 pub struct BpfInterpreter;
 
 impl BpfInterpreter {
@@ -956,6 +1618,7 @@ impl BpfInterpreter {
 
         let mut regs = [0u64; BPF_REG_NUM];
         let mut stack = [0u8; BPF_STACK_SIZE];
+        let mut map_values = BpfMapValueArena::new();
 
         // R1 = ctx 指针, R10 = 栈顶
         regs[reg::R1] = ctx.data.as_ptr() as u64;
@@ -979,22 +1642,40 @@ impl BpfInterpreter {
             }
             executed += 1;
 
+            let stack_base =
+                regs[reg::R10].saturating_sub(u64::try_from(BPF_STACK_SIZE).unwrap_or(u64::MAX));
+            let stack_top = regs[reg::R10];
+            let env = BpfExecEnv {
+                maps: ctx.maps,
+                ctx_data: ctx.data,
+                stack_base,
+                stack_top,
+            };
+
             match insn.class() {
                 opcode::ALU | opcode::ALU64 => {
                     Self::exec_alu(insn, &mut regs);
                     pc += 1;
                 }
                 opcode::LD | opcode::LDX => {
-                    Self::exec_ld(insn, &mut regs, prog.prog_type, ctx.data)?;
+                    Self::exec_ld(
+                        insn,
+                        &mut regs,
+                        prog.prog_type,
+                        ctx.data,
+                        stack_base,
+                        stack_top,
+                        &map_values,
+                    )?;
                     pc += 1;
                 }
                 opcode::ST | opcode::STX => {
-                    Self::exec_st(&insn, &mut regs);
+                    Self::exec_st(insn, &mut regs, stack_base, stack_top, &mut map_values)?;
                     pc += 1;
                 }
                 opcode::JMP | opcode::JMP32 => {
                     if let Some(next) =
-                        Self::exec_jmp(insn, &mut regs, pc, max_pc, ctx.maps, ctx.data)?
+                        Self::exec_jmp(insn, &mut regs, pc, max_pc, &env, &mut map_values)?
                     {
                         pc = next;
                     } else {
@@ -1079,6 +1760,9 @@ impl BpfInterpreter {
         regs: &mut [u64; BPF_REG_NUM],
         prog_type: BpfProgType,
         ctx_data: &[u8],
+        stack_base: u64,
+        stack_top: u64,
+        map_values: &BpfMapValueArena,
     ) -> Result<(), BpfRunError> {
         let dst = usize::from(insn.dst());
         let op = insn.op;
@@ -1098,38 +1782,30 @@ impl BpfInterpreter {
         if insn.class() == opcode::LDX && mode == opcode::MEM {
             let src = usize::from(insn.src());
             let addr = regs[src].wrapping_add(i64::from(insn.off).cast_unsigned());
-            match op & 0x18 {
-                opcode::W => {
-                    // LDX_MEM_W: 从 *(u32*)(src + off) 加载
-                    let ptr = addr as *const u32;
-                    if !ptr.is_null() {
-                        // SAFETY: 验证器保证 addr 指向有效内存 (MapValue/Stack/Ctx)
-                        regs[dst] = u64::from(unsafe { core::ptr::read_unaligned(ptr) });
-                    }
-                }
-                opcode::H => {
-                    let ptr = addr as *const u16;
-                    if !ptr.is_null() {
-                        // SAFETY: 同 LDX_MEM_W
-                        regs[dst] = u64::from(unsafe { core::ptr::read_unaligned(ptr) });
-                    }
-                }
-                opcode::B => {
-                    let ptr = addr as *const u8;
-                    if !ptr.is_null() {
-                        // SAFETY: 同 LDX_MEM_W
-                        regs[dst] = u64::from(unsafe { core::ptr::read_unaligned(ptr) });
-                    }
-                }
-                opcode::DW => {
-                    let ptr = addr as *const u64;
-                    if !ptr.is_null() {
-                        // SAFETY: 同 LDX_MEM_W
-                        regs[dst] = unsafe { core::ptr::read_unaligned(ptr) };
-                    }
-                }
+            let size = match op & 0x18 {
+                opcode::W => 4usize,
+                opcode::H => 2,
+                opcode::B => 1,
+                opcode::DW => 8,
                 _ => return Err(BpfRunError::UnsupportedInstruction),
+            };
+            match map_values.read(addr, size) {
+                Ok(value) => {
+                    regs[dst] = value;
+                    return Ok(());
+                }
+                Err(BpfRunError::InvalidMapValue) => return Err(BpfRunError::InvalidMapValue),
+                Err(BpfRunError::InvalidMemoryAccess) => {}
+                Err(err) => return Err(err),
             }
+            let in_stack = memory_range_in(addr, size, stack_base, stack_top);
+            let ctx_base = ctx_data.as_ptr() as u64;
+            let ctx_top = ctx_base.saturating_add(ctx_data.len() as u64);
+            let in_ctx = memory_range_in(addr, size, ctx_base, ctx_top);
+            if !in_stack && !in_ctx {
+                return Err(BpfRunError::InvalidMemoryAccess);
+            }
+            regs[dst] = load_native(addr, size)?;
             return Ok(());
         }
 
@@ -1191,113 +1867,46 @@ impl BpfInterpreter {
         Ok(())
     }
 
-    fn exec_st(insn: &BpfInsn, regs: &mut [u64; BPF_REG_NUM]) {
-        // B-14 纵深防线: 验证器已拒绝 STX ATOMIC; 若未经验证直接执行, 也不得
-        // 静默退化为普通 store.
+    fn exec_st(
+        insn: BpfInsn,
+        regs: &mut [u64; BPF_REG_NUM],
+        stack_base: u64,
+        stack_top: u64,
+        map_values: &mut BpfMapValueArena,
+    ) -> Result<(), BpfRunError> {
+        // B-14 纵深防线: 验证器已拒绝 STX ATOMIC; 直接执行也不得静默退化.
         if insn.class() == opcode::STX && (insn.op & 0xe0) == opcode::ATOMIC {
-            return;
+            return Err(BpfRunError::UnsupportedInstruction);
         }
-        let dst = insn.dst() as usize;
+        let dst = usize::from(insn.dst());
         let addr = regs[dst].wrapping_add(i64::from(insn.off).cast_unsigned());
-
-        if insn.class() == opcode::ST {
-            // ST_IMM: *(size*)(dst + off) = imm
-            match insn.op & 0x18 {
-                opcode::W => {
-                    let ptr = addr as *mut u32;
-                    if !ptr.is_null() {
-                        // SAFETY: 验证器保证 addr 指向有效可写内存 (MapValue/Stack)
-                        unsafe { core::ptr::write_unaligned(ptr, insn.imm.cast_unsigned()) };
-                    }
-                }
-                opcode::H => {
-                    let ptr = addr as *mut u16;
-                    if !ptr.is_null() {
-                        // SAFETY: 同上
-                        unsafe {
-                            core::ptr::write_unaligned(
-                                ptr,
-                                crate::privileged::glue::u16_from_i32(insn.imm),
-                            );
-                        };
-                    }
-                }
-                opcode::B => {
-                    let ptr = addr as *mut u8;
-                    if !ptr.is_null() {
-                        // SAFETY: 同上
-                        unsafe {
-                            core::ptr::write_unaligned(
-                                ptr,
-                                crate::privileged::glue::u8_from_i32(insn.imm),
-                            );
-                        };
-                    }
-                }
-                opcode::DW => {
-                    let ptr = addr as *mut u64;
-                    if !ptr.is_null() {
-                        // SAFETY: 同上
-                        unsafe {
-                            core::ptr::write_unaligned(
-                                ptr,
-                                crate::privileged::glue::u64_from_i32(insn.imm),
-                            );
-                        };
-                    }
-                }
-                _ => {}
-            }
+        let size = match insn.op & 0x18 {
+            opcode::W => 4usize,
+            opcode::H => 2,
+            opcode::B => 1,
+            opcode::DW => 8,
+            _ => return Err(BpfRunError::UnsupportedInstruction),
+        };
+        let value = if insn.class() == opcode::ST {
+            crate::privileged::glue::u64_from_i32(insn.imm)
         } else {
-            // STX: *(size*)(dst + off) = src
-            let src = insn.src() as usize;
-            match insn.op & 0x18 {
-                opcode::W => {
-                    let ptr = addr as *mut u32;
-                    if !ptr.is_null() {
-                        // SAFETY: 验证器保证 addr 指向有效可写内存
-                        unsafe {
-                            core::ptr::write_unaligned(
-                                ptr,
-                                crate::privileged::glue::low_u32_from_u64(regs[src]),
-                            );
-                        };
-                    }
-                }
-                opcode::H => {
-                    let ptr = addr as *mut u16;
-                    if !ptr.is_null() {
-                        // SAFETY: 同上
-                        unsafe {
-                            core::ptr::write_unaligned(
-                                ptr,
-                                crate::privileged::glue::low_u16_from_u64(regs[src]),
-                            );
-                        };
-                    }
-                }
-                opcode::B => {
-                    let ptr = addr as *mut u8;
-                    if !ptr.is_null() {
-                        // SAFETY: 同上
-                        unsafe {
-                            core::ptr::write_unaligned(
-                                ptr,
-                                crate::privileged::glue::low_u8_from_u64(regs[src]),
-                            );
-                        };
-                    }
-                }
-                opcode::DW => {
-                    let ptr = addr as *mut u64;
-                    if !ptr.is_null() {
-                        // SAFETY: 同上
-                        unsafe { core::ptr::write_unaligned(ptr, regs[src]) };
-                    }
-                }
-                _ => {}
-            }
+            let src = usize::from(insn.src());
+            regs[src]
+        };
+        let mut bytes = [0u8; 8];
+        bytes[..size].copy_from_slice(&value.to_le_bytes()[..size]);
+
+        match map_values.write(addr, &bytes[..size]) {
+            Ok(()) => return Ok(()),
+            Err(BpfRunError::InvalidMapValue) => return Err(BpfRunError::InvalidMapValue),
+            Err(BpfRunError::InvalidMemoryAccess) => {}
+            Err(err) => return Err(err),
         }
+        let in_stack = memory_range_in(addr, size, stack_base, stack_top);
+        if !in_stack {
+            return Err(BpfRunError::InvalidMemoryAccess);
+        }
+        store_native(addr, &bytes[..size])
     }
 
     fn exec_jmp(
@@ -1305,8 +1914,8 @@ impl BpfInterpreter {
         regs: &mut [u64; BPF_REG_NUM],
         pc: usize,
         max_pc: usize,
-        maps: &BTreeMap<u32, Arc<BpfMap>>,
-        ctx_data: &[u8],
+        env: &BpfExecEnv<'_>,
+        map_values: &mut BpfMapValueArena,
     ) -> Result<Option<usize>, BpfRunError> {
         let dst = usize::from(insn.dst());
         let src = usize::from(insn.src());
@@ -1326,17 +1935,17 @@ impl BpfInterpreter {
                 if !BpfHelper::is_valid(helper_id) {
                     return Err(BpfRunError::InvalidHelper);
                 }
-                let stack_base = regs[reg::R10]
-                    .saturating_sub(u64::try_from(BPF_STACK_SIZE).unwrap_or(u64::MAX));
-                regs[reg::R0] = BpfHelper::execute(&BpfHelperArgs {
+                regs[reg::R0] = BpfHelper::execute(&mut BpfHelperArgs {
                     id: helper_id,
                     r1: regs[reg::R1],
                     r2: regs[reg::R2],
                     r3: regs[reg::R3],
-                    maps,
-                    stack_base,
-                    stack_top: regs[reg::R10],
-                    ctx_data,
+                    r4: regs[4],
+                    maps: env.maps,
+                    stack_base: env.stack_base,
+                    stack_top: env.stack_top,
+                    ctx_data: env.ctx_data,
+                    map_values,
                 });
                 // helper 调用后 R1..R5 为 scratch, 清零避免未验证程序读取残留值.
                 for slot in &mut regs[1..=5] {
@@ -1524,6 +2133,25 @@ impl BpfSubsystem {
         license: Vec<u8>,
         name: [u8; 16],
     ) -> Result<Arc<BpfProg>, i64> {
+        self.prog_load_with_maps(prog_type, insns, license, name, &[])
+    }
+
+    /// 带加载期 map 元数据快照加载并验证程序.
+    ///
+    /// 验证器按 `maps`（当前进程 fd → map 元数据）解析 R1 常量 map fd 并跟踪
+    /// `MapValuePtr` 类型/边界/失效规则；未在任何 map 元数据中的 fd fail-closed.
+    ///
+    /// # Errors
+    ///
+    /// 同 [`BpfSubsystem::prog_load`].
+    pub fn prog_load_with_maps(
+        &self,
+        prog_type: BpfProgType,
+        insns: Vec<BpfInsn>,
+        license: Vec<u8>,
+        name: [u8; 16],
+        maps: &[BpfMapMeta],
+    ) -> Result<Arc<BpfProg>, i64> {
         let prog = BpfProg::new_with_meta(prog_type, insns, license, name);
 
         // T4-3: 验证通过动态分派到注册的 verifier
@@ -1537,7 +2165,7 @@ impl BpfSubsystem {
             );
             return Err(-(1i64)); // EPERM
         };
-        let result = verifier.verify(&prog);
+        let result = verifier.verify_with_maps(&prog, maps);
         drop(verifier_slot);
 
         match result {
@@ -1580,20 +2208,22 @@ pub fn bpf_is_initialized() -> bool {
 mod tests {
     use super::*;
 
-    fn lookup_with_key_ptr(key_ptr: u64, stack_base: u64) -> u64 {
+    fn lookup_with_key_ptr(key_ptr: u64, stack_base: u64, arena: &mut BpfMapValueArena) -> u64 {
         let map = BpfMap::create(BpfMapType::Hash, 8, 8, 8).expect("map create");
         assert!(map.update(&[0u8; 8], &[1u8; 8]).is_ok());
         let mut maps = BTreeMap::new();
         maps.insert(0u32, Arc::new(map));
-        BpfHelper::execute(&BpfHelperArgs {
+        BpfHelper::execute(&mut BpfHelperArgs {
             id: helper_id::MAP_LOOKUP_ELEM,
             r1: 0,
             r2: key_ptr,
             r3: 0,
+            r4: 0,
             maps: &maps,
             stack_base,
             stack_top: stack_base + u64::try_from(BPF_STACK_SIZE).unwrap_or(u64::MAX),
             ctx_data: &[],
+            map_values: arena,
         })
     }
 
@@ -1601,18 +2231,22 @@ mod tests {
     fn helper_map_lookup_accepts_stack_key_pointer() {
         let mut stack = [0u8; BPF_STACK_SIZE];
         let base = stack.as_mut_ptr() as u64;
-        // 8 字节 key 恰好落在栈内最后 8 字节.
-        assert_eq!(lookup_with_key_ptr(base + 504, base), 1);
+        let mut arena = BpfMapValueArena::new();
+        // 8 字节 key 恰好落在栈内最后 8 字节；lookup 返回可解引用快照指针.
+        let ptr = lookup_with_key_ptr(base + 504, base, &mut arena);
+        assert_ne!(ptr, 0);
+        assert_eq!(arena.bytes_for_ptr(ptr, 8), Some(&[1u8; 8][..]));
     }
 
     #[test]
     fn helper_map_lookup_rejects_out_of_bounds_key_pointer() {
         let mut stack = [0u8; BPF_STACK_SIZE];
         let base = stack.as_mut_ptr() as u64;
+        let mut arena = BpfMapValueArena::new();
         // 起始在栈内但 key 8 字节越过栈顶 → 必须返回 -1, 不得解引用.
-        assert_eq!(lookup_with_key_ptr(base + 505, base), u64::MAX);
+        assert_eq!(lookup_with_key_ptr(base + 505, base, &mut arena), u64::MAX);
         // 完全在栈外的伪造指针同样拒绝.
-        assert_eq!(lookup_with_key_ptr(0xdead_beef, base), u64::MAX);
+        assert_eq!(lookup_with_key_ptr(0xdead_beef, base, &mut arena), u64::MAX);
     }
 
     #[test]
@@ -1809,74 +2443,395 @@ mod tests {
     #[test]
     fn helper_ktime_and_trace_printk_marker_semantics() {
         let maps = BTreeMap::new();
-        fn make_args<'a>(
-            maps: &'a BTreeMap<u32, Arc<BpfMap>>,
-            ctx_data: &'a [u8],
+        fn run_helper(
+            maps: &BTreeMap<u32, Arc<BpfMap>>,
+            ctx_data: &[u8],
             id: u32,
             r1: u64,
             r2: u64,
             r3: u64,
-        ) -> BpfHelperArgs<'a> {
-            BpfHelperArgs {
+        ) -> u64 {
+            let mut arena = BpfMapValueArena::new();
+            let mut args = BpfHelperArgs {
                 id,
                 r1,
                 r2,
                 r3,
+                r4: 0,
                 maps,
                 stack_base: 0,
                 stack_top: 0,
                 ctx_data,
-            }
+                map_values: &mut arena,
+            };
+            BpfHelper::execute(&mut args)
         }
 
         let before = crate::privileged::timer::get_uptime_ns();
-        let now = BpfHelper::execute(&make_args(&maps, &[], helper_id::KTIME_GET_NS, 0, 0, 0));
+        let now = run_helper(&maps, &[], helper_id::KTIME_GET_NS, 0, 0, 0);
         let after = crate::privileged::timer::get_uptime_ns();
         assert!(now >= before && now <= after);
 
         let fmt = b"%d";
         let fmt_ptr = fmt.as_ptr() as u64;
         assert_eq!(
-            BpfHelper::execute(&make_args(
-                &maps,
-                fmt,
-                helper_id::TRACE_PRINTK,
-                fmt_ptr,
-                2,
-                9
-            )),
+            run_helper(&maps, fmt, helper_id::TRACE_PRINTK, fmt_ptr, 2, 9),
             0,
             "trace_printk 作为 ftrace marker 成功返回 0, 不返回伪字节数"
         );
         assert_eq!(
-            BpfHelper::execute(&make_args(
-                &maps,
-                fmt,
-                helper_id::TRACE_PRINTK,
-                0xdead_beef,
-                2,
-                9
-            )),
+            run_helper(&maps, fmt, helper_id::TRACE_PRINTK, 0xdead_beef, 2, 9),
             (-(22i64)).cast_unsigned(),
             "越界格式串指针必须 EINVAL"
         );
         assert_eq!(
-            BpfHelper::execute(&make_args(
+            run_helper(
                 &maps,
                 fmt,
                 helper_id::TRACE_PRINTK,
                 fmt_ptr,
                 BPF_TRACE_PRINTK_MAX_FMT_SIZE as u64 + 1,
                 9
-            )),
+            ),
             (-(22i64)).cast_unsigned(),
             "超长格式串必须 EINVAL"
         );
         assert_eq!(
-            BpfHelper::execute(&make_args(&maps, &[], 999, 0, 0, 0)),
+            run_helper(&maps, &[], 999, 0, 0, 0),
             (-(22i64)).cast_unsigned(),
             "未知 helper fail-closed"
         );
+    }
+
+    #[test]
+    fn percpu_maps_keep_independent_cpu_slots_and_stride() {
+        let map = BpfMap::create_with_name_and_cpus(BpfMapType::PerCpuHash, 4, 8, 4, [0u8; 16], 2)
+            .expect("PerCpuHash create");
+        assert_eq!(map.def().num_cpus, 2);
+        let key = [7u8, 0, 0, 0];
+        assert_eq!(map.update_current_cpu(&key, &[1u8; 8], 0, 0), Ok(1));
+        assert_eq!(map.update_current_cpu(&key, &[2u8; 8], 1, 0), Ok(2));
+        let mut slot0 = [0u8; 8];
+        let mut slot1 = [0u8; 8];
+        assert!(map.lookup_current_cpu(&key, 0, &mut slot0).is_some());
+        assert!(map.lookup_current_cpu(&key, 1, &mut slot1).is_some());
+        assert_eq!(slot0, [1u8; 8]);
+        assert_eq!(slot1, [2u8; 8]);
+        let mut all = [0u8; 16];
+        assert!(map.lookup_all_cpus(&key, &mut all).is_some());
+        assert_eq!(&all[..8], &[1u8; 8]);
+        assert_eq!(&all[8..], &[2u8; 8]);
+
+        // value_size=5 时按 8 字节 stride 对齐并清零 padding.
+        let padded =
+            BpfMap::create_with_name_and_cpus(BpfMapType::PerCpuArray, 4, 5, 4, [0u8; 16], 2)
+                .expect("PerCpuArray create");
+        let stride = percpu_value_stride(5);
+        assert_eq!(stride, 8);
+        assert_eq!(
+            percpu_user_buffer_size(5),
+            stride * map_cpu_count() as usize
+        );
+        assert_eq!(stride * padded.def().num_cpus as usize, 16);
+        let mut input = [0u8; 16];
+        input[..5].copy_from_slice(&[1, 2, 3, 4, 5]);
+        input[8..13].copy_from_slice(&[6, 7, 8, 9, 10]);
+        input[5..8].fill(0xaa);
+        input[13..16].fill(0xbb);
+        assert!(padded.update_all_cpus(&[0u8; 4], &input, 0).is_ok());
+        let mut out = [0xccu8; 16];
+        assert!(padded.lookup_all_cpus(&[0u8; 4], &mut out).is_some());
+        assert_eq!(&out[..8], &[1, 2, 3, 4, 5, 0, 0, 0]);
+        assert_eq!(&out[8..], &[6, 7, 8, 9, 10, 0, 0, 0]);
+    }
+
+    #[test]
+    fn update_flags_contracts_and_delete_generation() {
+        let map = BpfMap::create(BpfMapType::Hash, 4, 8, 4).expect("Hash create");
+        let key = [3u8, 0, 0, 0];
+        assert_eq!(map.update_current_cpu(&key, &[1u8; 8], 0, 3), Err(-22));
+        assert_eq!(
+            map.update_current_cpu(&key, &[1u8; 8], 0, edgine_abi::bpf::BPF_NOEXIST),
+            Ok(1)
+        );
+        assert_eq!(
+            map.update_current_cpu(&key, &[2u8; 8], 0, edgine_abi::bpf::BPF_NOEXIST),
+            Err(-17)
+        );
+        assert_eq!(
+            map.update_current_cpu(&key, &[2u8; 8], 0, edgine_abi::bpf::BPF_EXIST),
+            Ok(2)
+        );
+        assert_eq!(
+            map.update_current_cpu(&[9u8, 0, 0, 0], &[2u8; 8], 0, edgine_abi::bpf::BPF_EXIST),
+            Err(-2)
+        );
+
+        let generation = map.generation();
+        assert_eq!(
+            map.commit_value_at_generation(&key, 0, 2, &[9, 9], generation),
+            Ok(generation + 1)
+        );
+        let mut value = [0u8; 8];
+        assert!(map.lookup(&key, &mut value));
+        assert_eq!(value, [2, 2, 9, 9, 2, 2, 2, 2]);
+        assert_eq!(
+            map.commit_value_at_generation(&key, 0, 2, &[8], generation),
+            Err(-11)
+        );
+        let current = map.generation();
+        assert!(map.lookup_current_cpu(&key, 0, &mut value).is_some());
+        assert_eq!(map.delete_with_generation(&key), true);
+        assert_eq!(map.delete_with_generation(&key), false);
+        assert_eq!(
+            map.commit_value_at_generation(&key, 0, 0, &[1], current),
+            Err(-11)
+        );
+        assert_eq!(
+            map.commit_value_at_generation(&key, 0, 0, &[1], map.generation()),
+            Err(-2)
+        );
+    }
+
+    #[test]
+    fn map_value_arena_writes_through_and_rejects_stale_entries() {
+        let map = Arc::new(BpfMap::create(BpfMapType::Hash, 4, 8, 4).expect("Hash create"));
+        let key = [0u8, 0, 0, 0];
+        assert!(map.update(&key, &[1u8; 8]).is_ok());
+        let mut maps = BTreeMap::new();
+        maps.insert(0u32, map.clone());
+        let mut stack = [0u8; BPF_STACK_SIZE];
+        let base = stack.as_mut_ptr() as u64;
+        stack[BPF_STACK_SIZE - 4..].copy_from_slice(&key);
+        let mut arena = BpfMapValueArena::new();
+        let ptr = BpfHelper::execute(&mut BpfHelperArgs {
+            id: helper_id::MAP_LOOKUP_ELEM,
+            r1: 0,
+            r2: base + 508,
+            r3: 0,
+            r4: 0,
+            maps: &maps,
+            stack_base: base,
+            stack_top: base + 512,
+            ctx_data: &[],
+            map_values: &mut arena,
+        });
+        assert_ne!(ptr, 0);
+        assert_eq!(arena.read(ptr, 2), Ok(0x0101));
+        assert_eq!(arena.write(ptr, &[9, 8]), Ok(()));
+        assert_eq!(arena.read(ptr, 2), Ok(0x0809));
+        let mut value = [0u8; 8];
+        assert!(map.lookup(&key, &mut value));
+        assert_eq!(value[..2], [9, 8]);
+
+        // 外部 update 改变代际后旧快照读写均拒绝, 直到重新 lookup.
+        assert_eq!(map.update(&key, &[5u8; 8]), Ok(()));
+        assert_eq!(arena.read(ptr, 2), Err(BpfRunError::InvalidMapValue));
+        assert_eq!(arena.write(ptr, &[1]), Err(BpfRunError::InvalidMapValue));
+        let ptr2 = BpfHelper::execute(&mut BpfHelperArgs {
+            id: helper_id::MAP_LOOKUP_ELEM,
+            r1: 0,
+            r2: base + 508,
+            r3: 0,
+            r4: 0,
+            maps: &maps,
+            stack_base: base,
+            stack_top: base + 512,
+            ctx_data: &[],
+            map_values: &mut arena,
+        });
+        assert_ne!(ptr2, 0);
+        assert_eq!(arena.read(ptr2, 2), Ok(0x0505));
+        assert_eq!(arena.read(ptr, 2), Err(BpfRunError::InvalidMemoryAccess));
+    }
+
+    #[test]
+    fn helper_map_missing_key_and_update_flags_semantics() {
+        let map = Arc::new(BpfMap::create(BpfMapType::Hash, 4, 8, 4).expect("Hash create"));
+        let mut maps = BTreeMap::new();
+        maps.insert(0u32, map.clone());
+        let mut ctx_buf = [0u8; 16];
+        ctx_buf[..4].copy_from_slice(&[1, 0, 0, 0]);
+        ctx_buf[4..12].copy_from_slice(&[7u8; 8]);
+        let ctx_ptr = ctx_buf.as_ptr() as u64;
+        let key_ptr = ctx_ptr;
+        let mut arena = BpfMapValueArena::new();
+        fn call(
+            maps: &BTreeMap<u32, Arc<BpfMap>>,
+            ctx_buf: &[u8],
+            arena: &mut BpfMapValueArena,
+            id: u32,
+            r2: u64,
+            r4: u64,
+        ) -> u64 {
+            let ctx_ptr = ctx_buf.as_ptr() as u64;
+            let value_ptr = ctx_ptr + 4;
+            let mut args = BpfHelperArgs {
+                id,
+                r1: 0,
+                r2,
+                r3: value_ptr,
+                r4,
+                maps,
+                stack_base: 0,
+                stack_top: 0,
+                ctx_data: ctx_buf,
+                map_values: arena,
+            };
+            BpfHelper::execute(&mut args)
+        }
+        assert_eq!(
+            call(
+                &maps,
+                &ctx_buf,
+                &mut arena,
+                helper_id::MAP_LOOKUP_ELEM,
+                key_ptr,
+                0
+            ),
+            0
+        );
+        assert_eq!(
+            call(
+                &maps,
+                &ctx_buf,
+                &mut arena,
+                helper_id::MAP_UPDATE_ELEM,
+                key_ptr,
+                3
+            ),
+            (-(22i64)).cast_unsigned()
+        );
+        assert_eq!(
+            call(
+                &maps,
+                &ctx_buf,
+                &mut arena,
+                helper_id::MAP_UPDATE_ELEM,
+                key_ptr,
+                edgine_abi::bpf::BPF_EXIST
+            ),
+            (-(2i64)).cast_unsigned()
+        );
+        assert_eq!(
+            call(
+                &maps,
+                &ctx_buf,
+                &mut arena,
+                helper_id::MAP_UPDATE_ELEM,
+                key_ptr,
+                0
+            ),
+            0
+        );
+        let ptr = call(
+            &maps,
+            &ctx_buf,
+            &mut arena,
+            helper_id::MAP_LOOKUP_ELEM,
+            key_ptr,
+            0,
+        );
+        assert_ne!(ptr, 0);
+        assert_eq!(arena.bytes_for_ptr(ptr, 8), Some(&[7u8; 8][..]));
+        assert_eq!(
+            call(
+                &maps,
+                &ctx_buf,
+                &mut arena,
+                helper_id::MAP_DELETE_ELEM,
+                key_ptr,
+                0
+            ),
+            0
+        );
+        assert_eq!(
+            call(
+                &maps,
+                &ctx_buf,
+                &mut arena,
+                helper_id::MAP_DELETE_ELEM,
+                key_ptr,
+                0
+            ),
+            (-(2i64)).cast_unsigned()
+        );
+        assert_eq!(
+            call(
+                &maps,
+                &ctx_buf,
+                &mut arena,
+                helper_id::MAP_LOOKUP_ELEM,
+                key_ptr,
+                0
+            ),
+            0
+        );
+    }
+
+    #[test]
+    fn interpreter_map_value_ptr_null_check_read_write_roundtrip() {
+        let map = Arc::new(BpfMap::create(BpfMapType::Hash, 4, 8, 4).expect("Hash create"));
+        let key = [0u8; 4];
+        assert!(map.update(&key, &[0u8; 8]).is_ok());
+        let mut maps = BTreeMap::new();
+        maps.insert(0u32, map.clone());
+        let ctx = BpfCtx {
+            data: &[],
+            maps: &maps,
+        };
+        let insns = vec![
+            BpfInsn::new(opcode::ALU64 | opcode::MOV, 1, 0, 0, 0),
+            BpfInsn::new(opcode::ST | opcode::DW, 10, 0, -8, 0),
+            BpfInsn::new(opcode::ALU64 | opcode::MOV | opcode::X, 2, 10, 0, 0),
+            BpfInsn::new(opcode::ALU64 | opcode::ADD, 2, 0, 0, -8),
+            BpfInsn::new(
+                opcode::JMP | opcode::CALL,
+                0,
+                0,
+                0,
+                helper_id::MAP_LOOKUP_ELEM as i32,
+            ),
+            BpfInsn::new(opcode::JMP | opcode::JEQ, 0, 0, 4, 0),
+            BpfInsn::new(opcode::ALU64 | opcode::MOV, 1, 0, 0, 42),
+            BpfInsn::new(opcode::STX | opcode::DW | opcode::MEM, 0, 1, 0, 0),
+            BpfInsn::new(opcode::ALU64 | opcode::MOV, 0, 0, 0, 0),
+            BpfInsn::new(opcode::JMP | opcode::EXIT, 0, 0, 0, 0),
+            BpfInsn::new(opcode::ALU64 | opcode::MOV, 0, 0, 0, 1),
+            BpfInsn::new(opcode::JMP | opcode::EXIT, 0, 0, 0, 0),
+        ];
+        let prog = BpfProg::new(BpfProgType::Kprobe, insns);
+        assert_eq!(BpfInterpreter::run(&prog, &ctx), Ok(0));
+        let mut value = [0u8; 8];
+        assert!(map.lookup(&key, &mut value));
+        assert_eq!(value, 42u64.to_le_bytes());
+
+        // key 不存在: lookup 返回 NULL 走 fail 分支.
+        let missing = Arc::new(BpfMap::create(BpfMapType::Hash, 4, 8, 4).expect("Hash create"));
+        let mut maps2 = BTreeMap::new();
+        maps2.insert(0u32, missing);
+        let ctx2 = BpfCtx {
+            data: &[],
+            maps: &maps2,
+        };
+        let insns2 = vec![
+            BpfInsn::new(opcode::ALU64 | opcode::MOV, 1, 0, 0, 0),
+            BpfInsn::new(opcode::ST | opcode::DW, 10, 0, -8, 0),
+            BpfInsn::new(opcode::ALU64 | opcode::MOV | opcode::X, 2, 10, 0, 0),
+            BpfInsn::new(opcode::ALU64 | opcode::ADD, 2, 0, 0, -8),
+            BpfInsn::new(
+                opcode::JMP | opcode::CALL,
+                0,
+                0,
+                0,
+                helper_id::MAP_LOOKUP_ELEM as i32,
+            ),
+            BpfInsn::new(opcode::JMP | opcode::JEQ, 0, 0, 1, 0),
+            BpfInsn::new(opcode::ALU64 | opcode::MOV, 0, 0, 0, 1),
+            BpfInsn::new(opcode::JMP | opcode::EXIT, 0, 0, 0, 0),
+        ];
+        let prog2 = BpfProg::new(BpfProgType::Kprobe, insns2);
+        assert_eq!(BpfInterpreter::run(&prog2, &ctx2), Ok(0));
     }
 }
 
@@ -1902,14 +2857,13 @@ mod abi_tests {
 
     #[test]
     fn unsupported_map_types_are_not_silently_downgraded() {
-        for ty in [
-            BpfMapType::ProgArray,
-            BpfMapType::PerfEventArray,
-            BpfMapType::PerCpuHash,
-            BpfMapType::PerCpuArray,
-        ] {
+        for ty in [BpfMapType::ProgArray, BpfMapType::PerfEventArray] {
             assert!(!ty.is_supported());
             assert_eq!(BpfMap::create(ty, 4, 8, 4).err(), Some(-95));
+        }
+        for ty in [BpfMapType::PerCpuHash, BpfMapType::PerCpuArray] {
+            assert!(ty.is_supported());
+            assert!(BpfMap::create(ty, 4, 8, 4).is_ok());
         }
         let map = BpfMap::create(BpfMapType::Hash, 4, 8, 4).expect("Hash map create");
         assert!(map.def().id >= 1);

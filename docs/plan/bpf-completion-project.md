@@ -46,8 +46,9 @@
   - 详情：实现见 `src/kernel/privileged/debug/ebpf.rs` 与 `src/kernel/functions/debug/ebpf_verifier.rs`。① B-11：新增 `BPF_MAX_EXEC_INSNS = 1_000_000` 与 `BpfRunError`，`BpfInterpreter::run` 委托 `run_with_budget`；每条实际执行指令计 1 步，超限返回 `InstructionBudgetExceeded`（零预算不执行），运行期跳转/寄存器/未知指令/helper 均 fail-closed。② B-13：`LD_ABS/LD_IND` 仅允许 SocketFilter，支持 B/H/W/DW、`dst=R0`、`off=0`；`LD_ABS` 要求 `src=0`，`LD_IND` 要求索引为已初始化标量；按 `ctx.data` 有界读取并转网络字节序，越界返回 0；R1..R5 为 scratch（验证器标未初始化、解释器清零），R6..R9 保留。③ B-15 基础：`KTIME_GET_NS` 改用系统 uptime 纳秒；`TRACE_PRINTK` 明确为 ftrace marker，校验指针与 256 字节长度上限，记录 `(fmt_len, arg1)` 并返回 0（不返回伪字节数），越界/超长返回 `-EINVAL`；未知 helper 返回 `-EINVAL`；`CALL` 仅接受 dst=0/src=0/off=0 的 helper 编码并拒绝 BPF-to-BPF 伪调用，调用后 R1..R5 在验证器与解释器同步失效/清零。④ 测试：`ebpf_verifier.rs` 单测 56 例（新增 6 例 BPF-4 packet/helper CALL 规则）；priv 解释器单测 9 例（新增预算、packet 有界读取、helper 语义与 scratch 清零 4 例）；`bpf_uapi_abi_test.rs` 增至 10 例（新增 `prog_load_packet_ld_contracts`）；`bpf_verifier_types_shape_test.rs` 增至 5 例。决策记录见 `DECISION-BPF-04`。
 - **BPF-5 Map 语义完整化**
   - 描述：Per-CPU map 不再静默退化为共享 map；update flags 实现 `BPF_ANY`/`BPF_NOEXIST`/`BPF_EXIST`；`MAP_LOOKUP_ELEM` 指针语义按 ABI 决策落位，不能把状态码冒充指针。
-  - 方案：覆盖 B-06、B-07、B-08，配额上限复用 BPF-2 的 B-09；选 Linux ABI 时按 Linux 语义实现 Per-CPU 存储与 map value 指针/生命周期规则（或明确拒绝未支持的 map 类型），选私有 ABI 时显式拒绝 PerCpu* 或在文档声明其退化边界并加测试。
-  - 状态：[]
+  - 方案：覆盖 B-06、B-07、B-08，配额上限复用 BPF-2 的 B-09；按 Linux ABI 实现 Per-CPU 存储槽（每 CPU 独立 value、user 缓冲按 `round_up(value_size, 8)` 步长串行化）、`BPF_ANY`/`BPF_NOEXIST`/`BPF_EXIST` 条件更新（冲突 `EEXIST`/`ENOENT`、未知 flags `EINVAL`）与 `MapValuePtr`/`MapValuePtrOrNull` 验证器 provenance + 运行时快照 arena（空检查、边界、代际失效与写穿；不暴露裸指针）。
+  - 状态：[X]
+  - 详情：实现见 `src/kernel/privileged/debug/ebpf.rs`、`src/kernel/functions/debug/ebpf.rs`、`src/kernel/functions/debug/ebpf_verifier.rs`。① B-06：`BpfMapData` 增 `PerCpuHash(BTreeMap<Vec<u8>, Vec<Vec<u8>>>)` 与 `PerCpuArray(Vec<Option<Vec<Vec<u8>>>>)`，`lookup_current_cpu`/`update_current_cpu` 按 CPU 选择独立槽，`lookup_all_cpus`/`update_all_cpus` 按 `percpu_value_stride(value_size) = round_up(value_size, 8)` 与 `map_cpu_count() = smp::get_cpu_count().max(1)` 处理用户态全 CPU 缓冲（空洞补 0）；`PerCpuHash`/`PerCpuArray` 创建成功且配额估算复用 BPF-2，`ProgArray`/`PerfEventArray` 继续 `EOPNOTSUPP` 不静默降级；新增 `BpfMap` 具名锁类 `BPF_MAP.bpf_map_inner`（7 处取锁点归类）（层级 14 独立叶锁，同步 `scripts/lock_class_order.json` 与 `docs/explain/ref-lock-order.md`）。② B-07：`validate_update_flags` 仅接受 `BPF_ANY/BPF_NOEXIST/BPF_EXIST`（非法 `-EINVAL`），`check_update_flags` 对已存在 + NOEXIST 返回 `-EEXIST`、不存在 + EXIST 返回 `-ENOENT`；Hash/Array/Per-CPU 路径一致校验，functions 层原样透传 flags，不再预拒绝。③ B-08：验证器新增 `RegType::MapValuePtr`/`MapValuePtrOrNull` 与 `RegState.map_id`，`prog_load_with_maps` 传入 `BpfMapMeta` 元数据；map helper 要求 R1 为常量 map fd 并校验已加载 map，`lookup` 返回可空指针、`update/delete/lookup` 使同 map 旧指针失效；未做 64 位 `JEQ/JNE imm=0` 空检查的 `MapValuePtrOrNull` 禁止解引用；LDX/STX 与 helper 指针参数按 `value_size` 做边界检查，MapValuePtr 不与 Scalar/StackPtr/CtxPtr 互冒充；解释器 `BpfMapValueArena` 最多保存 `BPF_MAX_MAP_VALUE_SNAPSHOTS = 16` 个快照（同 map 新 lookup 使旧快照失效），`LDX`/`STX` 只按 arena 快照读写、STX 写穿经 `commit_value_at_generation` 校验代际，过期返回 `InvalidMapValue`/`-EAGAIN`，从不裸解引用寄存器地址；`STX ATOMIC` 继续显式拒绝。④ 测试：`ebpf_verifier.rs` 内联单测 57 例（新增 `test_bpf5_map_value_ptr_null_check_bounds_and_lifetimes` 覆盖空检查、越界、旧指针失效、helper 指针与缺元数据拒绝）；priv 单测 14 例（Per-CPU 双槽隔离/stride 填充、flags 冲突、arena 写穿/失效、helper 与解释器 lookup→空检查→LDX/STX 往返）；`bpf_uapi_abi_test.rs` 12 例（新增 `map_percpu_and_update_flags_contracts`、`prog_load_map_value_ptr_contracts`）；`bpf_verifier_types_shape_test.rs` 6 例（新增 `bpf5_percpu_update_flags_and_map_value_ptr_contracts`）。决策记录见 `DECISION-BPF-05`。
 - **BPF-6 程序挂载/执行闭环**
   - 描述：`BPF_PROG_LOAD` 之后程序能被真实触发或经 `BPF_PROG_TEST_RUN` 运行并回写 retval；`SocketFilter` 有最小可用挂载点，`Kprobe`/`Tracepoint` 在未实现挂载前由验证器/加载入口诚实拒绝。
   - 方案：覆盖 B-02、B-03、B-15（按 prog type 补齐）；先落 `BPF_PROG_TEST_RUN` 最小闭环，再接 SocketFilter hook（socket 收发路径的受控调用点），随后按类型补 ctx 布局校验；未实现的 prog type 不得加载成功。
@@ -124,9 +125,10 @@
   - 状态：[X]
   - 详情：`BPF_MAX_EXEC_INSNS` 运行时预算与 `BpfRunError`、SocketFilter `LD_ABS/IND` 有界大端读取（越界返回 0、R1..R5 scratch）、`KTIME_GET_NS` 系统 uptime 纳秒、`TRACE_PRINTK` ftrace marker 返回 0、helper CALL 编码限制与 R1..R5 失效规则均已落地；7 个验证器新/改测试、4 个解释器新测试、host 1 个新测试与 1 个形状锁覆盖，`DECISION-BPF-04` 记录契约。
 - **BPF-5：Map 语义（B-06、B-07、B-08）**
-  - 描述：Per-CPU map 实现或显式拒绝；update flags 条件更新；map value 指针语义按最终 ABI 落位并覆盖失效规则。
-  - 方案：Linux 路线下实现 Per-CPU 存储槽与合法指针生命周期（验证器跟踪 map 元数据、update/delete/free 失效），私有路线下在 create/入口拒绝未支持类型并在文档写明；`BPF_NOEXIST`/`BPF_EXIST`/`BPF_ANY` 正负测试到齐。
-  - 状态：[]
+  - 描述：Per-CPU map 实现；update flags 条件更新；map value 指针语义与失效规则按 Linux ABI 落位。
+  - 方案：已实现 PerCpuHash/PerCpuArray 独立 CPU 槽与全 CPU 用户态缓冲；`BPF_ANY`/`BPF_NOEXIST`/`BPF_EXIST` 在 privileged 侧统一校验并返回 `EEXIST`/`ENOENT`/`EINVAL`；验证器以 `MapValuePtr`/`MapValuePtrOrNull` + `map_id` 跟踪 provenance，要求空检查与 value 边界，lookup/update/delete 使旧指针失效；解释器以有界快照 arena 承载指针语义并通过代际校验写穿，不暴露裸内核地址。
+  - 状态：[X]
+  - 详情：代码与回归锁见上条 BPF-5 详情；决策契约见 `DECISION-BPF-05`。
 - **BPF-6：挂载/执行闭环（B-02、B-03、B-15 按类型补全）**
   - 描述：实现最小 `BPF_PROG_TEST_RUN` 与 SocketFilter 挂载点；未实现的 Kprobe/Tracepoint 在加载或挂载入口诚实拒绝；补加载→执行→retval→卸载全链测试。
   - 方案：先把 `prog_run` 接入 `BPF_PROG_TEST_RUN`，再在 socket 收发路径接入受控 SocketFilter hook；按 prog type 定义 ctx 布局并让验证器按类型校验；每个类型有真实消费者后才开放 `prog_load`。
@@ -157,6 +159,11 @@
 - **DECISION-BPF-04：BPF-4 运行时预算、packet LD 与 helper 契约**
   - 描述：运行时采用每程序执行的指令 fuel 预算 `BPF_MAX_EXEC_INSNS = 1_000_000`，超限返回 `BpfRunError::InstructionBudgetExceeded`，不依赖验证器证明循环上界。`LD_ABS/LD_IND` 仅允许 SocketFilter，按 Linux legacy packet access 契约：`dst=R0`、`off=0`、`LD_ABS` `src=0`、`LD_IND` 索引为已初始化标量；支持 B/H/W/DW，按 `ctx.data` 有界读取并以网络字节序转 u64，越界返回 0；R1..R5 scratch 在验证器标未初始化并在解释器清零，R6..R9 保留。`KTIME_GET_NS` 返回系统 monotonic uptime 纳秒。`TRACE_PRINTK` 明确为 ftrace marker：校验格式串指针与 256 字节上限，记录 `(fmt_len, arg1)`，成功返回 0，越界/超长返回 `-EINVAL`；未知 helper 同样 `-EINVAL`。`CALL` 仅支持标准 helper 编码（dst=0/src=0/off=0），BPF-to-BPF 伪调用显式拒绝。
   - 方案：实现落在 `src/kernel/privileged/debug/ebpf.rs` 与 `src/kernel/functions/debug/ebpf_verifier.rs`；验证器单测、解释器单测、`bpf_uapi_abi_test.rs` 与 `bpf_verifier_types_shape_test.rs` 形状锁锁定上述边界；后续 BPF-6 在挂载/执行闭环中按 prog type 扩展 helper。
+  - 状态：[X]
+
+- **DECISION-BPF-05：BPF-5 Map 语义、更新 flags 与 MapValuePtr 生命周期**
+  - 描述：Per-CPU map 按 Linux ABI 实现为每 CPU 独立 value 槽，用户态 buffer 步长固定为 `round_up(value_size, 8)` 并覆盖 `smp::get_cpu_count().max(1)` 个槽（查询/更新全 CPU 缓冲，空洞补 0）；`BPF_NOEXIST` 冲突返回 `-EEXIST`、`BPF_EXIST` 缺失返回 `-ENOENT`、未知 flags 返回 `-EINVAL`。map lookup helper 返回可空 `MapValuePtrOrNull`，验证器绑定 `map_id`/map 元数据并要求 64 位 `JEQ/JNE imm=0` 空检查后才能 LDX/STX 或传给 helper；指针边界按 `value_size` 校验，同 map 的 update/delete/lookup 使旧指针失效，指针类型不与标量/栈/ctx 互冒充。运行时以 `BpfMapValueArena` 快照代替裸指针解引用（上限 `BPF_MAX_MAP_VALUE_SNAPSHOTS = 16`），STX 经 `commit_value_at_generation` 在代际匹配时写穿，过期/越界 fail-closed。
+  - 方案：实现落在 `src/kernel/privileged/debug/ebpf.rs`（Per-CPU 数据面、flags、代际、arena、解释器 LDX/STX 与 helper）与 `src/kernel/functions/debug/ebpf_verifier.rs`（`MapValuePtr` 验证与失效规则）；syscall 层 `src/kernel/functions/debug/ebpf.rs` 组装 `BpfMapMeta` 并通过 `prog_load_with_maps` 传入验证器；新增 `BPF_MAP.bpf_map_inner` 具名叶锁类（层级 14）以纳入静态锁序与 lockdep。回归锁：priv 单测 14 例、验证器单测 57 例、`bpf_uapi_abi_test.rs` 12 例、`bpf_verifier_types_shape_test.rs` 6 例；后续 BPF-6/BPF-7/BPF-8 分别处理挂载执行、verifier log 与 `BPF_OBJ_GET/PIN`。
   - 状态：[X]
 
 ### 验收门槛

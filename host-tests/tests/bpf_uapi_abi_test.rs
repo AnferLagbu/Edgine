@@ -371,15 +371,25 @@ fn unsupported_commands_types_and_attrs_fail_closed() {
     assert_eq!(syscall(abi::BPF_MAP_GET_NEXT_KEY, &attr), -95); // EOPNOTSUPP
     assert_eq!(syscall(99, &attr), -22); // EINVAL
 
-    // 未支持 map 类型不得静默退化为 Hash/Array.
+    // 未支持 map 类型不得静默退化; Per-CPU map 已实现, 必须成功创建真实 fd.
     for map_type in [
         abi::BPF_MAP_TYPE_PROG_ARRAY,
         abi::BPF_MAP_TYPE_PERF_EVENT_ARRAY,
+    ] {
+        let a = map_create_attr(map_type, 4, 8, 4);
+        assert_eq!(syscall(abi::BPF_MAP_CREATE, &a), -95);
+    }
+    for map_type in [
         abi::BPF_MAP_TYPE_PERCPU_HASH,
         abi::BPF_MAP_TYPE_PERCPU_ARRAY,
     ] {
         let a = map_create_attr(map_type, 4, 8, 4);
-        assert_eq!(syscall(abi::BPF_MAP_CREATE, &a), -95);
+        let fd = syscall(abi::BPF_MAP_CREATE, &a);
+        assert!(
+            (3..=64).contains(&fd),
+            "Per-CPU map type={map_type} 应成功创建"
+        );
+        assert_eq!(close_syscall(i32::try_from(fd).expect("percpu fd")), Ok(0));
     }
     let unknown_map = map_create_attr(99, 4, 8, 4);
     assert_eq!(syscall(abi::BPF_MAP_CREATE, &unknown_map), -22);
@@ -393,17 +403,35 @@ fn unsupported_commands_types_and_attrs_fail_closed() {
     nonzero_tail[44] = 1; // map_ifindex 非零，未支持
     assert_eq!(syscall(abi::BPF_MAP_CREATE, &nonzero_tail), -22);
 
-    // update flags 非 BPF_ANY 在 B-07 前拒绝.
+    // BPF-5: update flags 三态与非法 flags.
     let fd = u32::try_from(syscall(abi::BPF_MAP_CREATE, &attr)).expect("map fd");
     let key = 0u32.to_ne_bytes();
     let value = 0u64.to_ne_bytes();
-    let upd = map_update_attr(
+    let noexist = map_update_attr(
         fd,
         ptr_u64(key.as_ptr()),
         ptr_u64(value.as_ptr()),
         abi::BPF_NOEXIST,
     );
-    assert_eq!(syscall(abi::BPF_MAP_UPDATE_ELEM, &upd), -22);
+    assert_eq!(syscall(abi::BPF_MAP_UPDATE_ELEM, &noexist), 0);
+    assert_eq!(syscall(abi::BPF_MAP_UPDATE_ELEM, &noexist), -17);
+    let exist_missing = map_update_attr(
+        fd,
+        ptr_u64(key.as_ptr()),
+        ptr_u64(value.as_ptr()),
+        abi::BPF_EXIST,
+    );
+    assert_eq!(syscall(abi::BPF_MAP_UPDATE_ELEM, &exist_missing), 0);
+    let mut missing_key = 99u32.to_ne_bytes();
+    let exist_missing = map_update_attr(
+        fd,
+        ptr_u64(missing_key.as_mut_ptr()),
+        ptr_u64(value.as_ptr()),
+        abi::BPF_EXIST,
+    );
+    assert_eq!(syscall(abi::BPF_MAP_UPDATE_ELEM, &exist_missing), -2);
+    let bad_flags = map_update_attr(fd, ptr_u64(key.as_ptr()), ptr_u64(value.as_ptr()), 3);
+    assert_eq!(syscall(abi::BPF_MAP_UPDATE_ELEM, &bad_flags), -22);
     assert_eq!(close_syscall(i32::try_from(fd).expect("fd")), Ok(0));
 
     // 未支持程序类型 / 非零日志字段 fail-closed.
@@ -620,4 +648,178 @@ fn prog_load_packet_ld_contracts() {
     ];
     let ind_ptr_attr = prog_load_attr(abi::BPF_PROG_TYPE_SOCKET_FILTER, &ind_ptr, license);
     assert_eq!(syscall(abi::BPF_PROG_LOAD, &ind_ptr_attr), -22);
+}
+
+#[test]
+fn map_percpu_and_update_flags_contracts() {
+    let _guard = GLOBAL.lock().expect("全局测试锁");
+    init_bpf_once();
+    let _proc = TestProc::new("bpf-percpu-map");
+    let key = [0u8; 4];
+
+    for (map_type, expected_type) in [
+        (abi::BPF_MAP_TYPE_PERCPU_HASH, abi::BPF_MAP_TYPE_PERCPU_HASH),
+        (
+            abi::BPF_MAP_TYPE_PERCPU_ARRAY,
+            abi::BPF_MAP_TYPE_PERCPU_ARRAY,
+        ),
+    ] {
+        let attr = map_create_attr(map_type, 4, 8, 4);
+        let fd = u32::try_from(syscall(abi::BPF_MAP_CREATE, &attr)).expect("percpu fd");
+        let cpu_slots = ebpf::percpu_user_buffer_size(8);
+        let mut input = vec![0u8; cpu_slots];
+        let slot_count = cpu_slots / 8;
+        for cpu in 0..slot_count {
+            let marker = u8::try_from(cpu + 1).expect("cpu marker");
+            input[cpu * 8..(cpu + 1) * 8].fill(marker);
+        }
+        let upd = map_update_attr(
+            fd,
+            ptr_u64(key.as_ptr()),
+            ptr_u64(input.as_ptr()),
+            abi::BPF_ANY,
+        );
+        assert_eq!(syscall(abi::BPF_MAP_UPDATE_ELEM, &upd), 0);
+        let mut out = vec![0u8; cpu_slots];
+        let look = map_lookup_attr(fd, ptr_u64(key.as_ptr()), ptr_u64(out.as_mut_ptr()));
+        assert_eq!(syscall(abi::BPF_MAP_LOOKUP_ELEM, &look), 0);
+        assert_eq!(out, input, "Per-CPU lookup 必须返回全部 CPU 槽");
+
+        let noexist = map_update_attr(
+            fd,
+            ptr_u64(key.as_ptr()),
+            ptr_u64(input.as_ptr()),
+            abi::BPF_NOEXIST,
+        );
+        assert_eq!(syscall(abi::BPF_MAP_UPDATE_ELEM, &noexist), -17);
+        let exist = map_update_attr(
+            fd,
+            ptr_u64(key.as_ptr()),
+            ptr_u64(input.as_ptr()),
+            abi::BPF_EXIST,
+        );
+        assert_eq!(syscall(abi::BPF_MAP_UPDATE_ELEM, &exist), 0);
+        let invalid_flags = map_update_attr(fd, ptr_u64(key.as_ptr()), ptr_u64(input.as_ptr()), 3);
+        assert_eq!(syscall(abi::BPF_MAP_UPDATE_ELEM, &invalid_flags), -22);
+
+        let mut info = [0u8; abi::BPF_MAP_INFO_SIZE];
+        let mut iattr = info_attr(fd, 104, ptr_u64(info.as_mut_ptr()));
+        assert_eq!(syscall_mut(abi::BPF_OBJ_GET_INFO_BY_FD, &mut iattr), 0);
+        assert_eq!(get_u32(&info, abi::BPF_MAP_INFO_TYPE), expected_type);
+        assert_eq!(get_u32(&info, abi::BPF_MAP_INFO_KEY_SIZE), 4);
+        assert_eq!(get_u32(&info, abi::BPF_MAP_INFO_VALUE_SIZE), 8);
+        assert_eq!(get_u32(&info, abi::BPF_MAP_INFO_MAX_ENTRIES), 4);
+
+        let del = map_delete_attr(fd, ptr_u64(key.as_ptr()));
+        assert_eq!(syscall(abi::BPF_MAP_DELETE_ELEM, &del), 0);
+        let look_missing = map_lookup_attr(fd, ptr_u64(key.as_ptr()), ptr_u64(out.as_mut_ptr()));
+        assert_eq!(syscall(abi::BPF_MAP_LOOKUP_ELEM, &look_missing), -2);
+        assert_eq!(close_syscall(i32::try_from(fd).expect("percpu fd")), Ok(0));
+    }
+}
+
+/// `MapValuePtr` 测试程序前缀：取 map fd、栈上放 key、调用 `bpf_map_lookup_elem`.
+fn map_lookup_prefix(fd_imm: i32) -> Vec<BpfInsn> {
+    vec![
+        BpfInsn::new(opcode::ALU64 | opcode::MOV, 1, 0, 0, fd_imm),
+        BpfInsn::new(opcode::ST | opcode::W, 10, 0, -4, 0),
+        BpfInsn::new(opcode::ALU64 | opcode::MOV | opcode::X, 2, 10, 0, 0),
+        BpfInsn::new(opcode::ALU64 | opcode::ADD, 2, 0, 0, -4),
+        BpfInsn::new(
+            opcode::JMP | opcode::CALL,
+            0,
+            0,
+            0,
+            abi::BPF_FUNC_MAP_LOOKUP_ELEM.cast_signed(),
+        ),
+    ]
+}
+
+#[test]
+fn prog_load_map_value_ptr_contracts() {
+    let _guard = GLOBAL.lock().expect("全局测试锁");
+    init_bpf_once();
+    let _proc = TestProc::new("bpf-map-value-ptr");
+    let license = b"GPL\0";
+
+    let attr = map_create_attr(abi::BPF_MAP_TYPE_HASH, 4, 8, 4);
+    let map_fd = u32::try_from(syscall(abi::BPF_MAP_CREATE, &attr)).expect("map fd");
+    let key = [0u8; 4];
+    let value = 5u64.to_le_bytes();
+    let upd = map_update_attr(
+        map_fd,
+        ptr_u64(key.as_ptr()),
+        ptr_u64(value.as_ptr()),
+        abi::BPF_ANY,
+    );
+    assert_eq!(syscall(abi::BPF_MAP_UPDATE_ELEM, &upd), 0);
+    let fd_imm = i32::try_from(map_fd).expect("fd imm");
+
+    // 正例: lookup -> null-check -> LDX/STX 边界内访问 -> 标量 EXIT.
+    let mut good = map_lookup_prefix(fd_imm);
+    good.extend([
+        BpfInsn::new(opcode::JMP | opcode::JEQ, 0, 0, 4, 0),
+        BpfInsn::new(opcode::LDX | opcode::DW | opcode::MEM, 1, 0, 0, 0),
+        BpfInsn::new(opcode::STX | opcode::DW | opcode::MEM, 0, 1, 0, 0),
+        BpfInsn::new(opcode::ALU64 | opcode::MOV, 0, 0, 0, 0),
+        BpfInsn::new(opcode::JMP | opcode::EXIT, 0, 0, 0, 0),
+        BpfInsn::new(opcode::ALU64 | opcode::MOV, 0, 0, 0, 1),
+        BpfInsn::new(opcode::JMP | opcode::EXIT, 0, 0, 0, 0),
+    ]);
+    let good_attr = prog_load_attr(abi::BPF_PROG_TYPE_KPROBE, &good, license);
+    let prog_fd = syscall(abi::BPF_PROG_LOAD, &good_attr);
+    assert!(
+        (3..=64).contains(&prog_fd),
+        "合法 MapValuePtr 程序应通过验证, got {prog_fd}"
+    );
+    assert_eq!(
+        close_syscall(i32::try_from(prog_fd).expect("prog fd")),
+        Ok(0)
+    );
+
+    // 未做 null-check 直接 LDX.
+    let mut unchecked = map_lookup_prefix(fd_imm);
+    unchecked.extend([
+        BpfInsn::new(opcode::LDX | opcode::DW | opcode::MEM, 1, 0, 0, 0),
+        BpfInsn::new(opcode::ALU64 | opcode::MOV, 0, 0, 0, 0),
+        BpfInsn::new(opcode::JMP | opcode::EXIT, 0, 0, 0, 0),
+    ]);
+    let unchecked_attr = prog_load_attr(abi::BPF_PROG_TYPE_KPROBE, &unchecked, license);
+    assert_eq!(syscall(abi::BPF_PROG_LOAD, &unchecked_attr), -22);
+
+    // 越界读取 value_size=8 的尾部.
+    let mut oob = map_lookup_prefix(fd_imm);
+    oob.extend([
+        BpfInsn::new(opcode::JMP | opcode::JEQ, 0, 0, 2, 0),
+        BpfInsn::new(opcode::LDX | opcode::DW | opcode::MEM, 1, 0, 4, 0),
+        BpfInsn::new(opcode::ALU64 | opcode::MOV, 0, 0, 0, 0),
+        BpfInsn::new(opcode::JMP | opcode::EXIT, 0, 0, 0, 0),
+    ]);
+    let oob_attr = prog_load_attr(abi::BPF_PROG_TYPE_KPROBE, &oob, license);
+    assert_eq!(syscall(abi::BPF_PROG_LOAD, &oob_attr), -22);
+
+    // 保存旧指针 R6，再对同 map lookup 后旧指针失效.
+    let mut stale = map_lookup_prefix(fd_imm);
+    stale.extend([
+        BpfInsn::new(opcode::JMP | opcode::JEQ, 0, 0, 7, 0),
+        BpfInsn::new(opcode::ALU64 | opcode::MOV | opcode::X, 6, 0, 0, 0),
+    ]);
+    stale.extend(map_lookup_prefix(fd_imm));
+    stale.extend([
+        BpfInsn::new(opcode::LDX | opcode::DW | opcode::MEM, 1, 6, 0, 0),
+        BpfInsn::new(opcode::ALU64 | opcode::MOV, 0, 0, 0, 0),
+        BpfInsn::new(opcode::JMP | opcode::EXIT, 0, 0, 0, 0),
+    ]);
+    let stale_attr = prog_load_attr(abi::BPF_PROG_TYPE_KPROBE, &stale, license);
+    assert_eq!(syscall(abi::BPF_PROG_LOAD, &stale_attr), -22);
+
+    // 未知 map fd (关闭后) fail-closed.
+    assert_eq!(close_syscall(i32::try_from(map_fd).expect("map fd")), Ok(0));
+    let mut no_fd = map_lookup_prefix(fd_imm);
+    no_fd.extend([
+        BpfInsn::new(opcode::ALU64 | opcode::MOV, 0, 0, 0, 0),
+        BpfInsn::new(opcode::JMP | opcode::EXIT, 0, 0, 0, 0),
+    ]);
+    let no_fd_attr = prog_load_attr(abi::BPF_PROG_TYPE_KPROBE, &no_fd, license);
+    assert_eq!(syscall(abi::BPF_PROG_LOAD, &no_fd_attr), -22);
 }
