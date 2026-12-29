@@ -1,6 +1,6 @@
 # BPF 子系统完整化工程
 
-> BPF 当前是封闭的解释器子集：最初只能创建 Hash/Array map、加载经简化验证的程序，缺少 Linux ABI 对齐、进程 FD 所有权、安全配额、完整验证器、运行时预算与程序挂载/执行闭环。本工程按「先定 ABI → 安全边界 → 验证器/运行时 → map 语义 → 执行闭环 → 可观测性与验收 → 对象持久引用与跨进程传递」推进，逐项关闭 [unimplemented-unwired-register.md](./unimplemented-unwired-register.md) 的 B-01..B-17；用户批注要求把 `BPF_OBJ_GET`、`BPF_OBJ_PIN` 与跨进程 fd passing 纳入工程，已增列 **BPF-8** 跟踪。
+> BPF 当前是封闭的解释器子集：最初只能创建 Hash/Array map、加载经简化验证的程序，缺少 Linux ABI 对齐、进程 FD 所有权、安全配额、完整验证器、运行时预算与程序挂载/执行闭环。本工程按「先定 ABI → 安全边界 → 验证器/运行时 → map 语义 → 执行闭环 → 可观测性与验收 → 对象持久引用与跨进程传递」推进，逐项关闭 [unimplemented-unwired-register.md](./unimplemented-unwired-register.md) 的 B-01..B-17；BPF-6 收口时保留的显式拒绝边界已登记为 B-18..B-24（见「BPF-6 边界记账」）；用户批注要求把 `BPF_OBJ_GET`、`BPF_OBJ_PIN` 与跨进程 fd passing 纳入工程，已增列 **BPF-8** 跟踪。
 
 ## 工程计划 BPF: BPF 子系统完整化
 
@@ -8,7 +8,7 @@
 
 - **现状盘点（BPF-0 立项基线）**
   - 描述：立项时 `sys_bpf` 仅接受 Linux 编号的 0/1/2/3/5 五条命令；`BpfSubsystem` 用全局 `BTreeMap<u32, Arc<...>>` 保存对象并返回全局编号，不是进程 fd；`BpfMapType`/`BpfProgType` 枚举值、attr 布局和 helper 编号与 Linux UAPI 不一致；验证器仍是线性遍历，条件跳转不分叉，解释器无指令预算；`BpfSubsystem::prog_run` 无任何生产调用者，`BPF_PROG_LOAD` 后程序无法执行。BPF-1 已改写命令/对象/fd 基线，BPF-2 已补权限门与配额，当前状态以上文目标与台账为准。
-  - 方案：把 [unimplemented-unwired-register.md](./unimplemented-unwired-register.md) 的 B-01..B-17 作为唯一缺口台账，本册作为施工编排与验收依据；每批关闭相应条目时同步更新台账证据，不另造第二份缺口清单。
+  - 方案：把 [unimplemented-unwired-register.md](./unimplemented-unwired-register.md) 的 B-01..B-17 作为唯一缺口台账，BPF-6 边界 B-18..B-24 同册记账；本册作为施工编排与验收依据；每批关闭相应条目时同步更新台账证据，不另造第二份缺口清单。
   - 状态：[X]（基线已盘点，证据见台账 BPF 节）
 - **0.1 冻结与解冻**
   - 描述：B-01..B-17 曾在 0.1 阶段统一冻结为 `[~]`，不启用、不宣称 BPF。当前已按用户批注解冻并重启「BPF 子系统完整化」立项；解冻不等于允许继续扩展现有私有表面，第一件事仍是决策 B-01。
@@ -144,6 +144,23 @@
   - 方案：先验证 BPF map/prog fd 经既有 UDS `SCM_RIGHTS` 传递的共享/回收/权限语义并补回归锁；再落 bpffs 最小子集（pin/get/unpin、路径生命周期、权限门与跨进程边界），按 Linux `union bpf_attr` 补 ABI 单源字段与失败路径测试。
   - 状态：[]
 
+### BPF-6 边界记账（B-18..B-24）
+
+> BPF-6 收口后仍保留的**显式拒绝边界**登记在 [unimplemented-unwired-register.md](./unimplemented-unwired-register.md) 的 B-18..B-24，不另造第二份缺口清单。共同原则：未实现前全部 fail-closed，不把未实现语义伪装成成功；这些条目是**后置记账**，不阻塞 BPF-7（verifier log）与 BPF-8（`BPF_OBJ_PIN/GET`、跨进程 fd passing）。
+
+| 编号 | 边界 | 当前行为 | 性质 / 依赖 | 关闭出口 |
+| --- | --- | --- | --- | --- |
+| B-18 | `recvmsg`/`recvmmsg` 分散 iov 过滤 | 已挂过滤器的 inet `recvmsg`/`recvmmsg` 显式 `EOPNOTSUPP` | BPF 内部可补；缺 iov 拼接与截断契约 | 定义多 iov verdict 语义并接入分散接收路径 |
+| B-19 | UDS `SO_ATTACH_BPF` 与过滤执行 | UDS attach 显式 `EOPNOTSUPP` | BPF 内部可补；UDS 接收与控制消息路径未接入 | 定义 UDS 过滤先后关系并补执行与回归 |
+| B-20 | `BPF_PROG_TEST_RUN` 多轮/批量运行 | `repeat>1` 返回 `EOPNOTSUPP`；`flags`/`cpu`/`batch_size` 必须为 0 | BPF 内部可补；缺多轮统计与 per-CPU 上下文契约 | 对齐 Linux repeat/batch 语义并补测试 |
+| B-21 | Kprobe/Tracepoint 程序类型与探针框架 | 加载入口与验证器显式 `EOPNOTSUPP` | 依赖缺失子系统（探针/追踪框架、`pt_regs`/tracepoint 上下文） | 独立探针子系统落地后按 prog type 开放 |
+| B-22 | `BPF_PROG_ATTACH/DETACH` 真实挂载目标 | 命令显式 `EOPNOTSUPP` | 依赖缺失子系统（cgroup/LSM 执行钩子）；不映射到 socket | cgroup/LSM 钩子落地后按真实目标实现 |
+| B-23 | `PROG_ARRAY` map 与 `bpf_tail_call` | map 创建与 helper 调用均拒绝 | 依赖 prog 引用 map、尾调用跳转与递归上限 | 先落 `PROG_ARRAY` 再有界实现 `tail_call` |
+| B-24 | `PERF_EVENT_ARRAY`/`RINGBUF` map 与输出 helper | map 创建与 helper 调用均 fail-closed | 依赖 perf event 与 ringbuf 基础设施 | 落地对应 map/缓冲区协议后开放 helper |
+
+- **B-15 剩余 helper 集**：继续由 B-15（`[~]`）总账跟踪；`bpf_get_current_comm` 可独立补齐，`bpf_probe_read*` 随 B-21、`bpf_tail_call` 随 B-23、`bpf_perf_event_output`/`bpf_ringbuf_output` 随 B-24。
+- **状态**：B-18..B-24 均为 `[]`（已登记、未关闭）；关闭时须同时回填代码、测试与文档契约三面证据，并同步本表与台账。
+
 ### 决策记录
 
 - **DECISION-BPF-01：B-01 ABI 路线（已拍板方案 A）**
@@ -169,7 +186,7 @@
   - 状态：[X]
 - **DECISION-BPF-06：BPF-6 SocketFilter 挂载/执行闭环与按 prog type 的校验边界**
   - 描述：① Linux SocketFilter eBPF 挂载 ABI 使用 `setsockopt(SO_ATTACH_BPF)`/`SO_DETACH_BPF`，不把 `BPF_PROG_ATTACH/DETACH` 自造映射到 socket；`BPF_PROG_ATTACH/DETACH` 在未实现 cgroup/LSM 等真实目标前保持 `EOPNOTSUPP`。② 仅 `BPF_PROG_TYPE_SOCKET_FILTER` 可加载，Kprobe/Tracepoint 加载入口显式 `EOPNOTSUPP`；SocketFilter 上下文只开放 `__sk_buff.len`（偏移 0、宽度 4），helper 白名单按 prog type 解析，当前 SocketFilter 允许既有 6 个 helper 加 `bpf_get_current_pid_tgid`，其余 fail-closed。③ 程序加载时把当前进程 fd 表中的 `Arc<BpfMap>` 钉进 `BpfProg`，`prog_run` 只走钉住表，关闭原 map fd 后程序仍可执行且不受 fd 复用影响。④ `BPF_PROG_TEST_RUN` 支持最小报文/ctx 输入输出与 `retval`/`duration` 回写；`repeat` 仅 0/1、报文上限 65535、ctx 输入必须 68 字节并强制回写 len，容量不足 `ENOSPC`，执行失败 fail-closed `EINVAL`。⑤ SocketFilter 在 `SocketFile::read_at` 与 inet `recvfrom` 接收路径执行：verdict 0 丢弃、正数按原长度截断、运行错误 `EINVAL`；inet `recvmsg` 在已挂过滤器时显式 `EOPNOTSUPP` 防旁路，待实现分散 iov 过滤后再开放。⑥ 新增 `SOCKET_FILE.socket_bpf_filter` 具名锁类（层级 14 独立叶锁，锁内只替换/克隆 Arc，BPF 执行在锁外），同步锁序单源与人读文档。
-  - 方案：实现落在 `edgine-abi`（BPF TEST_RUN attr/ctx 常量、SO_ATTACH/DETACH_BPF）、`privileged/debug/ebpf.rs`（map 钉住、ctx_data/packet 分离、`prog_run`、helper 14）、`functions/debug/ebpf.rs`（TEST_RUN 命令、ctx 构造、统一 `apply_socket_filter`）、`functions/debug/ebpf_verifier.rs`（prog type 门、ctx 布局、按类型 helper 白名单）、`functions/net/socket_file.rs`、`functions/net/syscall.rs`、`privileged/net/syscall.rs`（内核缓冲接收包装）。测试：`bpf_uapi_abi_test.rs` 17 例、`bpf_verifier_types_shape_test.rs` 7 例、内核 host 全量回归；边界项（Kprobe/Tracepoint 挂载、BPF_PROG_ATTACH、recvmsg iov 过滤、B-15 完整 helper 集）登记在 BPF-6 详情与 B-15。
+  - 方案：实现落在 `edgine-abi`（BPF TEST_RUN attr/ctx 常量、SO_ATTACH/DETACH_BPF）、`privileged/debug/ebpf.rs`（map 钉住、ctx_data/packet 分离、`prog_run`、helper 14）、`functions/debug/ebpf.rs`（TEST_RUN 命令、ctx 构造、统一 `apply_socket_filter`）、`functions/debug/ebpf_verifier.rs`（prog type 门、ctx 布局、按类型 helper 白名单）、`functions/net/socket_file.rs`、`functions/net/syscall.rs`、`privileged/net/syscall.rs`（内核缓冲接收包装）。测试：`bpf_uapi_abi_test.rs` 17 例、`bpf_verifier_types_shape_test.rs` 7 例、内核 host 全量回归；边界项（Kprobe/Tracepoint 挂载、BPF_PROG_ATTACH、recvmsg iov 过滤、UDS attach、TEST_RUN repeat>1、`PROG_ARRAY`/tail_call、perf/ringbuf 输出、B-15 完整 helper 集）已在「BPF-6 边界记账」与台账 B-18..B-24 登记。
   - 状态：[X]
 
 ### 验收门槛
@@ -181,7 +198,7 @@
 
 ### 关联
 
-- 缺口台账：[unimplemented-unwired-register.md](./unimplemented-unwired-register.md) BPF 节（B-01..B-17）
+- 缺口台账：[unimplemented-unwired-register.md](./unimplemented-unwired-register.md) BPF 节（B-01..B-24；B-18..B-24 为 BPF-6 边界记账）
 - 活跃任务总览：[progress-active-tasks.md](./progress-active-tasks.md)
 - K-3 验证器类型追踪历史：[decision-d-kview-retirement.md](./decision-d-kview-retirement.md)
 - 验证器：[src/kernel/functions/debug/ebpf_verifier.rs](../../src/kernel/functions/debug/ebpf_verifier.rs)
