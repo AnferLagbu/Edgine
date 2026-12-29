@@ -47,6 +47,12 @@ pub const SO_PASSCRED: i32 = 16;
 pub const SO_RCVTIMEO: i32 = 20;
 /// `SO_SNDTIMEO`: 发送超时（参数 `struct timeval`, 内核存 ns 于 per-slot）.
 pub const SO_SNDTIMEO: i32 = 21;
+/// `SO_DETACH_FILTER`: 卸载 socket filter（Linux asm-generic socket.h）.
+pub const SO_DETACH_FILTER: i32 = 27;
+/// `SO_DETACH_BPF`: 卸载 eBPF socket filter（与 `SO_DETACH_FILTER` 同值）.
+pub const SO_DETACH_BPF: i32 = SO_DETACH_FILTER;
+/// `SO_ATTACH_BPF`: 以 eBPF prog fd 挂载 socket filter.
+pub const SO_ATTACH_BPF: i32 = 50;
 
 /// `TCP_NODELAY`: 关闭 Nagle 算法（`IPPROTO_TCP` 层, `<netinet/tcp.h>`）.
 pub const TCP_NODELAY: i32 = 1;

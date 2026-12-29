@@ -1027,13 +1027,15 @@ pub struct BpfProg {
     pub verified: AtomicBool,
     /// 引用计数
     pub refcnt: AtomicU32,
+    /// 加载期解析并钉住的 map 引用（程序 bytecode 中的 map fd 常量 → 对象）.
+    maps: BTreeMap<u32, Arc<BpfMap>>,
 }
 
 impl BpfProg {
     /// 以程序类型与指令序列创建程序实例, 引用计数初始化为 1.
     #[must_use]
     pub fn new(prog_type: BpfProgType, insns: Vec<BpfInsn>) -> Self {
-        Self::new_with_meta(prog_type, insns, Vec::new(), [0u8; 16])
+        Self::new_with_meta_and_maps(prog_type, insns, Vec::new(), [0u8; 16], BTreeMap::new())
     }
 
     /// 以程序类型、指令序列、license 与名字创建程序实例.
@@ -1043,6 +1045,18 @@ impl BpfProg {
         insns: Vec<BpfInsn>,
         license: Vec<u8>,
         name: [u8; 16],
+    ) -> Self {
+        Self::new_with_meta_and_maps(prog_type, insns, license, name, BTreeMap::new())
+    }
+
+    /// 以程序类型、指令序列、license、名字与加载期 map 引用表创建程序实例.
+    #[must_use]
+    pub fn new_with_meta_and_maps(
+        prog_type: BpfProgType,
+        insns: Vec<BpfInsn>,
+        license: Vec<u8>,
+        name: [u8; 16],
+        maps: BTreeMap<u32, Arc<BpfMap>>,
     ) -> Self {
         let insn_cnt = crate::privileged::glue::low_u32_from_usize(insns.len());
         Self {
@@ -1054,7 +1068,14 @@ impl BpfProg {
             license,
             verified: AtomicBool::new(false),
             refcnt: AtomicU32::new(1),
+            maps,
         }
+    }
+
+    /// 返回加载期钉住的 map 引用表（map fd → 对象）.
+    #[must_use]
+    pub fn maps(&self) -> &BTreeMap<u32, Arc<BpfMap>> {
+        &self.maps
     }
 }
 
@@ -1124,6 +1145,8 @@ pub mod helper_id {
     pub const MAP_UPDATE_ELEM: u32 = edgine_abi::bpf::BPF_FUNC_MAP_UPDATE_ELEM;
     /// `bpf_map_delete_elem` 的 helper 编号.
     pub const MAP_DELETE_ELEM: u32 = edgine_abi::bpf::BPF_FUNC_MAP_DELETE_ELEM;
+    /// `bpf_get_current_pid_tgid` 的 helper 编号.
+    pub const GET_CURRENT_PID_TGID: u32 = edgine_abi::bpf::BPF_FUNC_GET_CURRENT_PID_TGID;
 }
 
 /// BPF Helper 函数
@@ -1323,6 +1346,7 @@ impl BpfHelper {
                 | helper_id::MAP_LOOKUP_ELEM
                 | helper_id::MAP_UPDATE_ELEM
                 | helper_id::MAP_DELETE_ELEM
+                | helper_id::GET_CURRENT_PID_TGID
         )
     }
 
@@ -1342,6 +1366,8 @@ impl BpfHelper {
     ///   非法 flags 返回 `-EINVAL`.
     /// - `MAP_DELETE_ELEM`: 删除整个 key（Per-CPU map 含全部 CPU 槽）；不存在
     ///   返回 `-ENOENT`.
+    /// - `GET_CURRENT_PID_TGID`: 返回 `(tgid << 32) | (pid & 0xffff_ffff)`，
+    ///   按 Linux `bpf_get_current_pid_tgid` 布局拼接当前任务 PID/TGID.
     /// - 未知 helper ID fail-closed, 返回 `-EINVAL`.
     #[must_use]
     pub fn execute(args: &mut BpfHelperArgs<'_>) -> u64 {
@@ -1353,6 +1379,11 @@ impl BpfHelper {
         match id {
             helper_id::KTIME_GET_NS => crate::privileged::timer::get_uptime_ns(),
             helper_id::GET_SMP_PROCESSOR => u64::from(crate::privileged::smp::current_cpu_index()),
+            helper_id::GET_CURRENT_PID_TGID => {
+                let pid = u64::from(crate::privileged::proc::process_get_current_pid());
+                let tgid = u64::from(crate::privileged::proc::process_get_current_tgid());
+                (tgid << 32) | (pid & 0xffff_ffff)
+            }
             helper_id::TRACE_PRINTK => {
                 // r1 = fmt 指针, r2 = fmt 长度, r3 = arg1.
                 let Ok(len) = usize::try_from(r2) else {
@@ -1484,8 +1515,10 @@ impl BpfHelper {
 
 /// eBPF 解释器执行上下文
 pub struct BpfCtx<'a> {
-    /// 输入数据 (`SocketFilter` 报文数据; 切片长度即 packet 边界)
+    /// 输入报文数据 (`SocketFilter` 报文数据; 切片长度即 packet 边界, 供 `LD_ABS`/`LD_IND` 读取)
     pub data: &'a [u8],
+    /// 程序上下文对象字节 (`R1` 指向该切片; `SocketFilter` 为最小 `struct __sk_buff`)
+    pub ctx_data: &'a [u8],
     /// Map FD → `Arc<BpfMap>` 映射
     pub maps: &'a BTreeMap<u32, Arc<BpfMap>>,
 }
@@ -1620,8 +1653,8 @@ impl BpfInterpreter {
         let mut stack = [0u8; BPF_STACK_SIZE];
         let mut map_values = BpfMapValueArena::new();
 
-        // R1 = ctx 指针, R10 = 栈顶
-        regs[reg::R1] = ctx.data.as_ptr() as u64;
+        // R1 = 程序上下文指针 (ctx_data), R10 = 栈顶
+        regs[reg::R1] = ctx.ctx_data.as_ptr() as u64;
         // SAFETY: stack 通过 R10 指针被 eBPF ST/STX 写入
         regs[reg::R10] = stack.as_mut_ptr() as u64 + BPF_STACK_SIZE as u64;
 
@@ -1647,7 +1680,7 @@ impl BpfInterpreter {
             let stack_top = regs[reg::R10];
             let env = BpfExecEnv {
                 maps: ctx.maps,
-                ctx_data: ctx.data,
+                ctx_data: ctx.ctx_data,
                 stack_base,
                 stack_top,
             };
@@ -1662,7 +1695,7 @@ impl BpfInterpreter {
                         insn,
                         &mut regs,
                         prog.prog_type,
-                        ctx.data,
+                        (ctx.data, ctx.ctx_data),
                         stack_base,
                         stack_top,
                         &map_values,
@@ -1759,11 +1792,12 @@ impl BpfInterpreter {
         insn: BpfInsn,
         regs: &mut [u64; BPF_REG_NUM],
         prog_type: BpfProgType,
-        ctx_data: &[u8],
+        data_and_ctx: (&[u8], &[u8]),
         stack_base: u64,
         stack_top: u64,
         map_values: &BpfMapValueArena,
     ) -> Result<(), BpfRunError> {
+        let (packet_data, ctx_data) = data_and_ctx;
         let dst = usize::from(insn.dst());
         let op = insn.op;
 
@@ -1776,7 +1810,7 @@ impl BpfInterpreter {
 
         let mode = op & 0xe0;
         if mode == opcode::ABS || mode == opcode::IND {
-            return Self::exec_packet_ld(insn, regs, prog_type, ctx_data);
+            return Self::exec_packet_ld(insn, regs, prog_type, packet_data);
         }
 
         if insn.class() == opcode::LDX && mode == opcode::MEM {
@@ -2153,9 +2187,60 @@ impl BpfSubsystem {
         maps: &[BpfMapMeta],
     ) -> Result<Arc<BpfProg>, i64> {
         let prog = BpfProg::new_with_meta(prog_type, insns, license, name);
+        self.verify_loaded_prog(prog, maps)
+    }
 
-        // T4-3: 验证通过动态分派到注册的 verifier
-        // 安全默认: 未注册时拒绝所有程序
+    /// 带加载期 map 引用表加载并验证程序；验证通过后程序永久钉住这些 map.
+    ///
+    /// `map_table` 来自当前进程 fd 表（map fd → `Arc<BpfMap>`）. 程序 load 后
+    /// 即使原 fd 关闭，解释执行仍使用加载期解析的对象，避免 fd 复用导致访问
+    /// 到错误 map. 验证器只接收从该表派生的只读元数据快照.
+    ///
+    /// # Errors
+    ///
+    /// 同 [`BpfSubsystem::prog_load`]；元数据快照分配失败返回 `-ENOMEM`.
+    pub fn prog_load_with_map_table(
+        &self,
+        prog_type: BpfProgType,
+        insns: Vec<BpfInsn>,
+        license: Vec<u8>,
+        name: [u8; 16],
+        map_table: BTreeMap<u32, Arc<BpfMap>>,
+    ) -> Result<Arc<BpfProg>, i64> {
+        let mut metas = Vec::new();
+        if metas.try_reserve_exact(map_table.len()).is_err() {
+            return Err(-(12i64));
+        }
+        for (fd, map) in &map_table {
+            metas.push(map.meta_with_fd(*fd));
+        }
+        let prog = BpfProg::new_with_meta_and_maps(prog_type, insns, license, name, map_table);
+        self.verify_loaded_prog(prog, &metas)
+    }
+
+    /// 执行已加载并验证通过的程序.
+    ///
+    /// `data` 为 `SocketFilter` 报文数据（供 `LD_ABS`/`LD_IND`），`ctx_data` 为
+    /// 程序上下文对象字节（R1）；map helper 使用程序加载期钉住的 map 引用表.
+    ///
+    /// # Errors
+    ///
+    /// - 程序未通过验证: [`BpfRunError::InvalidProgram`]
+    /// - 解释执行错误: 见 [`BpfRunError`]
+    pub fn prog_run(prog: &BpfProg, data: &[u8], ctx_data: &[u8]) -> Result<u64, BpfRunError> {
+        if !prog.verified.load(Ordering::Acquire) {
+            return Err(BpfRunError::InvalidProgram);
+        }
+        let ctx = BpfCtx {
+            data,
+            ctx_data,
+            maps: prog.maps(),
+        };
+        BpfInterpreter::run(prog, &ctx)
+    }
+
+    /// 将已构造程序交给已注册验证器校验并封口.
+    fn verify_loaded_prog(&self, prog: BpfProg, maps: &[BpfMapMeta]) -> Result<Arc<BpfProg>, i64> {
         let verifier_slot = self.verifier.lock();
         let Some(verifier) = *verifier_slot else {
             drop(verifier_slot);
@@ -2167,7 +2252,6 @@ impl BpfSubsystem {
         };
         let result = verifier.verify_with_maps(&prog, maps);
         drop(verifier_slot);
-
         match result {
             VerifyResult::Ok => {
                 prog.verified.store(true, Ordering::Release);
@@ -2254,6 +2338,7 @@ mod tests {
         let maps = BTreeMap::new();
         let ctx = BpfCtx {
             data: &[],
+            ctx_data: &[],
             maps: &maps,
         };
         let prog = BpfProg::new(
@@ -2291,6 +2376,7 @@ mod tests {
         ];
         let ctx = BpfCtx {
             data: &packet,
+            ctx_data: &[],
             maps: &maps,
         };
 
@@ -2368,6 +2454,7 @@ mod tests {
         let maps = BTreeMap::new();
         let ctx = BpfCtx {
             data: &[],
+            ctx_data: &[],
             maps: &maps,
         };
         let unknown = BpfProg::new(
@@ -2420,7 +2507,11 @@ mod tests {
 
         // 初始 R1 = ctx 指针 (非零); TRACE_PRINTK 返回 0 后 R1 必须被清零.
         let data = b"x";
-        let ctx = BpfCtx { data, maps: &maps };
+        let ctx = BpfCtx {
+            data,
+            ctx_data: data,
+            maps: &maps,
+        };
         let scratch = BpfProg::new(
             BpfProgType::Kprobe,
             vec![
@@ -2778,6 +2869,7 @@ mod tests {
         maps.insert(0u32, map.clone());
         let ctx = BpfCtx {
             data: &[],
+            ctx_data: &[],
             maps: &maps,
         };
         let insns = vec![
@@ -2812,6 +2904,7 @@ mod tests {
         maps2.insert(0u32, missing);
         let ctx2 = BpfCtx {
             data: &[],
+            ctx_data: &[],
             maps: &maps2,
         };
         let insns2 = vec![

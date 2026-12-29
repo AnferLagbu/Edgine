@@ -28,32 +28,84 @@
 
 use alloc::sync::Arc;
 
+use crate::functions::debug::ebpf::{self, BpfProg, BpfProgType};
 use crate::functions::fs::file::{File, PollEvents};
 use crate::functions::fs::open_file_table::OPEN_FILE_TABLE;
 use crate::functions::fs::vfs_types::{KernelError, KernelResult, OpenFile, VfsFileType};
 use crate::privileged::net_socket;
+use crate::privileged::sync::IrqSpinLock;
 use crate::privileged::syscall::Errno;
 
 /// `MSG_DONTWAIT` — 对象内 read/write 强制非阻塞 (`UAPI <sys/socket.h>`, 0x40)
 const MSG_DONTWAIT: i32 = 0x40;
 
-/// smoltcp socket fd 对象 — 仅持协议栈槽位编号
+/// smoltcp socket fd 对象 — 持协议栈槽位编号与可选 eBPF socket filter
 pub struct SocketFile {
     /// 协议栈槽位编号 (`sm_socket` / `sm_accept` 返回值)
     slot: i32,
+    /// 已挂载的 eBPF `SocketFilter`（`SO_ATTACH_BPF` 挂载，接收路径调用）.
+    socket_bpf_filter: IrqSpinLock<Option<Arc<BpfProg>>>,
 }
 
 impl SocketFile {
     /// 以协议栈槽位编号构造对象 (槽位所有权转移给本对象)
     #[must_use]
     pub fn new(slot: i32) -> Self {
-        Self { slot }
+        Self {
+            slot,
+            socket_bpf_filter: IrqSpinLock::named("SOCKET_FILE.socket_bpf_filter", None),
+        }
     }
 
     /// 协议栈槽位编号 — syscall 层委托 `privileged::net::syscall` 入口时使用
     #[must_use]
     pub fn slot(&self) -> i32 {
         self.slot
+    }
+
+    /// 挂载 eBPF socket filter（替换已有过滤器）.
+    ///
+    /// # Errors
+    ///
+    /// 非 `SocketFilter` 类型程序返回 `Err(Errno::Einval)`.
+    pub fn attach_bpf(&self, prog: Arc<BpfProg>) -> Result<(), Errno> {
+        if prog.prog_type != BpfProgType::SocketFilter {
+            return Err(Errno::Einval);
+        }
+        *self.socket_bpf_filter.lock() = Some(prog);
+        Ok(())
+    }
+
+    /// 卸载当前 socket filter（幂等）.
+    pub fn detach_bpf(&self) {
+        *self.socket_bpf_filter.lock() = None;
+    }
+
+    /// 当前挂载的 socket filter 快照；锁只保护克隆，执行在锁外完成.
+    #[must_use]
+    pub fn bpf_filter(&self) -> Option<Arc<BpfProg>> {
+        self.socket_bpf_filter.lock().clone()
+    }
+
+    /// 是否存在已挂载 socket filter.
+    #[must_use]
+    pub fn has_bpf_filter(&self) -> bool {
+        self.bpf_filter().is_some()
+    }
+
+    /// 以已挂载过滤器过滤一段报文；无过滤器返回原长度，`None` 表示丢弃.
+    ///
+    /// 返回的 `Some(len)` 已按原报文长度截断（Linux socket filter 返回值语义）.
+    ///
+    /// # Errors
+    ///
+    /// 程序运行失败（超预算/非法内存访问等）或报文长度超 u32 时返回
+    /// `Err(Errno::Einval)`，fail-closed 不交付原始报文.
+    pub fn apply_bpf_filter(&self, packet: &[u8]) -> Result<Option<usize>, Errno> {
+        let Some(prog) = self.bpf_filter() else {
+            return Ok(Some(packet.len()));
+        };
+        ebpf::apply_socket_filter(&prog, packet)
     }
 
     /// 创建 socket fd: 对象 → `OpenFileTable` → per-process fd 表
@@ -106,7 +158,14 @@ impl File for SocketFile {
             // 数据报经 read(2) 读不出 (阻塞 recvfrom/recvmsg 路径不受影响).
             // 何时需扩展: sm_recv 能区分"无数据"与"零长数据报"时.
             0 => Err(KernelError::WouldBlock),
-            n if n > 0 => Ok(crate::functions::intcast::usize_from_i32(n)),
+            n if n > 0 => {
+                let received = crate::functions::intcast::usize_from_i32(n);
+                match self.apply_bpf_filter(&buf[..received]) {
+                    Ok(Some(accepted)) => Ok(accepted),
+                    Ok(None) => Err(KernelError::WouldBlock),
+                    Err(_) => Err(KernelError::InvalidArgument),
+                }
+            }
             n => Err(KernelError::from_i32(-n)),
         }
     }

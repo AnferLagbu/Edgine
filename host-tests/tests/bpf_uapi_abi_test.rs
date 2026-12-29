@@ -13,6 +13,7 @@ use std::sync::{Mutex, Once};
 use edgine::kernel::functions::debug::ebpf::{self, BpfInsn};
 use edgine::kernel::functions::fs::handle::vfs_dup;
 use edgine::kernel::functions::fs::open::close_syscall;
+use edgine::kernel::functions::net::socket_file::SocketFile;
 use edgine::kernel::functions::sgeg::types::{CapBits, CapDomain};
 use edgine::kernel::privileged::debug::ebpf::opcode;
 use edgine::kernel::privileged::proc::{PROCESS_TABLE, Process, Scheduler};
@@ -178,6 +179,13 @@ fn linux_uapi_constants_and_layout_are_locked() {
     assert_eq!(abi::BPF_PROG_TYPE_TRACEPOINT, 5);
     assert_eq!(abi::BPF_FUNC_MAP_LOOKUP_ELEM, 1);
     assert_eq!(abi::BPF_FUNC_MAP_UPDATE_ELEM, 2);
+    assert_eq!(abi::BPF_FUNC_GET_CURRENT_PID_TGID, 14);
+    assert_eq!(abi::BPF_PROG_TEST_RUN, 10);
+    assert_eq!(abi::BPF_SKB_CTX_LEN_OFFSET, 0);
+    assert_eq!(abi::BPF_SKB_CTX_LEN_SIZE, 4);
+    assert_eq!(abi::BPF_SKB_CTX_MIN_SIZE, 68);
+    assert_eq!(edgine_abi::socket::SO_ATTACH_BPF, 50);
+    assert_eq!(edgine_abi::socket::SO_DETACH_BPF, 27);
     assert_eq!(abi::BPF_FUNC_MAP_DELETE_ELEM, 3);
     assert_eq!(abi::BPF_FUNC_KTIME_GET_NS, 5);
     assert_eq!(abi::BPF_FUNC_TRACE_PRINTK, 6);
@@ -612,7 +620,11 @@ fn prog_load_packet_ld_contracts() {
         BpfInsn::new(opcode::JMP | opcode::EXIT, 0, 0, 0, 0),
     ];
     let kprobe_attr = prog_load_attr(abi::BPF_PROG_TYPE_KPROBE, &ld_abs, license);
-    assert_eq!(syscall(abi::BPF_PROG_LOAD, &kprobe_attr), -22);
+    assert_eq!(
+        syscall(abi::BPF_PROG_LOAD, &kprobe_attr),
+        -95,
+        "BPF-6: 无真实挂载点的 Kprobe 程序类型必须显式 EOPNOTSUPP"
+    );
 
     // dst 必须为 R0, LD_ABS src 必须为 0.
     let bad_dst = vec![
@@ -766,7 +778,7 @@ fn prog_load_map_value_ptr_contracts() {
         BpfInsn::new(opcode::ALU64 | opcode::MOV, 0, 0, 0, 1),
         BpfInsn::new(opcode::JMP | opcode::EXIT, 0, 0, 0, 0),
     ]);
-    let good_attr = prog_load_attr(abi::BPF_PROG_TYPE_KPROBE, &good, license);
+    let good_attr = prog_load_attr(abi::BPF_PROG_TYPE_SOCKET_FILTER, &good, license);
     let prog_fd = syscall(abi::BPF_PROG_LOAD, &good_attr);
     assert!(
         (3..=64).contains(&prog_fd),
@@ -784,7 +796,7 @@ fn prog_load_map_value_ptr_contracts() {
         BpfInsn::new(opcode::ALU64 | opcode::MOV, 0, 0, 0, 0),
         BpfInsn::new(opcode::JMP | opcode::EXIT, 0, 0, 0, 0),
     ]);
-    let unchecked_attr = prog_load_attr(abi::BPF_PROG_TYPE_KPROBE, &unchecked, license);
+    let unchecked_attr = prog_load_attr(abi::BPF_PROG_TYPE_SOCKET_FILTER, &unchecked, license);
     assert_eq!(syscall(abi::BPF_PROG_LOAD, &unchecked_attr), -22);
 
     // 越界读取 value_size=8 的尾部.
@@ -795,7 +807,7 @@ fn prog_load_map_value_ptr_contracts() {
         BpfInsn::new(opcode::ALU64 | opcode::MOV, 0, 0, 0, 0),
         BpfInsn::new(opcode::JMP | opcode::EXIT, 0, 0, 0, 0),
     ]);
-    let oob_attr = prog_load_attr(abi::BPF_PROG_TYPE_KPROBE, &oob, license);
+    let oob_attr = prog_load_attr(abi::BPF_PROG_TYPE_SOCKET_FILTER, &oob, license);
     assert_eq!(syscall(abi::BPF_PROG_LOAD, &oob_attr), -22);
 
     // 保存旧指针 R6，再对同 map lookup 后旧指针失效.
@@ -810,7 +822,7 @@ fn prog_load_map_value_ptr_contracts() {
         BpfInsn::new(opcode::ALU64 | opcode::MOV, 0, 0, 0, 0),
         BpfInsn::new(opcode::JMP | opcode::EXIT, 0, 0, 0, 0),
     ]);
-    let stale_attr = prog_load_attr(abi::BPF_PROG_TYPE_KPROBE, &stale, license);
+    let stale_attr = prog_load_attr(abi::BPF_PROG_TYPE_SOCKET_FILTER, &stale, license);
     assert_eq!(syscall(abi::BPF_PROG_LOAD, &stale_attr), -22);
 
     // 未知 map fd (关闭后) fail-closed.
@@ -820,6 +832,372 @@ fn prog_load_map_value_ptr_contracts() {
         BpfInsn::new(opcode::ALU64 | opcode::MOV, 0, 0, 0, 0),
         BpfInsn::new(opcode::JMP | opcode::EXIT, 0, 0, 0, 0),
     ]);
-    let no_fd_attr = prog_load_attr(abi::BPF_PROG_TYPE_KPROBE, &no_fd, license);
+    let no_fd_attr = prog_load_attr(abi::BPF_PROG_TYPE_SOCKET_FILTER, &no_fd, license);
     assert_eq!(syscall(abi::BPF_PROG_LOAD, &no_fd_attr), -22);
+}
+
+#[derive(Clone, Copy, Default)]
+struct TestRunBuf {
+    size_in: u32,
+    size_out: u32,
+    ptr_in: u64,
+    ptr_out: u64,
+}
+
+#[derive(Clone, Copy, Default)]
+struct TestRunAttr {
+    prog_fd: u32,
+    data: TestRunBuf,
+    ctx: TestRunBuf,
+    repeat: u32,
+}
+
+impl TestRunAttr {
+    fn for_prog(prog_fd: u32) -> Self {
+        Self {
+            prog_fd,
+            ..Self::default()
+        }
+    }
+
+    fn build(&self) -> [u8; 72] {
+        let mut attr = [0u8; 72];
+        put_u32(&mut attr, abi::BPF_PROG_TEST_RUN_PROG_FD, self.prog_fd);
+        put_u32(
+            &mut attr,
+            abi::BPF_PROG_TEST_RUN_DATA_SIZE_IN,
+            self.data.size_in,
+        );
+        put_u32(
+            &mut attr,
+            abi::BPF_PROG_TEST_RUN_DATA_SIZE_OUT,
+            self.data.size_out,
+        );
+        put_u64(&mut attr, abi::BPF_PROG_TEST_RUN_DATA_IN, self.data.ptr_in);
+        put_u64(
+            &mut attr,
+            abi::BPF_PROG_TEST_RUN_DATA_OUT,
+            self.data.ptr_out,
+        );
+        put_u32(
+            &mut attr,
+            abi::BPF_PROG_TEST_RUN_CTX_SIZE_IN,
+            self.ctx.size_in,
+        );
+        put_u32(
+            &mut attr,
+            abi::BPF_PROG_TEST_RUN_CTX_SIZE_OUT,
+            self.ctx.size_out,
+        );
+        put_u64(&mut attr, abi::BPF_PROG_TEST_RUN_CTX_IN, self.ctx.ptr_in);
+        put_u64(&mut attr, abi::BPF_PROG_TEST_RUN_CTX_OUT, self.ctx.ptr_out);
+        put_u32(&mut attr, abi::BPF_PROG_TEST_RUN_REPEAT, self.repeat);
+        attr
+    }
+}
+
+#[test]
+fn bpf_prog_test_run_executes_and_reports_contracts() {
+    let _guard = GLOBAL.lock().expect("全局测试锁");
+    init_bpf_once();
+    let _proc = TestProc::new("bpf-test-run");
+    let license = b"GPL\0";
+
+    // SocketFilter 读取 __sk_buff.len（偏移 0, u32）并返回作为 verdict.
+    let len_prog = vec![
+        BpfInsn::new(opcode::LDX | opcode::W | opcode::MEM, 0, 1, 0, 0),
+        BpfInsn::new(opcode::JMP | opcode::EXIT, 0, 0, 0, 0),
+    ];
+    let len_attr = prog_load_attr(abi::BPF_PROG_TYPE_SOCKET_FILTER, &len_prog, license);
+    let prog_fd = syscall(abi::BPF_PROG_LOAD, &len_attr);
+    assert!((3..=64).contains(&prog_fd), "prog fd: {prog_fd}");
+    let prog_fd = u32::try_from(prog_fd).expect("prog fd");
+
+    let packet = [1u8, 2, 3, 4, 5];
+    let mut data_out = [0u8; 8];
+    let mut ctx_in = [0u8; abi::BPF_SKB_CTX_MIN_SIZE];
+    let mut ctx_out = [0u8; abi::BPF_SKB_CTX_MIN_SIZE];
+    // 用户提供的 ctx.len 被内核按实际报文长度覆盖; 其他字节保留.
+    put_u32(&mut ctx_in, 0, 0xdead_beef);
+    ctx_in[4] = 0x5a;
+    let mut attr = TestRunAttr {
+        data: TestRunBuf {
+            size_in: 5,
+            size_out: 8,
+            ptr_in: ptr_u64(packet.as_ptr()),
+            ptr_out: ptr_u64(data_out.as_mut_ptr()),
+        },
+        ctx: TestRunBuf {
+            size_in: u32::try_from(ctx_in.len()).expect("ctx len"),
+            size_out: u32::try_from(ctx_out.len()).expect("ctx out len"),
+            ptr_in: ptr_u64(ctx_in.as_ptr()),
+            ptr_out: ptr_u64(ctx_out.as_mut_ptr()),
+        },
+        ..TestRunAttr::for_prog(prog_fd)
+    }
+    .build();
+    assert_eq!(syscall_mut(abi::BPF_PROG_TEST_RUN, &mut attr), 0);
+    assert_eq!(get_u32(&attr, abi::BPF_PROG_TEST_RUN_RETVAL), 5);
+    assert_eq!(get_u32(&attr, abi::BPF_PROG_TEST_RUN_DATA_SIZE_OUT), 5);
+    assert_eq!(&data_out[..5], &packet);
+    assert_eq!(
+        get_u32(&attr, abi::BPF_PROG_TEST_RUN_CTX_SIZE_OUT),
+        u32::try_from(abi::BPF_SKB_CTX_MIN_SIZE).expect("ctx size")
+    );
+    assert_eq!(get_u32(&ctx_out, 0), 5, "ctx_out.len 必须回写实际报文长度");
+    assert_eq!(ctx_out[4], 0x5a, "ctx 保留用户非 len 字段");
+
+    // 无 data_out 时 data_size_out 回写 0.
+    let mut no_out = TestRunAttr {
+        data: TestRunBuf {
+            size_in: 5,
+            ptr_in: ptr_u64(packet.as_ptr()),
+            ..TestRunBuf::default()
+        },
+        ..TestRunAttr::for_prog(prog_fd)
+    }
+    .build();
+    assert_eq!(syscall_mut(abi::BPF_PROG_TEST_RUN, &mut no_out), 0);
+    assert_eq!(get_u32(&no_out, abi::BPF_PROG_TEST_RUN_DATA_SIZE_OUT), 0);
+    assert_eq!(get_u32(&no_out, abi::BPF_PROG_TEST_RUN_RETVAL), 5);
+    assert_eq!(
+        close_syscall(i32::try_from(prog_fd).expect("prog fd")),
+        Ok(0)
+    );
+}
+
+#[test]
+fn bpf_prog_test_run_fail_closed_contracts() {
+    let _guard = GLOBAL.lock().expect("全局测试锁");
+    init_bpf_once();
+    let _proc = TestProc::new("bpf-test-run-errors");
+    let license = b"GPL\0";
+    let prog = vec![
+        BpfInsn::new(opcode::LDX | opcode::W | opcode::MEM, 0, 1, 0, 0),
+        BpfInsn::new(opcode::JMP | opcode::EXIT, 0, 0, 0, 0),
+    ];
+    let load_attr = prog_load_attr(abi::BPF_PROG_TYPE_SOCKET_FILTER, &prog, license);
+    let prog_fd = u32::try_from(syscall(abi::BPF_PROG_LOAD, &load_attr)).expect("prog fd");
+    let packet = [1u8, 2, 3, 4, 5];
+    let mut data_out = [0u8; 8];
+
+    // 输出容量不足: ENOSPC.
+    let mut small = TestRunAttr {
+        data: TestRunBuf {
+            size_in: 5,
+            size_out: 4,
+            ptr_in: ptr_u64(packet.as_ptr()),
+            ptr_out: ptr_u64(data_out.as_mut_ptr()),
+        },
+        ..TestRunAttr::for_prog(prog_fd)
+    }
+    .build();
+    assert_eq!(syscall_mut(abi::BPF_PROG_TEST_RUN, &mut small), -28);
+
+    // repeat>1 首期显式 EOPNOTSUPP; 非法 ctx 长度 EINVAL.
+    let mut repeat = TestRunAttr {
+        data: TestRunBuf {
+            size_in: 5,
+            ptr_in: ptr_u64(packet.as_ptr()),
+            ..TestRunBuf::default()
+        },
+        repeat: 2,
+        ..TestRunAttr::for_prog(prog_fd)
+    }
+    .build();
+    assert_eq!(syscall_mut(abi::BPF_PROG_TEST_RUN, &mut repeat), -95);
+    let mut bad_ctx = TestRunAttr {
+        data: TestRunBuf {
+            size_in: 5,
+            ptr_in: ptr_u64(packet.as_ptr()),
+            ..TestRunBuf::default()
+        },
+        ctx: TestRunBuf {
+            size_in: 4,
+            ptr_in: ptr_u64(packet.as_ptr()),
+            ..TestRunBuf::default()
+        },
+        ..TestRunAttr::for_prog(prog_fd)
+    }
+    .build();
+    assert_eq!(syscall_mut(abi::BPF_PROG_TEST_RUN, &mut bad_ctx), -22);
+
+    // 关闭 prog fd 后不可再执行.
+    assert_eq!(
+        close_syscall(i32::try_from(prog_fd).expect("prog fd")),
+        Ok(0)
+    );
+    let mut closed = TestRunAttr {
+        data: TestRunBuf {
+            size_in: 5,
+            ptr_in: ptr_u64(packet.as_ptr()),
+            ..TestRunBuf::default()
+        },
+        ..TestRunAttr::for_prog(prog_fd)
+    }
+    .build();
+    assert_eq!(syscall_mut(abi::BPF_PROG_TEST_RUN, &mut closed), -9);
+}
+
+#[test]
+fn bpf_prog_test_run_pid_tgid_helper() {
+    let _guard = GLOBAL.lock().expect("全局测试锁");
+    init_bpf_once();
+    let proc = TestProc::new("bpf-test-run-pid");
+    let license = b"GPL\0";
+
+    // bpf_get_current_pid_tgid: 返回 (tgid<<32)|pid；分别取低 32 位 PID
+    // 与右移 32 位后的 TGID（retval 为 u32，无法一次装下完整 u64）.
+    let pid_prog = vec![
+        BpfInsn::new(
+            opcode::JMP | opcode::CALL,
+            0,
+            0,
+            0,
+            abi::BPF_FUNC_GET_CURRENT_PID_TGID.cast_signed(),
+        ),
+        BpfInsn::new(opcode::JMP | opcode::EXIT, 0, 0, 0, 0),
+    ];
+    let pid_attr = prog_load_attr(abi::BPF_PROG_TYPE_SOCKET_FILTER, &pid_prog, license);
+    let pid_fd = syscall(abi::BPF_PROG_LOAD, &pid_attr);
+    assert!((3..=64).contains(&pid_fd), "pid prog fd: {pid_fd}");
+    let pid_fd = u32::try_from(pid_fd).expect("pid fd");
+    let mut pid_run = TestRunAttr::for_prog(pid_fd).build();
+    assert_eq!(syscall_mut(abi::BPF_PROG_TEST_RUN, &mut pid_run), 0);
+    assert_eq!(
+        get_u32(&pid_run, abi::BPF_PROG_TEST_RUN_RETVAL),
+        proc.pid,
+        "bpf_get_current_pid_tgid 低 32 位必须是当前 PID"
+    );
+    assert_eq!(close_syscall(i32::try_from(pid_fd).expect("pid fd")), Ok(0));
+
+    let tgid_prog = vec![
+        BpfInsn::new(
+            opcode::JMP | opcode::CALL,
+            0,
+            0,
+            0,
+            abi::BPF_FUNC_GET_CURRENT_PID_TGID.cast_signed(),
+        ),
+        BpfInsn::new(opcode::ALU64 | opcode::RSH, 0, 0, 0, 32),
+        BpfInsn::new(opcode::JMP | opcode::EXIT, 0, 0, 0, 0),
+    ];
+    let tgid_attr = prog_load_attr(abi::BPF_PROG_TYPE_SOCKET_FILTER, &tgid_prog, license);
+    let tgid_fd = syscall(abi::BPF_PROG_LOAD, &tgid_attr);
+    assert!((3..=64).contains(&tgid_fd), "tgid prog fd: {tgid_fd}");
+    let tgid_fd = u32::try_from(tgid_fd).expect("tgid fd");
+    let mut tgid_run = TestRunAttr::for_prog(tgid_fd).build();
+    assert_eq!(syscall_mut(abi::BPF_PROG_TEST_RUN, &mut tgid_run), 0);
+    assert_eq!(
+        get_u32(&tgid_run, abi::BPF_PROG_TEST_RUN_RETVAL),
+        proc.pid,
+        "单线程测试进程的 TGID 应与 PID 相同"
+    );
+    assert_eq!(
+        close_syscall(i32::try_from(tgid_fd).expect("tgid fd")),
+        Ok(0)
+    );
+}
+
+#[test]
+fn bpf_prog_test_run_pins_maps_after_fd_close() {
+    let _guard = GLOBAL.lock().expect("全局测试锁");
+    init_bpf_once();
+    let _proc = TestProc::new("bpf-test-run-map");
+    let license = b"GPL\0";
+
+    let attr = map_create_attr(abi::BPF_MAP_TYPE_HASH, 4, 8, 4);
+    let map_fd = u32::try_from(syscall(abi::BPF_MAP_CREATE, &attr)).expect("map fd");
+    let key = [0u8; 4];
+    let value = 42u32.to_ne_bytes();
+    let upd = map_update_attr(
+        map_fd,
+        ptr_u64(key.as_ptr()),
+        ptr_u64(value.as_ptr()),
+        abi::BPF_ANY,
+    );
+    assert_eq!(syscall(abi::BPF_MAP_UPDATE_ELEM, &upd), 0);
+    let fd_imm = i32::try_from(map_fd).expect("fd imm");
+
+    let mut prog = map_lookup_prefix(fd_imm);
+    prog.extend([
+        BpfInsn::new(opcode::JMP | opcode::JEQ, 0, 0, 2, 0),
+        BpfInsn::new(opcode::LDX | opcode::W | opcode::MEM, 0, 0, 0, 0),
+        BpfInsn::new(opcode::JMP | opcode::EXIT, 0, 0, 0, 0),
+        BpfInsn::new(opcode::ALU64 | opcode::MOV, 0, 0, 0, 0),
+        BpfInsn::new(opcode::JMP | opcode::EXIT, 0, 0, 0, 0),
+    ]);
+    let prog_attr = prog_load_attr(abi::BPF_PROG_TYPE_SOCKET_FILTER, &prog, license);
+    let prog_fd = syscall(abi::BPF_PROG_LOAD, &prog_attr);
+    assert!((3..=64).contains(&prog_fd), "prog fd: {prog_fd}");
+    let prog_fd = u32::try_from(prog_fd).expect("prog fd");
+
+    // 关闭 map fd, 程序仍应通过加载期钉住的 Arc 访问同一个 map.
+    assert_eq!(close_syscall(i32::try_from(map_fd).expect("map fd")), Ok(0));
+    let packet = [0u8; 4];
+    let mut run = TestRunAttr {
+        data: TestRunBuf {
+            size_in: 4,
+            ptr_in: ptr_u64(packet.as_ptr()),
+            ..TestRunBuf::default()
+        },
+        ..TestRunAttr::for_prog(prog_fd)
+    }
+    .build();
+    assert_eq!(syscall_mut(abi::BPF_PROG_TEST_RUN, &mut run), 0);
+    assert_eq!(get_u32(&run, abi::BPF_PROG_TEST_RUN_RETVAL), 42);
+    assert_eq!(
+        close_syscall(i32::try_from(prog_fd).expect("prog fd")),
+        Ok(0)
+    );
+}
+
+#[test]
+fn socket_file_attaches_filters_and_filters_packets() {
+    let _guard = GLOBAL.lock().expect("全局测试锁");
+    init_bpf_once();
+    let _proc = TestProc::new("bpf-socket-file");
+    let license = b"GPL\0";
+
+    let accept_prog = vec![
+        BpfInsn::new(opcode::LDX | opcode::W | opcode::MEM, 0, 1, 0, 0),
+        BpfInsn::new(opcode::JMP | opcode::EXIT, 0, 0, 0, 0),
+    ];
+    let accept = ebpf::subsystem()
+        .prog_load(
+            edgine::kernel::functions::debug::ebpf::BpfProgType::SocketFilter,
+            accept_prog,
+            license.to_vec(),
+            [0u8; 16],
+        )
+        .expect("load accept prog");
+    let drop_prog = vec![
+        BpfInsn::new(opcode::ALU64 | opcode::MOV, 0, 0, 0, 0),
+        BpfInsn::new(opcode::JMP | opcode::EXIT, 0, 0, 0, 0),
+    ];
+    let drop = ebpf::subsystem()
+        .prog_load(
+            edgine::kernel::functions::debug::ebpf::BpfProgType::SocketFilter,
+            drop_prog,
+            license.to_vec(),
+            [0u8; 16],
+        )
+        .expect("load drop prog");
+
+    let file = SocketFile::new(0);
+    let packet = [9u8, 8, 7, 6, 5, 4, 3];
+    assert_eq!(file.apply_bpf_filter(&packet), Ok(Some(packet.len())));
+    assert!(!file.has_bpf_filter());
+
+    file.attach_bpf(accept).expect("attach accept");
+    assert!(file.has_bpf_filter());
+    assert_eq!(file.apply_bpf_filter(&packet), Ok(Some(packet.len())));
+
+    file.attach_bpf(drop).expect("replace with drop");
+    assert_eq!(file.apply_bpf_filter(&packet), Ok(None));
+
+    file.detach_bpf();
+    file.detach_bpf();
+    assert!(!file.has_bpf_filter());
+    assert_eq!(file.apply_bpf_filter(&packet), Ok(Some(packet.len())));
 }

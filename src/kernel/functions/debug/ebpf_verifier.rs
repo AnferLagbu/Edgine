@@ -305,6 +305,7 @@ mod helper_id {
     pub const MAP_LOOKUP_ELEM: u32 = 1;
     pub const MAP_UPDATE_ELEM: u32 = 2;
     pub const MAP_DELETE_ELEM: u32 = 3;
+    pub const GET_CURRENT_PID_TGID: u32 = 14;
 }
 
 /// Helper 参数类型契约 (K-3).
@@ -368,8 +369,15 @@ const BPF_MAX_PATH_DEPTH: u32 = 8;
 /// CFG 验证工作队列最大处理步数 (策略; 与 `BPF_MAX_INSNS` 成正比).
 const BPF_MAX_VERIFY_WORK_ITEMS: u32 = BPF_MAX_INSNS * 16;
 
-/// 上下文指针访问窗口上限 (简化: 与历史 ±4096 静态窗口一致).
-const BPF_CTX_ACCESS_WINDOW: i32 = 4096;
+/// `SocketFilter` 最小 `struct __sk_buff` 上下文长度（与 `edgine_abi::bpf` 单源）.
+const BPF_SKB_CTX_MIN_SIZE: usize = edgine_abi::bpf::BPF_SKB_CTX_MIN_SIZE;
+/// `SocketFilter` 上下文 `len` 字段宽度（与 `edgine_abi::bpf` 单源）.
+const BPF_SKB_CTX_LEN_SIZE: usize = edgine_abi::bpf::BPF_SKB_CTX_LEN_SIZE;
+
+/// 当前阶段有真实挂载/触发消费者的程序类型（只有 `SocketFilter`）.
+fn prog_type_supported(prog_type: BpfProgType) -> bool {
+    prog_type == BpfProgType::SocketFilter
+}
 
 impl BpfVerifier for StandardBpfVerifier {
     fn verify(&self, prog: &BpfProg) -> VerifyResult {
@@ -547,6 +555,16 @@ fn next_pc(prog: &BpfProg, pc: usize) -> Result<usize, VerifyResult> {
 
 /// 程序级前置校验 (规则 1: 指令数量/长度一致; 规则 5: 末条必须 EXIT)
 fn verify_program_checks(prog: &BpfProg) -> Option<VerifyResult> {
+    // 程序类型门: 只有具备真实消费者的 SocketFilter 才允许加载.
+    if !prog_type_supported(prog.prog_type) {
+        return Some(VerifyResult::Err(
+            alloc::format!(
+                "prog type {:?} has no supported attach point",
+                prog.prog_type
+            )
+            .into_bytes(),
+        ));
+    }
     // 规则 1: 指令数量
     if prog.insn_cnt == 0 || prog.insns.is_empty() {
         return Some(VerifyResult::Err(b"empty program".to_vec()));
@@ -614,16 +632,23 @@ fn stack_access_ok(stack_off: i32, insn_off: i16, size: usize) -> bool {
     eff >= -(i32::try_from(BPF_STACK_SIZE).unwrap_or(i32::MAX)) && end <= 0
 }
 
-/// 上下文指针访问边界 (简化: 统一按 ±4096 上下文窗口, 按访问宽度复核上界).
-fn ctx_access_ok(insn_off: i16, size: usize) -> bool {
-    let Ok(size_i32) = i32::try_from(size) else {
+/// 按 prog type 校验上下文字段访问.
+///
+/// `SocketFilter` 只开放 `struct __sk_buff.len` 的 4 字节读；其他字段/宽度
+/// 在补齐真实上下文取值前 fail-closed，不再使用历史统一的 ±4096 盲窗口.
+fn ctx_access_ok(prog_type: BpfProgType, insn_off: i16, size: usize) -> bool {
+    if !prog_type_supported(prog_type) {
+        return false;
+    }
+    let Ok(off) = usize::try_from(insn_off) else {
         return false;
     };
-    let off = i32::from(insn_off);
-    off >= -BPF_CTX_ACCESS_WINDOW
-        && off
-            .checked_add(size_i32)
-            .is_some_and(|end| end <= BPF_CTX_ACCESS_WINDOW)
+    match prog_type {
+        BpfProgType::SocketFilter => {
+            off == edgine_abi::bpf::BPF_SKB_CTX_LEN_OFFSET && size == BPF_SKB_CTX_LEN_SIZE
+        }
+        _ => false,
+    }
 }
 
 /// 栈指针的 ADD/SUB 立即数调整; 越界/寄存器运算返回 `None`.
@@ -734,7 +759,7 @@ fn verify_insn(
         verify_ld(regs, prog, pc, insn, dst, src)?;
     }
     if class == opcode::LDX {
-        verify_ldx(regs, pc, insn, dst, src, maps)?;
+        verify_ldx(regs, prog.prog_type, pc, insn, dst, src, maps)?;
     }
 
     // ST/STX: 存储操作
@@ -761,7 +786,7 @@ fn verify_jump(
         check_jump_target(prog, pc, insn, "jump out of bounds")?;
     } else if op_low == opcode::CALL {
         // Helper 调用: 仅接受标准 helper 编码; BPF-to-BPF 伪调用未支持, 显式拒绝.
-        verify_helper_call(regs, pc, insn, dst, src, maps)?;
+        verify_helper_call(regs, prog.prog_type, pc, insn, dst, src, maps)?;
     } else if op_low == opcode::EXIT {
         // EXIT 返回 R0 给调用方, 必须是已初始化标量; 指针返还会泄漏内核地址.
         if regs[reg::R0].r#type != RegType::Scalar {
@@ -879,7 +904,7 @@ fn verify_map_pointer_arg(
             }
         }
         RegType::CtxPtr => {
-            if needed_usize > usize::try_from(BPF_CTX_ACCESS_WINDOW).unwrap_or(0) {
+            if needed_usize > BPF_SKB_CTX_MIN_SIZE {
                 return Err(VerifyResult::Err(
                     alloc::format!(
                         "helper {helper_id} at pc={pc} map pointer R{arg_reg} exceeds ctx"
@@ -1008,6 +1033,7 @@ fn verify_map_helper_args(
 /// Helper 调用验证 (K-3: 按签名校验标量/指针类型, 拒绝标量冒充指针).
 fn verify_helper_call(
     regs: &mut [RegState; BPF_REG_NUM],
+    prog_type: BpfProgType,
     pc: usize,
     insn: BpfInsn,
     dst: usize,
@@ -1024,7 +1050,7 @@ fn verify_helper_call(
         ));
     }
     let helper_id = insn.imm.cast_unsigned();
-    if !is_valid_helper(helper_id) {
+    if !is_valid_helper_for_prog(prog_type, helper_id) {
         return Err(VerifyResult::Err(
             alloc::format!("unknown helper {helper_id} at pc={pc}").into_bytes(),
         ));
@@ -1277,6 +1303,7 @@ fn verify_ld(
 /// LDX 验证 (规则 10: 源必须是已知指针; 规则 14: 按访问宽度做栈/上下文边界).
 fn verify_ldx(
     regs: &mut [RegState; BPF_REG_NUM],
+    prog_type: BpfProgType,
     pc: usize,
     insn: BpfInsn,
     dst: usize,
@@ -1307,10 +1334,14 @@ fn verify_ldx(
             }
         }
         RegType::CtxPtr => {
-            if !ctx_access_ok(insn.off, size) {
+            if !ctx_access_ok(prog_type, insn.off, size) {
                 return Err(VerifyResult::Err(
-                    alloc::format!("ctx load out of range at pc={pc}: off={}", insn.off)
-                        .into_bytes(),
+                    alloc::format!(
+                        "ctx load not allowed for {:?} at pc={pc}: off={} size={size}",
+                        prog_type,
+                        insn.off
+                    )
+                    .into_bytes(),
                 ));
             }
         }
@@ -1431,16 +1462,25 @@ fn verify_store(
     Ok(())
 }
 
-fn is_valid_helper(id: u32) -> bool {
-    matches!(
-        id,
-        helper_id::TRACE_PRINTK
-            | helper_id::KTIME_GET_NS
-            | helper_id::GET_SMP_PROCESSOR
-            | helper_id::MAP_LOOKUP_ELEM
-            | helper_id::MAP_UPDATE_ELEM
-            | helper_id::MAP_DELETE_ELEM
-    )
+/// helper 白名单按 prog type 解析.
+///
+/// 当前只有 `SocketFilter` 有真实挂载/触发路径；`Kprobe`/`Tracepoint` 在加载入口
+/// 已被拒绝，即使未来开放也必须在各自分支明确列出可用 helper，避免全局
+/// 白名单把 tracing helper 误开放给包过滤程序.
+fn is_valid_helper_for_prog(prog_type: BpfProgType, id: u32) -> bool {
+    match prog_type {
+        BpfProgType::SocketFilter => matches!(
+            id,
+            helper_id::TRACE_PRINTK
+                | helper_id::KTIME_GET_NS
+                | helper_id::GET_SMP_PROCESSOR
+                | helper_id::MAP_LOOKUP_ELEM
+                | helper_id::MAP_UPDATE_ELEM
+                | helper_id::MAP_DELETE_ELEM
+                | helper_id::GET_CURRENT_PID_TGID
+        ),
+        _ => false,
+    }
 }
 
 // ============================================================================
@@ -1472,9 +1512,7 @@ mod tests {
     }
 
     fn make_prog(insns: Vec<BpfInsn>) -> BpfProg {
-        let mut prog = BpfProg::new(BpfProgType::Kprobe, insns);
-        prog.insn_cnt = prog.insns.len() as u32;
-        prog
+        make_prog_typed(BpfProgType::SocketFilter, insns)
     }
 
     fn make_prog_typed(prog_type: BpfProgType, insns: Vec<BpfInsn>) -> BpfProg {
@@ -1780,24 +1818,31 @@ mod tests {
         assert!(matches!(STANDARD_VERIFIER.verify(&prog), VerifyResult::Ok));
     }
 
-    // EBPF-4 / B-12: ctx 偏移校验属于 LDX 访问, 按访问宽度复核上界.
+    // BPF-6: SocketFilter 上下文按 `struct __sk_buff` 字段布局校验, 不再使用 ±4096 盲窗口.
     #[test]
-    fn test_ebpf_4_ld_offset_oob_rejected() {
-        // LDX DW [R1+4092] 越过 ctx 窗口上界 (4092 + 8 > 4096) → 拒绝
-        let insns = vec![
+    fn test_bpf6_socket_filter_ctx_layout_rejected() {
+        // LDX DW [R1+4092] / 非 len 字段 / 错误宽度都拒绝.
+        for insn in [
             make_insn(opcode::LDX | opcode::DW, 0, 1, 4092, 0),
-            make_insn(opcode::JMP | opcode::EXIT, 0, 0, 0, 0),
-        ];
-        let prog = make_prog(insns);
-        let result = STANDARD_VERIFIER.verify(&prog);
-        assert!(matches!(result, VerifyResult::Err(_)));
+            make_insn(opcode::LDX | opcode::W, 0, 1, 4, 0),
+            make_insn(opcode::LDX | opcode::B, 0, 1, 0, 0),
+        ] {
+            let prog = make_prog(vec![
+                insn,
+                make_insn(opcode::JMP | opcode::EXIT, 0, 0, 0, 0),
+            ]);
+            assert!(matches!(
+                STANDARD_VERIFIER.verify(&prog),
+                VerifyResult::Err(_)
+            ));
+        }
     }
 
-    /// 边界: LDX DW [R1+4088] 恰好落在 ctx 窗口上界 (4088 + 8 = 4096) → 接受
+    /// 允许的上下文访问: 4 字节读取 `__sk_buff.len` (offset 0) 精确匹配.
     #[test]
-    fn test_ebpf_4_ld_offset_boundary_ok() {
+    fn test_bpf6_socket_filter_ctx_len_ok() {
         let insns = vec![
-            make_insn(opcode::LDX | opcode::DW, 0, 1, 4088, 0),
+            make_insn(opcode::LDX | opcode::W, 0, 1, 0, 0),
             make_insn(opcode::JMP | opcode::EXIT, 0, 0, 0, 0),
         ];
         let prog = make_prog(insns);
@@ -2291,21 +2336,48 @@ mod tests {
 
     #[test]
     fn test_bpf3_ld_abs_ind_and_unknown_ld_rejected() {
-        for bad_op in [
-            opcode::LD | opcode::ABS | opcode::W,
-            opcode::LD | opcode::IND | opcode::W,
-            opcode::LD,
-        ] {
-            let insns = vec![
-                make_insn(bad_op, 0, 0, 0, 0),
+        // BPF-6: SocketFilter 的 LD_ABS/LD_IND 是真实报文读取语义,
+        // 未实现的裸 LD 仍被拒绝; 非 SocketFilter 类型在入口即拒绝.
+        let unknown = vec![
+            make_insn(opcode::LD, 0, 0, 0, 0),
+            make_insn(opcode::JMP | opcode::EXIT, 0, 0, 0, 0),
+        ];
+        let prog = make_prog(unknown);
+        assert!(
+            matches!(STANDARD_VERIFIER.verify(&prog), VerifyResult::Err(_)),
+            "op=0x00 裸 LD 必须被拒绝"
+        );
+
+        let ld_abs = make_prog(vec![
+            make_insn(opcode::LD | opcode::ABS | opcode::W, 0, 0, 0, 0),
+            make_insn(opcode::JMP | opcode::EXIT, 0, 0, 0, 0),
+        ]);
+        assert!(matches!(
+            STANDARD_VERIFIER.verify(&ld_abs),
+            VerifyResult::Ok
+        ));
+
+        let ld_ind = make_prog(vec![
+            make_insn(opcode::ALU64 | opcode::MOV, 2, 0, 0, 1),
+            make_insn(opcode::LD | opcode::IND | opcode::H, 0, 2, 0, 2),
+            make_insn(opcode::JMP | opcode::EXIT, 0, 0, 0, 0),
+        ]);
+        assert!(matches!(
+            STANDARD_VERIFIER.verify(&ld_ind),
+            VerifyResult::Ok
+        ));
+
+        let kprobe = make_prog_typed(
+            BpfProgType::Kprobe,
+            vec![
+                make_insn(opcode::LD | opcode::ABS | opcode::W, 0, 0, 0, 0),
                 make_insn(opcode::JMP | opcode::EXIT, 0, 0, 0, 0),
-            ];
-            let prog = make_prog(insns);
-            assert!(
-                matches!(STANDARD_VERIFIER.verify(&prog), VerifyResult::Err(_)),
-                "op={bad_op:#04x} 必须被拒绝"
-            );
-        }
+            ],
+        );
+        assert!(matches!(
+            STANDARD_VERIFIER.verify(&kprobe),
+            VerifyResult::Err(_)
+        ));
     }
 
     #[test]

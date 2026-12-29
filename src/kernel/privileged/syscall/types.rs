@@ -185,6 +185,10 @@ pub const SYS_GETSOCKOPT: u64 = edgine_abi::linux_syscall::SYS_GETSOCKOPT;
 pub const SOL_SOCKET: i32 = edgine_abi::socket::SOL_SOCKET;
 /// `SO_PASSCRED` — UDS 对端凭据传递开关 (单一权威源 `edgine_abi::socket`).
 pub const SO_PASSCRED: i32 = edgine_abi::socket::SO_PASSCRED;
+/// `SO_ATTACH_BPF` — 以 eBPF prog fd 挂载 socket filter (单一权威源 `edgine_abi::socket`).
+pub const SO_ATTACH_BPF: i32 = edgine_abi::socket::SO_ATTACH_BPF;
+/// `SO_DETACH_BPF` — 卸载 eBPF socket filter (单一权威源 `edgine_abi::socket`).
+pub const SO_DETACH_BPF: i32 = edgine_abi::socket::SO_DETACH_BPF;
 
 // 进程
 /// `SYS_CLONE` — 创建进程或线程 (可指定共享资源)

@@ -2,7 +2,7 @@
 //!
 //! 值域基准: Linux `<linux/bpf.h>`（x86_64 与 aarch64 同值域）. 本模块只承载
 //! 跨层共享的数值与布局，不含策略逻辑；内核 `functions/debug/ebpf` 与用户态
-//! 探针共用同一份定义. 首期支持子集为 Hash/Array map 与 SocketFilter/Kprobe/
+//! 探针共用同一份定义. 首期支持子集为 Hash/Array map 与 `SocketFilter`/Kprobe/
 //! Tracepoint 程序，未支持项由调用方在入口 fail-closed 拒绝.
 
 /// `BPF_OBJ_NAME_LEN` — 对象名字节数.
@@ -96,6 +96,8 @@ pub const BPF_FUNC_KTIME_GET_NS: u32 = 5;
 pub const BPF_FUNC_TRACE_PRINTK: u32 = 6;
 /// helper: `bpf_get_smp_processor_id`.
 pub const BPF_FUNC_GET_SMP_PROCESSOR_ID: u32 = 8;
+/// helper: `bpf_get_current_pid_tgid`.
+pub const BPF_FUNC_GET_CURRENT_PID_TGID: u32 = 14;
 
 /// 最长 license 字符串字节数（含终止 NUL 之前的内容）.
 pub const BPF_LICENSE_MAX_LEN: usize = 128;
@@ -184,6 +186,54 @@ pub const BPF_PROG_LOAD_PROG_NAME: usize = 48;
 pub const BPF_PROG_LOAD_PROG_IFINDEX: usize = 64;
 /// `BPF_PROG_LOAD` attr 中 `expected_attach_type` 偏移.
 pub const BPF_PROG_LOAD_EXPECTED_ATTACH_TYPE: usize = 68;
+
+// ---------------------------------------------------------------------------
+// union bpf_attr 字段偏移（BPF_PROG_TEST_RUN）
+// ---------------------------------------------------------------------------
+
+/// `BPF_PROG_TEST_RUN` 最小 attr 长度: 覆盖 `prog_fd..ctx_out`.
+pub const BPF_PROG_TEST_RUN_ATTR_MIN_SIZE: usize = 64;
+/// `BPF_PROG_TEST_RUN` attr 中 `prog_fd` 偏移.
+pub const BPF_PROG_TEST_RUN_PROG_FD: usize = 0;
+/// `BPF_PROG_TEST_RUN` attr 中 `retval` 偏移（输出）.
+pub const BPF_PROG_TEST_RUN_RETVAL: usize = 4;
+/// `BPF_PROG_TEST_RUN` attr 中 `data_size_in` 偏移.
+pub const BPF_PROG_TEST_RUN_DATA_SIZE_IN: usize = 8;
+/// `BPF_PROG_TEST_RUN` attr 中 `data_size_out` 偏移（输出容量/实际长度）.
+pub const BPF_PROG_TEST_RUN_DATA_SIZE_OUT: usize = 12;
+/// `BPF_PROG_TEST_RUN` attr 中 `data_in` 用户指针偏移.
+pub const BPF_PROG_TEST_RUN_DATA_IN: usize = 16;
+/// `BPF_PROG_TEST_RUN` attr 中 `data_out` 用户指针偏移.
+pub const BPF_PROG_TEST_RUN_DATA_OUT: usize = 24;
+/// `BPF_PROG_TEST_RUN` attr 中 `repeat` 偏移（首期仅接受 0/1）.
+pub const BPF_PROG_TEST_RUN_REPEAT: usize = 32;
+/// `BPF_PROG_TEST_RUN` attr 中 `duration` 偏移（输出，纳秒）.
+pub const BPF_PROG_TEST_RUN_DURATION: usize = 36;
+/// `BPF_PROG_TEST_RUN` attr 中 `ctx_size_in` 偏移.
+pub const BPF_PROG_TEST_RUN_CTX_SIZE_IN: usize = 40;
+/// `BPF_PROG_TEST_RUN` attr 中 `ctx_size_out` 偏移（输出容量/实际长度）.
+pub const BPF_PROG_TEST_RUN_CTX_SIZE_OUT: usize = 44;
+/// `BPF_PROG_TEST_RUN` attr 中 `ctx_in` 用户指针偏移.
+pub const BPF_PROG_TEST_RUN_CTX_IN: usize = 48;
+/// `BPF_PROG_TEST_RUN` attr 中 `ctx_out` 用户指针偏移.
+pub const BPF_PROG_TEST_RUN_CTX_OUT: usize = 56;
+/// `BPF_PROG_TEST_RUN` attr 中 `flags` 偏移（首期必须为 0）.
+pub const BPF_PROG_TEST_RUN_FLAGS: usize = 64;
+/// `BPF_PROG_TEST_RUN` attr 中 `cpu` 偏移（首期必须为 0）.
+pub const BPF_PROG_TEST_RUN_CPU: usize = 68;
+/// `BPF_PROG_TEST_RUN` attr 中 `batch_size` 偏移（首期必须为 0）.
+pub const BPF_PROG_TEST_RUN_BATCH_SIZE: usize = 72;
+
+// ---------------------------------------------------------------------------
+// `struct __sk_buff` 最小上下文布局（`SocketFilter`）
+// ---------------------------------------------------------------------------
+
+/// `SocketFilter` 程序上下文中 `len` 字段偏移（`struct __sk_buff.len`）.
+pub const BPF_SKB_CTX_LEN_OFFSET: usize = 0;
+/// `SocketFilter` 程序上下文中 `len` 字段宽度.
+pub const BPF_SKB_CTX_LEN_SIZE: usize = 4;
+/// `SocketFilter` 最小 `__sk_buff` 上下文长度（覆盖至 `cb[5]` 之前）.
+pub const BPF_SKB_CTX_MIN_SIZE: usize = 68;
 
 // ---------------------------------------------------------------------------
 // union bpf_attr 字段偏移（BPF_OBJ_GET_INFO_BY_FD）

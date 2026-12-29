@@ -20,11 +20,14 @@
 //! close 回收), 再按对象类型委托 privileged 入口或 functions UDS 策略.
 //! 阻塞语义由 `OpenFile::nonblock` + `MSG_DONTWAIT` 合成.
 
+use alloc::sync::Arc;
+
 use super::socket_file::SocketFile;
 use super::unix as uds;
 use super::unix_socket_file::UnixSocketFile;
+use crate::functions::debug::ebpf::{self, BpfProg, BpfProgType};
 use crate::functions::fs::{OPEN_FILE_TABLE, vfs_get_fd_handle};
-use crate::functions::syscall::types::{SO_PASSCRED, SOL_SOCKET};
+use crate::functions::syscall::types::{SO_ATTACH_BPF, SO_DETACH_BPF, SO_PASSCRED, SOL_SOCKET};
 use crate::privileged::net::socket_types::SOCK_NONBLOCK;
 use crate::privileged::net::syscall as fw;
 use crate::privileged::syscall::Errno;
@@ -50,6 +53,8 @@ enum SocketObject {
         slot: i32,
         /// fd 级非阻塞标志快照 (`OpenFile::nonblock`)
         nonblock: bool,
+        /// 挂载的 socket filter 快照（空表示未挂载）
+        filter: Option<Arc<BpfProg>>,
     },
     /// `AF_UNIX` socket (functions 层策略表槽位)
     Unix {
@@ -74,11 +79,13 @@ impl SocketObject {
             let nonblock = of.is_nonblock();
             if let Some(socket) = file.as_any().downcast_ref::<SocketFile>() {
                 let slot = socket.slot();
+                let filter = socket.bpf_filter();
                 of.inc_ref();
                 return Some(Self::Inet {
                     handle_id,
                     slot,
                     nonblock,
+                    filter,
                 });
             }
             if let Some(unix) = file.as_any().downcast_ref::<UnixSocketFile>() {
@@ -116,6 +123,47 @@ impl SocketObject {
         match self {
             Self::Unix { idx, .. } => Some(*idx),
             Self::Inet { .. } => None,
+        }
+    }
+
+    /// 当前 socket filter 快照（UDS 对象返回 `None`）
+    fn bpf_filter(&self) -> Option<Arc<BpfProg>> {
+        match self {
+            Self::Inet { filter, .. } => filter.clone(),
+            Self::Unix { .. } => None,
+        }
+    }
+
+    /// 挂载 eBPF socket filter（仅 inet socket）
+    fn attach_bpf_filter(&self, prog: Arc<BpfProg>) -> Result<(), Errno> {
+        match self {
+            Self::Inet { handle_id, .. } => OPEN_FILE_TABLE
+                .with_file(*handle_id, |of| {
+                    of.file()
+                        .as_any()
+                        .downcast_ref::<SocketFile>()
+                        .ok_or(Errno::Enotsock)?
+                        .attach_bpf(prog)
+                })
+                .unwrap_or(Err(Errno::Enotsock)),
+            Self::Unix { .. } => Err(Errno::Enotsock),
+        }
+    }
+
+    /// 卸载 eBPF socket filter（仅 inet socket，幂等）
+    fn detach_bpf_filter(&self) -> Result<(), Errno> {
+        match self {
+            Self::Inet { handle_id, .. } => OPEN_FILE_TABLE
+                .with_file(*handle_id, |of| {
+                    of.file()
+                        .as_any()
+                        .downcast_ref::<SocketFile>()
+                        .ok_or(Errno::Enotsock)?
+                        .detach_bpf();
+                    Ok(())
+                })
+                .unwrap_or(Err(Errno::Enotsock)),
+            Self::Unix { .. } => Err(Errno::Enotsock),
         }
     }
 
@@ -430,6 +478,9 @@ pub fn recvfrom_syscall(
         let _ = (src_ptr, src_len_ptr);
         return Ok(n);
     }
+    if let Some(filter) = obj.bpf_filter() {
+        return recvfrom_filtered(&obj, &filter, buf_ptr, len, flags, src_ptr, src_len_ptr);
+    }
     ret_to_result(fw::recvfrom_syscall(
         obj.inet_slot()?,
         buf_ptr,
@@ -439,6 +490,91 @@ pub fn recvfrom_syscall(
         src_len_ptr,
         obj.blocks(flags),
     ))
+}
+
+/// 带 socket filter 的 inet recvfrom：先收进有界内核缓冲，过滤后再交付用户.
+///
+/// 过滤器返回 0 时丢弃该报文并继续接收下一报文（阻塞调用等待下一包，非阻塞
+/// 无后续数据时由底层返回 EAGAIN）；返回长度超过报文长度时按报文长度截断.
+fn recvfrom_filtered(
+    obj: &SocketObject,
+    filter: &Arc<BpfProg>,
+    buf_ptr: u64,
+    len: u32,
+    flags: i32,
+    src_ptr: u64,
+    src_len_ptr: u64,
+) -> Result<usize, Errno> {
+    if !api::validate_user_buf(buf_ptr, u64::from(len)) {
+        return Err(Errno::Efault);
+    }
+    let want = usize::try_from(len.min(4096)).unwrap_or(4096);
+    let mut packet = alloc::vec![0u8; want];
+    loop {
+        let rc = fw::recvfrom_kernel_syscall(
+            obj.inet_slot()?,
+            &mut packet,
+            flags,
+            src_ptr,
+            src_len_ptr,
+            obj.blocks(flags),
+        );
+        if rc < 0 {
+            return Err(Errno::from_ret(rc));
+        }
+        let n = usize::try_from(rc).map_err(|_| Errno::Eio)?;
+        if n == 0 {
+            return Ok(0);
+        }
+        if let Some(accepted) = ebpf::apply_socket_filter(filter, &packet[..n])? {
+            let accepted = accepted.min(n);
+            if accepted > 0 {
+                fw::raw_copy_out(
+                    buf_ptr,
+                    crate::functions::intcast::low_u32_from_usize(accepted),
+                    &packet[..accepted],
+                )?;
+            }
+            return Ok(accepted);
+        }
+    }
+}
+
+/// `SO_ATTACH_BPF` / `SO_DETACH_BPF`: 校验 BPF 能力与 prog fd 后挂载/卸载 socket filter.
+///
+/// 仅 inet socket 支持；UDS 路径显式拒绝（EOPNOTSUPP 由 `inet_slot`/对象分流前判据）.
+/// `SO_ATTACH_BPF` 需要 `SYSTEM_CAP_BPF`，optval 必须为 4 字节 prog fd.
+fn setsockopt_bpf_filter(fd: i32, optname: i32, val_ptr: u64, valen: u32) -> Result<usize, Errno> {
+    let obj = SocketObject::resolve(fd)?;
+    if matches!(obj, SocketObject::Unix { .. }) {
+        return Err(Errno::Enotsup);
+    }
+    if !ebpf::current_has_bpf_capability() {
+        return Err(Errno::Eperm);
+    }
+    if optname == SO_DETACH_BPF {
+        obj.detach_bpf_filter()?;
+        return Ok(0);
+    }
+    if valen != 4 {
+        return Err(Errno::Einval);
+    }
+    let raw = fw::raw_copy_in(val_ptr, 4)?;
+    let prog_fd = i32::from_ne_bytes([raw[0], raw[1], raw[2], raw[3]]);
+    if prog_fd < 0 {
+        return Err(Errno::Ebadf);
+    }
+    let Ok(prog_fd_u32) = u32::try_from(prog_fd) else {
+        return Err(Errno::Ebadf);
+    };
+    let Some(prog) = ebpf::lookup_bpf_prog(prog_fd_u32) else {
+        return Err(Errno::Ebadf);
+    };
+    if prog.prog_type != BpfProgType::SocketFilter {
+        return Err(Errno::Einval);
+    }
+    obj.attach_bpf_filter(prog)?;
+    Ok(0)
 }
 
 /// setsockopt(fd, level, optname, val, valen)
@@ -462,6 +598,11 @@ pub fn setsockopt_syscall(
 ) -> Result<usize, Errno> {
     if fd < 0 {
         return Err(Errno::Ebadf);
+    }
+    // BPF-6: Linux SocketFilter eBPF 挂载 ABI = setsockopt(SO_ATTACH_BPF) /
+    // SO_DETACH_BPF; BPF_PROG_ATTACH 面向 cgroup/LSM 等未实现挂载点，保持 EOPNOTSUPP.
+    if level == SOL_SOCKET && (optname == SO_ATTACH_BPF || optname == SO_DETACH_BPF) {
+        return setsockopt_bpf_filter(fd, optname, val_ptr, valen);
     }
     // v2 SO_PASSCRED 分流: 保持旧语义次序 — 先 copy-in (EFAULT), 再长度校验
     // (EINVAL), 最后按对象类型分流 (非 UDS socket → EBADF)
@@ -1163,6 +1304,11 @@ pub fn recvmsg_syscall(fd: i32, msg_ptr: u64, flags: i32) -> Result<usize, Errno
             control_present,
             flags,
         );
+    }
+    // BPF-6: recvmsg 的分散 iov 接收尚未接入过滤器；已挂载 socket filter 的
+    // inet socket 必须 fail-closed 拒绝，避免绕过 SO_ATTACH_BPF 的过滤判据.
+    if obj.bpf_filter().is_some() {
+        return Err(Errno::Enotsup);
     }
     ret_to_result(fw::recvmsg_syscall(
         obj.inet_slot()?,

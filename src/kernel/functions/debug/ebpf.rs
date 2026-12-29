@@ -11,6 +11,7 @@
 //!   对象并 downcast，天然隔离跨进程句柄；
 //! - 未实现的命令/类型/属性字段一律 fail-closed，禁止静默退化.
 
+use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
@@ -297,6 +298,37 @@ fn install_bpf_file(file: Arc<dyn File>) -> Result<usize, Errno> {
     Ok(fd_idx)
 }
 
+/// `SocketFilter` 最小 `struct __sk_buff` 上下文字节（`len` 字段写入报文长度）.
+pub(crate) fn socket_filter_ctx(packet_len: u32) -> [u8; abi::BPF_SKB_CTX_MIN_SIZE] {
+    let mut ctx = [0u8; abi::BPF_SKB_CTX_MIN_SIZE];
+    let off = abi::BPF_SKB_CTX_LEN_OFFSET;
+    if let Some(slot) = ctx.get_mut(off..off + abi::BPF_SKB_CTX_LEN_SIZE) {
+        slot.copy_from_slice(&packet_len.to_ne_bytes());
+    }
+    ctx
+}
+
+/// 以 `SocketFilter` 程序过滤一段报文；`None` 表示丢弃.
+///
+/// 返回的 `Some(len)` 已按原报文长度截断（Linux socket filter 返回值语义）.
+/// 程序运行失败或报文长度超 u32 时 fail-closed 返回 `Err(Errno::Einval)`.
+pub(crate) fn apply_socket_filter(prog: &BpfProg, packet: &[u8]) -> Result<Option<usize>, Errno> {
+    let Ok(packet_len) = u32::try_from(packet.len()) else {
+        return Err(Errno::Einval);
+    };
+    let ctx = socket_filter_ctx(packet_len);
+    let verdict = BpfSubsystem::prog_run(prog, packet, &ctx).map_err(|_| Errno::Einval)?;
+    let verdict_u32 = u32::try_from(verdict & 0xffff_ffffu64).unwrap_or(0);
+    if verdict_u32 == 0 {
+        return Ok(None);
+    }
+    Ok(Some(
+        usize::try_from(verdict_u32)
+            .unwrap_or(usize::MAX)
+            .min(packet.len()),
+    ))
+}
+
 /// 从当前进程 fd 表解析 BPF map 对象；fd 非 map 或不存在返回 `None`.
 fn lookup_bpf_map(fd: u32) -> Option<Arc<BpfMap>> {
     let fd_idx = usize::try_from(fd).ok()?;
@@ -312,37 +344,39 @@ fn lookup_bpf_map(fd: u32) -> Option<Arc<BpfMap>> {
         .flatten()
 }
 
-/// 收集当前进程 fd 表内所有 BPF map 的元数据快照（加载期传给验证器）.
-fn current_bpf_map_metas() -> Result<Vec<BpfMapMeta>, i64> {
+/// 收集当前进程 fd 表内所有 BPF map 引用（加载期传给程序并永久钉住）.
+fn current_bpf_map_table() -> Result<BTreeMap<u32, Arc<BpfMap>>, i64> {
     let Some(fds) = crate::privileged::proc::with_current_fd_table(
         crate::privileged::proc::FdTable::get_all_fds,
     ) else {
         return Err(-(1i64));
     };
-    let mut metas = Vec::new();
+    let mut table = BTreeMap::new();
     for (fd, handle_id) in fds {
         let Ok(fd_u32) = u32::try_from(fd) else {
             continue;
         };
-        let meta = OPEN_FILE_TABLE
+        let map = OPEN_FILE_TABLE
             .with_file(handle_id, |open_file| {
                 open_file
                     .file()
                     .as_any()
                     .downcast_ref::<BpfMapFile>()
-                    .map(|file| file.map.meta_with_fd(fd_u32))
+                    .map(|file| Arc::clone(&file.map))
             })
             .flatten();
-        if let Some(meta) = meta {
-            metas.try_reserve(1).map_err(|_| -(12i64))?;
-            metas.push(meta);
+        if let Some(map) = map {
+            if table.len() >= BPF_MAX_MAPS as usize {
+                return Err(-(12i64));
+            }
+            table.insert(fd_u32, map);
         }
     }
-    Ok(metas)
+    Ok(table)
 }
 
 /// 从当前进程 fd 表解析 BPF 程序对象；fd 非程序或不存在返回 `None`.
-fn lookup_bpf_prog(fd: u32) -> Option<Arc<BpfProg>> {
+pub(crate) fn lookup_bpf_prog(fd: u32) -> Option<Arc<BpfProg>> {
     let fd_idx = usize::try_from(fd).ok()?;
     let handle_id = crate::functions::fs::handle::vfs_get_fd_handle(fd_idx)?;
     OPEN_FILE_TABLE
@@ -361,7 +395,7 @@ fn lookup_bpf_prog(fd: u32) -> Option<Arc<BpfProg>> {
 // ============================================================================
 
 /// 当前进程是否持有 SYSTEM 域 `SYSTEM_CAP_BPF` 能力（bootstrap PWM 0 恒有）.
-fn current_has_bpf_capability() -> bool {
+pub(crate) fn current_has_bpf_capability() -> bool {
     crate::privileged::sgeg::pwm_has_capability(
         subject::current_raw(),
         crate::privileged::sgeg::CAP_DOMAIN_SYSTEM,
@@ -392,13 +426,13 @@ pub fn bpf_syscall(cmd: u64, attr: u64, size: u64) -> i64 {
         abi::BPF_MAP_UPDATE_ELEM => bpf_cmd_map_update_elem(attr, size),
         abi::BPF_MAP_DELETE_ELEM => bpf_cmd_map_delete_elem(attr, size),
         abi::BPF_PROG_LOAD => bpf_cmd_prog_load(attr, size),
+        abi::BPF_PROG_TEST_RUN => bpf_cmd_prog_test_run(attr, size),
         abi::BPF_OBJ_GET_INFO_BY_FD => bpf_cmd_obj_get_info_by_fd(attr, size),
         abi::BPF_MAP_GET_NEXT_KEY
         | abi::BPF_OBJ_PIN
         | abi::BPF_OBJ_GET
         | abi::BPF_PROG_ATTACH
         | abi::BPF_PROG_DETACH
-        | abi::BPF_PROG_TEST_RUN
         | abi::BPF_PROG_GET_NEXT_ID
         | abi::BPF_MAP_GET_NEXT_ID
         | abi::BPF_PROG_GET_FD_BY_ID
@@ -574,6 +608,11 @@ fn bpf_cmd_prog_load(attr: u64, size: u64) -> i64 {
             einval()
         };
     };
+    // BPF-6: 只有 `SocketFilter` 有真实挂载/触发消费者；Kprobe/Tracepoint 在
+    // 挂载点实现前必须诚实拒绝，不能加载后无入口可调用.
+    if prog_type != BpfProgType::SocketFilter {
+        return enotsup();
+    }
     let insn_cnt = attr_u32(&buf, abi::BPF_PROG_LOAD_INSN_CNT);
     if insn_cnt == 0 || insn_cnt > BPF_MAX_INSNS {
         return einval();
@@ -632,11 +671,13 @@ fn bpf_cmd_prog_load(attr: u64, size: u64) -> i64 {
         Err(_) => return efault(),
     };
     let name = parse_obj_name(&buf, abi::BPF_PROG_LOAD_PROG_NAME, size_usize);
-    let metas = match current_bpf_map_metas() {
-        Ok(metas) => metas,
+    let map_table = match current_bpf_map_table() {
+        Ok(table) => table,
         Err(e) => return e,
     };
-    let prog = match bpf_subsystem().prog_load_with_maps(prog_type, insns, license, name, &metas) {
+    let prog = match bpf_subsystem()
+        .prog_load_with_map_table(prog_type, insns, license, name, map_table)
+    {
         Ok(prog) => prog,
         Err(e) => return e,
     };
@@ -644,6 +685,203 @@ fn bpf_cmd_prog_load(attr: u64, size: u64) -> i64 {
         Ok(fd) => i64::try_from(fd).unwrap_or(-1),
         Err(errno) => errno.as_ret(),
     }
+}
+
+/// `BPF_PROG_TEST_RUN` 允许的最大输入报文长度（有界测试缓冲）.
+const BPF_MAX_TEST_RUN_DATA: usize = 65_535;
+
+/// 回写 `attr` 中某个 u32 输出字段.
+fn write_back_attr_u32(attr: u64, off: usize, value: u32) -> Result<(), i64> {
+    let Some(ptr) = attr.checked_add(u64::try_from(off).map_err(|_| efault())?) else {
+        return Err(efault());
+    };
+    if bpf_copy_out(ptr, &value.to_ne_bytes()) {
+        Ok(())
+    } else {
+        Err(efault())
+    }
+}
+
+/// `BPF_PROG_TEST_RUN`: 用户态给报文与可选上下文，内核跑一次 `SocketFilter` 并回写 retval.
+///
+/// 首期只支持 `SocketFilter`，`repeat` 仅接受 0/1（0 等价单次），flags/cpu/
+/// `batch_size` 必须为 0；`data_out`/`ctx_out` 为空时分别把 `size_out` 回写 0，
+/// 非空时必须提供足够容量（不足返回 ENOSPC），成功后将实际长度回写 attr.
+fn bpf_cmd_prog_test_run(attr: u64, size: u64) -> i64 {
+    let buf = match bpf_read_attr(attr, size, abi::BPF_PROG_TEST_RUN_ATTR_MIN_SIZE) {
+        Ok(buf) => buf,
+        Err(e) => return e,
+    };
+    let Ok(size_usize) = usize::try_from(size) else {
+        return Errno::E2BIG.as_ret();
+    };
+    if let Err(e) = require_zero_range(
+        &buf,
+        size_usize,
+        abi::BPF_PROG_TEST_RUN_FLAGS,
+        abi::BPF_ATTR_SIZE,
+    ) {
+        return e;
+    }
+    let input = match parse_test_run_input(&buf) {
+        Ok(input) => input,
+        Err(e) => return e,
+    };
+    let output = match parse_test_run_output(&buf, input.packet.len(), &input.ctx) {
+        Ok(output) => output,
+        Err(e) => return e,
+    };
+    let start = crate::privileged::timer::get_uptime_ns();
+    let Ok(retval) = BpfSubsystem::prog_run(&input.prog, &input.packet, &input.ctx) else {
+        return einval();
+    };
+    let duration = crate::privileged::timer::get_uptime_ns().saturating_sub(start);
+    let retval_u32 = u32::try_from(retval & 0xffff_ffffu64).unwrap_or(0);
+    let duration_u32 = u32::try_from(duration).unwrap_or(u32::MAX);
+    let (data_size_out_u32, ctx_size_out_u32) =
+        match write_test_run_buffers(&output, &input.packet, &input.ctx) {
+            Ok(sizes) => sizes,
+            Err(e) => return e,
+        };
+    for (off, value) in [
+        (abi::BPF_PROG_TEST_RUN_RETVAL, retval_u32),
+        (abi::BPF_PROG_TEST_RUN_DATA_SIZE_OUT, data_size_out_u32),
+        (abi::BPF_PROG_TEST_RUN_DURATION, duration_u32),
+        (abi::BPF_PROG_TEST_RUN_CTX_SIZE_OUT, ctx_size_out_u32),
+    ] {
+        if let Err(e) = write_back_attr_u32(attr, off, value) {
+            return e;
+        }
+    }
+    0
+}
+
+/// `BPF_PROG_TEST_RUN` 的输入解析结果.
+struct TestRunInput {
+    /// 已加载并验证通过的 `SocketFilter` 程序.
+    prog: Arc<BpfProg>,
+    /// 从用户态拷入的报文数据.
+    packet: Vec<u8>,
+    /// 构造好的最小 `__sk_buff` 上下文（`len` 已按报文长度回写）.
+    ctx: [u8; abi::BPF_SKB_CTX_MIN_SIZE],
+}
+
+/// `BPF_PROG_TEST_RUN` 的输出缓冲描述.
+struct TestRunOutput {
+    /// 用户 `data_out` 指针；0 表示不复制报文.
+    data_out_ptr: u64,
+    /// 用户 `ctx_out` 指针；0 表示不复制 ctx.
+    ctx_out_ptr: u64,
+}
+
+/// 解析 `BPF_PROG_TEST_RUN` 输入报文/程序/可选 ctx.
+fn parse_test_run_input(buf: &[u8; abi::BPF_ATTR_SIZE]) -> Result<TestRunInput, i64> {
+    let prog_fd = attr_u32(buf, abi::BPF_PROG_TEST_RUN_PROG_FD);
+    let Some(prog) = lookup_bpf_prog(prog_fd) else {
+        return Err(Errno::Ebadf.as_ret());
+    };
+    if prog.prog_type != BpfProgType::SocketFilter {
+        return Err(einval());
+    }
+    let repeat = attr_u32(buf, abi::BPF_PROG_TEST_RUN_REPEAT);
+    if repeat > 1 {
+        return Err(enotsup());
+    }
+    let Ok(data_size_in) = usize::try_from(attr_u32(buf, abi::BPF_PROG_TEST_RUN_DATA_SIZE_IN))
+    else {
+        return Err(einval());
+    };
+    if data_size_in > BPF_MAX_TEST_RUN_DATA {
+        return Err(einval());
+    }
+    let data_in_ptr = attr_u64(buf, abi::BPF_PROG_TEST_RUN_DATA_IN);
+    if data_size_in > 0 && data_in_ptr == 0 {
+        return Err(efault());
+    }
+    let packet = bpf_copy_in(data_in_ptr, data_size_in)?;
+    let Ok(packet_len) = u32::try_from(data_size_in) else {
+        return Err(einval());
+    };
+    let mut ctx = socket_filter_ctx(packet_len);
+    let Ok(ctx_size_in) = usize::try_from(attr_u32(buf, abi::BPF_PROG_TEST_RUN_CTX_SIZE_IN)) else {
+        return Err(einval());
+    };
+    let ctx_in_ptr = attr_u64(buf, abi::BPF_PROG_TEST_RUN_CTX_IN);
+    if ctx_size_in == 0 {
+        if ctx_in_ptr != 0 {
+            return Err(einval());
+        }
+    } else if ctx_size_in == abi::BPF_SKB_CTX_MIN_SIZE {
+        if ctx_in_ptr == 0 {
+            return Err(efault());
+        }
+        let supplied = bpf_copy_in(ctx_in_ptr, ctx_size_in)?;
+        ctx.copy_from_slice(&supplied);
+        let off = abi::BPF_SKB_CTX_LEN_OFFSET;
+        ctx[off..off + abi::BPF_SKB_CTX_LEN_SIZE].copy_from_slice(&packet_len.to_ne_bytes());
+    } else {
+        return Err(einval());
+    }
+    Ok(TestRunInput { prog, packet, ctx })
+}
+
+/// 解析 `BPF_PROG_TEST_RUN` 输出缓冲容量/指针.
+fn parse_test_run_output(
+    buf: &[u8; abi::BPF_ATTR_SIZE],
+    data_size_in: usize,
+    ctx: &[u8; abi::BPF_SKB_CTX_MIN_SIZE],
+) -> Result<TestRunOutput, i64> {
+    let Ok(data_size_out) = usize::try_from(attr_u32(buf, abi::BPF_PROG_TEST_RUN_DATA_SIZE_OUT))
+    else {
+        return Err(einval());
+    };
+    let data_out_ptr = attr_u64(buf, abi::BPF_PROG_TEST_RUN_DATA_OUT);
+    if data_out_ptr != 0 && data_size_out < data_size_in {
+        return Err(Errno::Enospc.as_ret());
+    }
+    if data_out_ptr == 0 && data_size_out != 0 {
+        return Err(einval());
+    }
+    let Ok(ctx_size_out) = usize::try_from(attr_u32(buf, abi::BPF_PROG_TEST_RUN_CTX_SIZE_OUT))
+    else {
+        return Err(einval());
+    };
+    let ctx_out_ptr = attr_u64(buf, abi::BPF_PROG_TEST_RUN_CTX_OUT);
+    if ctx_out_ptr != 0 && ctx_size_out < ctx.len() {
+        return Err(Errno::Enospc.as_ret());
+    }
+    if ctx_out_ptr == 0 && ctx_size_out != 0 {
+        return Err(einval());
+    }
+    Ok(TestRunOutput {
+        data_out_ptr,
+        ctx_out_ptr,
+    })
+}
+
+/// 将报文与 ctx 回写用户缓冲，返回写入 attr 的 `data_size_out`/`ctx_size_out`.
+fn write_test_run_buffers(
+    output: &TestRunOutput,
+    packet: &[u8],
+    ctx: &[u8; abi::BPF_SKB_CTX_MIN_SIZE],
+) -> Result<(u32, u32), i64> {
+    let data_size_out_u32 = if output.data_out_ptr == 0 {
+        0
+    } else {
+        if !bpf_copy_out(output.data_out_ptr, packet) {
+            return Err(efault());
+        }
+        u32::try_from(packet.len()).unwrap_or(u32::MAX)
+    };
+    let ctx_size_out_u32 = if output.ctx_out_ptr == 0 {
+        0
+    } else {
+        if !bpf_copy_out(output.ctx_out_ptr, ctx) {
+            return Err(efault());
+        }
+        u32::try_from(ctx.len()).unwrap_or(u32::MAX)
+    };
+    Ok((data_size_out_u32, ctx_size_out_u32))
 }
 
 /// 按对象信息字节布局写入一个 `u32`.

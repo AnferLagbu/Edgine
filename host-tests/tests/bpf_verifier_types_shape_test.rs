@@ -223,3 +223,83 @@ fn bpf5_percpu_update_flags_and_map_value_ptr_contracts() {
         "StandardBpfVerifier 必须实现 map 元数据校验",
     );
 }
+
+#[test]
+fn bpf6_prog_type_ctx_helper_and_socket_mount_contracts() {
+    let verifier = read_src("src/kernel/functions/debug/ebpf_verifier.rs");
+    let functions_ebpf = read_src("src/kernel/functions/debug/ebpf.rs");
+    let net_syscall = read_src("src/kernel/functions/net/syscall.rs");
+    let socket_file = read_src("src/kernel/functions/net/socket_file.rs");
+    let priv_ebpf = read_src("src/kernel/privileged/debug/ebpf.rs");
+
+    assert_contains(
+        &verifier,
+        "fn prog_type_supported",
+        "验证器必须有按 prog type 的挂载点支持判据",
+    );
+    assert_contains(
+        &verifier,
+        "prog_type == BpfProgType::SocketFilter",
+        "首期只允许 SocketFilter 程序通过加载",
+    );
+    assert_contains(
+        &verifier,
+        "fn is_valid_helper_for_prog",
+        "helper 白名单必须按 prog type 解析",
+    );
+    assert_contains(
+        &verifier,
+        "BPF_SKB_CTX_LEN_OFFSET",
+        "SocketFilter ctx 必须按 __sk_buff.len 最小布局校验",
+    );
+    assert_contains(
+        &functions_ebpf,
+        "BPF_PROG_TEST_RUN => bpf_cmd_prog_test_run",
+        "BPF_PROG_TEST_RUN 必须接线真实执行入口",
+    );
+    assert_contains(
+        &functions_ebpf,
+        "pub(crate) fn apply_socket_filter",
+        "socket filter 判定必须走统一执行入口",
+    );
+    assert_contains(
+        &functions_ebpf,
+        "current_bpf_map_table()",
+        "程序加载必须钉住当前进程 map 引用",
+    );
+    assert_contains(
+        &net_syscall,
+        "SO_ATTACH_BPF",
+        "setsockopt 必须支持 Linux SO_ATTACH_BPF 挂载 ABI",
+    );
+    assert_contains(
+        &net_syscall,
+        "SO_DETACH_BPF",
+        "setsockopt 必须支持 Linux SO_DETACH_BPF 卸载 ABI",
+    );
+    assert_contains(
+        &net_syscall,
+        "recvfrom_filtered",
+        "recvfrom 接收路径必须应用 socket filter",
+    );
+    assert_contains(
+        &net_syscall,
+        "obj.bpf_filter().is_some()",
+        "recvmsg 在已挂过滤器时必须 fail-closed 防旁路",
+    );
+    assert_contains(
+        &socket_file,
+        "SOCKET_FILE.socket_bpf_filter",
+        "SocketFile 过滤器槽必须使用已登记锁类",
+    );
+    assert_contains(
+        &priv_ebpf,
+        "pub fn prog_run",
+        "privileged 必须提供已验证程序的统一执行入口",
+    );
+    assert_contains(
+        &priv_ebpf,
+        "fn exec_ld(",
+        "解释器 LDX 必须区分报文数据与 ctx 数据",
+    );
+}

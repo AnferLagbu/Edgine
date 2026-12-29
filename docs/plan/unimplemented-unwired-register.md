@@ -10,7 +10,7 @@
 
 > **0.1 冻结（2026-12-09，R2-2）**：B-01..B-17 在 0.1 统一后置为 `[~]`，0.1 不启用、不宣称 BPF。唤醒条件：出现真实 BPF 用户态需求或安全审计要求时，先按「BPF 关闭顺序」决策 B-01（Linux ABI 对齐或私有 ABI），再逐项评估；在此之前不实装、不删除条目。
 >
-> **解冻与工程立项**：BPF 子系统完整化已重启并立项，施工编排见 [bpf-completion-project.md](./bpf-completion-project.md)（BPF-0..BPF-8）；用户已拍板 B-01 采用方案 A（Linux `bpf(2)` UAPI 对齐），BPF-0、BPF-1、BPF-2、BPF-3、BPF-4、BPF-5 已收口，B-01/B-04/B-05/B-06/B-07/B-08/B-09/B-10/B-11/B-12/B-13/B-14 关闭，B-15 基础语义已收口但仍为 `[~]`（helper 集按 prog type 在后续批次补全）；`BPF_OBJ_PIN`/`BPF_OBJ_GET` 与跨进程 fd passing 增列 BPF-8（`[]`），其余条目待后续批次逐项处理。
+> **解冻与工程立项**：BPF 子系统完整化已重启并立项，施工编排见 [bpf-completion-project.md](./bpf-completion-project.md)（BPF-0..BPF-8）；用户已拍板 B-01 采用方案 A（Linux `bpf(2)` UAPI 对齐），BPF-0、BPF-1、BPF-2、BPF-3、BPF-4、BPF-5、BPF-6 已收口，B-01/B-02/B-03/B-04/B-05/B-06/B-07/B-08/B-09/B-10/B-11/B-12/B-13/B-14 关闭，B-15 基础语义与当前唯一受支持 prog type（SocketFilter）的 helper 白名单已收口但仍为 `[~]`（完整 Linux helper 集随对应 prog type 挂载点再扩）；`BPF_OBJ_PIN`/`BPF_OBJ_GET` 与跨进程 fd passing 增列 BPF-8（`[]`），其余条目待后续批次逐项处理。
 
 ### 索引
 
@@ -43,18 +43,16 @@
   - 详情：ABI 单源见 [src/rust/edgine-abi/src/bpf.rs](../../src/rust/edgine-abi/src/bpf.rs)；枚举与对象模型见 [src/kernel/privileged/debug/ebpf.rs](../../src/kernel/privileged/debug/ebpf.rs)；attr 解析见 [src/kernel/functions/debug/ebpf.rs](../../src/kernel/functions/debug/ebpf.rs)；回归锁见 [host-tests/tests/bpf_uapi_abi_test.rs](../../host-tests/tests/bpf_uapi_abi_test.rs)。
 
 - **B-02 程序挂载/执行命令未接线**
-  - 描述：**未接线**。`sys_bpf` 已支持 0/1/2/3/5/15，仍没有 `BPF_PROG_ATTACH`、`BPF_PROG_DETACH`、`BPF_PROG_TEST_RUN`；`BPF_OBJ_PIN`/`BPF_OBJ_GET` 与跨进程 fd passing 已单独排入 BPF-8（不再混记于本项）；`BpfSubsystem::prog_run` 存在但全仓无调用者。结果：`BPF_PROG_LOAD` 只能拿到一个 fd，程序永远不会执行。
-  - 方案：先做最小闭环：`BPF_PROG_TEST_RUN`（用户给 ctx，内核跑一次并回写 retval）或 `BPF_PROG_ATTACH` 到 SocketFilter；在挂载点/执行入口落地前，不要把 `prog_load` 标成“可用”。补正测试：加载→执行→返回值可见；负测试：未 attach 的程序不可被外部触发。
-  - 状态：[~]
-  - 触发条件：当出现真实 BPF 用户态需求或安全审计要求时，先按「BPF 关闭顺序」决策 B-01（Linux ABI 对齐或私有 ABI），再评估本项；0.1 不实装、不宣称。
-  - 详情：`functions/debug/ebpf.rs` 的 `bpf_syscall` match 支持 `BPF_MAP_CREATE/LOOKUP/UPDATE/DELETE`、`BPF_PROG_LOAD`、`BPF_OBJ_GET_INFO_BY_FD`，其余列举命令（含 ATTACH/DETACH/TEST_RUN/OBJ_PIN/OBJ_GET）返回 `EOPNOTSUPP`；`prog_run` 只在 [src/kernel/privileged/debug/ebpf.rs](../../src/kernel/privileged/debug/ebpf.rs) 定义，无调用者；全仓无 `BPF_PROG_ATTACH` / `BPF_PROG_TEST_RUN` 实现。
+  - 描述：**已关闭（BPF-6）**。`BPF_PROG_TEST_RUN` 已接入 `bpf_syscall`，真实调用 `BpfSubsystem::prog_run` 执行已加载 SocketFilter 并回写 `retval`/`duration`/`data_size_out`/`ctx_size_out`；`BPF_PROG_TEST_RUN` attr 最小 64 字节、输入报文上限 65535、`repeat` 仅 0/1、可选 ctx 恰 68 字节并强制回写 `__sk_buff.len`，输出容量不足 `ENOSPC`，关闭 prog fd 后 `EBADF`。SocketFilter 挂载按 Linux ABI 走 `setsockopt(SO_ATTACH_BPF/SO_DETACH_BPF)`（受 `SYSTEM_CAP_BPF` 权限门与 prog type 校验）；`BPF_PROG_ATTACH`/`BPF_PROG_DETACH` 面向 cgroup/LSM 等未实现挂载目标，继续显式 `EOPNOTSUPP`，不伪造 socket 语义。
+  - 方案：实现见 `src/kernel/functions/debug/ebpf.rs` 的 `bpf_cmd_prog_test_run`、`src/kernel/functions/net/syscall.rs` 的 `setsockopt_bpf_filter`/`recvfrom_filtered`、`src/kernel/functions/net/socket_file.rs` 的 `attach_bpf`/`detach_bpf`/`apply_bpf_filter`；决策记录见 [bpf-completion-project.md](./bpf-completion-project.md) 的 `DECISION-BPF-06`。
+  - 状态：[X]
+  - 详情：回归锁见 `host-tests/tests/bpf_uapi_abi_test.rs` 的 `bpf_prog_test_run_executes_and_reports_contracts`/`bpf_prog_test_run_pins_maps_after_fd_close`/`socket_file_attaches_filters_and_filters_packets` 与 `bpf_verifier_types_shape_test.rs` 的 `bpf6_prog_type_ctx_helper_and_socket_mount_contracts`；`BPF_OBJ_PIN`/`BPF_OBJ_GET`/跨进程 fd passing 仍归 BPF-8，保持显式 `EOPNOTSUPP`。
 
 - **B-03 程序类型到挂载点未实现**
-  - 描述：**未实现**。枚举有 `SocketFilter` / `Kprobe` / `Tracepoint`，但没有 socket filter hook、kprobe 注册、tracepoint 注册；`prog_type` 不参与验证器的 ctx 布局校验，所有类型共用 `ctx_access_ok` 的 ±4096 静态窗口。
-  - 方案：为每个类型定义 ctx ABI（SocketFilter 的最小 `__sk_buff` 字段、Kprobe 的 `pt_regs`、Tracepoint 的数据布局），验证器按类型校验偏移/宽度；挂载点单独实现并纳入 B-02 的执行闭环。若暂不做，verifier 应拒绝未实现的 prog type，而不是接受后无法使用。
-  - 状态：[~]
-  - 触发条件：当出现真实 BPF 用户态需求或安全审计要求时，先按「BPF 关闭顺序」决策 B-01（Linux ABI 对齐或私有 ABI），再评估本项；0.1 不实装、不宣称。
-  - 详情：`BpfProgType::from_u32` 只做枚举转换；`verify_ldx` 的 ctx 检查固定为 `ctx_access_ok` ±4096 静态窗口（BPF-3 已把 `LD_IMM64` 与该检查分离）；全仓无 attach/kprobe/tracepoint 注册路径。
+  - 描述：**已关闭（BPF-6）**。首期只开放 `BPF_PROG_TYPE_SOCKET_FILTER`：加载入口与验证器对 Kprobe/Tracepoint 等无真实挂载消费者的类型显式 `EOPNOTSUPP`；SocketFilter 上下文改为最小 `struct __sk_buff.len` 布局（偏移 0、宽度 4），不再使用 ±4096 盲窗口；SocketFilter 通过 `setsockopt(SO_ATTACH_BPF/SO_DETACH_BPF)` 挂载到 inet socket，并在 `SocketFile::read_at` 与 inet `recvfrom` 接收路径执行（verdict 0 丢弃、正数按原长度截断、运行错误 fail-closed `EINVAL`）；已挂过滤器的 inet `recvmsg` 显式 `EOPNOTSUPP` 防止绕过过滤。
+  - 方案：实现见 `src/kernel/functions/debug/ebpf_verifier.rs` 的 `prog_type_supported`/`ctx_access_ok`/`is_valid_helper_for_prog`、`src/kernel/functions/net/syscall.rs` 的 `setsockopt_bpf_filter`/`recvfrom_filtered`、`src/kernel/functions/net/socket_file.rs` 的过滤器槽；新增 `SOCKET_FILE.socket_bpf_filter` 锁类（层级 14）并同步锁序表；决策记录见 `DECISION-BPF-06`。
+  - 状态：[X]
+  - 详情：Kprobe/Tracepoint 的 `pt_regs`/tracepoint 数据布局与挂载注册未实现，按 fail-closed 保持 `EOPNOTSUPP`；`recvmsg` 分散 iov 过滤与 `BPF_PROG_ATTACH` 挂载目标登记为后续边界。回归锁见 `bpf_uapi_abi_test.rs` 与 `bpf_verifier_types_shape_test.rs`。
 
 - **B-04 BPF FD 生命周期/所有权未接线**
   - 描述：**已关闭（方案 A，BPF-1）**。`BpfSubsystem` 已移除全局 `maps`/`progs` 与 `next_map_fd`/`next_prog_fd`，`map_create`/`prog_load` 返回 `Arc` 对象；functions 层以 `BpfMapFile`/`BpfProgFile` 经 `OpenFile` 安装到当前进程 fd 表，`close(2)` 释放对象引用，`dup` 共享同一对象，跨进程 fd 不可解析，失败路径回滚 `OpenFile` 槽位；对象带全局唯一 id/name/license 元数据并支持 `BPF_OBJ_GET_INFO_BY_FD`。`BPF_OBJ_GET`/`BPF_OBJ_PIN` 与跨进程 fd passing 仍未实现，已在命令入口按未支持命令 fail-closed 返回 `EOPNOTSUPP`，并已增列 BPF-8 跟踪，不属 fd 生命周期/隔离缺口。
@@ -129,11 +127,11 @@
   - 详情：实现见 [src/kernel/functions/debug/ebpf_verifier.rs](../../src/kernel/functions/debug/ebpf_verifier.rs) 的 `verify_store` 与 `src/kernel/privileged/debug/ebpf.rs` 的 `exec_st`；决策记录 `DECISION-BPF-03`。
 
 - **B-15 helper 集与语义不完整**
-  - 描述：**基础语义已收口（BPF-4），helper 集仍待按 prog type 补全**。现有 6 个 helper 中 `KTIME_GET_NS` 已改用系统 uptime 纳秒；`TRACE_PRINTK` 明确为 ftrace marker（校验格式串指针/长度上限，记录 `(fmt_len, arg1)` 元数据并返回 0，不声称格式化或返回伪写入字节数）；未知 helper 返回 `-EINVAL`。helper 调用后 R1..R5 scratch 在验证器与解释器均失效/清零；`CALL` 仅接受 dst=0/src=0/off=0 的 helper 编码，BPF-to-BPF 伪调用显式拒绝。仍缺 `bpf_get_current_pid_tgid`、`bpf_get_current_comm`、`bpf_probe_read*`、`bpf_ringbuf_output`、`bpf_perf_event_output`、`bpf_tail_call` 等按类型 helper。
-  - 方案：本轮先修正既有 helper 语义与 CALL 编码；后续 BPF-6 按 SocketFilter/Kprobe/Tracepoint 的最小可用集合逐项实现并补签名/边界测试；未支持 helper 继续 fail-closed。
+  - 描述：**基础语义已收口（BPF-4），当前受支持 prog type 的 helper 白名单已按类型收口（BPF-6），完整 Linux helper 集保持 `[~]`**。现有 helper 中 `KTIME_GET_NS` 使用系统 uptime 纳秒；`TRACE_PRINTK` 为 ftrace marker（校验格式串指针/长度上限，记录 `(fmt_len, arg1)` 并返回 0）；`bpf_get_current_pid_tgid` 已按 Linux 布局实现并返回 `(tgid << 32) | (pid & 0xffff_ffff)`；未知 helper 返回 `-EINVAL`。helper 调用后 R1..R5 scratch 在验证器与解释器均失效/清零；`CALL` 仅接受 dst=0/src=0/off=0 的 helper 编码，BPF-to-BPF 伪调用显式拒绝。验证器新增按 prog type 的 `is_valid_helper_for_prog` 白名单：SocketFilter 仅允许 map lookup/update/delete、ktime、smp processor、trace_printk 与 pid_tgid，其他类型未开放；回归锁见 `bpf_uapi_abi_test.rs`。仍缺 `bpf_get_current_comm`、`bpf_probe_read*`、`bpf_ringbuf_output`、`bpf_perf_event_output`、`bpf_tail_call` 等完整 Linux helper 集，随对应 prog type 挂载点落地再补。
+  - 方案：BPF-6 已建立按类型白名单并把 `bpf_get_current_pid_tgid` 接入 helper 表与执行器；后续新增 prog type 时先定义 ctx/helper 最小集合，再开放加载；未支持 helper 继续 fail-closed。
   - 状态：[~]
-  - 触发条件：按 BPF-6 挂载/执行闭环确定的 prog type 消费面继续补齐。
-  - 详情：实现见 [src/kernel/privileged/debug/ebpf.rs](../../src/kernel/privileged/debug/ebpf.rs) 的 `BpfHelper::execute`/`exec_jmp`；验证器见 [src/kernel/functions/debug/ebpf_verifier.rs](../../src/kernel/functions/debug/ebpf_verifier.rs) 的 `verify_helper_call`；单测 `helper_ktime_and_trace_printk_marker_semantics`、`interpreter_rejects_invalid_helpers_and_clears_scratch`、`test_bpf4_helper_call_encoding_and_clobber`；决策记录 `DECISION-BPF-04`。
+  - 触发条件：Kprobe/Tracepoint 等新 prog type 挂载点实现或真实用户态程序需要额外 helper 时按类型补齐。
+  - 详情：实现见 [src/kernel/privileged/debug/ebpf.rs](../../src/kernel/privileged/debug/ebpf.rs) 的 `BpfHelper::execute`/`exec_jmp` 与 [src/kernel/functions/debug/ebpf_verifier.rs](../../src/kernel/functions/debug/ebpf_verifier.rs) 的 `verify_helper_call`/`is_valid_helper_for_prog`；决策记录 `DECISION-BPF-04`、`DECISION-BPF-06`。
 
 ### 低优先级/可观测性
 

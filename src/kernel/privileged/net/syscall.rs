@@ -559,6 +559,48 @@ pub fn recvfrom_syscall(
     i64::from(n)
 }
 
+/// recvfrom 到调用方提供的内核缓冲；供 functions 层 socket filter 在交付前检查报文.
+///
+/// 与 [`recvfrom_syscall`] 相同校验 `src_ptr/src_len_ptr` 用户指针并调用
+/// `sm_recvfrom`，但接收数据写入安全切片 `buf`，不做 copy-out（由调用方
+/// 过滤后再交付）. 返回读取字节数或负 errno.
+pub fn recvfrom_kernel_syscall(
+    slot_id: i32,
+    buf: &mut [u8],
+    flags: i32,
+    src_ptr: u64,
+    src_len_ptr: u64,
+    blocking: bool,
+) -> i64 {
+    if slot_id < 0 {
+        return Errno::Ebadf.as_ret();
+    }
+    if buf.is_empty() {
+        return Errno::Efault.as_ret();
+    }
+    if (src_ptr != 0 && !userptr::validate_user_buf(src_ptr, USER_SOCKADDR_MAX))
+        || (src_len_ptr != 0 && !userptr::validate_user_buf(src_len_ptr, 4))
+    {
+        return Errno::Efault.as_ret();
+    }
+    let Ok(want) = u32::try_from(buf.len()) else {
+        return Errno::E2BIG.as_ret();
+    };
+    // SAFETY: buf 为调用方持有的有效内核切片，src_ptr/src_len_ptr 为上方已校验的用户指针（可为 0）.
+    let n = unsafe {
+        net_socket::sm_recvfrom(
+            slot_id,
+            buf.as_mut_ptr(),
+            want,
+            flags,
+            src_ptr as *mut u8,
+            src_len_ptr as *mut u32,
+            blocking,
+        )
+    };
+    i64::from(n)
+}
+
 /// setsockopt — 设置 socket 选项 (按 valen 全长 copy-in, 覆盖 i32 / timeval / mreq 选项)
 #[must_use]
 pub fn setsockopt_syscall(slot_id: i32, level: i32, optname: i32, val_ptr: u64, valen: u32) -> i64 {
