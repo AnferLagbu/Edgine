@@ -12,18 +12,22 @@
 //!
 //! # 验证规则 (与 Linux BPF verifier 子集对齐)
 //!
-//! 1. 检查指令数量 ∈ (0, BPF_MAX_INSNS]
+//! 1. 检查指令数量 ∈ (0, BPF_MAX_INSNS] 且与 `insns` 长度一致
 //! 2. 检查寄存器编号 < BPF_REG_NUM (11)
 //! 3. 检查跳转目标在范围内
 //! 4. 检查无无限循环 (回边检测)
-//! 5. 检查程序以 EXIT 结尾
+//! 5. 检查程序以 EXIT 结尾且 EXIT 时 R0 为已初始化标量
 //! 6. 检查 R1-R5 调用前类型正确
 //! 7. 检查 R10 只读 (frame pointer)
+//! 8. CFG 工作队列按边传播寄存器状态, 合流点取保守交集 (`NotInit` 优先)
 //!
 //! # 单元测试覆盖
 //!
-//! 本模块自带 8 个单元测试覆盖: 空程序/超长/EXIT 缺失/寄存器 OOB/回边超限/
-//! 未初始化读/合法最小程序/重复 set_verifier.
+//! 本模块自带单测覆盖: 空程序/超长/EXIT 缺失/寄存器 OOB/回边超限/
+//! 未初始化读/合法最小程序/重复 set_verifier/CFG 合流/64 位常量/
+//! LD_ABS 拒绝/ATOMIC 拒绝.
+
+use alloc::vec::Vec;
 
 use crate::privileged::debug::{
     BPF_MAX_INSNS, BPF_REG_NUM, BPF_STACK_SIZE, BpfInsn, BpfProg, BpfVerifier, VerifyResult,
@@ -44,64 +48,134 @@ enum RegType {
 
 /// 验证器寄存器状态 (验证器内部状态)
 ///
-/// B07-18: 新增 `range` 字段 — 标量值的精确范围 (单点常量), 用于 ALU
-/// 溢出检测. 非单点/未知范围置 `None` (运行时按 64 位 wrapping 截断,
-/// 不参与指针运算, 无内存破坏风险).
-#[derive(Debug, Clone, Copy)]
+/// B07-18: `has_const` + `const_value` 记录单点常量值, 用于 ALU 溢出检测与
+/// `LD_IMM64` 常量建模; 未知值置 `has_const = false`.
+///
+/// 字段按 8/4/1/1 排列, 使单寄存器状态保持 16 字节, 避免 CFG 合流表在
+/// `BPF_MAX_INSNS = 4096` 时膨胀到 MiB 级.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct RegState {
-    r#type: RegType,
-    range: Option<(u64, u64)>,
+    const_value: u64,
     /// `StackPtr` 相对 R10 的字节偏移 (R10 自身为 0, 栈内为负).
     stack_off: i32,
+    r#type: RegType,
+    has_const: bool,
 }
 
 impl RegState {
     fn new() -> Self {
         Self {
-            r#type: RegType::NotInit,
-            range: None,
+            const_value: 0,
             stack_off: 0,
+            r#type: RegType::NotInit,
+            has_const: false,
         }
     }
     fn scalar() -> Self {
         Self {
-            r#type: RegType::Scalar,
-            range: None,
+            const_value: 0,
             stack_off: 0,
+            r#type: RegType::Scalar,
+            has_const: false,
         }
     }
-    /// 已知单点常量值 (用于溢出检测)
+    /// 已知单点常量值 (用于溢出检测与 64 位常量传播)
     fn const_value(v: u64) -> Self {
         Self {
-            r#type: RegType::Scalar,
-            range: Some((v, v)),
+            const_value: v,
             stack_off: 0,
+            r#type: RegType::Scalar,
+            has_const: true,
         }
     }
-    /// 以已知范围构造
-    fn with_range(range: Option<(u64, u64)>) -> Self {
-        Self {
-            r#type: RegType::Scalar,
-            range,
-            stack_off: 0,
+    /// 按可选单点常量构造标量状态
+    fn with_const(value: Option<u64>) -> Self {
+        match value {
+            Some(v) => Self::const_value(v),
+            None => Self::scalar(),
+        }
+    }
+    /// 取已知单点常量值; 非标量或未知值返回 `None`.
+    fn constant(self) -> Option<u64> {
+        if self.r#type == RegType::Scalar && self.has_const {
+            Some(self.const_value)
+        } else {
+            None
         }
     }
     /// 栈指针, `off` 相对 R10 (0 = 栈顶, 栈内为负).
     fn stack_ptr(off: i32) -> Self {
         Self {
-            r#type: RegType::StackPtr,
-            range: None,
+            const_value: 0,
             stack_off: off,
+            r#type: RegType::StackPtr,
+            has_const: false,
         }
     }
     /// 上下文指针 (R1 入口状态).
     fn ctx_ptr() -> Self {
         Self {
-            r#type: RegType::CtxPtr,
-            range: None,
+            const_value: 0,
             stack_off: 0,
+            r#type: RegType::CtxPtr,
+            has_const: false,
         }
     }
+}
+
+/// 单条控制流路径上的寄存器文件状态.
+type RegFile = [RegState; BPF_REG_NUM];
+
+/// 保守合流两个寄存器的状态.
+///
+/// 合流结果只允许比任一输入更不精确 (单调下降), 保证 CFG 工作队列有限收敛:
+/// - 任一路 `NotInit` 或两条路径类型不一致 ⇒ `NotInit`;
+/// - 标量: 仅当两路都是同一个单点常量时保留常量, 否则退化为未知标量;
+/// - 栈指针: 仅当相对 R10 偏移相同才保留, 否则退化为 `NotInit`;
+/// - 上下文指针: 两路同类型, 保持 `CtxPtr`.
+fn merge_reg(a: RegState, b: RegState) -> RegState {
+    if a.r#type == RegType::NotInit || b.r#type == RegType::NotInit {
+        return RegState::new();
+    }
+    if a.r#type != b.r#type {
+        return RegState::new();
+    }
+    match a.r#type {
+        RegType::NotInit => RegState::new(),
+        RegType::Scalar => match (a.constant(), b.constant()) {
+            (Some(ca), Some(cb)) if ca == cb => RegState::const_value(ca),
+            _ => RegState::scalar(),
+        },
+        RegType::StackPtr => {
+            if a.stack_off == b.stack_off {
+                a
+            } else {
+                RegState::new()
+            }
+        }
+        RegType::CtxPtr => RegState::ctx_ptr(),
+    }
+}
+
+/// 将入边状态保守合流进目标块入口状态; 返回状态是否发生变化.
+fn merge_state(dst: &mut RegFile, incoming: &RegFile) -> bool {
+    let mut changed = false;
+    for idx in 0..BPF_REG_NUM {
+        let merged = merge_reg(dst[idx], incoming[idx]);
+        if dst[idx] != merged {
+            dst[idx] = merged;
+            changed = true;
+        }
+    }
+    changed
+}
+
+/// 入口寄存器状态: R1 = ctx 指针, R10 = 栈顶帧指针, 其余未初始化.
+fn entry_regs() -> RegFile {
+    let mut regs = [RegState::new(); BPF_REG_NUM];
+    regs[reg::R1] = RegState::ctx_ptr();
+    regs[reg::R10] = RegState::stack_ptr(0);
+    regs
 }
 
 /// 标准 BPF 验证器 (T4-3: functions 实现)
@@ -139,6 +213,10 @@ mod opcode {
     pub const CALL: u8 = 0x80; // JMP 操作子码: helper 调用
     pub const EXIT: u8 = 0x90; // JMP 操作子码: 退出
     pub const X: u8 = 0x08; // 源操作数为寄存器
+    pub const IMM: u8 = 0x00; // LD 模式位: 立即数 (LD_IMM64)
+    pub const ABS: u8 = 0x20; // LD 模式位: 报文绝对偏移
+    pub const IND: u8 = 0x40; // LD 模式位: 报文间接偏移
+    pub const ATOMIC: u8 = 0xc0; // STX 模式位: 原子内存操作
 }
 
 mod reg {
@@ -184,90 +262,229 @@ fn helper_args(id: u32) -> &'static [ArgKind] {
 ///
 /// 仅当 dst 与 (寄存器源或立即数) 均为已知单点常量时做 checked 运算;
 /// 溢出/下溢返回 `Err`(拒绝). 其他操作 (位运算/移位/未知范围) 返回
-/// `Ok(None)` (结果范围未知, 运行时 64 位 wrapping 截断, 不参与指针运算).
-fn alu_checked_range(
+/// `Ok(None)` (结果未知, 运行时 64 位 wrapping 截断, 不参与指针运算).
+fn alu_checked_const(
     op_low: u8,
-    dst_range: Option<(u64, u64)>,
-    src_range: Option<(u64, u64)>,
+    dst_const: Option<u64>,
+    src_const: Option<u64>,
     src_is_reg: bool,
     imm: i32,
-) -> Result<Option<(u64, u64)>, ()> {
-    let Some((a0, a1)) = dst_range else {
+) -> Result<Option<u64>, ()> {
+    let Some(a) = dst_const else {
         return Ok(None);
     };
-    if a0 != a1 {
-        return Ok(None); // 非单点, 不精确判断
-    }
     let b = if src_is_reg {
-        let Some((b0, b1)) = src_range else {
+        let Some(b) = src_const else {
             return Ok(None);
         };
-        if b0 != b1 {
-            return Ok(None);
-        }
-        b0
+        b
     } else {
         crate::functions::intcast::u64_from_i32(imm)
     };
     let v = match op_low {
-        opcode::ADD => a0.checked_add(b).ok_or(())?,
-        opcode::SUB => a0.checked_sub(b).ok_or(())?,
-        opcode::MUL => a0.checked_mul(b).ok_or(())?,
+        opcode::ADD => a.checked_add(b).ok_or(())?,
+        opcode::SUB => a.checked_sub(b).ok_or(())?,
+        opcode::MUL => a.checked_mul(b).ok_or(())?,
         _ => return Ok(None),
     };
-    Ok(Some((v, v)))
+    Ok(Some(v))
 }
 
 /// 最大回边深度 (策略)
 const BPF_MAX_PATH_DEPTH: u32 = 8;
 
+/// CFG 验证工作队列最大处理步数 (策略; 与 `BPF_MAX_INSNS` 成正比).
+const BPF_MAX_VERIFY_WORK_ITEMS: u32 = BPF_MAX_INSNS * 16;
+
+/// 上下文指针访问窗口上限 (简化: 与历史 ±4096 静态窗口一致).
+const BPF_CTX_ACCESS_WINDOW: i32 = 4096;
+
 impl BpfVerifier for StandardBpfVerifier {
     fn verify(&self, prog: &BpfProg) -> VerifyResult {
-        // 前置校验: 规则 1 (指令数量) + 规则 5 (末条 EXIT)
+        // 前置校验: 规则 1/5 + 静态回边预算
         if let Some(err) = verify_program_checks(prog) {
             return err;
         }
-
-        // 初始化寄存器状态
-        let mut regs = [RegState::new(); BPF_REG_NUM];
-        regs[reg::R1] = RegState::ctx_ptr();
-        regs[reg::R10] = RegState::stack_ptr(0);
-
-        // 逐条验证
-        let mut visited = [false; BPF_MAX_INSNS as usize];
-        let mut path_depth: u32 = 0;
-        for (pc, insn) in prog.insns.iter().enumerate() {
-            if pc >= BPF_MAX_INSNS as usize {
-                break;
-            }
-            visited[pc] = true;
-            if let Err(err) = verify_insn(&mut regs, prog, pc, *insn, &mut path_depth) {
-                return err;
-            }
+        if let Err(err) = check_backward_jump_budget(prog) {
+            return err;
         }
 
-        VerifyResult::Ok
+        // 直线程序走零状态表快路径 (bench 路径); 含跳转/提前退出走 CFG 工作队列.
+        if needs_cfg(prog) {
+            verify_cfg(prog, BPF_MAX_VERIFY_WORK_ITEMS)
+        } else {
+            verify_linear(prog)
+        }
     }
 }
 
-/// 程序级前置校验 (规则 1: 指令数量; 规则 5: 末条必须 EXIT)
+/// 程序是否需要对完整 CFG 状态传播 (存在条件跳转/无条件跳转/提前 EXIT).
+fn needs_cfg(prog: &BpfProg) -> bool {
+    prog.insns
+        .iter()
+        .take(prog.insns.len().saturating_sub(1))
+        .any(|insn| {
+            let class = insn.class();
+            if class != opcode::JMP && class != opcode::JMP32 {
+                return false;
+            }
+            (insn.op & 0xf0) != opcode::CALL
+        })
+}
+
+/// 直线程序验证: 单一路径依次验证每条指令.
+fn verify_linear(prog: &BpfProg) -> VerifyResult {
+    let mut regs = entry_regs();
+    for (pc, insn) in prog.insns.iter().enumerate() {
+        if let Err(err) = verify_insn(&mut regs, prog, pc, *insn) {
+            return err;
+        }
+    }
+    VerifyResult::Ok
+}
+
+/// CFG 工作队列验证: 按可达边传播状态, 合流点保守合并.
+///
+/// `max_work` 限制工作项处理次数 (测试可用较小预算验证超限拒绝路径).
+fn verify_cfg(prog: &BpfProg, max_work: u32) -> VerifyResult {
+    let insn_count = prog.insns.len();
+    let mut states: Vec<Option<RegFile>> = Vec::new();
+    if states.try_reserve_exact(insn_count).is_err() {
+        return VerifyResult::Err(b"verifier state allocation failed".to_vec());
+    }
+    states.resize(insn_count, None);
+    states[0] = Some(entry_regs());
+
+    let mut work: Vec<usize> = Vec::new();
+    if work.try_reserve(1).is_err() {
+        return VerifyResult::Err(b"verifier worklist allocation failed".to_vec());
+    }
+    work.push(0);
+
+    let mut steps: u32 = 0;
+    while let Some(pc) = work.pop() {
+        steps = steps.saturating_add(1);
+        if steps > max_work {
+            return VerifyResult::Err(
+                alloc::format!("verifier work budget exceeded at pc={pc}").into_bytes(),
+            );
+        }
+        let Some(incoming) = states[pc] else {
+            return VerifyResult::Err(
+                alloc::format!("missing verifier state at pc={pc}").into_bytes(),
+            );
+        };
+        let mut state = incoming;
+        let insn = prog.insns[pc];
+        if let Err(err) = verify_insn(&mut state, prog, pc, insn) {
+            return err;
+        }
+
+        let mut successors = [0usize; 2];
+        let successor_count = match collect_successors(prog, pc, insn, &mut successors) {
+            Ok(count) => count,
+            Err(err) => return err,
+        };
+        for &succ in &successors[..successor_count] {
+            let changed = match &mut states[succ] {
+                None => {
+                    states[succ] = Some(state);
+                    true
+                }
+                Some(existing) => merge_state(existing, &state),
+            };
+            if changed {
+                if work.try_reserve(1).is_err() {
+                    return VerifyResult::Err(b"verifier worklist allocation failed".to_vec());
+                }
+                work.push(succ);
+            }
+        }
+    }
+    VerifyResult::Ok
+}
+
+/// 计算一条已通过验证指令的后继 pc (最多 2 个: 条件跳转的 target/fallthrough).
+fn collect_successors(
+    prog: &BpfProg,
+    pc: usize,
+    insn: BpfInsn,
+    out: &mut [usize; 2],
+) -> Result<usize, VerifyResult> {
+    let class = insn.class();
+    if class == opcode::JMP || class == opcode::JMP32 {
+        let op_low = insn.op & 0xf0;
+        if op_low == opcode::EXIT {
+            return Ok(0);
+        }
+        if op_low == opcode::JA {
+            out[0] = jump_target(prog, pc, insn, "jump out of bounds")?;
+            return Ok(1);
+        }
+        if op_low != opcode::CALL {
+            out[0] = jump_target(prog, pc, insn, "conditional jump OOB")?;
+            let next = next_pc(prog, pc)?;
+            out[1] = next;
+            return Ok(2);
+        }
+    }
+    out[0] = next_pc(prog, pc)?;
+    Ok(1)
+}
+
+/// 顺序执行的下一条 pc (末尾 EXIT 已由程序级检查保证, 这里仍防越界).
+fn next_pc(prog: &BpfProg, pc: usize) -> Result<usize, VerifyResult> {
+    let next = pc + 1;
+    if next >= prog.insns.len() {
+        return Err(VerifyResult::Err(
+            alloc::format!("fallthrough out of bounds at pc={pc}").into_bytes(),
+        ));
+    }
+    Ok(next)
+}
+
+/// 程序级前置校验 (规则 1: 指令数量/长度一致; 规则 5: 末条必须 EXIT)
 fn verify_program_checks(prog: &BpfProg) -> Option<VerifyResult> {
     // 规则 1: 指令数量
-    if prog.insn_cnt == 0 {
+    if prog.insn_cnt == 0 || prog.insns.is_empty() {
         return Some(VerifyResult::Err(b"empty program".to_vec()));
     }
     if prog.insn_cnt > BPF_MAX_INSNS {
         return Some(VerifyResult::Err(b"program too large".to_vec()));
     }
+    let Ok(declared) = usize::try_from(prog.insn_cnt) else {
+        return Some(VerifyResult::Err(b"invalid insn_cnt".to_vec()));
+    };
+    if declared != prog.insns.len() {
+        return Some(VerifyResult::Err(
+            b"insn_cnt does not match insns length".to_vec(),
+        ));
+    }
 
     // 规则 5: 最后一条指令必须是 EXIT
     if let Some(last) = prog.insns.last()
-        && last.op != opcode::JMP | opcode::EXIT
+        && last.op != (opcode::JMP | opcode::EXIT)
     {
         return Some(VerifyResult::Err(b"program must end with EXIT".to_vec()));
     }
 
     None
+}
+
+/// 规则 4: 静态回边预算 (全程序回边指令数不超过 `BPF_MAX_PATH_DEPTH`).
+fn check_backward_jump_budget(prog: &BpfProg) -> Result<(), VerifyResult> {
+    let mut path_depth: u32 = 0;
+    for (pc, insn) in prog.insns.iter().enumerate() {
+        let class = insn.class();
+        if class != opcode::JMP && class != opcode::JMP32 {
+            continue;
+        }
+        let op_low = insn.op & 0xf0;
+        if op_low != opcode::CALL && op_low != opcode::EXIT {
+            count_backward_jump(pc, *insn, &mut path_depth)?;
+        }
+    }
+    Ok(())
 }
 
 /// 取 LDX/ST/STX 的访问宽度 (字节); 未知宽度返回 `None`.
@@ -295,15 +512,16 @@ fn stack_access_ok(stack_off: i32, insn_off: i16, size: usize) -> bool {
     eff >= -(i32::try_from(BPF_STACK_SIZE).unwrap_or(i32::MAX)) && end <= 0
 }
 
-/// 上下文指针访问边界 (简化: 统一按 ±4096 上下文窗口).
+/// 上下文指针访问边界 (简化: 统一按 ±4096 上下文窗口, 按访问宽度复核上界).
 fn ctx_access_ok(insn_off: i16, size: usize) -> bool {
     let Ok(size_i32) = i32::try_from(size) else {
         return false;
     };
-    i32::from(insn_off) >= -4096
-        && i32::from(insn_off)
+    let off = i32::from(insn_off);
+    off >= -BPF_CTX_ACCESS_WINDOW
+        && off
             .checked_add(size_i32)
-            .is_some_and(|end| end <= 4096)
+            .is_some_and(|end| end <= BPF_CTX_ACCESS_WINDOW)
 }
 
 /// 栈指针的 ADD/SUB 立即数调整; 越界/寄存器运算返回 `None`.
@@ -329,7 +547,6 @@ fn verify_insn(
     prog: &BpfProg,
     pc: usize,
     insn: BpfInsn,
-    path_depth: &mut u32,
 ) -> Result<(), VerifyResult> {
     // 规则 2: 寄存器编号检查
     let dst = insn.dst() as usize;
@@ -356,7 +573,7 @@ fn verify_insn(
 
     // 跳转目标 / helper 调用 / 条件跳转操作数检查
     if class == opcode::JMP || class == opcode::JMP32 {
-        verify_jump(regs, prog, pc, insn, dst, src, path_depth)?;
+        verify_jump(regs, prog, pc, insn, dst, src)?;
     }
 
     // ALU 操作
@@ -380,7 +597,7 @@ fn verify_insn(
     Ok(())
 }
 
-/// 跳转类指令验证 (JA 目标/回边, CALL helper 契约, 条件跳转目标与操作数)
+/// 跳转类指令验证 (JA 目标, CALL helper 契约, 条件跳转目标与操作数, EXIT R0)
 fn verify_jump(
     regs: &mut [RegState; BPF_REG_NUM],
     prog: &BpfProg,
@@ -388,25 +605,30 @@ fn verify_jump(
     insn: BpfInsn,
     dst: usize,
     src: usize,
-    path_depth: &mut u32,
 ) -> Result<(), VerifyResult> {
     let op_low = insn.op & 0xf0;
     if op_low == opcode::JA {
         // 无条件跳转
         check_jump_target(prog, pc, insn, "jump out of bounds")?;
-        // 规则 4: 回边检测
-        count_backward_jump(pc, insn, path_depth)?;
     } else if op_low == opcode::CALL {
         // Helper 调用
         verify_helper_call(regs, pc, insn)?;
-    } else if op_low != opcode::EXIT {
+    } else if op_low == opcode::EXIT {
+        // EXIT 返回 R0 给调用方, 必须是已初始化标量; 指针返还会泄漏内核地址.
+        if regs[reg::R0].r#type != RegType::Scalar {
+            return Err(VerifyResult::Err(
+                alloc::format!(
+                    "EXIT requires initialized scalar R0 at pc={pc}, got {:?}",
+                    regs[reg::R0].r#type
+                )
+                .into_bytes(),
+            ));
+        }
+    } else {
         // 条件跳转
         check_jump_target(prog, pc, insn, "conditional jump OOB")?;
-        count_backward_jump(pc, insn, path_depth)?;
-    }
 
-    // 条件跳转: 检查操作数已初始化
-    if op_low != opcode::JA && op_low != opcode::CALL && op_low != opcode::EXIT {
+        // 条件跳转: 检查操作数已初始化
         if insn.op & opcode::X != 0 && regs[src].r#type == RegType::NotInit {
             return Err(VerifyResult::Err(
                 alloc::format!("use of uninitialized R{src} at pc={pc}").into_bytes(),
@@ -422,6 +644,28 @@ fn verify_jump(
     Ok(())
 }
 
+/// 计算并校验跳转目标落在程序范围内 (`label` 决定错误文案)
+fn jump_target(
+    prog: &BpfProg,
+    pc: usize,
+    insn: BpfInsn,
+    label: &str,
+) -> Result<usize, VerifyResult> {
+    let target = crate::functions::intcast::i64_from_usize(pc) + 1 + i64::from(insn.off);
+    if target < 0 {
+        return Err(VerifyResult::Err(
+            alloc::format!("{label} at pc={pc}: target={target}").into_bytes(),
+        ));
+    }
+    let target_usize = crate::functions::intcast::usize_from_i64(target);
+    if target_usize >= prog.insns.len() {
+        return Err(VerifyResult::Err(
+            alloc::format!("{label} at pc={pc}: target={target}").into_bytes(),
+        ));
+    }
+    Ok(target_usize)
+}
+
 /// 校验跳转目标落在程序范围内 (`label` 决定错误文案)
 fn check_jump_target(
     prog: &BpfProg,
@@ -429,13 +673,7 @@ fn check_jump_target(
     insn: BpfInsn,
     label: &str,
 ) -> Result<(), VerifyResult> {
-    let target = crate::functions::intcast::i64_from_usize(pc) + 1 + i64::from(insn.off);
-    if target < 0 || crate::functions::intcast::usize_from_i64(target) >= prog.insn_cnt as usize {
-        return Err(VerifyResult::Err(
-            alloc::format!("{label} at pc={pc}: target={target}").into_bytes(),
-        ));
-    }
-    Ok(())
+    jump_target(prog, pc, insn, label).map(|_| ())
 }
 
 /// 规则 4: 回边计数 (超过 `BPF_MAX_PATH_DEPTH` 即拒绝)
@@ -568,14 +806,14 @@ fn verify_alu(
 
     // B07-18 规则 13: ALU64 单点常量运算溢出检测.
     if class == opcode::ALU64 {
-        match alu_checked_range(
+        match alu_checked_const(
             op_low,
-            regs[dst].range,
-            regs[src].range,
+            regs[dst].constant(),
+            regs[src].constant(),
             src_is_reg,
             insn.imm,
         ) {
-            Ok(range) => regs[dst] = RegState::with_range(range),
+            Ok(value) => regs[dst] = RegState::with_const(value),
             Err(()) => {
                 return Err(VerifyResult::Err(
                     alloc::format!("ALU overflow at pc={pc}").into_bytes(),
@@ -589,23 +827,36 @@ fn verify_alu(
     Ok(())
 }
 
-/// LD 验证 (规则 9: context 偏移越界检查)
+/// LD 验证: 按 opcode 区分 `LD_IMM64` 常量加载与其他 LD 模式.
+///
+/// `LD_IMM64` (`LD|IMM|DW`) 的 `off` 是高 32 位立即数, 不是 ctx 偏移,
+/// 因此不得套用 ctx 偏移边界; 值与解释器 `exec_ld` 保持一致:
+/// `u64::from(imm as u32) | (u64::from(u32_from_i16(off)) << 32)`.
+///
+/// `LD_ABS`/`LD_IND` 报文读取语义在 BPF-4 实现, 当前验证器显式拒绝,
+/// 避免运行时静默返回 0 的不可见降级.
 fn verify_ld(
     regs: &mut [RegState; BPF_REG_NUM],
     pc: usize,
     insn: BpfInsn,
     dst: usize,
 ) -> Result<(), VerifyResult> {
-    // EBPF-4 规则 9: LD 加载 context 偏移越界检查
-    // 简化: 拒绝极端偏移 (off 超出 [-4096, 4096] 范围)
-    // 实际 BPF verifier 会基于 prog_type 校验 ctx 大小
-    if insn.off < -4096 || insn.off > 4096 {
+    let op = insn.op;
+    if op == (opcode::LD | opcode::IMM | opcode::DW) {
+        let low = u64::from(insn.imm.cast_unsigned());
+        let high = u64::from(crate::functions::intcast::u32_from_i16(insn.off)) << 32;
+        regs[dst] = RegState::const_value(low | high);
+        return Ok(());
+    }
+    let mode = op & 0xe0;
+    if mode == opcode::ABS || mode == opcode::IND {
         return Err(VerifyResult::Err(
-            alloc::format!("LD ctx offset out of range at pc={pc}: off={}", insn.off).into_bytes(),
+            alloc::format!("LD_ABS/LD_IND unsupported at pc={pc}: op={op:#04x}").into_bytes(),
         ));
     }
-    regs[dst] = RegState::scalar();
-    Ok(())
+    Err(VerifyResult::Err(
+        alloc::format!("unsupported LD opcode at pc={pc}: op={op:#04x}").into_bytes(),
+    ))
 }
 
 /// LDX 验证 (规则 10: 源必须是已知指针; 规则 14: 按访问宽度做栈/上下文边界).
@@ -663,7 +914,10 @@ fn verify_ldx(
     Ok(())
 }
 
-/// ST/STX 验证 (目标必须是可以写指针, 访问必须落在栈/上下文边界内).
+/// ST/STX 验证 (目标必须是可写指针, 访问必须落在栈边界内; ctx 只读).
+///
+/// B-14: `STX | ATOMIC` 当前解释器未实现原子语义, 验证器显式拒绝,
+/// 禁止静默退化为普通 store.
 fn verify_store(
     regs: &[RegState; BPF_REG_NUM],
     pc: usize,
@@ -672,6 +926,11 @@ fn verify_store(
     src: usize,
     class: u8,
 ) -> Result<(), VerifyResult> {
+    if class == opcode::STX && (insn.op & 0xe0) == opcode::ATOMIC {
+        return Err(VerifyResult::Err(
+            alloc::format!("STX ATOMIC unsupported at pc={pc}").into_bytes(),
+        ));
+    }
     if regs[dst].r#type == RegType::NotInit {
         return Err(VerifyResult::Err(
             alloc::format!("store to uninitialized R{dst} at pc={pc}").into_bytes(),
@@ -696,12 +955,9 @@ fn verify_store(
             }
         }
         RegType::CtxPtr => {
-            if !ctx_access_ok(insn.off, size) {
-                return Err(VerifyResult::Err(
-                    alloc::format!("ctx store out of range at pc={pc}: off={}", insn.off)
-                        .into_bytes(),
-                ));
-            }
+            return Err(VerifyResult::Err(
+                alloc::format!("ctx store is read-only at pc={pc}").into_bytes(),
+            ));
         }
         _ => {
             return Err(VerifyResult::Err(
@@ -1045,12 +1301,12 @@ mod tests {
         assert!(matches!(STANDARD_VERIFIER.verify(&prog), VerifyResult::Ok));
     }
 
-    // EBPF-4 规则 9: LD 上下文偏移越界检查
+    // EBPF-4 / B-12: ctx 偏移校验属于 LDX 访问, 按访问宽度复核上界.
     #[test]
     fn test_ebpf_4_ld_offset_oob_rejected() {
-        // LD off=10000 越界 (合法范围 [-4096, 4096])
+        // LDX DW [R1+4092] 越过 ctx 窗口上界 (4092 + 8 > 4096) → 拒绝
         let insns = vec![
-            make_insn(opcode::LD, 0, 0, 10000, 0),
+            make_insn(opcode::LDX | opcode::DW, 0, 1, 4092, 0),
             make_insn(opcode::JMP | opcode::EXIT, 0, 0, 0, 0),
         ];
         let prog = make_prog(insns);
@@ -1058,12 +1314,11 @@ mod tests {
         assert!(matches!(result, VerifyResult::Err(_)));
     }
 
-    /// 边界: LD 偏移在合法范围 [-4096, 4096] 内应被接受
+    /// 边界: LDX DW [R1+4088] 恰好落在 ctx 窗口上界 (4088 + 8 = 4096) → 接受
     #[test]
     fn test_ebpf_4_ld_offset_boundary_ok() {
-        // LD off=4096 (边界值, 合法)
         let insns = vec![
-            make_insn(opcode::LD, 0, 0, 4096, 0),
+            make_insn(opcode::LDX | opcode::DW, 0, 1, 4088, 0),
             make_insn(opcode::JMP | opcode::EXIT, 0, 0, 0, 0),
         ];
         let prog = make_prog(insns);
@@ -1406,6 +1661,185 @@ mod tests {
         // R10 不能被 ALU 改写 (原规则只拦 ST/STX).
         let insns = vec![
             make_insn(opcode::ALU64 | opcode::ADD, 10, 0, 0, -8),
+            make_insn(opcode::JMP | opcode::EXIT, 0, 0, 0, 0),
+        ];
+        let prog = make_prog(insns);
+        assert!(matches!(
+            STANDARD_VERIFIER.verify(&prog),
+            VerifyResult::Err(_)
+        ));
+    }
+
+    // ====== BPF-3: CFG 状态合流 / LD_IMM64 / ATOMIC ======
+
+    #[test]
+    fn test_bpf3_branch_uninitialized_join_rejected() {
+        // 仅一条分支路径初始化 R2; 合流到 pc3 必须退化为 NotInit 并拒绝使用.
+        let insns = vec![
+            make_insn(opcode::ALU64 | opcode::MOV, 0, 0, 0, 0), // pc0: R0 = 0
+            make_insn(opcode::JMP | opcode::JEQ, 0, 0, 1, 0),   // pc1: target=pc3
+            make_insn(opcode::ALU64 | opcode::MOV, 2, 0, 0, 7), // pc2: 仅此路 R2 = 7
+            make_insn(opcode::ALU64 | opcode::ADD, 2, 0, 0, 1), // pc3: 合流后 R2 未初始化
+            make_insn(opcode::JMP | opcode::EXIT, 0, 0, 0, 0),
+        ];
+        let prog = make_prog(insns);
+        assert!(matches!(
+            STANDARD_VERIFIER.verify(&prog),
+            VerifyResult::Err(_)
+        ));
+    }
+
+    #[test]
+    fn test_bpf3_branch_defined_both_paths_accepted() {
+        // 两条分支路径都定义 R2=1, 合流保留同一常量, 程序通过.
+        let insns = vec![
+            make_insn(opcode::ALU64 | opcode::MOV, 0, 0, 0, 0),
+            make_insn(opcode::ALU64 | opcode::MOV, 2, 0, 0, 1),
+            make_insn(opcode::JMP | opcode::JEQ, 0, 0, 1, 0), // target=pc4
+            make_insn(opcode::ALU64 | opcode::MOV, 2, 0, 0, 1),
+            make_insn(opcode::ALU64 | opcode::ADD, 2, 0, 0, 1),
+            make_insn(opcode::JMP | opcode::EXIT, 0, 0, 0, 0),
+        ];
+        let prog = make_prog(insns);
+        assert!(matches!(STANDARD_VERIFIER.verify(&prog), VerifyResult::Ok));
+    }
+
+    #[test]
+    fn test_bpf3_branch_pointer_provenance_join_rejected() {
+        // 一路 R2=StackPtr(-8), 另一路 R2=CtxPtr; 合流后 provenance 冲突,
+        // 退化为 NotInit, LDX 必须拒绝.
+        let insns = vec![
+            make_insn(opcode::ALU64 | opcode::MOV, 0, 0, 0, 0),
+            make_insn(opcode::JMP | opcode::JEQ, 0, 0, 3, 0), // target=pc5
+            make_insn(opcode::ALU64 | opcode::MOV | opcode::X, 2, 10, 0, 0),
+            make_insn(opcode::ALU64 | opcode::ADD, 2, 0, 0, -8),
+            make_insn(opcode::JMP | opcode::JA, 0, 0, 1, 0), // target=pc6
+            make_insn(opcode::ALU64 | opcode::MOV | opcode::X, 2, 1, 0, 0),
+            make_insn(opcode::LDX | opcode::DW, 3, 2, 0, 0),
+            make_insn(opcode::JMP | opcode::EXIT, 0, 0, 0, 0),
+        ];
+        let prog = make_prog(insns);
+        assert!(matches!(
+            STANDARD_VERIFIER.verify(&prog),
+            VerifyResult::Err(_)
+        ));
+    }
+
+    #[test]
+    fn test_bpf3_branch_same_stack_pointer_accepted() {
+        // 两路都把 R2 调整为 StackPtr(-8), 合流保留栈指针, LDX 合法.
+        let insns = vec![
+            make_insn(opcode::ALU64 | opcode::MOV, 0, 0, 0, 0),
+            make_insn(opcode::JMP | opcode::JEQ, 0, 0, 3, 0), // target=pc5
+            make_insn(opcode::ALU64 | opcode::MOV | opcode::X, 2, 10, 0, 0),
+            make_insn(opcode::ALU64 | opcode::ADD, 2, 0, 0, -8),
+            make_insn(opcode::JMP | opcode::JA, 0, 0, 2, 0), // target=pc7
+            make_insn(opcode::ALU64 | opcode::MOV | opcode::X, 2, 10, 0, 0),
+            make_insn(opcode::ALU64 | opcode::ADD, 2, 0, 0, -8),
+            make_insn(opcode::LDX | opcode::DW, 3, 2, 0, 0),
+            make_insn(opcode::JMP | opcode::EXIT, 0, 0, 0, 0),
+        ];
+        let prog = make_prog(insns);
+        assert!(matches!(STANDARD_VERIFIER.verify(&prog), VerifyResult::Ok));
+    }
+
+    #[test]
+    fn test_bpf3_analysis_work_budget_rejected() {
+        let insns = vec![
+            make_insn(opcode::ALU64 | opcode::MOV, 0, 0, 0, 0),
+            make_insn(opcode::JMP | opcode::JEQ, 0, 0, 1, 0),
+            make_insn(opcode::ALU64 | opcode::MOV, 2, 0, 0, 0),
+            make_insn(opcode::ALU64 | opcode::MOV, 0, 0, 0, 0),
+            make_insn(opcode::JMP | opcode::EXIT, 0, 0, 0, 0),
+        ];
+        let prog = make_prog(insns);
+        assert!(matches!(STANDARD_VERIFIER.verify(&prog), VerifyResult::Ok));
+        assert!(matches!(verify_cfg(&prog, 1), VerifyResult::Err(_)));
+    }
+
+    #[test]
+    fn test_bpf3_exit_requires_scalar_r0() {
+        // 单 EXIT: R0 未初始化 → 拒绝
+        let prog = make_prog(vec![make_insn(opcode::JMP | opcode::EXIT, 0, 0, 0, 0)]);
+        assert!(matches!(
+            STANDARD_VERIFIER.verify(&prog),
+            VerifyResult::Err(_)
+        ));
+        // R0 指向 ctx → 拒绝 (不得把内核指针当返回值)
+        let prog = make_prog(vec![
+            make_insn(opcode::ALU64 | opcode::MOV | opcode::X, 0, 1, 0, 0),
+            make_insn(opcode::JMP | opcode::EXIT, 0, 0, 0, 0),
+        ]);
+        assert!(matches!(
+            STANDARD_VERIFIER.verify(&prog),
+            VerifyResult::Err(_)
+        ));
+    }
+
+    #[test]
+    fn test_bpf3_ld_imm64_high_constant_accepted() {
+        // off 是高 32 位立即数: 0x2000 不是 ctx 偏移, 应作为常量加载成功.
+        let insns = vec![
+            make_insn(opcode::LD | opcode::IMM | opcode::DW, 0, 0, 0x2000, 0x1234),
+            make_insn(opcode::JMP | opcode::EXIT, 0, 0, 0, 0),
+        ];
+        let prog = make_prog(insns);
+        assert!(matches!(STANDARD_VERIFIER.verify(&prog), VerifyResult::Ok));
+    }
+
+    #[test]
+    fn test_bpf3_ld_imm64_constant_value_modeled() {
+        // off=-1, imm=-1 组装出 u64::MAX; 再 +1 必须触发常量溢出拒绝.
+        let insns = vec![
+            make_insn(opcode::LD | opcode::IMM | opcode::DW, 0, 0, -1, -1),
+            make_insn(opcode::ALU64 | opcode::ADD, 0, 0, 0, 1),
+            make_insn(opcode::JMP | opcode::EXIT, 0, 0, 0, 0),
+        ];
+        let prog = make_prog(insns);
+        assert!(matches!(
+            STANDARD_VERIFIER.verify(&prog),
+            VerifyResult::Err(_)
+        ));
+    }
+
+    #[test]
+    fn test_bpf3_ld_abs_ind_and_unknown_ld_rejected() {
+        for bad_op in [
+            opcode::LD | opcode::ABS | opcode::W,
+            opcode::LD | opcode::IND | opcode::W,
+            opcode::LD,
+        ] {
+            let insns = vec![
+                make_insn(bad_op, 0, 0, 0, 0),
+                make_insn(opcode::JMP | opcode::EXIT, 0, 0, 0, 0),
+            ];
+            let prog = make_prog(insns);
+            assert!(
+                matches!(STANDARD_VERIFIER.verify(&prog), VerifyResult::Err(_)),
+                "op={bad_op:#04x} 必须被拒绝"
+            );
+        }
+    }
+
+    #[test]
+    fn test_bpf3_ctx_store_read_only_rejected() {
+        let insns = vec![
+            make_insn(opcode::ALU64 | opcode::MOV, 0, 0, 0, 0),
+            make_insn(opcode::STX, 1, 0, 0, 0),
+            make_insn(opcode::JMP | opcode::EXIT, 0, 0, 0, 0),
+        ];
+        let prog = make_prog(insns);
+        assert!(matches!(
+            STANDARD_VERIFIER.verify(&prog),
+            VerifyResult::Err(_)
+        ));
+    }
+
+    #[test]
+    fn test_bpf3_stx_atomic_rejected() {
+        let insns = vec![
+            make_insn(opcode::ALU64 | opcode::MOV, 0, 0, 0, 0),
+            make_insn(opcode::STX | opcode::ATOMIC | opcode::DW, 10, 0, -8, 0),
             make_insn(opcode::JMP | opcode::EXIT, 0, 0, 0, 0),
         ];
         let prog = make_prog(insns);

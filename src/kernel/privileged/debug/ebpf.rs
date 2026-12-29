@@ -1073,6 +1073,11 @@ impl BpfInterpreter {
     }
 
     fn exec_st(insn: &BpfInsn, regs: &mut [u64; BPF_REG_NUM]) {
+        // B-14 纵深防线: 验证器已拒绝 STX ATOMIC; 若未经验证直接执行, 也不得
+        // 静默退化为普通 store.
+        if insn.class() == opcode::STX && (insn.op & 0xe0) == opcode::ATOMIC {
+            return;
+        }
         let dst = insn.dst() as usize;
         let addr = regs[dst].wrapping_add(i64::from(insn.off).cast_unsigned());
 

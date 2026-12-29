@@ -37,7 +37,8 @@
 - **BPF-3 验证器完整化**
   - 描述：验证器从单路径线性遍历升级为控制流图（CFG）工作队列与状态合并，拒绝未初始化寄存器在合流点使用；修复 `LD_IMM64` 与 ctx 偏移校验混用；不再静默接受 `STX ATOMIC` 退化。
   - 方案：覆盖 B-10、B-12、B-14；对每条可达边传播 `RegState`，合流取保守交集；`LD_IMM64` 作为常量加载不做 ctx 偏移校验；`LD_ABS/LD_IND` 与 ctx 访问分路径校验；`STX ATOMIC` 要么实现原子语义，要么验证器明确拒绝，禁止静默降级。
-  - 状态：[]
+  - 状态：[X]
+  - 详情：实现见 `src/kernel/functions/debug/ebpf_verifier.rs` 与 `src/kernel/privileged/debug/ebpf.rs`。① CFG：直线程序保留零状态表快路径，含跳转/提前 EXIT 程序走工作队列；`states` 仅按指令数分配并 `try_reserve_exact`，合流 `merge_reg` 取保守交集（`NotInit` 优先、不同指针类型/栈偏移归零、标量仅同值常量保留），工作项预算 `BPF_MAX_VERIFY_WORK_ITEMS = BPF_MAX_INSNS * 16`；EXIT 强制 R0 为已初始化标量，新增 `insn_cnt == insns.len()` 一致性检查。② B-12：`LD_IMM64` 按 `imm | (u32_from_i16(off) << 32)` 建模为 64 位常量且不做 ctx 检查；`LD_ABS/LD_IND` 在 BPF-4 前显式拒绝，未知 LD 操作码拒绝；ctx 读取按访问宽度复核窗口，ctx 写入拒绝（`BpfCtx::data` 只读）。③ B-14：验证器拒绝所有 `STX | ATOMIC`，解释器 `exec_st` 增加同判据纵深防线，不做普通 store。④ 测试：`ebpf_verifier.rs` 内联单测 50 例（新增 branch-uninit、双路常量/指针 provenance、同栈偏移合流、工作预算超限、EXIT R0、LD_IMM64 高位/常量溢出、LD_ABS/IND/未知 LD、ctx 只读、ATOMIC 拒绝等 11 例）；`host-tests/tests/bpf_uapi_abi_test.rs` 增至 9 例，新增 `BPF_PROG_LOAD` 端到端高位 LD_IMM64 成功、branch-uninit/LD_ABS/ATOMIC 拒绝。决策记录见 `DECISION-BPF-03`。
 - **BPF-4 运行时预算与解释器语义**
   - 描述：解释器增加指令预算与超限错误，防止单回边无限循环占满 CPU；补齐最小 packet 读取语义；helper 返回语义与时间单位按真实内核语义修正。
   - 方案：覆盖 B-11、B-13、B-15（基础部分）；运行时每条程序执行路径累计指令数超过 `BPF_MAX_EXEC_INSNS` 即终止并返回错误；`LD_ABS/IND` 按 `ctx.data` 有界读取，越界返回 0 或错误；`KTIME_GET_NS` 做频率换算，`TRACE_PRINTK` 明确是 ftrace 标记还是格式化实现；helper 签名与调用规则进验证器。
@@ -114,7 +115,8 @@
 - **BPF-3：验证器完整性（B-10、B-12、B-14）**
   - 描述：CFG 工作队列 + 状态合流；修正 `LD_IMM64`/ctx 校验；`STX ATOMIC` 明确实现或拒绝；补 branch-uninit、指针 provenance、64 位常量、原子负测试。
   - 方案：在 `ebpf_verifier.rs` 扩展 `RegState` 传播与合流规则，限制路径/指令分析资源；运行时仍保留纵深边界校验；测试覆盖每条新拒绝路径。
-  - 状态：[]
+  - 状态：[X]
+  - 详情：CFG/合流与资源预算、`LD_IMM64` 高位常量建模、`LD_ABS/LD_IND` 过渡期拒绝、`STX ATOMIC` 验证器拒绝 + 解释器纵深不降级、ctx 只读、EXIT R0 标量校验均已落地；单测 `ebpf_verifier.rs` 50 例 + `bpf_uapi_abi_test.rs` 9 例。
 - **BPF-4：运行时预算与解释器（B-11、B-13、B-15 基础）**
   - 描述：解释器加 fuel/指令预算；`LD_ABS/LD_IND` 做有界 packet 读取；helper 时间/返回语义修正并补按类型签名。
   - 方案：`BpfInterpreter::run` 累计指令计数，超限返回错误；`BpfCtx` 提供 packet 数据/长度边界；`KTIME_GET_NS` 使用纳秒时钟换算；`TRACE_PRINTK` 明确返回与日志语义；补长循环、越界包读、helper 指针边界测试。
@@ -145,6 +147,10 @@
 - **DECISION-BPF-02：BPF 权限门采用专用 `SYSTEM_CAP_BPF` 与集中配额**
   - 描述：BPF 权限不复用 `CAP_SYS_ADMIN`、不以 UID/root 代替，采用 SYSTEM 域 bit11 `SYSTEM_CAP_BPF`；无此位统一 `EPERM`，bootstrap PWM 0 恒有。配额采用固定保守常量（key 512 B / value 4096 B / entries 65536 / 单 map 4 MiB 估算预算），不对架构做动态浮动；越界 `EINVAL`，预算或分配失败 `ENOMEM`。
   - 方案：实现落在 `src/kernel/privileged/sgeg/capability.rs`、`src/kernel/privileged/debug/ebpf.rs`、`src/kernel/functions/debug/ebpf.rs`；验收锁见 `host-tests/tests/bpf_uapi_abi_test.rs` 的权限门与配额用例；后续 BPF-5 Per-CPU map 复用同一配额入口。
+  - 状态：[X]
+- **DECISION-BPF-03：BPF-3 过渡期 fail-closed 边界（`STX ATOMIC` 与 `LD_ABS/LD_IND`）**
+  - 描述：解释器尚未实现原子操作与 packet 读取，BPF-3 在验证器统一拒绝 `STX | ATOMIC` 与 `LD_ABS/LD_IND`，并拒绝未知 LD 操作码；`STX ATOMIC` 同时在解释器 `exec_st` 保留纵深拒绝，不静默退化为普通 store。ctx 写入同样在验证器拒绝（上下文数据只读）。待 BPF-4 补齐有界 packet 读取与预算语义后再放开 `LD_ABS/LD_IND`；原子语义若后续需要，需单独设计并补原子性测试。
+  - 方案：判定集中在 `src/kernel/functions/debug/ebpf_verifier.rs` 的 `verify_ld`/`verify_store`，解释器防线在 `src/kernel/privileged/debug/ebpf.rs` 的 `exec_st`；回归锁覆盖验证器拒绝与 `BPF_PROG_LOAD` 端到端 `EINVAL`，高位 `LD_IMM64` 正例保持可加载。
   - 状态：[X]
 
 ### 验收门槛

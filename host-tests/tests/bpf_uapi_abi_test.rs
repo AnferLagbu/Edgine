@@ -516,3 +516,49 @@ fn map_create_enforces_parameter_and_memory_quotas() {
         Ok(0)
     );
 }
+
+#[test]
+fn prog_load_verifier_cfg_ld64_and_atomic_contracts() {
+    let _guard = GLOBAL.lock().expect("全局测试锁");
+    init_bpf_once();
+    let _proc = TestProc::new("bpf-verifier-bpf3");
+    let license = b"GPL\0";
+
+    // B-12: LD_IMM64 的高 32 位立即数不是 ctx 偏移, 必须加载成功.
+    let ld64 = vec![
+        BpfInsn::new(opcode::LD | opcode::IMM | opcode::DW, 0, 0, 0x2000, 0x1234),
+        BpfInsn::new(opcode::JMP | opcode::EXIT, 0, 0, 0, 0),
+    ];
+    let ld64_attr = prog_load_attr(abi::BPF_PROG_TYPE_SOCKET_FILTER, &ld64, license);
+    let fd = syscall(abi::BPF_PROG_LOAD, &ld64_attr);
+    assert!((3..=64).contains(&fd), "高位 LD_IMM64 应通过验证, got {fd}");
+    assert_eq!(close_syscall(i32::try_from(fd).expect("ld64 fd")), Ok(0));
+
+    // B-10: 仅一路初始化 R2, 合流后使用必须被 CFG 验证器拒绝.
+    let branch_uninit = vec![
+        BpfInsn::new(opcode::ALU64 | opcode::MOV, 0, 0, 0, 0),
+        BpfInsn::new(opcode::JMP | opcode::JEQ, 0, 0, 1, 0),
+        BpfInsn::new(opcode::ALU64 | opcode::MOV, 2, 0, 0, 7),
+        BpfInsn::new(opcode::ALU64 | opcode::ADD, 2, 0, 0, 1),
+        BpfInsn::new(opcode::JMP | opcode::EXIT, 0, 0, 0, 0),
+    ];
+    let branch_attr = prog_load_attr(abi::BPF_PROG_TYPE_SOCKET_FILTER, &branch_uninit, license);
+    assert_eq!(syscall(abi::BPF_PROG_LOAD, &branch_attr), -22);
+
+    // B-14: STX ATOMIC 不得静默降级为普通 store.
+    let atomic = vec![
+        BpfInsn::new(opcode::ALU64 | opcode::MOV, 0, 0, 0, 0),
+        BpfInsn::new(opcode::STX | opcode::ATOMIC | opcode::DW, 10, 0, -8, 0),
+        BpfInsn::new(opcode::JMP | opcode::EXIT, 0, 0, 0, 0),
+    ];
+    let atomic_attr = prog_load_attr(abi::BPF_PROG_TYPE_SOCKET_FILTER, &atomic, license);
+    assert_eq!(syscall(abi::BPF_PROG_LOAD, &atomic_attr), -22);
+
+    // B-13 过渡边界: BPF-4 实现前 LD_ABS 必须显式拒绝, 不可静默返回 0.
+    let ld_abs = vec![
+        BpfInsn::new(opcode::LD | opcode::ABS | opcode::W, 0, 0, 0, 0),
+        BpfInsn::new(opcode::JMP | opcode::EXIT, 0, 0, 0, 0),
+    ];
+    let ld_abs_attr = prog_load_attr(abi::BPF_PROG_TYPE_SOCKET_FILTER, &ld_abs, license);
+    assert_eq!(syscall(abi::BPF_PROG_LOAD, &ld_abs_attr), -22);
+}
