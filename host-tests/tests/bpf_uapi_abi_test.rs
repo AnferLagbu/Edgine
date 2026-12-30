@@ -152,6 +152,29 @@ fn prog_load_attr(prog_type: u32, insns: &[BpfInsn], license: &[u8]) -> [u8; 64]
     attr
 }
 
+fn prog_load_attr_logged(
+    prog_type: u32,
+    insns: &[BpfInsn],
+    license: &[u8],
+    log_level: u32,
+    log_size: u32,
+    log_buf: u64,
+) -> [u8; 64] {
+    let mut attr = prog_load_attr(prog_type, insns, license);
+    put_u32(&mut attr, abi::BPF_PROG_LOAD_LOG_LEVEL, log_level);
+    put_u32(&mut attr, abi::BPF_PROG_LOAD_LOG_SIZE, log_size);
+    put_u64(&mut attr, abi::BPF_PROG_LOAD_LOG_BUF, log_buf);
+    attr
+}
+
+fn log_cstr(buf: &[u8]) -> &[u8] {
+    let end = buf
+        .iter()
+        .position(|&b| b == 0)
+        .expect("verifier log 需 NUL 结尾");
+    &buf[..end]
+}
+
 fn info_attr(fd: u32, info_len: u32, info_ptr: u64) -> [u8; 16] {
     let mut attr = [0u8; 16];
     put_u32(&mut attr, abi::BPF_OBJ_GET_INFO_BPF_FD, fd);
@@ -1200,4 +1223,131 @@ fn socket_file_attaches_filters_and_filters_packets() {
     file.detach_bpf();
     assert!(!file.has_bpf_filter());
     assert_eq!(file.apply_bpf_filter(&packet), Ok(Some(packet.len())));
+}
+
+#[test]
+fn prog_load_writes_verifier_log_on_failure_and_success() {
+    let _guard = GLOBAL.lock().expect("全局测试锁");
+    init_bpf_once();
+    let _proc = TestProc::new("bpf-prog-log");
+    let license = b"GPL\0";
+
+    // 验证失败：错误文案完整写入 log_buf，NUL 结尾且不越界覆盖哨兵字节.
+    let bad = vec![BpfInsn::new(opcode::ALU64 | opcode::MOV, 0, 0, 0, 0)];
+    let fail_log = [0xAAu8; 128];
+    let fail_attr = prog_load_attr_logged(
+        abi::BPF_PROG_TYPE_SOCKET_FILTER,
+        &bad,
+        license,
+        abi::BPF_LOG_LEVEL1,
+        128,
+        ptr_u64(fail_log.as_ptr()),
+    );
+    assert_eq!(syscall(abi::BPF_PROG_LOAD, &fail_attr), -22);
+    let fail_msg = log_cstr(&fail_log);
+    assert_eq!(fail_msg, b"program must end with EXIT");
+    assert!(fail_log[fail_msg.len() + 1..].iter().all(|&b| b == 0xAA));
+
+    // 日志缓冲不足：截断到 size-1 字节并保证末字节 NUL，其余哨兵不变.
+    let short_log = [0xAAu8; 16];
+    let short_attr = prog_load_attr_logged(
+        abi::BPF_PROG_TYPE_SOCKET_FILTER,
+        &bad,
+        license,
+        abi::BPF_LOG_LEVEL1,
+        8,
+        ptr_u64(short_log.as_ptr()),
+    );
+    assert_eq!(syscall(abi::BPF_PROG_LOAD, &short_attr), -22);
+    assert_eq!(&short_log[..7], b"program");
+    assert_eq!(short_log[7], 0);
+    assert!(short_log[8..].iter().all(|&b| b == 0xAA));
+
+    // 验证成功：写入确定性摘要日志并返回可用 fd.
+    let good = valid_insns();
+    let ok_log = [0u8; 64];
+    let ok_attr = prog_load_attr_logged(
+        abi::BPF_PROG_TYPE_SOCKET_FILTER,
+        &good,
+        license,
+        abi::BPF_LOG_LEVEL1,
+        64,
+        ptr_u64(ok_log.as_ptr()),
+    );
+    let fd = syscall(abi::BPF_PROG_LOAD, &ok_attr);
+    assert!((3..=64).contains(&fd), "PROG_LOAD 应返回 fd, got {fd}");
+    assert_eq!(log_cstr(&ok_log), b"verified: insns=2\n");
+    assert_eq!(close_syscall(i32::try_from(fd).expect("prog fd")), Ok(0));
+
+    // 非法用户日志指针必须 EFAULT，不得安装 fd 或静默吞掉日志写入失败.
+    let bad_ptr_attr = prog_load_attr_logged(
+        abi::BPF_PROG_TYPE_SOCKET_FILTER,
+        &good,
+        license,
+        abi::BPF_LOG_LEVEL1,
+        64,
+        0xffff_ffff_ffff_ffffu64,
+    );
+    assert_eq!(syscall(abi::BPF_PROG_LOAD, &bad_ptr_attr), -14);
+}
+
+#[test]
+fn prog_load_log_request_fail_closed_contracts() {
+    let _guard = GLOBAL.lock().expect("全局测试锁");
+    init_bpf_once();
+    let _proc = TestProc::new("bpf-prog-log-errors");
+    let insns = valid_insns();
+    let license = b"GPL\0";
+    let log = [0u8; 64];
+    let log_ptr = ptr_u64(log.as_ptr());
+
+    // 未实现的 Linux 日志级别/标志位显式 EOPNOTSUPP.
+    for level in [
+        abi::BPF_LOG_LEVEL2,
+        abi::BPF_LOG_STATS,
+        abi::BPF_LOG_FIXED,
+        abi::BPF_LOG_LEVEL1 | abi::BPF_LOG_FIXED,
+    ] {
+        let attr = prog_load_attr_logged(
+            abi::BPF_PROG_TYPE_SOCKET_FILTER,
+            &insns,
+            license,
+            level,
+            u32::try_from(log.len()).expect("log len"),
+            log_ptr,
+        );
+        assert_eq!(syscall(abi::BPF_PROG_LOAD, &attr), -95, "level={level}");
+    }
+
+    // log_level=0 却带日志缓冲字段、level1 缺 log_size/log_buf、未知位均 EINVAL.
+    let inconsistent = prog_load_attr_logged(
+        abi::BPF_PROG_TYPE_SOCKET_FILTER,
+        &insns,
+        license,
+        0,
+        64,
+        log_ptr,
+    );
+    assert_eq!(syscall(abi::BPF_PROG_LOAD, &inconsistent), -22);
+    let missing_size = prog_load_attr_logged(
+        abi::BPF_PROG_TYPE_SOCKET_FILTER,
+        &insns,
+        license,
+        1,
+        0,
+        log_ptr,
+    );
+    assert_eq!(syscall(abi::BPF_PROG_LOAD, &missing_size), -22);
+    let missing_buf =
+        prog_load_attr_logged(abi::BPF_PROG_TYPE_SOCKET_FILTER, &insns, license, 1, 64, 0);
+    assert_eq!(syscall(abi::BPF_PROG_LOAD, &missing_buf), -22);
+    let unknown_bit = prog_load_attr_logged(
+        abi::BPF_PROG_TYPE_SOCKET_FILTER,
+        &insns,
+        license,
+        0x10,
+        64,
+        log_ptr,
+    );
+    assert_eq!(syscall(abi::BPF_PROG_LOAD, &unknown_bit), -22);
 }

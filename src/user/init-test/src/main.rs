@@ -76,6 +76,7 @@ static EGDF_IRQ_HITS: AtomicU32 = AtomicU32::new(0);
 
 #[cfg(target_arch = "x86_64")]
 mod bench;
+mod bpf_probe;
 
 /// KPTI-09 探针目标: 内核镜像基址的**高半区(高别名)映射**。
 ///
@@ -175,6 +176,8 @@ pub extern "C" fn _start() -> ! {
     probe_if_selftest!(selftest, gfx4_shm_probe(file_present(b"/opt/edgine-test/share/gfx-shm\0")););
     // GFX-5 最小 UAPI 探针: 独立测试二进制 gfx-probe (DRM 薄封装 + 输入/VT/owner/panic).
     probe_if_selftest!(selftest, gfx_uapi_probe(file_present(b"/opt/edgine-test/share/gfx-uapi\0")););
+    // BPF-7 全链路探针: map 创建/更新/查询、验证失败日志、带日志加载、执行与 fd 回收.
+    probe_if_selftest!(selftest, bpf_probe::run(file_present(b"/opt/edgine-test/share/bpf-probe\0")););
     // IPC 机制探针: 覆盖 `kernel_init` 的 `ipc_init()` 接线 (未接线时首次
     // `pipe()` 会按 0..IPC_MAX_PIPES 索引空 Vec 而越界 panic). 须在 fork 前
     // 同步完成, 避免与 echo 子进程的 fd 分配交错.

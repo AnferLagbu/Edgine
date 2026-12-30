@@ -2065,6 +2065,29 @@ impl BpfInterpreter {
 // BPF 子系统
 // ============================================================================
 
+/// 程序加载失败结果：负 errno + 验证器拒绝时产生的日志文案.
+///
+/// 机制层只负责把验证器策略输出原样带回 functions 层；是否/如何写入用户
+/// 缓冲区由 functions 层按 `BPF_PROG_LOAD` 的日志请求决定.
+#[derive(Debug)]
+pub struct BpfLoadError {
+    /// 负 errno（与系统调用返回约定一致）.
+    pub errno: i64,
+    /// 验证器拒绝时的面向用户文案；未注册验证器或分配失败时为空.
+    pub verifier_log: Vec<u8>,
+}
+
+impl BpfLoadError {
+    /// 构造不带验证器日志的加载失败结果.
+    #[must_use]
+    fn without_log(errno: i64) -> Self {
+        Self {
+            errno,
+            verifier_log: Vec::new(),
+        }
+    }
+}
+
 /// BPF 子系统 — 验证器注入与对象创建机制
 ///
 /// Linux UAPI 路线下，对象生命周期由进程 fd 表与 `OpenFile` 持有；本子系统
@@ -2187,7 +2210,7 @@ impl BpfSubsystem {
         maps: &[BpfMapMeta],
     ) -> Result<Arc<BpfProg>, i64> {
         let prog = BpfProg::new_with_meta(prog_type, insns, license, name);
-        self.verify_loaded_prog(prog, maps)
+        self.verify_loaded_prog(prog, maps).map_err(|err| err.errno)
     }
 
     /// 带加载期 map 引用表加载并验证程序；验证通过后程序永久钉住这些 map.
@@ -2198,7 +2221,9 @@ impl BpfSubsystem {
     ///
     /// # Errors
     ///
-    /// 同 [`BpfSubsystem::prog_load`]；元数据快照分配失败返回 `-ENOMEM`.
+    /// 同 [`BpfSubsystem::prog_load`]；元数据快照分配失败返回 `-ENOMEM`。错误
+    /// 结果携带 [`BpfLoadError`]，其中 `verifier_log` 保留验证器拒绝文案供
+    /// 调用方按 `BPF_PROG_LOAD` 日志请求回写用户缓冲区.
     pub fn prog_load_with_map_table(
         &self,
         prog_type: BpfProgType,
@@ -2206,10 +2231,10 @@ impl BpfSubsystem {
         license: Vec<u8>,
         name: [u8; 16],
         map_table: BTreeMap<u32, Arc<BpfMap>>,
-    ) -> Result<Arc<BpfProg>, i64> {
+    ) -> Result<Arc<BpfProg>, BpfLoadError> {
         let mut metas = Vec::new();
         if metas.try_reserve_exact(map_table.len()).is_err() {
-            return Err(-(12i64));
+            return Err(BpfLoadError::without_log(-(12i64)));
         }
         for (fd, map) in &map_table {
             metas.push(map.meta_with_fd(*fd));
@@ -2240,7 +2265,11 @@ impl BpfSubsystem {
     }
 
     /// 将已构造程序交给已注册验证器校验并封口.
-    fn verify_loaded_prog(&self, prog: BpfProg, maps: &[BpfMapMeta]) -> Result<Arc<BpfProg>, i64> {
+    fn verify_loaded_prog(
+        &self,
+        prog: BpfProg,
+        maps: &[BpfMapMeta],
+    ) -> Result<Arc<BpfProg>, BpfLoadError> {
         let verifier_slot = self.verifier.lock();
         let Some(verifier) = *verifier_slot else {
             drop(verifier_slot);
@@ -2248,7 +2277,7 @@ impl BpfSubsystem {
                 klog_ffi_warn,
                 "[BPF] no verifier registered, rejecting all programs"
             );
-            return Err(-(1i64)); // EPERM
+            return Err(BpfLoadError::without_log(-(1i64))); // EPERM
         };
         let result = verifier.verify_with_maps(&prog, maps);
         drop(verifier_slot);
@@ -2263,7 +2292,10 @@ impl BpfSubsystem {
                     "[BPF] verifier rejected: {}",
                     core::str::from_utf8(&msg).unwrap_or("???")
                 );
-                Err(-(22i64)) // EINVAL
+                Err(BpfLoadError {
+                    errno: -(22i64), // EINVAL
+                    verifier_log: msg,
+                })
             }
         }
     }

@@ -203,6 +203,9 @@ ARCHIVE_LAYOUT: tuple[tuple[str, str, str], ...] = (
     ("opt/edgine-test/share/gfx-uapi", "file", "gfx-uapi.flag"),
     ("opt/edgine-test/share/gfx-panic", "file", "gfx-panic.flag"),
     ("opt/edgine-test/bin/gfx-probe", "file", "gfx-probe.bin"),
+    # BPF-7: 用户态 BPF 全链路探针标记。只由 scripts/qemu_bpf_probe_test.sh
+    # 在重打 cpio 前创建；普通启动缺失即跳过.
+    ("opt/edgine-test/share/bpf-probe", "file", "bpf-probe.flag"),
     ("bin/eash", "file", "eash.bin"),
     ("opt/edgine-test/bin/proctest", "file", "proctest.bin"),
     ("opt/edgine-test/bin/exectest", "file", "exectest.bin"),

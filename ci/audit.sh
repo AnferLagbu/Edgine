@@ -1222,6 +1222,23 @@ if [ "$MODE" = "full" ]; then
             err "QEMU 双架构 GFX-5 UAPI 探针链路失败 (exit=$GFX5_RC, 全量输出见 $GFX5_EVIDENCE)"
         fi
 
+        # BPF-7 探针腿: 双架构 QEMU 跑 init-test 内置 BPF 全链路探针
+        # (map 创建/更新/查询、失败 verifier 日志、带日志成功加载、OBJ_GET_INFO、
+        # PROG_TEST_RUN 执行、关闭 fd 后 -EBADF 与资源回收).
+        BPF7_EVIDENCE="$EVIDENCE_DIR/audit_qemu_bpf_probe.log"
+        set +e
+        BPF7_OUT=$("$PROJECT_ROOT/scripts/qemu_bpf_probe_test.sh" all 2>&1)
+        BPF7_RC=$?
+        set -e
+        printf '%s\n' "$BPF7_OUT" > "$BPF7_EVIDENCE"
+        printf '%s\n' "$BPF7_OUT" | tail -6
+        printf '   全量输出: %s\n' "$BPF7_EVIDENCE"
+        if [ "$BPF7_RC" -eq 0 ]; then
+            ok "QEMU 双架构 BPF-7 verifier log + 创建/加载/执行/关闭回收全链路通过"
+        else
+            err "QEMU 双架构 BPF-7 全链路探针失败 (exit=$BPF7_RC, 全量输出见 $BPF7_EVIDENCE)"
+        fi
+
         # K-07a: 线程组判据的固定轮次压力 (专项脚本 scripts/thread_stress_test.sh).
         # 多线程缺陷 (丢唤醒 / join 竞态 / 跨核时序) 天然偶发, 单次启动不足以判稳;
         # full 档固定每架构 N 轮 (默认 3, THREAD_STRESS_ROUNDS 可上调). 与上一子腿

@@ -102,6 +102,18 @@ pub const BPF_FUNC_GET_CURRENT_PID_TGID: u32 = 14;
 /// 最长 license 字符串字节数（含终止 NUL 之前的内容）.
 pub const BPF_LICENSE_MAX_LEN: usize = 128;
 
+/// `BPF_LOG_LEVEL1` — 基础 verifier log 级别（本子集唯一支持的日志级别）.
+pub const BPF_LOG_LEVEL1: u32 = 1;
+/// `BPF_LOG_LEVEL2` — 详细 verifier log 级别（本子集未实现，显式拒绝）.
+pub const BPF_LOG_LEVEL2: u32 = 2;
+/// `BPF_LOG_STATS` — verifier 统计信息输出（本子集未实现，显式拒绝）.
+pub const BPF_LOG_STATS: u32 = 4;
+/// `BPF_LOG_FIXED` — verifier log 固定截断行为位（本子集未实现，显式拒绝）.
+pub const BPF_LOG_FIXED: u32 = 8;
+/// `BPF_LOG_LEVEL_MASK` — Linux `log_level` 合法位掩码.
+pub const BPF_LOG_LEVEL_MASK: u32 =
+    BPF_LOG_LEVEL1 | BPF_LOG_LEVEL2 | BPF_LOG_STATS | BPF_LOG_FIXED;
+
 // ---------------------------------------------------------------------------
 // union bpf_attr 字段偏移（BPF_MAP_CREATE）
 // ---------------------------------------------------------------------------

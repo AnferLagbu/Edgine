@@ -4,13 +4,13 @@
 >
 > 当前已登记：**BPF**（B-01..B-24）、**MM**（MM-01、MM-02）。后续其他子系统的记录直接在本册末尾追加新节，不再另开单册。
 >
-> BPF 当前已完成 BPF-1 的 Linux `bpf(2)` UAPI 对齐与对象模型、BPF-2 的权限门与资源配额、BPF-3 的验证器完整化、BPF-4 的运行时预算与解释器基础、BPF-5 的 Map 语义完整化：命令/枚举/attr/helper 编号进入 `edgine-abi::bpf` 单源，map/prog 对象持有真实进程 fd（`close`/`dup`/跨进程隔离），支持 Hash/Array map 与 `BPF_MAP_CREATE/LOOKUP/UPDATE/DELETE`、`BPF_PROG_LOAD`、`BPF_OBJ_GET_INFO_BY_FD` 最小命令子集；`bpf_syscall` 需 `SYSTEM_CAP_BPF`（未授权 `EPERM`），map 参数/内存预算与 Array key_width 校验、`ENOMEM` 分配失败传播已闭合；验证器已升级为 CFG 工作队列与保守状态合流（`LD_IMM64` 常量建模、`STX ATOMIC` 显式拒绝、ctx 只读、EXIT R0 标量校验、helper CALL 编码与 R1-R5 scratch 规则）；解释器具备 `BPF_MAX_EXEC_INSNS` 指令预算、SocketFilter 有界 `LD_ABS/IND` 读取（越界返回 0）、`KTIME_GET_NS` 基于系统 uptime 纳秒、`TRACE_PRINTK` 明确为返回 0 的 ftrace 标记；未支持类型/命令/字段 fail-closed；BPF-5 已补齐 PerCpuHash/PerCpuArray 独立槽与全 CPU 缓冲、`BPF_ANY/NOEXIST/EXIST` 条件更新（`EEXIST`/`ENOENT`/`EINVAL`）及 `MapValuePtr` 验证器 provenance/空检查/边界/代际失效与运行时快照 arena 写穿。`BPF_OBJ_GET`/`BPF_OBJ_PIN` 与跨进程 fd passing 已排入 BPF-8（`[]`）。BPF-6 已补齐 `BPF_PROG_TEST_RUN` 与 SocketFilter 经 `SO_ATTACH_BPF/SO_DETACH_BPF` 的挂载/接收过滤闭环；未实现的目标类型、挂载点、分散 iov 过滤、多轮/批量运行与关联 map/helper 均显式拒绝，并登记为 B-18..B-24 边界记账。verifier log 仍待 BPF-7。
+> BPF 当前已完成 BPF-1 的 Linux `bpf(2)` UAPI 对齐与对象模型、BPF-2 的权限门与资源配额、BPF-3 的验证器完整化、BPF-4 的运行时预算与解释器基础、BPF-5 的 Map 语义完整化：命令/枚举/attr/helper 编号进入 `edgine-abi::bpf` 单源，map/prog 对象持有真实进程 fd（`close`/`dup`/跨进程隔离），支持 Hash/Array map 与 `BPF_MAP_CREATE/LOOKUP/UPDATE/DELETE`、`BPF_PROG_LOAD`、`BPF_OBJ_GET_INFO_BY_FD` 最小命令子集；`bpf_syscall` 需 `SYSTEM_CAP_BPF`（未授权 `EPERM`），map 参数/内存预算与 Array key_width 校验、`ENOMEM` 分配失败传播已闭合；验证器已升级为 CFG 工作队列与保守状态合流（`LD_IMM64` 常量建模、`STX ATOMIC` 显式拒绝、ctx 只读、EXIT R0 标量校验、helper CALL 编码与 R1-R5 scratch 规则）；解释器具备 `BPF_MAX_EXEC_INSNS` 指令预算、SocketFilter 有界 `LD_ABS/IND` 读取（越界返回 0）、`KTIME_GET_NS` 基于系统 uptime 纳秒、`TRACE_PRINTK` 明确为返回 0 的 ftrace 标记；未支持类型/命令/字段 fail-closed；BPF-5 已补齐 PerCpuHash/PerCpuArray 独立槽与全 CPU 缓冲、`BPF_ANY/NOEXIST/EXIST` 条件更新（`EEXIST`/`ENOENT`/`EINVAL`）及 `MapValuePtr` 验证器 provenance/空检查/边界/代际失效与运行时快照 arena 写穿。`BPF_OBJ_GET`/`BPF_OBJ_PIN` 与跨进程 fd passing 已排入 BPF-8（`[]`）。BPF-6 已补齐 `BPF_PROG_TEST_RUN` 与 SocketFilter 经 `SO_ATTACH_BPF/SO_DETACH_BPF` 的挂载/接收过滤闭环；未实现的目标类型、挂载点、分散 iov 过滤、多轮/批量运行与关联 map/helper 均显式拒绝，并登记为 B-18..B-24 边界记账。BPF-7 已补齐 `BPF_PROG_LOAD` 的 verifier log（`log_level/log_size/log_buf` 解析、失败文案与成功摘要回写、截断+NUL/非法指针/跨级别错误契约）及用户态最小探针与双架构 QEMU 全链验收；B-01..B-14、B-17 关闭，B-15（完整 helper 集）/B-16（JIT）仍为 `[~]` 后置边界。
 
 ## BPF
 
 > **0.1 冻结（2026-12-09，R2-2）**：B-01..B-17 在 0.1 统一后置为 `[~]`，0.1 不启用、不宣称 BPF。唤醒条件：出现真实 BPF 用户态需求或安全审计要求时，先按「BPF 关闭顺序」决策 B-01（Linux ABI 对齐或私有 ABI），再逐项评估；在此之前不实装、不删除条目。
 >
-> **解冻与工程立项**：BPF 子系统完整化已重启并立项，施工编排见 [bpf-completion-project.md](./bpf-completion-project.md)（BPF-0..BPF-8）；用户已拍板 B-01 采用方案 A（Linux `bpf(2)` UAPI 对齐），BPF-0、BPF-1、BPF-2、BPF-3、BPF-4、BPF-5、BPF-6 已收口，B-01/B-02/B-03/B-04/B-05/B-06/B-07/B-08/B-09/B-10/B-11/B-12/B-13/B-14 关闭，B-15 基础语义与当前唯一受支持 prog type（SocketFilter）的 helper 白名单已收口但仍为 `[~]`（完整 Linux helper 集随对应 prog type 挂载点再扩）；`BPF_OBJ_PIN`/`BPF_OBJ_GET` 与跨进程 fd passing 增列 BPF-8（`[]`）；BPF-6 收口时暴露的显式拒绝边界登记为 B-18..B-24（`[]`，不阻塞 BPF-7），其余条目待后续批次逐项处理。
+> **解冻与工程立项**：BPF 子系统完整化已重启并立项，施工编排见 [bpf-completion-project.md](./bpf-completion-project.md)（BPF-0..BPF-8）；用户已拍板 B-01 采用方案 A（Linux `bpf(2)` UAPI 对齐），BPF-0、BPF-1、BPF-2、BPF-3、BPF-4、BPF-5、BPF-6、BPF-7 已收口，B-01/B-02/B-03/B-04/B-05/B-06/B-07/B-08/B-09/B-10/B-11/B-12/B-13/B-14/B-17 关闭，B-15 基础语义与当前唯一受支持 prog type（SocketFilter）的 helper 白名单已收口但仍为 `[~]`（完整 Linux helper 集随对应 prog type 挂载点再扩），B-16（JIT）保持 `[~]`；`BPF_OBJ_PIN`/`BPF_OBJ_GET` 与跨进程 fd passing 增列 BPF-8（`[]`）；BPF-6 收口时暴露的显式拒绝边界登记为 B-18..B-24（`[]`），其余条目待后续批次逐项处理。
 
 ### 索引
 
@@ -150,11 +150,11 @@
   - 详情：模块头注释第 3 条；全仓无 JIT 符号。
 
 - **B-17 `BPF_PROG_LOAD` attr/日志未接线**
-  - 描述：**未接线（可观测性）**。`bpf_cmd_prog_load` 只读 `prog_type` / `insn_cnt` / `insns_ptr`；`name` 字段未读（`BpfProg.name` 保持全 0），license / log_level / log_buf 未处理；验证失败只返回 `EINVAL`，没有 verifier log 回用户。
-  - 方案：按 Linux attr 布局解析 license/name/log_level/log_size/log_buf；验证失败把 `VerifyResult::Err` 文案写入 log_buf；补“失败日志可读”测试。若只支持私有 ABI，明确文档并拒绝非零 log 请求。
-  - 状态：[~]
-  - 触发条件：当出现真实 BPF 用户态需求或安全审计要求时，先按「BPF 关闭顺序」决策 B-01（Linux ABI 对齐或私有 ABI），再评估本项；0.1 不实装、不宣称。
-  - 详情：`bpf_cmd_prog_load` 只读 `attr_u32(0)` / `attr_u32(4)` / `attr_u64(8)`；`BpfProg::new` 的 `name` 固定 `[0u8; 16]`；`prog_load` 的 `Err` 只走 klog。
+  - 描述：**已关闭（BPF-7）**。`BPF_PROG_LOAD` 已解析 `name`/`license`/`log_level`/`log_size`/`log_buf`：`log_level==0` 时日志字段必须为 0，仅支持 `BPF_LOG_LEVEL1`，未实现的 `BPF_LOG_LEVEL2/STATS/FIXED` 及组合返回 `EOPNOTSUPP`，未知位/矛盾组合/level1 缺缓冲 `EINVAL`；验证失败通过 `BpfLoadError.verifier_log` 把拒绝文案写入用户缓冲并保留原 errno，验证成功回写 `verified: insns=N
+` 摘要；日志按 `log_size-1` 截断并追加 NUL，写入统一走 `bpf_copy_out` 用户指针校验路径（非法指针 `EFAULT`，写失败不安装 fd）。
+  - 方案：实现见 `src/kernel/functions/debug/ebpf.rs` 的 `parse_prog_load_log`/`write_prog_load_log`/`prog_load_success_log`、`src/kernel/privileged/debug/ebpf.rs` 的 `BpfLoadError`、`src/rust/edgine-abi/src/bpf.rs` 的 `BPF_LOG_*` 常量；决策记录见 [bpf-completion-project.md](./bpf-completion-project.md) 的 `DECISION-BPF-07`。
+  - 状态：[X]
+  - 详情：宿主回归锁 `host-tests/tests/bpf_uapi_abi_test.rs`（`prog_load_writes_verifier_log_on_failure_and_success`、`prog_load_log_request_fail_closed_contracts`，共 19 例）与 `bpf_verifier_types_shape_test.rs::bpf7_verifier_log_contracts`（8 例）；用户态探针 `src/user/init-test/src/bpf_probe.rs`（`[BPF] PASS: create_load_execute_close_chain`）经 `scripts/qemu_bpf_probe_test.sh` 双架构验收，并接入 `ci/audit.sh` full 档。
 
 ### BPF-6 边界记账（B-18..B-24）
 
@@ -214,11 +214,11 @@
 - **先决策 B-01**：ABI 对齐还是私有 ABI，决定后面是否值得补命令面；未决策前不扩 B-02/B-17。
 - **再补安全边界**：B-05 权限门、B-04 所有权/生命周期、B-10 路径敏感、B-11 指令预算。四项都比“多支持几个 helper”优先。
 - **再补 map 语义**：B-06 Per-CPU、B-07 flags、B-08 `MapValuePtr`、B-09 配额。B-08 仍按旧册口径：当前保持 status-only，出现真实指针语义需求再按 A 方案立项。
-- **最后补执行闭环**：B-02/B-03 挂载与 `PROG_TEST_RUN` → B-13 包读取 → B-14 原子 → B-15 helper 集 → B-16 JIT/B-17 日志。
+- **最后补执行闭环**：B-02/B-03 挂载与 `PROG_TEST_RUN` → B-13 包读取 → B-14 原子 → B-15 helper 集 → B-17 verifier log（已收口）→ B-16 JIT 另立项。
 
 ### BPF 关联
 
-- BPF 完整化计划：[bpf-completion-project.md](./bpf-completion-project.md)（BPF-0..BPF-8，B-01 已拍板方案 A，BPF-0/BPF-1/BPF-2 已收口，BPF_OBJ_PIN/GET 与跨进程 fd passing 排入 BPF-8）。
+- BPF 完整化计划：[bpf-completion-project.md](./bpf-completion-project.md)（BPF-0..BPF-8，B-01 已拍板方案 A，BPF-0..BPF-7 已收口，BPF_OBJ_PIN/GET 与跨进程 fd passing 排入 BPF-8）。
 - K-3 条目：[decision-d-kview-retirement.md](./decision-d-kview-retirement.md) 的「K-3：BPF 验证器类型追踪」。
 - K-4 路径：[k4-p8-implementation-path.md](./k4-p8-implementation-path.md)。
 - 验证器：[src/kernel/functions/debug/ebpf_verifier.rs](../../src/kernel/functions/debug/ebpf_verifier.rs)。

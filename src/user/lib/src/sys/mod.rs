@@ -54,7 +54,7 @@ pub use edgine_abi::egdf::{
 // POSIX syscall 编号 — 单一权威源 `edgine-abi::linux_syscall` 的目标架构原生表.
 // 双架构共有的公开 syscall 直接重导出原生常量；x86_64 独有的遗留号只在该架构导出.
 pub use edgine_abi::linux_syscall::{
-    SYS_ACCEPT, SYS_BIND, SYS_CHDIR, SYS_CHROOT, SYS_CLOCK_GETTIME, SYS_CLONE, SYS_CLOSE,
+    SYS_ACCEPT, SYS_BIND, SYS_BPF, SYS_CHDIR, SYS_CHROOT, SYS_CLOCK_GETTIME, SYS_CLONE, SYS_CLOSE,
     SYS_CONNECT, SYS_DUP, SYS_DUP3, SYS_EPOLL_CREATE1, SYS_EPOLL_CTL, SYS_EPOLL_PWAIT, SYS_EXECVE,
     SYS_EXIT, SYS_EXIT_GROUP, SYS_FACCESSAT, SYS_FCHMOD, SYS_FCHMODAT, SYS_FCNTL, SYS_FSTAT,
     SYS_FSYNC, SYS_FTRUNCATE, SYS_FUTEX, SYS_GETCWD, SYS_GETDENTS64, SYS_GETEGID, SYS_GETEUID,
@@ -598,6 +598,8 @@ pub const MAP_FIXED_NOREPLACE: i32 = 0x0010_0000;
 pub const MAP_ANONYMOUS: i32 = 0x20;
 
 /// DRM/KMS legacy ioctl ABI 薄封装 — 常量/结构单一权威源 `edgine-abi::drm`.
+/// Linux `bpf(2)` UAPI 常量与薄封装 — 单一权威源 `edgine-abi::bpf`.
+pub mod bpf;
 pub mod drm;
 mod fs;
 mod io;

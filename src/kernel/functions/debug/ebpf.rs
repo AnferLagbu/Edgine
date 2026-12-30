@@ -590,6 +590,124 @@ fn bpf_cmd_map_delete_elem(attr: u64, size: u64) -> i64 {
 }
 
 /// `BPF_PROG_LOAD`: 解析 Linux `prog_load` attr，验证程序并安装进程 fd.
+/// `BPF_PROG_LOAD` 日志请求（attr 合法性校验通过后的用户缓冲描述）.
+struct ProgLoadLog {
+    /// 用户日志缓冲指针.
+    buf: u64,
+    /// 用户日志缓冲容量（字节，包含结尾 NUL）.
+    size: u32,
+}
+
+/// 解析并校验 `BPF_PROG_LOAD` 的 `log_level`/`log_size`/`log_buf`.
+///
+/// 仅支持 `log_level == 0`（不记日志）与 `BPF_LOG_LEVEL1`；合法但未实现的
+/// Linux 级别/标志位返回 `EOPNOTSUPP`，未知位与矛盾字段组合返回 `EINVAL`.
+fn parse_prog_load_log(
+    buf: &[u8; abi::BPF_ATTR_SIZE],
+    size: usize,
+) -> Result<Option<ProgLoadLog>, i64> {
+    let log_level = if size >= abi::BPF_PROG_LOAD_LOG_LEVEL + 4 {
+        attr_u32(buf, abi::BPF_PROG_LOAD_LOG_LEVEL)
+    } else {
+        0
+    };
+    let log_size = if size >= abi::BPF_PROG_LOAD_LOG_SIZE + 4 {
+        attr_u32(buf, abi::BPF_PROG_LOAD_LOG_SIZE)
+    } else {
+        0
+    };
+    let log_buf = if size >= abi::BPF_PROG_LOAD_LOG_BUF + 8 {
+        attr_u64(buf, abi::BPF_PROG_LOAD_LOG_BUF)
+    } else {
+        0
+    };
+    if log_level & !abi::BPF_LOG_LEVEL_MASK != 0 {
+        return Err(einval());
+    }
+    if log_level == 0 {
+        if log_size != 0 || log_buf != 0 {
+            return Err(einval());
+        }
+        return Ok(None);
+    }
+    if log_level != abi::BPF_LOG_LEVEL1 {
+        return Err(enotsup());
+    }
+    if log_size == 0 || log_buf == 0 {
+        return Err(einval());
+    }
+    Ok(Some(ProgLoadLog {
+        buf: log_buf,
+        size: log_size,
+    }))
+}
+
+/// 把验证器日志写入用户缓冲：截断到容量内并保证 NUL 结尾.
+fn write_prog_load_log(log: &ProgLoadLog, message: &[u8]) -> Result<(), i64> {
+    let Ok(size_usize) = usize::try_from(log.size) else {
+        return Err(einval());
+    };
+    if size_usize == 0 || log.buf == 0 {
+        return Err(einval());
+    }
+    let payload_len = message.len().min(size_usize - 1);
+    let mut out = Vec::new();
+    if out.try_reserve_exact(payload_len + 1).is_err() {
+        return Err(enomem());
+    }
+    out.extend_from_slice(&message[..payload_len]);
+    out.push(0);
+    if bpf_copy_out(log.buf, &out) {
+        Ok(())
+    } else {
+        Err(efault())
+    }
+}
+
+/// 构造成功加载时的最小 verifier 日志摘要（确定性文本，供测试/探针校验）.
+fn prog_load_success_log(insn_cnt: u32) -> Vec<u8> {
+    alloc::format!("verified: insns={insn_cnt}\n").into_bytes()
+}
+
+/// 把用户拷贝出的原始指令字节解析为 `BpfInsn` 列表；分配失败返回 `-ENOMEM`.
+fn decode_prog_insns(raw_insns: &[u8], insn_cnt_usize: usize) -> Result<Vec<BpfInsn>, i64> {
+    let mut insns = Vec::new();
+    if insns.try_reserve_exact(insn_cnt_usize).is_err() {
+        return Err(enomem());
+    }
+    for chunk in raw_insns
+        .as_chunks::<{ core::mem::size_of::<BpfInsn>() }>()
+        .0
+    {
+        insns.push(BpfInsn {
+            op: chunk[0],
+            dst_reg: chunk[1],
+            off: i16::from_ne_bytes([chunk[2], chunk[3]]),
+            imm: i32::from_ne_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]),
+        });
+    }
+    Ok(insns)
+}
+
+/// 校验 `BPF_PROG_LOAD` 尾部尚未支持字段全部为 0.
+fn require_prog_load_zero_tail(
+    buf: &[u8; abi::BPF_ATTR_SIZE],
+    size_usize: usize,
+) -> Result<(), i64> {
+    require_zero_u32(buf, size_usize, abi::BPF_PROG_LOAD_KERN_VERSION)
+        .and_then(|()| require_zero_u32(buf, size_usize, abi::BPF_PROG_LOAD_PROG_FLAGS))
+        .and_then(|()| require_zero_u32(buf, size_usize, abi::BPF_PROG_LOAD_PROG_IFINDEX))
+        .and_then(|()| require_zero_u32(buf, size_usize, abi::BPF_PROG_LOAD_EXPECTED_ATTACH_TYPE))
+        .and_then(|()| {
+            require_zero_range(
+                buf,
+                size_usize,
+                abi::BPF_PROG_LOAD_EXPECTED_ATTACH_TYPE + 4,
+                abi::BPF_ATTR_SIZE,
+            )
+        })
+}
+
 fn bpf_cmd_prog_load(attr: u64, size: u64) -> i64 {
     let buf = match bpf_read_attr(attr, size, abi::BPF_PROG_LOAD_ATTR_MIN_SIZE) {
         Ok(buf) => buf,
@@ -628,38 +746,15 @@ fn bpf_cmd_prog_load(attr: u64, size: u64) -> i64 {
         Ok(raw_insns) => raw_insns,
         Err(e) => return e,
     };
-    let mut insns = Vec::new();
-    if insns.try_reserve_exact(insn_cnt_usize).is_err() {
-        return enomem();
-    }
-    for chunk in raw_insns
-        .as_chunks::<{ core::mem::size_of::<BpfInsn>() }>()
-        .0
-    {
-        insns.push(BpfInsn {
-            op: chunk[0],
-            dst_reg: chunk[1],
-            off: i16::from_ne_bytes([chunk[2], chunk[3]]),
-            imm: i32::from_ne_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]),
-        });
-    }
-    // B-17 验证器日志实现前，log_* 字段一律 fail-closed 拒绝.
-    if let Err(e) = require_zero_u32(&buf, size_usize, abi::BPF_PROG_LOAD_LOG_LEVEL)
-        .and_then(|()| require_zero_u32(&buf, size_usize, abi::BPF_PROG_LOAD_LOG_SIZE))
-        .and_then(|()| require_zero_u64(&buf, size_usize, abi::BPF_PROG_LOAD_LOG_BUF))
-        .and_then(|()| require_zero_u32(&buf, size_usize, abi::BPF_PROG_LOAD_KERN_VERSION))
-        .and_then(|()| require_zero_u32(&buf, size_usize, abi::BPF_PROG_LOAD_PROG_FLAGS))
-        .and_then(|()| require_zero_u32(&buf, size_usize, abi::BPF_PROG_LOAD_PROG_IFINDEX))
-        .and_then(|()| require_zero_u32(&buf, size_usize, abi::BPF_PROG_LOAD_EXPECTED_ATTACH_TYPE))
-        .and_then(|()| {
-            require_zero_range(
-                &buf,
-                size_usize,
-                abi::BPF_PROG_LOAD_EXPECTED_ATTACH_TYPE + 4,
-                abi::BPF_ATTR_SIZE,
-            )
-        })
-    {
+    let insns = match decode_prog_insns(&raw_insns, insn_cnt_usize) {
+        Ok(insns) => insns,
+        Err(e) => return e,
+    };
+    let log = match parse_prog_load_log(&buf, size_usize) {
+        Ok(log) => log,
+        Err(e) => return e,
+    };
+    if let Err(e) = require_prog_load_zero_tail(&buf, size_usize) {
         return e;
     }
     let license_ptr = attr_u64(&buf, abi::BPF_PROG_LOAD_LICENSE);
@@ -678,8 +773,23 @@ fn bpf_cmd_prog_load(attr: u64, size: u64) -> i64 {
     let prog = match bpf_subsystem()
         .prog_load_with_map_table(prog_type, insns, license, name, map_table)
     {
-        Ok(prog) => prog,
-        Err(e) => return e,
+        Ok(prog) => {
+            if let Some(log) = log.as_ref() {
+                let summary = prog_load_success_log(insn_cnt);
+                if let Err(e) = write_prog_load_log(log, &summary) {
+                    return e;
+                }
+            }
+            prog
+        }
+        Err(err) => {
+            if let Some(log) = log.as_ref()
+                && let Err(e) = write_prog_load_log(log, &err.verifier_log)
+            {
+                return e;
+            }
+            return err.errno;
+        }
     };
     match install_bpf_file(Arc::new(BpfProgFile::new(prog))) {
         Ok(fd) => i64::try_from(fd).unwrap_or(-1),

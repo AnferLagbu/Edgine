@@ -303,3 +303,61 @@ fn bpf6_prog_type_ctx_helper_and_socket_mount_contracts() {
         "解释器 LDX 必须区分报文数据与 ctx 数据",
     );
 }
+
+#[test]
+fn bpf7_verifier_log_contracts() {
+    let abi_src = code_only(&read_src("src/rust/edgine-abi/src/bpf.rs"));
+    let functions_ebpf = code_only(&read_src("src/kernel/functions/debug/ebpf.rs"));
+    let priv_ebpf = code_only(&read_src("src/kernel/privileged/debug/ebpf.rs"));
+
+    assert_contains(
+        &abi_src,
+        "pub const BPF_LOG_LEVEL1: u32",
+        "日志级别常量必须单源定义在 edgine-abi",
+    );
+    assert_contains(
+        &abi_src,
+        "pub const BPF_LOG_LEVEL_MASK: u32",
+        "日志级别掩码必须单源定义在 edgine-abi",
+    );
+    assert_contains(
+        &functions_ebpf,
+        "fn parse_prog_load_log",
+        "PROG_LOAD 必须集中解析 log_level/log_size/log_buf",
+    );
+    assert_contains(
+        &functions_ebpf,
+        "fn write_prog_load_log",
+        "verifier log 必须经统一用户写路径回写",
+    );
+    assert_contains(
+        &functions_ebpf,
+        "prog_load_success_log",
+        "验证成功必须返回确定性摘要日志",
+    );
+    assert_contains(
+        &functions_ebpf,
+        "err.verifier_log",
+        "验证失败必须把 BpfLoadError 携带的日志写入用户缓冲",
+    );
+    assert_absent(
+        &functions_ebpf,
+        "require_zero_u32(&buf, size_usize, abi::BPF_PROG_LOAD_LOG_LEVEL)",
+        "B-17 完成后不得再把 log_level 当作必须为零的未实现字段",
+    );
+    assert_contains(
+        &priv_ebpf,
+        "pub struct BpfLoadError",
+        "privileged 加载路径必须携带结构化错误与 verifier 日志",
+    );
+    assert_contains(
+        &priv_ebpf,
+        "pub verifier_log: Vec<u8>",
+        "BpfLoadError 必须保留验证器拒绝文案",
+    );
+    assert_contains(
+        &functions_ebpf,
+        "bpf_copy_out(log.buf, &out)",
+        "日志写入必须走 bpf_copy_out 用户拷贝校验路径",
+    );
+}
