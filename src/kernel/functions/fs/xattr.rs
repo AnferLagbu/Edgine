@@ -10,7 +10,7 @@ use crate::functions::fs::api::copy_user_cstr;
 use crate::functions::fs::handle::vfs_fd_with_inode;
 use crate::functions::fs::vfs_manager::VFS_MANAGER;
 use crate::functions::fs::vfs_types::{
-    FileSystem, KernelError, KernelResult, SubjectId, VFS_MAX_PATH, VfsFileType, VfsStat,
+    KernelError, KernelResult, MountFsRef, SubjectId, VFS_MAX_PATH, VfsFileType, VfsStat,
 };
 use crate::functions::syscall::types::Errno;
 use crate::privileged::userptr::{UserReadPtr, UserWritePtr};
@@ -129,7 +129,7 @@ fn resolve_target(
     raw_path: &str,
     follow_final: bool,
     pwm: u64,
-) -> KernelResult<(&'static dyn FileSystem, alloc::string::String)> {
+) -> KernelResult<(MountFsRef, alloc::string::String)> {
     let mut pbuf = [0u8; VFS_MAX_PATH];
     let abs = VFS_MANAGER
         .resolve_user_path(raw_path, &mut pbuf)

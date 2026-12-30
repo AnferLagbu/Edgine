@@ -339,6 +339,8 @@ const BPF8_CHILD_VALUE: u64 = 0x0bad_f00d_cafe_1234;
 const BPF8_AF_UNIX: i32 = 1;
 const BPF8_PATH_MAP: &[u8] = b"/sys/fs/bpf/bpf8/m8\0";
 const BPF8_PATH_PROG: &[u8] = b"/sys/fs/bpf/bpf8/p8\0";
+const BPF8_SECOND_DIR: &[u8] = b"/sys/fs/bpf2/bpf8\0";
+const BPF8_SECOND_MAP: &[u8] = b"/sys/fs/bpf2/bpf8/m8\0";
 
 fn map_create_probe(name: &[u8]) -> Option<i32> {
     let mut attr = [0u8; 48];
@@ -503,6 +505,22 @@ fn ensure_bpffs_probe_ready() -> Result<(), &'static str> {
     Ok(())
 }
 
+/// 再挂一个独立 bpffs：用于验证每挂载独立 superblock 与目录/pin 表隔离.
+fn ensure_second_bpffs_probe_ready() -> Result<(), &'static str> {
+    let rc = fs_mkdir(b"/sys/fs/bpf2\0");
+    if rc != 0 && rc != -17 {
+        return Err("mkdir_bpf2");
+    }
+    if fs_mount(b"none\0", b"/sys/fs/bpf2\0", b"bpffs\0", b"\0") != 0 {
+        return Err("mount_bpffs2");
+    }
+    let rc = fs_mkdir(BPF8_SECOND_DIR);
+    if rc != 0 && rc != -17 {
+        return Err("mkdir_bpf8_second");
+    }
+    Ok(())
+}
+
 /// `SCM_RIGHTS` 发现路径负控制：非法 fd 发送失败不污染队列；控制缓冲截断时
 /// BPF fd 不交付且原 fd 保持有效.
 fn scm_negative_probe(map_fd: i32, expected_id: u32) -> Result<(), &'static str> {
@@ -607,8 +625,41 @@ fn bpf8_scm_child(parent_sock: i32, sock: i32, expected_id: u32) -> i32 {
     0
 }
 
+/// 第二 bpffs 挂载实例独立：同路径尚不存在，且把同一 map 再 pin 到第二实例.
+fn pin_map_to_second_bpffs(map_fd: i32) -> Result<(), &'static str> {
+    if obj_get_probe(BPF8_SECOND_MAP) != -2 {
+        return Err("bpf8_second_mount_leak");
+    }
+    if obj_pin_probe(BPF8_SECOND_MAP, map_fd) != 0 {
+        return Err("bpf8_pin_second");
+    }
+    Ok(())
+}
+
+/// 第一实例 unpin 不影响第二实例 pin；第二实例按自己的路径重建 fd 并验证回收.
+fn verify_and_cleanup_second_bpffs(map_identifier: u32) -> Result<(), &'static str> {
+    let got_second = obj_get_probe(BPF8_SECOND_MAP);
+    if got_second < 3 {
+        return Err("bpf8_get_second");
+    }
+    if map_info_id(got_second) != Some(map_identifier) {
+        return Err("bpf8_get_second_id");
+    }
+    if fs_close(got_second) != 0 {
+        return Err("bpf8_close_second");
+    }
+    if fs_unlink(BPF8_SECOND_MAP) != 0 {
+        return Err("bpf8_unlink_second");
+    }
+    if obj_get_probe(BPF8_SECOND_MAP) != -2 {
+        return Err("bpf8_get_second_after_unlink");
+    }
+    Ok(())
+}
+
 fn bpf8_run_inner() -> Result<(), &'static str> {
     ensure_bpffs_probe_ready()?;
+    ensure_second_bpffs_probe_ready()?;
 
     let map_fd = map_create_probe(b"pin8_map").ok_or("bpf8_map_create")?;
     let map_identifier = map_info_id(map_fd).ok_or("bpf8_map_info")?;
@@ -630,6 +681,7 @@ fn bpf8_run_inner() -> Result<(), &'static str> {
     if fs_close(prog_fd) != 0 {
         return Err("bpf8_close_prog");
     }
+    pin_map_to_second_bpffs(map_fd)?;
 
     scm_negative_probe(map_fd, map_identifier)?;
 
@@ -706,7 +758,9 @@ fn bpf8_run_inner() -> Result<(), &'static str> {
     if obj_get_probe(BPF8_PATH_MAP) != -2 || obj_get_probe(BPF8_PATH_PROG) != -2 {
         return Err("bpf8_get_after_unlink");
     }
-    if fs_rmdir(b"/sys/fs/bpf/bpf8\0") != 0 {
+    // 第一实例 unpin 不影响第二实例 pin；第二实例按自己的路径重建 fd.
+    verify_and_cleanup_second_bpffs(map_identifier)?;
+    if fs_rmdir(b"/sys/fs/bpf/bpf8\0") != 0 || fs_rmdir(BPF8_SECOND_DIR) != 0 {
         return Err("bpf8_rmdir");
     }
     Ok(())

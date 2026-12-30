@@ -7,8 +7,8 @@ use crate::functions::fs::KernelError;
 use crate::functions::fs::ramfs_core::RamFsDirEntry;
 use crate::functions::fs::vfs_manager::VFS_MANAGER;
 use crate::functions::fs::vfs_types::{
-    FileSystem, KernelResult, SubjectId, VFS_MAX_NAME, VfsDirEntry, VfsFileType, VfsSeekWhence,
-    VfsStat,
+    FileSystem, KernelResult, MountFsRef, SubjectId, VFS_MAX_NAME, VfsDirEntry, VfsFileType,
+    VfsSeekWhence, VfsStat,
 };
 use crate::privileged::sync::IrqSpinLock as Mutex;
 use alloc::string::String;
@@ -165,7 +165,7 @@ impl OverlayFsData {
     ///
     /// lowerdir 必须是真实挂载 (ramfs/tmpfs) 方可解析; 未挂载或注册为
     /// 无 trait object 的旧式 FS 时返回 `None`。
-    fn lower_target(&self, rel_path: &str) -> Option<(&'static dyn FileSystem, String)> {
+    fn lower_target(&self, rel_path: &str) -> Option<(MountFsRef, String)> {
         let lower_full = self.lower_full_path(rel_path);
         let (mount_idx, _fs_type, fs) = VFS_MANAGER.resolve_mount_fs(&lower_full)?;
         let fs = fs?;

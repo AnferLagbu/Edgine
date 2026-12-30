@@ -40,14 +40,16 @@ pub extern "C" fn vfs_unlink_internal(path: *const u8, pwm: u64) -> i32 {
     let rel_path = VFS_MANAGER.get_relative_path(path, mount_idx);
 
     // 在删除前获取 inode 号, 用于删除后释放 POSIX 锁
-    let ino_before = fs_opt.and_then(|fs| fs.fs_resolve_path(rel_path));
+    let ino_before = fs_opt.as_ref().and_then(|fs| fs.fs_resolve_path(rel_path));
 
-    let result = fs_opt.map_or(KernelError::NotSupported.as_i32(), |fs| {
-        match fs.fs_unlink(rel_path, SubjectId::new(pwm)) {
-            Ok(()) => 0,
-            Err(e) => e.as_i32(),
-        }
-    });
+    let result = fs_opt
+        .as_ref()
+        .map_or(KernelError::NotSupported.as_i32(), |fs| {
+            match fs.fs_unlink(rel_path, SubjectId::new(pwm)) {
+                Ok(()) => 0,
+                Err(e) => e.as_i32(),
+            }
+        });
 
     // 文件删除成功后, 释放该 inode 上的 POSIX 锁 + inotify 通知
     if result == 0
@@ -56,7 +58,10 @@ pub extern "C" fn vfs_unlink_internal(path: *const u8, pwm: u64) -> i32 {
         crate::functions::fs::flock::posix_lock_release_inode(ino);
         let (parent_path, name) = split_parent_name(rel_path);
         // 父目录解析失败时不发事件 (0 不是「无父目录」的合法键)
-        if let Some(parent_ino) = fs_opt.and_then(|fs| fs.fs_resolve_path(parent_path)) {
+        if let Some(parent_ino) = fs_opt
+            .as_ref()
+            .and_then(|fs| fs.fs_resolve_path(parent_path))
+        {
             super::inotify::inotify_notify(parent_ino, super::inotify::IN_DELETE, name, false);
         }
         super::inotify::inotify_notify(ino, super::inotify::IN_DELETE_SELF, "", false);

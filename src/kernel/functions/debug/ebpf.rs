@@ -19,13 +19,13 @@ use alloc::vec::Vec;
 use edgine_abi::bpf as abi;
 
 use crate::functions::fs::api::copy_user_cstr;
-use crate::functions::fs::bpffs::{BpfFs, BpfPinObject};
 use crate::functions::fs::file::{File, PollEvents};
 use crate::functions::fs::open_file_table::OPEN_FILE_TABLE;
 use crate::functions::fs::subject;
 use crate::functions::fs::vfs_manager::VFS_MANAGER;
 use crate::functions::fs::vfs_types::{
-    FsType, KernelError, KernelResult, OpenFile, VFS_MAX_PATH, VfsFileType,
+    BpfPinObject, FsType, KernelError, KernelResult, MountFsRef, OpenFile, VFS_MAX_PATH,
+    VfsFileType,
 };
 use crate::privileged::syscall::Errno;
 
@@ -1020,8 +1020,9 @@ fn check_obj_file_flags(flags: u32) -> Result<(), i64> {
     Ok(())
 }
 
-/// 把 `BPF_OBJ_PIN`/`BPF_OBJ_GET` 的用户 `pathname` 解析为 bpffs 挂载内相对路径.
-fn resolve_bpffs_rel(pathname: u64) -> Result<String, i64> {
+/// 把 `BPF_OBJ_PIN`/`BPF_OBJ_GET` 的用户 `pathname` 解析为 bpffs 挂载内相对路径
+/// 及该路径所属的挂载实例绑定（pin 表按挂载实例隔离）.
+fn resolve_bpffs_mount(pathname: u64) -> Result<(String, MountFsRef), i64> {
     let raw = copy_user_cstr(pathname).map_err(kernel_privileged::syscall::Errno::as_ret)?;
     let Some((&0, body)) = raw.split_last() else {
         return Err(einval());
@@ -1034,15 +1035,15 @@ fn resolve_bpffs_rel(pathname: u64) -> Result<String, i64> {
     let Some(resolved) = VFS_MANAGER.resolve_user_path(path, &mut view) else {
         return Err(einval());
     };
-    let Some((mount_idx, fs_type, _)) = VFS_MANAGER.resolve_mount_fs(resolved) else {
+    let Some((mount_idx, fs_type, fs_opt)) = VFS_MANAGER.resolve_mount_fs(resolved) else {
         return Err(einval());
     };
     if fs_type != FsType::BpfFs {
         return Err(einval());
     }
-    Ok(String::from(
-        VFS_MANAGER.get_relative_path(resolved, mount_idx),
-    ))
+    let fs = fs_opt.ok_or_else(einval)?;
+    let rel = String::from(VFS_MANAGER.get_relative_path(resolved, mount_idx));
+    Ok((rel, fs))
 }
 
 /// `BPF_OBJ_PIN`: 将当前进程 fd 指向的 map/prog 钉住到 bpffs 路径.
@@ -1079,11 +1080,11 @@ fn bpf_cmd_obj_pin(attr: u64, size: u64) -> i64 {
         return Errno::Ebadf.as_ret();
     };
     let pathname = attr_u64(&buf, abi::BPF_OBJ_PIN_PATHNAME);
-    let rel = match resolve_bpffs_rel(pathname) {
-        Ok(rel) => rel,
+    let (rel, fs) = match resolve_bpffs_mount(pathname) {
+        Ok(target) => target,
         Err(e) => return e,
     };
-    match BpfFs::pin(&rel, obj) {
+    match fs.fs_bpf_pin(&rel, obj) {
         Ok(()) => 0,
         Err(err) => i64::from(err.as_i32()),
     }
@@ -1114,11 +1115,11 @@ fn bpf_cmd_obj_get(attr: u64, size: u64) -> i64 {
         return e;
     }
     let pathname = attr_u64(&buf, abi::BPF_OBJ_GET_PATHNAME);
-    let rel = match resolve_bpffs_rel(pathname) {
-        Ok(rel) => rel,
+    let (rel, fs) = match resolve_bpffs_mount(pathname) {
+        Ok(target) => target,
         Err(e) => return e,
     };
-    let file: Arc<dyn File> = match BpfFs::get(&rel) {
+    let file: Arc<dyn File> = match fs.fs_bpf_get(&rel) {
         Ok(BpfPinObject::Map(map)) => Arc::new(BpfMapFile::new(map)),
         Ok(BpfPinObject::Prog(prog)) => Arc::new(BpfProgFile::new(prog)),
         Err(err) => return i64::from(err.as_i32()),

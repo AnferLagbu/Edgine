@@ -14,7 +14,7 @@ use super::open_file_table::OPEN_FILE_TABLE;
 use super::open_guard::{OpenSource, authorize_open};
 use super::vfs_manager::VFS_MANAGER;
 use super::vfs_types::{
-    FileSystem, KernelError, OpenFile, VFS_MAX_PATH, VfsDirEntry, VfsFileType, VfsOpenFlags,
+    KernelError, MountFsRef, OpenFile, VFS_MAX_PATH, VfsDirEntry, VfsFileType, VfsOpenFlags,
     VfsSeekWhence, VfsStat,
 };
 use crate::privileged::fd_notify;
@@ -398,11 +398,11 @@ pub fn vfs_read_kernel(fd: u32, dst: &mut [u8]) -> i32 {
     vfs_read_slice(fd, dst)
 }
 
-/// 按挂载点索引取已挂载的 `FileSystem` (调用方持有返回的 `'static` 引用).
+/// 按挂载点索引取已挂载的 `FileSystem` 绑定 (返回持有的静态/每挂载 `Arc` 引用).
 ///
 /// 单点封装 `VFS_MANAGER.fs_by_mount_idx`: 按 inode 寻址的读写路径共用,
 /// 并在当前进程的挂载命名空间表内解析槽位.
-fn fs_for_mount(mount_idx: Option<usize>) -> Option<&'static dyn FileSystem> {
+fn fs_for_mount(mount_idx: Option<usize>) -> Option<MountFsRef> {
     let mount_idx = u32::try_from(mount_idx?).ok()?;
     VFS_MANAGER.fs_by_mount_idx(mount_idx)
 }

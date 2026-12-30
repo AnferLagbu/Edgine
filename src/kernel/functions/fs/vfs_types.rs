@@ -686,6 +686,23 @@ pub trait FileSystem: Send + Sync {
         Err(KernelError::NotSupported)
     }
 
+    // ---- bpffs 对象钉住扩展 (仅 bpffs 实现) ----
+
+    /// 在 bpffs 挂载实例内按相对路径钉住 BPF 对象.
+    ///
+    /// # Errors
+    /// 默认实现返回 `NotSupported`; bpffs 按路径/配额/冲突返回对应 `KernelError`.
+    fn fs_bpf_pin(&self, _rel_path: &str, _obj: BpfPinObject) -> KernelResult<()> {
+        Err(KernelError::NotSupported)
+    }
+    /// 从 bpffs 挂载实例按相对路径取回钉住对象.
+    ///
+    /// # Errors
+    /// 默认实现返回 `NotSupported`; bpffs 按路径缺失/目标为目录返回对应 `KernelError`.
+    fn fs_bpf_get(&self, _rel_path: &str) -> KernelResult<BpfPinObject> {
+        Err(KernelError::NotSupported)
+    }
+
     // 扩展属性
     /// 设置扩展属性.
     ///
@@ -748,6 +765,53 @@ pub trait FileSystem: Send + Sync {
     /// 默认实现返回 `NotSupported`; 介质格式化失败或不支持时返回 `KernelError`.
     fn fs_format(&self) -> KernelResult<()> {
         Err(KernelError::NotSupported)
+    }
+}
+
+/// 被 bpffs 钉住的 BPF 对象 (`Arc` 强引用即引用计数).
+#[derive(Clone)]
+pub enum BpfPinObject {
+    /// 钉住的 BPF map.
+    Map(Arc<crate::privileged::debug::BpfMap>),
+    /// 钉住的 BPF 程序.
+    Prog(Arc<crate::privileged::debug::BpfProg>),
+}
+
+/// 挂载表持有的文件系统绑定.
+///
+/// 静态注册后端以 [`MountFsRef::Static`] 零拷贝引用；需要每挂载独立
+/// superblock 状态的后端 (如 bpffs) 在挂载时创建 [`MountFsRef::Owned`]，
+/// 由挂载表克隆共享、全部卸载后随 `Arc` 释放.
+#[derive(Clone)]
+pub enum MountFsRef {
+    /// 全局静态注册的文件系统实例.
+    Static(&'static dyn FileSystem),
+    /// 挂载期创建的每挂载文件系统实例.
+    Owned(Arc<dyn FileSystem>),
+}
+
+impl MountFsRef {
+    /// 取得底层 `FileSystem` trait object (对象生命周期为 `'static`).
+    #[must_use]
+    pub fn as_fs(&self) -> &(dyn FileSystem + 'static) {
+        match self {
+            Self::Static(fs) => *fs,
+            Self::Owned(fs) => fs.as_ref(),
+        }
+    }
+
+    /// 判断两个绑定是否指向同一个后端对象 (同一挂载/克隆命名空间共享).
+    #[must_use]
+    pub fn same_object(&self, other: &Self) -> bool {
+        core::ptr::eq(self.as_fs(), other.as_fs())
+    }
+}
+
+impl core::ops::Deref for MountFsRef {
+    type Target = dyn FileSystem;
+
+    fn deref(&self) -> &Self::Target {
+        self.as_fs()
     }
 }
 

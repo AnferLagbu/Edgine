@@ -23,10 +23,11 @@
 //! fd 上限唯一由 `privileged::proc::fd_table::MAX_FDS_PER_PROCESS` 承载.
 
 use crate::functions::fs::vfs_types::{
-    FileSystem, FsType, KernelError, VFS_MAX_MOUNTS, VFS_MAX_PATH,
+    FileSystem, FsType, KernelError, MountFsRef, VFS_MAX_MOUNTS, VFS_MAX_PATH,
 };
 use crate::privileged::sync::IrqSpinLock as Mutex;
 use alloc::string::String;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 // 路径上限必须与进程 FS 上下文缓冲同宽: 双方经 `root_into` / `cwd_into`
@@ -37,13 +38,14 @@ const _: () = assert!(
 );
 
 /// 单个挂载点条目 (路径 + 文件系统标识)
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub struct VfsMount {
     /// 挂载点在真实路径空间中的位置 (NUL 结尾)
     pub path: [u8; VFS_MAX_PATH],
     fs_type: FsType,
-    /// E6-4: trait object 分发 (优先于 `fs_type` match)
-    fs: Option<&'static dyn FileSystem>,
+    /// E6-4: trait object 绑定 (优先于 `fs_type` match); 可为静态注册实例或
+    /// 挂载期创建的每挂载实例, 克隆挂载表共享同一 `Arc`.
+    fs: Option<MountFsRef>,
     /// 该槽位是否已被占用
     pub used: bool,
 }
@@ -103,15 +105,28 @@ impl VfsMount {
         self.fs_type.as_str()
     }
 
-    /// E6-4: 获取 trait object (优先于 `fs_type` match)
+    /// E6-4: 获取文件系统绑定 (优先于 `fs_type` match).
+    ///
+    /// 返回克隆的 [`MountFsRef`]: 静态后端为指针拷贝, 每挂载实例为 `Arc`
+    /// 克隆, 调用方在挂载表锁外仍可安全持有.
     #[must_use]
-    pub fn get_fs(&self) -> Option<&'static dyn FileSystem> {
-        self.fs
+    pub fn get_fs(&self) -> Option<MountFsRef> {
+        self.fs.clone()
     }
 
-    /// E6-4: 设置 trait object (注册文件系统时调用)
+    /// E6-4: 设置静态注册的 trait object.
     pub fn set_fs(&mut self, fs: &'static dyn FileSystem) {
-        self.fs = Some(fs);
+        self.fs = Some(MountFsRef::Static(fs));
+    }
+
+    /// 设置挂载期创建的独立后端实例 (如 bpffs 每挂载 superblock).
+    pub fn set_fs_instance(&mut self, fs: Arc<dyn FileSystem>) {
+        self.fs = Some(MountFsRef::Owned(fs));
+    }
+
+    /// 清空挂载槽位的后端绑定 (卸载时释放 `Arc`, 最后引用回收 superblock 状态).
+    pub fn clear_fs(&mut self) {
+        self.fs = None;
     }
 }
 
@@ -123,8 +138,8 @@ pub struct ResolvedMount {
     pub rel_path: &'static str,
     /// 该挂载点登记的文件系统类型
     pub fs_type: FsType,
-    /// E6-4: trait object (优先于 `fs_type`)
-    pub fs: Option<&'static dyn FileSystem>,
+    /// E6-4: trait object 绑定 (优先于 `fs_type`)
+    pub fs: Option<MountFsRef>,
 }
 
 /// 初始挂载命名空间固定 ID (与 `MountNamespace::new` 的初值一致)
@@ -137,11 +152,16 @@ struct MountNamespaceTable {
     mounts: [VfsMount; VFS_MAX_MOUNTS],
 }
 
+/// 构造空挂载表 (`VfsMount` 含 `Arc` 绑定, 不再 `Copy`, 不能直接用数组 repeat).
+fn empty_mounts() -> [VfsMount; VFS_MAX_MOUNTS] {
+    core::array::from_fn(|_| VfsMount::new())
+}
+
 impl MountNamespaceTable {
     fn empty(id: u64) -> Self {
         Self {
             id,
-            mounts: [VfsMount::new(); VFS_MAX_MOUNTS],
+            mounts: empty_mounts(),
         }
     }
 }
@@ -155,13 +175,13 @@ fn ensure_mount_table(tables: &mut Vec<MountNamespaceTable>, id: u64, parent_id:
         return idx;
     }
     let mounts = if id == INIT_MOUNT_NS_ID {
-        [VfsMount::new(); VFS_MAX_MOUNTS]
+        empty_mounts()
     } else if let Some(parent) = tables.iter().find(|t| t.id == parent_id) {
-        parent.mounts
+        parent.mounts.clone()
     } else if let Some(root) = tables.iter().find(|t| t.id == INIT_MOUNT_NS_ID) {
-        root.mounts
+        root.mounts.clone()
     } else {
-        [VfsMount::new(); VFS_MAX_MOUNTS]
+        empty_mounts()
     };
     tables.push(MountNamespaceTable { id, mounts });
     tables.len() - 1
@@ -299,7 +319,7 @@ impl VfsManager {
             return;
         }
         let parent_idx = ensure_mount_table(&mut tables, parent_id, INIT_MOUNT_NS_ID);
-        let mounts = tables[parent_idx].mounts;
+        let mounts = tables[parent_idx].mounts.clone();
         tables.push(MountNamespaceTable {
             id: child_id,
             mounts,
@@ -366,11 +386,8 @@ impl VfsManager {
         })
     }
 
-    /// E6-4: 解析挂载点, 同时返回 trait object (优先于 `fs_type`)
-    pub fn resolve_mount_fs(
-        &self,
-        path: &str,
-    ) -> Option<(usize, FsType, Option<&'static dyn FileSystem>)> {
+    /// E6-4: 解析挂载点, 同时返回 trait object 绑定 (优先于 `fs_type`)
+    pub fn resolve_mount_fs(&self, path: &str) -> Option<(usize, FsType, Option<MountFsRef>)> {
         self.with_current_mounts(|mounts| {
             let mount_idx = find_mount_idx(mounts, path)?;
             let mount = &mounts[mount_idx];
@@ -386,11 +403,11 @@ impl VfsManager {
         })
     }
 
-    /// 按挂载槽位取后端 `FileSystem` trait object（`fstatfs` 用）.
+    /// 按挂载槽位取后端 `FileSystem` 绑定（`fstatfs` 用）.
     ///
     /// 槽位越界、未占用或未绑定 trait object 时返回 `None`.
     #[must_use]
-    pub fn fs_by_mount_idx(&self, mount_idx: u32) -> Option<&'static dyn FileSystem> {
+    pub fn fs_by_mount_idx(&self, mount_idx: u32) -> Option<MountFsRef> {
         let idx = usize::try_from(mount_idx).ok()?;
         if idx >= VFS_MAX_MOUNTS {
             return None;
@@ -404,7 +421,7 @@ impl VfsManager {
     /// 复制当前进程挂载命名空间的挂载表快照 (`/proc/mounts` 渲染用).
     #[must_use]
     pub fn current_mounts(&self) -> [VfsMount; VFS_MAX_MOUNTS] {
-        self.with_current_mounts(|mounts| *mounts)
+        self.with_current_mounts(core::clone::Clone::clone)
     }
 
     /// 同步全部挂载命名空间中的文件系统, 返回 0 或最近一次负 errno.
@@ -413,20 +430,22 @@ impl VfsManager {
     pub fn sync_mounted_filesystems(&self) -> i32 {
         let tables = self.mount_tables.lock();
         let mut last_err: i32 = 0;
-        let mut seen: Vec<&'static dyn FileSystem> = Vec::new();
+        let mut seen: Vec<MountFsRef> = Vec::new();
         for table in tables.iter() {
             for mount in &table.mounts {
                 if !mount.used {
                     continue;
                 }
                 if let Some(fs) = mount.get_fs() {
-                    if seen.iter().any(|existing| core::ptr::eq(*existing, fs)) {
+                    if seen.iter().any(|existing| existing.same_object(&fs)) {
                         continue;
                     }
+                    let sync_fs = fs.clone();
                     seen.push(fs);
                     // SAFETY: fs_sync 为 FileSystem trait 的纯机制调用, 不引用
-                    // 裸指针; 互斥由 VFS_MANAGER 挂载表锁维护.
-                    match fs.fs_sync() {
+                    // 裸指针; 每挂载 Arc 实例在 seen 中保活, 互斥由
+                    // VFS_MANAGER 挂载表锁维护.
+                    match sync_fs.fs_sync() {
                         Ok(()) => {}
                         Err(e) => {
                             last_err = e.as_i32();
@@ -513,6 +532,43 @@ impl VfsManager {
         })
     }
 
+    /// 挂载一个挂载期创建的独立 `FileSystem` 实例 (`Arc` 由挂载表持有).
+    ///
+    /// 与 [`VfsManager::mount_with_fs_idx`] 的差别: 该实例不来自全局注册表,
+    /// 每个挂载调用创建一个 (例如 bpffs 每挂载 superblock). 克隆挂载命名空间
+    /// 复制 `Arc`, 因此克隆出的挂载共享同一实例/状态; 只卸载一方不会销毁
+    /// 另一方仍引用的状态, 所有挂载卸载后 `Arc` 归零并释放 pin 表.
+    ///
+    /// # Errors
+    /// 当该路径已挂载时返回 `AlreadyExists`; 当挂载表已满时返回 `NoSpace`.
+    pub fn mount_with_fs_instance_idx(
+        &self,
+        path: &str,
+        fs_name: &str,
+        fs: Arc<dyn FileSystem>,
+    ) -> Result<usize, KernelError> {
+        self.with_current_mounts_mut(|mounts| {
+            for mount in mounts.iter() {
+                if mount.used && mount.get_path() == path {
+                    return Err(KernelError::AlreadyExists);
+                }
+            }
+
+            for (idx, mount) in mounts.iter_mut().enumerate() {
+                if !mount.used {
+                    mount.set_path(path);
+                    mount.set_fs_type(fs_name);
+                    mount.set_fs_instance(fs);
+                    mount.used = true;
+
+                    return Ok(idx);
+                }
+            }
+
+            Err(KernelError::NoSpace)
+        })
+    }
+
     /// 指定路径是否恰为某个已用挂载点 (精确匹配, 不做最长前缀归并).
     ///
     /// 与 [`VfsManager::find_mount`] 的区别: 后者把任意子路径归并到覆盖它的挂载,
@@ -559,6 +615,10 @@ impl VfsManager {
                     // 卸载前清空 dcache/icache
                     crate::functions::fs::dcache::flush_all();
                     mount.used = false;
+                    // 释放挂载表持有的实例引用; 若命名空间克隆仍引用同一
+                    // superblock, 其 pin/目录状态继续存活, 最后一个引用释放后
+                    // 随 Arc 自然销毁.
+                    mount.clear_fs();
                     return Ok(());
                 }
             }

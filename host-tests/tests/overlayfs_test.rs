@@ -21,7 +21,7 @@
 
 use edgine::kernel::functions::fs::init as fs_init;
 use edgine::kernel::functions::fs::overlayfs::overlay_fs;
-use edgine::kernel::functions::fs::{FileSystem, SubjectId, VFS_MANAGER, vfs_mount_safe};
+use edgine::kernel::functions::fs::{MountFsRef, SubjectId, VFS_MANAGER, vfs_mount_safe};
 use edgine::kernel::privileged::error::KernelError;
 use std::sync::{Mutex, Once};
 
@@ -56,7 +56,7 @@ fn ensure_overlay_ready() {
 }
 
 /// 取 lowerdir 挂载的 ramfs `FileSystem` (用于预置下层数据 / 校验下层残留).
-fn lower_ramfs() -> &'static dyn FileSystem {
+fn lower_ramfs() -> MountFsRef {
     let (_, _, fs) = VFS_MANAGER
         .resolve_mount_fs("/lower/probe")
         .expect("lowerdir 未挂载");

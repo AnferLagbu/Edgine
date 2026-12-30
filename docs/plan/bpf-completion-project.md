@@ -1,6 +1,6 @@
 # BPF 子系统完整化工程
 
-> BPF 当前是封闭的解释器子集：最初只能创建 Hash/Array map、加载经简化验证的程序，缺少 Linux ABI 对齐、进程 FD 所有权、安全配额、完整验证器、运行时预算与程序挂载/执行闭环。本工程按「先定 ABI → 安全边界 → 验证器/运行时 → map 语义 → 执行闭环 → 可观测性与验收 → 对象持久引用与跨进程传递」推进，逐项关闭 [unimplemented-unwired-register.md](./unimplemented-unwired-register.md) 的 B-01..B-17（B-15 完整 helper 集与 B-16 JIT 保留为 `[~]` 后置边界）；BPF-6 收口时保留的显式拒绝边界已登记为 B-18..B-24（见「BPF-6 边界记账」）；用户批注要求把 `BPF_OBJ_GET`、`BPF_OBJ_PIN` 与跨进程 fd passing 纳入工程，**BPF-8** 已收口并把 bpffs 最小子集边界登记为 **B-25**。
+> BPF 当前是封闭的解释器子集：最初只能创建 Hash/Array map、加载经简化验证的程序，缺少 Linux ABI 对齐、进程 FD 所有权、安全配额、完整验证器、运行时预算与程序挂载/执行闭环。本工程按「先定 ABI → 安全边界 → 验证器/运行时 → map 语义 → 执行闭环 → 可观测性与验收 → 对象持久引用与跨进程传递」推进，逐项关闭 [unimplemented-unwired-register.md](./unimplemented-unwired-register.md) 的 B-01..B-17（B-15 完整 helper 集与 B-16 JIT 保留为 `[~]` 后置边界）；BPF-6 收口时保留的显式拒绝边界已登记为 B-18..B-24（见「BPF-6 边界记账」）；用户批注要求把 `BPF_OBJ_GET`、`BPF_OBJ_PIN` 与跨进程 fd passing 纳入工程，**BPF-8** 已收口并把 bpffs 最小子集边界登记为 **B-25**；随后按用户裁定另立 [BPF 边界收口工程（批次 1）](./bpf-boundary-closure-project.md)，**BPF-9** 已收口 B-25a（bpffs 每挂载实例与命名空间隔离），B-25 剩余对象文件 flags/普通文件视图边界继续挂账。
 
 ## 工程计划 BPF: BPF 子系统完整化
 
@@ -64,6 +64,12 @@
   - 方案：按 Linux `union bpf_attr` 在 `edgine-abi::bpf` 补 `BPF_OBJ_PIN`/`BPF_OBJ_GET` 常量、attr 最小长度/字段偏移与对象文件 flags；新增 `FsType::BpfFs` 与 `functions::fs::bpffs` 最小伪文件系统（目录 + 叶节点 pin、pin/get/unpin/rmdir、路径校验、refcount 回收、权限门、配额）；`bpf_syscall` 接入 `BPF_OBJ_PIN`/`BPF_OBJ_GET` 并保持 fail-closed；宿主回归锁、双架构 QEMU 探针验证 pin/get、重复 pin、unpin 后 `ENOENT`、SCM_RIGHTS 跨进程共享与接收方权限门，同步台账与边界记账。
   - 状态：[X]
   - 详情：① ABI：`src/rust/edgine-abi/src/bpf.rs` 新增 `BPF_OBJ_PIN=6`/`BPF_OBJ_GET=7`、PIN attr 最小 16 字节（`pathname=0`、`bpf_fd=8`、`file_flags=12`）、GET attr 最小 16 字节（12..16 对齐填充须 0）、`BPF_F_RDONLY=1<<3`/`BPF_F_WRONLY=1<<4`。② bpffs：`fs/vfs_types.rs` 增加 `FsType::BpfFs`（`from_name("bpffs")`、`as_str`、`is_nodev`），`fs/mod.rs` 注册 `"bpffs"`，`fs/vfs_mount.rs` 通用挂载分支纳入 `BpfFs`；`functions/fs/bpffs.rs` 以静态目录表与 pin 表（各上限 256）保存 `Arc<BpfMap>`/`Arc<BpfProg>` 强引用，支持 `stat`/`mkdir`/`unlink`/`rmdir`/`resolve_path`，`open`/`read`/`write`/`readdir`/`rename`/`chmod`/`chown`/`seek` 显式 `EOPNOTSUPP`；目录/取消 pin/删目录权限经 `functions/fs/authorize.rs::require_system_bpf`（SYSTEM 域 `SYSTEM_CAP_BPF`）出口检查，不绕过 fs/SGEG 边界；`fs_init` 仅在当前挂载表无 bpffs 挂载时清残留 pin 状态。③ 命令：`functions/debug/ebpf.rs` 实现 `bpf_cmd_obj_pin`/`bpf_cmd_obj_get`，路径须解析到当前挂载表中的 bpffs 挂载；空路径/非法 UTF-8/attr 尾非零/未知 flags/双向 flags 返回 `EINVAL`，已知 `BPF_F_RDONLY|BPF_F_WRONLY` 返回 `EOPNOTSUPP`，NULL pathname `EFAULT`；PIN 的 fd 必须为当前进程 BPF map/prog（否则 `EBADF`），重复 pin `EEXIST`、父目录缺失 `ENOENT`、父节点为叶节点 `ENOTDIR`、根/目录 `EISDIR`、配额满 `ENOSPC`；GET 从 pin 重建 fd（`install_bpf_file`），unpin 后 `ENOENT`，根/目录 `EISDIR`；对象 fd 经 `close` 后 pin 仍持有引用，取消 pin 且无 fd 后由 `Arc` 回收。④ 跨进程：`BPF_OBJ_GET` 重建的 map/prog fd 与 `SCM_RIGHTS` 传递的 `OpenFile` 句柄共享同一 `Arc` 对象；探针中父进程发送 map fd 后关闭原 fd，子进程接收并更新 key=7 为 `0x0bad_f00d_cafe_1234`，父进程经 bpffs GET 观察到共享新值并验证 prog GET 后 `PROG_TEST_RUN` retval=1；子进程调用 `auth_create`/`auth_login` 切换为无 `SYSTEM_CAP_BPF` 的普通身份后，对已收到的 BPF fd 发起 BPF 调用返回 `EPERM`，验证权限门不随 fd 传递失效。负控制：发送 `-1` 返回 `EBADF` 且不污染消息队列；8 字节控制缓冲接收有效 BPF fd 时 `MSG_CTRUNC` 且不交付 fd、原 fd 仍有效。⑤ 顺带修复探针暴露的基础缺陷：`privileged/sgeg/csprng.rs` 盐熵回退路径 `idx * 常量` 改为 `wrapping_mul`（无 RDRAND 的 QEMU 下生成多字节盐会乘法溢出 panic）；`privileged/sgeg/identity.rs::generate_pwm` 清最高位，保证系统调用 ABI 的 PWM 正值约定（否则约一半身份 `auth_create`/`auth_login` 返回负数被误判失败），回归锁 `sgeg_login_arg_order_test::generated_pwm_is_positive_and_salt_fallback_is_overflow_free`。⑥ 用户态与门禁：`src/user/lib/src/sys/process.rs` 增 `auth_create` 薄封装，`bpf_probe.rs` 追加 `[BPF] PASS: obj_pin_get_scm_rights`（失败 `[BPF] FAIL: <step>`）；`scripts/qemu_bpf_probe_test.sh` 同时等待 BPF-7 与 BPF-8 两个 PASS 标记，双架构通过；宿主回归锁 `host-tests/tests/bpf_obj_pin_get_test.rs` 7 例覆盖 ABI/挂载/注册表、pin→close→get、重复 pin/配额/错误码、unpin/rmdir、权限门与源码契约。边界见 `DECISION-BPF-08` 与台账 B-25。
+
+- **BPF-9 边界收口（批次 1）：bpffs 每挂载实例与挂载命名空间隔离（B-25a）**
+  - 描述：承接 BPF-8 残留边界，按用户裁定单独立项「BPF 边界收口-1」，把 bpffs 目录/pin 表从全局静态锁迁为每挂载 `BpfFs` 实例，补齐多挂载/克隆命名空间/卸载重挂的隔离与回收语义；完整施工编排见 [bpf-boundary-closure-project.md](./bpf-boundary-closure-project.md)。
+  - 方案：VFS 增 `MountFsRef::{Static, Owned}` 与 `BpfPinObject` / `FileSystem::{fs_bpf_pin, fs_bpf_get}` 扩展钩子；`VfsMount` 由 `Copy` 改为 `Clone` 并持有每挂载 `Arc<dyn FileSystem>`；`FsType::BpfFs` 挂载分支每调用创建 `Arc<BpfFs>`；`VFS_MANAGER::mount_with_fs_instance_idx` 注册绑定，卸载清空绑定释放 `Arc`，克隆挂载命名空间复制同一 `Arc`；`BpfFs` 实例内 `BPFFS_STATE.bpffs_state` 具名叶锁（层级 11）；`BPF_OBJ_PIN/GET` 经路径解析到的挂载实例分派；新增宿主隔离测试与 QEMU 双挂载探针断言。
+  - 状态：[X]
+  - 详情：实现见 [src/kernel/functions/fs/vfs_types.rs](../../src/kernel/functions/fs/vfs_types.rs)（`BpfPinObject`/`MountFsRef`/trait 扩展）、[vfs_manager.rs](../../src/kernel/functions/fs/vfs_manager.rs)（`VfsMount` 实例绑定、`mount_with_fs_instance_idx`、卸载清绑定、挂载表克隆）、[vfs_mount.rs](../../src/kernel/functions/fs/vfs_mount.rs)（`FsType::BpfFs` 每挂载实例化）、[bpffs.rs](../../src/kernel/functions/fs/bpffs.rs)（实例内目录/pin 表与锁、`fs_bpf_pin/get`）、[ebpf.rs](../../src/kernel/functions/debug/ebpf.rs)（`resolve_bpffs_mount` 返回挂载绑定并调用实例 trait 方法）。回归锁：[bpf_obj_pin_get_test.rs](../../host-tests/tests/bpf_obj_pin_get_test.rs)（7 例更新为挂载实例操作）、新增 [bpf_bpffs_isolation_test.rs](../../host-tests/tests/bpf_bpffs_isolation_test.rs)（2 例：独立双挂载隔离、克隆命名空间共享/卸载重挂隔离）；QEMU 探针 `src/user/init-test/src/bpf_probe.rs` 追加第二 bpffs 挂载 `/sys/fs/bpf2` 跨实例隔离与同对象双 pin 生命周期断言（仍输出 `[BPF] PASS: obj_pin_get_scm_rights`）。锁序：`BPFFS_STATE.bpffs_state` 由 symbol 锚迁为 lockdep 锚并保持层级 11，`scripts/lock_class_order.json` 与 `docs/explain/ref-lock-order.md` 同批更新。决策记录见 `DECISION-BPF-09`；B-25 由 `[]` 转为 `[~]`（隔离部分关闭，剩余对象文件 flags/普通文件视图继续挂账）。
 
 ### B-01 方案对比（已拍板：方案 A）
 
@@ -145,7 +151,7 @@
   - 描述：承接用户批注「安排进工程」；补齐 `BPF_OBJ_PIN`/`BPF_OBJ_GET` 未实现边界与 BPF fd 跨进程 passing 的专项验收。
   - 方案：按 Linux `union bpf_attr` 补齐 ABI 单源常量与字段，落地 bpffs 最小子集与 `BPF_OBJ_PIN`/`BPF_OBJ_GET`，并用宿主回归锁与双架构 QEMU 探针验证 pin/get/unpin、引用回收、SCM_RIGHTS 跨进程共享及无能力身份 `EPERM`。
   - 状态：[X]
-  - 详情：代码、宿主契约锁、用户态探针、双架构 QEMU 腿与文档证据见上条 BPF-8 详情；`DECISION-BPF-08` 记录 bpffs 最小语义、错误码与边界，台账 B-25 登记 bpffs 最小子集边界；BPF-0..BPF-8 全部收口。
+  - 详情：代码、宿主契约锁、用户态探针、双架构 QEMU 腿与文档证据见上条 BPF-8 详情；`DECISION-BPF-08` 记录 bpffs 最小语义、错误码与边界，台账 B-25 登记 bpffs 最小子集边界；BPF-0..BPF-8 全部收口。BPF-9 已在 [bpf-boundary-closure-project.md](./bpf-boundary-closure-project.md) 收口 B-25a（bpffs 每挂载实例与命名空间隔离），本册 BPF-8 的「全局静态 pin 表」描述为历史基线。
 
 ### BPF-6 边界记账（B-18..B-24）
 
@@ -201,6 +207,11 @@
   - 方案：ABI 见 `edgine-abi::bpf`；bpffs 见 `src/kernel/functions/fs/bpffs.rs`、`fs/vfs_types.rs`、`fs/mod.rs`、`fs/vfs_mount.rs` 与 `fs/authorize.rs::require_system_bpf`；命令见 `src/kernel/functions/debug/ebpf.rs`；用户封装/探针见 `src/user/lib/src/sys/process.rs::auth_create`、`src/user/init-test/src/bpf_probe.rs`；门禁见 `scripts/qemu_bpf_probe_test.sh`；回归锁见 `host-tests/tests/bpf_obj_pin_get_test.rs`（7 例）与 `sgeg_login_arg_order_test::generated_pwm_is_positive_and_salt_fallback_is_overflow_free`；边界台账 B-25。
   - 状态：[X]
 
+- **DECISION-BPF-09：bpffs 每挂载 superblock 状态、命名空间共享与卸载回收契约**
+  - 描述：① 每次 `mount("bpffs")` 创建独立 `BpfFs` 实例（空目录表 + 空 pin 表），注册表 `BPFFS_FS` 仅作注册模板，不承载挂载状态；同命名空间内多次挂载的目录/ pin 表与配额完全隔离。② `VFS_MANAGER.clone_mount_namespace` 与 `unshare(CLONE_NEWNS)` 复制挂载表里的 `Arc<dyn FileSystem>`，克隆命名空间共享同一 bpffs superblock 状态（遵循 Linux 挂载命名空间克隆语义）；子命名空间卸载 bpffs 只移除本命名空间挂载引用，父命名空间 pin 继续存活；子命名空间同路径重新挂载创建新实例，不继承父实例同路径 pin。③ 卸载槽位清空 `MountFsRef` 并释放 `Arc`；最后一个挂载引用（含克隆命名空间/挂载快照）释放后 `BpfFs` 析构，pin 持有的 `Arc<BpfMap>`/`Arc<BpfProg>` 随之释放，不依赖全局 `fs_init` 清残留。④ `BPF_OBJ_PIN/GET` 通过路径解析返回的挂载绑定分派 `fs_bpf_pin`/`fs_bpf_get`，不再直调全局静态函数；卸载后路径不再属于 bpffs 返回 `EINVAL`，新实例缺路径返回 `ENOENT`，既有权限门/错误码/配额语义不变。⑤ 每实例目录/pin 锁具名为 `BPFFS_STATE.bpffs_state`（层级 11 具名叶锁，`IrqSpinLock::named_lazy`），持锁只访问实例内 BTreeMap/BTreeSet 与克隆 Arc；`scripts/lock_class_order.json` 由 symbol 锚改为 lockdep 锚并同步 `docs/explain/ref-lock-order.md`。
+  - 方案：实现见 `functions/fs/{vfs_types,vfs_manager,vfs_mount,bpffs}.rs`、`functions/debug/ebpf.rs`、`functions/fs/{xattr,overlayfs,handle}.rs`；回归锁见 `host-tests/tests/bpf_obj_pin_get_test.rs`（7 例）与新增 `host-tests/tests/bpf_bpffs_isolation_test.rs`（2 例）；QEMU 探针 `src/user/init-test/src/bpf_probe.rs` 增加第二 bpffs 挂载 `/sys/fs/bpf2` 的跨实例隔离/同对象双 pin 断言；B-25 剩余对象文件 flags 与普通文件视图继续挂账。详细编排见 [bpf-boundary-closure-project.md](./bpf-boundary-closure-project.md)。
+  - 状态：[X]
+
 ### 验收门槛
 
 - **每批收口**
@@ -210,7 +221,8 @@
 
 ### 关联
 
-- 缺口台账：[unimplemented-unwired-register.md](./unimplemented-unwired-register.md) BPF 节（B-01..B-25；B-18..B-24 为 BPF-6 边界记账，B-25 为 BPF-8 bpffs 最小子集边界）
+- 缺口台账：[unimplemented-unwired-register.md](./unimplemented-unwired-register.md) BPF 节（B-01..B-25；B-18..B-24 为 BPF-6 边界记账，B-25 为 bpffs 边界：隔离部分已由 BPF-9 关闭，对象文件 flags/普通文件视图继续挂账）
+- BPF 边界收口工程（批次 1）：[bpf-boundary-closure-project.md](./bpf-boundary-closure-project.md)
 - 活跃任务总览：[progress-active-tasks.md](./progress-active-tasks.md)
 - K-3 验证器类型追踪历史：[decision-d-kview-retirement.md](./decision-d-kview-retirement.md)
 - 验证器：[src/kernel/functions/debug/ebpf_verifier.rs](../../src/kernel/functions/debug/ebpf_verifier.rs)
@@ -221,4 +233,5 @@
 - 用户态 BPF 探针：[bpf_probe.rs](../../src/user/init-test/src/bpf_probe.rs)
 - BPF 双架构 QEMU 门禁：[qemu_bpf_probe_test.sh](../../scripts/qemu_bpf_probe_test.sh)
 - BPF-8 宿主回归锁：[bpf_obj_pin_get_test.rs](../../host-tests/tests/bpf_obj_pin_get_test.rs)
+- BPF-9 宿主隔离回归锁：[bpf_bpffs_isolation_test.rs](../../host-tests/tests/bpf_bpffs_isolation_test.rs)
 - ABI 单源：[src/rust/edgine-abi/src/bpf.rs](../../src/rust/edgine-abi/src/bpf.rs)

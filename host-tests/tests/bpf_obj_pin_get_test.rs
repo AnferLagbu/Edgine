@@ -11,10 +11,9 @@
 use std::sync::{Mutex, Once};
 
 use edgine::kernel::functions::debug::ebpf::{self, BpfInsn};
-use edgine::kernel::functions::fs::bpffs::BPFFS_FS;
 use edgine::kernel::functions::fs::open::close_syscall;
 use edgine::kernel::functions::fs::{
-    self, FileSystem, KernelError, SubjectId, VFS_MANAGER, vfs_mount_safe, vfs_unlink_safe,
+    self, KernelError, MountFsRef, SubjectId, VFS_MANAGER, vfs_mount_safe, vfs_unlink_safe,
 };
 use edgine::kernel::privileged::debug::ebpf::opcode;
 use edgine::kernel::privileged::proc::{PROCESS_TABLE, Process, Scheduler};
@@ -63,6 +62,15 @@ fn init_once() {
             "mount(\"bpffs\") 必须成功"
         );
     });
+}
+
+/// 取当前 `MOUNT` 挂载点的 bpffs 实例 (每挂载独立状态, 不能绕过挂载表直调模板).
+fn mounted_bpffs() -> MountFsRef {
+    let (_, fs_type, fs) = VFS_MANAGER
+        .resolve_mount_fs("/sys/fs/bpf/state-probe")
+        .expect("bpffs 必须已挂载");
+    assert_eq!(fs_type, edgine::kernel::functions::fs::FsType::BpfFs);
+    fs.expect("bpffs 挂载必须绑定实例")
 }
 
 fn put_u32(buf: &mut [u8], off: usize, value: u32) {
@@ -253,7 +261,7 @@ fn map_pin_get_close_and_unpin_lifecycle() {
     init_once();
     let _proc = TestProc::new("bpf8-map-pin");
     assert_eq!(
-        BPFFS_FS.fs_mkdir("m8", SubjectId::new(PWM)),
+        mounted_bpffs().fs_mkdir("m8", SubjectId::new(PWM)),
         Ok(()),
         "创建 pin 子目录"
     );
@@ -305,7 +313,7 @@ fn map_pin_get_close_and_unpin_lifecycle() {
 
     // 非空目录不可 rmdir；取消两个 pin 后可回收.
     assert_eq!(
-        BPFFS_FS.fs_rmdir("m8", SubjectId::new(PWM)),
+        mounted_bpffs().fs_rmdir("m8", SubjectId::new(PWM)),
         Err(KernelError::NotEmpty)
     );
     assert_eq!(vfs_unlink_safe("/sys/fs/bpf/m8/map1", PWM), 0);
@@ -316,7 +324,7 @@ fn map_pin_get_close_and_unpin_lifecycle() {
         "取消 pin 后 GET 必须 ENOENT"
     );
     assert_eq!(
-        BPFFS_FS.fs_rmdir("m8", SubjectId::new(PWM)),
+        mounted_bpffs().fs_rmdir("m8", SubjectId::new(PWM)),
         Ok(()),
         "空目录应可回收"
     );
@@ -331,7 +339,7 @@ fn prog_pin_get_round_trip() {
     let _guard = GLOBAL.lock().expect("全局测试锁");
     init_once();
     let _proc = TestProc::new("bpf8-prog-pin");
-    assert_eq!(BPFFS_FS.fs_mkdir("p8", SubjectId::new(PWM)), Ok(()));
+    assert_eq!(mounted_bpffs().fs_mkdir("p8", SubjectId::new(PWM)), Ok(()));
     let fd = load_socket_filter(b"pinned_prog");
     let id = prog_id(fd);
     let path = b"/sys/fs/bpf/p8/prog1\0";
@@ -345,7 +353,7 @@ fn prog_pin_get_round_trip() {
     assert_eq!(close_syscall(i32::try_from(got).expect("got")), Ok(0));
     assert_eq!(vfs_unlink_safe("/sys/fs/bpf/p8/prog1", PWM), 0);
     assert_eq!(syscall(abi::BPF_OBJ_GET, &get), -2);
-    assert_eq!(BPFFS_FS.fs_rmdir("p8", SubjectId::new(PWM)), Ok(()));
+    assert_eq!(mounted_bpffs().fs_rmdir("p8", SubjectId::new(PWM)), Ok(()));
 }
 
 #[test]
@@ -353,7 +361,7 @@ fn obj_pin_get_fail_closed_contracts() {
     let _guard = GLOBAL.lock().expect("全局测试锁");
     init_once();
     let _proc = TestProc::new("bpf8-errors");
-    assert_eq!(BPFFS_FS.fs_mkdir("e8", SubjectId::new(PWM)), Ok(()));
+    assert_eq!(mounted_bpffs().fs_mkdir("e8", SubjectId::new(PWM)), Ok(()));
     let fd = create_map(b"err_map");
     let valid = b"/sys/fs/bpf/e8/obj\0";
 
@@ -427,7 +435,7 @@ fn obj_pin_get_fail_closed_contracts() {
         "以 pinned 叶节点为父目录必须 ENOTDIR"
     );
     assert_eq!(vfs_unlink_safe("/sys/fs/bpf/e8/p", PWM), 0);
-    assert_eq!(BPFFS_FS.fs_rmdir("e8", SubjectId::new(PWM)), Ok(()));
+    assert_eq!(mounted_bpffs().fs_rmdir("e8", SubjectId::new(PWM)), Ok(()));
     assert_eq!(close_syscall(i32::try_from(fd).expect("fd")), Ok(0));
 }
 
@@ -436,7 +444,7 @@ fn obj_pin_get_requires_bpf_capability() {
     let _guard = GLOBAL.lock().expect("全局测试锁");
     init_once();
     let _proc = TestProc::new("bpf8-cap-gate");
-    assert_eq!(BPFFS_FS.fs_mkdir("c8", SubjectId::new(PWM)), Ok(()));
+    assert_eq!(mounted_bpffs().fs_mkdir("c8", SubjectId::new(PWM)), Ok(()));
     let fd = create_map(b"cap_map");
     let path = b"/sys/fs/bpf/c8/m\0";
     assert_eq!(syscall(abi::BPF_OBJ_PIN, &obj_pin_attr(path, fd, 0)), 0);
@@ -459,7 +467,7 @@ fn obj_pin_get_requires_bpf_capability() {
         "无 SYSTEM_CAP_BPF 身份 GET 必须 EPERM"
     );
     assert_eq!(
-        BPFFS_FS.fs_unlink("c8/m", SubjectId::new(pwm)),
+        mounted_bpffs().fs_unlink("c8/m", SubjectId::new(pwm)),
         Err(KernelError::PermissionDenied),
         "bpffs 取消 pin 路径也必须要求 SYSTEM_CAP_BPF"
     );
@@ -471,7 +479,7 @@ fn obj_pin_get_requires_bpf_capability() {
     assert!(got >= 3, "bootstrap PWM 0 应可 GET, got {got}");
     assert_eq!(close_syscall(i32::try_from(got).expect("got")), Ok(0));
     assert_eq!(vfs_unlink_safe("/sys/fs/bpf/c8/m", PWM), 0);
-    assert_eq!(BPFFS_FS.fs_rmdir("c8", SubjectId::new(PWM)), Ok(()));
+    assert_eq!(mounted_bpffs().fs_rmdir("c8", SubjectId::new(PWM)), Ok(()));
     assert_eq!(close_syscall(i32::try_from(fd).expect("fd")), Ok(0));
     table.delete(pwm).expect("测试身份清理应成功");
 }
@@ -514,8 +522,12 @@ fn scm_rights_generic_open_file_and_bpf_gate_contracts() {
         "路径解析必须校验 bpffs 挂载类型"
     );
     assert!(
-        ebpf_src.contains("BpfFs::get(&rel)") && ebpf_src.contains("install_bpf_file(file)"),
-        "BPF_OBJ_GET 必须从 pin 表取回对象并重建 fd"
+        ebpf_src.contains("fs.fs_bpf_get(&rel)") && ebpf_src.contains("install_bpf_file(file)"),
+        "BPF_OBJ_GET 必须按路径所属挂载实例取回对象并重建 fd"
+    );
+    assert!(
+        ebpf_src.contains("resolve_bpffs_mount") && ebpf_src.contains("fs.fs_bpf_pin(&rel, obj)"),
+        "BPF_OBJ_PIN 必须解析 bpffs 挂载实例再写入实例内 pin 表"
     );
     let probe = read_repo("src/user/init-test/src/bpf_probe.rs");
     assert!(

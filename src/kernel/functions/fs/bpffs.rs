@@ -11,14 +11,17 @@
 //!   的引用；取消 pin 且所有 fd 关闭后对象由 `Arc` 自然回收；
 //! - 配额：目录表与 pin 表各 256 项上限，超限返回 `ENOSPC`，不静默驱逐；
 //! - 权限：建目录/取消 pin/删目录均要求 SYSTEM 域 `SYSTEM_CAP_BPF`（bootstrap
-//!   PWM 0 恒有）；`bpf_syscall` 入口另行在命令解析前检查同一能力位。
+//!   PWM 0 恒有）；`bpf_syscall` 入口另行在命令解析前检查同一能力位；
+//! - 挂载隔离：每个 `mount("bpffs")` 创建独立的 [`BpfFs`] 实例（目录/pin 表
+//!   在实例内），等同于 Linux 每挂载独立 superblock；挂载命名空间克隆复制
+//!   挂载表中的 `Arc<dyn FileSystem>`，克隆出的挂载共享同一实例/命名空间，
+//!   在子命名空间中卸载或重新挂载不会影响父命名空间的 pin；最后一个挂载
+//!   引用释放时实例析构，pin 持有的对象引用随之归还.
 //!
 //! ## 边界（最小子集，fail-closed）
 //!
 //! - 不实现普通文件创建、读取、写入、重命名、打开、目录遍历（`open`/`read`/
 //!   `write`/`readdir`/`rename` 等显式 `NotSupported`），只承载 BPF 对象 pin；
-//! - 不在 `fs_init` 时清空已有挂载的 pin；仅当当前挂载表中已无 bpffs 挂载
-//!   （例如全部卸载后重新挂载）时才清除残留 pin 表；
 //! - 根目录不可 pin/unlink/rmdir；叶节点不可作为父目录。
 
 use alloc::collections::{BTreeMap, BTreeSet};
@@ -27,29 +30,20 @@ use alloc::sync::Arc;
 
 use super::authorize::require_system_bpf;
 use super::inode::Inode;
-use super::vfs_manager::VFS_MANAGER;
 use super::vfs_types::{
-    FileSystem, FsType, KernelError, KernelResult, SubjectId, VFS_MAX_NAME, VfsDirEntry,
-    VfsFileType, VfsSeekWhence, VfsStat,
+    FileSystem, KernelError, KernelResult, SubjectId, VFS_MAX_NAME, VfsDirEntry, VfsFileType,
+    VfsSeekWhence, VfsStat,
 };
-use crate::privileged::debug::{BpfMap, BpfProg};
 use crate::privileged::sync::IrqSpinLock;
+
+pub use super::vfs_types::BpfPinObject;
 
 /// bpffs 目录表上限（根目录不计入）.
 pub const BPFFS_MAX_DIRS: usize = 256;
 /// bpffs pin 叶节点上限.
 pub const BPFFS_MAX_PINS: usize = 256;
 
-/// 被钉住的 BPF 对象：`Arc` 强引用即引用计数，取消 pin 且无 fd 后自然回收.
-#[derive(Clone)]
-pub enum BpfPinObject {
-    /// 钉住的 BPF map.
-    Map(Arc<BpfMap>),
-    /// 钉住的 BPF 程序.
-    Prog(Arc<BpfProg>),
-}
-
-/// bpffs 静态状态：目录相对路径集合 + pin 路径到对象的映射.
+/// 单个 bpffs 挂载实例 (superblock) 的状态：目录相对路径集合 + pin 路径映射.
 struct BpfFsState {
     dirs: BTreeSet<String>,
     pins: BTreeMap<String, BpfPinObject>,
@@ -64,22 +58,29 @@ impl BpfFsState {
     }
 }
 
-static BPFFS_STATE: IrqSpinLock<BpfFsState> = IrqSpinLock::new(BpfFsState::new());
+/// 注册表模板 — 仅用于 `fs::init` 名称注册与能力探测.
+///
+/// 生产 `mount("bpffs")` 走 [`BpfFs::new`] 创建每挂载独立实例, 不共享本模板
+/// 的状态; 本模板本身不承担挂载点状态, 避免全局单例泄漏.
+pub static BPFFS_FS: BpfFs = BpfFs::new();
 
-/// 全局 bpffs 单例 — 注册到 VFS 注册表.
-pub static BPFFS_FS: BpfFs = BpfFs;
-
-/// bpffs 的 `FileSystem` 实现（状态在静态 pin 表中，实例本身无状态）.
-pub struct BpfFs;
+/// bpffs 实例：每个挂载一份独立的目录/pin 表状态.
+pub struct BpfFs {
+    /// 实例内目录/pin 表锁 (具名叶锁, 层级 11; 只访问 BTreeMap/BTreeSet 与
+    /// 克隆 Arc, 不取其它锁).
+    bpffs_state: IrqSpinLock<BpfFsState>,
+}
 
 impl BpfFs {
-    /// 构造实例.
+    /// 构造一个空的 bpffs 实例 (新挂载 superblock).
     #[must_use]
     pub const fn new() -> Self {
-        Self
+        Self {
+            bpffs_state: IrqSpinLock::named_lazy("BPFFS_STATE.bpffs_state", BpfFsState::new()),
+        }
     }
 
-    /// 按挂载内相对路径钉住对象.
+    /// 在**本挂载实例内**按相对路径钉住对象.
     ///
     /// 调用方（`bpf_syscall`）已完成 `SYSTEM_CAP_BPF` 权限门；本方法负责
     /// 路径规范化、父目录存在性、冲突与配额判定.
@@ -87,12 +88,12 @@ impl BpfFs {
     /// # Errors
     /// 路径非法 `EINVAL`、父目录缺失 `ENOENT`、父节点非目录 `ENOTDIR`、
     /// 目标已存在 `EEXIST`、目标为根目录 `EISDIR`、配额耗尽 `ENOSPC`.
-    pub fn pin(rel_path: &str, obj: BpfPinObject) -> KernelResult<()> {
+    pub fn pin(&self, rel_path: &str, obj: BpfPinObject) -> KernelResult<()> {
         let path = normalize_rel(rel_path)?;
         if path.is_empty() {
             return Err(KernelError::IsDirectory);
         }
-        let mut state = BPFFS_STATE.lock();
+        let mut state = self.bpffs_state.lock();
         if state.pins.contains_key(&path) || state.dirs.contains(&path) {
             return Err(KernelError::AlreadyExists);
         }
@@ -110,13 +111,13 @@ impl BpfFs {
         Ok(())
     }
 
-    /// 按挂载内相对路径取回对象引用（不增加 pin 计数，调用方用于重建 fd）.
+    /// 在**本挂载实例内**按相对路径取回对象引用（用于重建 fd）.
     ///
     /// # Errors
     /// 路径非法 `EINVAL`、目标是目录（含根）`EISDIR`、不存在 `ENOENT`.
-    pub fn get(rel_path: &str) -> KernelResult<BpfPinObject> {
+    pub fn get(&self, rel_path: &str) -> KernelResult<BpfPinObject> {
         let path = normalize_rel(rel_path)?;
-        let state = BPFFS_STATE.lock();
+        let state = self.bpffs_state.lock();
         if path.is_empty() || state.dirs.contains(&path) {
             return Err(KernelError::IsDirectory);
         }
@@ -186,15 +187,7 @@ impl FileSystem for BpfFs {
     }
 
     fn fs_init(&self) -> KernelResult<()> {
-        let mounts = VFS_MANAGER.current_mounts();
-        let already_mounted = mounts
-            .iter()
-            .any(|mount| mount.used && mount.get_fs_type() == FsType::BpfFs);
-        if !already_mounted {
-            let mut state = BPFFS_STATE.lock();
-            state.dirs.clear();
-            state.pins.clear();
-        }
+        // 每挂载实例创建时即为空状态; 不跨挂载清理任何表.
         Ok(())
     }
 
@@ -237,7 +230,7 @@ impl FileSystem for BpfFs {
 
     fn fs_stat(&self, rel_path: &str, _subject: SubjectId) -> KernelResult<VfsStat> {
         let path = normalize_rel(rel_path)?;
-        let state = BPFFS_STATE.lock();
+        let state = self.bpffs_state.lock();
         let (is_dir, is_pin) = if path.is_empty() {
             (true, false)
         } else {
@@ -285,7 +278,7 @@ impl FileSystem for BpfFs {
         if path.is_empty() {
             return Err(KernelError::AlreadyExists);
         }
-        let mut state = BPFFS_STATE.lock();
+        let mut state = self.bpffs_state.lock();
         if state.dirs.contains(&path) || state.pins.contains_key(&path) {
             return Err(KernelError::AlreadyExists);
         }
@@ -311,7 +304,7 @@ impl FileSystem for BpfFs {
         if path.is_empty() {
             return Err(KernelError::Busy);
         }
-        let mut state = BPFFS_STATE.lock();
+        let mut state = self.bpffs_state.lock();
         if state.pins.remove(&path).is_some() {
             return Ok(());
         }
@@ -327,7 +320,7 @@ impl FileSystem for BpfFs {
         if path.is_empty() {
             return Err(KernelError::Busy);
         }
-        let mut state = BPFFS_STATE.lock();
+        let mut state = self.bpffs_state.lock();
         if state.pins.contains_key(&path) {
             return Err(KernelError::NotADirectory);
         }
@@ -362,7 +355,7 @@ impl FileSystem for BpfFs {
         if path.is_empty() {
             return Some(node_id_for(&path, true));
         }
-        let state = BPFFS_STATE.lock();
+        let state = self.bpffs_state.lock();
         if state.dirs.contains(&path) {
             Some(node_id_for(&path, true))
         } else if state.pins.contains_key(&path) {
@@ -370,6 +363,14 @@ impl FileSystem for BpfFs {
         } else {
             None
         }
+    }
+
+    fn fs_bpf_pin(&self, rel_path: &str, obj: BpfPinObject) -> KernelResult<()> {
+        self.pin(rel_path, obj)
+    }
+
+    fn fs_bpf_get(&self, rel_path: &str) -> KernelResult<BpfPinObject> {
+        self.get(rel_path)
     }
 
     fn fs_seek(

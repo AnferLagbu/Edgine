@@ -8,9 +8,11 @@
 
 use super::api::ptr_to_str;
 use super::backend_trait::current_fs_backend;
+use super::bpffs::BpfFs;
 use super::vfs_manager::VFS_MANAGER;
-use super::vfs_types::{FsType, IntoI32, KernelError, VFS_MAX_PATH};
+use super::vfs_types::{FileSystem, FsType, IntoI32, KernelError, VFS_MAX_PATH};
 use crate::functions::fs::ramfs_core::RAMFS_DATA;
+use alloc::sync::Arc;
 
 static RAMFS_MOUNTED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
@@ -80,6 +82,30 @@ pub extern "C" fn vfs_mount_internal(path: *const u8, fs_name: *const u8) -> i32
             };
             return VFS_MANAGER.mount_with_fs(path, fs_name, fs).as_i32();
         }
+        // BpfFs: 每个挂载创建独立 superblock 状态 (目录/pin 表), 不复用全局
+        // 静态表. 克隆挂载命名空间共享挂载表里的 `Arc`; 独立 mount 调用得到
+        // 新实例, 全部挂载卸载后 pin 对象随 `Arc` 归零回收.
+        FsType::BpfFs => {
+            if current_fs_backend().resolve_fs(fs_name).is_none() {
+                return KernelError::NotInitialized.as_i32();
+            }
+            let fs: Arc<dyn FileSystem> = Arc::new(BpfFs::new());
+            if fs.fs_init().is_err() {
+                crate::privileged::klog_warn!(
+                    FS,
+                    "filesystem '{}' init failed; mount refused",
+                    fs_name
+                );
+                return KernelError::Io.as_i32();
+            }
+            if fs.fs_mount(path).is_err() {
+                return KernelError::Io.as_i32();
+            }
+            return match VFS_MANAGER.mount_with_fs_instance_idx(path, fs_name, fs) {
+                Ok(_) => 0,
+                Err(e) => e.as_i32(),
+            };
+        }
         // ext2 / exfat 与其它后端同路: 实例已注册为 `'static dyn FileSystem`,
         // 必须经 `fs_mount` 打开真实设备后才能登记挂载点. 旧路径只写挂载表、
         // 不绑 trait object, 会让 `mount(2)` 假成功, 后续 `open` 无后端可用.
@@ -90,7 +116,6 @@ pub extern "C" fn vfs_mount_internal(path: *const u8, fs_name: *const u8) -> i32
         | FsType::ExFat
         | FsType::ProcFs
         | FsType::CgroupFs
-        | FsType::BpfFs
         | FsType::Unknown => {}
     }
 
