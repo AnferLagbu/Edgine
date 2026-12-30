@@ -1,6 +1,6 @@
 #!/bin/bash
 # ============================================================================
-# Edgine BPF-7 用户态全链路探针 (QEMU 双架构)
+# Edgine BPF-7/BPF-8 用户态全链路探针 (QEMU 双架构)
 #
 # 验证 `/opt/edgine-test/share/bpf-probe` 门控的 init-test 探针:
 #   - Hash map 创建/更新/查询；
@@ -8,7 +8,11 @@
 #   - 合法 SocketFilter 程序带日志加载返回 fd，成功日志为确定性摘要；
 #   - `BPF_OBJ_GET_INFO_BY_FD` 返回 type/name，`BPF_PROG_TEST_RUN` 执行返回 retval=1；
 #   - 关闭程序 fd 后元数据查询返回 -EBADF，map 资源随之回收；
-#   - 成功标记 `[BPF] PASS: create_load_execute_close_chain`.
+#   - BPF-8: bpffs 挂载、map/prog pin/get、重复 pin EEXIST、unpin 后 GET ENOENT；
+#   - BPF-8: UDS SCM_RIGHTS 传递 map fd，关闭父端原 fd 后子进程接收并写新值，
+#     父进程经 bpffs GET 看到共享对象新值；子进程改无能力 PWM 后 BPF 调用 EPERM；
+#   - 成功标记 `[BPF] PASS: create_load_execute_close_chain` 与
+#     `[BPF] PASS: obj_pin_get_scm_rights`.
 #
 # 用法: ./scripts/qemu_bpf_probe_test.sh [x86_64|aarch64|all] (默认 all)
 # ============================================================================
@@ -64,18 +68,19 @@ wait_pass() {
             grep -a "\[BPF\]" "$log" >&2 || true
             return 1
         fi
-        if grep -q "\[BPF\] PASS: create_load_execute_close_chain" "$log" 2>/dev/null; then
+        if grep -q "\[BPF\] PASS: create_load_execute_close_chain" "$log" 2>/dev/null \
+            && grep -q "\[BPF\] PASS: obj_pin_get_scm_rights" "$log" 2>/dev/null; then
             return 0
         fi
         if ! kill -0 "$QEMU_PID" 2>/dev/null; then
-            echo "QEMU 提前退出, 未看到 BPF-7 PASS 标记" >&2
+            echo "QEMU 提前退出, 未看到 BPF-7/BPF-8 PASS 标记" >&2
             tail -30 "$log" >&2 || true
             return 1
         fi
         sleep 0.1
         waited=$((waited + 1))
     done
-    echo "等待 BPF-7 PASS 超时 (${timeout_s}s)" >&2
+    echo "等待 BPF-7/BPF-8 PASS 超时 (${timeout_s}s)" >&2
     grep -a "\[BPF\]" "$log" >&2 || true
     tail -20 "$log" >&2 || true
     return 1
@@ -87,7 +92,7 @@ run_arch() {
     local build_log="/tmp/edgine_bpf_probe_build_${arch}.log"
     local cpio_log="/tmp/edgine_bpf_probe_cpio_${arch}.log"
 
-    echo "-> [$arch] 构建含 BPF-7 探针标记的镜像"
+    echo "-> [$arch] 构建含 BPF-7/BPF-8 探针标记的镜像"
     if ! make ARCH="$arch" all user >"$build_log" 2>&1; then
         echo "[$arch] 构建失败; 见 $build_log" >&2
         tail -30 "$build_log" >&2

@@ -28,9 +28,9 @@ pub const BPF_MAP_DELETE_ELEM: u32 = 3;
 pub const BPF_MAP_GET_NEXT_KEY: u32 = 4;
 /// 加载程序.
 pub const BPF_PROG_LOAD: u32 = 5;
-/// pin 对象到 bpffs（首期未实现）.
+/// pin 对象到 bpffs.
 pub const BPF_OBJ_PIN: u32 = 6;
-/// 从 bpffs 获取对象 fd（首期未实现）.
+/// 从 bpffs 获取对象 fd.
 pub const BPF_OBJ_GET: u32 = 7;
 /// 挂载程序（首期未实现）.
 pub const BPF_PROG_ATTACH: u32 = 8;
@@ -111,8 +111,7 @@ pub const BPF_LOG_STATS: u32 = 4;
 /// `BPF_LOG_FIXED` — verifier log 固定截断行为位（本子集未实现，显式拒绝）.
 pub const BPF_LOG_FIXED: u32 = 8;
 /// `BPF_LOG_LEVEL_MASK` — Linux `log_level` 合法位掩码.
-pub const BPF_LOG_LEVEL_MASK: u32 =
-    BPF_LOG_LEVEL1 | BPF_LOG_LEVEL2 | BPF_LOG_STATS | BPF_LOG_FIXED;
+pub const BPF_LOG_LEVEL_MASK: u32 = BPF_LOG_LEVEL1 | BPF_LOG_LEVEL2 | BPF_LOG_STATS | BPF_LOG_FIXED;
 
 // ---------------------------------------------------------------------------
 // union bpf_attr 字段偏移（BPF_MAP_CREATE）
@@ -167,6 +166,33 @@ pub const BPF_MAP_ELEM_KEY: usize = 8;
 pub const BPF_MAP_ELEM_VALUE: usize = 16;
 /// map 元素 attr 中 `flags` 偏移.
 pub const BPF_MAP_ELEM_FLAGS: usize = 24;
+
+// ---------------------------------------------------------------------------
+// union bpf_attr 字段偏移（BPF_OBJ_PIN / BPF_OBJ_GET）与对象文件标志
+// ---------------------------------------------------------------------------
+
+/// `BPF_OBJ_PIN` 最小 attr 长度: 覆盖 `pathname..file_flags`.
+pub const BPF_OBJ_PIN_ATTR_MIN_SIZE: usize = 16;
+/// `BPF_OBJ_PIN` attr 中 `pathname` 指针偏移.
+pub const BPF_OBJ_PIN_PATHNAME: usize = 0;
+/// `BPF_OBJ_PIN` attr 中 `bpf_fd` 偏移.
+pub const BPF_OBJ_PIN_BPF_FD: usize = 8;
+/// `BPF_OBJ_PIN` attr 中 `file_flags` 偏移.
+pub const BPF_OBJ_PIN_FILE_FLAGS: usize = 12;
+
+/// `BPF_OBJ_GET` 最小 attr 长度（8 字节对齐，逻辑字段到 `file_flags`）.
+pub const BPF_OBJ_GET_ATTR_MIN_SIZE: usize = 16;
+/// `BPF_OBJ_GET` attr 中 `pathname` 指针偏移.
+pub const BPF_OBJ_GET_PATHNAME: usize = 0;
+/// `BPF_OBJ_GET` attr 中 `file_flags` 偏移.
+pub const BPF_OBJ_GET_FILE_FLAGS: usize = 8;
+/// `BPF_OBJ_GET` 逻辑结构尾部结束偏移（12：`file_flags` 之后的 4 字节为对齐填充）.
+pub const BPF_OBJ_GET_STRUCT_END: usize = 12;
+
+/// `BPF_F_RDONLY` — 对象文件只读标志位（Linux `file_flags` 合法位，本子集显式拒绝）.
+pub const BPF_F_RDONLY: u32 = 1 << 3;
+/// `BPF_F_WRONLY` — 对象文件只写标志位（Linux `file_flags` 合法位，本子集显式拒绝）.
+pub const BPF_F_WRONLY: u32 = 1 << 4;
 
 // ---------------------------------------------------------------------------
 // union bpf_attr 字段偏移（BPF_PROG_LOAD）

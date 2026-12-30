@@ -625,11 +625,11 @@ pub use net::{
 pub use process::{
     KSigaction, KSigaltstack, SA_NOCLDSTOP, SA_NODEFER, SA_ONSTACK, SA_RESETHAND, SA_RESTART,
     SA_SIGINFO, SIG_BLOCK, SIG_DFL, SIG_IGN, SIG_SETMASK, SIG_UNBLOCK, SS_DISABLE, SS_ONSTACK,
-    arch_prctl, auth_change_password, auth_create_first, auth_login, auth_logout, dup_fd, dup2_fd,
-    fork, geteuid, getpgid, getpid, getuid, kill, pipe_create, proc_exec, proc_exit, proc_get_pwm,
-    proc_yield, rt_sigaction, rt_sigaction_ex, rt_sigaction_full, rt_sigprocmask, sched_yield,
-    setpgid, setsid, sigaltstack, sync, umask, wait_pid, wait_pid_options, wait_pid_status,
-    wait_pid_status_nohang,
+    arch_prctl, auth_change_password, auth_create, auth_create_first, auth_login, auth_logout,
+    dup_fd, dup2_fd, fork, geteuid, getpgid, getpid, getuid, kill, pipe_create, proc_exec,
+    proc_exit, proc_get_pwm, proc_yield, rt_sigaction, rt_sigaction_ex, rt_sigaction_full,
+    rt_sigprocmask, sched_yield, setpgid, setsid, sigaltstack, sync, umask, wait_pid,
+    wait_pid_options, wait_pid_status, wait_pid_status_nohang,
 };
 pub use system::{
     ahci_qd_fault, ahci_qd_race, ahci_qd_wake, boot_install, disk_format, disk_info, disk_list,

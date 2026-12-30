@@ -7,9 +7,9 @@ use super::{SYS_ARCH_PRCTL, SYS_DUP2, SYS_FORK, SYS_PIPE};
 use super::{
     SYS_DUP, SYS_EXECVE, SYS_EXIT, SYS_GETEUID, SYS_GETPGID, SYS_GETPID, SYS_GETUID, SYS_KILL,
     SYS_RT_SIGACTION, SYS_RT_SIGPROCMASK, SYS_SCHED_YIELD, SYS_SETPGID, SYS_SETSID,
-    SYS_SGEG_CHANGE_PASSWORD, SYS_SGEG_CREATE_FIRST, SYS_SGEG_GET_PWM, SYS_SGEG_LOGIN,
-    SYS_SGEG_LOGOUT, SYS_SIGALTSTACK, SYS_SYNC, SYS_UMASK, SYS_WAIT4, arg_bits, asm, ret_i32,
-    ret_u32, sys0, sys1, sys2, sys3, sys4,
+    SYS_SGEG_CHANGE_PASSWORD, SYS_SGEG_CREATE_FIRST, SYS_SGEG_CREATE_IDENTITY, SYS_SGEG_GET_PWM,
+    SYS_SGEG_LOGIN, SYS_SGEG_LOGOUT, SYS_SIGALTSTACK, SYS_SYNC, SYS_UMASK, SYS_WAIT4, arg_bits,
+    asm, ret_i32, ret_u32, sys0, sys1, sys2, sys3, sys4,
 };
 
 #[must_use]
@@ -151,6 +151,23 @@ pub fn proc_exit(code: i32) -> ! {
 pub fn proc_get_pwm() -> u64 {
     // SAFETY: S 类 — 无参数, 内核只读当前主体标识, 不写用户内存.
     unsafe { sys0(SYS_SGEG_GET_PWM).cast_unsigned() }
+}
+
+/// 以当前 PWM 为创建者创建新身份.
+///
+/// `password` / `note` 必须是 NUL 结尾的字节串；成功返回新 PWM（正数），
+/// 失败返回负 errno.
+#[must_use]
+pub fn auth_create(password: &[u8], note: &[u8]) -> i64 {
+    // SAFETY: P 类 — 两串各取自活借用且由调用方保证 NUL 结尾；内核
+    // `user_cstr` 按 4096 字节上限复制为内核缓冲后使用，借用存活至返回.
+    unsafe {
+        sys2(
+            SYS_SGEG_CREATE_IDENTITY,
+            password.as_ptr() as u64,
+            note.as_ptr() as u64,
+        )
+    }
 }
 
 pub fn proc_yield() {

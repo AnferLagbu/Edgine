@@ -161,6 +161,8 @@ pub enum FsType {
     ProcFs,
     /// cgroupfs 控制组层级伪文件系统
     CgroupFs,
+    /// bpffs BPF 对象钉住伪文件系统
+    BpfFs,
     /// 未知/未识别类型
     Unknown,
 }
@@ -179,6 +181,7 @@ impl FsType {
             "overlay" => Self::OverlayFs,
             "procfs" => Self::ProcFs,
             "cgroupfs" => Self::CgroupFs,
+            "bpffs" => Self::BpfFs,
             _ => Self::Unknown,
         }
     }
@@ -196,6 +199,7 @@ impl FsType {
             Self::OverlayFs => "overlay",
             Self::ProcFs => "procfs",
             Self::CgroupFs => "cgroupfs",
+            Self::BpfFs => "bpffs",
             Self::Unknown => "unknown",
         }
     }
@@ -214,6 +218,7 @@ impl FsType {
                 | Self::OverlayFs
                 | Self::ProcFs
                 | Self::CgroupFs
+                | Self::BpfFs
         )
     }
 }

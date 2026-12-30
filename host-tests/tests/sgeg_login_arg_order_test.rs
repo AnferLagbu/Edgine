@@ -76,3 +76,24 @@ fn auth_login_forwards_note_then_password() {
         "对调序不应登录成功, 实际返回 {swapped} (说明实参被再次交换)"
     );
 }
+
+/// 系统调用 ABI 约定 PWM 为正值（负值为 errno）；生成器必须清最高位，
+/// 且盐派生熵的回退路径不得发生整数溢出。
+#[test]
+fn generated_pwm_is_positive_and_salt_fallback_is_overflow_free() {
+    use edgine::kernel::privileged::sgeg::IdentityTable;
+
+    let pwm = IdentityTable::generate_pwm("bpf8-pass", "bpf8-user");
+    assert_eq!(pwm, 0x3F65_7267_C00C_1F33);
+    assert!(pwm > 0 && i64::try_from(pwm).is_ok());
+
+    let src = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../src/kernel/privileged/sgeg/csprng.rs"),
+    )
+    .expect("读取 csprng.rs 失败");
+    assert!(
+        src.contains("(idx as u64).wrapping_mul(0x517C_C1B7_2722_0A95)"),
+        "盐熵回退路径必须使用 wrapping_mul，避免多字节盐索引溢出"
+    );
+}

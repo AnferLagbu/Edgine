@@ -1,11 +1,15 @@
-//! BPF-7 用户态最小探针：创建 map → 更新/查询 → 验证失败日志 → 带日志加载 →
-//! `OBJ_GET_INFO_BY_FD` 元数据 → `PROG_TEST_RUN` 执行 → 关闭后回收.
+//! BPF-7/BPF-8 用户态探针：map/prog 创建与执行 → 日志 → `BPF_OBJ_PIN/GET` →
+//! bpffs 挂载/unpin → UDS `SCM_RIGHTS` 跨进程共享与接收方权限门.
 //!
 //! 只在 QEMU 测试腿注入 `bpf-probe` 标记时运行，输出 `[BPF] PASS` / `[BPF] FAIL`
 //! 供门禁脚本判定；探针失败不 panic、不终止 init-test 后续回收流程.
 
+use crate::{print, print_char, print_dec};
 use userlib::sys::bpf::{self, bpf_syscall};
-use userlib::sys::fs_close;
+use userlib::sys::{
+    SOCK_STREAM, auth_create, auth_login, fork, fs_close, fs_mkdir, fs_mount, fs_rmdir, fs_unlink,
+    proc_exit, proc_get_pwm, sched_yield, socketpair, wait_pid_status_nohang,
+};
 use userlib::{line, println};
 
 const PROBE_MAP_KEY_SIZE: u32 = 4;
@@ -315,7 +319,403 @@ pub fn run(enabled: bool) {
         let _ = fs_close(map_fd);
     }
     match result {
-        Ok(()) => println("[BPF] PASS: create_load_execute_close_chain"),
+        Ok(()) => {
+            println("[BPF] PASS: create_load_execute_close_chain");
+            run_bpf8();
+        }
+        Err(step) => line(|w| {
+            w.s("[BPF] FAIL: ").s(step);
+        }),
+    }
+}
+
+// ============================================================================
+// BPF-8: BPF_OBJ_PIN / BPF_OBJ_GET + bpffs + SCM_RIGHTS 跨进程传递
+// ============================================================================
+
+const BPF8_KEY: u32 = 7;
+const BPF8_INIT_VALUE: u64 = 0x1122_3344_5566_7788;
+const BPF8_CHILD_VALUE: u64 = 0x0bad_f00d_cafe_1234;
+const BPF8_AF_UNIX: i32 = 1;
+const BPF8_PATH_MAP: &[u8] = b"/sys/fs/bpf/bpf8/m8\0";
+const BPF8_PATH_PROG: &[u8] = b"/sys/fs/bpf/bpf8/p8\0";
+
+fn map_create_probe(name: &[u8]) -> Option<i32> {
+    let mut attr = [0u8; 48];
+    put_u32(
+        &mut attr,
+        bpf::BPF_MAP_CREATE_MAP_TYPE,
+        bpf::BPF_MAP_TYPE_HASH,
+    );
+    put_u32(&mut attr, bpf::BPF_MAP_CREATE_KEY_SIZE, PROBE_MAP_KEY_SIZE);
+    put_u32(
+        &mut attr,
+        bpf::BPF_MAP_CREATE_VALUE_SIZE,
+        PROBE_MAP_VALUE_SIZE,
+    );
+    put_u32(
+        &mut attr,
+        bpf::BPF_MAP_CREATE_MAX_ENTRIES,
+        PROBE_MAP_MAX_ENTRIES,
+    );
+    let n = name.len().min(bpf::BPF_OBJ_NAME_LEN);
+    attr[bpf::BPF_MAP_CREATE_MAP_NAME..bpf::BPF_MAP_CREATE_MAP_NAME + n]
+        .copy_from_slice(&name[..n]);
+    let fd = bpf_syscall(bpf::BPF_MAP_CREATE, &mut attr);
+    (fd >= 3).then_some(fd)
+}
+
+fn map_set_value(map_fd: i32, key: u32, value: u64) -> bool {
+    let mut attr = [0u8; 32];
+    put_u32(&mut attr, bpf::BPF_MAP_ELEM_MAP_FD, map_fd.cast_unsigned());
+    put_u64(
+        &mut attr,
+        bpf::BPF_MAP_ELEM_KEY,
+        core::ptr::from_ref(&key) as u64,
+    );
+    put_u64(
+        &mut attr,
+        bpf::BPF_MAP_ELEM_VALUE,
+        core::ptr::from_ref(&value) as u64,
+    );
+    put_u64(&mut attr, bpf::BPF_MAP_ELEM_FLAGS, bpf::BPF_ANY);
+    bpf_syscall(bpf::BPF_MAP_UPDATE_ELEM, &mut attr) == 0
+}
+
+fn map_get_value(map_fd: i32, key: u32) -> Option<u64> {
+    let mut out = 0u64;
+    let mut attr = [0u8; 24];
+    put_u32(&mut attr, bpf::BPF_MAP_ELEM_MAP_FD, map_fd.cast_unsigned());
+    put_u64(
+        &mut attr,
+        bpf::BPF_MAP_ELEM_KEY,
+        core::ptr::from_ref(&key) as u64,
+    );
+    put_u64(
+        &mut attr,
+        bpf::BPF_MAP_ELEM_VALUE,
+        core::ptr::from_mut(&mut out) as u64,
+    );
+    (bpf_syscall(bpf::BPF_MAP_LOOKUP_ELEM, &mut attr) == 0).then_some(out)
+}
+
+fn map_info_id(fd: i32) -> Option<u32> {
+    let mut info = [0u8; bpf::BPF_MAP_INFO_SIZE];
+    let mut attr = [0u8; 16];
+    put_u32(&mut attr, bpf::BPF_OBJ_GET_INFO_BPF_FD, fd.cast_unsigned());
+    put_u32(
+        &mut attr,
+        bpf::BPF_OBJ_GET_INFO_INFO_LEN,
+        u32::try_from(info.len()).ok()?,
+    );
+    put_u64(
+        &mut attr,
+        bpf::BPF_OBJ_GET_INFO_INFO,
+        info.as_mut_ptr() as u64,
+    );
+    if bpf_syscall(bpf::BPF_OBJ_GET_INFO_BY_FD, &mut attr) != 0 {
+        return None;
+    }
+    Some(get_u32(&info, bpf::BPF_MAP_INFO_ID))
+}
+
+fn prog_info_id(fd: i32) -> Option<u32> {
+    let mut info = [0u8; bpf::BPF_PROG_INFO_SIZE];
+    let mut attr = [0u8; 16];
+    put_u32(&mut attr, bpf::BPF_OBJ_GET_INFO_BPF_FD, fd.cast_unsigned());
+    put_u32(
+        &mut attr,
+        bpf::BPF_OBJ_GET_INFO_INFO_LEN,
+        u32::try_from(info.len()).ok()?,
+    );
+    put_u64(
+        &mut attr,
+        bpf::BPF_OBJ_GET_INFO_INFO,
+        info.as_mut_ptr() as u64,
+    );
+    if bpf_syscall(bpf::BPF_OBJ_GET_INFO_BY_FD, &mut attr) != 0 {
+        return None;
+    }
+    if get_u32(&info, bpf::BPF_PROG_INFO_TYPE) != bpf::BPF_PROG_TYPE_SOCKET_FILTER {
+        return None;
+    }
+    Some(get_u32(&info, bpf::BPF_PROG_INFO_ID))
+}
+
+fn load_plain_socket_filter(name: &[u8]) -> Option<i32> {
+    let insns = [ProbeInsn::new(0xb7, 1), ProbeInsn::new(0x95, 0)];
+    let license = b"GPL\0";
+    let mut attr = [0u8; 64];
+    put_u32(
+        &mut attr,
+        bpf::BPF_PROG_LOAD_PROG_TYPE,
+        bpf::BPF_PROG_TYPE_SOCKET_FILTER,
+    );
+    put_u32(
+        &mut attr,
+        bpf::BPF_PROG_LOAD_INSN_CNT,
+        u32::try_from(insns.len()).ok()?,
+    );
+    put_u64(&mut attr, bpf::BPF_PROG_LOAD_INSNS, insns.as_ptr() as u64);
+    put_u64(
+        &mut attr,
+        bpf::BPF_PROG_LOAD_LICENSE,
+        license.as_ptr() as u64,
+    );
+    let n = name.len().min(bpf::BPF_OBJ_NAME_LEN);
+    attr[bpf::BPF_PROG_LOAD_PROG_NAME..bpf::BPF_PROG_LOAD_PROG_NAME + n]
+        .copy_from_slice(&name[..n]);
+    let fd = bpf_syscall(bpf::BPF_PROG_LOAD, &mut attr);
+    (fd >= 3).then_some(fd)
+}
+
+fn obj_pin_probe(path: &[u8], fd: i32) -> i32 {
+    let mut attr = [0u8; 16];
+    put_u64(&mut attr, bpf::BPF_OBJ_PIN_PATHNAME, path.as_ptr() as u64);
+    put_u32(&mut attr, bpf::BPF_OBJ_PIN_BPF_FD, fd.cast_unsigned());
+    bpf_syscall(bpf::BPF_OBJ_PIN, &mut attr)
+}
+
+fn obj_get_probe(path: &[u8]) -> i32 {
+    let mut attr = [0u8; 16];
+    put_u64(&mut attr, bpf::BPF_OBJ_GET_PATHNAME, path.as_ptr() as u64);
+    bpf_syscall(bpf::BPF_OBJ_GET, &mut attr)
+}
+
+fn ensure_bpffs_probe_ready() -> Result<(), &'static str> {
+    for (path, step) in [
+        (&b"/sys\0"[..], "mkdir_sys"),
+        (&b"/sys/fs\0"[..], "mkdir_sys_fs"),
+        (&b"/sys/fs/bpf\0"[..], "mkdir_bpf"),
+    ] {
+        let rc = fs_mkdir(path);
+        if rc != 0 && rc != -17 {
+            return Err(step);
+        }
+    }
+    if fs_mount(b"none\0", b"/sys/fs/bpf\0", b"bpffs\0", b"\0") != 0 {
+        return Err("mount_bpffs");
+    }
+    let rc = fs_mkdir(b"/sys/fs/bpf/bpf8\0");
+    if rc != 0 && rc != -17 {
+        return Err("mkdir_bpf8");
+    }
+    Ok(())
+}
+
+/// `SCM_RIGHTS` 发现路径负控制：非法 fd 发送失败不污染队列；控制缓冲截断时
+/// BPF fd 不交付且原 fd 保持有效.
+fn scm_negative_probe(map_fd: i32, expected_id: u32) -> Result<(), &'static str> {
+    let mut sv = [0i32; 2];
+    if socketpair(BPF8_AF_UNIX, SOCK_STREAM, 0, &mut sv) != 0 {
+        return Err("scm_neg_socketpair");
+    }
+    if crate::gfx4_send_fd(sv[0], b'X', -1) != -9 {
+        return Err("scm_neg_badfd");
+    }
+    if crate::gfx4_send_fd(sv[0], b'V', map_fd) != 1 {
+        return Err("scm_neg_send");
+    }
+    let mut ctrl = [0u8; 20];
+    let got = crate::gfx4_recv_fd(sv[1], &mut ctrl, 20, 0);
+    if got.rc != 1 || got.byte != b'V' || got.ctrunc || got.control_len < 20 {
+        return Err("scm_neg_recv");
+    }
+    let Some(rfd) = got.fd else {
+        return Err("scm_neg_nofd");
+    };
+    if map_info_id(rfd) != Some(expected_id) {
+        return Err("scm_neg_info");
+    }
+    if fs_close(rfd) != 0 {
+        return Err("scm_neg_close");
+    }
+    let mut drain = [0u8; 1];
+    if userlib::sys::recv(sv[1], drain.as_mut_ptr(), 1, 0) != -11 {
+        return Err("scm_neg_dirty");
+    }
+    if crate::gfx4_send_fd(sv[0], b'T', map_fd) != 1 {
+        return Err("scm_neg_trunc_send");
+    }
+    let mut small = [0u8; 8];
+    let trunc = crate::gfx4_recv_fd(sv[1], &mut small, 8, 0);
+    if trunc.rc != 1 || trunc.byte != b'T' || !trunc.ctrunc || trunc.fd.is_some() {
+        return Err("scm_neg_trunc");
+    }
+    if map_info_id(map_fd) != Some(expected_id) {
+        return Err("scm_neg_orig_fd");
+    }
+    let _ = fs_close(sv[0]);
+    let _ = fs_close(sv[1]);
+    Ok(())
+}
+
+/// 子进程：接收 BPF map fd，校验共享对象、写入新值，再把自身 PWM 改为无能力
+/// 身份确认接收到的 fd 仍受 `SYSTEM_CAP_BPF` 权限门约束.
+fn bpf8_scm_child(parent_sock: i32, sock: i32, expected_id: u32) -> i32 {
+    let _ = fs_close(parent_sock);
+    let mut ctrl = [0u8; 20];
+    let mut spins = 0u32;
+    let got = loop {
+        let current = crate::gfx4_recv_fd(sock, &mut ctrl, 20, 0);
+        if current.rc != -11 || spins > 100_000 {
+            break current;
+        }
+        spins += 1;
+        sched_yield();
+    };
+    if got.rc != 1 || got.byte != b'B' || got.ctrunc || got.control_len < 20 {
+        return 11;
+    }
+    let Some(rfd) = got.fd else {
+        return 12;
+    };
+    if rfd < 3 {
+        return 13;
+    }
+    if map_info_id(rfd) != Some(expected_id) {
+        return 14;
+    }
+    if map_get_value(rfd, BPF8_KEY) != Some(BPF8_INIT_VALUE) {
+        return 15;
+    }
+    if !map_set_value(rfd, BPF8_KEY, BPF8_CHILD_VALUE) {
+        return 16;
+    }
+    // 创建无 SYSTEM_CAP_BPF 的普通身份并登录：即使已收到 BPF fd，调用仍必须 EPERM.
+    let created = auth_create(b"bpf8-pass\0", b"bpf8-user\0");
+    if created <= 0 {
+        return 17;
+    }
+    let logged = auth_login(b"bpf8-user\0", b"bpf8-pass\0");
+    if logged != created || proc_get_pwm() != created.cast_unsigned() {
+        return 18;
+    }
+    let mut probe = [0u8; 16];
+    put_u32(
+        &mut probe,
+        bpf::BPF_OBJ_GET_INFO_BPF_FD,
+        rfd.cast_unsigned(),
+    );
+    if bpf_syscall(bpf::BPF_OBJ_GET_INFO_BY_FD, &mut probe) != -1 {
+        return 19;
+    }
+    if fs_close(rfd) != 0 {
+        return 20;
+    }
+    let _ = fs_close(sock);
+    0
+}
+
+fn bpf8_run_inner() -> Result<(), &'static str> {
+    ensure_bpffs_probe_ready()?;
+
+    let map_fd = map_create_probe(b"pin8_map").ok_or("bpf8_map_create")?;
+    let map_identifier = map_info_id(map_fd).ok_or("bpf8_map_info")?;
+    if !map_set_value(map_fd, BPF8_KEY, BPF8_INIT_VALUE) {
+        return Err("bpf8_map_init");
+    }
+    let prog_fd = load_plain_socket_filter(b"pin8_prog").ok_or("bpf8_prog_load")?;
+    let prog_identifier = prog_info_id(prog_fd).ok_or("bpf8_prog_info")?;
+
+    if obj_pin_probe(BPF8_PATH_MAP, map_fd) != 0 {
+        return Err("bpf8_pin_map");
+    }
+    if obj_pin_probe(BPF8_PATH_MAP, map_fd) != -17 {
+        return Err("bpf8_pin_eexist");
+    }
+    if obj_pin_probe(BPF8_PATH_PROG, prog_fd) != 0 {
+        return Err("bpf8_pin_prog");
+    }
+    if fs_close(prog_fd) != 0 {
+        return Err("bpf8_close_prog");
+    }
+
+    scm_negative_probe(map_fd, map_identifier)?;
+
+    let mut sv = [0i32; 2];
+    if socketpair(BPF8_AF_UNIX, SOCK_STREAM, 0, &mut sv) != 0 {
+        return Err("bpf8_socketpair");
+    }
+    if crate::gfx4_send_fd(sv[0], b'B', map_fd) != 1 {
+        return Err("bpf8_send_fd");
+    }
+    if fs_close(map_fd) != 0 {
+        return Err("bpf8_close_parent_map");
+    }
+    let child = fork();
+    if child == 0 {
+        let rc = bpf8_scm_child(sv[0], sv[1], map_identifier);
+        if rc != 0 {
+            print("[BPF8] child rc=");
+            print_dec(i64::from(rc));
+            print_char(b'\n');
+        }
+        proc_exit(if rc == 0 { 0 } else { rc });
+    }
+    let child_pid = i32::try_from(child).map_err(|_| "bpf8_fork_conv")?;
+    let _ = fs_close(sv[1]);
+    let mut status = -1i32;
+    let mut waited = 0u64;
+    loop {
+        let w = wait_pid_status_nohang(child_pid, &mut status);
+        if w == i64::from(child_pid) {
+            break;
+        }
+        if w < 0 {
+            return Err("bpf8_wait_child");
+        }
+        waited += 1;
+        if waited > 2_000_000 {
+            return Err("bpf8_wait_timeout");
+        }
+        sched_yield();
+    }
+    if status != 0 {
+        return Err("bpf8_child_status");
+    }
+    let _ = fs_close(sv[0]);
+
+    // 父端原 map fd 已关闭；从 bpffs 重新 GET，必须看到子进程写入的共享新值.
+    let got_map = obj_get_probe(BPF8_PATH_MAP);
+    if got_map < 3 {
+        return Err("bpf8_get_map");
+    }
+    if map_info_id(got_map) != Some(map_identifier) {
+        return Err("bpf8_get_map_id");
+    }
+    if map_get_value(got_map, BPF8_KEY) != Some(BPF8_CHILD_VALUE) {
+        return Err("bpf8_shared_value");
+    }
+
+    let got_prog = obj_get_probe(BPF8_PATH_PROG);
+    if got_prog < 3 {
+        return Err("bpf8_get_prog");
+    }
+    if prog_info_id(got_prog) != Some(prog_identifier) {
+        return Err("bpf8_get_prog_id");
+    }
+    prog_test_run(got_prog).map_err(|_| "bpf8_get_prog_run")?;
+
+    if fs_close(got_map) != 0 || fs_close(got_prog) != 0 {
+        return Err("bpf8_close_got");
+    }
+    if fs_unlink(BPF8_PATH_MAP) != 0 || fs_unlink(BPF8_PATH_PROG) != 0 {
+        return Err("bpf8_unlink");
+    }
+    if obj_get_probe(BPF8_PATH_MAP) != -2 || obj_get_probe(BPF8_PATH_PROG) != -2 {
+        return Err("bpf8_get_after_unlink");
+    }
+    if fs_rmdir(b"/sys/fs/bpf/bpf8\0") != 0 {
+        return Err("bpf8_rmdir");
+    }
+    Ok(())
+}
+
+/// 运行 BPF-8 探针；仅在 BPF-7 链路成功后调用.
+fn run_bpf8() {
+    match bpf8_run_inner() {
+        Ok(()) => println("[BPF] PASS: obj_pin_get_scm_rights"),
         Err(step) => line(|w| {
             w.s("[BPF] FAIL: ").s(step);
         }),

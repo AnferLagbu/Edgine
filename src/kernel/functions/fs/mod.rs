@@ -12,10 +12,12 @@
 pub mod access;
 /// VFS 对外 API (syscall 边界, 汇聚 handle/vfs_mount/vfs_path)
 pub mod api;
-/// 访问判定算法单点 (T-2)
 pub mod authorize;
 /// T-05: VFS 后端决策 trait
 pub mod backend_trait;
+/// 访问判定算法单点 (T-2)
+/// bpffs BPF 对象钉住伪文件系统
+pub mod bpffs;
 pub mod cgroupfs;
 pub mod configfs;
 pub mod dcache;
@@ -286,6 +288,9 @@ fn install_filesystem_registry() {
             .is_ok()
         && registry
             .register_filesystem("cgroupfs", &crate::functions::fs::cgroupfs::CGROUP_FS)
+            .is_ok()
+        && registry
+            .register_filesystem("bpffs", &crate::functions::fs::bpffs::BPFFS_FS)
             .is_ok()
     {
         // 重复 init 时安装失败 (表已存在) — 幂等, 保留原表

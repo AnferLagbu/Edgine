@@ -189,6 +189,9 @@ impl IdentityTable {
         for &b in &hash[..8] {
             pwm = (pwm << 8) | u64::from(b);
         }
+        // 系统调用以 i64 返回 PWM（>0 成功，<0 为 errno），身份表有效 PWM 也为非零正数；
+        // 清最高位避免约一半密码/备注派生值落成负数而被误判为失败。
+        pwm &= 0x7FFF_FFFF_FFFF_FFFF;
         if pwm == 0 {
             pwm = 1;
         }

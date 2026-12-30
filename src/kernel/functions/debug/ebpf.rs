@@ -12,15 +12,21 @@
 //! - 未实现的命令/类型/属性字段一律 fail-closed，禁止静默退化.
 
 use alloc::collections::BTreeMap;
+use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use edgine_abi::bpf as abi;
 
+use crate::functions::fs::api::copy_user_cstr;
+use crate::functions::fs::bpffs::{BpfFs, BpfPinObject};
 use crate::functions::fs::file::{File, PollEvents};
 use crate::functions::fs::open_file_table::OPEN_FILE_TABLE;
 use crate::functions::fs::subject;
-use crate::functions::fs::vfs_types::{KernelError, KernelResult, OpenFile, VfsFileType};
+use crate::functions::fs::vfs_manager::VFS_MANAGER;
+use crate::functions::fs::vfs_types::{
+    FsType, KernelError, KernelResult, OpenFile, VFS_MAX_PATH, VfsFileType,
+};
 use crate::privileged::syscall::Errno;
 
 // 重导出强类型
@@ -427,10 +433,10 @@ pub fn bpf_syscall(cmd: u64, attr: u64, size: u64) -> i64 {
         abi::BPF_MAP_DELETE_ELEM => bpf_cmd_map_delete_elem(attr, size),
         abi::BPF_PROG_LOAD => bpf_cmd_prog_load(attr, size),
         abi::BPF_PROG_TEST_RUN => bpf_cmd_prog_test_run(attr, size),
+        abi::BPF_OBJ_PIN => bpf_cmd_obj_pin(attr, size),
+        abi::BPF_OBJ_GET => bpf_cmd_obj_get(attr, size),
         abi::BPF_OBJ_GET_INFO_BY_FD => bpf_cmd_obj_get_info_by_fd(attr, size),
         abi::BPF_MAP_GET_NEXT_KEY
-        | abi::BPF_OBJ_PIN
-        | abi::BPF_OBJ_GET
         | abi::BPF_PROG_ATTACH
         | abi::BPF_PROG_DETACH
         | abi::BPF_PROG_GET_NEXT_ID
@@ -997,6 +1003,130 @@ fn write_test_run_buffers(
 /// 按对象信息字节布局写入一个 `u32`.
 fn put_info_u32(buf: &mut [u8], off: usize, value: u32) {
     buf[off..off + 4].copy_from_slice(&value.to_ne_bytes());
+}
+
+/// 校验 `BPF_OBJ_PIN` / `BPF_OBJ_GET` 的 `file_flags`.
+///
+/// 合法但本子集未实现的只读/只写文件标志返回 `EOPNOTSUPP`；未知位或
+/// `BPF_F_RDONLY | BPF_F_WRONLY` 矛盾组合返回 `EINVAL`（fail-closed）.
+fn check_obj_file_flags(flags: u32) -> Result<(), i64> {
+    const KNOWN: u32 = abi::BPF_F_RDONLY | abi::BPF_F_WRONLY;
+    if flags & !KNOWN != 0 || flags == KNOWN {
+        return Err(einval());
+    }
+    if flags != 0 {
+        return Err(enotsup());
+    }
+    Ok(())
+}
+
+/// 把 `BPF_OBJ_PIN`/`BPF_OBJ_GET` 的用户 `pathname` 解析为 bpffs 挂载内相对路径.
+fn resolve_bpffs_rel(pathname: u64) -> Result<String, i64> {
+    let raw = copy_user_cstr(pathname).map_err(kernel_privileged::syscall::Errno::as_ret)?;
+    let Some((&0, body)) = raw.split_last() else {
+        return Err(einval());
+    };
+    let path = core::str::from_utf8(body).map_err(|_| einval())?;
+    if path.is_empty() {
+        return Err(einval());
+    }
+    let mut view = [0u8; VFS_MAX_PATH];
+    let Some(resolved) = VFS_MANAGER.resolve_user_path(path, &mut view) else {
+        return Err(einval());
+    };
+    let Some((mount_idx, fs_type, _)) = VFS_MANAGER.resolve_mount_fs(resolved) else {
+        return Err(einval());
+    };
+    if fs_type != FsType::BpfFs {
+        return Err(einval());
+    }
+    Ok(String::from(
+        VFS_MANAGER.get_relative_path(resolved, mount_idx),
+    ))
+}
+
+/// `BPF_OBJ_PIN`: 将当前进程 fd 指向的 map/prog 钉住到 bpffs 路径.
+///
+/// 只接受 bpffs 已挂载路径；路径非法/未挂载 `EINVAL`，fd 非 map/prog
+/// `EBADF`，父目录缺失 `ENOENT`、父节点非目录 `ENOTDIR`、目标已存在
+/// `EEXIST`，目标为根目录 `EISDIR`，pin 表满 `ENOSPC`.
+fn bpf_cmd_obj_pin(attr: u64, size: u64) -> i64 {
+    let buf = match bpf_read_attr(attr, size, abi::BPF_OBJ_PIN_ATTR_MIN_SIZE) {
+        Ok(buf) => buf,
+        Err(e) => return e,
+    };
+    let Ok(size_usize) = usize::try_from(size) else {
+        return Errno::E2BIG.as_ret();
+    };
+    if let Err(e) = require_zero_range(
+        &buf,
+        size_usize,
+        abi::BPF_OBJ_PIN_ATTR_MIN_SIZE,
+        abi::BPF_ATTR_SIZE,
+    ) {
+        return e;
+    }
+    let flags = attr_u32(&buf, abi::BPF_OBJ_PIN_FILE_FLAGS);
+    if let Err(e) = check_obj_file_flags(flags) {
+        return e;
+    }
+    let bpf_fd = attr_u32(&buf, abi::BPF_OBJ_PIN_BPF_FD);
+    let obj = if let Some(map) = lookup_bpf_map(bpf_fd) {
+        BpfPinObject::Map(map)
+    } else if let Some(prog) = lookup_bpf_prog(bpf_fd) {
+        BpfPinObject::Prog(prog)
+    } else {
+        return Errno::Ebadf.as_ret();
+    };
+    let pathname = attr_u64(&buf, abi::BPF_OBJ_PIN_PATHNAME);
+    let rel = match resolve_bpffs_rel(pathname) {
+        Ok(rel) => rel,
+        Err(e) => return e,
+    };
+    match BpfFs::pin(&rel, obj) {
+        Ok(()) => 0,
+        Err(err) => i64::from(err.as_i32()),
+    }
+}
+
+/// `BPF_OBJ_GET`: 从 bpffs 路径取回 pinned map/prog 并安装新 fd.
+///
+/// 路径非法/未挂载 `EINVAL`，目标缺失 `ENOENT`，目标是目录（含根）
+/// `EISDIR`，`file_flags` 非零合法位 `EOPNOTSUPP`，fd 表耗尽 `EMFILE`.
+fn bpf_cmd_obj_get(attr: u64, size: u64) -> i64 {
+    let buf = match bpf_read_attr(attr, size, abi::BPF_OBJ_GET_ATTR_MIN_SIZE) {
+        Ok(buf) => buf,
+        Err(e) => return e,
+    };
+    let Ok(size_usize) = usize::try_from(size) else {
+        return Errno::E2BIG.as_ret();
+    };
+    if let Err(e) = require_zero_range(
+        &buf,
+        size_usize,
+        abi::BPF_OBJ_GET_STRUCT_END,
+        abi::BPF_ATTR_SIZE,
+    ) {
+        return e;
+    }
+    let flags = attr_u32(&buf, abi::BPF_OBJ_GET_FILE_FLAGS);
+    if let Err(e) = check_obj_file_flags(flags) {
+        return e;
+    }
+    let pathname = attr_u64(&buf, abi::BPF_OBJ_GET_PATHNAME);
+    let rel = match resolve_bpffs_rel(pathname) {
+        Ok(rel) => rel,
+        Err(e) => return e,
+    };
+    let file: Arc<dyn File> = match BpfFs::get(&rel) {
+        Ok(BpfPinObject::Map(map)) => Arc::new(BpfMapFile::new(map)),
+        Ok(BpfPinObject::Prog(prog)) => Arc::new(BpfProgFile::new(prog)),
+        Err(err) => return i64::from(err.as_i32()),
+    };
+    match install_bpf_file(file) {
+        Ok(fd) => i64::try_from(fd).unwrap_or(-1),
+        Err(errno) => errno.as_ret(),
+    }
 }
 
 /// `BPF_OBJ_GET_INFO_BY_FD`: 返回 map/prog 最小元数据并按 Linux 语义回写 `info_len`.

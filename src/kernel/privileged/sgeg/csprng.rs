@@ -60,7 +60,7 @@ fn fallback_entropy_byte(idx: usize) -> u8 {
         .wrapping_add(stack_addr)
         .wrapping_mul(0x1329_4A6B_3C7D_8E0F)
         .wrapping_add(counter)
-        .wrapping_add(idx as u64 * 0x517C_C1B7_2722_0A95);
+        .wrapping_add((idx as u64).wrapping_mul(0x517C_C1B7_2722_0A95));
     v = v
         .wrapping_mul(0x9E37_79B9_7F4A_7C15)
         .wrapping_add(tsc.rotate_left(crate::privileged::glue::low_u32_from_usize(idx)));

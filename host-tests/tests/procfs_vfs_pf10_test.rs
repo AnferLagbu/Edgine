@@ -63,6 +63,7 @@ fn procfs_filesystems_lists_real_registry_with_nodev_flags() {
             "\texfat",
             "nodev\tprocfs",
             "nodev\tcgroupfs",
+            "nodev\tbpffs",
         ],
         "注册顺序与 nodev 判定必须与真实注册表一致，实际 {text:?}"
     );
