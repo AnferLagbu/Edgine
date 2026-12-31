@@ -7,8 +7,9 @@
 use crate::{print, print_char, print_dec};
 use userlib::sys::bpf::{self, bpf_syscall};
 use userlib::sys::{
-    SOCK_STREAM, auth_create, auth_login, fork, fs_close, fs_mkdir, fs_mount, fs_rmdir, fs_unlink,
-    proc_exit, proc_get_pwm, sched_yield, socketpair, wait_pid_status_nohang,
+    SOCK_STREAM, UserDirEntry, auth_create, auth_login, fork, fs_close, fs_mkdir, fs_mount,
+    fs_open, fs_read, fs_readdir, fs_rmdir, fs_unlink, fs_write, lseek, proc_exit, proc_get_pwm,
+    sched_yield, socketpair, wait_pid_status_nohang,
 };
 use userlib::{line, println};
 
@@ -484,6 +485,186 @@ fn obj_get_probe(path: &[u8]) -> i32 {
     bpf_syscall(bpf::BPF_OBJ_GET, &mut attr)
 }
 
+fn obj_get_probe_flags(path: &[u8], flags: u32) -> i32 {
+    let mut attr = [0u8; 16];
+    put_u64(&mut attr, bpf::BPF_OBJ_GET_PATHNAME, path.as_ptr() as u64);
+    put_u32(&mut attr, bpf::BPF_OBJ_GET_FILE_FLAGS, flags);
+    bpf_syscall(bpf::BPF_OBJ_GET, &mut attr)
+}
+
+fn obj_pin_probe_flags(path: &[u8], fd: i32, flags: u32) -> i32 {
+    let mut attr = [0u8; 16];
+    put_u64(&mut attr, bpf::BPF_OBJ_PIN_PATHNAME, path.as_ptr() as u64);
+    put_u32(&mut attr, bpf::BPF_OBJ_PIN_BPF_FD, fd.cast_unsigned());
+    put_u32(&mut attr, bpf::BPF_OBJ_PIN_FILE_FLAGS, flags);
+    bpf_syscall(bpf::BPF_OBJ_PIN, &mut attr)
+}
+
+fn map_update_rc(map_fd: i32, key: u32, value: u64) -> i32 {
+    let mut attr = [0u8; 32];
+    put_u32(&mut attr, bpf::BPF_MAP_ELEM_MAP_FD, map_fd.cast_unsigned());
+    put_u64(
+        &mut attr,
+        bpf::BPF_MAP_ELEM_KEY,
+        core::ptr::from_ref(&key) as u64,
+    );
+    put_u64(
+        &mut attr,
+        bpf::BPF_MAP_ELEM_VALUE,
+        core::ptr::from_ref(&value) as u64,
+    );
+    put_u64(&mut attr, bpf::BPF_MAP_ELEM_FLAGS, bpf::BPF_ANY);
+    bpf_syscall(bpf::BPF_MAP_UPDATE_ELEM, &mut attr)
+}
+
+fn map_lookup_rc(map_fd: i32, key: u32) -> i32 {
+    let mut out = 0u64;
+    let mut attr = [0u8; 24];
+    put_u32(&mut attr, bpf::BPF_MAP_ELEM_MAP_FD, map_fd.cast_unsigned());
+    put_u64(
+        &mut attr,
+        bpf::BPF_MAP_ELEM_KEY,
+        core::ptr::from_ref(&key) as u64,
+    );
+    put_u64(
+        &mut attr,
+        bpf::BPF_MAP_ELEM_VALUE,
+        core::ptr::from_mut(&mut out) as u64,
+    );
+    if bpf_syscall(bpf::BPF_MAP_LOOKUP_ELEM, &mut attr) != 0 {
+        return -1;
+    }
+    0
+}
+
+fn map_delete_rc(map_fd: i32, key: u32) -> i32 {
+    let mut attr = [0u8; 16];
+    put_u32(&mut attr, bpf::BPF_MAP_ELEM_MAP_FD, map_fd.cast_unsigned());
+    put_u64(
+        &mut attr,
+        bpf::BPF_MAP_ELEM_KEY,
+        core::ptr::from_ref(&key) as u64,
+    );
+    bpf_syscall(bpf::BPF_MAP_DELETE_ELEM, &mut attr)
+}
+
+fn bytes_contain(buf: &[u8], needle: &[u8]) -> bool {
+    !needle.is_empty() && buf.windows(needle.len()).any(|w| w == needle)
+}
+
+/// BPF-10：bpffs 普通文件视图（目录 open/readdir、map 文件 read、写 fail-closed）.
+fn bpffs_file_view_probe() -> Result<(), &'static str> {
+    let dir_fd = fs_open(b"/sys/fs/bpf/bpf8\0", 0, 0);
+    if dir_fd < 0 {
+        return Err("bpf10_dir_open");
+    }
+    let mut seen_map = false;
+    let mut seen_prog = false;
+    loop {
+        let mut entry = UserDirEntry {
+            node: 0,
+            file_type: 0,
+            name: [0u8; 256],
+        };
+        let rc = fs_readdir(dir_fd, &mut entry);
+        if rc <= 0 {
+            break;
+        }
+        match cstr(&entry.name) {
+            Some(b"m8") => seen_map = true,
+            Some(b"p8") => seen_prog = true,
+            _ => {}
+        }
+    }
+    if fs_close(dir_fd) != 0 {
+        return Err("bpf10_dir_close");
+    }
+    if !seen_map || !seen_prog {
+        return Err("bpf10_readdir");
+    }
+    let view_fd = fs_open(BPF8_PATH_MAP, 0, 0);
+    if view_fd < 0 {
+        return Err("bpf10_view_open");
+    }
+    let mut buf = [0u8; 512];
+    let n = fs_read(view_fd, &mut buf);
+    if n <= 0 {
+        return Err("bpf10_view_read");
+    }
+    let Ok(n) = usize::try_from(n) else {
+        return Err("bpf10_view_len");
+    };
+    if !bytes_contain(&buf[..n], b"WARNING")
+        || !bytes_contain(&buf[..n], b"key=07000000")
+        || !bytes_contain(&buf[..n], b"value=8877665544332211")
+    {
+        return Err("bpf10_view_text");
+    }
+    if fs_write(view_fd, b"x") != -9 {
+        return Err("bpf10_view_write_ebadf");
+    }
+    if lseek(view_fd, 0, 0) != 0 {
+        return Err("bpf10_view_seek");
+    }
+    if fs_close(view_fd) != 0 {
+        return Err("bpf10_view_close");
+    }
+    let write_fd = fs_open(BPF8_PATH_MAP, 1, 0);
+    if write_fd < 0 {
+        return Err("bpf10_write_open");
+    }
+    if fs_read(write_fd, &mut buf) != -9 || fs_write(write_fd, b"x") != -95 {
+        return Err("bpf10_write_mode");
+    }
+    if fs_close(write_fd) != 0 {
+        return Err("bpf10_write_close");
+    }
+    Ok(())
+}
+
+/// BPF-10：`BPF_OBJ_GET` 只读/只写访问模式与 `BPF_OBJ_PIN` flags fail-closed 语义.
+fn bpf_obj_get_access_probe(map_fd: i32) -> Result<(), &'static str> {
+    let ro_fd = obj_get_probe_flags(BPF8_PATH_MAP, bpf::BPF_F_RDONLY);
+    if ro_fd < 3
+        || map_get_value(ro_fd, BPF8_KEY) != Some(BPF8_INIT_VALUE)
+        || map_update_rc(ro_fd, BPF8_KEY, BPF8_CHILD_VALUE) != -1
+        || map_delete_rc(ro_fd, BPF8_KEY) != -1
+    {
+        return Err("bpf10_rdonly_fd");
+    }
+    if fs_close(ro_fd) != 0 {
+        return Err("bpf10_rdonly_close");
+    }
+    let wo_fd = obj_get_probe_flags(BPF8_PATH_MAP, bpf::BPF_F_WRONLY);
+    if wo_fd < 3
+        || map_lookup_rc(wo_fd, BPF8_KEY) != -1
+        || map_update_rc(wo_fd, BPF8_KEY, BPF8_INIT_VALUE) != 0
+        || map_delete_rc(wo_fd, BPF8_KEY) != 0
+    {
+        return Err("bpf10_wronly_fd");
+    }
+    if fs_close(wo_fd) != 0 {
+        return Err("bpf10_wronly_close");
+    }
+    if map_update_rc(map_fd, BPF8_KEY, BPF8_INIT_VALUE) != 0 {
+        return Err("bpf10_restore");
+    }
+    let default_fd = obj_get_probe(BPF8_PATH_MAP);
+    if default_fd < 3
+        || map_get_value(default_fd, BPF8_KEY) != Some(BPF8_INIT_VALUE)
+        || map_update_rc(default_fd, BPF8_KEY, BPF8_INIT_VALUE) != 0
+    {
+        return Err("bpf10_default_fd");
+    }
+    if fs_close(default_fd) != 0 {
+        return Err("bpf10_default_close");
+    }
+    if obj_pin_probe_flags(BPF8_PATH_MAP, map_fd, bpf::BPF_F_RDONLY) != -22 {
+        return Err("bpf10_pin_flags");
+    }
+    Ok(())
+}
+
 fn ensure_bpffs_probe_ready() -> Result<(), &'static str> {
     for (path, step) in [
         (&b"/sys\0"[..], "mkdir_sys"),
@@ -681,6 +862,8 @@ fn bpf8_run_inner() -> Result<(), &'static str> {
     if fs_close(prog_fd) != 0 {
         return Err("bpf8_close_prog");
     }
+    bpffs_file_view_probe()?;
+    bpf_obj_get_access_probe(map_fd)?;
     pin_map_to_second_bpffs(map_fd)?;
 
     scm_negative_probe(map_fd, map_identifier)?;

@@ -72,7 +72,9 @@ restore_env() {
         rm -f "$ISO_DIRTY"
         ISO_DIRTY=""
     fi
-    rm -f "$MON" "$DTB_BASE" "$DTB"
+    if [ -n "$MON" ]; then rm -f "$MON"; fi
+    if [ -n "$DTB_BASE" ]; then rm -f "$DTB_BASE"; fi
+    if [ -n "$DTB" ]; then rm -f "$DTB"; fi
     if [ "${#SHOT_FILES[@]}" -gt 0 ]; then
         rm -f "${SHOT_FILES[@]}"
     fi

@@ -189,9 +189,11 @@ pub const BPF_OBJ_GET_FILE_FLAGS: usize = 8;
 /// `BPF_OBJ_GET` 逻辑结构尾部结束偏移（12：`file_flags` 之后的 4 字节为对齐填充）.
 pub const BPF_OBJ_GET_STRUCT_END: usize = 12;
 
-/// `BPF_F_RDONLY` — 对象文件只读标志位（Linux `file_flags` 合法位，本子集显式拒绝）.
+/// `BPF_F_RDONLY` — `BPF_OBJ_GET` 以只读模式取回 map fd（禁止更新/删除元素）.
+/// `BPF_OBJ_PIN` 不接受该位（非零 `file_flags` 返回 `EINVAL`）.
 pub const BPF_F_RDONLY: u32 = 1 << 3;
-/// `BPF_F_WRONLY` — 对象文件只写标志位（Linux `file_flags` 合法位，本子集显式拒绝）.
+/// `BPF_F_WRONLY` — `BPF_OBJ_GET` 以只写模式取回 map fd（禁止查询元素）.
+/// `BPF_OBJ_PIN` 不接受该位（非零 `file_flags` 返回 `EINVAL`）.
 pub const BPF_F_WRONLY: u32 = 1 << 4;
 
 // ---------------------------------------------------------------------------

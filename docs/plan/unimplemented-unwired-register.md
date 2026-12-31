@@ -2,15 +2,15 @@
 
 > 这是跨子系统的统一登记册，不是 BPF 单册。每个子系统一个 `##` 节，条目编号用 `<子系统前缀>-NN`；`[]` = 未关闭，关闭必须同时给出代码、测试和文档契约三面证据。
 >
-> 当前已登记：**BPF**（B-01..B-25）、**MM**（MM-01、MM-02）。后续其他子系统的记录直接在本册末尾追加新节，不再另开单册。
+> 当前已登记：**BPF**（B-01..B-26）、**MM**（MM-01、MM-02）。后续其他子系统的记录直接在本册末尾追加新节，不再另开单册。
 >
-> BPF 当前已完成 BPF-1 的 Linux `bpf(2)` UAPI 对齐与对象模型、BPF-2 的权限门与资源配额、BPF-3 的验证器完整化、BPF-4 的运行时预算与解释器基础、BPF-5 的 Map 语义完整化：命令/枚举/attr/helper 编号进入 `edgine-abi::bpf` 单源，map/prog 对象持有真实进程 fd（`close`/`dup`/跨进程隔离），支持 Hash/Array map 与 `BPF_MAP_CREATE/LOOKUP/UPDATE/DELETE`、`BPF_PROG_LOAD`、`BPF_OBJ_GET_INFO_BY_FD` 最小命令子集；`bpf_syscall` 需 `SYSTEM_CAP_BPF`（未授权 `EPERM`），map 参数/内存预算与 Array key_width 校验、`ENOMEM` 分配失败传播已闭合；验证器已升级为 CFG 工作队列与保守状态合流（`LD_IMM64` 常量建模、`STX ATOMIC` 显式拒绝、ctx 只读、EXIT R0 标量校验、helper CALL 编码与 R1-R5 scratch 规则）；解释器具备 `BPF_MAX_EXEC_INSNS` 指令预算、SocketFilter 有界 `LD_ABS/IND` 读取（越界返回 0）、`KTIME_GET_NS` 基于系统 uptime 纳秒、`TRACE_PRINTK` 明确为返回 0 的 ftrace 标记；未支持类型/命令/字段 fail-closed；BPF-5 已补齐 PerCpuHash/PerCpuArray 独立槽与全 CPU 缓冲、`BPF_ANY/NOEXIST/EXIST` 条件更新（`EEXIST`/`ENOENT`/`EINVAL`）及 `MapValuePtr` 验证器 provenance/空检查/边界/代际失效与运行时快照 arena 写穿。BPF-8 已补齐 `BPF_OBJ_PIN`/`BPF_OBJ_GET` 与最小 bpffs 子集，并通过 UDS `SCM_RIGHTS` 双架构验证 BPF map fd 跨进程共享、关闭原 fd 后仍可经 bpffs 取回、接收方切换无 `SYSTEM_CAP_BPF` 身份后调用 `EPERM`；B-25 登记 bpffs 边界（BPF-9 已关闭每挂载/命名空间隔离部分，剩余对象文件 flags 与普通文件视图继续挂账）。BPF-6 已补齐 `BPF_PROG_TEST_RUN` 与 SocketFilter 经 `SO_ATTACH_BPF/SO_DETACH_BPF` 的挂载/接收过滤闭环；未实现的目标类型、挂载点、分散 iov 过滤、多轮/批量运行与关联 map/helper 均显式拒绝，并登记为 B-18..B-24 边界记账。BPF-7 已补齐 `BPF_PROG_LOAD` 的 verifier log（`log_level/log_size/log_buf` 解析、失败文案与成功摘要回写、截断+NUL/非法指针/跨级别错误契约）及用户态最小探针与双架构 QEMU 全链验收；B-01..B-14、B-17 关闭，B-15（完整 helper 集）/B-16（JIT）仍为 `[~]` 后置边界。
+> BPF 当前已完成 BPF-1 的 Linux `bpf(2)` UAPI 对齐与对象模型、BPF-2 的权限门与资源配额、BPF-3 的验证器完整化、BPF-4 的运行时预算与解释器基础、BPF-5 的 Map 语义完整化：命令/枚举/attr/helper 编号进入 `edgine-abi::bpf` 单源，map/prog 对象持有真实进程 fd（`close`/`dup`/跨进程隔离），支持 Hash/Array map 与 `BPF_MAP_CREATE/LOOKUP/UPDATE/DELETE`、`BPF_PROG_LOAD`、`BPF_OBJ_GET_INFO_BY_FD` 最小命令子集；`bpf_syscall` 需 `SYSTEM_CAP_BPF`（未授权 `EPERM`），map 参数/内存预算与 Array key_width 校验、`ENOMEM` 分配失败传播已闭合；验证器已升级为 CFG 工作队列与保守状态合流（`LD_IMM64` 常量建模、`STX ATOMIC` 显式拒绝、ctx 只读、EXIT R0 标量校验、helper CALL 编码与 R1-R5 scratch 规则）；解释器具备 `BPF_MAX_EXEC_INSNS` 指令预算、SocketFilter 有界 `LD_ABS/IND` 读取（越界返回 0）、`KTIME_GET_NS` 基于系统 uptime 纳秒、`TRACE_PRINTK` 明确为返回 0 的 ftrace 标记；未支持类型/命令/字段 fail-closed；BPF-5 已补齐 PerCpuHash/PerCpuArray 独立槽与全 CPU 缓冲、`BPF_ANY/NOEXIST/EXIST` 条件更新（`EEXIST`/`ENOENT`/`EINVAL`）及 `MapValuePtr` 验证器 provenance/空检查/边界/代际失效与运行时快照 arena 写穿。BPF-8 已补齐 `BPF_OBJ_PIN`/`BPF_OBJ_GET` 与最小 bpffs 子集，并通过 UDS `SCM_RIGHTS` 双架构验证 BPF map fd 跨进程共享、关闭原 fd 后仍可经 bpffs 取回、接收方切换无 `SYSTEM_CAP_BPF` 身份后调用 `EPERM`；B-25 登记 bpffs 边界（BPF-9 关闭每挂载/命名空间隔离，BPF-10 关闭普通文件视图、元数据操作与 `BPF_F_RDONLY/WRONLY` 访问模式，B-25 已关闭；`BPF_F_PATH_FD` 等完整扩展登记为 B-26）。BPF-6 已补齐 `BPF_PROG_TEST_RUN` 与 SocketFilter 经 `SO_ATTACH_BPF/SO_DETACH_BPF` 的挂载/接收过滤闭环；未实现的目标类型、挂载点、分散 iov 过滤、多轮/批量运行与关联 map/helper 均显式拒绝，并登记为 B-18..B-24 边界记账。BPF-7 已补齐 `BPF_PROG_LOAD` 的 verifier log（`log_level/log_size/log_buf` 解析、失败文案与成功摘要回写、截断+NUL/非法指针/跨级别错误契约）及用户态最小探针与双架构 QEMU 全链验收；B-01..B-14、B-17 关闭，B-15（完整 helper 集）/B-16（JIT）仍为 `[~]` 后置边界。
 
 ## BPF
 
 > **0.1 冻结（2026-12-09，R2-2）**：B-01..B-17 在 0.1 统一后置为 `[~]`，0.1 不启用、不宣称 BPF。唤醒条件：出现真实 BPF 用户态需求或安全审计要求时，先按「BPF 关闭顺序」决策 B-01（Linux ABI 对齐或私有 ABI），再逐项评估；在此之前不实装、不删除条目。
 >
-> **解冻与工程立项**：BPF 子系统完整化已重启并立项，施工编排见 [bpf-completion-project.md](./bpf-completion-project.md)（BPF-0..BPF-8）；用户已拍板 B-01 采用方案 A（Linux `bpf(2)` UAPI 对齐），BPF-0、BPF-1、BPF-2、BPF-3、BPF-4、BPF-5、BPF-6、BPF-7、BPF-8 已收口，B-01/B-02/B-03/B-04/B-05/B-06/B-07/B-08/B-09/B-10/B-11/B-12/B-13/B-14/B-17 关闭，B-15 基础语义与当前唯一受支持 prog type（SocketFilter）的 helper 白名单已收口但仍为 `[~]`（完整 Linux helper 集随对应 prog type 挂载点再扩），B-16（JIT）保持 `[~]`；BPF-6 收口时暴露的显式拒绝边界登记为 B-18..B-24（`[]`），BPF-8 的最小 bpffs 子集与对象 flags 边界登记为 B-25（`[~]`：BPF-9 已关闭每挂载/命名空间隔离，剩余对象文件 flags 与普通文件视图挂账），其余条目待后续批次逐项处理。
+> **解冻与工程立项**：BPF 子系统完整化已重启并立项，施工编排见 [bpf-completion-project.md](./bpf-completion-project.md)（BPF-0..BPF-8）；用户已拍板 B-01 采用方案 A（Linux `bpf(2)` UAPI 对齐），BPF-0、BPF-1、BPF-2、BPF-3、BPF-4、BPF-5、BPF-6、BPF-7、BPF-8 已收口，B-01/B-02/B-03/B-04/B-05/B-06/B-07/B-08/B-09/B-10/B-11/B-12/B-13/B-14/B-17 关闭，B-15 基础语义与当前唯一受支持 prog type（SocketFilter）的 helper 白名单已收口但仍为 `[~]`（完整 Linux helper 集随对应 prog type 挂载点再扩），B-16（JIT）保持 `[~]`；BPF-6 收口时暴露的显式拒绝边界登记为 B-18..B-24（`[]`），BPF-8 的最小 bpffs 子集与对象 flags 边界登记为 B-25（`[X]`：BPF-9 关闭每挂载/命名空间隔离，BPF-10 关闭普通文件视图、pin 元数据操作与 `BPF_F_RDONLY/WRONLY` 访问模式），BPF-10 同时把 `BPF_F_PATH_FD`/通用可写/链接/xattr 等完整 Linux bpffs 扩展登记为 B-26（`[]`），其余条目待后续批次逐项处理。
 
 ### 索引
 
@@ -40,7 +40,8 @@
 | B-22 | `BPF_PROG_ATTACH/DETACH` 真实挂载目标 | 依赖缺失子系统 | cgroup/LSM 钩子未建，不伪造 socket 语义 |
 | B-23 | `PROG_ARRAY` map 与 `bpf_tail_call` | 依赖缺失子系统 | 尾调用依赖 prog 引用 map |
 | B-24 | `PERF_EVENT_ARRAY`/`RINGBUF` map 与输出 helper | 依赖缺失子系统 | perf/ringbuf 基础设施未建 |
-| B-25 | bpffs 对象文件 flags 与普通文件视图边界 | 部分实现/显式拒绝 | 每挂载/命名空间隔离已关闭（BPF-9）；非 pin 文件操作与对象文件 flags 未开放 |
+| B-25 | bpffs 对象文件 flags 与普通文件视图边界 | 已关闭（BPF-9 + BPF-10） | 每挂载隔离、普通文件视图、元数据操作与只读/只写访问模式已实现 |
+| B-26 | bpffs 完整 Linux 扩展（`BPF_F_PATH_FD`/可写/链接/xattr） | 后置/显式拒绝 | `BPF_OBJ_PIN` 非零 flags `EINVAL`，写/链接/xattr 不支持 |
 
 ### 系统调用与 ABI
 
@@ -211,11 +212,18 @@
   - 详情：`PerfEventArray` 拒绝点见 `src/kernel/privileged/debug/ebpf.rs` 的 map 创建/校验路径；B-15 的 `bpf_perf_event_output`/`bpf_ringbuf_output` 缺口归此条跟踪。
 
 - **B-25 bpffs 对象文件 flags 与普通文件视图边界**
-  - 描述：**部分关闭（BPF-9 / B-25a）**。bpffs 已改为每挂载 `BpfFs` 实例（目录表 + pin 表各 256 项上限在实例内），`mount("bpffs")` 创建独立实例；同命名空间多次挂载互不可见，克隆挂载命名空间复制同一 `Arc<dyn FileSystem>` 共享 superblock，子命名空间卸载/重挂隔离，最后引用释放后 pin 表随实例析构回收；`BPF_OBJ_PIN`/`BPF_OBJ_GET` 经路径解析到的挂载实例分派，不再使用全局静态 `BPFFS_STATE`。**剩余边界**：bpffs 仍只承载 `BPF_OBJ_PIN`/`BPF_OBJ_GET` 路径对象，`open`/`read`/`write`/`readdir`/`rename`/`chmod`/`chown`/`seek` 显式 `EOPNOTSUPP`；`BPF_F_RDONLY`/`BPF_F_WRONLY` 等对象文件 flags 已知置位返回 `EOPNOTSUPP`，未知位或同时置双向位返回 `EINVAL`；目录/叶节点权限仅展示 0755/0600（owner PWM0），无 chmod/chown 可写权限语义。
-  - 方案：BPF-9 已按 [bpf-boundary-closure-project.md](./bpf-boundary-closure-project.md) 落地每挂载 superblock 状态与挂载命名空间隔离（`DECISION-BPF-09`）。剩余部分若后续需要 Linux bpffs 完整文件视图或只读/只写对象文件标志语义，先定义对象文件 open/权限模型与文件 flags 契约，再开放对应操作并补正负回归；未实现前保持 fail-closed，不把限制伪装成成功。
-  - 状态：[~]
-  - 触发条件：需要经 bpffs 普通文件读取/写入 pin 对象，或需要 `BPF_F_RDONLY`/`BPF_F_WRONLY` 语义。
-  - 详情：每挂载隔离实现见 `src/kernel/functions/fs/{vfs_types,vfs_manager,vfs_mount,bpffs}.rs` 与 `src/kernel/functions/debug/ebpf.rs::resolve_bpffs_mount`；剩余拒绝点见 `src/kernel/functions/fs/bpffs.rs` 的 `FileSystem` 操作实现与 `src/kernel/functions/debug/ebpf.rs::check_obj_file_flags`；当前回归锁 `host-tests/tests/bpf_obj_pin_get_test.rs`（7 例）、`host-tests/tests/bpf_bpffs_isolation_test.rs`（2 例）与 `src/user/init-test/src/bpf_probe.rs`（`[BPF] PASS: obj_pin_get_scm_rights`，含双挂载隔离断言）。
+  - 描述：**已关闭（BPF-9 + BPF-10）**。BPF-9 已把 bpffs 改为每挂载 `BpfFs` 实例（目录表 + pin 表各 256 项上限在实例内），`mount("bpffs")` 创建独立实例；同命名空间多次挂载互不可见，克隆挂载命名空间复制同一 `Arc<dyn FileSystem>` 共享 superblock，子命名空间卸载/重挂隔离，最后引用释放后 pin 表随实例析构回收；`BPF_OBJ_PIN`/`BPF_OBJ_GET` 经路径解析到的挂载实例分派，不再使用全局静态 `BPFFS_STATE`。BPF-10 补齐：① 普通文件视图：目录 `open(RDONLY)` + `readdir`（排序、偏移枚举）、pinned map 文件普通 `open`/`read` 返回有界 `debug_dump` 调试文本（含固定 `WARNING` 头，64 KiB 上限与 `# truncated` 截断，格式非稳定 ABI）、pinned prog 普通 `open` 返回 `EIO`、目录/文件 `write`/`truncate`/`seek(End)`/`open(TRUNC|APPEND)` 显式 fail-closed（无权限 `BadFd`，有权限 `NotSupported`；目录 `IsDirectory`）；② 每节点元数据（默认目录 `0755`/pin `0600`、根属主 0、pin 记录主体属主）与 `rename`/`chmod`/`chown`（保留元数据、目录子树迁移、冲突/自身子树/根错误码；变更要求 `SYSTEM_CAP_BPF`；普通文件访问由 SGEG `FS_CAP_READ/WRITE` 判定）；③ `BPF_OBJ_GET` 支持 `BPF_F_RDONLY`/`BPF_F_WRONLY`（同时置位/未知位 `EINVAL`），只读 map fd 禁止 update/delete、只写 map fd 禁止 lookup，越权返回 `EPERM`；`BPF_OBJ_PIN` 仅接受 `file_flags=0`（非零 `EINVAL`）。旧句柄入口 `fs_close/fs_read/fs_write/fs_readdir/fs_seek` 保持 `NotSupported`，VFS 正常路径走 inode 句柄。
+  - 方案：BPF-9 每挂载隔离实现见 `src/kernel/functions/fs/{vfs_types,vfs_manager,vfs_mount,bpffs}.rs` 与 `src/kernel/functions/debug/ebpf.rs::resolve_bpffs_mount`；BPF-10 普通文件视图/元数据/访问模式实现见 `src/kernel/functions/fs/bpffs.rs`、`functions/fs/vfs_types.rs`（`BpfAccessMode`/`fs_bpf_authorize`/`fs_bpf_pin` 属主）、`functions/debug/ebpf.rs`（map fd 访问模式与 flags 解析）、`privileged/debug/ebpf.rs::debug_dump`。决策记录见 [bpf-boundary-closure-project.md](./bpf-boundary-closure-project.md) 的 `DECISION-BPF-09`/`DECISION-BPF-10` 与 [bpf-completion-project.md](./bpf-completion-project.md) 对应决策。
+  - 状态：[X]
+  - 触发条件：已关闭；后续若需 `BPF_F_PATH_FD` 或通用可写 bpffs 语义，按 B-26 单独立项。
+  - 详情：实现与回归锁：`host-tests/tests/bpf_obj_pin_get_test.rs`（9 例，含 BPF-10 文件视图/元数据/访问模式契约）、`host-tests/tests/bpf_bpffs_isolation_test.rs`（2 例）、`src/user/init-test/src/bpf_probe.rs` 双架构 QEMU 断言（`[BPF] PASS: create_load_execute_close_chain` / `[BPF] PASS: obj_pin_get_scm_rights`）。剩余显式边界已另立 B-26，不混回 B-25。
+
+- **B-26 bpffs 完整 Linux 扩展（`BPF_F_PATH_FD`/可写/链接/xattr）**
+  - 描述：**已登记显式拒绝（BPF-10 边界记账）**。Linux bpffs 的 `BPF_OBJ_PIN` 支持 `BPF_F_PATH_FD`（以 fd 指向目录并相对于 `pathname` 解析），当前实现仅接受 `file_flags=0`，任何非零 flags 返回 `EINVAL`；bpffs 也不是通用可写/完整链接文件系统：不支持硬链接、符号链接、设备节点、xattr，普通文件 `write`/`truncate`/`open(TRUNC|APPEND)` 与旧句柄入口显式 `NotSupported`/`BadFd`，pin 文件只提供只读调试文本视图，不提供可写 map 语义。
+  - 方案：BPF-10 在 `functions/debug/ebpf.rs::validate_obj_pin_flags` 与 `functions/fs/bpffs.rs` 头部契约中保持上述路径 fail-closed，不伪装为支持；若后续真实工具链需要 dirfd 相对 pin 或完整 bpffs 语义，先定义 `BPF_F_PATH_FD` fd 校验/挂载路径解析及可写/链接/xattr 契约与回归，再按独立工程打开对应能力。当前不阻塞 BPF-10/B-25 收口。
+  - 状态：[]
+  - 触发条件：出现经 `BPF_F_PATH_FD` 相对目录 pin 的真实需求，或需要 bpffs 可写/链接/xattr 完整 Linux 语义。
+  - 详情：拒绝点与边界说明见 `src/kernel/functions/debug/ebpf.rs::validate_obj_pin_flags`、`src/kernel/functions/fs/bpffs.rs` 的 `open_access`/`BpfPinInode`/`FileSystem` 实现及 [bpf-boundary-closure-project.md](./bpf-boundary-closure-project.md) 的 BPF-10 非目标。
 
 ### BPF 关闭顺序
 
@@ -226,7 +234,7 @@
 
 ### BPF 关联
 
-- BPF 完整化计划：[bpf-completion-project.md](./bpf-completion-project.md)（BPF-0..BPF-8 已全部收口，BPF-9 边界收口在 [bpf-boundary-closure-project.md](./bpf-boundary-closure-project.md) 收口 B-25a；B-25 剩余对象文件 flags/普通文件视图继续挂账；B-01 已拍板方案 A）。
+- BPF 完整化计划：[bpf-completion-project.md](./bpf-completion-project.md)（BPF-0..BPF-8 已全部收口；[bpf-boundary-closure-project.md](./bpf-boundary-closure-project.md) 的 BPF-9/BPF-10 已关闭 B-25，BPF-10 留下的完整 Linux bpffs 扩展登记 B-26；B-01 已拍板方案 A）。
 - K-3 条目：[decision-d-kview-retirement.md](./decision-d-kview-retirement.md) 的「K-3：BPF 验证器类型追踪」。
 - K-4 路径：[k4-p8-implementation-path.md](./k4-p8-implementation-path.md)。
 - 验证器：[src/kernel/functions/debug/ebpf_verifier.rs](../../src/kernel/functions/debug/ebpf_verifier.rs)。

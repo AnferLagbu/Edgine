@@ -988,6 +988,43 @@ impl BpfMap {
         }
     }
 
+    /// 生成 bpffs 普通文件读取视图（`cat` 调试输出）的确定性文本.
+    ///
+    /// 输出含固定两行 debug 警告头、map 定义与当前条目；总长度不超过
+    /// `BPF_MAP_DUMP_MAX_BYTES`（64 KiB），超出后以 `# truncated` 结尾并截断，
+    /// 避免单个 fd 的 `read` 生成无界文本。格式非稳定 ABI.
+    #[must_use]
+    pub fn debug_dump(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        dump_append(
+            &mut out,
+            b"# WARNING!! The output is for debug purpose only\n",
+        );
+        dump_append(&mut out, b"# WARNING!! The output format will change\n");
+        let header = alloc::format!(
+            "id={} type={:?} key_size={} value_size={} max_entries={}\n",
+            self.def.id,
+            self.def.map_type,
+            self.def.key_size,
+            self.def.value_size,
+            self.def.max_entries
+        );
+        if !dump_append(&mut out, header.as_bytes()) {
+            return out;
+        }
+        let inner = self.bpf_map_inner.lock();
+        let complete = match &inner.data {
+            BpfMapData::Hash(map) => dump_non_percpu_hash(&mut out, map),
+            BpfMapData::Array(array) => dump_array(&mut out, array, self.def.key_size),
+            BpfMapData::PerCpuHash(map) => dump_percpu_hash(&mut out, map),
+            BpfMapData::PerCpuArray(array) => dump_percpu_array(&mut out, array, self.def.key_size),
+        };
+        if !complete {
+            dump_append(&mut out, b"# truncated\n");
+        }
+        out
+    }
+
     /// 将 key 字节解释为数组索引
     fn key_to_index(key: &[u8], key_size: u32) -> Option<usize> {
         match key_size {
@@ -1003,6 +1040,120 @@ impl BpfMap {
             _ => None,
         }
     }
+}
+
+/// bpffs 调试输出最大字节数（含截断标记预留）.
+const BPF_MAP_DUMP_MAX_BYTES: usize = 64 * 1024;
+/// 截断标记预留空间.
+const BPF_MAP_DUMP_TRUNCATED: &[u8] = b"# truncated\n";
+
+/// 向调试输出追加一段字节；超出上限返回 `false` 并不追加.
+fn dump_append(out: &mut Vec<u8>, bytes: &[u8]) -> bool {
+    let cap = BPF_MAP_DUMP_MAX_BYTES.saturating_sub(BPF_MAP_DUMP_TRUNCATED.len());
+    if out.len().saturating_add(bytes.len()) > cap {
+        return false;
+    }
+    out.extend_from_slice(bytes);
+    true
+}
+
+/// 追加 `key=` 后接十六进制 key 字节.
+fn dump_key(out: &mut Vec<u8>, key: &[u8]) -> bool {
+    if !dump_append(out, b"key=") {
+        return false;
+    }
+    for byte in key {
+        let line = alloc::format!("{byte:02x}");
+        if !dump_append(out, line.as_bytes()) {
+            return false;
+        }
+    }
+    true
+}
+
+/// 追加 ` value=` 后接十六进制 value 字节并换行.
+fn dump_value(out: &mut Vec<u8>, value: &[u8]) -> bool {
+    if !dump_append(out, b" value=") {
+        return false;
+    }
+    for byte in value {
+        let line = alloc::format!("{byte:02x}");
+        if !dump_append(out, line.as_bytes()) {
+            return false;
+        }
+    }
+    dump_append(out, b"\n")
+}
+
+/// 数组索引按 map `key_size` 小端编码为 key 字节.
+fn array_key_bytes(index: usize, key_size: u32) -> [u8; 8] {
+    let mut raw = [0u8; 8];
+    let bytes = (index as u64).to_ne_bytes();
+    let n = usize::try_from(key_size).unwrap_or(8).min(raw.len());
+    raw[..n].copy_from_slice(&bytes[..n]);
+    raw
+}
+
+/// 输出非 Per-CPU hash 条目；返回是否完整输出.
+fn dump_non_percpu_hash(out: &mut Vec<u8>, map: &BTreeMap<Vec<u8>, Vec<u8>>) -> bool {
+    for (key, value) in map {
+        if !dump_key(out, key) || !dump_value(out, value) {
+            return false;
+        }
+    }
+    true
+}
+
+/// 输出普通数组的已填充条目；返回是否完整输出.
+fn dump_array(out: &mut Vec<u8>, array: &[Option<Vec<u8>>], key_size: u32) -> bool {
+    for (index, slot) in array.iter().enumerate() {
+        let Some(value) = slot else {
+            continue;
+        };
+        let key = array_key_bytes(index, key_size);
+        let n = usize::try_from(key_size).unwrap_or(8).min(key.len());
+        if !dump_key(out, &key[..n]) || !dump_value(out, value) {
+            return false;
+        }
+    }
+    true
+}
+
+/// 输出 Per-CPU hash 条目；返回是否完整输出.
+fn dump_percpu_hash(out: &mut Vec<u8>, map: &BTreeMap<Vec<u8>, Vec<Vec<u8>>>) -> bool {
+    for (key, slots) in map {
+        for (cpu, value) in slots.iter().enumerate() {
+            if !dump_key(out, key) {
+                return false;
+            }
+            let cpu_line = alloc::format!(" cpu={cpu}");
+            if !dump_append(out, cpu_line.as_bytes()) || !dump_value(out, value) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// 输出 Per-CPU 数组的已填充条目；返回是否完整输出.
+fn dump_percpu_array(out: &mut Vec<u8>, array: &[Option<Vec<Vec<u8>>>], key_size: u32) -> bool {
+    for (index, slot) in array.iter().enumerate() {
+        let Some(slots) = slot else {
+            continue;
+        };
+        let key = array_key_bytes(index, key_size);
+        let n = usize::try_from(key_size).unwrap_or(8).min(key.len());
+        for (cpu, value) in slots.iter().enumerate() {
+            if !dump_key(out, &key[..n]) {
+                return false;
+            }
+            let cpu_line = alloc::format!(" cpu={cpu}");
+            if !dump_append(out, cpu_line.as_bytes()) || !dump_value(out, value) {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 // ============================================================================

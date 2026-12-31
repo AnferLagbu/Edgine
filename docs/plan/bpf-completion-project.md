@@ -1,6 +1,6 @@
 # BPF 子系统完整化工程
 
-> BPF 当前是封闭的解释器子集：最初只能创建 Hash/Array map、加载经简化验证的程序，缺少 Linux ABI 对齐、进程 FD 所有权、安全配额、完整验证器、运行时预算与程序挂载/执行闭环。本工程按「先定 ABI → 安全边界 → 验证器/运行时 → map 语义 → 执行闭环 → 可观测性与验收 → 对象持久引用与跨进程传递」推进，逐项关闭 [unimplemented-unwired-register.md](./unimplemented-unwired-register.md) 的 B-01..B-17（B-15 完整 helper 集与 B-16 JIT 保留为 `[~]` 后置边界）；BPF-6 收口时保留的显式拒绝边界已登记为 B-18..B-24（见「BPF-6 边界记账」）；用户批注要求把 `BPF_OBJ_GET`、`BPF_OBJ_PIN` 与跨进程 fd passing 纳入工程，**BPF-8** 已收口并把 bpffs 最小子集边界登记为 **B-25**；随后按用户裁定另立 [BPF 边界收口工程（批次 1）](./bpf-boundary-closure-project.md)，**BPF-9** 已收口 B-25a（bpffs 每挂载实例与命名空间隔离），B-25 剩余对象文件 flags/普通文件视图边界继续挂账。
+> BPF 当前是封闭的解释器子集：最初只能创建 Hash/Array map、加载经简化验证的程序，缺少 Linux ABI 对齐、进程 FD 所有权、安全配额、完整验证器、运行时预算与程序挂载/执行闭环。本工程按「先定 ABI → 安全边界 → 验证器/运行时 → map 语义 → 执行闭环 → 可观测性与验收 → 对象持久引用与跨进程传递」推进，逐项关闭 [unimplemented-unwired-register.md](./unimplemented-unwired-register.md) 的 B-01..B-17（B-15 完整 helper 集与 B-16 JIT 保留为 `[~]` 后置边界）；BPF-6 收口时保留的显式拒绝边界已登记为 B-18..B-24（见「BPF-6 边界记账」）；用户批注要求把 `BPF_OBJ_GET`、`BPF_OBJ_PIN` 与跨进程 fd passing 纳入工程，**BPF-8** 已收口并把 bpffs 最小子集边界登记为 **B-25**；随后按用户裁定另立 [BPF 边界收口工程](./bpf-boundary-closure-project.md)，**BPF-9** 已收口 B-25a（bpffs 每挂载实例与命名空间隔离），**BPF-10** 已收口 B-25 剩余普通文件视图、pin 元数据操作与 `BPF_F_RDONLY/WRONLY` 访问模式并关闭 B-25；未实现的 `BPF_F_PATH_FD`/通用可写/链接/xattr 完整 Linux bpffs 扩展登记 B-26。
 
 ## 工程计划 BPF: BPF 子系统完整化
 
@@ -70,6 +70,12 @@
   - 方案：VFS 增 `MountFsRef::{Static, Owned}` 与 `BpfPinObject` / `FileSystem::{fs_bpf_pin, fs_bpf_get}` 扩展钩子；`VfsMount` 由 `Copy` 改为 `Clone` 并持有每挂载 `Arc<dyn FileSystem>`；`FsType::BpfFs` 挂载分支每调用创建 `Arc<BpfFs>`；`VFS_MANAGER::mount_with_fs_instance_idx` 注册绑定，卸载清空绑定释放 `Arc`，克隆挂载命名空间复制同一 `Arc`；`BpfFs` 实例内 `BPFFS_STATE.bpffs_state` 具名叶锁（层级 11）；`BPF_OBJ_PIN/GET` 经路径解析到的挂载实例分派；新增宿主隔离测试与 QEMU 双挂载探针断言。
   - 状态：[X]
   - 详情：实现见 [src/kernel/functions/fs/vfs_types.rs](../../src/kernel/functions/fs/vfs_types.rs)（`BpfPinObject`/`MountFsRef`/trait 扩展）、[vfs_manager.rs](../../src/kernel/functions/fs/vfs_manager.rs)（`VfsMount` 实例绑定、`mount_with_fs_instance_idx`、卸载清绑定、挂载表克隆）、[vfs_mount.rs](../../src/kernel/functions/fs/vfs_mount.rs)（`FsType::BpfFs` 每挂载实例化）、[bpffs.rs](../../src/kernel/functions/fs/bpffs.rs)（实例内目录/pin 表与锁、`fs_bpf_pin/get`）、[ebpf.rs](../../src/kernel/functions/debug/ebpf.rs)（`resolve_bpffs_mount` 返回挂载绑定并调用实例 trait 方法）。回归锁：[bpf_obj_pin_get_test.rs](../../host-tests/tests/bpf_obj_pin_get_test.rs)（7 例更新为挂载实例操作）、新增 [bpf_bpffs_isolation_test.rs](../../host-tests/tests/bpf_bpffs_isolation_test.rs)（2 例：独立双挂载隔离、克隆命名空间共享/卸载重挂隔离）；QEMU 探针 `src/user/init-test/src/bpf_probe.rs` 追加第二 bpffs 挂载 `/sys/fs/bpf2` 跨实例隔离与同对象双 pin 生命周期断言（仍输出 `[BPF] PASS: obj_pin_get_scm_rights`）。锁序：`BPFFS_STATE.bpffs_state` 由 symbol 锚迁为 lockdep 锚并保持层级 11，`scripts/lock_class_order.json` 与 `docs/explain/ref-lock-order.md` 同批更新。决策记录见 `DECISION-BPF-09`；B-25 由 `[]` 转为 `[~]`（隔离部分关闭，剩余对象文件 flags/普通文件视图继续挂账）。
+
+- **BPF-10 边界收口（批次 2）：bpffs 普通文件视图、pin 元数据操作与对象文件访问模式（B-25 剩余）**
+  - 描述：承接 BPF-9 的 B-25 剩余边界，按用户「继续推进边界收口」裁定落地 bpffs 普通文件视图、pin 文件元数据操作与 `BPF_OBJ_GET` 的 `BPF_F_RDONLY`/`BPF_F_WRONLY` 访问模式约束；施工编排见 [bpf-boundary-closure-project.md](./bpf-boundary-closure-project.md)。
+  - 方案：`BpfAccessMode` + `fs_bpf_authorize` + `fs_bpf_pin` 记录属主；`BpfMapFile` 持有访问模式并门控 map 元素操作；`BpfMap::debug_dump` 提供有界调试文本；`bpffs.rs` 重写为共享 `Arc` 状态 inode 视图（目录/文件 open/read/readdir/seek、reject 写入/截断、pinned prog open `EIO`、元数据/rename/chmod/chown）；更新宿主回归并给 QEMU 双架构探针追加视图/访问模式断言。
+  - 状态：[X]
+  - 详情：实现见 [src/kernel/functions/fs/vfs_types.rs](../../src/kernel/functions/fs/vfs_types.rs)（`BpfAccessMode::{ReadOnly, WriteOnly, ReadWrite}`、`fs_bpf_authorize`、`fs_bpf_pin(..., SubjectId)`）、[src/kernel/functions/fs/bpffs.rs](../../src/kernel/functions/fs/bpffs.rs)（默认 `0755`/`0600` 元数据、根属主 0、pin 属主、目录 `open(RDONLY)`/`readdir`、map 文件只读 `debug_dump` 视图、pinned prog `EIO`、写入/截断无权限 `BadFd`/有权限 `NotSupported`、`open(TRUNC|APPEND)` `NotSupported`、`seek(Set|Cur)`/`End` `NotSupported`、`rename`/`chmod`/`chown`、SGEG `FS_CAP_READ/WRITE` 与 `SYSTEM_CAP_BPF` 权限门）、[src/kernel/functions/debug/ebpf.rs](../../src/kernel/functions/debug/ebpf.rs)（`BpfMapFile` 访问模式、`BPF_MAP_LOOKUP_ELEM` 无读权限 `EPERM`、`UPDATE/DELETE` 无写权限 `EPERM`、`parse_obj_get_access` 仅接受 `0`/`BPF_F_RDONLY`/`BPF_F_WRONLY`、`validate_obj_pin_flags` 仅接受 0）、[src/kernel/privileged/debug/ebpf.rs](../../src/kernel/privileged/debug/ebpf.rs)（`BpfMap::debug_dump` 固定警告头、map 头与 Hash/Array/PerCpuHash/PerCpuArray 条目，`BPF_MAP_DUMP_MAX_BYTES = 64 KiB`，超限 `# truncated`）。回归锁：[bpf_obj_pin_get_test.rs](../../host-tests/tests/bpf_obj_pin_get_test.rs)（9 例，新增 `bpffs_file_view_readdir_and_metadata_contracts`、`obj_get_access_modes_enforce_map_ops`；更新 fail-closed flags 期望）、[bpf_bpffs_isolation_test.rs](../../host-tests/tests/bpf_bpffs_isolation_test.rs)（2 例保持）；QEMU 探针 [bpf_probe.rs](../../src/user/init-test/src/bpf_probe.rs) 追加目录 readdir、map 文件只读调试文本/写 fail-closed、只写 open、GET 访问模式与 PIN 非零 flags 断言，双架构仍输出 `[BPF] PASS: create_load_execute_close_chain` 与 `[BPF] PASS: obj_pin_get_scm_rights`。决策记录见 `DECISION-BPF-10`；B-25 由 `[~]` 转为 `[X]`；`BPF_F_PATH_FD`、通用可写/链接/xattr 等完整 Linux bpffs 扩展仍显式 fail-closed，登记为 B-26。
 
 ### B-01 方案对比（已拍板：方案 A）
 
@@ -209,7 +215,12 @@
 
 - **DECISION-BPF-09：bpffs 每挂载 superblock 状态、命名空间共享与卸载回收契约**
   - 描述：① 每次 `mount("bpffs")` 创建独立 `BpfFs` 实例（空目录表 + 空 pin 表），注册表 `BPFFS_FS` 仅作注册模板，不承载挂载状态；同命名空间内多次挂载的目录/ pin 表与配额完全隔离。② `VFS_MANAGER.clone_mount_namespace` 与 `unshare(CLONE_NEWNS)` 复制挂载表里的 `Arc<dyn FileSystem>`，克隆命名空间共享同一 bpffs superblock 状态（遵循 Linux 挂载命名空间克隆语义）；子命名空间卸载 bpffs 只移除本命名空间挂载引用，父命名空间 pin 继续存活；子命名空间同路径重新挂载创建新实例，不继承父实例同路径 pin。③ 卸载槽位清空 `MountFsRef` 并释放 `Arc`；最后一个挂载引用（含克隆命名空间/挂载快照）释放后 `BpfFs` 析构，pin 持有的 `Arc<BpfMap>`/`Arc<BpfProg>` 随之释放，不依赖全局 `fs_init` 清残留。④ `BPF_OBJ_PIN/GET` 通过路径解析返回的挂载绑定分派 `fs_bpf_pin`/`fs_bpf_get`，不再直调全局静态函数；卸载后路径不再属于 bpffs 返回 `EINVAL`，新实例缺路径返回 `ENOENT`，既有权限门/错误码/配额语义不变。⑤ 每实例目录/pin 锁具名为 `BPFFS_STATE.bpffs_state`（层级 11 具名叶锁，`IrqSpinLock::named_lazy`），持锁只访问实例内 BTreeMap/BTreeSet 与克隆 Arc；`scripts/lock_class_order.json` 由 symbol 锚改为 lockdep 锚并同步 `docs/explain/ref-lock-order.md`。
-  - 方案：实现见 `functions/fs/{vfs_types,vfs_manager,vfs_mount,bpffs}.rs`、`functions/debug/ebpf.rs`、`functions/fs/{xattr,overlayfs,handle}.rs`；回归锁见 `host-tests/tests/bpf_obj_pin_get_test.rs`（7 例）与新增 `host-tests/tests/bpf_bpffs_isolation_test.rs`（2 例）；QEMU 探针 `src/user/init-test/src/bpf_probe.rs` 增加第二 bpffs 挂载 `/sys/fs/bpf2` 的跨实例隔离/同对象双 pin 断言；B-25 剩余对象文件 flags 与普通文件视图继续挂账。详细编排见 [bpf-boundary-closure-project.md](./bpf-boundary-closure-project.md)。
+  - 方案：实现见 `functions/fs/{vfs_types,vfs_manager,vfs_mount,bpffs}.rs`、`functions/debug/ebpf.rs`、`functions/fs/{xattr,overlayfs,handle}.rs`；回归锁见 `host-tests/tests/bpf_obj_pin_get_test.rs`（7 例）与新增 `host-tests/tests/bpf_bpffs_isolation_test.rs`（2 例）；QEMU 探针 `src/user/init-test/src/bpf_probe.rs` 增加第二 bpffs 挂载 `/sys/fs/bpf2` 的跨实例隔离/同对象双 pin 断言；B-25 剩余对象文件 flags 与普通文件视图继续挂账（已由 BPF-10 收口，见上条 BPF-10 与 `DECISION-BPF-10`）。详细编排见 [bpf-boundary-closure-project.md](./bpf-boundary-closure-project.md)。
+  - 状态：[X]
+
+- **DECISION-BPF-10：bpffs 普通文件视图、元数据操作与对象文件访问模式契约**
+  - 描述：① 普通文件视图：目录只能 `open(RDONLY)` 并 `readdir`（名称排序、offset 为条目序号，越界 next_offset=0；目录 read/write/truncate/seek `IsDirectory`）；pinned map 普通 `open`/`read` 返回有界 `debug_dump` 只读调试文本（固定两行 `WARNING` 头、map 头与 Hash/Array/PerCpuHash/PerCpuArray 条目，总长上限 64 KiB 含 `# truncated\n` 预留，格式非稳定 ABI）；pinned prog 普通 `open` 返回 `EIO`；`open(TRUNC|APPEND)` `NotSupported`；map 文件无写权限 `write`/`truncate` `BadFd`、有写权限 `NotSupported`；`seek(Set|Cur)` 支持、`End` `NotSupported`；旧句柄入口 `fs_close/fs_read/fs_write/fs_readdir/fs_seek` 保持 `NotSupported`。② 元数据与路径：`BpfFsState` 记录根/目录/pin 元数据（根属主 0、默认目录 `0755`、pin `0600`、pin 属主为 `BPF_OBJ_PIN` 主体）；`chmod`/`chown`/`rename` 要求 `SYSTEM_CAP_BPF`；pin rename 可替换已有 pin（目标目录 `IsDirectory`），目录 rename 可替换空目录（非空 `NotEmpty`、目标 pin `NotADirectory`、移入自身子树 `InvalidArgument`），后代路径迁移且元数据保留，根路径 `Busy`。③ 权限：`check_access` 经 SGEG `authorize::decide` + `ObjectLabel { owner, sensitivity:0, acl:None }` 与 `FS_CAP_READ`/`FS_CAP_WRITE` 判定；`BPF_OBJ_GET` 先 `fs_bpf_authorize` 再取回对象，缺失路径由 `fs_bpf_get` 返回 `FileNotFound`。④ 对象文件 flags：`BPF_OBJ_GET` 仅接受 `0`/`BPF_F_RDONLY`/`BPF_F_WRONLY`（同时置位或未知位 `EINVAL`）；只读 map fd lookup 允许、update/delete `EPERM`，只写 map fd lookup `EPERM`、update/delete 允许，默认 fd 均允许，info 查询可用；`BPF_OBJ_PIN` 仅接受 `file_flags=0`（任何非零 `EINVAL`，`BPF_F_PATH_FD` 未实现）。⑤ fail-closed 与兼容：所有未实现/非法操作显式错误；BPF-9 每挂载隔离、配额、BPF-8 权限/错误码与锁类 `BPFFS_STATE.bpffs_state`（层级 11）保持不变；`BPF_F_PATH_FD`/通用可写/链接/xattr 等完整 Linux bpffs 扩展登记 B-26。
+  - 方案：实现见 `src/kernel/functions/fs/vfs_types.rs`、`src/kernel/functions/fs/bpffs.rs`、`src/kernel/functions/debug/ebpf.rs`、`src/kernel/privileged/debug/ebpf.rs`；回归锁见 `host-tests/tests/bpf_obj_pin_get_test.rs`（9 例）、`host-tests/tests/bpf_bpffs_isolation_test.rs`（2 例）；QEMU 探针 `src/user/init-test/src/bpf_probe.rs` 追加 BPF-10 断言；B-25 关闭，B-26 登记新增边界；详细编排与契约见 [bpf-boundary-closure-project.md](./bpf-boundary-closure-project.md)。
   - 状态：[X]
 
 ### 验收门槛
@@ -221,8 +232,8 @@
 
 ### 关联
 
-- 缺口台账：[unimplemented-unwired-register.md](./unimplemented-unwired-register.md) BPF 节（B-01..B-25；B-18..B-24 为 BPF-6 边界记账，B-25 为 bpffs 边界：隔离部分已由 BPF-9 关闭，对象文件 flags/普通文件视图继续挂账）
-- BPF 边界收口工程（批次 1）：[bpf-boundary-closure-project.md](./bpf-boundary-closure-project.md)
+- 缺口台账：[unimplemented-unwired-register.md](./unimplemented-unwired-register.md) BPF 节（B-01..B-26；B-18..B-24 为 BPF-6 边界记账，B-25 已由 BPF-9/BPF-10 关闭，B-26 为 BPF-10 登记的 bpffs 完整 Linux 扩展边界）
+- BPF 边界收口工程（批次 1–2）：[bpf-boundary-closure-project.md](./bpf-boundary-closure-project.md)
 - 活跃任务总览：[progress-active-tasks.md](./progress-active-tasks.md)
 - K-3 验证器类型追踪历史：[decision-d-kview-retirement.md](./decision-d-kview-retirement.md)
 - 验证器：[src/kernel/functions/debug/ebpf_verifier.rs](../../src/kernel/functions/debug/ebpf_verifier.rs)
@@ -233,5 +244,5 @@
 - 用户态 BPF 探针：[bpf_probe.rs](../../src/user/init-test/src/bpf_probe.rs)
 - BPF 双架构 QEMU 门禁：[qemu_bpf_probe_test.sh](../../scripts/qemu_bpf_probe_test.sh)
 - BPF-8 宿主回归锁：[bpf_obj_pin_get_test.rs](../../host-tests/tests/bpf_obj_pin_get_test.rs)
-- BPF-9 宿主隔离回归锁：[bpf_bpffs_isolation_test.rs](../../host-tests/tests/bpf_bpffs_isolation_test.rs)
+- BPF-9/BPF-10 宿主隔离与文件视图回归锁：[bpf_bpffs_isolation_test.rs](../../host-tests/tests/bpf_bpffs_isolation_test.rs)、[bpf_obj_pin_get_test.rs](../../host-tests/tests/bpf_obj_pin_get_test.rs)
 - ABI 单源：[src/rust/edgine-abi/src/bpf.rs](../../src/rust/edgine-abi/src/bpf.rs)

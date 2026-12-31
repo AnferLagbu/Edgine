@@ -690,10 +690,30 @@ pub trait FileSystem: Send + Sync {
 
     /// 在 bpffs 挂载实例内按相对路径钉住 BPF 对象.
     ///
+    /// `subject` 作为 pin 文件属主记录, 供后续访问判定与 stat 展示.
+    ///
     /// # Errors
     /// 默认实现返回 `NotSupported`; bpffs 按路径/配额/冲突返回对应 `KernelError`.
-    fn fs_bpf_pin(&self, _rel_path: &str, _obj: BpfPinObject) -> KernelResult<()> {
+    fn fs_bpf_pin(
+        &self,
+        _rel_path: &str,
+        _obj: BpfPinObject,
+        _subject: SubjectId,
+    ) -> KernelResult<()> {
         Err(KernelError::NotSupported)
+    }
+    /// 校验主体能否按指定访问模式打开/获取 bpffs 钉住对象.
+    ///
+    /// # Errors
+    /// 默认实现放行; bpffs 在权限不足时返回 `AccessDenied`, 路径不存在时留待
+    /// [`FileSystem::fs_bpf_get`] 返回 `FileNotFound`.
+    fn fs_bpf_authorize(
+        &self,
+        _rel_path: &str,
+        _subject: SubjectId,
+        _access: BpfAccessMode,
+    ) -> KernelResult<()> {
+        Ok(())
     }
     /// 从 bpffs 挂载实例按相对路径取回钉住对象.
     ///
@@ -775,6 +795,30 @@ pub enum BpfPinObject {
     Map(Arc<crate::privileged::debug::BpfMap>),
     /// 钉住的 BPF 程序.
     Prog(Arc<crate::privileged::debug::BpfProg>),
+}
+
+/// BPF 对象 fd 的访问模式 (对应 `BPF_OBJ_GET` 的 `BPF_F_RDONLY`/`BPF_F_WRONLY`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BpfAccessMode {
+    /// 只读: map lookup 允许, update/delete 拒绝.
+    ReadOnly,
+    /// 只写: map update/delete 允许, lookup 拒绝.
+    WriteOnly,
+    /// 读写 (默认).
+    ReadWrite,
+}
+
+impl BpfAccessMode {
+    /// 是否允许读取 map 元素.
+    #[must_use]
+    pub const fn can_read(self) -> bool {
+        matches!(self, Self::ReadOnly | Self::ReadWrite)
+    }
+    /// 是否允许写入/删除 map 元素.
+    #[must_use]
+    pub const fn can_write(self) -> bool {
+        matches!(self, Self::WriteOnly | Self::ReadWrite)
+    }
 }
 
 /// 挂载表持有的文件系统绑定.

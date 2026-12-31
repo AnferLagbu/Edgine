@@ -24,8 +24,8 @@ use crate::functions::fs::open_file_table::OPEN_FILE_TABLE;
 use crate::functions::fs::subject;
 use crate::functions::fs::vfs_manager::VFS_MANAGER;
 use crate::functions::fs::vfs_types::{
-    BpfPinObject, FsType, KernelError, KernelResult, MountFsRef, OpenFile, VFS_MAX_PATH,
-    VfsFileType,
+    BpfAccessMode, BpfPinObject, FsType, KernelError, KernelResult, MountFsRef, OpenFile,
+    VFS_MAX_PATH, VfsFileType,
 };
 use crate::privileged::syscall::Errno;
 
@@ -70,13 +70,21 @@ pub fn subsystem() -> &'static BpfSubsystem {
 pub struct BpfMapFile {
     /// 底层 map 对象.
     map: Arc<BpfMap>,
+    /// fd 访问模式 (`BPF_OBJ_GET` 的 `BPF_F_RDONLY`/`BPF_F_WRONLY`).
+    access: BpfAccessMode,
 }
 
 impl BpfMapFile {
-    /// 包装 map 对象为 fd 对象.
+    /// 包装 map 对象为默认读写 fd 对象.
     #[must_use]
     pub fn new(map: Arc<BpfMap>) -> Self {
-        Self { map }
+        Self::new_with_access(map, BpfAccessMode::ReadWrite)
+    }
+
+    /// 按指定访问模式包装 map 对象.
+    #[must_use]
+    pub fn new_with_access(map: Arc<BpfMap>, access: BpfAccessMode) -> Self {
+        Self { map, access }
     }
 }
 
@@ -335,8 +343,8 @@ pub(crate) fn apply_socket_filter(prog: &BpfProg, packet: &[u8]) -> Result<Optio
     ))
 }
 
-/// 从当前进程 fd 表解析 BPF map 对象；fd 非 map 或不存在返回 `None`.
-fn lookup_bpf_map(fd: u32) -> Option<Arc<BpfMap>> {
+/// 从当前进程 fd 表解析 BPF map 对象及其访问模式；fd 非 map 或不存在返回 `None`.
+fn lookup_bpf_map_with_access(fd: u32) -> Option<(Arc<BpfMap>, BpfAccessMode)> {
     let fd_idx = usize::try_from(fd).ok()?;
     let handle_id = crate::functions::fs::handle::vfs_get_fd_handle(fd_idx)?;
     OPEN_FILE_TABLE
@@ -345,9 +353,14 @@ fn lookup_bpf_map(fd: u32) -> Option<Arc<BpfMap>> {
                 .file()
                 .as_any()
                 .downcast_ref::<BpfMapFile>()
-                .map(|file| Arc::clone(&file.map))
+                .map(|file| (Arc::clone(&file.map), file.access))
         })
         .flatten()
+}
+
+/// 从当前进程 fd 表解析 BPF map 对象（忽略访问模式，供 info/pin/加载期绑定使用）.
+fn lookup_bpf_map(fd: u32) -> Option<Arc<BpfMap>> {
+    lookup_bpf_map_with_access(fd).map(|(map, _)| map)
 }
 
 /// 收集当前进程 fd 表内所有 BPF map 引用（加载期传给程序并永久钉住）.
@@ -514,9 +527,12 @@ fn bpf_cmd_map_lookup_elem(attr: u64, size: u64) -> i64 {
     let map_fd = attr_u32(&buf, abi::BPF_MAP_ELEM_MAP_FD);
     let key_ptr = attr_u64(&buf, abi::BPF_MAP_ELEM_KEY);
     let value_ptr = attr_u64(&buf, abi::BPF_MAP_ELEM_VALUE);
-    let Some(map) = lookup_bpf_map(map_fd) else {
+    let Some((map, access)) = lookup_bpf_map_with_access(map_fd) else {
         return Errno::Ebadf.as_ret();
     };
+    if !access.can_read() {
+        return eperm();
+    }
     let key_size = usize::try_from(map.def().key_size).unwrap_or(0);
     let value_size = if map.def().map_type.is_percpu() {
         percpu_user_buffer_size(map.def().value_size)
@@ -549,9 +565,12 @@ fn bpf_cmd_map_update_elem(attr: u64, size: u64) -> i64 {
     let map_fd = attr_u32(&buf, abi::BPF_MAP_ELEM_MAP_FD);
     let key_ptr = attr_u64(&buf, abi::BPF_MAP_ELEM_KEY);
     let value_ptr = attr_u64(&buf, abi::BPF_MAP_ELEM_VALUE);
-    let Some(map) = lookup_bpf_map(map_fd) else {
+    let Some((map, access)) = lookup_bpf_map_with_access(map_fd) else {
         return Errno::Ebadf.as_ret();
     };
+    if !access.can_write() {
+        return eperm();
+    }
     let key_size = usize::try_from(map.def().key_size).unwrap_or(0);
     let value_size = if map.def().map_type.is_percpu() {
         percpu_user_buffer_size(map.def().value_size)
@@ -580,9 +599,12 @@ fn bpf_cmd_map_delete_elem(attr: u64, size: u64) -> i64 {
     };
     let map_fd = attr_u32(&buf, abi::BPF_MAP_ELEM_MAP_FD);
     let key_ptr = attr_u64(&buf, abi::BPF_MAP_ELEM_KEY);
-    let Some(map) = lookup_bpf_map(map_fd) else {
+    let Some((map, access)) = lookup_bpf_map_with_access(map_fd) else {
         return Errno::Ebadf.as_ret();
     };
+    if !access.can_write() {
+        return eperm();
+    }
     let key_size = usize::try_from(map.def().key_size).unwrap_or(0);
     let key = match bpf_copy_in(key_ptr, key_size) {
         Ok(key) => key,
@@ -1005,19 +1027,28 @@ fn put_info_u32(buf: &mut [u8], off: usize, value: u32) {
     buf[off..off + 4].copy_from_slice(&value.to_ne_bytes());
 }
 
-/// 校验 `BPF_OBJ_PIN` / `BPF_OBJ_GET` 的 `file_flags`.
+/// 解析 `BPF_OBJ_GET` 的 `file_flags` 为 map fd 访问模式.
 ///
-/// 合法但本子集未实现的只读/只写文件标志返回 `EOPNOTSUPP`；未知位或
-/// `BPF_F_RDONLY | BPF_F_WRONLY` 矛盾组合返回 `EINVAL`（fail-closed）.
-fn check_obj_file_flags(flags: u32) -> Result<(), i64> {
+/// `0` = 读写, `BPF_F_RDONLY` = 只读, `BPF_F_WRONLY` = 只写；同时置两位
+/// 或出现未知位返回 `EINVAL`（fail-closed）.
+fn parse_obj_get_access(flags: u32) -> Result<BpfAccessMode, i64> {
     const KNOWN: u32 = abi::BPF_F_RDONLY | abi::BPF_F_WRONLY;
     if flags & !KNOWN != 0 || flags == KNOWN {
         return Err(einval());
     }
-    if flags != 0 {
-        return Err(enotsup());
-    }
-    Ok(())
+    Ok(if flags == abi::BPF_F_RDONLY {
+        BpfAccessMode::ReadOnly
+    } else if flags == abi::BPF_F_WRONLY {
+        BpfAccessMode::WriteOnly
+    } else {
+        BpfAccessMode::ReadWrite
+    })
+}
+
+/// 校验 `BPF_OBJ_PIN` 的 `file_flags`: Linux 该命令不接受只读/只写文件标志，
+/// 本子集未实现 `BPF_F_PATH_FD`，故任何非零值均按 `EINVAL` 拒绝.
+fn validate_obj_pin_flags(flags: u32) -> Result<(), i64> {
+    if flags == 0 { Ok(()) } else { Err(einval()) }
 }
 
 /// 把 `BPF_OBJ_PIN`/`BPF_OBJ_GET` 的用户 `pathname` 解析为 bpffs 挂载内相对路径
@@ -1068,7 +1099,7 @@ fn bpf_cmd_obj_pin(attr: u64, size: u64) -> i64 {
         return e;
     }
     let flags = attr_u32(&buf, abi::BPF_OBJ_PIN_FILE_FLAGS);
-    if let Err(e) = check_obj_file_flags(flags) {
+    if let Err(e) = validate_obj_pin_flags(flags) {
         return e;
     }
     let bpf_fd = attr_u32(&buf, abi::BPF_OBJ_PIN_BPF_FD);
@@ -1084,7 +1115,8 @@ fn bpf_cmd_obj_pin(attr: u64, size: u64) -> i64 {
         Ok(target) => target,
         Err(e) => return e,
     };
-    match fs.fs_bpf_pin(&rel, obj) {
+    let subject = crate::functions::fs::vfs_types::SubjectId::new(subject::current_raw());
+    match fs.fs_bpf_pin(&rel, obj, subject) {
         Ok(()) => 0,
         Err(err) => i64::from(err.as_i32()),
     }
@@ -1093,7 +1125,8 @@ fn bpf_cmd_obj_pin(attr: u64, size: u64) -> i64 {
 /// `BPF_OBJ_GET`: 从 bpffs 路径取回 pinned map/prog 并安装新 fd.
 ///
 /// 路径非法/未挂载 `EINVAL`，目标缺失 `ENOENT`，目标是目录（含根）
-/// `EISDIR`，`file_flags` 非零合法位 `EOPNOTSUPP`，fd 表耗尽 `EMFILE`.
+/// `EISDIR`，`file_flags` 仅接受 `0`/`BPF_F_RDONLY`/`BPF_F_WRONLY`
+/// （矛盾或未知位 `EINVAL`），权限不足 `EACCES`，fd 表耗尽 `EMFILE`.
 fn bpf_cmd_obj_get(attr: u64, size: u64) -> i64 {
     let buf = match bpf_read_attr(attr, size, abi::BPF_OBJ_GET_ATTR_MIN_SIZE) {
         Ok(buf) => buf,
@@ -1111,16 +1144,21 @@ fn bpf_cmd_obj_get(attr: u64, size: u64) -> i64 {
         return e;
     }
     let flags = attr_u32(&buf, abi::BPF_OBJ_GET_FILE_FLAGS);
-    if let Err(e) = check_obj_file_flags(flags) {
-        return e;
-    }
+    let access = match parse_obj_get_access(flags) {
+        Ok(access) => access,
+        Err(e) => return e,
+    };
     let pathname = attr_u64(&buf, abi::BPF_OBJ_GET_PATHNAME);
     let (rel, fs) = match resolve_bpffs_mount(pathname) {
         Ok(target) => target,
         Err(e) => return e,
     };
+    let subject = crate::functions::fs::vfs_types::SubjectId::new(subject::current_raw());
+    if let Err(err) = fs.fs_bpf_authorize(&rel, subject, access) {
+        return i64::from(err.as_i32());
+    }
     let file: Arc<dyn File> = match fs.fs_bpf_get(&rel) {
-        Ok(BpfPinObject::Map(map)) => Arc::new(BpfMapFile::new(map)),
+        Ok(BpfPinObject::Map(map)) => Arc::new(BpfMapFile::new_with_access(map, access)),
         Ok(BpfPinObject::Prog(prog)) => Arc::new(BpfProgFile::new(prog)),
         Err(err) => return i64::from(err.as_i32()),
     };

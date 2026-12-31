@@ -11,6 +11,9 @@
 #   - BPF-8: bpffs 挂载、map/prog pin/get、重复 pin EEXIST、unpin 后 GET ENOENT；
 #   - BPF-8: UDS SCM_RIGHTS 传递 map fd，关闭父端原 fd 后子进程接收并写新值，
 #     父进程经 bpffs GET 看到共享对象新值；子进程改无能力 PWM 后 BPF 调用 EPERM；
+#   - BPF-9: 第二 bpffs 挂载隔离与同对象双 pin 生命周期；
+#   - BPF-10: bpffs 目录 readdir/pinned map 只读调试 read/写 fail-closed、
+#     BPF_OBJ_GET BPF_F_RDONLY/WRONLY map 操作约束与 PIN 非零 flags EINVAL；
 #   - 成功标记 `[BPF] PASS: create_load_execute_close_chain` 与
 #     `[BPF] PASS: obj_pin_get_scm_rights`.
 #
