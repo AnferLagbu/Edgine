@@ -16,8 +16,10 @@
 //! 上分配; 槽位生灭由对象的 `release()` 驱动 ([`uds_free`]), 与 VFS / Smoltcp
 //! socket fd 同构. 编号区间 `[1000, 1016)` 与 `fd_alloc` 位图已退役.
 
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 
+use crate::functions::debug::ebpf::{self, BpfProg, BpfProgType};
 use crate::functions::fs::OPEN_FILE_TABLE;
 use crate::functions::fs::file::PollEvents;
 use crate::privileged::sync::IrqSpinLock;
@@ -235,7 +237,7 @@ impl ScmStreamRecord {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 /// 单个 UDS 套接字: 绑定路径、监听队列、连接对端与收发缓冲.
 pub struct UnixSocket {
     /// 套接字内部编号; 0 表示槽位空闲.
@@ -286,6 +288,9 @@ pub struct UnixSocket {
     /// v2: `SO_PASSCRED` 选项 — 对端 socket 设置后, 发送消息自动附加
     /// `SCM_CREDENTIALS` 凭据 (uid/gid/pid).
     pub passcred: bool,
+
+    /// 已挂载的 eBPF `SocketFilter` (按槽位持有, `dup` 共享, 新 accept 槽位不继承).
+    pub filter: Option<Arc<BpfProg>>,
 }
 
 impl UnixSocket {
@@ -314,6 +319,7 @@ impl UnixSocket {
             dgram_pending: false,
             dgram_scm: ScmRights::empty(),
             passcred: false,
+            filter: None,
         }
     }
 }
@@ -348,7 +354,6 @@ impl UnixPathBinding {
 // 全局状态
 // ============================================================================
 
-#[derive(Debug)]
 /// UDS 子系统的全局状态: 套接字表与路径绑定表.
 pub struct UdsState {
     /// 全部套接字槽位.
@@ -458,6 +463,7 @@ fn alloc_socket_locked(state: &mut UdsState, sock_type: UnixSockType) -> Result<
     s.peer_closed = false;
     s.dgram_len = 0;
     s.dgram_pending = false;
+    s.filter = None;
     Ok(idx)
 }
 
@@ -486,6 +492,49 @@ pub fn uds_init() {
 /// 无空闲槽位 (`MAX_UDS_FD` 上限) 时返回 `Err(UdsError::NoMem)`。
 pub fn uds_alloc(sock_type: UnixSockType) -> Result<u8, UdsError> {
     UDS_STATE.with_mut(|state| alloc_socket_locked(state, sock_type))
+}
+
+/// 为 UDS 槽位挂载 eBPF `SocketFilter`（替换已有过滤器）.
+///
+/// 过滤器按槽位持有：同一 fd 的 `dup` 共享同一实例，`accept` 生成的新连接
+/// 槽位不继承监听端过滤器. 过滤器执行在 UDS 状态锁外完成.
+///
+/// # Errors
+///
+/// 槽位无效返回 `Err(UdsError::BadFd)`; 程序类型不是 `SocketFilter` 返回
+/// `Err(UdsError::Invalid)`.
+pub fn uds_attach_bpf(idx: u8, prog: Arc<BpfProg>) -> Result<(), UdsError> {
+    if prog.prog_type != BpfProgType::SocketFilter {
+        return Err(UdsError::Invalid);
+    }
+    UDS_STATE.with_mut(|state| {
+        let i = check_slot(state, idx)?;
+        state.sockets[i].filter = Some(prog);
+        Ok(())
+    })
+}
+
+/// 卸载 UDS 槽位当前挂载的 eBPF `SocketFilter`（幂等）.
+///
+/// # Errors
+///
+/// 槽位无效返回 `Err(UdsError::BadFd)`.
+pub fn uds_detach_bpf(idx: u8) -> Result<(), UdsError> {
+    UDS_STATE.with_mut(|state| {
+        let i = check_slot(state, idx)?;
+        state.sockets[i].filter = None;
+        Ok(())
+    })
+}
+
+/// 取槽位当前过滤器快照；接收调用开始时快照一次，执行全程不持 UDS 锁.
+fn socket_filter_snapshot(idx: u8) -> Option<Arc<BpfProg>> {
+    UDS_STATE.with_mut(|state| {
+        state
+            .sockets
+            .get(idx as usize)
+            .and_then(|s| s.filter.clone())
+    })
 }
 
 /// 创建一对互相连接的 UDS 套接字 (`socketpair` 机制核心)
@@ -625,6 +674,7 @@ pub fn uds_accept(listen_idx: u8) -> Result<u8, UdsError> {
         ns.peer = Some(client_id);
         ns.stream_len = 0;
         ns.peer_closed = false;
+        ns.filter = None;
         state.sockets[listen_slot].listen_head = (state.sockets[listen_slot].listen_head + 1)
             % crate::functions::intcast::low_u8_from_usize(UNIX_LISTEN_BACKLOG);
         state.sockets[listen_slot].listen_count -= 1;
@@ -803,16 +853,8 @@ pub fn uds_recv_with_creds(
     Ok((n, cred))
 }
 
-/// Stream 接收并返回关联的 `SCM_RIGHTS`；调用方负责安装或释放返回的句柄.
-///
-/// 消费的字节范围覆盖到哪条记录的首字节，就把该记录从队列取出；数据未
-/// 被本次读走的控制记录继续留在队首，等待后续接收.
-///
-/// # Errors
-///
-/// `idx` 无效时 `BadFd`; 非流式/未连接时 `Invalid`; 缓冲为空且对端未关闭
-/// 时 `Again`；对端关闭且无数据时返回 `Ok((0, 空))`（EOF）.
-pub fn uds_recv_stream_with_fds(idx: u8, out: &mut [u8]) -> Result<(usize, ScmRights), UdsError> {
+/// Stream 单次出队：从接收缓冲取出至多 `out.len()` 字节并归集对应 `SCM_RIGHTS`.
+fn uds_recv_stream_once(idx: u8, out: &mut [u8]) -> Result<(usize, ScmRights), UdsError> {
     UDS_STATE.with_mut(|state| {
         let i = check_slot(state, idx)?;
         let s = &mut state.sockets[i];
@@ -853,6 +895,42 @@ pub fn uds_recv_stream_with_fds(idx: u8, out: &mut [u8]) -> Result<(usize, ScmRi
         s.stream_scm_len = crate::functions::intcast::low_u8_from_usize(kept);
         Ok((n, rights))
     })
+}
+
+/// Stream 接收并返回关联的 `SCM_RIGHTS`；调用方负责安装或释放返回的句柄.
+///
+/// 消费的字节范围覆盖到哪条记录的首字节，就把该记录从队列取出；数据未
+/// 被本次读走的控制记录继续留在队首，等待后续接收.
+///
+/// 已挂载 `SocketFilter` 时，每次出队的一段字节作为一次过滤输入：verdict 0
+/// 丢弃该段并释放其 `SCM_RIGHTS` 后继续读取下一段；正数按 `min(verdict, n)`
+/// 截断交付，整段已消费且随段 `SCM_RIGHTS` 随接受结果交付；过滤器运行失败
+/// fail-closed 返回 `Invalid` 并释放句柄.
+///
+/// # Errors
+///
+/// `idx` 无效时 `BadFd`; 非流式/未连接时 `Invalid`; 缓冲为空且对端未关闭
+/// 时 `Again`；对端关闭且无数据时返回 `Ok((0, 空))`（EOF）；过滤器执行失败
+/// 时 `Invalid`.
+pub fn uds_recv_stream_with_fds(idx: u8, out: &mut [u8]) -> Result<(usize, ScmRights), UdsError> {
+    let filter = socket_filter_snapshot(idx);
+    loop {
+        let (n, rights) = uds_recv_stream_once(idx, out)?;
+        if n == 0 {
+            return Ok((0, rights));
+        }
+        let Some(prog) = filter.as_ref() else {
+            return Ok((n, rights));
+        };
+        match ebpf::apply_socket_filter(prog, &out[..n]) {
+            Ok(Some(accepted)) => return Ok((accepted.min(n), rights)),
+            Ok(None) => release_scm_handles(&rights),
+            Err(_) => {
+                release_scm_handles(&rights);
+                return Err(UdsError::Invalid);
+            }
+        }
+    }
 }
 
 /// 通过流式 UDS 连接接收数据（丢弃随行 fd，等价无控制缓冲 `recv(2)`）.
@@ -1010,12 +1088,8 @@ pub fn uds_recvfrom(idx: u8, out: &mut [u8]) -> Result<usize, UdsError> {
     Ok(n)
 }
 
-/// DGRAM 接收并返回随行凭据与 `SCM_RIGHTS`；调用方负责安装或释放句柄.
-///
-/// # Errors
-///
-/// 当 `idx` 无效或非数据报类型时返回 `Err(UdsError::Invalid)`; 无待收数据时返回 `Err(UdsError::Again)`。
-pub fn uds_recvfrom_with_fds(
+/// DGRAM 单次出队：取走当前在途数据报（含凭据解析与 `SCM_RIGHTS`）.
+fn uds_recvfrom_once(
     idx: u8,
     out: &mut [u8],
 ) -> Result<(usize, Option<ScmCredentials>, ScmRights), UdsError> {
@@ -1057,6 +1131,39 @@ pub fn uds_recvfrom_with_fds(
         let rights = core::mem::replace(&mut s.dgram_scm, ScmRights::empty());
         Ok((n, cred, rights))
     })
+}
+
+/// DGRAM 接收并返回随行凭据与 `SCM_RIGHTS`；调用方负责安装或释放句柄.
+///
+/// 已挂载 `SocketFilter` 时每个数据报作为一次过滤输入（载荷不含末尾
+/// `SO_PASSCRED` 凭据字节）：verdict 0 丢弃数据报并释放其 `SCM_RIGHTS`，
+/// 继续等待下一报或返回 `Again`；正数按 `min(verdict, n)` 截断数据，但随报
+/// 凭据与 `SCM_RIGHTS` 仍随接受结果交付；过滤器运行失败 fail-closed 返回
+/// `Invalid` 并释放句柄.
+///
+/// # Errors
+///
+/// 当 `idx` 无效或非数据报类型时返回 `Err(UdsError::Invalid)`; 无待收数据时返回 `Err(UdsError::Again)`；
+/// 过滤器执行失败返回 `Err(UdsError::Invalid)`。
+pub fn uds_recvfrom_with_fds(
+    idx: u8,
+    out: &mut [u8],
+) -> Result<(usize, Option<ScmCredentials>, ScmRights), UdsError> {
+    let filter = socket_filter_snapshot(idx);
+    loop {
+        let (n, cred, rights) = uds_recvfrom_once(idx, out)?;
+        let Some(prog) = filter.as_ref() else {
+            return Ok((n, cred, rights));
+        };
+        match ebpf::apply_socket_filter(prog, &out[..n]) {
+            Ok(Some(accepted)) => return Ok((accepted.min(n), cred, rights)),
+            Ok(None) => release_scm_handles(&rights),
+            Err(_) => {
+                release_scm_handles(&rights);
+                return Err(UdsError::Invalid);
+            }
+        }
+    }
 }
 
 /// 释放 UDS 套接字槽位并清理其路径绑定与对端关系

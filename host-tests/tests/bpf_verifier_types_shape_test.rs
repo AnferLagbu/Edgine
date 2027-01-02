@@ -284,8 +284,17 @@ fn bpf6_prog_type_ctx_helper_and_socket_mount_contracts() {
     );
     assert_contains(
         &net_syscall,
-        "obj.bpf_filter().is_some()",
-        "recvmsg 在已挂过滤器时必须 fail-closed 防旁路",
+        "recvmsg_filtered",
+        "recvmsg 分散 iov 接收必须应用 socket filter",
+    );
+    assert!(
+        !net_syscall.contains("recvmsg 的分散 iov 接收尚未接入过滤器"),
+        "recvmsg 不得继续保留 B-18 fail-closed 拒绝占位"
+    );
+    assert_contains(
+        &net_syscall,
+        "uds::uds_attach_bpf",
+        "setsockopt SO_ATTACH_BPF 必须支持 UDS socket 挂载",
     );
     assert_contains(
         &socket_file,

@@ -134,7 +134,7 @@ impl SocketObject {
         }
     }
 
-    /// 挂载 eBPF socket filter（仅 inet socket）
+    /// 挂载 eBPF socket filter（inet 与 UDS socket 均支持）
     fn attach_bpf_filter(&self, prog: Arc<BpfProg>) -> Result<(), Errno> {
         match self {
             Self::Inet { handle_id, .. } => OPEN_FILE_TABLE
@@ -146,11 +146,11 @@ impl SocketObject {
                         .attach_bpf(prog)
                 })
                 .unwrap_or(Err(Errno::Enotsock)),
-            Self::Unix { .. } => Err(Errno::Enotsock),
+            Self::Unix { idx, .. } => uds::uds_attach_bpf(*idx, prog).map_err(uds_errno),
         }
     }
 
-    /// 卸载 eBPF socket filter（仅 inet socket，幂等）
+    /// 卸载 eBPF socket filter（inet 与 UDS socket 均支持，幂等）
     fn detach_bpf_filter(&self) -> Result<(), Errno> {
         match self {
             Self::Inet { handle_id, .. } => OPEN_FILE_TABLE
@@ -163,7 +163,7 @@ impl SocketObject {
                     Ok(())
                 })
                 .unwrap_or(Err(Errno::Enotsock)),
-            Self::Unix { .. } => Err(Errno::Enotsock),
+            Self::Unix { idx, .. } => uds::uds_detach_bpf(*idx).map_err(uds_errno),
         }
     }
 
@@ -540,15 +540,58 @@ fn recvfrom_filtered(
     }
 }
 
+/// 带 socket filter 的 inet recvmsg：把分散 iov 视为一个连续接收缓冲，先收进有界
+/// 内核缓冲过滤，再按 verdict 截断并依 iov 顺序 copy-out.
+///
+/// 过滤输入为本次从协议栈读出的连续报文前缀（容量上限 `min(iov 总容量, 4096)`）；
+/// 零长度 iov 跳过且不占容量；过滤器返回 0 丢弃该报文并继续接收下一报文；
+/// 返回正数按 `min(verdict, 报文长度)` 截断后跨段落位。与既有未过滤 recvmsg
+/// 保持一致，不回写 `msg_name`/`msg_flags`，过滤截断按已过滤报文长度返回.
+fn recvmsg_filtered(
+    obj: &SocketObject,
+    filter: &Arc<BpfProg>,
+    iov_ptr: u64,
+    total_cap: u64,
+    flags: i32,
+) -> Result<usize, Errno> {
+    let want = crate::functions::intcast::usize_from_u64(total_cap).min(4096);
+    if want == 0 {
+        return Ok(0);
+    }
+    let mut packet = alloc::vec![0u8; want];
+    loop {
+        let rc = fw::recvfrom_kernel_syscall(
+            obj.inet_slot()?,
+            &mut packet,
+            flags,
+            0,
+            0,
+            obj.blocks(flags),
+        );
+        if rc < 0 {
+            return Err(Errno::from_ret(rc));
+        }
+        let n = usize::try_from(rc).map_err(|_| Errno::Eio)?;
+        if n == 0 {
+            return Ok(0);
+        }
+        if let Some(accepted) = ebpf::apply_socket_filter(filter, &packet[..n])? {
+            let accepted = accepted.min(n);
+            if accepted > 0 {
+                copy_out_to_entry_iov(iov_ptr, &packet[..accepted])?;
+            }
+            return Ok(accepted);
+        }
+    }
+}
+
 /// `SO_ATTACH_BPF` / `SO_DETACH_BPF`: 校验 BPF 能力与 prog fd 后挂载/卸载 socket filter.
 ///
-/// 仅 inet socket 支持；UDS 路径显式拒绝（EOPNOTSUPP 由 `inet_slot`/对象分流前判据）.
-/// `SO_ATTACH_BPF` 需要 `SYSTEM_CAP_BPF`，optval 必须为 4 字节 prog fd.
+/// inet 与 UDS socket 均支持；`SO_ATTACH_BPF` 需要 `SYSTEM_CAP_BPF`，optval 必须为
+/// 4 字节 prog fd，且程序类型必须为 `SocketFilter`；UDS 过滤器按策略槽位持有，
+/// 由 UDS 接收路径在锁外执行.
 fn setsockopt_bpf_filter(fd: i32, optname: i32, val_ptr: u64, valen: u32) -> Result<usize, Errno> {
     let obj = SocketObject::resolve(fd)?;
-    if matches!(obj, SocketObject::Unix { .. }) {
-        return Err(Errno::Enotsup);
-    }
     if !ebpf::current_has_bpf_capability() {
         return Err(Errno::Eperm);
     }
@@ -1305,10 +1348,11 @@ pub fn recvmsg_syscall(fd: i32, msg_ptr: u64, flags: i32) -> Result<usize, Errno
             flags,
         );
     }
-    // BPF-6: recvmsg 的分散 iov 接收尚未接入过滤器；已挂载 socket filter 的
-    // inet socket 必须 fail-closed 拒绝，避免绕过 SO_ATTACH_BPF 的过滤判据.
-    if obj.bpf_filter().is_some() {
-        return Err(Errno::Enotsup);
+    // BPF-11: recvmsg 分散 iov 接收统一按连续逻辑缓冲执行 socket filter，
+    // verdict 截断后按 iov 顺序 copy-out；recvmmsg 逐 entry 复用本路径.
+    if let Some(filter) = obj.bpf_filter() {
+        let (iov_ptr, total_cap) = read_entry_iov_cap(msg_ptr)?;
+        return recvmsg_filtered(&obj, &filter, iov_ptr, total_cap, flags);
     }
     ret_to_result(fw::recvmsg_syscall(
         obj.inet_slot()?,

@@ -4,13 +4,13 @@
 >
 > 当前已登记：**BPF**（B-01..B-26）、**MM**（MM-01、MM-02）。后续其他子系统的记录直接在本册末尾追加新节，不再另开单册。
 >
-> BPF 当前已完成 BPF-1 的 Linux `bpf(2)` UAPI 对齐与对象模型、BPF-2 的权限门与资源配额、BPF-3 的验证器完整化、BPF-4 的运行时预算与解释器基础、BPF-5 的 Map 语义完整化：命令/枚举/attr/helper 编号进入 `edgine-abi::bpf` 单源，map/prog 对象持有真实进程 fd（`close`/`dup`/跨进程隔离），支持 Hash/Array map 与 `BPF_MAP_CREATE/LOOKUP/UPDATE/DELETE`、`BPF_PROG_LOAD`、`BPF_OBJ_GET_INFO_BY_FD` 最小命令子集；`bpf_syscall` 需 `SYSTEM_CAP_BPF`（未授权 `EPERM`），map 参数/内存预算与 Array key_width 校验、`ENOMEM` 分配失败传播已闭合；验证器已升级为 CFG 工作队列与保守状态合流（`LD_IMM64` 常量建模、`STX ATOMIC` 显式拒绝、ctx 只读、EXIT R0 标量校验、helper CALL 编码与 R1-R5 scratch 规则）；解释器具备 `BPF_MAX_EXEC_INSNS` 指令预算、SocketFilter 有界 `LD_ABS/IND` 读取（越界返回 0）、`KTIME_GET_NS` 基于系统 uptime 纳秒、`TRACE_PRINTK` 明确为返回 0 的 ftrace 标记；未支持类型/命令/字段 fail-closed；BPF-5 已补齐 PerCpuHash/PerCpuArray 独立槽与全 CPU 缓冲、`BPF_ANY/NOEXIST/EXIST` 条件更新（`EEXIST`/`ENOENT`/`EINVAL`）及 `MapValuePtr` 验证器 provenance/空检查/边界/代际失效与运行时快照 arena 写穿。BPF-8 已补齐 `BPF_OBJ_PIN`/`BPF_OBJ_GET` 与最小 bpffs 子集，并通过 UDS `SCM_RIGHTS` 双架构验证 BPF map fd 跨进程共享、关闭原 fd 后仍可经 bpffs 取回、接收方切换无 `SYSTEM_CAP_BPF` 身份后调用 `EPERM`；B-25 登记 bpffs 边界（BPF-9 关闭每挂载/命名空间隔离，BPF-10 关闭普通文件视图、元数据操作与 `BPF_F_RDONLY/WRONLY` 访问模式，B-25 已关闭；`BPF_F_PATH_FD` 等完整扩展登记为 B-26）。BPF-6 已补齐 `BPF_PROG_TEST_RUN` 与 SocketFilter 经 `SO_ATTACH_BPF/SO_DETACH_BPF` 的挂载/接收过滤闭环；未实现的目标类型、挂载点、分散 iov 过滤、多轮/批量运行与关联 map/helper 均显式拒绝，并登记为 B-18..B-24 边界记账。BPF-7 已补齐 `BPF_PROG_LOAD` 的 verifier log（`log_level/log_size/log_buf` 解析、失败文案与成功摘要回写、截断+NUL/非法指针/跨级别错误契约）及用户态最小探针与双架构 QEMU 全链验收；B-01..B-14、B-17 关闭，B-15（完整 helper 集）/B-16（JIT）仍为 `[~]` 后置边界。
+> BPF 当前已完成 BPF-1 的 Linux `bpf(2)` UAPI 对齐与对象模型、BPF-2 的权限门与资源配额、BPF-3 的验证器完整化、BPF-4 的运行时预算与解释器基础、BPF-5 的 Map 语义完整化：命令/枚举/attr/helper 编号进入 `edgine-abi::bpf` 单源，map/prog 对象持有真实进程 fd（`close`/`dup`/跨进程隔离），支持 Hash/Array map 与 `BPF_MAP_CREATE/LOOKUP/UPDATE/DELETE`、`BPF_PROG_LOAD`、`BPF_OBJ_GET_INFO_BY_FD` 最小命令子集；`bpf_syscall` 需 `SYSTEM_CAP_BPF`（未授权 `EPERM`），map 参数/内存预算与 Array key_width 校验、`ENOMEM` 分配失败传播已闭合；验证器已升级为 CFG 工作队列与保守状态合流（`LD_IMM64` 常量建模、`STX ATOMIC` 显式拒绝、ctx 只读、EXIT R0 标量校验、helper CALL 编码与 R1-R5 scratch 规则）；解释器具备 `BPF_MAX_EXEC_INSNS` 指令预算、SocketFilter 有界 `LD_ABS/IND` 读取（越界返回 0）、`KTIME_GET_NS` 基于系统 uptime 纳秒、`TRACE_PRINTK` 明确为返回 0 的 ftrace 标记；未支持类型/命令/字段 fail-closed；BPF-5 已补齐 PerCpuHash/PerCpuArray 独立槽与全 CPU 缓冲、`BPF_ANY/NOEXIST/EXIST` 条件更新（`EEXIST`/`ENOENT`/`EINVAL`）及 `MapValuePtr` 验证器 provenance/空检查/边界/代际失效与运行时快照 arena 写穿。BPF-8 已补齐 `BPF_OBJ_PIN`/`BPF_OBJ_GET` 与最小 bpffs 子集，并通过 UDS `SCM_RIGHTS` 双架构验证 BPF map fd 跨进程共享、关闭原 fd 后仍可经 bpffs 取回、接收方切换无 `SYSTEM_CAP_BPF` 身份后调用 `EPERM`；B-25 登记 bpffs 边界（BPF-9 关闭每挂载/命名空间隔离，BPF-10 关闭普通文件视图、元数据操作与 `BPF_F_RDONLY/WRONLY` 访问模式，B-25 已关闭；`BPF_F_PATH_FD` 等完整扩展登记为 B-26）。BPF-6 已补齐 `BPF_PROG_TEST_RUN` 与 SocketFilter 经 `SO_ATTACH_BPF/SO_DETACH_BPF` 的挂载/接收过滤闭环；BPF-11 关闭 B-18（inet `recvmsg`/`recvmmsg` 分散 iov 过滤）与 B-19（UDS `SO_ATTACH_BPF`/`SCM_RIGHTS` 过滤先后语义），未实现的目标类型、挂载点、多轮/批量运行与关联 map/helper 仍显式拒绝并登记在 B-20..B-24。BPF-7 已补齐 `BPF_PROG_LOAD` 的 verifier log（`log_level/log_size/log_buf` 解析、失败文案与成功摘要回写、截断+NUL/非法指针/跨级别错误契约）及用户态最小探针与双架构 QEMU 全链验收；B-01..B-14、B-17 关闭，B-15（完整 helper 集）/B-16（JIT）仍为 `[~]` 后置边界。
 
 ## BPF
 
 > **0.1 冻结（2026-12-09，R2-2）**：B-01..B-17 在 0.1 统一后置为 `[~]`，0.1 不启用、不宣称 BPF。唤醒条件：出现真实 BPF 用户态需求或安全审计要求时，先按「BPF 关闭顺序」决策 B-01（Linux ABI 对齐或私有 ABI），再逐项评估；在此之前不实装、不删除条目。
 >
-> **解冻与工程立项**：BPF 子系统完整化已重启并立项，施工编排见 [bpf-completion-project.md](./bpf-completion-project.md)（BPF-0..BPF-8）；用户已拍板 B-01 采用方案 A（Linux `bpf(2)` UAPI 对齐），BPF-0、BPF-1、BPF-2、BPF-3、BPF-4、BPF-5、BPF-6、BPF-7、BPF-8 已收口，B-01/B-02/B-03/B-04/B-05/B-06/B-07/B-08/B-09/B-10/B-11/B-12/B-13/B-14/B-17 关闭，B-15 基础语义与当前唯一受支持 prog type（SocketFilter）的 helper 白名单已收口但仍为 `[~]`（完整 Linux helper 集随对应 prog type 挂载点再扩），B-16（JIT）保持 `[~]`；BPF-6 收口时暴露的显式拒绝边界登记为 B-18..B-24（`[]`），BPF-8 的最小 bpffs 子集与对象 flags 边界登记为 B-25（`[X]`：BPF-9 关闭每挂载/命名空间隔离，BPF-10 关闭普通文件视图、pin 元数据操作与 `BPF_F_RDONLY/WRONLY` 访问模式），BPF-10 同时把 `BPF_F_PATH_FD`/通用可写/链接/xattr 等完整 Linux bpffs 扩展登记为 B-26（`[]`），其余条目待后续批次逐项处理。
+> **解冻与工程立项**：BPF 子系统完整化已重启并立项，施工编排见 [bpf-completion-project.md](./bpf-completion-project.md)（BPF-0..BPF-8）；用户已拍板 B-01 采用方案 A（Linux `bpf(2)` UAPI 对齐），BPF-0、BPF-1、BPF-2、BPF-3、BPF-4、BPF-5、BPF-6、BPF-7、BPF-8 已收口，B-01/B-02/B-03/B-04/B-05/B-06/B-07/B-08/B-09/B-10/B-11/B-12/B-13/B-14/B-17 关闭，B-15 基础语义与当前唯一受支持 prog type（SocketFilter）的 helper 白名单已收口但仍为 `[~]`（完整 Linux helper 集随对应 prog type 挂载点再扩），B-16（JIT）保持 `[~]`；BPF-6 收口时暴露的显式拒绝边界登记为 B-18..B-24（`[]`），BPF-8 的最小 bpffs 子集与对象 flags 边界登记为 B-25（`[X]`：BPF-9 关闭每挂载/命名空间隔离，BPF-10 关闭普通文件视图、pin 元数据操作与 `BPF_F_RDONLY/WRONLY` 访问模式），BPF-10 同时把 `BPF_F_PATH_FD`/通用可写/链接/xattr 等完整 Linux bpffs 扩展登记为 B-26（`[]`）；BPF-11 关闭 B-18/B-19，其余条目待后续批次逐项处理。
 
 ### 索引
 
@@ -33,8 +33,8 @@
 | B-15 | helper 集与语义不完整 | 部分实现 | 真实程序不兼容 |
 | B-16 | JIT 未实现 | 未实现 | 仅解释执行 |
 | B-17 | `BPF_PROG_LOAD` attr/日志未接线 | 未接线 | 可观测性 |
-| B-18 | `recvmsg`/`recvmmsg` 分散 iov 过滤边界 | 后置/显式拒绝 | 挂载过滤器后 `recvmsg` 旁路防护 |
-| B-19 | UDS `SO_ATTACH_BPF` 与过滤执行边界 | 后置/显式拒绝 | UDS 尚未接入过滤器 |
+| B-18 | `recvmsg`/`recvmmsg` 分散 iov 过滤边界 | 已关闭（BPF-11） | inet 分散 iov 连续缓冲过滤与截断落位已实现 |
+| B-19 | UDS `SO_ATTACH_BPF` 与过滤执行边界 | 已关闭（BPF-11） | UDS attach/detach、全接收入口过滤与 SCM_RIGHTS 先后语义已实现 |
 | B-20 | `BPF_PROG_TEST_RUN` 多轮/批量运行边界 | 后置/显式拒绝 | `repeat>1`/per-CPU/batch 语义未定义 |
 | B-21 | Kprobe/Tracepoint 程序类型与探针框架 | 依赖缺失子系统 | 动态/静态探针基础设施未建 |
 | B-22 | `BPF_PROG_ATTACH/DETACH` 真实挂载目标 | 依赖缺失子系统 | cgroup/LSM 钩子未建，不伪造 socket 语义 |
@@ -160,21 +160,21 @@
 
 ### BPF-6 边界记账（B-18..B-24）
 
-> 以下条目是 BPF-6 收口时保留的**显式拒绝边界**，均按 fail-closed 处理，不得把未实现语义伪装成成功。分类记账：B-18..B-20 为 BPF 子系统内可继续补的暂缓项；B-21..B-24 依赖尚未建设的内核子系统（探针框架、cgroup/LSM 钩子、perf/ringbuf）。这些条目**不阻塞** BPF-7（verifier log）与 BPF-8（`BPF_OBJ_PIN/GET` 与跨进程传递），二者均已收口。
+> 以下条目源自 BPF-6 收口时保留的**显式拒绝边界**；其中 B-18/B-19 已由 BPF-11 关闭，其余仍按 fail-closed 处理，不得把未实现语义伪装成成功。分类记账：B-20 为 BPF 子系统内可继续补的暂缓项；B-21..B-24 依赖尚未建设的内核子系统（探针框架、cgroup/LSM 钩子、perf/ringbuf）。这些条目**不阻塞** BPF-7/BPF-8/BPF-9/BPF-10/BPF-11，均已收口。
 
 - **B-18 `recvmsg`/`recvmmsg` 分散 iov 过滤边界**
-  - 描述：inet socket 已挂载 SocketFilter 时，`recvmsg`/`recvmmsg` 显式返回 `EOPNOTSUPP`，防止从分散 iov 路径绕过过滤器；`recvfrom` 与 `SocketFile::read_at` 接收路径已执行过滤。缺口不在过滤器本身，而是分散 iov 的契约未定义：多段 iov 如何组成被过滤报文、verdict 正数截断如何跨段落位、零长度 iov 与 `MSG_TRUNC` 等标志如何组合。
-  - 方案：定义多段 iov 的拼接/逐段过滤与截断语义，给出与 `recvfrom` 一致的 verdict 规则和容量/错误码契约，再接入 `recvmsg`/`recvmmsg` 并补正负回归锁；未实现前保持 `EOPNOTSUPP`。
-  - 状态：[]
-  - 触发条件：需要完整 socket 接收路径一致的过滤语义，或真实用户态程序经 `recvmsg` 读取已挂过滤器的 socket。
-  - 详情：拒绝点见 `src/kernel/functions/net/syscall.rs::recvmsg_syscall`（`obj.bpf_filter().is_some()` 返回 `Enotsup`）；`recvmmsg` 逐 entry 委托同一路径。
+  - 描述：**已关闭（BPF-11）**。inet socket 挂载 `SocketFilter` 后，`recvmsg`/`recvmmsg` 不再 `EOPNOTSUPP`；`recvmsg_filtered` 将多段非零 iov 按顺序视为连续逻辑缓冲，容量上限 `min(iov 总容量, 4096)`，过滤器输入为本次读出的连续报文前缀；verdict 0 丢弃并继续接收，正数按 `min(verdict, n)` 截断并依 iov 顺序 copy-out；零长度 iov 跳过；不回写 `msg_name`/`msg_flags`（不伪报 `MSG_TRUNC`）；`recvmmsg` 逐 entry 复用同一路径并回写 `msg_len`。
+  - 方案：实现 `recvmsg_filtered` 并替换原 fail-closed 拒绝分支；宿主源码契约锁断言 `recvmsg_filtered`，QEMU 双架构探针以零长度 iov 多段 `recvmsg` 验证截断落位。
+  - 状态：[X]
+  - 触发条件：已完成。
+  - 详情：实现见 `src/kernel/functions/net/syscall.rs::recvmsg_filtered`；契约见 `DECISION-BPF-11` ①；回归锁见 `host-tests/tests/bpf_verifier_types_shape_test.rs` 与 `src/user/init-test/src/bpf_probe.rs::recvmsg_two_iov_expect_ab`。
 
 - **B-19 UDS `SO_ATTACH_BPF` 与过滤执行边界**
-  - 描述：UDS `setsockopt(SOL_SOCKET, SO_ATTACH_BPF)` 显式返回 `EOPNOTSUPP`，不把“挂载成功但接收路径不执行”伪装成可用；当前过滤执行接在 `SocketFile::read_at` 与 inet `recvfrom`。UDS 数据报/流接收与控制消息（`SCM_RIGHTS`/`SCM_CREDENTIALS`）交互尚未定义。
-  - 方案：先定义 UDS 各接收入口（`read`/`recv`/`recvfrom`/`recvmsg`）与 `SCM_RIGHTS` 控制消息的过滤先后关系及 verdict 语义，再接入过滤执行并补回归；未实现前保持 `EOPNOTSUPP`。
-  - 状态：[]
-  - 触发条件：真实用户态程序需要在 UDS 上使用 `SO_ATTACH_BPF`。
-  - 详情：拒绝点见 `src/kernel/functions/net/syscall.rs::setsockopt_bpf_filter` 的 UDS 分支；当前回归锁覆盖 `SocketFile` 挂载/过滤与 inet `recvfrom` 过滤，UDS attach 拒绝随本边界关闭补专项用例。
+  - 描述：**已关闭（BPF-11）**。UDS `setsockopt(SO_ATTACH_BPF/SO_DETACH_BPF)` 已支持：`SO_ATTACH_BPF` 校验 `SYSTEM_CAP_BPF`、4 字节 prog fd 与 `SocketFilter` 类型，过滤器按 UDS 槽位持有（`dup` 共享、`accept` 不继承、重挂替换、detach 幂等）；过滤器在 `UDS_STATE` 锁外执行并在接收调用开始快照。dgram 每报过滤，verdict 0 丢弃并释放随报 `SCM_RIGHTS`，正数截断数据但随报凭据与 `SCM_RIGHTS` 随接受结果交付；stream 每次出队段过滤，verdict 0 丢弃整段并释放该段 `SCM_RIGHTS`，正数截断交付且整段消费（过滤尾部不重投）；过滤器先于控制消息安装，丢弃不泄露 fd，运行失败 `EINVAL` fail-closed。
+  - 方案：在 `functions/net/unix.rs` 增加过滤器槽与 `uds_attach_bpf`/`uds_detach_bpf`，重构 stream/dgram 接收策略为「锁内单次出队 + 锁外过滤循环」，由全部 UDS 接收入口共享；`setsockopt_bpf_filter` 去掉 UDS 拒绝分支。
+  - 状态：[X]
+  - 触发条件：已完成。
+  - 详情：实现见 `src/kernel/functions/net/unix.rs`（`UnixSocket.filter`、`uds_attach_bpf`、`uds_detach_bpf`、`uds_recv_stream_with_fds`、`uds_recvfrom_with_fds`）与 `src/kernel/functions/net/syscall.rs::setsockopt_bpf_filter`；契约见 `DECISION-BPF-11` ②–④；回归锁见 `host-tests/tests/bpf_uapi_abi_test.rs::uds_socket_filter_applies_to_dgram_stream_and_detach` 与 QEMU 探针 `uds_filter_dgram_probe`/`uds_filter_scm_probe`。
 
 - **B-20 `BPF_PROG_TEST_RUN` 多轮/批量运行边界**
   - 描述：`BPF_PROG_TEST_RUN` 当前 `repeat` 仅接受 0/1（0 等价单次），`repeat>1` 返回 `EOPNOTSUPP`；`flags`/`cpu`/`batch_size` 必须为 0，非零按未支持字段 fail-closed。缺多轮重复执行的 `retval` 归属、`duration` 统计口径、per-CPU/batch 运行上下文与错误语义。

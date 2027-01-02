@@ -1,6 +1,6 @@
 #!/bin/bash
 # ============================================================================
-# Edgine BPF-7/BPF-8 用户态全链路探针 (QEMU 双架构)
+# Edgine BPF-7..BPF-11 用户态全链路探针 (QEMU 双架构)
 #
 # 验证 `/opt/edgine-test/share/bpf-probe` 门控的 init-test 探针:
 #   - Hash map 创建/更新/查询；
@@ -14,8 +14,11 @@
 #   - BPF-9: 第二 bpffs 挂载隔离与同对象双 pin 生命周期；
 #   - BPF-10: bpffs 目录 readdir/pinned map 只读调试 read/写 fail-closed、
 #     BPF_OBJ_GET BPF_F_RDONLY/WRONLY map 操作约束与 PIN 非零 flags EINVAL；
-#   - 成功标记 `[BPF] PASS: create_load_execute_close_chain` 与
-#     `[BPF] PASS: obj_pin_get_scm_rights`.
+#   - BPF-11: UDS SO_ATTACH/DETACH_BPF、dgram/stream 过滤截断、分散 iov recvmsg、
+#     被过滤丢弃的数据报/流段不交付其 SCM_RIGHTS；
+#   - 成功标记 `[BPF] PASS: create_load_execute_close_chain`、
+#     `[BPF] PASS: obj_pin_get_scm_rights` 与
+#     `[BPF] PASS: uds_socket_filter_recvmsg_scm`.
 #
 # 用法: ./scripts/qemu_bpf_probe_test.sh [x86_64|aarch64|all] (默认 all)
 # ============================================================================
@@ -72,18 +75,19 @@ wait_pass() {
             return 1
         fi
         if grep -q "\[BPF\] PASS: create_load_execute_close_chain" "$log" 2>/dev/null \
-            && grep -q "\[BPF\] PASS: obj_pin_get_scm_rights" "$log" 2>/dev/null; then
+            && grep -q "\[BPF\] PASS: obj_pin_get_scm_rights" "$log" 2>/dev/null \
+            && grep -q "\[BPF\] PASS: uds_socket_filter_recvmsg_scm" "$log" 2>/dev/null; then
             return 0
         fi
         if ! kill -0 "$QEMU_PID" 2>/dev/null; then
-            echo "QEMU 提前退出, 未看到 BPF-7/BPF-8 PASS 标记" >&2
+            echo "QEMU 提前退出, 未看到 BPF-7..BPF-11 PASS 标记" >&2
             tail -30 "$log" >&2 || true
             return 1
         fi
         sleep 0.1
         waited=$((waited + 1))
     done
-    echo "等待 BPF-7/BPF-8 PASS 超时 (${timeout_s}s)" >&2
+    echo "等待 BPF-7..BPF-11 PASS 超时 (${timeout_s}s)" >&2
     grep -a "\[BPF\]" "$log" >&2 || true
     tail -20 "$log" >&2 || true
     return 1
@@ -95,7 +99,7 @@ run_arch() {
     local build_log="/tmp/edgine_bpf_probe_build_${arch}.log"
     local cpio_log="/tmp/edgine_bpf_probe_cpio_${arch}.log"
 
-    echo "-> [$arch] 构建含 BPF-7/BPF-8 探针标记的镜像"
+    echo "-> [$arch] 构建含 BPF-7..BPF-11 探针标记的镜像"
     if ! make ARCH="$arch" all user >"$build_log" 2>&1; then
         echo "[$arch] 构建失败; 见 $build_log" >&2
         tail -30 "$build_log" >&2
@@ -141,7 +145,7 @@ run_arch() {
     if ! wait_pass "$log"; then
         return 1
     fi
-    echo "✓ [$arch] BPF-7 通过: 创建→加载→执行→关闭回收全链路"
+    echo "✓ [$arch] BPF-7..BPF-11 通过: 创建/加载/执行/bpffs 对象视图/UDS 接收过滤闭环"
 
     kill "$QEMU_PID" 2>/dev/null || true
     wait "$QEMU_PID" 2>/dev/null || true

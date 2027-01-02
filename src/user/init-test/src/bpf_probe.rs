@@ -1,5 +1,6 @@
-//! BPF-7/BPF-8 用户态探针：map/prog 创建与执行 → 日志 → `BPF_OBJ_PIN/GET` →
-//! bpffs 挂载/unpin → UDS `SCM_RIGHTS` 跨进程共享与接收方权限门.
+//! BPF-7..BPF-11 用户态探针：map/prog 创建与执行 → 日志 → `BPF_OBJ_PIN/GET` →
+//! bpffs 挂载/unpin → UDS `SCM_RIGHTS` 跨进程共享与接收方权限门 →
+//! BPF-10 bpffs 文件视图/访问模式 → BPF-11 UDS socket filter/分散 iov/`SCM_RIGHTS` 顺序.
 //!
 //! 只在 QEMU 测试腿注入 `bpf-probe` 标记时运行，输出 `[BPF] PASS` / `[BPF] FAIL`
 //! 供门禁脚本判定；探针失败不 panic、不终止 init-test 后续回收流程.
@@ -7,9 +8,10 @@
 use crate::{print, print_char, print_dec};
 use userlib::sys::bpf::{self, bpf_syscall};
 use userlib::sys::{
-    SOCK_STREAM, UserDirEntry, auth_create, auth_login, fork, fs_close, fs_mkdir, fs_mount,
-    fs_open, fs_read, fs_readdir, fs_rmdir, fs_unlink, fs_write, lseek, proc_exit, proc_get_pwm,
-    sched_yield, socketpair, wait_pid_status_nohang,
+    Iovec, Msghdr, SO_ATTACH_BPF, SO_DETACH_BPF, SOCK_DGRAM, SOCK_STREAM, SOL_SOCKET, UserDirEntry,
+    auth_create, auth_login, fork, fs_close, fs_mkdir, fs_mount, fs_open, fs_read, fs_readdir,
+    fs_rmdir, fs_unlink, fs_write, lseek, proc_exit, proc_get_pwm, recv, recvmsg, sched_yield,
+    send, setsockopt, socketpair, wait_pid_status_nohang,
 };
 use userlib::{line, println};
 
@@ -445,8 +447,7 @@ fn prog_info_id(fd: i32) -> Option<u32> {
     Some(get_u32(&info, bpf::BPF_PROG_INFO_ID))
 }
 
-fn load_plain_socket_filter(name: &[u8]) -> Option<i32> {
-    let insns = [ProbeInsn::new(0xb7, 1), ProbeInsn::new(0x95, 0)];
+fn load_socket_filter_insns(name: &[u8], insns: &[ProbeInsn]) -> Option<i32> {
     let license = b"GPL\0";
     let mut attr = [0u8; 64];
     put_u32(
@@ -470,6 +471,16 @@ fn load_plain_socket_filter(name: &[u8]) -> Option<i32> {
         .copy_from_slice(&name[..n]);
     let fd = bpf_syscall(bpf::BPF_PROG_LOAD, &mut attr);
     (fd >= 3).then_some(fd)
+}
+
+fn load_plain_socket_filter(name: &[u8]) -> Option<i32> {
+    let insns = [ProbeInsn::new(0xb7, 1), ProbeInsn::new(0x95, 0)];
+    load_socket_filter_insns(name, &insns)
+}
+
+fn load_verdict_socket_filter(name: &[u8], verdict: i32) -> Option<i32> {
+    let insns = [ProbeInsn::new(0xb7, verdict), ProbeInsn::new(0x95, 0)];
+    load_socket_filter_insns(name, &insns)
 }
 
 fn obj_pin_probe(path: &[u8], fd: i32) -> i32 {
@@ -952,7 +963,173 @@ fn bpf8_run_inner() -> Result<(), &'static str> {
 /// 运行 BPF-8 探针；仅在 BPF-7 链路成功后调用.
 fn run_bpf8() {
     match bpf8_run_inner() {
-        Ok(()) => println("[BPF] PASS: obj_pin_get_scm_rights"),
+        Ok(()) => {
+            println("[BPF] PASS: obj_pin_get_scm_rights");
+            run_bpf11();
+        }
+        Err(step) => line(|w| {
+            w.s("[BPF] FAIL: ").s(step);
+        }),
+    }
+}
+
+/// BPF-11: UDS socket filter 接收路径与 `SCM_RIGHTS` 过滤先后语义.
+fn attach_filter_prog(sock: i32, optname: i32, prog: i32) -> i32 {
+    let val = prog;
+    setsockopt(sock, SOL_SOCKET, optname, (&raw const val).cast::<u8>(), 4)
+}
+
+fn recvmsg_two_iov_expect_ab(sock: i32) -> Result<(), &'static str> {
+    let mut first = [0u8; 1];
+    let mut second = [0u8; 4];
+    let mut iov = [
+        Iovec {
+            iov_base: first.as_mut_ptr(),
+            iov_len: first.len(),
+        },
+        Iovec {
+            iov_base: core::ptr::null_mut(),
+            iov_len: 0,
+        },
+        Iovec {
+            iov_base: second.as_mut_ptr(),
+            iov_len: second.len(),
+        },
+    ];
+    let mut msg = Msghdr {
+        msg_name: core::ptr::null_mut(),
+        msg_namelen: 0,
+        msg_iov: iov.as_mut_ptr(),
+        msg_iovlen: iov.len(),
+        msg_control: core::ptr::null_mut(),
+        msg_controllen: 0,
+        msg_flags: 0,
+    };
+    let rc = recvmsg(sock, &raw mut msg, 0);
+    if rc != 2 || first[0] != b'a' || second[0] != b'b' {
+        return Err("uds_filter_recvmsg_iov");
+    }
+    Ok(())
+}
+
+fn uds_filter_dgram_probe(drop: i32, trunc2: i32) -> Result<(), &'static str> {
+    let mut sv = [0i32; 2];
+    if socketpair(1, SOCK_DGRAM, 0, &mut sv) != 0 {
+        return Err("uds_filter_dgram_socketpair");
+    }
+    if attach_filter_prog(sv[1], SO_ATTACH_BPF, drop) != 0 {
+        let _ = fs_close(sv[0]);
+        let _ = fs_close(sv[1]);
+        return Err("uds_filter_attach_drop");
+    }
+    if send(sv[0], b"dropme".as_ptr(), 6, 0) != 6 {
+        let _ = fs_close(sv[0]);
+        let _ = fs_close(sv[1]);
+        return Err("uds_filter_drop_send");
+    }
+    let mut buf = [0u8; 16];
+    if recv(sv[1], buf.as_mut_ptr(), buf.len(), 0) != -11 {
+        let _ = fs_close(sv[0]);
+        let _ = fs_close(sv[1]);
+        return Err("uds_filter_drop_recv");
+    }
+    if attach_filter_prog(sv[1], SO_ATTACH_BPF, trunc2) != 0 {
+        let _ = fs_close(sv[0]);
+        let _ = fs_close(sv[1]);
+        return Err("uds_filter_attach_trunc2");
+    }
+    if send(sv[0], b"abcdef".as_ptr(), 6, 0) != 6 {
+        let _ = fs_close(sv[0]);
+        let _ = fs_close(sv[1]);
+        return Err("uds_filter_trunc_send");
+    }
+    if recvmsg_two_iov_expect_ab(sv[1]).is_err() {
+        let _ = fs_close(sv[0]);
+        let _ = fs_close(sv[1]);
+        return Err("uds_filter_recvmsg_iov");
+    }
+    if attach_filter_prog(sv[1], SO_DETACH_BPF, 0) != 0 {
+        let _ = fs_close(sv[0]);
+        let _ = fs_close(sv[1]);
+        return Err("uds_filter_detach");
+    }
+    if send(sv[0], b"xyz".as_ptr(), 3, 0) != 3 {
+        let _ = fs_close(sv[0]);
+        let _ = fs_close(sv[1]);
+        return Err("uds_filter_detach_send");
+    }
+    let n = recv(sv[1], buf.as_mut_ptr(), buf.len(), 0);
+    let _ = fs_close(sv[0]);
+    let _ = fs_close(sv[1]);
+    if n != 3 || &buf[..3] != b"xyz" {
+        return Err("uds_filter_detach_recv");
+    }
+    Ok(())
+}
+
+fn uds_filter_scm_probe(drop: i32, accept: i32) -> Result<(), &'static str> {
+    let mut sv = [0i32; 2];
+    if socketpair(1, SOCK_STREAM, 0, &mut sv) != 0 {
+        return Err("uds_filter_scm_socketpair");
+    }
+    if attach_filter_prog(sv[1], SO_ATTACH_BPF, drop) != 0 {
+        let _ = fs_close(sv[0]);
+        let _ = fs_close(sv[1]);
+        return Err("uds_filter_scm_attach_drop");
+    }
+    if crate::gfx4_send_fd(sv[0], b'F', accept) != 1 {
+        let _ = fs_close(sv[0]);
+        let _ = fs_close(sv[1]);
+        return Err("uds_filter_scm_send_drop");
+    }
+    let mut ctrl = [0u8; 20];
+    let ctrl_cap = ctrl.len();
+    let dropped = crate::gfx4_recv_fd(sv[1], &mut ctrl, ctrl_cap, 0);
+    if dropped.rc != -11 || dropped.fd.is_some() {
+        let _ = fs_close(sv[0]);
+        let _ = fs_close(sv[1]);
+        return Err("uds_filter_scm_drop");
+    }
+    if attach_filter_prog(sv[1], SO_DETACH_BPF, 0) != 0 {
+        let _ = fs_close(sv[0]);
+        let _ = fs_close(sv[1]);
+        return Err("uds_filter_scm_detach");
+    }
+    if crate::gfx4_send_fd(sv[0], b'G', accept) != 1 {
+        let _ = fs_close(sv[0]);
+        let _ = fs_close(sv[1]);
+        return Err("uds_filter_scm_send_accept");
+    }
+    let got = crate::gfx4_recv_fd(sv[1], &mut ctrl, ctrl_cap, 0);
+    let _ = fs_close(sv[0]);
+    let _ = fs_close(sv[1]);
+    let Some(got_fd) = got.fd else {
+        return Err("uds_filter_scm_accept_fd");
+    };
+    let _ = fs_close(got_fd);
+    if got.rc != 1 || got.byte != b'G' {
+        return Err("uds_filter_scm_accept");
+    }
+    Ok(())
+}
+
+fn bpf11_run_inner() -> Result<(), &'static str> {
+    let drop = load_verdict_socket_filter(b"uds_drop", 0).ok_or("uds_filter_drop_load")?;
+    let trunc2 = load_verdict_socket_filter(b"uds_trunc2", 2).ok_or("uds_filter_trunc_load")?;
+    let accept = load_verdict_socket_filter(b"uds_accept", 8).ok_or("uds_filter_accept_load")?;
+    let dgram = uds_filter_dgram_probe(drop, trunc2);
+    let scm = uds_filter_scm_probe(drop, accept);
+    for fd in [drop, trunc2, accept] {
+        let _ = fs_close(fd);
+    }
+    dgram?;
+    scm?;
+    Ok(())
+}
+
+fn run_bpf11() {
+    match bpf11_run_inner() {
+        Ok(()) => println("[BPF] PASS: uds_socket_filter_recvmsg_scm"),
         Err(step) => line(|w| {
             w.s("[BPF] FAIL: ").s(step);
         }),

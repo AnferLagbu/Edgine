@@ -1,6 +1,6 @@
-# BPF 边界收口工程（批次 1–2：bpffs 实例隔离与对象文件视图/访问模式）
+# BPF 边界收口工程（批次 1–3：bpffs 隔离/文件视图与 socket 接收过滤完整化）
 
-> 本文册承接 [bpf-completion-project.md](./bpf-completion-project.md) 收口后的残留边界，按「先处理本子系统可根治的正确性/结构债，再按外部依赖挂账」推进。批次 1 收口 **B-25a：bpffs 每挂载 superblock 状态与挂载命名空间隔离**（编号 **BPF-9**）；批次 2 收口 **B-25 剩余普通文件视图、pin 元数据操作与 `BPF_F_RDONLY`/`BPF_F_WRONLY` 访问模式**（编号 **BPF-10**），B-25 随之关闭。`BPF_F_PATH_FD` 等未实现的 Linux bpffs 扩展与完整可写/链接语义不伪装成功，登记为 **B-26** 继续挂账。
+> 本文册承接 [bpf-completion-project.md](./bpf-completion-project.md) 收口后的残留边界，按「先处理本子系统可根治的正确性/结构债，再按外部依赖挂账」推进。批次 1 收口 **B-25a：bpffs 每挂载 superblock 状态与挂载命名空间隔离**（编号 **BPF-9**）；批次 2 收口 **B-25 剩余普通文件视图、pin 元数据操作与 `BPF_F_RDONLY`/`BPF_F_WRONLY` 访问模式**（编号 **BPF-10**），B-25 随之关闭。`BPF_F_PATH_FD` 等未实现的 Linux bpffs 扩展与完整可写/链接语义不伪装成功，登记为 **B-26** 继续挂账；批次 3 收口 **B-18（inet `recvmsg`/`recvmmsg` 分散 iov 过滤）** 与 **B-19（UDS `SO_ATTACH_BPF` 与 `SCM_RIGHTS` 过滤先后语义）**，编号 **BPF-11**。
 
 ## 立项原因
 
@@ -43,6 +43,20 @@ BPF-8 的 bpffs 最小实现使用全局静态 `BPFFS_STATE` 目录/pin 表：
     - 不支持硬链接、符号链接、设备节点与 xattr；旧句柄入口 `fs_close`/`fs_read`/`fs_write`/`fs_readdir`/`fs_seek` 保持 `NotSupported`（VFS 正常路径走 inode 句柄）；
     - 不改变 BPF-9 每挂载实例隔离、目录/pin 256 配额、根路径拒绝与 BPF-8 权限/错误码语义；不引入 bind mount/挂载传播/user namespace。
 
+- **BPF-11：socket 接收路径过滤完整化（B-18 + B-19）**
+  - 描述：在 BPF-6 socket filter 基础上补齐两条接收路径缺口：inet `recvmsg`/`recvmmsg` 的分散 iov 接收接入 socket filter（B-18）；UDS 支持 `SO_ATTACH_BPF`/`SO_DETACH_BPF`，并把过滤器接入 UDS 全部接收入口，明确与 `SCM_RIGHTS` 控制消息的过滤先后及丢弃释放语义（B-19）。
+  - 范围：
+    1. `functions/net/syscall.rs` 新增 `recvmsg_filtered`：把多段 iov 视为逻辑连续接收缓冲，容量上限 `min(iov 总容量, 4096)`；零长度 iov 跳过；过滤器输入为本次协议栈读出的连续报文前缀，verdict 0 丢弃并继续接收下一报文，正数按 `min(verdict, n)` 截断后按 iov 顺序 copy-out；`recvmmsg` 逐 entry 复用 `recvmsg_syscall` 过滤路径；
+    2. `functions/net/unix.rs` 的 UDS 槽位增加过滤器槽（`UnixSocket.filter: Option<Arc<BpfProg>>`），新增 `uds_attach_bpf`/`uds_detach_bpf`；过滤器在 `UDS_STATE` 锁外执行，接收调用开始时快照一次；`SO_ATTACH_BPF`/`SO_DETACH_BPF` 在 `setsockopt_bpf_filter` 中同时支持 inet 与 UDS；
+    3. UDS 所有接收路径（`read_at`/`recv`/`recvfrom`/`recvmsg`/`recvmmsg`）经统一策略函数 `uds_recv`/`uds_recvfrom`/`uds_recv_stream_with_fds`/`uds_recvfrom_with_fds` 自动过滤：dgram 每报一次过滤，verdict 0 丢弃并释放随报 `SCM_RIGHTS`、正数截断数据但随报凭据与 `SCM_RIGHTS` 随接受结果交付；stream 每次出队一段过滤，verdict 0 丢弃整段并释放其 `SCM_RIGHTS`、正数截断交付但整段已消费（过滤掉的尾部不重投），随段 `SCM_RIGHTS` 随接受结果交付；
+    4. 过滤器先于控制消息安装：被丢弃的消息/流段不安装 fd 且释放句柄；过滤器运行失败 fail-closed 返回 `EINVAL` 并释放句柄；过滤器按槽位持有，`dup` 共享、`accept` 新槽位不继承、重复 attach 替换、detach 幂等；
+    5. 更新 `host-tests/tests/bpf_uapi_abi_test.rs`（新增 UDS dgram/stream/detach 回归）、`host-tests/tests/bpf_verifier_types_shape_test.rs`（recvmsg 过滤与 UDS attach 源码契约）、`src/user/init-test/src/bpf_probe.rs`（QEMU 双架构 UDS dgram/stream/分散 iov/SCM_RIGHTS 过滤先后断言）与 `scripts/qemu_bpf_probe_test.sh` 三个 PASS 标记等待。
+  - 状态：[X]
+  - 非目标：
+    - 不改变未挂过滤器时的 inet recvmsg/recvmmsg 与 UDS 接收既有行为；不改写 `msg_name`/`msg_flags`，不为过滤截断伪报 `MSG_TRUNC`（与既有 `sm_recvmsg` 现状一致，契约见 `DECISION-BPF-11`）；
+    - 不实现 UDS `SO_ATTACH_REUSEPORT`/`SO_LOCK_FILTER`、非 `SocketFilter` 程序挂载、BPF_PROG_ATTACH/cgroup/LSM 挂载或 `PROG_ARRAY`/tail_call（B-23 及后续条目）；
+    - 不改变 UDS `SCM_RIGHTS` 字节偏移归集、`MSG_CTRUNC` 截断、`SO_PASSCRED` 末尾 12 字节凭据格式与 `SYSTEM_CAP_BPF` 权限门。
+
 ## 语义契约（DECISION-BPF-09）
 
 1. **挂载实例化**：每次 `mount("bpffs", target)` 创建全新 `BpfFs` 实例（空目录表 + 空 pin 表）；注册表里的 `BPFFS_FS` 只是注册模板，不承载挂载状态。
@@ -62,26 +76,35 @@ BPF-8 的 bpffs 最小实现使用全局静态 `BPFFS_STATE` 目录/pin 表：
 5. **fail-closed 与隔离保持**：写/截断/未支持 inode 操作、未知 flags、缺失路径、目录代替文件、pinned prog 普通 open 等均显式错误，不伪装成功；BPF-9 的每挂载 `MountFsRef::Owned`/`Arc<BpfFs>` 状态、克隆命名空间共享、卸载回收、目录/pin 256 配额与 BPF-8 权限/错误码语义保持不变，锁类仍为 `BPFFS_STATE.bpffs_state` 层级 11。
 6. **边界登记**：`BPF_F_PATH_FD`、bpffs 通用可写/链接/xattr 等未实现扩展登记 B-26，当前全部保持显式拒绝，不在 BPF-10 中伪装为支持。
 
+## 语义契约（DECISION-BPF-11）
+
+1. **inet recvmsg/recvmmsg 分散 iov 过滤**：挂载 `SocketFilter` 的 inet socket 在 `recvmsg`/`recvmmsg` 接收时，将 `msg_iov` 的多个非零长度段按顺序视为一个连续逻辑缓冲，总容量取 `min(iov 总容量, 4096)`；零长度 iov 不占容量并跳过；超过上限的剩余 iov 保留给后续调用。过滤器输入为本次接收到的连续报文前缀（长度 `n`）；verdict 0 丢弃该报文并继续接收下一报文（无数据时按原路径返回 EOF/EAGAIN），verdict > 0 按 `accepted = min(verdict, n)` 截断，并依 iov 顺序把 `accepted` 字节 copy-out；被截断丢弃的尾部不再投递。`recvmmsg` 的每个 entry 复用 `recvmsg_syscall` 同一过滤路径，并照常回写 `msg_len`。保持既有未过滤 `recvmsg` 不回写 `msg_name`/`msg_flags` 的行为，不产生 `MSG_TRUNC`；过滤截断视为过滤后报文长度，不视为调用方缓冲截断。过滤器运行错误 fail-closed 返回对应 `Errno`。
+2. **UDS 过滤器挂载模型**：`setsockopt(SO_ATTACH_BPF)`/`setsockopt(SO_DETACH_BPF)` 同时支持 inet 与 UDS socket；`SO_ATTACH_BPF` 需要 `SYSTEM_CAP_BPF`，optval 为 4 字节 prog fd 且程序类型必须为 `SocketFilter`，否则返回既有 `EPERM`/`EBADF`/`EINVAL`；重复 attach 替换当前过滤器，`SO_DETACH_BPF` 幂等卸载。过滤器存放在 UDS 槽位（按 socket 槽位共享：`dup` 共享同一过滤器，`accept` 新槽位不继承监听端过滤器，槽位回收时随对象释放）；每次接收调用开始时快照过滤器并在 `UDS_STATE` 锁外执行，运行失败 fail-closed 返回 `EINVAL`。
+3. **UDS DGRAM 过滤与 SCM_RIGHTS 顺序**：每个在途数据报作为一次过滤输入（载荷不含 `SO_PASSCRED` 尾部 12 字节凭据）；`n` 为本次用户容量截断后可读的载荷长度。verdict 0 丢弃整个数据报并释放其队列中的 `SCM_RIGHTS`，不安装任何 fd，继续等待下一数据报或返回 `EAGAIN`；verdict > 0 交付 `min(verdict, n)` 字节载荷，但随报凭据与 `SCM_RIGHTS` 仍随该已接受数据报交付。过滤器先于控制消息安装，被丢弃消息的句柄只释放不泄露。
+4. **UDS STREAM 过滤与 SCM_RIGHTS 顺序**：每次从接收缓冲出队一段（最多用户缓冲容量）作为过滤输入；verdict 0 消费并丢弃该段、释放该段字节范围内的 `SCM_RIGHTS`，继续下一段（空且对端已关闭时返回 EOF）；verdict > 0 交付 `min(verdict, n)` 字节，但整段 `n` 字节均被消费（被截断尾部不重投），该消费区间归集的 `SCM_RIGHTS` 随接受结果交付。`read`/`recv`/`recvfrom`/`recvmmsg` 等无控制缓冲通道对随行 `SCM_RIGHTS` 维持既有丢弃并释放语义；`recvmsg` 仅在过滤接受后安装 fd。
+5. **锁序与边界保持**：不新增具名锁类；过滤器槽由既有 `UDS_STATE` 状态锁保护，BPF 执行在锁外进行，避免 `UDS_STATE` 与 BPF map 锁嵌套；BPF-10 bpffs 实例隔离、BPF-9 挂载命名空间语义、BPF-8 权限门与错误码、`SocketFile` 既有 inet 过滤路径均保持不变。B-18/B-19 由 `[]` 转为 `[X]`，B-20/B-23/B-26 等其它边界继续挂账。
+
 ## 回归锁与验证
 
 - 宿主测试：
   - `host-tests/tests/bpf_obj_pin_get_test.rs`（9 例）：BPF-9 原有挂载实例/ABI/pin/get/SCM_RIGHTS/权限门/源码契约保持；BPF-10 更新 flags 期望并新增 `bpffs_file_view_readdir_and_metadata_contracts`、`obj_get_access_modes_enforce_map_ops`；
-  - `host-tests/tests/bpf_bpffs_isolation_test.rs`（2 例）：独立双挂载目录/pin 隔离与生命周期隔离；克隆挂载命名空间共享实例、子命名空间卸载/重挂隔离、同路径不同对象 ID 验证。
-- 用户态探针：`src/user/init-test/src/bpf_probe.rs` 的 BPF-8 链保留第二 bpffs 挂载 `/sys/fs/bpf2` 隔离断言，并追加 BPF-10 普通文件视图（目录 `readdir` 见到 `m8`/`p8`、map 文件 read 含 `WARNING`/`key=07000000`/`value=8877665544332211`、只读写 `-9`、只写读 `-9`/写 `-95`）与 `BPF_OBJ_GET` `RDONLY`/`WRONLY` map 操作、PIN 非零 flags `-22` 断言；双架构 QEMU 输出仍为 `[BPF] PASS: create_load_execute_close_chain` 与 `[BPF] PASS: obj_pin_get_scm_rights`。
-- 门禁：按 [AGENTS.md](../../AGENTS.md) §2.3 走完整七门槛；BPF-9/BPF-10 门禁读数分别见 [progress-active-tasks.md](./progress-active-tasks.md) 对应收口块。
+  - `host-tests/tests/bpf_bpffs_isolation_test.rs`（2 例）：独立双挂载目录/pin 隔离与生命周期隔离；克隆挂载命名空间共享实例、子命名空间卸载/重挂隔离、同路径不同对象 ID 验证；
+  - `host-tests/tests/bpf_uapi_abi_test.rs`（20 例）：新增 `uds_socket_filter_applies_to_dgram_stream_and_detach`，验证 UDS dgram drop/truncate/detach 与 stream drop/accept；
+  - `host-tests/tests/bpf_verifier_types_shape_test.rs`（8 例）：源码契约改为断言 `recvmsg_filtered` 与 `uds::uds_attach_bpf`，移除 B-18 fail-closed 占位期望。
+- 用户态探针：`src/user/init-test/src/bpf_probe.rs` 的 BPF-8 链保留第二 bpffs 挂载 `/sys/fs/bpf2` 隔离断言，并追加 BPF-10 普通文件视图与 BPF-11 UDS 过滤断言（dgram drop/trunc2/零长度 iov 多段 recvmsg/detach 恢复；stream SCM_RIGHTS 过滤丢弃不交付 fd、detach 后接受并交付 fd）；双架构 QEMU 输出 `[BPF] PASS: create_load_execute_close_chain`、`[BPF] PASS: obj_pin_get_scm_rights` 与 `[BPF] PASS: uds_socket_filter_recvmsg_scm`。
+- 门禁：按 [AGENTS.md](../../AGENTS.md) §2.3 走完整七门槛；BPF-9/BPF-10/BPF-11 门禁读数分别见 [progress-active-tasks.md](./progress-active-tasks.md) 对应收口块。
 
 ## 后续批次（不在本批）
 
 - B-26：bpffs `BPF_F_PATH_FD` dirfd pin、通用可写/硬链接/符号链接/xattr 等完整 Linux bpffs 扩展（当前显式拒绝）；
-- B-18：`recvmsg`/`recvmmsg` 分散 iov 过滤；
-- B-19：UDS `SO_ATTACH_BPF` 与 `SCM_RIGHTS` 顺序语义；
+- B-20：`BPF_PROG_TEST_RUN` repeat/batch 与更多 prog type 上下文；
 - B-23：`PROG_ARRAY`/`bpf_tail_call`；
 - B-21/B-22/B-24 等依赖探针、cgroup/LSM、perf/ringbuf 子系统的条目继续挂账。
 
 ## 关联
 
 - BPF 完整化计划：[bpf-completion-project.md](./bpf-completion-project.md)
-- 台账：[unimplemented-unwired-register.md](./unimplemented-unwired-register.md)（B-25 已关闭，B-26 登记完整 Linux bpffs 扩展边界）
+- 台账：[unimplemented-unwired-register.md](./unimplemented-unwired-register.md)（B-18/B-19/B-25 已关闭，B-26 登记完整 Linux bpffs 扩展边界）
 - 进度：[progress-active-tasks.md](./progress-active-tasks.md)
 - 锁序表：[docs/explain/ref-lock-order.md](../explain/ref-lock-order.md) 与 `scripts/lock_class_order.json`
 - 宿主回归锁：[bpf_bpffs_isolation_test.rs](../../host-tests/tests/bpf_bpffs_isolation_test.rs)、[bpf_obj_pin_get_test.rs](../../host-tests/tests/bpf_obj_pin_get_test.rs)

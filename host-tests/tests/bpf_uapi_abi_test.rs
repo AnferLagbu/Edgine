@@ -14,6 +14,7 @@ use edgine::kernel::functions::debug::ebpf::{self, BpfInsn};
 use edgine::kernel::functions::fs::handle::vfs_dup;
 use edgine::kernel::functions::fs::open::close_syscall;
 use edgine::kernel::functions::net::socket_file::SocketFile;
+use edgine::kernel::functions::net::unix;
 use edgine::kernel::functions::sgeg::types::{CapBits, CapDomain};
 use edgine::kernel::privileged::debug::ebpf::opcode;
 use edgine::kernel::privileged::proc::{PROCESS_TABLE, Process, Scheduler};
@@ -1173,6 +1174,61 @@ fn bpf_prog_test_run_pins_maps_after_fd_close() {
         close_syscall(i32::try_from(prog_fd).expect("prog fd")),
         Ok(0)
     );
+}
+
+#[test]
+fn uds_socket_filter_applies_to_dgram_stream_and_detach() {
+    let _guard = GLOBAL.lock().expect("全局测试锁");
+    init_bpf_once();
+    let _proc = TestProc::new("bpf-uds-filter");
+    let license = b"GPL\0";
+    let load = |insns: Vec<BpfInsn>| {
+        ebpf::subsystem()
+            .prog_load(
+                edgine::kernel::functions::debug::ebpf::BpfProgType::SocketFilter,
+                insns,
+                license.to_vec(),
+                [0u8; 16],
+            )
+            .expect("load uds filter prog")
+    };
+    let drop = load(vec![
+        BpfInsn::new(opcode::ALU64 | opcode::MOV, 0, 0, 0, 0),
+        BpfInsn::new(opcode::JMP | opcode::EXIT, 0, 0, 0, 0),
+    ]);
+    let trunc2 = load(vec![
+        BpfInsn::new(opcode::ALU64 | opcode::MOV, 0, 0, 0, 2),
+        BpfInsn::new(opcode::JMP | opcode::EXIT, 0, 0, 0, 0),
+    ]);
+    let accept = load(vec![
+        BpfInsn::new(opcode::LDX | opcode::W | opcode::MEM, 0, 1, 0, 0),
+        BpfInsn::new(opcode::JMP | opcode::EXIT, 0, 0, 0, 0),
+    ]);
+    unix::uds_reset_for_test();
+    let (tx, rx) = unix::uds_socketpair(unix::UnixSockType::Dgram).expect("dgram pair");
+    unix::uds_attach_bpf(rx, drop.clone()).expect("attach drop");
+    assert_eq!(unix::uds_send_connected(tx, b"dropme"), Ok(6));
+    let mut buf = [0u8; 16];
+    assert_eq!(unix::uds_recvfrom(rx, &mut buf), Err(unix::UdsError::Again));
+    unix::uds_attach_bpf(rx, trunc2).expect("replace trunc2");
+    assert_eq!(unix::uds_send_connected(tx, b"abcdef"), Ok(6));
+    assert_eq!(unix::uds_recvfrom(rx, &mut buf), Ok(2));
+    assert_eq!(&buf[..2], b"ab");
+    unix::uds_detach_bpf(rx).expect("detach");
+    assert_eq!(unix::uds_send_connected(tx, b"xyz"), Ok(3));
+    assert_eq!(unix::uds_recvfrom(rx, &mut buf), Ok(3));
+    assert_eq!(&buf[..3], b"xyz");
+    let (a, b) = unix::uds_socketpair(unix::UnixSockType::Stream).expect("stream pair");
+    unix::uds_attach_bpf(b, drop).expect("attach stream drop");
+    assert_eq!(unix::uds_send(a, b"drop-stream"), Ok(11));
+    assert_eq!(unix::uds_recv(b, &mut buf), Err(unix::UdsError::Again));
+    unix::uds_attach_bpf(b, accept).expect("attach stream accept");
+    assert_eq!(unix::uds_send(a, b"hello"), Ok(5));
+    assert_eq!(unix::uds_recv(b, &mut buf), Ok(5));
+    assert_eq!(&buf[..5], b"hello");
+    for idx in [tx, rx, a, b] {
+        unix::uds_free(idx).expect("free uds slot");
+    }
 }
 
 #[test]
